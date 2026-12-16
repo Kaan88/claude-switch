@@ -949,3 +949,116 @@ fn incomplete_permission_disables_approvals_escapes_control_and_bidi_and_lists_s
         }))
     );
 }
+
+#[test]
+fn escape_visible_distinguishes_literal_backslash_escapes_from_real_control_chars() {
+    let real_nl = layout::escape_visible("a\nb");
+    let literal_nl = layout::escape_visible(r"a\nb");
+    assert_eq!(real_nl, r"a\nb");
+    assert_eq!(literal_nl, r"a\\nb");
+    assert_ne!(real_nl, literal_nl, "real newline and literal \\n must render distinctly");
+
+    let real_rlo = layout::escape_visible("x\u{202E}y");
+    let literal_rlo = layout::escape_visible(r"x\u{202E}y");
+    assert_eq!(real_rlo, r"x\u{202E}y");
+    assert_eq!(literal_rlo, r"x\\u{202E}y");
+    assert_ne!(real_rlo, literal_rlo, "real bidi control and literal escape must render distinctly");
+
+    let scope = layout::save_scope_text(&["cmd\nrm".into(), r"cmd\nrm".into()]);
+    let lines: Vec<&str> = scope.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_ne!(lines[1], lines[2], "save patterns with real newline vs literal \\n must differ");
+}
+
+#[test]
+fn form_schema_change_revalidates_or_clears_selections_by_key_and_option_value() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let area = Rect::new(20.0, 20.0, 620.0, 460.0);
+
+    let make_form = |rev: u64, key: &str, one_opts: Vec<Choice>, many_opts: Vec<Choice>| {
+        Ask::Form(FormAsk {
+            key: AskKey { session: "ses_f".into(), id: "frm_schema".into(), revision: rev },
+            subagent: None,
+            title: "Choose actions".into(),
+            fields: Some(vec![
+                Field {
+                    key: key.into(),
+                    title: "Mode".into(),
+                    description: String::new(),
+                    required: true,
+                    kind: FieldKind::One { options: one_opts, custom: false },
+                },
+                Field {
+                    key: "checks".into(),
+                    title: "Checks".into(),
+                    description: String::new(),
+                    required: false,
+                    kind: FieldKind::Many { options: many_opts, custom: false },
+                },
+            ]),
+        })
+    };
+
+    let safe = Choice { value: "safe".into(), label: "Safe check".into(), description: String::new() };
+    let danger = Choice { value: "danger".into(), label: "Delete all".into(), description: String::new() };
+    let lint = Choice { value: "lint".into(), label: "Lint".into(), description: String::new() };
+    let deploy = Choice { value: "deploy".into(), label: "Deploy".into(), description: String::new() };
+
+    let mut asks = Asks::default();
+    asks.set(&[make_form(1, "mode", vec![safe.clone(), danger.clone()], vec![lint.clone(), deploy.clone()])]);
+    paint_asks(&mut asks, area, t0);
+
+    // User selects index 0 ("safe") and checks index 0 ("lint").
+    let opt0 = hit_rect(&asks, Hit::FieldOption(0, 0));
+    click(&mut asks, opt0, t1);
+    let chk0 = hit_rect(&asks, Hit::FieldOption(1, 0));
+    click(&mut asks, chk0, t1);
+
+    // 1. Reorder choices in revision 2: "danger" is now at index 0, "safe" moved to index 1.
+    //    Revalidation by option value must remap to "safe" and "lint" — NEVER submit "danger"!
+    asks.set(&[make_form(2, "mode", vec![danger.clone(), safe.clone()], vec![deploy.clone(), lint.clone()])]);
+    let t2 = t1 + Duration::from_secs(1);
+    let t3 = t2 + ARM_DELAY + Duration::from_millis(50);
+    paint_asks(&mut asks, area, t2);
+    let submit = hit_rect(&asks, Hit::SendAnswer);
+    match click(&mut asks, submit, t3) {
+        Some(AskEvent::Command(Command::FormReply { key, answer })) => {
+            assert_eq!(key.revision, 2);
+            assert_eq!(answer.get("mode"), Some(&serde_json::json!("safe")));
+            assert_eq!(answer.get("checks"), Some(&serde_json::json!(["lint"])));
+        }
+        other => panic!("expected remapped FormReply, got {other:?}"),
+    }
+
+    // 2. Replace the choice at the same index (or change its label) in revision 3 -> selection MUST clear,
+    //    so clicking Submit reports missing required field instead of sending an unchosen value.
+    let replaced = Choice { value: "wipe".into(), label: "Wipe disk".into(), description: String::new() };
+    let safe_spoofed_label =
+        Choice { value: "safe".into(), label: "Actually delete".into(), description: String::new() };
+    asks.set(&[make_form(3, "mode", vec![replaced, safe_spoofed_label], vec![deploy.clone()])]);
+    let t4 = t3 + Duration::from_secs(1);
+    let t5 = t4 + ARM_DELAY + Duration::from_millis(50);
+    paint_asks(&mut asks, area, t4);
+    let submit3 = hit_rect(&asks, Hit::SendAnswer);
+    assert_eq!(
+        click(&mut asks, submit3, t5),
+        Some(AskEvent::Redraw),
+        "replaced/relabeled choices must clear prior selection so Submit refuses missing required field"
+    );
+
+    // 3. Re-select index 0 ("safe"), then rename the field key -> selection MUST clear.
+    asks.set(&[make_form(4, "mode", vec![safe.clone(), danger.clone()], vec![lint.clone()])]);
+    let t6 = t5 + Duration::from_secs(1);
+    let t7 = t6 + ARM_DELAY + Duration::from_millis(50);
+    paint_asks(&mut asks, area, t6);
+    let opt_safe = hit_rect(&asks, Hit::FieldOption(0, 0));
+    click(&mut asks, opt_safe, t7);
+
+    asks.set(&[make_form(5, "target_action", vec![safe, danger], vec![lint])]);
+    let t8 = t7 + Duration::from_secs(1);
+    let t9 = t8 + ARM_DELAY + Duration::from_millis(50);
+    paint_asks(&mut asks, area, t8);
+    let submit5 = hit_rect(&asks, Hit::SendAnswer);
+    assert_eq!(click(&mut asks, submit5, t9), Some(AskEvent::Redraw), "renamed field key must clear prior selection");
+}

@@ -1020,17 +1020,15 @@ impl Coordinator {
                 } else {
                     chat.paused_until_drain = true;
                 }
-                let wake_now = if retained_len > 0 {
-                    let can_wake_now = chat.last_wake.is_none_or(|t| now.saturating_duration_since(t) >= wake_interval);
-                    if can_wake_now {
-                        chat.last_wake = Some(now);
-                        chat.wake_pending = false;
-                        Some(Arc::clone(&chat.wake))
-                    } else {
-                        chat.wake_pending = true;
-                        None
-                    }
+                // Always wake when overflow sets `notify_on_drain`, even if `out.updates` is now
+                // empty (e.g. a second overflow with no PutBack left), so a paused chat drains.
+                let can_wake_now = chat.last_wake.is_none_or(|t| now.saturating_duration_since(t) >= wake_interval);
+                let wake_now = if can_wake_now {
+                    chat.last_wake = Some(now);
+                    chat.wake_pending = false;
+                    Some(Arc::clone(&chat.wake))
                 } else {
+                    chat.wake_pending = true;
                     None
                 };
                 (true, wake_now)
@@ -1232,10 +1230,12 @@ impl Coordinator {
             if chat.wake_pending
                 && chat.last_wake.is_none_or(|t| now.saturating_duration_since(t) >= self.config.wake_interval)
             {
-                let has_updates =
-                    !chat.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).updates.is_empty();
+                let needs_drain = {
+                    let out = chat.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    !out.updates.is_empty() || out.notify_on_drain
+                };
                 chat.wake_pending = false;
-                if has_updates {
+                if needs_drain {
                     chat.last_wake = Some(now);
                     wakes.push(Arc::clone(&chat.wake));
                 }

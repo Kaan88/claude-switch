@@ -941,3 +941,138 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
     assert!(saw_reset_with_msg, "resync after overflow must re-emit full transcript with reset: true");
     assert!(saw_status, "resync after overflow must re-emit Status");
 }
+
+#[test]
+fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
+    use crate::opencode_chat::session::Chat;
+
+    let dir = Scratch::created("oc-hub-second-overflow");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-ov2", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_ov2", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": { "id": "ses_ov2", "title": "Overflow twice" } }),
+    });
+    server.on("GET", "/api/session/ses_ov2/message", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({
+            "data": [{ "id": "m_init", "type": "user", "text": "initial" }]
+        }),
+    });
+    server
+        .on("GET", "/api/session/ses_ov2/inbox", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/session/active", |_| ResponseAction::Json { status: 200, body: json!({ "data": {} }) });
+    server.on("GET", "/api/session/ses_ov2/permission", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": [] }),
+    });
+    server
+        .on("GET", "/api/session/ses_ov2/form", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/session", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/agent", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/model", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let mut cfg = test_hub_config(reg_path);
+    cfg.max_updates_per_chat = 2;
+    cfg.wake_interval = Duration::from_millis(200);
+    let hub = Hub::with_config(cfg);
+    let attach = Attach {
+        folder: dir.to_path_buf(),
+        session: Some("ses_ov2".into()),
+        planned_session: None,
+        project: None,
+        unsent: Vec::new(),
+    };
+    let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // Wait for initial sync to finish and drain cleanly, then let the wake coalesce window expire.
+    assert!(server.wait_for_sse_connections(1, Duration::from_secs(5)));
+    let sync_deadline = Instant::now() + Duration::from_secs(5);
+    let mut synced = false;
+    while Instant::now() < sync_deadline && !synced {
+        for upd in port.drain() {
+            if matches!(upd, Update::Status(st) if st.loaded && matches!(st.link, LinkState::Ready { .. })) {
+                synced = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(synced);
+    std::thread::sleep(Duration::from_millis(230));
+    wakes.store(0, Ordering::SeqCst);
+
+    // 1. First event wakes immediately (`last_wake = T0`), starting the 200 ms coalesce interval.
+    server.push_event(&json!({
+        "id": "ev_wake_anchor",
+        "type": "session.renamed",
+        "data": {"sessionID": "ses_ov2", "title": "Anchor"}
+    }));
+    let anchor_deadline = Instant::now() + Duration::from_secs(2);
+    while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < anchor_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "anchor event triggers immediate wake");
+
+    // 2. Within the 200 ms coalesce window (WITHOUT draining), push alternating Status+Items
+    //    bursts so the queue overflows TWICE with zero PutBack entries -> outbox is emptied,
+    //    paused_until_drain = true, notify_on_drain = true, and wake_pending = true.
+    for i in 0..8usize {
+        server.push_event(&json!({
+            "id": format!("ev_title_{i}"),
+            "type": "session.renamed",
+            "data": {"sessionID": "ses_ov2", "title": format!("Burst {i}")}
+        }));
+        server.push_event(&json!({
+            "id": format!("ev_step_{i}"),
+            "type": "session.step.started",
+            "data": {"sessionID": "ses_ov2", "assistantMessageID": format!("a_{i}")}
+        }));
+        server.push_event(&json!({
+            "id": format!("ev_text_{i}"),
+            "type": "session.text.ended",
+            "data": {"sessionID": "ses_ov2", "assistantMessageID": format!("a_{i}"), "ordinal": 0, "text": format!("msg {i}")}
+        }));
+    }
+    // Wait for the burst to be processed while still inside the coalesce window, then verify the
+    // timer fires a follow-up wake even though the outbox queue is empty (notify_on_drain == true)!
+    let timer_deadline = Instant::now() + Duration::from_secs(3);
+    while wakes.load(Ordering::SeqCst) < 2 && Instant::now() < timer_deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 2,
+        "coalesced timer must still wake for notify_on_drain after second overflow empties the queue"
+    );
+
+    // 3. Draining the empty outbox delivers the drain notification, unpausing and resyncing the chat!
+    let _ = port.drain();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut resumed_with_reset = false;
+    let mut resumed_with_status = false;
+    while Instant::now() < deadline && !(resumed_with_reset && resumed_with_status) {
+        for upd in port.drain() {
+            match upd {
+                Update::Items { reset: true, upsert, .. } => {
+                    if upsert
+                        .iter()
+                        .any(|(_, it)| matches!(&it.kind, ItemKind::Prompt { text, .. } if text == "initial"))
+                    {
+                        resumed_with_reset = true;
+                    }
+                }
+                Update::Status(st) if matches!(st.link, LinkState::Ready { .. }) && st.loaded => {
+                    resumed_with_status = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(resumed_with_reset, "chat must unpause and re-emit reset Items after empty-queue overflow drain");
+    assert!(resumed_with_status, "chat must unpause and re-emit Status after empty-queue overflow drain");
+}

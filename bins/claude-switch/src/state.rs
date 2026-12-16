@@ -383,12 +383,14 @@ pub struct AppState {
     pub(crate) opencode_ime_composing: Option<u64>,
     /// True when focus left an OpenCode editor and `cx.cancel_ime_composition()` must run.
     pub(crate) opencode_ime_cancel_needed: bool,
-    /// Drops a stale `Event::Text` commit emitted while cancelling an OpenCode IME composition,
-    /// bounded to a short grace window so ordinary typing in the next tab is never dropped.
-    pub(crate) opencode_ime_drop_commit_until: Option<Instant>,
-    /// True once `cancel_ime_composition()` succeeded synchronously, so the next frame clears
-    /// any remaining grace window if no stale commit arrived.
-    pub(crate) opencode_ime_clear_on_draw: bool,
+    /// True when the OpenCode editor being left actually held an active IME composition.
+    pub(crate) opencode_ime_cancel_had_composition: bool,
+    /// Armed ONLY after a confirmed native cancel of an active OpenCode composition; drops a
+    /// single flushed `Event::Text` commit if it arrives before any other input event, and never
+    /// while the active tab owns its own composition.
+    pub(crate) opencode_ime_drop_next_commit: bool,
+    /// True while a non-OpenCode tab/field currently has an active preedit composition of its own.
+    pub(crate) other_ime_composing: bool,
     /// Optional pane constructor for tests or custom embeddings (`opencode_chat_tab`).
     pub(crate) opencode_pane_factory: Option<crate::opencode_chat_tab::PaneFactory>,
     pub menu: Option<(MenuKind, Menu<u32>)>,
@@ -595,8 +597,9 @@ impl AppState {
             opencode_ime_owner: None,
             opencode_ime_composing: None,
             opencode_ime_cancel_needed: false,
-            opencode_ime_drop_commit_until: None,
-            opencode_ime_clear_on_draw: false,
+            opencode_ime_cancel_had_composition: false,
+            opencode_ime_drop_next_commit: false,
+            other_ime_composing: false,
             opencode_pane_factory: None,
             menu: None,
             context_folder: None,

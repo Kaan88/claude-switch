@@ -146,6 +146,23 @@ impl AppState {
             }
             PeekInput::Pass => {}
         }
+        // Any input event other than the immediate flushed Text commit (or Preedit(None) emitted
+        // alongside cancel) disarms the post-cancel OpenCode IME commit drop guard.
+        if matches!(
+            event,
+            Event::Key(_)
+                | Event::Press { .. }
+                | Event::Release { .. }
+                | Event::Wheel { .. }
+                | Event::MenuKey { .. }
+                | Event::FilesDropped(_)
+                | Event::ImeEnabled
+                | Event::ImeDisabled
+                | Event::Focus(_)
+                | Event::Preedit(Some(_))
+        ) {
+            self.opencode_ime_disarm_drop();
+        }
         let checkpoint = matches!(event, Event::Key(_) | Event::Text(_) | Event::Press { .. } | Event::Release { .. });
         // A typed key does its input work and draws first; the rest waits (`typing`).
         let typed = matches!(event, Event::Key(_) | Event::Text(_));
@@ -271,13 +288,7 @@ impl AppState {
                     self.moved(cx, x, y);
                 }
             }
-            Event::Key(k) => {
-                if k.name.is_some() || k.text.as_deref().is_some_and(|t| !t.is_empty()) {
-                    self.opencode_ime_drop_commit_until = None;
-                    self.opencode_ime_clear_on_draw = false;
-                }
-                crate::keytrace::time("handle", || self.key(cx, k));
-            }
+            Event::Key(k) => crate::keytrace::time("handle", || self.key(cx, k)),
             Event::FilesDropped(drop) => {
                 if !self.files_dropped(&drop.paths) {
                     return;
@@ -294,7 +305,7 @@ impl AppState {
                 }
             }
             Event::Text(t) => crate::keytrace::time("handle", || {
-                if self.opencode_ime_should_drop_commit(cx.now()) {
+                if self.opencode_ime_should_drop_commit() {
                     return;
                 }
                 if self.dialog.is_some() {
@@ -315,6 +326,7 @@ impl AppState {
                     self.after_search();
                 }
             }),
+            Event::ImeEnabled => return,
             Event::Preedit(p) => {
                 if !self.opencode_ime_note_preedit(cx.now(), p) {
                     return;
@@ -329,6 +341,7 @@ impl AppState {
                 self.pointer_lost();
             }
             Event::Focus(false) => {
+                self.other_ime_composing = false;
                 self.pointer_lost();
                 self.usage.popup = Default::default();
                 self.term_focus(false);

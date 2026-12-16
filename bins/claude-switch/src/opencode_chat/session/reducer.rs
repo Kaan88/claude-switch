@@ -295,6 +295,11 @@ impl Conversation {
         self.mutation_seq
     }
 
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     pub(super) fn request_full_resync(&mut self) {
         self.force_reset = true;
         self.dirty = true;
@@ -601,7 +606,7 @@ impl Conversation {
             && let Ok(parsed) = serde_json::from_str::<Value>(text)
             && parsed.is_object()
         {
-            tool.input = Some(parsed);
+            tool.set_input(&parsed);
         }
         self.dirty = true;
         self.recompute_bytes_and_trim();
@@ -619,7 +624,7 @@ impl Conversation {
         if let Some(inp) = input
             && !inp.is_null()
         {
-            tool.input = Some(inp.clone());
+            tool.set_input(inp);
         }
         if tool.ran_ms.is_none() {
             tool.ran_ms = ran_ms;

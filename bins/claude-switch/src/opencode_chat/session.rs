@@ -39,6 +39,7 @@ pub fn new_session_id() -> String {
 
 const MAX_SEEN_EVENT_IDS: usize = 8192;
 const MAX_BUFFERED_EVENTS: usize = 4096;
+const MAX_ACK_IDS: usize = 512;
 const GAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
@@ -180,6 +181,8 @@ pub struct Chat {
     gap_poll_at: Option<Instant>,
     scheduled_wake: Option<Instant>,
     last_status: Option<Status>,
+    acknowledged_ids: VecDeque<String>,
+    acknowledged_take_backs: VecDeque<String>,
 }
 
 impl Chat {
@@ -233,11 +236,28 @@ impl Chat {
             gap_poll_at: None,
             scheduled_wake: None,
             last_status: None,
+            acknowledged_ids: VecDeque::new(),
+            acknowledged_take_backs: VecDeque::new(),
         }
+    }
+
+    fn record_ack(queue: &mut VecDeque<String>, id: &str) {
+        if id.is_empty() || queue.iter().any(|existing| existing == id) {
+            return;
+        }
+        if queue.len() >= MAX_ACK_IDS {
+            queue.pop_front();
+        }
+        queue.push_back(id.to_owned());
     }
 
     fn may_have_session(&self) -> bool {
         self.session.is_some() || (self.planned_session.is_some() && !self.planned_session_absent)
+    }
+
+    #[cfg(test)]
+    pub(super) fn conversation_bytes(&self) -> usize {
+        self.conversation.total_bytes()
     }
 
     fn call(&mut self, effects: &mut Vec<Effect>, request: Request, kind: PendingCall) -> u64 {
@@ -305,6 +325,8 @@ impl Chat {
         }
 
         self.loaded = true;
+        let actions = self.outbox.resolve_cancelling_without_session();
+        self.apply_outbox_actions(actions, effects);
         // If the user already sent a message before connecting, create the session now.
         self.maybe_create_session(now, effects);
     }
@@ -1480,6 +1502,9 @@ impl Chat {
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
         match command {
             Command::Send { id, text } => {
+                if !id.is_empty() {
+                    Self::record_ack(&mut self.acknowledged_ids, &id);
+                }
                 if id.is_empty() || text.trim().is_empty() {
                     return;
                 }
@@ -1506,8 +1531,16 @@ impl Chat {
                 }
             }
             Command::Adopt(unsent) => {
+                for u in &unsent {
+                    if !u.id.is_empty() {
+                        Self::record_ack(&mut self.acknowledged_ids, &u.id);
+                    }
+                }
                 let delivered = self.conversation.message_ids();
-                let needs_check = self.outbox.adopt(unsent, &delivered, self.may_have_session());
+                let has_session = self.session.is_some();
+                let (needs_check, actions) =
+                    self.outbox.adopt(unsent, &delivered, self.may_have_session(), self.connected, has_session);
+                self.apply_outbox_actions(actions, effects);
                 if needs_check && self.connected {
                     if let Some(session) = self.session.clone() {
                         if self.sync.is_none() {
@@ -1542,6 +1575,9 @@ impl Chat {
                 }
             }
             Command::TakeBack(id) => {
+                if !id.is_empty() {
+                    Self::record_ack(&mut self.acknowledged_take_backs, &id);
+                }
                 let has_session = self.session.is_some();
                 let may_have_session = self.may_have_session();
                 let actions = self.outbox.take_back(&id, self.connected, has_session, may_have_session);
@@ -1903,6 +1939,8 @@ impl Chat {
             has_earlier: self.conversation.has_earlier(),
             loaded: self.loaded,
             notice: self.notice.clone(),
+            acknowledged_ids: self.acknowledged_ids.iter().cloned().collect(),
+            acknowledged_take_backs: self.acknowledged_take_backs.iter().cloned().collect(),
         }
     }
 

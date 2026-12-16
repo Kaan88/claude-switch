@@ -63,6 +63,9 @@ pub(super) struct OutboxEntry {
     pub phase: OutPhase,
     /// Pending user wish while an HTTP call or verification check is still open.
     pub wish: Option<PendingWish>,
+    /// True after a `CancelInbox` attempt has already been issued in this connection/run, so a
+    /// lost cancel reply does not trigger an automatic cancel loop when inbox still holds the item.
+    pub cancel_attempted: bool,
 }
 
 impl OutboxEntry {
@@ -124,11 +127,20 @@ pub(super) struct CreatingSession {
 
 impl Outbox {
     pub(super) fn from_unsent(unsent: Vec<Unsent>, may_have_session: bool) -> Self {
-        let mut seen = HashSet::new();
-        let entries = unsent
-            .into_iter()
-            .filter(|u| !u.id.is_empty() && seen.insert(u.id.clone()))
-            .map(|u| OutboxEntry {
+        let mut entries: Vec<OutboxEntry> = Vec::new();
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        for u in unsent {
+            if u.id.is_empty() {
+                continue;
+            }
+            if let Some(&idx) = by_id.get(&u.id) {
+                if u.cancelling {
+                    entries[idx].wish = Some(PendingWish::Cancel);
+                }
+                continue;
+            }
+            by_id.insert(u.id.clone(), entries.len());
+            entries.push(OutboxEntry {
                 id: u.id,
                 text: u.text,
                 phase: if may_have_session {
@@ -136,9 +148,10 @@ impl Outbox {
                 } else {
                     OutPhase::UncertainConfirmed
                 },
-                wish: None,
-            })
-            .collect();
+                wish: u.cancelling.then_some(PendingWish::Cancel),
+                cancel_attempted: false,
+            });
+        }
         Self { entries, creating_session: None, synthetic_inbox: HashMap::new() }
     }
 
@@ -148,16 +161,36 @@ impl Outbox {
 
     /// Adopts saved messages from another row of the same session into this outbox under their
     /// own IDs, deduplicating against already-delivered and already-tracked IDs. Never sends by
-    /// itself. Returns `true` if any adopted entry needs server reconciliation.
+    /// itself. Returns `(needs_server_check, immediate_actions)`.
     pub(super) fn adopt(
         &mut self,
         unsent: Vec<Unsent>,
         in_conversation: &HashSet<String>,
         may_have_session: bool,
-    ) -> bool {
+        connected: bool,
+        has_session: bool,
+    ) -> (bool, OutboxActions) {
         let mut needs_check = false;
+        let mut actions = OutboxActions::default();
         for u in unsent {
-            if u.id.is_empty() || in_conversation.contains(&u.id) || self.has_id(&u.id) {
+            if u.id.is_empty() || in_conversation.contains(&u.id) {
+                continue;
+            }
+            if let Some(existing) = self.entries.iter_mut().find(|e| e.id == u.id) {
+                if u.cancelling && !existing.wants_cancel() && !matches!(existing.phase, OutPhase::Cancelling { .. }) {
+                    let sub = self.take_back(&u.id, connected, has_session, may_have_session);
+                    actions.put_back.extend(sub.put_back);
+                    if actions.notice.is_none() {
+                        actions.notice = sub.notice;
+                    }
+                    actions.cancel_on_server.extend(sub.cancel_on_server);
+                    actions.check_messages.extend(sub.check_messages);
+                    actions.check_inbox |= sub.check_inbox;
+                }
+                continue;
+            }
+            if u.cancelling && !may_have_session {
+                actions.put_back.push(u.text);
                 continue;
             }
             let phase = if may_have_session {
@@ -166,9 +199,31 @@ impl Outbox {
             } else {
                 OutPhase::UncertainConfirmed
             };
-            self.entries.push(OutboxEntry { id: u.id, text: u.text, phase, wish: None });
+            self.entries.push(OutboxEntry {
+                id: u.id,
+                text: u.text,
+                phase,
+                wish: u.cancelling.then_some(PendingWish::Cancel),
+                cancel_attempted: false,
+            });
         }
-        needs_check
+        (needs_check, actions)
+    }
+
+    /// Resolves any restored `UncertainConfirmed` entries carrying a persisted Take Back intent
+    /// when no session exists on the server.
+    pub(super) fn resolve_cancelling_without_session(&mut self) -> OutboxActions {
+        let mut actions = OutboxActions::default();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if matches!(self.entries[i].phase, OutPhase::UncertainConfirmed) && self.entries[i].wants_cancel() {
+                let removed = self.entries.remove(i);
+                actions.put_back.push(removed.text);
+            } else {
+                i += 1;
+            }
+        }
+        actions
     }
 
     /// Resolves all `LostNeedCheck` entries when the planned session is confirmed not to exist
@@ -205,7 +260,7 @@ impl Outbox {
         } else {
             OutPhase::WaitingForSession
         };
-        self.entries.push(OutboxEntry { id, text, phase, wish: None });
+        self.entries.push(OutboxEntry { id, text, phase, wish: None, cancel_attempted: false });
     }
 
     /// Transitions all `WaitingForSession` entries to `WaitingToSend` once the session exists.
@@ -323,6 +378,7 @@ impl Outbox {
                 }
                 OutPhase::Cancelling { ticket } => {
                     *ticket = None;
+                    entry.cancel_attempted = false;
                 }
                 _ => {}
             }
@@ -369,6 +425,7 @@ impl Outbox {
                 }
                 if self.entries[pos].wants_cancel() {
                     self.entries[pos].phase = OutPhase::Cancelling { ticket: None };
+                    self.entries[pos].cancel_attempted = true;
                     actions.cancel_on_server.push(id.to_owned());
                 } else {
                     self.entries[pos].wish = None;
@@ -452,6 +509,7 @@ impl Outbox {
             if entry.wants_cancel() {
                 if !matches!(entry.phase, OutPhase::Cancelling { ticket: Some(_) }) {
                     entry.phase = OutPhase::Cancelling { ticket: None };
+                    entry.cancel_attempted = true;
                     actions.cancel_on_server.push(inbox_id.to_owned());
                 }
             } else if !matches!(entry.phase, OutPhase::Cancelling { .. }) {
@@ -466,6 +524,7 @@ impl Outbox {
                 text,
                 phase: OutPhase::Queued { external: true },
                 wish: None,
+                cancel_attempted: false,
             });
         }
         actions
@@ -550,14 +609,18 @@ impl Outbox {
                     entry.text = text;
                 }
                 if entry.wants_cancel() {
-                    if matches!(entry.phase, OutPhase::LostNeedCheck { .. }) {
-                        // A prior `CancelInbox` was lost/unconfirmed and the server still holds
-                        // this message in its inbox; return to `Queued` so the user can retry
-                        // without triggering an automatic cancel loop.
+                    if matches!(entry.phase, OutPhase::LostNeedCheck { .. }) && entry.cancel_attempted {
+                        // A prior `CancelInbox` was lost/unconfirmed in this run and the server
+                        // still holds this message in its inbox; return to `Queued` so the user
+                        // can retry without triggering an automatic cancel loop.
                         entry.wish = None;
+                        entry.cancel_attempted = false;
                         entry.phase = OutPhase::Queued { external: false };
                     } else if !matches!(entry.phase, OutPhase::Cancelling { ticket: Some(_) }) {
+                        // Restored Take Back intent (or reconnect while Cancelling): cancel once
+                        // on the server now that inbox confirms the prompt is still queued.
                         entry.phase = OutPhase::Cancelling { ticket: None };
+                        entry.cancel_attempted = true;
                         actions.cancel_on_server.push(id.to_owned());
                     }
                 } else if !matches!(entry.phase, OutPhase::Cancelling { .. }) {
@@ -573,6 +636,7 @@ impl Outbox {
                     text,
                     phase: OutPhase::Queued { external: true },
                     wish: None,
+                    cancel_attempted: false,
                 });
             }
         }
@@ -744,6 +808,7 @@ impl Outbox {
                 self.entries[pos].wish = Some(PendingWish::Cancel);
                 if connected && has_session {
                     self.entries[pos].phase = OutPhase::Cancelling { ticket: None };
+                    self.entries[pos].cancel_attempted = true;
                     actions.cancel_on_server.push(id.to_owned());
                 } else {
                     actions.notice = Some("Waiting to reconnect before cancelling that queued message.".to_owned());
@@ -783,6 +848,7 @@ impl Outbox {
     pub(super) fn mark_cancel_ticket(&mut self, id: &str, ticket: u64) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
             entry.phase = OutPhase::Cancelling { ticket: Some(ticket) };
+            entry.cancel_attempted = true;
         }
     }
 
@@ -829,6 +895,7 @@ impl Outbox {
                 // Not certain it won't run: keep ID, text, and pending cancellation (`Cancelling`)
                 // in `Status.outgoing` until reconciliation confirms delivery or cancellation.
                 self.entries[pos].wish = Some(PendingWish::Cancel);
+                self.entries[pos].cancel_attempted = true;
                 self.entries[pos].phase =
                     OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed };
                 actions.notice = Some("Could not confirm cancellation of the queued message.".to_owned());

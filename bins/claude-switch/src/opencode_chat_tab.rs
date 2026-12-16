@@ -29,10 +29,6 @@ use crate::view::{Reading, look};
 /// Maximum byte length of an OpenCode session, project, or message id we persist or pass to CLI.
 pub const MAX_ID_LEN: usize = 256;
 
-/// Short grace window after cancelling an OpenCode IME composition to drop a synchronous/queued
-/// flushed commit without swallowing ordinary characters typed later in the next tab.
-pub(crate) const IME_CANCEL_GRACE: Duration = Duration::from_millis(100);
-
 /// Confirmation text shown once before the first `opencode --session` terminal launch.
 pub const TERMINAL_WARNING: &str = "Opening the terminal can restart OpenCode's background server if its version differs. Anything OpenCode is doing could be interrupted.";
 
@@ -185,9 +181,17 @@ pub trait ChatPane {
     /// without sending anything automatically.
     fn merge_saved(&mut self, _draft: Option<&str>, _unsent: &[Unsent]) {}
 
-    /// Dispatches a staged send after the window has checkpointed its saved record to disk.
-    /// Returns true if the send was accepted and the composer cleared.
-    fn dispatch_staged_send(&mut self) -> bool {
+    /// Tags newly staged Send/TakeBack operations with the host checkpoint generation that must
+    /// complete on disk before dispatch.
+    fn tag_staged_ops(&mut self, _seq: u64) {}
+
+    /// Dispatches staged Send/TakeBack operations whose checkpoint generation `<= up_to_gen`.
+    fn dispatch_staged_ops(&mut self, _up_to_gen: u64) -> bool {
+        false
+    }
+
+    /// Rolls back staged Send/TakeBack operations whose checkpoint write failed (`<= up_to_gen`).
+    fn rollback_staged_ops(&mut self, _up_to_gen: u64, _notice: &str) -> bool {
         false
     }
 }
@@ -366,7 +370,12 @@ impl ChatPane for StubPane {
             }
         }
         for u in unsent {
-            if !u.id.is_empty() && !u.text.is_empty() && !self.attach.unsent.iter().any(|x| x.id == u.id) {
+            if u.id.is_empty() || u.text.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self.attach.unsent.iter_mut().find(|x| x.id == u.id) {
+                existing.cancelling |= u.cancelling;
+            } else {
                 self.attach.unsent.push(u.clone());
             }
         }
@@ -536,7 +545,7 @@ impl AppState {
     }
 
     /// Clears local preedit and requests native IME cancellation when focus leaves an OpenCode chat tab.
-    pub(crate) fn opencode_ime_leave(&mut self, leaving_tab: Option<u64>, now: Instant) {
+    pub(crate) fn opencode_ime_leave(&mut self, leaving_tab: Option<u64>) {
         let mut was_composing = false;
         if let Some(id) = leaving_tab {
             if self.opencode_ime_composing == Some(id) {
@@ -564,8 +573,21 @@ impl AppState {
         }
         if was_composing {
             self.opencode_ime_cancel_needed = true;
-            self.opencode_ime_drop_commit_until = Some(now + IME_CANCEL_GRACE);
-            self.opencode_ime_clear_on_draw = false;
+            self.opencode_ime_cancel_had_composition = true;
+        }
+    }
+
+    /// Disarms any pending post-cancel commit drop when another input event arrives.
+    pub(crate) fn opencode_ime_disarm_drop(&mut self) {
+        self.opencode_ime_drop_next_commit = false;
+    }
+
+    /// Records the host's native IME cancellation outcome. Arms dropping a single immediately
+    /// following flushed commit ONLY when an active OpenCode composition was confirmed cancelled.
+    pub(crate) fn opencode_ime_finish_cancel(&mut self, confirmed: bool) {
+        let had_comp = std::mem::take(&mut self.opencode_ime_cancel_had_composition);
+        if had_comp && confirmed {
+            self.opencode_ime_drop_next_commit = true;
         }
     }
 
@@ -574,10 +596,10 @@ impl AppState {
     pub(crate) fn opencode_ime_note_preedit(&mut self, now: Instant, preedit: Option<Preedit>) -> bool {
         let is_some = preedit.is_some();
         if is_some {
-            self.opencode_ime_drop_commit_until = None;
-            self.opencode_ime_clear_on_draw = false;
+            self.opencode_ime_drop_next_commit = false;
         }
         if let Some(id) = self.active_opencode_ime_tab() {
+            self.other_ime_composing = false;
             self.opencode_ime_owner = Some(id);
             self.opencode_ime_composing = is_some.then_some(id);
             let Some(out) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut().map(|p| p.preedit(preedit)))
@@ -588,14 +610,24 @@ impl AppState {
             return true;
         }
         if let Some(prev) = self.opencode_ime_composing {
-            self.opencode_ime_leave(Some(prev), now);
+            self.opencode_ime_leave(Some(prev));
+            if is_some {
+                // A non-OpenCode tab has started its own composition: never arm dropping its commit.
+                self.opencode_ime_cancel_had_composition = false;
+                self.opencode_ime_drop_next_commit = false;
+                self.other_ime_composing = true;
+                return false;
+            }
             return true;
         }
+        self.other_ime_composing = is_some;
         false
     }
 
     /// Handles `Event::ImeDisabled` by clearing preedit on any composing OpenCode chat tab.
     pub(crate) fn opencode_ime_note_disabled(&mut self, now: Instant) -> bool {
+        self.opencode_ime_drop_next_commit = false;
+        self.other_ime_composing = false;
         let mut handled = false;
         if let Some(prev) = self.opencode_ime_composing.take()
             && let Some(pane) = self.tabs.get_mut(prev).and_then(|t| t.opencode_chat.as_mut())
@@ -611,47 +643,52 @@ impl AppState {
         handled
     }
 
-    /// True if an incoming `Event::Text` commit came from a cancelled OpenCode IME composition and
-    /// must be dropped before reaching another tab or field.
-    pub(crate) fn opencode_ime_should_drop_commit(&mut self, now: Instant) -> bool {
+    /// True if an incoming `Event::Text` commit belongs to a cancelled or no-longer-active
+    /// OpenCode IME composition and must be dropped before reaching another tab or field.
+    /// Never uses a time window, and never drops in a tab whose own composition is active.
+    pub(crate) fn opencode_ime_should_drop_commit(&mut self) -> bool {
         let current = self.active_opencode_ime_tab();
         if let Some(comp_id) = self.opencode_ime_composing {
             if current != Some(comp_id) {
-                self.opencode_ime_leave(Some(comp_id), now);
-            } else if let Some(pane) = self.tabs.get_mut(comp_id).and_then(|t| t.opencode_chat.as_mut())
+                self.opencode_ime_leave(Some(comp_id));
+                self.opencode_ime_cancel_had_composition = false;
+                self.opencode_ime_drop_next_commit = false;
+                if current.is_none() && self.other_ime_composing {
+                    self.other_ime_composing = false;
+                    return false;
+                }
+                return true;
+            }
+            if let Some(pane) = self.tabs.get_mut(comp_id).and_then(|t| t.opencode_chat.as_mut())
                 && pane.take_ime_cancel()
             {
                 self.opencode_ime_cancel_needed = true;
-                self.opencode_ime_drop_commit_until = Some(now + IME_CANCEL_GRACE);
-                self.opencode_ime_clear_on_draw = false;
+                self.opencode_ime_cancel_had_composition = false;
+                self.opencode_ime_drop_next_commit = false;
                 self.opencode_ime_composing = None;
-            }
-        }
-        if let Some(until) = self.opencode_ime_drop_commit_until.take() {
-            self.opencode_ime_clear_on_draw = false;
-            if now <= until {
                 return true;
             }
+            // Active OpenCode tab owns this composition: accept commit.
+            self.opencode_ime_drop_next_commit = false;
+            self.opencode_ime_composing = None;
+            return false;
         }
-        self.opencode_ime_composing = None;
-        false
-    }
-
-    /// Clears any leftover drop-commit window on the next frame after a synchronous cancel succeeded.
-    pub(crate) fn opencode_ime_after_draw(&mut self) {
-        if std::mem::take(&mut self.opencode_ime_clear_on_draw) {
-            self.opencode_ime_drop_commit_until = None;
+        if current.is_none() && self.other_ime_composing {
+            // Active non-OpenCode tab owns its own composition: never drop its commit.
+            self.other_ime_composing = false;
+            self.opencode_ime_drop_next_commit = false;
+            return false;
         }
+        std::mem::take(&mut self.opencode_ime_drop_next_commit)
     }
 
     /// Synchronizes IME focus transitions out of OpenCode editors (tab switch, overlay, or internal
     /// field switch) and asks the host to cancel any native composition before focus moves on.
     pub(crate) fn sync_opencode_ime_transition(&mut self, cx: &mut Cx<'_, Msg>) {
-        let now = cx.now();
         let current = self.active_opencode_ime_tab();
         if self.opencode_ime_owner != current {
             if let Some(prev) = self.opencode_ime_owner {
-                self.opencode_ime_leave(Some(prev), now);
+                self.opencode_ime_leave(Some(prev));
             }
             self.opencode_ime_owner = current;
         }
@@ -660,21 +697,25 @@ impl AppState {
             && pane.take_ime_cancel()
         {
             self.opencode_ime_cancel_needed = true;
-            self.opencode_ime_drop_commit_until = Some(now + IME_CANCEL_GRACE);
-            self.opencode_ime_clear_on_draw = false;
+            self.opencode_ime_cancel_had_composition = true;
             self.opencode_ime_composing = None;
         }
         if std::mem::take(&mut self.opencode_ime_cancel_needed) {
             let cancelled = cx.cancel_ime_composition();
-            if cancelled {
-                if self.opencode_ime_drop_commit_until.is_some() {
-                    self.opencode_ime_clear_on_draw = true;
-                }
-            } else if self.opencode_ime_drop_commit_until.is_some() {
-                // On platforms where `cancel_ime_composition` is unsupported, detaching IME until
-                // the next frame discards the in-flight composition.
+            #[cfg(not(target_os = "windows"))]
+            let confirmed = if cancelled {
+                true
+            } else if self.opencode_ime_cancel_had_composition {
+                // On platforms where `cancel_ime_composition` is unsupported, detaching IME
+                // discards the in-flight composition.
                 cx.set_ime_focus(None);
-            }
+                true
+            } else {
+                false
+            };
+            #[cfg(target_os = "windows")]
+            let confirmed = cancelled;
+            self.opencode_ime_finish_cancel(confirmed);
         }
     }
 
@@ -851,13 +892,10 @@ impl AppState {
 
     pub(crate) fn finish_opencode_input(&mut self, tab_id: u64, now: Instant, out: InputOutcome) {
         if out.checkpoint_send {
-            // Persist the staged message id + text (and planned_session) to disk BEFORE dispatching
-            // `Command::Send`, so a crash or quit right after send never loses the prompt or session.
-            self.checkpoint_input(now);
-            if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
-                let _ = pane.dispatch_staged_send();
-            }
-            self.autosave_soon(now);
+            // Persist the staged Send / TakeBack record to disk BEFORE dispatching it over the
+            // port. If another save is already in progress, this queues dispatch behind that
+            // write's completion plus the subsequent checkpoint write.
+            self.checkpoint_opencode(tab_id, now);
         } else if out.save {
             self.autosave_soon(now);
         }

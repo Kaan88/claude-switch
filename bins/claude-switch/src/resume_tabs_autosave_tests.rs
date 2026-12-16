@@ -2918,3 +2918,286 @@ fn update_restart_with_no_rows_clears_the_marker_and_an_old_marker_holds_nothing
     assert!(!restart::pending(&file, then + restart::PENDING));
     assert!(!file.with_file_name("terminal-tabs.restart").exists());
 }
+
+#[test]
+fn opencode_send_waits_for_in_flight_write_and_checkpoint_moves_draft_to_unsent_atomically() {
+    use crate::opencode_chat::types::{Attach, Command, LinkState, Port, Status, Update};
+    use crate::view::opencode::OpenCodePane;
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::{KeyName, Mods};
+    use std::sync::{Arc, Mutex};
+
+    struct ThreadedGuard;
+    impl Drop for ThreadedGuard {
+        fn drop(&mut self) {
+            save_queue::set_threaded(false);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingPort {
+        cmds: Arc<Mutex<Vec<Command>>>,
+        updates: Arc<Mutex<Vec<Update>>>,
+    }
+    impl Port for RecordingPort {
+        fn send(&self, command: Command) -> bool {
+            self.cmds.lock().unwrap().push(command);
+            true
+        }
+        fn drain(&self) -> Vec<Update> {
+            std::mem::take(&mut *self.updates.lock().unwrap())
+        }
+    }
+
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-oc-send-checkpoint-order");
+    app.win_file.restore_tabs = RestoreTabs::Ask;
+    let folder = file.parent().unwrap().to_path_buf();
+
+    let port = RecordingPort::default();
+    port.updates.lock().unwrap().push(Update::Status(Box::new(Status {
+        link: LinkState::Ready { version: "2.5.1".into() },
+        loaded: true,
+        ..Status::default()
+    })));
+    let port_for_factory = port.clone();
+    app.opencode_pane_factory = Some(Box::new(move |attach, draft, _wake| {
+        Box::new(OpenCodePane::with_attach(Box::new(port_for_factory.clone()), attach, draft.unwrap_or_default()))
+    }));
+    let tab_id = app.open_opencode_chat_tab(Attach { folder, ..Attach::default() }, Some("ship it".into())).unwrap();
+    app.opencode_pane_factory = None;
+
+    // Put the save queue in real background-thread mode and block the writer thread with an
+    // earlier in-flight autosave write (holding the draft before Send).
+    save_queue::set_threaded(true);
+    let _guard = ThreadedGuard;
+    let gate = Arc::new(Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let blocker = {
+        let gate = Arc::clone(&gate);
+        save_queue::submit(|| {}, move || drop(gate.lock()))
+    };
+    let now = Instant::now();
+    app.checkpoint_input(now);
+    assert!(app.autosave.writing.is_some(), "first write is queued behind the blocked writer thread");
+
+    // User presses Enter to send "ship it" while the earlier write is still in progress!
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    let out = app.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap().key(now, &enter);
+    assert!(out.checkpoint_send);
+    app.finish_opencode_input(tab_id, now, out);
+
+    // 1. Finding 1: Command::Send MUST NOT dispatch while the earlier write or checkpoint is pending.
+    assert!(port.cmds.lock().unwrap().is_empty(), "Send must wait until its checkpoint write completes");
+    // 2. Regression A: text already moved atomically from draft to staged unsent (never both!).
+    {
+        let pane = app.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap();
+        assert_eq!(pane.draft(), None, "draft must be cleared once staged into unsent");
+        assert_eq!(pane.attach().unsent.len(), 1);
+        assert_eq!(pane.attach().unsent[0].text, "ship it");
+    }
+
+    // Release the blocker so write #1 (the pre-send draft save) finishes, then collect it.
+    // Note: `ticket.poll()` consumes the channel message, so wait via `save_queue::flush()` /
+    // `autosave_collect` directly without calling `ticket.poll()` externally.
+    drop(held);
+    let _ = blocker.wait();
+    // Wait until write #1 completes and collect it; collecting write #1 starts write #2 (the
+    // staged Send checkpoint) on the writer thread without dispatching Send yet!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut started_write_2 = false;
+    while Instant::now() < deadline {
+        // Hold write #2 behind a second gate before write #1's collect submits it? Even simpler:
+        // write #1 has writing_opencode_gen == 0, so the moment collect finishes write #1, it
+        // immediately submits write #2 (with writing_opencode_gen == 1) and does NOT dispatch yet.
+        let before_gen = app.autosave.writing_opencode_gen;
+        let _ = app.autosave_collect(now);
+        if before_gen == 0 && app.autosave.writing_opencode_gen > 0 {
+            started_write_2 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started_write_2, "collecting write #1 must enqueue write #2 for the staged Send");
+    assert!(
+        port.cmds.lock().unwrap().is_empty(),
+        "completing an earlier write must NOT dispatch Send before write #2 completes"
+    );
+
+    // Wait for write #2 to finish on disk and collect it.
+    let mut collected_write_2 = false;
+    while Instant::now() < deadline {
+        if app.autosave_collect(now) && app.autosave.writing.is_none() {
+            collected_write_2 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(collected_write_2, "collecting completed Send checkpoint dispatches and triggers redraw");
+
+    // 3. Disk file MUST hold the staged unsent record + plannedSessionID and NO duplicate draft!
+    let disk_raw: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(disk_raw.len(), 1);
+    assert!(disk_raw[0].get("draft").is_none(), "checkpoint must not write both draft and unsent: {:?}", disk_raw[0]);
+    assert!(disk_raw[0]["plannedSessionID"].as_str().is_some_and(|s| s.starts_with("ses_")));
+    let disk_unsent = disk_raw[0]["unsent"].as_array().expect("unsent persisted on disk");
+    assert_eq!(disk_unsent.len(), 1);
+    let disk_id = disk_unsent[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(disk_unsent[0]["text"], "ship it");
+
+    // 4. ONLY AFTER write #2 completed on disk did Command::Send dispatch with that exact ID!
+    assert_eq!(*port.cmds.lock().unwrap(), vec![Command::Send { id: disk_id, text: "ship it".into() }]);
+}
+
+#[test]
+fn opencode_take_back_on_queued_persists_cancelling_intent_before_dispatch() {
+    use crate::opencode_chat::types::{Attach, Command, LinkState, Outgoing, Port, SendState, Status, Unsent, Update};
+    use crate::view::opencode::OpenCodePane;
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::{Gfx, Painter};
+    use mdshared_ui::host::Button;
+    use mdshared_ui::keys::Mods;
+    use std::sync::{Arc, Mutex};
+
+    struct ThreadedGuard;
+    impl Drop for ThreadedGuard {
+        fn drop(&mut self) {
+            save_queue::set_threaded(false);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingPort {
+        cmds: Arc<Mutex<Vec<Command>>>,
+        updates: Arc<Mutex<Vec<Update>>>,
+    }
+    impl Port for RecordingPort {
+        fn send(&self, command: Command) -> bool {
+            self.cmds.lock().unwrap().push(command);
+            true
+        }
+        fn drain(&self) -> Vec<Update> {
+            std::mem::take(&mut *self.updates.lock().unwrap())
+        }
+    }
+
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-oc-takeback-checkpoint");
+    app.win_file.restore_tabs = RestoreTabs::Ask;
+    let folder = file.parent().unwrap().to_path_buf();
+
+    let port = RecordingPort::default();
+    let queued_status = Status {
+        link: LinkState::Ready { version: "2.5.1".into() },
+        session: Some("ses_q1".into()),
+        loaded: true,
+        outgoing: vec![Outgoing { id: "msg_q1".into(), text: "queued follow-up".into(), state: SendState::Queued }],
+        ..Status::default()
+    };
+    port.updates.lock().unwrap().push(Update::Status(Box::new(queued_status.clone())));
+    let port_for_factory = port.clone();
+    app.opencode_pane_factory = Some(Box::new(move |attach, draft, _wake| {
+        Box::new(OpenCodePane::with_attach(Box::new(port_for_factory.clone()), attach, draft.unwrap_or_default()))
+    }));
+    let tab_id = app
+        .open_opencode_chat_tab(Attach { folder, session: Some("ses_q1".into()), ..Attach::default() }, None)
+        .unwrap();
+    app.opencode_pane_factory = None;
+
+    // Baseline save before Take Back: plain Queued message is NOT in unsent yet.
+    let now = Instant::now();
+    app.checkpoint_input(now);
+    let before_raw: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(before_raw[0].get("unsent").is_none(), "plain Queued prompt is omitted before Take Back");
+
+    // Paint the pane so the "Take back" button has a hit rect, then locate it.
+    let btn = {
+        let mut bmp = Bitmap::new(900, 640);
+        let mut gfx = Gfx::new();
+        let pal = *app.pal();
+        let scheme = app.term_colours.0;
+        let reading = crate::view::Reading::from_key(&app.win_file.chat_reading);
+        let pane = app.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
+        let ctx = crate::opencode_chat_tab::DrawCtx {
+            now,
+            mouse: (0.0, 0.0),
+            focused: true,
+            motion: false,
+            blink: None,
+            diff: crate::view::look::Diff::from_ansi(&scheme.ansi),
+            scheme,
+            reading,
+            high_contrast: false,
+        };
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.draw(&mut p, &pal, mdshared_ui::gfx::Rect::new(0.0, 0.0, 900.0, 640.0), ctx);
+        // Find the Take Back button by scanning top-down across the outgoing band (above the composer).
+        let mut found = None;
+        'scan: for y in (360..540).step_by(4) {
+            for x in (600..890).step_by(6) {
+                if pane.cursor(x as f32, y as f32) == mdshared_ui::cursor::Cursor::Hand {
+                    found = Some((x as f32, y as f32));
+                    break 'scan;
+                }
+            }
+        }
+        found
+    };
+    let (bx, by) = btn.expect("Take back button hit target");
+
+    // Block the background writer thread so checkpoint write cannot finish immediately.
+    save_queue::set_threaded(true);
+    let _guard = ThreadedGuard;
+    let gate = Arc::new(Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let blocker = {
+        let gate = Arc::clone(&gate);
+        save_queue::submit(|| {}, move || drop(gate.lock()))
+    };
+
+    // Click "Take back" on the Queued prompt!
+    {
+        let pane = app.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
+        let _ = pane.pointer_press(now, bx, by, Button::Left, 1, Mods::default());
+        let out = pane.pointer_release(now, bx, by, Button::Left, Mods::default());
+        assert!(out.checkpoint_send, "Take Back on Queued must require checkpoint before DELETE");
+        app.finish_opencode_input(tab_id, now, out);
+    }
+
+    // 1. Command::TakeBack (which fires DELETE) MUST NOT be dispatched before disk write completes!
+    assert!(port.cmds.lock().unwrap().is_empty(), "TakeBack must wait for checkpoint write to complete");
+    assert_eq!(
+        app.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent,
+        vec![Unsent { id: "msg_q1".into(), text: "queued follow-up".into(), cancelling: true }]
+    );
+
+    // Release the writer thread and collect the completed checkpoint write.
+    drop(held);
+    let _ = blocker.wait();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut collected = false;
+    while Instant::now() < deadline {
+        if app.autosave_collect(now) && app.autosave.writing.is_none() {
+            collected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(collected, "completed Take Back checkpoint write must dispatch TakeBack");
+
+    // 2. Disk file now holds the queued prompt WITH cancelling: true BEFORE TakeBack ran!
+    let after_raw: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(after_raw[0]["unsent"][0]["id"], "msg_q1");
+    assert_eq!(after_raw[0]["unsent"][0]["text"], "queued follow-up");
+    assert_eq!(after_raw[0]["unsent"][0]["cancelling"], true);
+
+    // 3. NOW Command::TakeBack("msg_q1") has been dispatched!
+    assert_eq!(*port.cmds.lock().unwrap(), vec![Command::TakeBack("msg_q1".into())]);
+
+    // 4. A stale Status (still showing Queued without acknowledged_take_backs) keeps cancelling=true!
+    port.updates.lock().unwrap().push(Update::Status(Box::new(queued_status)));
+    let _ = app.drain_opencode_chats(now);
+    assert_eq!(
+        app.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent,
+        vec![Unsent { id: "msg_q1".into(), text: "queued follow-up".into(), cancelling: true }],
+        "stale Queued status must not drop staged Take Back intent before ack"
+    );
+}

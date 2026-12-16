@@ -65,12 +65,13 @@ fn is_bidi_or_line_format(ch: char) -> bool {
     )
 }
 
-/// Escapes control and directional formatting characters visibly so hidden escapes or bidi
-/// overrides cannot disguise permission resources or save patterns.
+/// Escapes backslashes, control characters, and directional formatting characters visibly so
+/// hidden escapes, literal `\n`, or bidi overrides cannot disguise permission resources or patterns.
 pub(super) fn escape_visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
+            '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),

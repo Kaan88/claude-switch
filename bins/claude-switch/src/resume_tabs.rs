@@ -66,26 +66,37 @@ struct OpenCodeChatRow {
 /// Preserve OpenCode unsent messages in full without clipping text or dropping entries beyond a
 /// count cap (limits are enforced before accepting new text or sends in the composer).
 fn clean_oc_unsent(items: &[crate::opencode_chat::types::Unsent]) -> Vec<crate::opencode_chat::types::Unsent> {
-    let mut seen = HashSet::new();
-    items
-        .iter()
-        .filter(|u| crate::opencode_chat_tab::valid_id(&u.id) && !u.text.is_empty() && seen.insert(u.id.as_str()))
-        .cloned()
-        .collect()
+    let mut out: Vec<crate::opencode_chat::types::Unsent> = Vec::new();
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    for u in items {
+        if !crate::opencode_chat_tab::valid_id(&u.id) || u.text.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = by_id.get(u.id.as_str()) {
+            out[idx].cancelling |= u.cancelling;
+        } else {
+            by_id.insert(u.id.as_str(), out.len());
+            out.push(u.clone());
+        }
+    }
+    out
 }
 
 fn decode_oc_unsent(v: &Value) -> Vec<crate::opencode_chat::types::Unsent> {
-    let mut seen = HashSet::new();
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let id = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s))?;
-            let text = item["text"].as_str().filter(|s| !s.is_empty())?;
-            seen.insert(id.to_owned())
-                .then(|| crate::opencode_chat::types::Unsent { id: id.to_owned(), text: text.to_owned() })
-        })
-        .collect()
+    let mut out: Vec<crate::opencode_chat::types::Unsent> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for item in v.as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
+        let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let cancelling = item["cancelling"].as_bool() == Some(true);
+        if let Some(&idx) = by_id.get(id) {
+            out[idx].cancelling |= cancelling;
+        } else {
+            by_id.insert(id.to_owned(), out.len());
+            out.push(crate::opencode_chat::types::Unsent { id: id.to_owned(), text: text.to_owned(), cancelling });
+        }
+    }
+    out
 }
 
 fn merge_opencode_chat(kept: &mut OpenCodeChatRow, extra: OpenCodeChatRow) {
@@ -106,8 +117,12 @@ fn merge_opencode_chat(kept: &mut OpenCodeChatRow, extra: OpenCodeChatRow) {
         }
     }
     for u in extra.unsent {
-        if crate::opencode_chat_tab::valid_id(&u.id) && !u.text.is_empty() && !kept.unsent.iter().any(|k| k.id == u.id)
-        {
+        if !crate::opencode_chat_tab::valid_id(&u.id) || u.text.is_empty() {
+            continue;
+        }
+        if let Some(existing) = kept.unsent.iter_mut().find(|k| k.id == u.id) {
+            existing.cancelling |= u.cancelling;
+        } else {
             kept.unsent.push(u);
         }
     }
@@ -655,7 +670,16 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                     let unsent = clean_oc_unsent(&oc.unsent);
                     if !unsent.is_empty() {
                         obj["unsent"] = Value::Array(
-                            unsent.into_iter().map(|u| json!({"id": u.id, "text": u.text})).collect(),
+                            unsent
+                                .into_iter()
+                                .map(|u| {
+                                    let mut item = json!({"id": u.id, "text": u.text});
+                                    if u.cancelling {
+                                        item["cancelling"] = json!(true);
+                                    }
+                                    item
+                                })
+                                .collect(),
                         );
                     }
                     obj
@@ -1635,12 +1659,15 @@ impl AppState {
             && !self.updates_hold_start()
         {
             // Companion OpenCode terminals are offered rather than auto-launched at startup so
-            // Switch never starts `opencode --session` without a click.
+            // Switch never starts `opencode --session` without a click. Under RestoreTabs::Never
+            // after an update restart, keep them as UPDATE_RETRY so autosave preserves the offer.
+            let offered =
+                if self.win_file.restore_tabs == RestoreTabs::Never { offer::UPDATE_RETRY } else { offer::MANUAL };
             let mut auto = VecDeque::new();
             let mut deferred_any = false;
             while let Some(mut row) = self.restore.pending.pop_front() {
                 if row.opencode_companion.is_some() {
-                    row.offered = offer::MANUAL;
+                    row.offered = offered;
                     self.restore.deferred.push_back(row);
                     deferred_any = true;
                 } else {
@@ -1650,7 +1677,18 @@ impl AppState {
             self.restore.pending = auto;
             if self.restore.pending.is_empty() {
                 if deferred_any {
+                    // Persist the deferred offer tag before clearing the update-restart marker so
+                    // a crash before the next autosave does not drop the UPDATE_RETRY row.
+                    if let Some(file) = path(&self.source) {
+                        let own = if self.win_file.restore_tabs == RestoreTabs::Never {
+                            self.update_retry_rows()
+                        } else {
+                            self.rows_to_save(rows(&self.tabs, true))
+                        };
+                        let _ = self.commit_tab_rows(&file, own);
+                    }
                     self.restore.after_update = false;
+                    self.restart_restored();
                     self.autosave_soon(now);
                 }
                 return false;
@@ -1658,8 +1696,6 @@ impl AppState {
             // A crash inside a launch must not launch the same batch at every startup.
             // Commit a manual-only copy first; if that fails, leave the offer manual.
             if let Some(file) = path(&self.source) {
-                let offered =
-                    if self.win_file.restore_tabs == RestoreTabs::Never { offer::UPDATE_RETRY } else { offer::MANUAL };
                 for row in &mut self.restore.pending {
                     row.offered = offered;
                 }
@@ -3177,8 +3213,7 @@ mod tests {
         // Save a chat tab with session id, project, draft, and unsent messages (including >1 MiB and >32):
         // Finding 2: saving and decoding must preserve existing oversized rows and text in full.
         let one_mib = 1024 * 1024;
-        let mut unsent: Vec<Unsent> =
-            (0..40).map(|i| Unsent { id: format!("msg_{i}"), text: format!("body {i}") }).collect();
+        let mut unsent: Vec<Unsent> = (0..40).map(|i| Unsent::new(format!("msg_{i}"), format!("body {i}"))).collect();
         unsent[0].text = "é".repeat(one_mib / 2 + 100);
         let long_unsent_len = unsent[0].text.len();
         let long_draft = "a".repeat(one_mib + 500);
@@ -3250,7 +3285,7 @@ mod tests {
                     session: Some("ses_Alpha".into()),
                     planned_session: None,
                     project: Some("proj_A".into()),
-                    unsent: vec![Unsent { id: "msg_1".into(), text: "survive restart".into() }],
+                    unsent: vec![Unsent::new("msg_1", "survive restart")],
                 },
                 Some("draft one".into()),
             )
@@ -3289,7 +3324,7 @@ mod tests {
         let pane_first = restored_first.opencode_chat.as_ref().unwrap();
         assert_eq!(pane_first.attach().session.as_deref(), Some("ses_Alpha"));
         assert_eq!(pane_first.attach().project.as_deref(), Some("proj_A"));
-        assert_eq!(pane_first.attach().unsent, [Unsent { id: "msg_1".into(), text: "survive restart".into() }]);
+        assert_eq!(pane_first.attach().unsent, [Unsent::new("msg_1", "survive restart")]);
         assert_eq!(pane_first.draft().as_deref(), Some("draft one"));
         assert_eq!(app.tabs.list[1].opencode_chat.as_ref().unwrap().attach().session.as_deref(), Some("ses_alpha"));
         assert_eq!(app.tabs.active, Some(restored_first.id));
@@ -3371,13 +3406,7 @@ mod tests {
         let oc = decoded[0].opencode_chat.as_ref().unwrap();
         assert_eq!(oc.project.as_deref(), Some("proj_dup"));
         assert_eq!(oc.draft.as_deref(), Some("first draft\n\nsecond draft"));
-        assert_eq!(
-            oc.unsent,
-            [
-                Unsent { id: "m1".into(), text: "unsent one".into() },
-                Unsent { id: "m2".into(), text: "unsent two".into() },
-            ]
-        );
+        assert_eq!(oc.unsent, [Unsent::new("m1", "unsent one"), Unsent::new("m2", "unsent two")]);
 
         // 2. union merges a second row's differing draft and unsent messages into the kept row.
         let kept = Entry::opencode_chat(
@@ -3388,7 +3417,7 @@ mod tests {
                 planned_session: None,
                 project: None,
                 draft: Some("open draft".into()),
-                unsent: vec![Unsent { id: "u1".into(), text: "first unsent".into() }],
+                unsent: vec![Unsent::new("u1", "first unsent")],
             },
             0,
         );
@@ -3400,10 +3429,7 @@ mod tests {
                 planned_session: None,
                 project: Some("proj_u".into()),
                 draft: Some("other window draft".into()),
-                unsent: vec![
-                    Unsent { id: "u1".into(), text: "first unsent".into() },
-                    Unsent { id: "u2".into(), text: "second unsent".into() },
-                ],
+                unsent: vec![Unsent::new("u1", "first unsent"), Unsent::new("u2", "second unsent")],
             },
             0,
         );
@@ -3412,13 +3438,7 @@ mod tests {
         let oc_u = merged[0].opencode_chat.as_ref().unwrap();
         assert_eq!(oc_u.project.as_deref(), Some("proj_u"));
         assert_eq!(oc_u.draft.as_deref(), Some("open draft\n\nother window draft"));
-        assert_eq!(
-            oc_u.unsent,
-            [
-                Unsent { id: "u1".into(), text: "first unsent".into() },
-                Unsent { id: "u2".into(), text: "second unsent".into() },
-            ]
-        );
+        assert_eq!(oc_u.unsent, [Unsent::new("u1", "first unsent"), Unsent::new("u2", "second unsent")]);
 
         // 3. restore_opencode on an already-open session merges draft and unsent into the open tab.
         let tab_id = app
@@ -3428,7 +3448,7 @@ mod tests {
                     session: Some("ses_open".into()),
                     planned_session: None,
                     project: None,
-                    unsent: vec![Unsent { id: "k1".into(), text: "already here".into() }],
+                    unsent: vec![Unsent::new("k1", "already here")],
                 },
                 Some("live draft".into()),
             )
@@ -3441,10 +3461,7 @@ mod tests {
                 planned_session: None,
                 project: None,
                 draft: Some("restored draft".into()),
-                unsent: vec![
-                    Unsent { id: "k1".into(), text: "already here".into() },
-                    Unsent { id: "k2".into(), text: "from disk".into() },
-                ],
+                unsent: vec![Unsent::new("k1", "already here"), Unsent::new("k2", "from disk")],
             },
             0,
         );
@@ -3452,13 +3469,7 @@ mod tests {
         assert_eq!(app.tabs.list.len(), 1, "still only one tab for ses_open");
         let pane = app.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap();
         assert_eq!(pane.draft().as_deref(), Some("live draft\n\nrestored draft"));
-        assert_eq!(
-            pane.attach().unsent,
-            [
-                Unsent { id: "k1".into(), text: "already here".into() },
-                Unsent { id: "k2".into(), text: "from disk".into() },
-            ]
-        );
+        assert_eq!(pane.attach().unsent, [Unsent::new("k1", "already here"), Unsent::new("k2", "from disk")]);
     }
 
     #[test]
@@ -3468,10 +3479,8 @@ mod tests {
         let folder = std::env::temp_dir().join("cs-oc-merge-full");
         let part_a = "x".repeat(700 * 1024);
         let part_b = "y".repeat(700 * 1024);
-        let unsent_a: Vec<Unsent> =
-            (0..20).map(|i| Unsent { id: format!("a_{i}"), text: format!("msg a {i}") }).collect();
-        let unsent_b: Vec<Unsent> =
-            (0..20).map(|i| Unsent { id: format!("b_{i}"), text: format!("msg b {i}") }).collect();
+        let unsent_a: Vec<Unsent> = (0..20).map(|i| Unsent::new(format!("a_{i}"), format!("msg a {i}"))).collect();
+        let unsent_b: Vec<Unsent> = (0..20).map(|i| Unsent::new(format!("b_{i}"), format!("msg b {i}"))).collect();
 
         let kept = Entry::opencode_chat(
             folder.clone(),
@@ -3634,11 +3643,66 @@ mod tests {
         let oc = saved[0].opencode_chat.as_ref().unwrap();
         assert_eq!(oc.session, None);
         assert_eq!(oc.planned_session.as_deref(), Some("ses_planned_42"));
-        assert_eq!(oc.unsent, vec![Unsent { id: "msg_c1".into(), text: "cancel in flight".into() }]);
+        assert_eq!(oc.unsent, vec![Unsent { id: "msg_c1".into(), text: "cancel in flight".into(), cancelling: true }]);
 
         let json_text = encode(saved.clone());
         let raw: Vec<Value> = serde_json::from_str(&json_text).unwrap();
         assert_eq!(raw[0]["plannedSessionID"], "ses_planned_42");
+        assert_eq!(raw[0]["unsent"][0]["cancelling"], true);
         assert_eq!(decode(&json_text), saved);
+    }
+
+    #[test]
+    fn companion_row_after_update_restart_with_restore_never_stays_update_retry_and_clears_restart_marker() {
+        let scratch = crate::testing::Scratch::new("cs-companion-update-never");
+        let root = scratch.to_path_buf();
+        let disk = Source::Real(claude_switch_core::Roots { home: root.clone(), appdata: root.clone() });
+        let file = path(&disk).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let companion = Entry { opencode_companion: Some("ses_upd_comp".into()), ..Entry::opencode(root, true) };
+        let initial_text = encode([companion]);
+        std::fs::write(&file, &initial_text).unwrap();
+        restart::write(&file, std::time::SystemTime::now()).unwrap();
+        assert!(restart::pending(&file, std::time::SystemTime::now()));
+
+        // Simulate restarted process after a Switch update with RestoreTabs::Never.
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.source = disk.clone();
+        app.win_file.restore_tabs = RestoreTabs::Never;
+        app.restore.after_update = true;
+        app.restore.restarted = true;
+        app.apply_scan(crate::demo::scan(&app.config));
+        app.load_tab_restore();
+        assert_eq!(app.restore.pending.len(), 1);
+
+        // restore_tabs_if_always must NOT launch the companion, must defer it as UPDATE_RETRY
+        // (not MANUAL), must clear after_update + restarted, and must delete terminal-tabs.restart.
+        let now = Instant::now();
+        assert!(!app.restore_tabs_if_always(now), "companion must be offered, never auto-launched");
+        assert!(app.tabs.list.is_empty());
+        assert!(!app.restore.after_update, "update restore finished when no tabs auto-open");
+        assert!(!app.restore.restarted, "restart bookkeeping completed");
+        assert!(
+            !file.with_file_name("terminal-tabs.restart").exists(),
+            "terminal-tabs.restart marker must be cleared immediately"
+        );
+        assert_eq!(app.restore.deferred.len(), 1);
+        assert_eq!(app.restore.deferred[0].offered, offer::UPDATE_RETRY, "kept as UPDATE_RETRY under Never");
+
+        // Subsequent autosave under RestoreTabs::Never must preserve the UPDATE_RETRY companion row!
+        app.checkpoint_input(now);
+        let on_disk = decode(&std::fs::read_to_string(&file).unwrap());
+        assert_eq!(on_disk.len(), 1, "autosave under Never must not wipe the deferred UPDATE_RETRY companion");
+        assert_eq!(on_disk[0].opencode_companion.as_deref(), Some("ses_upd_comp"));
+        assert_eq!(on_disk[0].offered, offer::UPDATE_RETRY);
+
+        // Next ordinary startup under RestoreTabs::Never still loads the companion as a manual offer.
+        let mut next = AppState::new(Source::Demo, None, Default::default());
+        next.source = disk;
+        next.win_file.restore_tabs = RestoreTabs::Never;
+        next.load_tab_restore();
+        assert_eq!(next.restore.retry_count(), 1, "companion offer survives next restart under Never");
+        assert_eq!(next.restore.deferred[0].opencode_companion.as_deref(), Some("ses_upd_comp"));
     }
 }

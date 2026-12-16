@@ -558,7 +558,7 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
         session: Some("ses_saved".into()),
         planned_session: None,
         project: Some("proj_1".into()),
-        unsent: vec![Unsent { id: "msg_unsent_1".into(), text: "Did this reach OpenCode?".into() }],
+        unsent: vec![Unsent::new("msg_unsent_1", "Did this reach OpenCode?")],
     };
     let tab_id = st.open_opencode_chat_tab(initial, Some("Unfinished draft".into())).unwrap();
     assert!(server.wait_for_sse_connections(1, Duration::from_secs(5)));
@@ -579,8 +579,8 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
         pane.merge_saved(
             Some("Second saved draft"),
             &[
-                Unsent { id: "msg_unsent_1".into(), text: "Did this reach OpenCode?".into() },
-                Unsent { id: "msg_unsent_2".into(), text: "Another unsent message".into() },
+                Unsent::new("msg_unsent_1", "Did this reach OpenCode?"),
+                Unsent::new("msg_unsent_2", "Another unsent message"),
             ],
         );
         assert_eq!(pane.draft().as_deref(), Some("Unfinished draft\n\nSecond saved draft"));

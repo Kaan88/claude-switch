@@ -50,6 +50,15 @@ pub struct Attach {
 pub struct Unsent {
     pub id: String,
     pub text: String,
+    /// True when the user asked to take back this prompt (cancel on the server or return to the
+    /// box) before cancellation or delivery was confirmed.
+    pub cancelling: bool,
+}
+
+impl Unsent {
+    pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { id: id.into(), text: text.into(), cancelling: false }
+    }
 }
 
 // ---- the window and a chat ----------------------------------------------------------------
@@ -227,6 +236,12 @@ pub struct Status {
     pub loaded: bool,
     /// One line for the user: what went wrong, or why something is off.
     pub notice: Option<String>,
+    /// Bounded recent prompt IDs acknowledged by the core for `Command::Send` / `Command::Adopt`
+    /// (retained across status coalescing and resync so the pane retires staged/adopted entries
+    /// strictly by ID).
+    pub acknowledged_ids: Vec<String>,
+    /// Bounded recent prompt IDs acknowledged by the core for `Command::TakeBack`.
+    pub acknowledged_take_backs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1138,7 +1138,7 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
                 session: None,
                 planned_session: Some(planned.clone()),
                 project: None,
-                unsent: vec![Unsent { id: msg_id.clone(), text: text.clone() }],
+                unsent: vec![Unsent::new(msg_id.clone(), text.clone())],
             },
         );
         win2.wait_until(TIMEOUT, "reattached after immediate drop", |w| {
@@ -1203,7 +1203,7 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
                 session: None,
                 planned_session: Some(planned.clone()),
                 project: None,
-                unsent: vec![Unsent { id: msg_id.clone(), text: text.clone() }],
+                unsent: vec![Unsent::new(msg_id.clone(), text.clone())],
             },
         );
         // Must attach to `planned` automatically and finish WITHOUT any Resend!

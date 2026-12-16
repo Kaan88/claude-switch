@@ -467,7 +467,7 @@ fn closing_chat_tab_asks_only_for_unsent_messages_never_a_running_turn() {
     assert!(st.tabs.get(running_id).is_none(), "tab closed immediately");
 
     // Unsent/uncertain message: asks first; Cancel keeps it, Close closes it.
-    let unsent = vec![Unsent { id: "msg_1".into(), text: "did this arrive?".into() }];
+    let unsent = vec![Unsent::new("msg_1", "did this arrive?")];
     let (unsent_id, _) = make_chat_tab(&mut st, folder.clone(), Some("ses_u"), None, false, unsent);
     st.ask_close_tab(unsent_id);
     match &st.dialog {
@@ -503,7 +503,7 @@ fn close_others_and_quit_follow_the_same_unsent_rule() {
     assert_eq!(st.tabs.list.len(), 1);
 
     // Another chat tab with an unsent message: both Close others and ask_quit confirm first.
-    let unsent = vec![Unsent { id: "msg_u1".into(), text: "pending send".into() }];
+    let unsent = vec![Unsent::new("msg_u1", "pending send")];
     let (other, _) = make_chat_tab(&mut st, folder, Some("ses_u"), None, false, unsent);
 
     st.tab_menu_chosen(Instant::now(), keep, 2); // CLOSE_OTHERS
@@ -634,60 +634,83 @@ fn ime_composition_in_opencode_chat_is_cancelled_on_tab_switch_and_overlay_never
     assert!(st.tabs.get(oc_id).unwrap().opencode_chat.as_ref().unwrap().has_preedit());
     assert_eq!(st.opencode_ime_composing, Some(oc_id));
 
-    // Switch to another tab before any commit arrives.
+    // Switch to another tab before any commit arrives; host confirms native cancel.
     st.show_tab(other_id);
     assert!(
         !st.tabs.get(oc_id).unwrap().opencode_chat.as_ref().unwrap().has_preedit(),
         "leaving the OpenCode tab clears its local preedit"
     );
     assert!(st.opencode_ime_cancel_needed, "leaving requests native IME cancellation");
+    st.opencode_ime_finish_cancel(true);
     assert!(
-        st.opencode_ime_should_drop_commit(Instant::now()),
-        "a late Event::Text commit from the cancelled OpenCode composition must be dropped"
+        st.opencode_ime_should_drop_commit(),
+        "a late Event::Text commit arriving before any other input after confirmed cancel is dropped"
     );
     // Subsequent normal commits after the dropped one are not swallowed.
-    assert!(!st.opencode_ime_should_drop_commit(Instant::now()));
+    assert!(!st.opencode_ime_should_drop_commit());
 
     // Staying in the same OpenCode tab allows normal commits through.
     st.show_tab(oc_id);
     st.opencode_ime_cancel_needed = false;
     assert!(st.opencode_ime_note_preedit(now, Preedit::new("かな".into(), Some((0, 6)))));
-    assert!(!st.opencode_ime_should_drop_commit(now), "commit in the same OpenCode tab is accepted");
+    assert!(!st.opencode_ime_should_drop_commit(), "commit in the same OpenCode tab is accepted");
 
     // Opening a modal dialog over a composing OpenCode tab also cancels and drops a late commit.
     assert!(st.opencode_ime_note_preedit(now, Preedit::new("かん".into(), Some((0, 6)))));
     st.dialog =
         Some(Dialog::Confirm { title: "Notice".into(), text: "Modal".into(), ok: "OK".into(), then: Pending::Quit });
-    assert!(st.opencode_ime_should_drop_commit(now), "commit must not land in a newly opened dialog");
+    assert!(st.opencode_ime_should_drop_commit(), "commit must not land in a newly opened dialog");
     assert!(
         !st.tabs.get(oc_id).unwrap().opencode_chat.as_ref().unwrap().has_preedit(),
         "local preedit cleared when dialog takes focus"
     );
     assert!(st.opencode_ime_cancel_needed);
 
-    // Item 6: if no stale commit arrives after switching away from OpenCode, ordinary text typed in
-    // the next (Claude) tab is NOT dropped once the short grace window elapses or after the next frame.
+    // Finding 11 (no time filter):
+    // 1. If native cancel was NOT confirmed (e.g. no active native HIMC), do NOT arm dropping commits.
     st.dialog = None;
     st.show_tab(oc_id);
-    let t_leave = Instant::now();
-    assert!(st.opencode_ime_note_preedit(t_leave, Preedit::new("に".into(), Some((0, 3)))));
+    assert!(st.opencode_ime_note_preedit(now, Preedit::new("に".into(), Some((0, 3)))));
     st.show_tab(other_id);
-    assert!(st.opencode_ime_drop_commit_until.is_some());
+    st.opencode_ime_finish_cancel(false);
     assert!(
-        !st.opencode_ime_should_drop_commit(t_leave + IME_CANCEL_GRACE + Duration::from_millis(50)),
-        "ordinary character typed after the grace window must not be dropped"
+        !st.opencode_ime_should_drop_commit(),
+        "unconfirmed cancel must not drop a valid direct commit in the next tab"
     );
 
-    // And if Windows cancel succeeded synchronously, the next frame clears the grace window immediately.
+    // 2. Any other input event after confirmed cancel immediately disarms the drop guard.
     st.show_tab(oc_id);
-    let t2 = Instant::now();
-    assert!(st.opencode_ime_note_preedit(t2, Preedit::new("は".into(), Some((0, 3)))));
+    assert!(st.opencode_ime_note_preedit(now, Preedit::new("は".into(), Some((0, 3)))));
     st.show_tab(other_id);
-    st.opencode_ime_clear_on_draw = true;
-    st.opencode_ime_after_draw();
+    st.opencode_ime_finish_cancel(true);
+    assert!(st.opencode_ime_drop_next_commit);
+    st.opencode_ime_disarm_drop();
     assert!(
-        !st.opencode_ime_should_drop_commit(t2),
-        "next frame after synchronous cancel clears the drop flag so the next character lands"
+        !st.opencode_ime_should_drop_commit(),
+        "once another input event arrives, subsequent direct commits in the next tab are accepted"
+    );
+
+    // 3. A non-OpenCode (Claude) tab whose own composition is active NEVER has its commit dropped.
+    let claude_id = st.tabs.open(
+        crate::tabs::NewTab {
+            label: "claude".into(),
+            color: [0; 3],
+            session: Some("claude-ses-1".into()),
+            account: Some("main".into()),
+        },
+        crate::term::Term::empty(st.grid),
+    );
+    st.show_tab(oc_id);
+    assert!(st.opencode_ime_note_preedit(now, Preedit::new("き".into(), Some((0, 3)))));
+    st.show_tab(claude_id);
+    st.opencode_ime_finish_cancel(true);
+    assert!(st.opencode_ime_drop_next_commit);
+    // Claude tab starts its own IME composition: Preedit(Some) marks other_ime_composing & disarms drop.
+    assert!(!st.opencode_ime_note_preedit(now, Preedit::new("あ".into(), Some((0, 3)))));
+    assert!(st.other_ime_composing);
+    assert!(
+        !st.opencode_ime_should_drop_commit(),
+        "commit belonging to Claude tab's own active composition must never be dropped"
     );
 }
 
@@ -738,6 +761,57 @@ fn hidden_opencode_chat_pane_does_not_report_deadline_and_catches_up_when_shown(
     let tab_c = st.open_opencode_chat_tab(Attach { folder, ..Default::default() }, None).unwrap();
     assert_eq!(log_c.borrow().ticks, 1, "showing a pane with an overdue deadline catches up immediately");
     assert!(st.tabs.get(tab_c).is_some());
+}
+
+#[test]
+fn finding_11_ime_commit_gating_has_no_time_filter_and_leaves_claude_untouched() {
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let now = Instant::now();
+
+    // 1. Claude tab alone (no OpenCode composition): commits are NEVER dropped.
+    let claude_id = st.tabs.open(
+        crate::tabs::NewTab {
+            label: "claude".into(),
+            color: [0; 3],
+            session: Some("claude-ses-1".into()),
+            account: Some("main".into()),
+        },
+        crate::term::Term::empty(st.grid),
+    );
+    st.show_tab(claude_id);
+    assert!(!st.opencode_ime_should_drop_commit(), "Claude tab never drops commits when OpenCode did not compose");
+
+    // 2. OpenCode tab leaves with an active composition + host confirms cancel -> drops ONLY the
+    //    immediately following flushed commit with NO time limit, even if no redraw happened yet.
+    let (oc_id, _) = make_chat_tab(&mut st, folder, Some("ses_ime_11"), None, false, vec![]);
+    st.show_tab(oc_id);
+    assert!(st.opencode_ime_note_preedit(now, Preedit::new("にほん".into(), Some((0, 9)))));
+    st.show_tab(claude_id);
+    st.opencode_ime_finish_cancel(true);
+    // Preedit(None) emitted alongside cancel does NOT disarm the drop guard.
+    assert!(!st.opencode_ime_note_preedit(now, None));
+    assert!(st.opencode_ime_should_drop_commit(), "immediate flushed commit before any other input is dropped");
+    // Only one commit is dropped; a direct commit afterwards lands cleanly in Claude.
+    assert!(!st.opencode_ime_should_drop_commit());
+
+    // 3. Any intervening input event (e.g. key/mouse release/ImeEnabled) disarms the drop guard
+    //    immediately so a direct IME commit in Claude right after is NEVER swallowed.
+    st.show_tab(oc_id);
+    assert!(st.opencode_ime_note_preedit(now, Preedit::new("かな".into(), Some((0, 6)))));
+    st.show_tab(claude_id);
+    st.opencode_ime_finish_cancel(true);
+    st.opencode_ime_disarm_drop();
+    assert!(!st.opencode_ime_should_drop_commit(), "direct commit in Claude after any input event lands cleanly");
+
+    // 4. Leaving an OpenCode tab that was NOT composing NEVER arms dropping commits in Claude.
+    st.show_tab(oc_id);
+    st.show_tab(claude_id);
+    st.opencode_ime_finish_cancel(true);
+    assert!(
+        !st.opencode_ime_should_drop_commit(),
+        "switching from a non-composing OpenCode tab must never drop Claude input"
+    );
 }
 
 #[path = "integration_tests.rs"]

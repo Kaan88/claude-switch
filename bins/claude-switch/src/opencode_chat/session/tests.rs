@@ -969,7 +969,7 @@ fn attach_unsent_starts_uncertain_checked_on_connect_never_auto_sent() {
         session: Some("ses_001".into()),
         planned_session: None,
         project: None,
-        unsent: vec![Unsent { id: "msg_saved_1".into(), text: "Saved before restart".into() }],
+        unsent: vec![Unsent::new("msg_saved_1", "Saved before restart")],
     };
     let mut h = Harness::new(attach);
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
@@ -2042,7 +2042,7 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
         session: None,
         planned_session: Some(planned.clone()),
         project: None,
-        unsent: vec![Unsent { id: "msg_first".into(), text: "First prompt".into() }],
+        unsent: vec![Unsent::new("msg_first", "First prompt")],
     });
     // Clicking Resend before probe answers must NOT create a session or send!
     h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
@@ -2086,7 +2086,7 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
         session: None,
         planned_session: Some(planned2.clone()),
         project: None,
-        unsent: vec![Unsent { id: "msg_retry".into(), text: "Did not make it".into() }],
+        unsent: vec![Unsent::new("msg_retry", "Did not make it")],
     });
     h3.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
     let (probe_t, _) =
@@ -2129,10 +2129,10 @@ fn finding_3_adopt_reconciles_under_saved_ids_without_autosend_or_duplicates() {
 
     // Adopt 4 entries: one in conversation, one already in outbox, one on server inbox, one absent.
     h.feed(Input::Command(Command::Adopt(vec![
-        Unsent { id: "msg_already_in_conv".into(), text: "old".into() },
-        Unsent { id: "msg_already_queued".into(), text: "queued".into() },
-        Unsent { id: "msg_in_server_inbox".into(), text: "server queued".into() },
-        Unsent { id: "msg_truly_missing".into(), text: "missing".into() },
+        Unsent::new("msg_already_in_conv", "old"),
+        Unsent::new("msg_already_queued", "queued"),
+        Unsent::new("msg_in_server_inbox", "server queued"),
+        Unsent::new("msg_truly_missing", "missing"),
     ])));
     assert_eq!(h.prompt_count(), 0, "Adopt must NEVER send by itself");
     // Only the 2 new ones enter outbox (plus existing `msg_already_queued` = 3 total, no duplicate!).
@@ -2560,5 +2560,221 @@ fn finding_14_single_assistant_message_bounds_parts_and_memory_with_visible_noti
     assert!(
         h2.items.values().any(|it| matches!(&it.kind, ItemKind::Notice { text, .. } if text.contains("trimmed"))),
         "byte-trimmed single assistant message must show visible notice"
+    );
+}
+
+#[test]
+fn adopt_emits_explicit_per_id_acknowledgement_even_when_already_delivered() {
+    let mut h = Harness::new(attach_session("ses_ack"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_ack"}})),
+            Request::Messages { .. } => {
+                Ok(json!({"data": [{"id": "msg_done", "type": "user", "text": "already delivered"}]}))
+            }
+            Request::Active => Ok(json!({"data": {}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h.reply(ticket, res);
+    }
+    assert!(h.status.outgoing.is_empty());
+
+    // Adopt ONLY an already-delivered ID: Status.outgoing does not change, yet core MUST emit
+    // an explicit per-ID acknowledgement in Status.acknowledged_ids.
+    h.feed(Input::Command(Command::Adopt(vec![Unsent::new("msg_done", "already delivered")])));
+    assert!(h.status.outgoing.is_empty());
+    assert!(
+        h.status.acknowledged_ids.iter().any(|id| id == "msg_done"),
+        "already-delivered adopted ID must still be explicitly acknowledged: {:?}",
+        h.status.acknowledged_ids
+    );
+}
+
+#[test]
+fn finding_5_restored_cancelling_intent_cancels_inbox_or_puts_back_on_absence() {
+    // 1. Restored cancelling prompt still in server inbox -> issues CancelInbox (DELETE) once
+    //    and returns the text to the composer on 204.
+    let mut h1 = Harness::new(Attach {
+        folder: PathBuf::from("/work"),
+        session: Some("ses_c1".into()),
+        planned_session: None,
+        project: None,
+        unsent: vec![Unsent { id: "msg_in_inbox".into(), text: "take me back".into(), cancelling: true }],
+    });
+    h1.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    assert_eq!(h1.status.outgoing[0].state, SendState::Cancelling, "restored intent starts as Cancelling");
+    let pending = std::mem::take(&mut h1.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_c1"}})),
+            Request::Inbox { .. } => {
+                Ok(json!({"data": [{"id": "msg_in_inbox", "type": "user", "payload": {"text": "take me back"}}]}))
+            }
+            Request::Active => Ok(json!({"data": {}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h1.reply(ticket, res);
+    }
+    let (cancel_t, _) = h1
+        .take_call(|r| matches!(r, Request::CancelInbox { id, .. } if id == "msg_in_inbox"))
+        .expect("restored cancelling intent must issue CancelInbox when still in inbox");
+    h1.reply(cancel_t, Ok(json!({})));
+    assert!(h1.status.outgoing.is_empty());
+    assert_eq!(h1.put_backs, vec!["take me back"]);
+
+    // 2. Restored cancelling prompt already deleted on server before crash -> absent from inbox +
+    //    404 on GET /message/{id} -> returns text via PutBack (never offers Uncertain / Send again).
+    let mut h2 = Harness::new(Attach {
+        folder: PathBuf::from("/work"),
+        session: Some("ses_c2".into()),
+        planned_session: None,
+        project: None,
+        unsent: vec![Unsent {
+            id: "msg_already_deleted".into(),
+            text: "cancelled before crash".into(),
+            cancelling: true,
+        }],
+    });
+    h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_c2");
+    let (mt, _) = h2
+        .take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_already_deleted"))
+        .expect("verifies message absence before PutBack");
+    h2.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+    assert!(h2.status.outgoing.is_empty(), "absent cancelling prompt must not stay Uncertain");
+    assert_eq!(h2.put_backs, vec!["cancelled before crash"]);
+
+    // 3. Restored cancelling prompt was already delivered before crash -> removed with notice, no PutBack.
+    let mut h3 = Harness::new(Attach {
+        folder: PathBuf::from("/work"),
+        session: Some("ses_c3".into()),
+        planned_session: None,
+        project: None,
+        unsent: vec![Unsent { id: "msg_delivered".into(), text: "too late".into(), cancelling: true }],
+    });
+    h3.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h3.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_c3"}})),
+            Request::Messages { .. } => {
+                Ok(json!({"data": [{"id": "msg_delivered", "type": "user", "text": "too late"}]}))
+            }
+            Request::Active => Ok(json!({"data": {"ses_c3": {"type": "running"}}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h3.reply(ticket, res);
+    }
+    assert!(h3.status.outgoing.is_empty());
+    assert!(h3.put_backs.is_empty(), "already-delivered prompt must not be put back");
+    assert!(h3.status.notice.as_deref().is_some_and(|n| n.contains("already delivered")));
+}
+
+#[test]
+fn finding_14_tool_input_and_inner_calls_bounded_and_counted_in_memory_budget() {
+    // 1. A single Write tool call with a 4 MiB input.content must keep `path` intact (priority
+    //    metadata not starved by `content`) AND bound retained bytes well under CHAT_MEMORY_BUDGET.
+    let mut h = Harness::new(attach_session("ses_tool_mem"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_tool_mem");
+    let huge_content = "z".repeat(4 * 1024 * 1024);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "t_big_1",
+            "type": "session.tool.input.started",
+            "data": {"sessionID": "ses_tool_mem", "assistantMessageID": "a1", "id": "call_write", "name": "write"}
+        }),
+    });
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "t_big_2",
+            "type": "session.tool.called",
+            "data": {
+                "sessionID": "ses_tool_mem",
+                "assistantMessageID": "a1",
+                "id": "call_write",
+                "input": {"content": huge_content, "path": "src/main.rs"}
+            }
+        }),
+    });
+    assert!(
+        h.chat.conversation_bytes() <= tools::MAX_TOOL_INPUT_BYTES + 16 * 1024,
+        "4 MiB tool input JSON must be bounded at parse time (got {} bytes)",
+        h.chat.conversation_bytes()
+    );
+    let write_item = h.items.values().next().expect("tool item projected");
+    match &write_item.kind {
+        ItemKind::Tool { file_path, .. } => {
+            assert_eq!(file_path.as_deref(), Some("src/main.rs"), "priority path key must not be starved");
+        }
+        other => panic!("expected Tool item, got {other:?}"),
+    }
+
+    // 2. Multi-part turn with large bounded tool inputs + Code Mode inner calls carrying large
+    //    inputs & metadata: byte accounting counts all retained JSON/inner payloads and trims
+    //    within CHAT_MEMORY_BUDGET (32 MiB).
+    let mut h2 = Harness::new(attach_session("ses_tool_budget"));
+    h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_tool_budget");
+    let big_arg = "a".repeat(220 * 1024);
+    let inner_calls: Vec<Value> = (0..64)
+        .map(|i| {
+            json!({
+                "tool": "read",
+                "status": "completed",
+                "input": {"path": format!("f_{i}.rs"), "blob": "b".repeat(64 * 1024)},
+                "metadata": {"output": "o".repeat(128 * 1024)}
+            })
+        })
+        .collect();
+    for idx in 0..80usize {
+        let cid = format!("call_{idx}");
+        h2.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("cm_s_{idx}"),
+                "type": "session.tool.input.started",
+                "data": {"sessionID": "ses_tool_budget", "assistantMessageID": "a_multi", "id": cid, "name": "codemode"}
+            }),
+        });
+        h2.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("cm_c_{idx}"),
+                "type": "session.tool.called",
+                "data": {
+                    "sessionID": "ses_tool_budget",
+                    "assistantMessageID": "a_multi",
+                    "id": cid,
+                    "input": {"code": "run()", "extra": big_arg}
+                }
+            }),
+        });
+        h2.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("cm_p_{idx}"),
+                "type": "session.tool.progress",
+                "data": {
+                    "sessionID": "ses_tool_budget",
+                    "assistantMessageID": "a_multi",
+                    "id": cid,
+                    "metadata": {"toolCalls": inner_calls}
+                }
+            }),
+        });
+    }
+    assert!(
+        h2.chat.conversation_bytes() <= reducer::CHAT_MEMORY_BUDGET,
+        "multi-part tool inputs and inner calls must stay within 32 MiB budget (got {})",
+        h2.chat.conversation_bytes()
+    );
+    assert!(
+        h2.items.values().any(|it| matches!(&it.kind, ItemKind::Notice { text, .. } if text.contains("trimmed"))),
+        "trimming oversized tool parts must emit visible notice"
     );
 }

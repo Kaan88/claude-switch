@@ -180,23 +180,127 @@ impl FieldDraft {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChoiceKey {
+    value: String,
+    label: String,
+    description: String,
+}
+
+impl ChoiceKey {
+    fn from_choice(c: &crate::opencode_chat::types::Choice) -> Self {
+        Self { value: c.value.clone(), label: c.label.clone(), description: c.description.clone() }
+    }
+
+    fn matches(&self, c: &crate::opencode_chat::types::Choice) -> bool {
+        self.value == c.value && self.label == c.label && self.description == c.description
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FieldSchemaKind {
+    Text,
+    One { options: Vec<ChoiceKey>, custom: bool },
+    Many { options: Vec<ChoiceKey>, custom: bool },
+    YesNo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FieldSchema {
+    key: String,
+    title: String,
+    kind: FieldSchemaKind,
+}
+
+impl FieldSchema {
+    fn from_field(field: &Field) -> Self {
+        let kind = match &field.kind {
+            FieldKind::Text => FieldSchemaKind::Text,
+            FieldKind::One { options, custom } => {
+                FieldSchemaKind::One { options: options.iter().map(ChoiceKey::from_choice).collect(), custom: *custom }
+            }
+            FieldKind::Many { options, custom } => {
+                FieldSchemaKind::Many { options: options.iter().map(ChoiceKey::from_choice).collect(), custom: *custom }
+            }
+            FieldKind::YesNo => FieldSchemaKind::YesNo,
+        };
+        Self { key: field.key.clone(), title: field.title.clone(), kind }
+    }
+}
+
 pub(super) struct FormDraft {
     pub(super) fields: Vec<FieldDraft>,
     pub(super) missing: Vec<bool>,
+    schemas: Vec<FieldSchema>,
 }
 
 impl FormDraft {
     fn for_fields(fields: &[Field]) -> Self {
-        Self { fields: fields.iter().map(FieldDraft::for_field).collect(), missing: vec![false; fields.len()] }
+        Self {
+            fields: fields.iter().map(FieldDraft::for_field).collect(),
+            missing: vec![false; fields.len()],
+            schemas: fields.iter().map(FieldSchema::from_field).collect(),
+        }
     }
 
+    /// Revalidates every answer against `field.key`, `field.title`, and each option's exact
+    /// `(value, label, description)` when the form schema changes, never reusing an old choice
+    /// blindly by index.
     fn sync(&mut self, fields: &[Field]) {
-        if self.fields.len() == fields.len()
+        let new_schemas: Vec<FieldSchema> = fields.iter().map(FieldSchema::from_field).collect();
+        if self.schemas == new_schemas
+            && self.fields.len() == fields.len()
             && self.fields.iter().zip(fields).all(|(draft, field)| draft.matches_field(field))
         {
             return;
         }
-        *self = Self::for_fields(fields);
+        let mut old: Vec<Option<(FieldSchema, FieldDraft)>> =
+            self.schemas.drain(..).zip(self.fields.drain(..)).map(Some).collect();
+        let mut rebuilt = Vec::with_capacity(fields.len());
+        for field in fields {
+            let matched = old.iter_mut().find_map(|slot| {
+                if slot.as_ref().is_some_and(|(s, _)| s.key == field.key && s.title == field.title) {
+                    slot.take()
+                } else {
+                    None
+                }
+            });
+            let next_draft = match matched {
+                Some((old_schema, old_draft)) => match (old_schema.kind, old_draft, &field.kind) {
+                    (FieldSchemaKind::Text, FieldDraft::Text(entry), FieldKind::Text) => FieldDraft::Text(entry),
+                    (FieldSchemaKind::YesNo, FieldDraft::YesNo(val), FieldKind::YesNo) => FieldDraft::YesNo(val),
+                    (
+                        FieldSchemaKind::One { options: old_opts, .. },
+                        FieldDraft::One { selected, custom: old_custom },
+                        FieldKind::One { options, custom: want_custom },
+                    ) => {
+                        let remapped = selected
+                            .and_then(|i| old_opts.get(i))
+                            .and_then(|prev| options.iter().position(|opt| prev.matches(opt)));
+                        let custom = want_custom.then(|| old_custom.unwrap_or_else(TextEntry::new));
+                        FieldDraft::One { selected: remapped, custom }
+                    }
+                    (
+                        FieldSchemaKind::Many { options: old_opts, .. },
+                        FieldDraft::Many { checked, custom: old_custom },
+                        FieldKind::Many { options, custom: want_custom },
+                    ) => {
+                        let old_checked: Vec<&ChoiceKey> =
+                            old_opts.iter().zip(checked).filter(|(_, on)| *on).map(|(choice, _)| choice).collect();
+                        let new_checked =
+                            options.iter().map(|opt| old_checked.iter().any(|prev| prev.matches(opt))).collect();
+                        let custom = want_custom.then(|| old_custom.unwrap_or_else(TextEntry::new));
+                        FieldDraft::Many { checked: new_checked, custom }
+                    }
+                    _ => FieldDraft::for_field(field),
+                },
+                None => FieldDraft::for_field(field),
+            };
+            rebuilt.push(next_draft);
+        }
+        self.fields = rebuilt;
+        self.missing = vec![false; fields.len()];
+        self.schemas = new_schemas;
     }
 }
 
@@ -302,9 +406,7 @@ impl Asks {
                 self.well_scroll = 0.0;
                 self.well_expanded = false;
                 self.last_area = None;
-            } else if matches!(self.asks.first(), Some(Ask::Permission(p)) if p.incomplete)
-                && matches!(self.focus, Some(FocusTarget::AllowOnce | FocusTarget::AlwaysAllow))
-            {
+            } else if self.focus.is_some_and(|f| !self.focus_stops().contains(&f)) {
                 self.focus = None;
             }
             if self.asks.is_empty() {

@@ -88,6 +88,26 @@ enum ImeSurface {
     PickerFilter,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StagedOpKind {
+    Send(Unsent),
+    TakeBack(Unsent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagedOp {
+    checkpoint_gen: Option<u64>,
+    kind: StagedOpKind,
+}
+
+impl StagedOp {
+    fn unsent(&self) -> &Unsent {
+        match &self.kind {
+            StagedOpKind::Send(u) | StagedOpKind::TakeBack(u) => u,
+        }
+    }
+}
+
 pub struct OpenCodePane {
     port: Box<dyn Port>,
     folder: PathBuf,
@@ -97,17 +117,19 @@ pub struct OpenCodePane {
     /// Session ID generated before the first send on a new tab; persisted in `Attach.planned_session`
     /// until the core confirms a real `status.session`.
     planned_session: Option<String>,
-    /// A new send staged in `attach()` waiting for the host to checkpoint saved tabs before
-    /// `dispatch_staged_send` dispatches `Command::Send` over the port.
-    pending_send: Option<Unsent>,
-    /// Sends accepted by `Port::send` whose first `Update::Status` from the core has not yet arrived.
+    /// Staged Send / TakeBack operations persisted in `attach()` waiting for the host's checkpoint
+    /// write to finish before dispatching over the port.
+    pending_ops: Vec<StagedOp>,
+    /// Sends accepted by `Port::send` awaiting an explicit per-ID acknowledgement from the core.
     staged_sends: Vec<Unsent>,
-    /// Saved messages dispatched via `Command::Adopt` awaiting the core's reconciled `Update::Status`.
+    /// Take Back requests accepted by `Port::send` awaiting an explicit per-ID acknowledgement.
+    staged_take_backs: Vec<Unsent>,
+    /// Saved messages dispatched via `Command::Adopt` awaiting an explicit per-ID acknowledgement.
     adopting_unsent: Vec<Unsent>,
     /// Saved messages whose `Command::Adopt` was refused by a full/closed port; retried on drain.
     unadopted_unsent: Vec<Unsent>,
-    /// True while inside `ChatPane::{key, pointer_release}` so sends stage for host checkpointing.
-    defer_send: bool,
+    /// True while inside `ChatPane::{key, pointer_release}` so Send/TakeBack stage for host checkpointing.
+    defer_checkpoint: bool,
     composer: Composer,
     asks: Asks,
     layout: PaneLayout,
@@ -154,7 +176,11 @@ impl OpenCodePane {
             .unsent
             .into_iter()
             .filter(|u| !u.id.is_empty() && !u.text.is_empty())
-            .map(|u| Outgoing { id: u.id, text: u.text, state: SendState::Uncertain })
+            .map(|u| Outgoing {
+                id: u.id,
+                text: u.text,
+                state: if u.cancelling { SendState::Cancelling } else { SendState::Uncertain },
+            })
             .collect();
         let status =
             Status { session: attach.session, project: attach.project, outgoing: seeded_outgoing, ..Status::default() };
@@ -165,11 +191,12 @@ impl OpenCodePane {
             ui,
             status,
             planned_session,
-            pending_send: None,
+            pending_ops: Vec::new(),
             staged_sends: Vec::new(),
+            staged_take_backs: Vec::new(),
             adopting_unsent: Vec::new(),
             unadopted_unsent: Vec::new(),
-            defer_send: false,
+            defer_checkpoint: false,
             composer: Composer::new(draft),
             asks: Asks::default(),
             layout: PaneLayout::default(),
@@ -225,13 +252,6 @@ impl OpenCodePane {
         for update in updates {
             match update {
                 Update::Items { reset, upsert, remove } => {
-                    for (_, item) in &upsert {
-                        if let claude_switch_core::transcript::ItemKind::Prompt { text, .. } = &item.kind
-                            && let Some(pos) = self.staged_sends.iter().position(|s| s.text == *text)
-                        {
-                            self.staged_sends.remove(pos);
-                        }
-                    }
                     if reset {
                         self.model.set_items(upsert);
                         self.earlier_pending = false;
@@ -263,16 +283,24 @@ impl OpenCodePane {
                     }
                     self.model.has_earlier = st.has_earlier;
                     self.model.loaded = st.loaded;
-                    self.staged_sends.retain(|s| !st.outgoing.iter().any(|o| o.id == s.id));
-                    self.adopting_unsent.clear();
+                    // Retire staged/adopted records ONLY when the core explicitly acknowledges their
+                    // exact ID (or reflects them in `st.outgoing`), never by text equality or on an
+                    // unrelated status frame.
+                    self.staged_sends.retain(|s| {
+                        !st.outgoing.iter().any(|o| o.id == s.id) && !st.acknowledged_ids.iter().any(|id| id == &s.id)
+                    });
+                    self.adopting_unsent.retain(|u| {
+                        !st.outgoing.iter().any(|o| o.id == u.id) && !st.acknowledged_ids.iter().any(|id| id == &u.id)
+                    });
+                    self.staged_take_backs.retain(|u| {
+                        !st.acknowledged_take_backs.iter().any(|id| id == &u.id)
+                            && !st.outgoing.iter().any(|o| o.id == u.id && o.state == SendState::Cancelling)
+                    });
                     self.asks.set(&st.asks);
                     self.status = *st;
                     changed = true;
                 }
                 Update::PutBack(text) => {
-                    if let Some(pos) = self.staged_sends.iter().position(|s| s.text == text) {
-                        self.staged_sends.remove(pos);
-                    }
                     changed |= self.composer.put_back(&text);
                 }
             }
@@ -288,12 +316,30 @@ impl OpenCodePane {
     fn outgoing_count(&self) -> usize {
         self.status.outgoing.len()
             + self.staged_sends.iter().filter(|s| !self.status.outgoing.iter().any(|o| o.id == s.id)).count()
-            + usize::from(self.pending_send.is_some())
+            + self
+                .pending_ops
+                .iter()
+                .filter(|op| {
+                    matches!(op.kind, StagedOpKind::Send(_))
+                        && !self.status.outgoing.iter().any(|o| o.id == op.unsent().id)
+                        && !self.staged_sends.iter().any(|s| s.id == op.unsent().id)
+                })
+                .count()
+    }
+
+    fn has_untagged_staged_ops(&self) -> bool {
+        self.pending_ops.iter().any(|op| op.checkpoint_gen.is_none())
+    }
+
+    fn has_pending_or_staged_take_back(&self, id: &str) -> bool {
+        self.staged_take_backs.iter().any(|u| u.id == id)
+            || self.pending_ops.iter().any(|op| matches!(&op.kind, StagedOpKind::TakeBack(u) if u.id == id))
     }
 
     /// The tab's saved row: folder, session, planned session, project, and unsent messages
-    /// (keeping `Sending`, `Cancelling`, `Uncertain`, `Failed`, plus staged/pending sends and
-    /// unconfirmed adopted prompts; never `Queued`).
+    /// (keeping `Sending`, `Cancelling`, `Uncertain`, `Failed`, plus staged/pending sends,
+    /// staged/pending Take Backs with `cancelling: true`, and unconfirmed adopted prompts;
+    /// never a plain `Queued` prompt unless Take Back was requested).
     pub fn attach(&self) -> Attach {
         let mut unsent: Vec<Unsent> = self
             .status
@@ -305,16 +351,19 @@ impl OpenCodePane {
                     SendState::Sending | SendState::Cancelling | SendState::Uncertain | SendState::Failed(_)
                 )
             })
-            .map(|o| Unsent { id: o.id.clone(), text: o.text.clone() })
+            .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state == SendState::Cancelling })
             .collect();
         for u in self
             .staged_sends
             .iter()
-            .chain(self.pending_send.iter())
+            .chain(self.pending_ops.iter().map(StagedOp::unsent))
+            .chain(self.staged_take_backs.iter())
             .chain(self.adopting_unsent.iter())
             .chain(self.unadopted_unsent.iter())
         {
-            if !unsent.iter().any(|existing| existing.id == u.id) {
+            if let Some(existing) = unsent.iter_mut().find(|existing| existing.id == u.id) {
+                existing.cancelling |= u.cancelling;
+            } else {
                 unsent.push(u.clone());
             }
         }
@@ -341,10 +390,13 @@ impl OpenCodePane {
             if u.id.is_empty() || u.text.is_empty() {
                 continue;
             }
-            if self.status.outgoing.iter().any(|o| o.id == u.id)
-                || self.staged_sends.iter().any(|o| o.id == u.id)
-                || self.adopting_unsent.iter().any(|o| o.id == u.id)
-                || self.unadopted_unsent.iter().any(|o| o.id == u.id)
+            if (!u.cancelling && self.status.outgoing.iter().any(|o| o.id == u.id))
+                || self.status.outgoing.iter().any(|o| o.id == u.id && o.state == SendState::Cancelling)
+                || self.staged_sends.iter().any(|o| o.id == u.id && (!u.cancelling || o.cancelling))
+                || self.pending_ops.iter().any(|op| op.unsent().id == u.id && (!u.cancelling || op.unsent().cancelling))
+                || self.staged_take_backs.iter().any(|o| o.id == u.id)
+                || self.adopting_unsent.iter().any(|o| o.id == u.id && (!u.cancelling || o.cancelling))
+                || self.unadopted_unsent.iter().any(|o| o.id == u.id && (!u.cancelling || o.cancelling))
                 || to_adopt.iter().any(|o: &Unsent| o.id == u.id)
             {
                 continue;
@@ -355,32 +407,108 @@ impl OpenCodePane {
             return;
         }
         if self.port.send(Command::Adopt(to_adopt.clone())) {
-            self.adopting_unsent.extend(to_adopt);
+            for u in to_adopt {
+                if let Some(existing) = self.adopting_unsent.iter_mut().find(|a| a.id == u.id) {
+                    existing.cancelling |= u.cancelling;
+                } else {
+                    self.adopting_unsent.push(u);
+                }
+            }
         } else {
-            self.unadopted_unsent.extend(to_adopt);
+            for u in to_adopt {
+                if let Some(existing) = self.unadopted_unsent.iter_mut().find(|a| a.id == u.id) {
+                    existing.cancelling |= u.cancelling;
+                } else {
+                    self.unadopted_unsent.push(u);
+                }
+            }
             self.composer.set_notice("Could not reconcile restored messages right now — will retry.");
         }
     }
 
-    /// Dispatches a send previously staged in `pending_send` (after the host checkpointed `attach()`).
-    /// Clears the composer only when `Port::send` accepts the command; otherwise rolls back staging,
-    /// keeps the text in the box, and displays a visible notice.
-    pub fn dispatch_staged_send(&mut self) -> bool {
-        let Some(staged) = self.pending_send.take() else {
-            return false;
-        };
-        let id = staged.id.clone();
-        let text = staged.text.clone();
-        if self.port.send(Command::Send { id: id.clone(), text }) {
-            if !self.staged_sends.iter().any(|s| s.id == id) {
-                self.staged_sends.push(staged);
+    /// Tags all newly staged Send/TakeBack operations with the checkpoint generation that must
+    /// finish writing to disk before they may be dispatched.
+    pub fn tag_staged_ops(&mut self, seq: u64) {
+        for op in &mut self.pending_ops {
+            if op.checkpoint_gen.is_none() {
+                op.checkpoint_gen = Some(seq);
             }
-            self.composer.clear_draft();
-            true
-        } else {
-            self.composer.set_notice("Could not send right now — the message is still in the box.");
-            false
         }
+    }
+
+    /// Dispatches staged Send/TakeBack operations whose checkpoint generation `<= up_to_gen`.
+    /// On `Port::send` refusal, restores a staged Send back into the composer and shows a notice.
+    pub fn dispatch_staged_ops(&mut self, up_to_gen: u64) -> bool {
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for op in self.pending_ops.drain(..) {
+            if op.checkpoint_gen.unwrap_or(0) <= up_to_gen {
+                ready.push(op);
+            } else {
+                keep.push(op);
+            }
+        }
+        self.pending_ops = keep;
+        let mut dispatched = false;
+        for op in ready {
+            match op.kind {
+                StagedOpKind::Send(staged) => {
+                    let id = staged.id.clone();
+                    let text = staged.text.clone();
+                    if self.port.send(Command::Send { id: id.clone(), text }) {
+                        if !self.staged_sends.iter().any(|s| s.id == id) {
+                            self.staged_sends.push(staged);
+                        }
+                        dispatched = true;
+                    } else {
+                        self.composer.put_back(&staged.text);
+                        self.composer.set_notice("Could not send right now — the message is still in the box.");
+                    }
+                }
+                StagedOpKind::TakeBack(staged) => {
+                    let id = staged.id.clone();
+                    if self.port.send(Command::TakeBack(id.clone())) {
+                        if !self.staged_take_backs.iter().any(|s| s.id == id) {
+                            self.staged_take_backs.push(staged);
+                        }
+                        dispatched = true;
+                    } else {
+                        self.composer.set_notice("Could not take back right now — try again.");
+                    }
+                }
+            }
+        }
+        dispatched
+    }
+
+    /// Rolls back staged Send/TakeBack operations whose checkpoint write failed (`<= up_to_gen`).
+    pub fn rollback_staged_ops(&mut self, up_to_gen: u64, notice: &str) -> bool {
+        let mut failed = Vec::new();
+        let mut keep = Vec::new();
+        for op in self.pending_ops.drain(..) {
+            if op.checkpoint_gen.unwrap_or(0) <= up_to_gen {
+                failed.push(op);
+            } else {
+                keep.push(op);
+            }
+        }
+        self.pending_ops = keep;
+        if failed.is_empty() {
+            return false;
+        }
+        let mut had_send = false;
+        for op in failed.into_iter().rev() {
+            if let StagedOpKind::Send(staged) = op.kind {
+                self.composer.put_back(&staged.text);
+                had_send = true;
+            }
+        }
+        if had_send {
+            self.composer.set_notice(notice);
+        } else {
+            self.composer.set_notice("Could not save before taking back — try again.");
+        }
+        true
     }
 
     #[cfg(test)]
@@ -767,16 +895,26 @@ impl OpenCodePane {
     }
 
     fn measure_outgoing(&self, p: &mut Painter, col_w: f32) -> Vec<OutgoingRowLayout> {
-        let staged_items: Vec<Outgoing> = self
+        let mut staged_items: Vec<Outgoing> = self
             .staged_sends
             .iter()
             .filter(|s| !self.status.outgoing.iter().any(|o| o.id == s.id))
             .map(|s| Outgoing { id: s.id.clone(), text: s.text.clone(), state: SendState::Sending })
             .collect();
+        for op in &self.pending_ops {
+            if let StagedOpKind::Send(s) = &op.kind
+                && !self.status.outgoing.iter().any(|o| o.id == s.id)
+                && !staged_items.iter().any(|o| o.id == s.id)
+            {
+                staged_items.push(Outgoing { id: s.id.clone(), text: s.text.clone(), state: SendState::Sending });
+            }
+        }
         let mut out = Vec::with_capacity(self.status.outgoing.len() + staged_items.len());
         for item in self.status.outgoing.iter().chain(&staged_items) {
             let bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
-            let (note, warn, buttons) = match &item.state {
+            let effective_state =
+                if self.has_pending_or_staged_take_back(&item.id) { &SendState::Cancelling } else { &item.state };
+            let (note, warn, buttons) = match effective_state {
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
                 SendState::Queued => (
                     "Queued: goes in after the current step".to_owned(),
@@ -1073,9 +1211,13 @@ impl OpenCodePane {
                     self.planned_session = Some(crate::opencode_chat::new_session_id());
                 }
                 let id = crate::opencode_chat::new_message_id();
-                self.pending_send = Some(Unsent { id, text });
-                if !self.defer_send {
-                    let _ = self.dispatch_staged_send();
+                // Move ownership from draft to the staged record in one snapshot so a recovery
+                // checkpoint never writes the same prompt in both `draft` and `unsent`.
+                self.composer.clear_draft();
+                self.pending_ops
+                    .push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::Send(Unsent::new(id, text)) });
+                if !self.defer_checkpoint {
+                    let _ = self.dispatch_staged_ops(u64::MAX);
                 }
                 Some(PaneEvent::Redraw)
             }
@@ -1402,7 +1544,26 @@ impl OpenCodePane {
                         }
                     }
                     OutgoingHit::TakeBack(id) => {
-                        if !self.port.send(Command::TakeBack(id)) {
+                        let stage_target = self.status.outgoing.iter().find(|o| o.id == id).and_then(|o| {
+                            matches!(
+                                o.state,
+                                SendState::Queued | SendState::Sending | SendState::Uncertain | SendState::Cancelling
+                            )
+                            .then(|| Unsent {
+                                id: o.id.clone(),
+                                text: o.text.clone(),
+                                cancelling: true,
+                            })
+                        });
+                        if let Some(staged) = stage_target {
+                            if !self.has_pending_or_staged_take_back(&staged.id) {
+                                self.pending_ops
+                                    .push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(staged) });
+                            }
+                            if !self.defer_checkpoint {
+                                let _ = self.dispatch_staged_ops(u64::MAX);
+                            }
+                        } else if !self.port.send(Command::TakeBack(id)) {
                             self.composer.set_notice("Could not take back right now — try again.");
                         }
                     }
@@ -1820,10 +1981,10 @@ impl ChatPane for OpenCodePane {
 
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome {
         let before_draft = self.draft().to_owned();
-        self.defer_send = true;
+        self.defer_checkpoint = true;
         let ev = OpenCodePane::key(self, key.name.as_ref(), key.mods, key.text.as_deref(), key.repeat, now);
-        self.defer_send = false;
-        let checkpoint_send = self.pending_send.is_some();
+        self.defer_checkpoint = false;
+        let checkpoint_send = self.has_untagged_staged_ops();
         let save = checkpoint_send || self.draft() != before_draft;
         pane_event_to_outcome(ev, save, checkpoint_send)
     }
@@ -1882,10 +2043,10 @@ impl ChatPane for OpenCodePane {
 
     fn pointer_release(&mut self, now: Instant, x: f32, y: f32, button: Button, mods: Mods) -> InputOutcome {
         let before_draft = self.draft().to_owned();
-        self.defer_send = true;
+        self.defer_checkpoint = true;
         let ev = OpenCodePane::pointer_release(self, x, y, button, mods, now);
-        self.defer_send = false;
-        let checkpoint_send = self.pending_send.is_some();
+        self.defer_checkpoint = false;
+        let checkpoint_send = self.has_untagged_staged_ops();
         let save = checkpoint_send || self.draft() != before_draft;
         pane_event_to_outcome(ev, save, checkpoint_send)
     }
@@ -1961,8 +2122,16 @@ impl ChatPane for OpenCodePane {
         OpenCodePane::merge_saved(self, draft, unsent);
     }
 
-    fn dispatch_staged_send(&mut self) -> bool {
-        OpenCodePane::dispatch_staged_send(self)
+    fn tag_staged_ops(&mut self, seq: u64) {
+        OpenCodePane::tag_staged_ops(self, seq);
+    }
+
+    fn dispatch_staged_ops(&mut self, up_to_gen: u64) -> bool {
+        OpenCodePane::dispatch_staged_ops(self, up_to_gen)
+    }
+
+    fn rollback_staged_ops(&mut self, up_to_gen: u64, notice: &str) -> bool {
+        OpenCodePane::rollback_staged_ops(self, up_to_gen, notice)
     }
 }
 

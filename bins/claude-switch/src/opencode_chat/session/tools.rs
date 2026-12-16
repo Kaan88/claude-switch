@@ -8,7 +8,19 @@ use serde_json::Value;
 
 /// Maximum displayed tool output per call (256 KiB, per docs/OPENCODE-CHAT-PLAN.md §7).
 pub(super) const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+/// Maximum retained bytes for a tool call's parsed `input` JSON value.
+pub(super) const MAX_TOOL_INPUT_BYTES: usize = 256 * 1024;
+/// Maximum retained bytes per Code Mode inner call's parsed `input` JSON value.
+const MAX_INNER_INPUT_BYTES: usize = 16 * 1024;
+/// Maximum retained bytes per Code Mode inner call's output/error text.
+const MAX_INNER_OUTPUT_BYTES: usize = 32 * 1024;
+/// Maximum combined retained bytes across all inner calls of a single tool part.
+const MAX_INNER_CALLS_TOTAL_BYTES: usize = 1024 * 1024;
+/// Maximum combined retained bytes across all file patches of a single tool part.
+const MAX_FILES_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 16;
 const TRUNCATED_SUFFIX: &str = "\n… (output truncated at 256 KiB)";
+const INNER_TRUNCATED_SUFFIX: &str = "\n… (output truncated)";
 
 /// Maximum lines kept across hunks of one edit patch (matches `crates/core/src/transcript/chat.rs`).
 const MAX_PATCH_LINES: usize = 60;
@@ -27,7 +39,13 @@ pub(super) struct InnerCall {
     pub tool: String,
     pub status: String,
     pub input: Option<Value>,
-    pub metadata: Option<Value>,
+    pub output: String,
+}
+
+impl InnerCall {
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.tool.len() + self.status.len() + self.input.as_ref().map_or(0, json_approx_bytes) + self.output.len() + 64
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +87,13 @@ pub(super) enum WireToolStatus {
 impl ToolPart {
     pub(super) fn new(id: String, raw_name: String, created_ms: Option<i64>) -> Self {
         Self { id, raw_name, created_ms, ..Self::default() }
+    }
+
+    /// Stores a bounded copy of a tool call's `input` JSON so resident memory stays within budget.
+    pub(super) fn set_input(&mut self, value: &Value) {
+        if !value.is_null() {
+            self.input = Some(bound_json_value(value, MAX_TOOL_INPUT_BYTES));
+        }
     }
 
     pub(super) fn is_codemode(&self) -> bool {
@@ -126,10 +151,10 @@ impl ToolPart {
                 if let Ok(parsed) = serde_json::from_str::<Value>(s)
                     && parsed.is_object()
                 {
-                    tool.input = Some(parsed);
+                    tool.set_input(&parsed);
                 }
             } else if !input.is_null() {
-                tool.input = Some(input.clone());
+                tool.set_input(input);
             }
         }
         if let Some(content) = state.get("content") {
@@ -149,10 +174,11 @@ impl ToolPart {
         self.id.len()
             + self.raw_name.len()
             + self.input_text.len()
+            + self.input.as_ref().map_or(0, json_approx_bytes)
             + self.output.len()
             + self.error.as_ref().map_or(0, String::len)
-            + self.files.iter().map(|f| f.file.len() + f.patch.len()).sum::<usize>()
-            + self.inner_calls.len() * 128
+            + self.files.iter().map(|f| f.file.len() + f.patch.len() + 48).sum::<usize>()
+            + self.inner_calls.iter().map(InnerCall::approx_bytes).sum::<usize>()
             + 128
     }
 
@@ -254,10 +280,9 @@ impl ToolPart {
                 };
                 let input = call.input.as_ref();
                 let mapped = map_tool_name(&call.tool, input);
-                let inner_output = inner_call_output(call);
                 let matching_files = matching_files_for_inner(&mapped, input, &self.files);
                 let (summary, file_path, card) =
-                    build_tool_view(&mapped, input, "", &inner_output, state, &matching_files);
+                    build_tool_view(&mapped, input, "", &call.output, state, &matching_files);
                 InnerRow { id: format!("{}:{idx}", self.id), name: mapped, summary, file_path, state, card, count: 1 }
             })
             .collect();
@@ -700,29 +725,145 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     Some((old_start, new_start))
 }
 
+/// Priority keys retained first when bounding a tool input JSON object so huge `content` /
+/// `oldString` payloads cannot starve short metadata like `path`, `command`, or `code`.
+const PRIORITY_INPUT_KEYS: &[&str] = &[
+    "path",
+    "filePath",
+    "file_path",
+    "file",
+    "command",
+    "code",
+    "description",
+    "agent",
+    "subagent_type",
+    "url",
+    "query",
+    "pattern",
+    "todos",
+    "questions",
+];
+
+/// Approximate retained heap size of a `serde_json::Value` in bytes.
+pub(super) fn json_approx_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(s) => s.len() + 24,
+        Value::Array(arr) => 24 + arr.iter().map(json_approx_bytes).sum::<usize>(),
+        Value::Object(map) => 32 + map.iter().map(|(k, val)| k.len() + 24 + json_approx_bytes(val)).sum::<usize>(),
+    }
+}
+
+/// Returns a copy of `v` whose retained byte footprint stays bounded by `max_bytes`.
+pub(super) fn bound_json_value(v: &Value, max_bytes: usize) -> Value {
+    let mut rem = max_bytes;
+    bound_json_inner(v, &mut rem, MAX_JSON_DEPTH)
+}
+
+fn bound_json_inner(v: &Value, rem: &mut usize, depth: usize) -> Value {
+    if depth == 0 {
+        return Value::Null;
+    }
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            *rem = rem.saturating_sub(16);
+            v.clone()
+        }
+        Value::String(s) => {
+            let cap = rem.saturating_sub(24);
+            if s.len() <= cap {
+                *rem = rem.saturating_sub(s.len() + 24);
+                Value::String(s.clone())
+            } else {
+                let bounded = truncate_bytes(s, cap);
+                *rem = rem.saturating_sub(bounded.len() + 24);
+                Value::String(bounded)
+            }
+        }
+        Value::Array(arr) => {
+            *rem = rem.saturating_sub(24);
+            let mut out = Vec::new();
+            for item in arr {
+                if *rem <= 32 {
+                    break;
+                }
+                out.push(bound_json_inner(item, rem, depth - 1));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            *rem = rem.saturating_sub(32);
+            let mut out = serde_json::Map::new();
+            // Retain priority metadata fields first so large body fields never starve them.
+            for &key in PRIORITY_INPUT_KEYS {
+                if *rem <= 32 {
+                    break;
+                }
+                if let Some(val) = map.get(key) {
+                    let k = truncate_bytes(key, (*rem).min(256));
+                    *rem = rem.saturating_sub(k.len() + 24);
+                    let bounded = bound_json_inner(val, rem, depth - 1);
+                    out.insert(k, bounded);
+                }
+            }
+            for (key, val) in map {
+                if out.contains_key(key) {
+                    continue;
+                }
+                if *rem <= 32 {
+                    break;
+                }
+                let k = truncate_bytes(key, (*rem).min(256));
+                *rem = rem.saturating_sub(k.len() + 24);
+                let bounded = bound_json_inner(val, rem, depth - 1);
+                out.insert(k, bounded);
+            }
+            Value::Object(out)
+        }
+    }
+}
+
 fn parse_inner_calls(calls: &[Value]) -> Vec<InnerCall> {
+    let mut rem_total = MAX_INNER_CALLS_TOTAL_BYTES;
     calls
         .iter()
         .take(MAX_INNER_CALLS_RAW)
         .filter_map(|v| {
             let obj = v.as_object()?;
-            let tool = obj.get("tool").or_else(|| obj.get("name")).and_then(Value::as_str)?.to_owned();
-            let status = obj.get("status").and_then(Value::as_str).unwrap_or("running").to_owned();
-            let input = obj.get("input").filter(|v| !v.is_null()).cloned();
-            let metadata = obj.get("metadata").filter(|v| !v.is_null()).cloned();
-            Some(InnerCall { tool, status, input, metadata })
+            let tool = truncate_bytes(obj.get("tool").or_else(|| obj.get("name")).and_then(Value::as_str)?, 256);
+            let status = truncate_bytes(obj.get("status").and_then(Value::as_str).unwrap_or("running"), 64);
+            let input_budget = MAX_INNER_INPUT_BYTES.min(rem_total);
+            let input = if input_budget > 64 {
+                obj.get("input").filter(|v| !v.is_null()).map(|v| bound_json_value(v, input_budget))
+            } else {
+                None
+            };
+            rem_total = rem_total.saturating_sub(input.as_ref().map_or(0, json_approx_bytes));
+            let output_budget = MAX_INNER_OUTPUT_BYTES.min(rem_total);
+            let output = if output_budget > 0 {
+                extract_inner_metadata_output(obj.get("metadata"), output_budget)
+            } else {
+                String::new()
+            };
+            rem_total = rem_total.saturating_sub(output.len());
+            Some(InnerCall { tool, status, input, output })
         })
         .collect()
 }
 
 fn parse_file_patches(files: &[Value]) -> Vec<FilePatch> {
+    let mut rem_total = MAX_FILES_TOTAL_BYTES;
     files
         .iter()
         .take(64)
         .filter_map(|v| {
             let obj = v.as_object()?;
-            let file = obj.get("file").or_else(|| obj.get("path")).and_then(Value::as_str)?.to_owned();
-            let patch = obj.get("patch").and_then(Value::as_str).unwrap_or("").to_owned();
+            let raw_file = obj.get("file").or_else(|| obj.get("path")).and_then(Value::as_str)?;
+            let file = truncate_bytes(raw_file, MAX_PATH_BYTES);
+            let raw_patch = obj.get("patch").and_then(Value::as_str).unwrap_or("");
+            let patch_budget = MAX_TOOL_OUTPUT_BYTES.min(rem_total);
+            let patch = if patch_budget > 0 { truncate_bytes(raw_patch, patch_budget) } else { String::new() };
+            rem_total = rem_total.saturating_sub(file.len() + patch.len());
             let additions = obj.get("additions").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
             let deletions = obj.get("deletions").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
             Some(FilePatch { file, patch, additions, deletions })
@@ -741,17 +882,23 @@ fn matching_files_for_inner(mapped: &str, input: Option<&Value>, outer_files: &[
     }
 }
 
-fn inner_call_output(call: &InnerCall) -> String {
-    let Some(meta) = call.metadata.as_ref().and_then(Value::as_object) else {
+fn extract_inner_metadata_output(metadata: Option<&Value>, max_bytes: usize) -> String {
+    let Some(meta) = metadata.and_then(Value::as_object) else {
         return String::new();
     };
-    if let Some(out) = meta.get("output").and_then(Value::as_str) {
-        return truncate_output(out);
+    let raw = if let Some(out) = meta.get("output").and_then(Value::as_str) {
+        Some(std::borrow::Cow::Borrowed(out))
+    } else {
+        meta.get("error").and_then(extract_error_text).map(std::borrow::Cow::Owned)
+    };
+    let Some(text) = raw else {
+        return String::new();
+    };
+    if max_bytes >= INNER_TRUNCATED_SUFFIX.len() {
+        truncate_with_suffix(&text, max_bytes, INNER_TRUNCATED_SUFFIX)
+    } else {
+        truncate_bytes(&text, max_bytes)
     }
-    if let Some(err) = meta.get("error").and_then(extract_error_text) {
-        return truncate_output(&err);
-    }
-    String::new()
 }
 
 fn extract_path(input: Option<&Value>) -> Option<String> {
