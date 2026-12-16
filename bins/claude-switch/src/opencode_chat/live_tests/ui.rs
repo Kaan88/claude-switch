@@ -181,7 +181,9 @@ impl Ui {
         let mut launch =
             crate::opencode_tab::launch(&binary, &self.folder, &crate::opencode_tab::Start::Session(sid.into()));
         launch.args.splice(..0, ["--server".into(), url]);
-        tab.term = crate::term::Term::spawn_launch(&launch, (130, 36), || {}).unwrap();
+        // Like AppState::opencode_term, start at the full grid measured by the preceding
+        // chat frame. A resize during the capture cannot repaint the TUI in that frame.
+        tab.term = crate::term::Term::spawn_launch(&launch, self.app.grid, || {}).unwrap();
     }
     fn screen(&mut self, needle: &str) {
         let deadline = Instant::now() + TIMEOUT;
@@ -224,7 +226,11 @@ pub(super) fn round_trip(real: bool) {
         w.count_prompt("AtlasTwo") == 1 && w.assistant_texts().len() >= 2 && w.status.run == RunState::Idle
     });
     ui.screen("AtlasTwo");
+    let screen = &ui.app.tabs.shown().unwrap().term.screen;
+    let rendered = (screen.cols(), screen.rows());
     ui.shot("terminal");
+    let screen = &ui.app.tabs.shown().unwrap().term.screen;
+    assert_eq!(rendered, (screen.cols(), screen.rows()), "capture resized the TUI before it could redraw");
     ui.app.flip_opencode(id);
     ui.ready();
     ui.wait("launch hint", |_, v| {
