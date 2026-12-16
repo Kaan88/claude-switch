@@ -8,7 +8,7 @@ use claude_switch_core::transcript::{Item, ItemId, ItemKind};
 use serde_json::{Value, json};
 
 use super::{Hub, HubConfig, backoff_delay, push_coalesced};
-use crate::opencode_chat::fake_server::{FakeServer, Fixture, ResponseAction};
+use crate::opencode_chat::fake_server::{FakeServer, Fixture, RecordedRequest, ResponseAction};
 use crate::opencode_chat::link::LinkConfig;
 use crate::opencode_chat::types::{
     Attach, Command, Decision, Effect, Input, LinkState, Machine, ModelRef, Request, RequestError, Status, Update,
@@ -1048,6 +1048,75 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
 
 #[test]
 fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
+    use super::{AttachRequest, ChatEntry, ChatPort, CoordInbox, Coordinator, Outbox, Port};
+
+    let mut config = test_hub_config(PathBuf::new());
+    config.max_updates_per_chat = 2;
+    let wake_interval = config.wake_interval;
+    let inbox = Arc::new((Mutex::new(CoordInbox::default()), Condvar::new()));
+    let outbox = Arc::new(Mutex::new(Outbox::default()));
+    let port = ChatPort { chat_id: 1, inbox: Arc::clone(&inbox), outbox: Arc::clone(&outbox) };
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let (machine, _) = TestMachine::with_handler(|_, input| match input {
+        Input::Resync => vec![
+            Effect::Update(Update::Items { reset: true, upsert: vec![dummy_item(1, "snapshot")], remove: vec![] }),
+            Effect::Update(Update::Status(Box::default())),
+        ],
+        _ => Vec::new(),
+    });
+    let mut coord = Coordinator::new(config, Arc::clone(&inbox));
+    coord.chats.insert(
+        1,
+        ChatEntry::new(AttachRequest {
+            chat_id: 1,
+            _attach: Attach::default(),
+            machine,
+            outbox: Arc::clone(&outbox),
+            wake: Arc::new(move || wake_tx.send(()).unwrap()),
+        }),
+    );
+
+    let now = Instant::now();
+    let delta = || Update::Items { reset: false, upsert: vec![dummy_item(2, "delta")], remove: vec![] };
+    coord.push_chat_update(1, Update::Status(Box::default()), now);
+    assert_eq!(wake_rx.try_recv(), Ok(()));
+    coord.push_chat_update(1, delta(), now);
+    coord.push_chat_update(1, Update::Status(Box::default()), now);
+    coord.drain_local_inputs(now);
+    assert!(coord.chats[&1].overflow_latched);
+
+    // The first resync refilled the outbox. Overflow it again before running the wake timer.
+    coord.push_chat_update(1, delta(), now);
+    assert!(coord.chats[&1].paused_until_drain);
+    {
+        let out = outbox.lock().unwrap();
+        assert!(out.updates.is_empty());
+        assert!(out.notify_on_drain);
+    }
+    assert_eq!(wake_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    let wake_at = now + wake_interval;
+    assert_eq!(coord.next_deadline(), Some(wake_at));
+    coord.run_timers(wake_at);
+    assert_eq!(wake_rx.try_recv(), Ok(()), "an empty outbox still requests a drain");
+    // The notification is already delivered. Elapsing another interval cannot replace it.
+    coord.run_timers(wake_at + wake_interval);
+    assert_eq!(wake_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    assert!(port.drain().is_empty());
+    let drained = std::mem::take(&mut inbox.0.lock().unwrap().drained);
+    assert_eq!(drained, vec![1]);
+    coord.handle_drained(drained[0], wake_at + wake_interval);
+    assert!(!coord.chats[&1].paused_until_drain);
+    assert!(matches!(
+        port.drain().as_slice(),
+        [Update::Items { reset: true, upsert, .. }, Update::Status(_)] if upsert == &[dummy_item(1, "snapshot")]
+    ));
+}
+
+#[test]
+fn second_overflow_real_chat_recovers_after_drain() {
+    use crate::opencode_chat::panels::{DiffLoadState, McpLoadState};
     use crate::opencode_chat::session::Chat;
 
     let dir = Scratch::created("oc-hub-second-overflow");
@@ -1073,15 +1142,33 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
     });
     server
         .on("GET", "/api/session/ses_ov2/form", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/session", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/agent", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/model", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/session?parentID=ses_ov2", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": [] }),
+    });
+    server
+        .on("GET", "/api/session/ses_ov2/diff", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/agent", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": [{ "id": "build" }] }),
+    });
+    server.on("GET", "/api/model", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": [{ "id": "test-model", "providerID": "test", "enabled": true }] }),
+    });
+    server.on("GET", "/api/command", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": [{ "name": "review" }] }),
+    });
+    server.on("GET", "/api/mcp", |_| ResponseAction::Json { status: 200, body: json!({ "data": {} }) });
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
     let mut cfg = test_hub_config(reg_path);
     cfg.max_updates_per_chat = 2;
     cfg.wake_interval = Duration::from_millis(200);
+    cfg.link.sse_silence_timeout = Duration::from_secs(30);
+    let wake_interval = cfg.wake_interval;
     let hub = Hub::with_config(cfg);
     let attach = Attach {
         folder: dir.to_path_buf(),
@@ -1094,37 +1181,46 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
         wakes_cb.fetch_add(1, Ordering::SeqCst);
     });
 
-    // Wait for initial sync to finish and drain cleanly, then let the wake coalesce window expire.
-    assert!(server.wait_for_sse_connections(1, Duration::from_secs(5)));
-    let sync_deadline = Instant::now() + Duration::from_secs(5);
-    let mut synced = false;
-    while Instant::now() < sync_deadline && !synced {
-        for upd in port.drain() {
-            if matches!(upd, Update::Status(st) if st.loaded && matches!(st.link, LinkState::Ready { .. })) {
-                synced = true;
+    // Ready alone can describe a resync in progress, and the side panels can finish later.
+    // Drain through both, then observe a full interval with neither updates nor wakes.
+    let sync_deadline = Instant::now() + Duration::from_secs(8);
+    let mut latest = Status::default();
+    let mut last_activity = Instant::now();
+    let mut wake_count = 0;
+    loop {
+        let updates = port.drain();
+        let current_wakes = wakes.load(Ordering::SeqCst);
+        let now = Instant::now();
+        if !updates.is_empty() || current_wakes != wake_count {
+            last_activity = now;
+            wake_count = current_wakes;
+        }
+        for update in updates {
+            if let Update::Status(status) = update {
+                latest = *status;
             }
         }
-        std::thread::sleep(Duration::from_millis(15));
+        if latest.loaded
+            && !latest.session_sync_pending
+            && matches!(latest.link, LinkState::Ready { .. })
+            && !latest.agents.is_empty()
+            && !latest.models.is_empty()
+            && !latest.commands.is_empty()
+            && matches!(latest.panels.mcp, McpLoadState::Ready(_))
+            && matches!(latest.panels.diff, DiffLoadState::Ready(_))
+            && now.duration_since(last_activity) >= wake_interval
+        {
+            break;
+        }
+        assert!(now < sync_deadline, "startup did not settle: {latest:?}");
+        std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(synced);
-    std::thread::sleep(Duration::from_millis(230));
-    wakes.store(0, Ordering::SeqCst);
 
-    // 1. First event wakes immediately (`last_wake = T0`), starting the 200 ms coalesce interval.
-    server.push_event(&json!({
-        "id": "ev_wake_anchor",
-        "type": "session.renamed",
-        "data": {"sessionID": "ses_ov2", "title": "Anchor"}
-    }));
-    let anchor_deadline = Instant::now() + Duration::from_secs(2);
-    while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < anchor_deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(wakes.load(Ordering::SeqCst), 1, "anchor event triggers immediate wake");
-
-    // 2. Within the 200 ms coalesce window (WITHOUT draining), push alternating Status+Items
-    //    bursts so the queue overflows TWICE with zero PutBack entries -> outbox is emptied,
-    //    paused_until_drain = true, notify_on_drain = true, and wake_pending = true.
+    let message_reads = |requests: &[RecordedRequest]| {
+        requests.iter().filter(|req| req.method == "GET" && req.path == "/api/session/ses_ov2/message").count()
+    };
+    let reads_before_burst = message_reads(&server.requests());
+    // Deliver the burst without draining. A new snapshot read proves it overflowed the queue.
     for i in 0..8usize {
         server.push_event(&json!({
             "id": format!("ev_title_{i}"),
@@ -1142,23 +1238,22 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
             "data": {"sessionID": "ses_ov2", "assistantMessageID": format!("a_{i}"), "ordinal": 0, "text": format!("msg {i}")}
         }));
     }
-    // Wait for the burst to be processed while still inside the coalesce window, then verify the
-    // timer fires a follow-up wake even though the outbox queue is empty (notify_on_drain == true)!
-    let timer_deadline = Instant::now() + Duration::from_secs(3);
-    while wakes.load(Ordering::SeqCst) < 2 && Instant::now() < timer_deadline {
-        std::thread::sleep(Duration::from_millis(15));
-    }
     assert!(
-        wakes.load(Ordering::SeqCst) >= 2,
-        "coalesced timer must still wake for notify_on_drain after second overflow empties the queue"
+        server.wait_for_requests(Duration::from_secs(5), |requests| message_reads(requests) > reads_before_burst),
+        "burst should cause a resync before the window drains"
     );
 
-    // 3. Draining the empty outbox delivers the drain notification, unpausing and resyncing the chat!
-    let _ = port.drain();
+    // As the window would, drain in response to wakes and check the restored transcript.
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut resumed_with_reset = false;
     let mut resumed_with_status = false;
     while Instant::now() < deadline && !(resumed_with_reset && resumed_with_status) {
+        let current_wakes = wakes.load(Ordering::SeqCst);
+        if current_wakes == wake_count {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        wake_count = current_wakes;
         for upd in port.drain() {
             match upd {
                 Update::Items { reset: true, upsert, .. } => {
@@ -1169,16 +1264,16 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
                         resumed_with_reset = true;
                     }
                 }
-                Update::Status(st) if matches!(st.link, LinkState::Ready { .. }) && st.loaded => {
-                    resumed_with_status = true;
+                Update::Status(st) => {
+                    resumed_with_status =
+                        matches!(st.link, LinkState::Ready { .. }) && st.loaded && !st.session_sync_pending;
                 }
                 _ => {}
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(resumed_with_reset, "chat must unpause and re-emit reset Items after empty-queue overflow drain");
-    assert!(resumed_with_status, "chat must unpause and re-emit Status after empty-queue overflow drain");
+    assert!(resumed_with_reset, "chat must re-emit the transcript after overflow");
+    assert!(resumed_with_status, "chat must finish syncing again after overflow");
 }
 
 #[test]
