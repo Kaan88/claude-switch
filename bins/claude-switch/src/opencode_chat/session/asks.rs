@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::opencode_chat::types::{
-    AgentInfo, Ask, Choice, Field, FieldKind, FormAsk, ModelInfo, ModelRef, PermissionAsk,
+    AgentInfo, Ask, AskKey, Choice, Decision, Field, FieldKind, FormAsk, ModelInfo, ModelRef, PermissionAsk,
 };
 
 const MAX_CHILDREN: usize = 64;
 const MAX_ASKS: usize = 128;
 const MAX_SETTLED_REMEMBERED: usize = 512;
 const MAX_RESOURCES: usize = 256;
+const MAX_PERMISSION_TEXT_BYTES: usize = 64 * 1024;
+const MAX_PERMISSION_SCOPE_BYTES: usize = 256 * 1024;
 const MAX_FIELDS: usize = 64;
 const MAX_OPTIONS: usize = 128;
 pub(super) const MAX_CATALOG_RETRIES: u8 = 5;
@@ -25,13 +27,27 @@ pub(super) enum AskKind {
     Form,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StartAnswerError {
+    /// Key (session, id, or revision) no longer matches any pending ask.
+    Stale,
+    /// An answer HTTP request is already in flight or awaiting settlement confirmation.
+    AlreadyAnswering,
+    /// A previous reply was lost; waiting for a fresh server list to confirm it is still pending.
+    AwaitingConfirm,
+    /// Permission scope was incomplete; only `Decision::Reject` is permitted natively.
+    IncompleteScope,
+}
+
 #[derive(Clone, Debug)]
 struct PendingAsk {
     kind: AskKind,
-    session: String,
-    id: String,
+    key: AskKey,
     ask: Ask,
     answering: bool,
+    /// When `Some(seq)`, the ask cannot be answered again until a list snapshot issued with
+    /// `snapshot_seq > seq` still includes it.
+    needs_reconfirm_after: Option<u64>,
     confirm_at: Option<Instant>,
 }
 
@@ -45,12 +61,52 @@ pub(super) struct AsksState {
     /// an ask already settled by an event in this generation.
     settled: HashSet<(AskKind, String, String)>,
     settled_order: VecDeque<(AskKind, String, String)>,
+    next_revision: u64,
+    refresh_seq: u64,
 }
 
 impl AsksState {
-    pub(super) fn reset_settled_for_generation(&mut self) {
+    fn alloc_revision(&mut self) -> u64 {
+        let rev = self.next_revision.max(1);
+        self.next_revision = rev.saturating_add(1);
+        rev
+    }
+
+    pub(super) fn next_refresh_seq(&mut self) -> u64 {
+        self.refresh_seq = self.refresh_seq.saturating_add(1);
+        self.refresh_seq
+    }
+
+    /// Called on every new `Connected`: clears per-generation settled memory, suspends pending
+    /// timers, marks any previously in-flight answers as needing fresh confirmation, and bumps
+    /// every pending ask's revision so stale UI clicks from the previous connection cannot fire.
+    pub(super) fn on_connected(&mut self) {
         self.settled.clear();
         self.settled_order.clear();
+        let seq = self.refresh_seq;
+        for idx in 0..self.entries.len() {
+            let rev = self.alloc_revision();
+            let entry = &mut self.entries[idx];
+            entry.confirm_at = None;
+            if entry.answering {
+                entry.answering = false;
+                entry.needs_reconfirm_after = Some(seq);
+            }
+            set_entry_revision(entry, rev);
+        }
+    }
+
+    /// Called on disconnect: clears connected-only confirmation timers and locks any in-flight
+    /// answer behind fresh list confirmation.
+    pub(super) fn on_disconnected(&mut self) {
+        let seq = self.refresh_seq;
+        for entry in &mut self.entries {
+            entry.confirm_at = None;
+            if entry.answering {
+                entry.answering = false;
+                entry.needs_reconfirm_after = Some(seq);
+            }
+        }
     }
 
     pub(super) fn is_owned_session(&self, root: Option<&str>, sid: &str) -> bool {
@@ -119,11 +175,29 @@ impl AsksState {
     }
 
     fn refresh_subagent_labels(&mut self, child_id: &str, label: &str) {
-        for entry in &mut self.entries {
-            if entry.session == child_id {
-                match &mut entry.ask {
-                    Ask::Permission(p) => p.subagent = Some(label.to_owned()),
-                    Ask::Form(f) => f.subagent = Some(label.to_owned()),
+        for idx in 0..self.entries.len() {
+            if self.entries[idx].key.session == child_id {
+                let changed = match &mut self.entries[idx].ask {
+                    Ask::Permission(p) => {
+                        if p.subagent.as_deref() != Some(label) {
+                            p.subagent = Some(label.to_owned());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Ask::Form(f) => {
+                        if f.subagent.as_deref() != Some(label) {
+                            f.subagent = Some(label.to_owned());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if changed {
+                    let rev = self.alloc_revision();
+                    set_entry_revision(&mut self.entries[idx], rev);
                 }
             }
         }
@@ -131,11 +205,13 @@ impl AsksState {
 
     pub(super) fn upsert_permission_value(&mut self, root: Option<&str>, value: &Value) -> bool {
         let Some(perm) = parse_permission(root, self, value) else { return false };
-        let key = (AskKind::Permission, perm.session.clone(), perm.id.clone());
+        let key = (AskKind::Permission, perm.key.session.clone(), perm.key.id.clone());
         if self.settled.contains(&key) {
             return false;
         }
-        self.upsert_entry(AskKind::Permission, perm.session.clone(), perm.id.clone(), Ask::Permission(perm))
+        let session = perm.key.session.clone();
+        let id = perm.key.id.clone();
+        self.upsert_entry(AskKind::Permission, session, id, Ask::Permission(perm), None)
     }
 
     pub(super) fn upsert_form_value(&mut self, root: Option<&str>, value: &Value) -> bool {
@@ -146,51 +222,93 @@ impl AsksState {
             return false;
         }
         let Some(form) = parse_form(root, self, value) else { return false };
-        let key = (AskKind::Form, form.session.clone(), form.id.clone());
+        let key = (AskKind::Form, form.key.session.clone(), form.key.id.clone());
         if self.settled.contains(&key) {
             return false;
         }
-        self.upsert_entry(AskKind::Form, form.session.clone(), form.id.clone(), Ask::Form(form))
+        let session = form.key.session.clone();
+        let id = form.key.id.clone();
+        self.upsert_entry(AskKind::Form, session, id, Ask::Form(form), None)
     }
 
-    fn upsert_entry(&mut self, kind: AskKind, session: String, id: String, ask: Ask) -> bool {
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.kind == kind && e.session == session && e.id == id) {
-            if existing.ask != ask {
-                existing.ask = ask;
-                return true;
+    fn upsert_entry(
+        &mut self,
+        kind: AskKind,
+        session: String,
+        id: String,
+        mut ask: Ask,
+        snapshot_seq: Option<u64>,
+    ) -> bool {
+        if let Some(idx) =
+            self.entries.iter().position(|e| e.kind == kind && e.key.session == session && e.key.id == id)
+        {
+            let content_changed = !ask_content_eq(&self.entries[idx].ask, &ask);
+            let reconfirmed = snapshot_seq
+                .is_some_and(|seq| self.entries[idx].needs_reconfirm_after.is_some_and(|after| seq > after));
+            if !content_changed && !reconfirmed {
+                return false;
             }
-            return false;
+            let rev = self.alloc_revision();
+            set_ask_revision(&mut ask, rev);
+            let existing = &mut self.entries[idx];
+            if content_changed {
+                existing.ask = ask;
+            }
+            if reconfirmed {
+                existing.needs_reconfirm_after = None;
+            }
+            set_entry_revision(existing, rev);
+            return true;
         }
         if self.entries.len() >= MAX_ASKS {
             return false;
         }
-        self.entries.push(PendingAsk { kind, session, id, ask, answering: false, confirm_at: None });
+        let rev = self.alloc_revision();
+        set_ask_revision(&mut ask, rev);
+        let key = AskKey { session, id, revision: rev };
+        self.entries.push(PendingAsk {
+            kind,
+            key,
+            ask,
+            answering: false,
+            needs_reconfirm_after: None,
+            confirm_at: None,
+        });
         true
     }
 
     /// Replaces all pending permissions for `session` with the server snapshot (keeping any that
     /// were not settled and preserving oldest-first order for already-known entries).
-    pub(super) fn apply_permissions_snapshot(&mut self, root: Option<&str>, session: &str, body: &Value) {
+    pub(super) fn apply_permissions_snapshot(
+        &mut self,
+        root: Option<&str>,
+        session: &str,
+        body: &Value,
+        snapshot_seq: u64,
+    ) {
         let Some(arr) = extract_data_array(body) else { return };
         let mut live_ids: HashSet<String> = HashSet::new();
         for item in arr.iter().take(MAX_ASKS) {
             if let Some(perm) = parse_permission(root, self, item) {
-                if perm.session != session {
+                if perm.key.session != session {
                     continue;
                 }
-                let key = (AskKind::Permission, perm.session.clone(), perm.id.clone());
+                let key = (AskKind::Permission, perm.key.session.clone(), perm.key.id.clone());
                 if self.settled.contains(&key) {
                     continue;
                 }
-                live_ids.insert(perm.id.clone());
-                self.upsert_entry(AskKind::Permission, perm.session.clone(), perm.id.clone(), Ask::Permission(perm));
+                let sid = perm.key.session.clone();
+                let id = perm.key.id.clone();
+                live_ids.insert(id.clone());
+                self.upsert_entry(AskKind::Permission, sid, id, Ask::Permission(perm), Some(snapshot_seq));
             }
         }
-        self.entries.retain(|e| !(e.kind == AskKind::Permission && e.session == session && !live_ids.contains(&e.id)));
+        self.entries
+            .retain(|e| !(e.kind == AskKind::Permission && e.key.session == session && !live_ids.contains(&e.key.id)));
     }
 
     /// Replaces all pending forms for `session` with the server snapshot.
-    pub(super) fn apply_forms_snapshot(&mut self, root: Option<&str>, session: &str, body: &Value) {
+    pub(super) fn apply_forms_snapshot(&mut self, root: Option<&str>, session: &str, body: &Value, snapshot_seq: u64) {
         let Some(arr) = extract_data_array(body) else { return };
         let mut live_ids: HashSet<String> = HashSet::new();
         for item in arr.iter().take(MAX_ASKS) {
@@ -200,18 +318,21 @@ impl AsksState {
                 continue;
             }
             if let Some(form) = parse_form(root, self, item) {
-                if form.session != session {
+                if form.key.session != session {
                     continue;
                 }
-                let key = (AskKind::Form, form.session.clone(), form.id.clone());
+                let key = (AskKind::Form, form.key.session.clone(), form.key.id.clone());
                 if self.settled.contains(&key) {
                     continue;
                 }
-                live_ids.insert(form.id.clone());
-                self.upsert_entry(AskKind::Form, form.session.clone(), form.id.clone(), Ask::Form(form));
+                let sid = form.key.session.clone();
+                let id = form.key.id.clone();
+                live_ids.insert(id.clone());
+                self.upsert_entry(AskKind::Form, sid, id, Ask::Form(form), Some(snapshot_seq));
             }
         }
-        self.entries.retain(|e| !(e.kind == AskKind::Form && e.session == session && !live_ids.contains(&e.id)));
+        self.entries
+            .retain(|e| !(e.kind == AskKind::Form && e.key.session == session && !live_ids.contains(&e.key.id)));
     }
 
     pub(super) fn mark_settled(&mut self, kind: AskKind, session: &str, id: &str) -> bool {
@@ -225,37 +346,69 @@ impl AsksState {
             }
         }
         let before = self.entries.len();
-        self.entries.retain(|e| !(e.kind == kind && e.session == session && e.id == id));
+        self.entries.retain(|e| !(e.kind == kind && e.key.session == session && e.key.id == id));
         self.entries.len() != before
     }
 
-    /// Begins answering an ask by ID. Returns its owning session if eligible (exists and not
-    /// already being answered).
-    pub(super) fn start_answer(&mut self, kind: AskKind, id: &str) -> Option<String> {
-        let entry = self.entries.iter_mut().find(|e| e.kind == kind && e.id == id)?;
+    /// Validates an answer against the exact `(session, id, revision)` key, pending-confirmation
+    /// state, and permission scope completeness.
+    pub(super) fn start_answer(
+        &mut self,
+        kind: AskKind,
+        key: &AskKey,
+        decision: Option<Decision>,
+    ) -> Result<(), StartAnswerError> {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.kind == kind && e.key == *key) else {
+            return Err(StartAnswerError::Stale);
+        };
         if entry.answering {
-            return None;
+            return Err(StartAnswerError::AlreadyAnswering);
+        }
+        if entry.needs_reconfirm_after.is_some() {
+            return Err(StartAnswerError::AwaitingConfirm);
+        }
+        if kind == AskKind::Permission
+            && let Ask::Permission(p) = &entry.ask
+            && p.incomplete
+            && decision != Some(Decision::Reject)
+        {
+            return Err(StartAnswerError::IncompleteScope);
         }
         entry.answering = true;
         entry.confirm_at = None;
-        Some(entry.session.clone())
+        Ok(())
     }
 
     /// Called when an answer HTTP request returned 204/200: if the ask is still present (the
     /// settlement event hasn't arrived yet), schedule a confirmation poll at `now + ASK_CONFIRM_DELAY`.
     pub(super) fn answer_accepted(&mut self, kind: AskKind, session: &str, id: &str, now: Instant) -> Option<Instant> {
-        let entry = self.entries.iter_mut().find(|e| e.kind == kind && e.session == session && e.id == id)?;
+        let entry = self.entries.iter_mut().find(|e| e.kind == kind && e.key.session == session && e.key.id == id)?;
         let at = now + ASK_CONFIRM_DELAY;
         entry.confirm_at = Some(at);
         Some(at)
     }
 
-    /// Called when an answer HTTP request failed (non-404/409). Clears `answering` so the user
-    /// can retry manually; never automatically repeats an approval.
-    pub(super) fn answer_failed(&mut self, kind: AskKind, session: &str, id: &str) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.kind == kind && e.session == session && e.id == id) {
+    /// Called when an answer HTTP request was explicitly refused by the server (non-404/409).
+    /// Clears `answering` so the user can retry manually.
+    pub(super) fn answer_refused(&mut self, kind: AskKind, session: &str, id: &str) {
+        if let Some(entry) =
+            self.entries.iter_mut().find(|e| e.kind == kind && e.key.session == session && e.key.id == id)
+        {
             entry.answering = false;
             entry.confirm_at = None;
+        }
+    }
+
+    /// Called when an answer HTTP request was `NotSent`, `Lost`, or `Unreadable`.
+    /// Prevents answering again until a fresh list snapshot confirms the request is still pending.
+    pub(super) fn answer_lost(&mut self, kind: AskKind, session: &str, id: &str) {
+        let seq = self.refresh_seq;
+        if let Some(entry) =
+            self.entries.iter_mut().find(|e| e.kind == kind && e.key.session == session && e.key.id == id)
+        {
+            entry.answering = false;
+            entry.confirm_at = None;
+            entry.needs_reconfirm_after = Some(seq);
         }
     }
 
@@ -266,7 +419,7 @@ impl AsksState {
         for entry in &mut self.entries {
             if entry.confirm_at.is_some_and(|at| now >= at) {
                 entry.confirm_at = None;
-                let pair = (entry.kind, entry.session.clone());
+                let pair = (entry.kind, entry.key.session.clone());
                 if !due.contains(&pair) {
                     due.push(pair);
                 }
@@ -284,6 +437,89 @@ impl AsksState {
     }
 }
 
+fn set_ask_revision(ask: &mut Ask, revision: u64) {
+    match ask {
+        Ask::Permission(p) => p.key.revision = revision,
+        Ask::Form(f) => f.key.revision = revision,
+    }
+}
+
+fn set_entry_revision(entry: &mut PendingAsk, revision: u64) {
+    entry.key.revision = revision;
+    set_ask_revision(&mut entry.ask, revision);
+}
+
+fn ask_content_eq(a: &Ask, b: &Ask) -> bool {
+    match (a, b) {
+        (Ask::Permission(x), Ask::Permission(y)) => {
+            x.key.session == y.key.session
+                && x.key.id == y.key.id
+                && x.subagent == y.subagent
+                && x.action == y.action
+                && x.resources == y.resources
+                && x.save == y.save
+                && x.message == y.message
+                && x.incomplete == y.incomplete
+        }
+        (Ask::Form(x), Ask::Form(y)) => {
+            x.key.session == y.key.session
+                && x.key.id == y.key.id
+                && x.subagent == y.subagent
+                && x.title == y.title
+                && x.fields == y.fields
+        }
+        _ => false,
+    }
+}
+
+fn parse_scope_list(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+    budget: &mut usize,
+    incomplete: &mut bool,
+) -> Vec<String> {
+    let Some(raw) = obj.get(field) else {
+        return Vec::new();
+    };
+    if raw.is_null() {
+        return Vec::new();
+    }
+    let Some(arr) = raw.as_array() else {
+        *incomplete = true;
+        return Vec::new();
+    };
+    if arr.len() > MAX_RESOURCES {
+        *incomplete = true;
+    }
+    let mut out = Vec::with_capacity(arr.len().min(MAX_RESOURCES));
+    for item in arr.iter().take(MAX_RESOURCES) {
+        let Some(s) = item.as_str() else {
+            *incomplete = true;
+            continue;
+        };
+        let (bounded, cut) = bound_permission_text(s, (*budget).min(MAX_PERMISSION_TEXT_BYTES));
+        if cut {
+            *incomplete = true;
+        }
+        *budget = budget.saturating_sub(bounded.len());
+        if !bounded.is_empty() || s.is_empty() {
+            out.push(bounded);
+        }
+    }
+    out
+}
+
+fn bound_permission_text(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_owned(), false);
+    }
+    let mut end = max_bytes.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (raw[..end].to_owned(), true)
+}
+
 fn parse_permission(root: Option<&str>, state: &AsksState, value: &Value) -> Option<PermissionAsk> {
     let obj = value.as_object()?;
     let id = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
@@ -291,21 +527,43 @@ fn parse_permission(root: Option<&str>, state: &AsksState, value: &Value) -> Opt
     if !state.is_owned_session(root, &session) {
         return None;
     }
-    let action = obj.get("action").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
-    // Resources and save patterns are kept whole (never truncated; types.rs invariant).
-    let resources: Vec<String> = obj
-        .get("resources")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().take(MAX_RESOURCES).filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default();
-    let save: Vec<String> = obj
-        .get("save")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().take(MAX_RESOURCES).filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default();
-    let message = obj.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let raw_action = obj.get("action").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let mut incomplete = false;
+    let (action, action_cut) = bound_permission_text(raw_action, MAX_PERMISSION_TEXT_BYTES);
+    if action_cut {
+        incomplete = true;
+    }
+    let mut scope_budget = MAX_PERMISSION_SCOPE_BYTES;
+    let resources = parse_scope_list(obj, "resources", &mut scope_budget, &mut incomplete);
+    let save = parse_scope_list(obj, "save", &mut scope_budget, &mut incomplete);
+    let message = match obj.get("message") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                None
+            } else {
+                let (bounded, cut) = bound_permission_text(s, MAX_PERMISSION_TEXT_BYTES);
+                if cut {
+                    incomplete = true;
+                }
+                Some(bounded)
+            }
+        }
+        Some(_) => {
+            incomplete = true;
+            None
+        }
+    };
     let subagent = state.subagent_label(root, &session);
-    Some(PermissionAsk { id, session, subagent, action, resources, save, message })
+    Some(PermissionAsk {
+        key: AskKey { session, id, revision: 0 },
+        subagent,
+        action,
+        resources,
+        save,
+        message,
+        incomplete,
+    })
 }
 
 fn parse_form(root: Option<&str>, state: &AsksState, value: &Value) -> Option<FormAsk> {
@@ -318,7 +576,7 @@ fn parse_form(root: Option<&str>, state: &AsksState, value: &Value) -> Option<Fo
     let title = obj.get("title").and_then(Value::as_str).unwrap_or("Form").to_owned();
     let subagent = state.subagent_label(root, &session);
     let fields = parse_form_fields(obj);
-    Some(FormAsk { id, session, subagent, title, fields })
+    Some(FormAsk { key: AskKey { session, id, revision: 0 }, subagent, title, fields })
 }
 
 /// Strictly validates and maps a form's fields. Any unsupported field type (`number`, `integer`,

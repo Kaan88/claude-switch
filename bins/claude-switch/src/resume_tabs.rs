@@ -2069,6 +2069,7 @@ impl AppState {
             let attach = crate::opencode_chat::types::Attach {
                 folder: item.cwd.clone(),
                 session: oc.session.clone(),
+                planned_session: None,
                 project: oc.project.clone(),
                 unsent: oc.unsent.clone(),
             };
@@ -3098,6 +3099,7 @@ mod tests {
                 Attach {
                     folder: folder.clone(),
                     session: Some("ses_exact_1".into()),
+                    planned_session: None,
                     project: Some("proj_1".into()),
                     unsent,
                 },
@@ -3157,6 +3159,7 @@ mod tests {
                 Attach {
                     folder: folder.clone(),
                     session: Some("ses_Alpha".into()),
+                    planned_session: None,
                     project: Some("proj_A".into()),
                     unsent: vec![Unsent { id: "msg_1".into(), text: "survive restart".into() }],
                 },
@@ -3165,7 +3168,13 @@ mod tests {
             .unwrap();
         let _second = app
             .open_opencode_chat_tab(
-                Attach { folder: folder.clone(), session: Some("ses_alpha".into()), project: None, unsent: vec![] },
+                Attach {
+                    folder: folder.clone(),
+                    session: Some("ses_alpha".into()),
+                    planned_session: None,
+                    project: None,
+                    unsent: vec![],
+                },
                 None,
             )
             .unwrap();
@@ -3207,7 +3216,13 @@ mod tests {
 
         let chat = app
             .open_opencode_chat_tab(
-                Attach { folder: folder.clone(), session: Some("ses_comp".into()), project: None, unsent: vec![] },
+                Attach {
+                    folder: folder.clone(),
+                    session: Some("ses_comp".into()),
+                    planned_session: None,
+                    project: None,
+                    unsent: vec![],
+                },
                 None,
             )
             .unwrap();
@@ -3320,6 +3335,7 @@ mod tests {
                 Attach {
                     folder: folder.clone(),
                     session: Some("ses_open".into()),
+                    planned_session: None,
                     project: None,
                     unsent: vec![Unsent { id: "k1".into(), text: "already here".into() }],
                 },

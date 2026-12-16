@@ -230,6 +230,7 @@ impl OpenCodePane {
         Attach {
             folder: self.folder.clone(),
             session: self.status.session.clone(),
+            planned_session: None,
             project: self.status.project.clone(),
             unsent,
         }
@@ -595,6 +596,7 @@ impl OpenCodePane {
                     false,
                     vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")],
                 ),
+                SendState::Cancelling => ("Taking back…".to_owned(), false, Vec::new()),
                 SendState::Uncertain => (
                     "OpenCode may not have received this.".to_owned(),
                     true,
@@ -867,7 +869,7 @@ impl OpenCodePane {
     fn flush_earlier(&mut self) {
         if self.model.take_earlier_requested() {
             self.earlier_pending = true;
-            self.port.send(Command::Earlier);
+            let _ = self.port.send(Command::Earlier);
         }
     }
 
@@ -877,24 +879,24 @@ impl OpenCodePane {
             ComposerAction::Taken => None,
             ComposerAction::Redraw => Some(PaneEvent::Redraw),
             ComposerAction::Send(text) => {
-                self.port.send(Command::Send(text));
+                let _ = self.port.send(Command::Send { id: crate::opencode_chat::new_message_id(), text });
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Stop => {
-                self.port.send(Command::Stop);
+                let _ = self.port.send(Command::Stop);
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::StartServer => {
-                self.port.send(Command::StartServer);
+                let _ = self.port.send(Command::StartServer);
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
             ComposerAction::PickModel(model) => {
-                self.port.send(Command::Model(model));
+                let _ = self.port.send(Command::Model(model));
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::PickAgent(agent) => {
-                self.port.send(Command::Agent(agent));
+                let _ = self.port.send(Command::Agent(agent));
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Copy(text) => Some(PaneEvent::Copy(text)),
@@ -904,7 +906,7 @@ impl OpenCodePane {
     fn handle_ask_event(&mut self, event: Option<AskEvent>) -> Option<PaneEvent> {
         match event? {
             AskEvent::Command(cmd) => {
-                self.port.send(cmd);
+                let _ = self.port.send(cmd);
                 Some(PaneEvent::Redraw)
             }
             AskEvent::Terminal => Some(PaneEvent::OpenTerminal),
@@ -1168,9 +1170,9 @@ impl OpenCodePane {
                     OutgoingHit::Resend(id) => {
                         if let Some(pos) = self.extra_unsent.iter().position(|o| o.id == id) {
                             let item = self.extra_unsent.remove(pos);
-                            self.port.send(Command::Send(item.text));
+                            let _ = self.port.send(Command::Send { id: item.id, text: item.text });
                         } else {
-                            self.port.send(Command::Resend(id));
+                            let _ = self.port.send(Command::Resend(id));
                         }
                     }
                     OutgoingHit::TakeBack(id) => {
@@ -1178,7 +1180,7 @@ impl OpenCodePane {
                             let item = self.extra_unsent.remove(pos);
                             self.composer.put_back(&item.text);
                         } else {
-                            self.port.send(Command::TakeBack(id));
+                            let _ = self.port.send(Command::TakeBack(id));
                         }
                     }
                 }

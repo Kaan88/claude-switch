@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use self::asks::{
-    AskKind, AsksState, MAX_CATALOG_RETRIES, catalog_retry_delay, parse_agents, parse_model_ref, parse_models,
+    AskKind, AsksState, MAX_CATALOG_RETRIES, StartAnswerError, catalog_retry_delay, parse_agents, parse_model_ref,
+    parse_models,
 };
 use self::reducer::Conversation;
 use self::send::{
@@ -28,6 +29,15 @@ use crate::opencode_chat::types::{
     Update,
 };
 
+pub fn new_message_id() -> String {
+    generate_id("msg_")
+}
+
+#[allow(dead_code)] // Re-exported as `opencode_chat::new_session_id` for the window/tab layer.
+pub fn new_session_id() -> String {
+    generate_id("ses_")
+}
+
 const MAX_SEEN_EVENT_IDS: usize = 8192;
 const MAX_BUFFERED_EVENTS: usize = 4096;
 const GAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -35,21 +45,22 @@ const GAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug)]
 enum PendingCall {
     CreateSession { id: String },
+    ProbePlannedSession { generation: u64, session: String },
     SyncSession { generation: u64 },
     SyncMessages { generation: u64 },
     SyncInbox { generation: u64 },
     SyncActive { generation: u64 },
-    SyncPermissions { generation: u64 },
-    SyncForms { generation: u64 },
+    SyncPermissions { generation: u64, snapshot_seq: u64 },
+    SyncForms { generation: u64, snapshot_seq: u64 },
     RefreshSession { generation: u64 },
-    RefreshMessages { generation: u64 },
+    RefreshMessages { generation: u64, snapshot_seq: u64 },
     RefreshInbox { generation: u64 },
     RefreshActive { generation: u64 },
     EarlierMessages { generation: u64 },
     FetchMessage { generation: u64, id: String, for_outbox_check: bool },
     Children { generation: u64, parent: String },
-    RefreshPermissions { generation: u64, session: String },
-    RefreshForms { generation: u64, session: String },
+    RefreshPermissions { generation: u64, session: String, snapshot_seq: u64 },
+    RefreshForms { generation: u64, session: String, snapshot_seq: u64 },
     Agents { generation: u64 },
     Models { generation: u64 },
     Prompt { id: String },
@@ -75,27 +86,31 @@ struct SyncState {
     inbox_body: Option<Value>,
     active_body: Option<Value>,
     permissions_body: Option<Value>,
+    permissions_snapshot_seq: u64,
     forms_body: Option<Value>,
+    forms_snapshot_seq: u64,
     buffered_events: Vec<Value>,
     overflowed: bool,
 }
 
 impl SyncState {
-    fn new(generation: u64) -> Self {
+    fn new(generation: u64, preloaded_session: Option<Value>, perm_seq: u64, form_seq: u64) -> Self {
         Self {
             generation,
-            pending_session: true,
+            pending_session: preloaded_session.is_none(),
             pending_messages: true,
             pending_inbox: true,
             pending_active: true,
             pending_permissions: true,
             pending_forms: true,
-            session_body: None,
+            session_body: preloaded_session,
             messages_body: None,
             inbox_body: None,
             active_body: None,
             permissions_body: None,
+            permissions_snapshot_seq: perm_seq,
             forms_body: None,
+            forms_snapshot_seq: form_seq,
             buffered_events: Vec::new(),
             overflowed: false,
         }
@@ -114,6 +129,14 @@ impl SyncState {
 pub struct Chat {
     folder: PathBuf,
     session: Option<String>,
+    /// Client-chosen session ID for a not-yet-created chat. Used by `CreateSession` and probed
+    /// on reconnect after a crash/restart before offering Resend/TakeBack or creating a session.
+    planned_session: Option<String>,
+    /// True once `planned_session` was confirmed 404 on the server (or no planned session exists).
+    planned_session_absent: bool,
+    probing_planned_session: bool,
+    planned_probe_retries: u8,
+    planned_probe_retry_at: Option<Instant>,
     project: Option<String>,
     title: Option<String>,
     /// Server-confirmed agent (or pre-creation choice before a session exists).
@@ -162,11 +185,21 @@ pub struct Chat {
 
 impl Chat {
     pub fn new(attach: Attach) -> Self {
-        let has_session = attach.session.is_some();
-        let outbox = Outbox::from_unsent(attach.unsent, has_session);
+        let session = attach.session.filter(|s| !s.is_empty());
+        let planned_session = if session.is_some() { None } else { attach.planned_session.filter(|s| !s.is_empty()) };
+        let has_session = session.is_some();
+        let may_have_session = has_session || planned_session.is_some();
+        let planned_session_absent = planned_session.is_none();
+        let loaded = !has_session && (planned_session.is_none() || attach.unsent.is_empty());
+        let outbox = Outbox::from_unsent(attach.unsent, may_have_session);
         Self {
             folder: attach.folder,
-            session: attach.session,
+            session,
+            planned_session,
+            planned_session_absent,
+            probing_planned_session: false,
+            planned_probe_retries: 0,
+            planned_probe_retry_at: None,
             project: attach.project,
             title: None,
             agent: None,
@@ -187,7 +220,7 @@ impl Chat {
             connected: false,
             generation: 0,
             run: RunState::Idle,
-            loaded: !has_session,
+            loaded,
             staged_revert: false,
             notice: None,
             conversation: Conversation::default(),
@@ -202,6 +235,10 @@ impl Chat {
             scheduled_wake: None,
             last_status: None,
         }
+    }
+
+    fn may_have_session(&self) -> bool {
+        self.session.is_some() || (self.planned_session.is_some() && !self.planned_session_absent)
     }
 
     fn call(&mut self, effects: &mut Vec<Effect>, request: Request, kind: PendingCall) -> u64 {
@@ -241,7 +278,10 @@ impl Chat {
         self.models_retries = 0;
         self.agents_retry_at = None;
         self.models_retry_at = None;
-        self.asks.reset_settled_for_generation();
+        self.probing_planned_session = false;
+        self.planned_probe_retries = 0;
+        self.planned_probe_retry_at = None;
+        self.asks.on_connected();
         self.conversation.loading_earlier = false;
         self.in_flight_agent = None;
         self.in_flight_model = None;
@@ -250,20 +290,59 @@ impl Chat {
         self.call(effects, Request::Agents { folder: self.folder.clone() }, PendingCall::Agents { generation });
         self.call(effects, Request::Models { folder: self.folder.clone() }, PendingCall::Models { generation });
 
-        let Some(session) = self.session.clone() else {
-            self.loaded = true;
-            self.sync = None;
-            // Reset connected-retry counts on a new connection before retrying CreateSession.
-            let _ = self.outbox.on_connected(generation, false);
-            // If the user already sent a message before connecting, create the session now.
-            self.maybe_create_session(now, effects);
+        if let Some(session) = self.session.clone() {
+            self.start_session_sync(now, generation, session, None, effects);
             return;
-        };
+        }
+
+        self.sync = None;
+        self.outbox.on_connected(generation, false);
+
+        // If the window supplied a planned session ID that hasn't been confirmed absent yet,
+        // probe whether it already exists on the server before offering anything or creating one.
+        if self.planned_session.is_some() && !self.planned_session_absent {
+            self.ensure_planned_session_probe(effects);
+            return;
+        }
+
+        self.loaded = true;
+        // If the user already sent a message before connecting, create the session now.
+        self.maybe_create_session(now, effects);
+    }
+
+    fn ensure_planned_session_probe(&mut self, effects: &mut Vec<Effect>) {
+        if self.session.is_some() || !self.connected || self.planned_session_absent || self.probing_planned_session {
+            return;
+        }
+        let Some(session) = self.planned_session.clone() else { return };
+        let generation = self.generation;
+        self.probing_planned_session = true;
+        self.planned_probe_retry_at = None;
+        self.call(
+            effects,
+            Request::Session { session: session.clone() },
+            PendingCall::ProbePlannedSession { generation, session },
+        );
+    }
+
+    fn start_session_sync(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        session: String,
+        preloaded_session: Option<Value>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let perm_seq = self.asks.next_refresh_seq();
+        let form_seq = self.asks.next_refresh_seq();
+        let need_session_call = preloaded_session.is_none();
 
         // Start a synchronized snapshot cycle for this generation; events arriving meanwhile are
         // buffered and replayed over the snapshots by identity.
-        self.sync = Some(SyncState::new(generation));
-        self.call(effects, Request::Session { session: session.clone() }, PendingCall::SyncSession { generation });
+        self.sync = Some(SyncState::new(generation, preloaded_session, perm_seq, form_seq));
+        if need_session_call {
+            self.call(effects, Request::Session { session: session.clone() }, PendingCall::SyncSession { generation });
+        }
         self.call(
             effects,
             Request::Messages { session: session.clone(), cursor: None },
@@ -275,26 +354,24 @@ impl Chat {
         self.call(
             effects,
             Request::Permissions { session: session.clone() },
-            PendingCall::SyncPermissions { generation },
+            PendingCall::SyncPermissions { generation, snapshot_seq: perm_seq },
         );
-        self.call(effects, Request::Forms { session: session.clone() }, PendingCall::SyncForms { generation });
         self.call(
             effects,
-            Request::Children { parent: session.clone() },
-            PendingCall::Children { generation, parent: session.clone() },
+            Request::Forms { session: session.clone() },
+            PendingCall::SyncForms { generation, snapshot_seq: form_seq },
+        );
+        self.call(
+            effects,
+            Request::Children { parent: session },
+            PendingCall::Children { generation, parent: self.session.clone().unwrap_or_default() },
         );
 
-        // Reconcile uncertain / `Attach.unsent` / previously-in-flight prompts against the server.
-        let check_ids = self.outbox.on_connected(generation, true);
+        // Reconcile uncertain / `Attach.unsent` / previously-in-flight prompts against the server:
+        // Inbox is read FIRST (`sync_inbox_ticket`), and only IDs absent from both `SyncMessages`
+        // and `SyncInbox` trigger `Request::Message { id }` in phase 2.
+        self.outbox.on_connected(generation, true);
         self.outbox.mark_inbox_check_in_flight(sync_inbox_ticket);
-        for id in check_ids {
-            let msg_ticket = self.call(
-                effects,
-                Request::Message { session: session.clone(), id: id.clone() },
-                PendingCall::FetchMessage { generation, id: id.clone(), for_outbox_check: true },
-            );
-            self.outbox.mark_message_check_in_flight(&id, msg_ticket);
-        }
 
         // Dispatch any `NotSent` prompts queued while disconnected, and any queued agent/model changes.
         self.dispatch_pending_sends(now, effects);
@@ -307,9 +384,20 @@ impl Chat {
             self.sync = None;
             self.conversation.loading_earlier = false;
             self.gap_poll_at = None;
+            self.agents_retry_at = None;
+            self.models_retry_at = None;
+            self.probing_planned_session = false;
+            self.planned_probe_retry_at = None;
+            self.scheduled_wake = None;
+            self.asks.on_disconnected();
             self.outbox.on_disconnected();
         }
         self.link = link;
+    }
+
+    fn handle_resync(&mut self) {
+        self.conversation.request_full_resync();
+        self.last_status = None;
     }
 
     fn handle_event(&mut self, now: Instant, generation: u64, event: Value, effects: &mut Vec<Effect>) {
@@ -361,15 +449,21 @@ impl Chat {
                         .or_else(|| data.get("agent").and_then(Value::as_str).filter(|s| !s.trim().is_empty()));
                     if self.asks.register_child(self.session.as_deref(), sid, parent, label) && self.connected {
                         let generation = self.generation;
+                        let perm_seq = self.asks.next_refresh_seq();
+                        let form_seq = self.asks.next_refresh_seq();
                         self.call(
                             effects,
                             Request::Permissions { session: sid.to_owned() },
-                            PendingCall::RefreshPermissions { generation, session: sid.to_owned() },
+                            PendingCall::RefreshPermissions {
+                                generation,
+                                session: sid.to_owned(),
+                                snapshot_seq: perm_seq,
+                            },
                         );
                         self.call(
                             effects,
                             Request::Forms { session: sid.to_owned() },
-                            PendingCall::RefreshForms { generation, session: sid.to_owned() },
+                            PendingCall::RefreshForms { generation, session: sid.to_owned(), snapshot_seq: form_seq },
                         );
                     }
                 } else if self.session.as_deref() == Some(sid) {
@@ -456,6 +550,7 @@ impl Chat {
                         && let Some(session) = self.session.clone()
                     {
                         let generation = self.generation;
+                        let snapshot_seq = self.conversation.mutation_seq();
                         self.call(
                             effects,
                             Request::Inbox { session: session.clone() },
@@ -464,7 +559,7 @@ impl Chat {
                         self.call(
                             effects,
                             Request::Messages { session, cursor: None },
-                            PendingCall::RefreshMessages { generation },
+                            PendingCall::RefreshMessages { generation, snapshot_seq },
                         );
                     }
                 }
@@ -725,6 +820,49 @@ impl Chat {
             PendingCall::CreateSession { id } => {
                 self.handle_create_session_reply(now, id, ticket, result, effects);
             }
+            PendingCall::ProbePlannedSession { generation, session } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.probing_planned_session = false;
+                if self.session.is_some() {
+                    return;
+                }
+                match result {
+                    Ok(body) => {
+                        self.planned_probe_retries = 0;
+                        self.planned_probe_retry_at = None;
+                        self.session = Some(session.clone());
+                        self.planned_session = None;
+                        self.planned_session_absent = false;
+                        self.apply_session_info(&body);
+                        self.outbox.session_ready();
+                        self.start_session_sync(now, generation, session, Some(body), effects);
+                    }
+                    Err(RequestError::Refused { status: 404, .. }) => {
+                        self.planned_probe_retries = 0;
+                        self.planned_probe_retry_at = None;
+                        self.planned_session_absent = true;
+                        self.loaded = true;
+                        let actions = self.outbox.on_planned_session_absent();
+                        self.apply_outbox_actions(actions, effects);
+                        self.maybe_create_session(now, effects);
+                    }
+                    Err(_) => {
+                        if self.connected {
+                            let next_retries = self.planned_probe_retries.saturating_add(1);
+                            if next_retries > MAX_CONNECTED_RETRIES {
+                                self.notice = Some(
+                                    "Could not check whether the session exists on the OpenCode server.".to_owned(),
+                                );
+                            } else {
+                                self.planned_probe_retries = next_retries;
+                                self.planned_probe_retry_at = Some(now + RETRY_DELAY);
+                            }
+                        }
+                    }
+                }
+            }
             PendingCall::SyncSession { generation } => {
                 if generation != self.generation {
                     return;
@@ -799,7 +937,7 @@ impl Chat {
                     self.maybe_finish_sync(now, effects);
                 }
             }
-            PendingCall::SyncPermissions { generation } => {
+            PendingCall::SyncPermissions { generation, snapshot_seq } => {
                 if generation != self.generation {
                     return;
                 }
@@ -807,13 +945,14 @@ impl Chat {
                     && sync.generation == generation
                 {
                     sync.pending_permissions = false;
+                    sync.permissions_snapshot_seq = snapshot_seq;
                     if let Ok(body) = result {
                         sync.permissions_body = Some(body);
                     }
                     self.maybe_finish_sync(now, effects);
                 }
             }
-            PendingCall::SyncForms { generation } => {
+            PendingCall::SyncForms { generation, snapshot_seq } => {
                 if generation != self.generation {
                     return;
                 }
@@ -821,6 +960,7 @@ impl Chat {
                     && sync.generation == generation
                 {
                     sync.pending_forms = false;
+                    sync.forms_snapshot_seq = snapshot_seq;
                     if let Ok(body) = result {
                         sync.forms_body = Some(body);
                     }
@@ -834,11 +974,11 @@ impl Chat {
                     self.apply_session_info(&body);
                 }
             }
-            PendingCall::RefreshMessages { generation } => {
+            PendingCall::RefreshMessages { generation, snapshot_seq } => {
                 if generation == self.generation
                     && let Ok(body) = result
                 {
-                    self.conversation.apply_newest_snapshot(&body, generation);
+                    self.conversation.apply_newest_snapshot(&body, generation, Some(snapshot_seq));
                     let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
                     self.apply_outbox_actions(actions, effects);
                 }
@@ -921,31 +1061,37 @@ impl Chat {
                 if let Ok(body) = result {
                     let child_ids = self.asks.apply_children_snapshot(self.session.as_deref(), &parent, &body);
                     for cid in child_ids {
+                        let perm_seq = self.asks.next_refresh_seq();
+                        let form_seq = self.asks.next_refresh_seq();
                         self.call(
                             effects,
                             Request::Permissions { session: cid.clone() },
-                            PendingCall::RefreshPermissions { generation, session: cid.clone() },
+                            PendingCall::RefreshPermissions {
+                                generation,
+                                session: cid.clone(),
+                                snapshot_seq: perm_seq,
+                            },
                         );
                         self.call(
                             effects,
                             Request::Forms { session: cid.clone() },
-                            PendingCall::RefreshForms { generation, session: cid },
+                            PendingCall::RefreshForms { generation, session: cid, snapshot_seq: form_seq },
                         );
                     }
                 }
             }
-            PendingCall::RefreshPermissions { generation, session } => {
+            PendingCall::RefreshPermissions { generation, session, snapshot_seq } => {
                 if generation == self.generation
                     && let Ok(body) = result
                 {
-                    self.asks.apply_permissions_snapshot(self.session.as_deref(), &session, &body);
+                    self.asks.apply_permissions_snapshot(self.session.as_deref(), &session, &body, snapshot_seq);
                 }
             }
-            PendingCall::RefreshForms { generation, session } => {
+            PendingCall::RefreshForms { generation, session, snapshot_seq } => {
                 if generation == self.generation
                     && let Ok(body) = result
                 {
-                    self.asks.apply_forms_snapshot(self.session.as_deref(), &session, &body);
+                    self.asks.apply_forms_snapshot(self.session.as_deref(), &session, &body, snapshot_seq);
                 }
             }
             PendingCall::Agents { generation } => {
@@ -988,7 +1134,7 @@ impl Chat {
             }
             PendingCall::CancelInbox { id } => {
                 let already = self.conversation.has_message(&id);
-                let actions = self.outbox.on_cancel_reply(&id, result.as_ref(), already, self.connected);
+                let actions = self.outbox.on_cancel_reply(&id, ticket, result.as_ref(), already, self.connected);
                 self.apply_outbox_actions(actions, effects);
             }
             PendingCall::Interrupt => match result {
@@ -1099,15 +1245,21 @@ impl Chat {
                     .unwrap_or(&requested_id)
                     .to_owned();
                 self.session = Some(sid);
+                self.planned_session = None;
+                self.planned_session_absent = false;
                 self.loaded = true;
                 self.apply_session_info(&body);
                 self.outbox.session_ready();
                 self.dispatch_pending_sends(now, effects);
                 self.dispatch_pending_selections(effects);
             }
-            Err(RequestError::NotSent | RequestError::Lost | RequestError::Unreadable(_)) => {
+            Err(err @ (RequestError::NotSent | RequestError::Lost | RequestError::Unreadable(_))) => {
                 if !is_current {
                     return;
+                }
+                if matches!(err, RequestError::Lost | RequestError::Unreadable(_)) {
+                    // The server may have created `requested_id`; on reconnect, probe first.
+                    self.planned_session_absent = false;
                 }
                 // `POST /api/session` with a client-made `ses_` ID is idempotent (contract §2).
                 // Bound connected retries the same way as `Prompt` so it cannot loop forever.
@@ -1159,10 +1311,11 @@ impl Chat {
                 // `Always` or `Reject` can settle sibling permissions on the server.
                 if matches!(decision, Some(Decision::Always | Decision::Reject)) && self.connected {
                     let generation = self.generation;
+                    let snapshot_seq = self.asks.next_refresh_seq();
                     self.call(
                         effects,
                         Request::Permissions { session: session.to_owned() },
-                        PendingCall::RefreshPermissions { generation, session: session.to_owned() },
+                        PendingCall::RefreshPermissions { generation, session: session.to_owned(), snapshot_seq },
                     );
                 }
             }
@@ -1172,28 +1325,34 @@ impl Chat {
                 self.notice = Some("That request was already settled elsewhere.".to_owned());
             }
             Err(RequestError::Refused { status, tag, message }) => {
-                self.asks.answer_failed(kind, session, id);
+                self.asks.answer_refused(kind, session, id);
                 self.notice = Some(format_refusal(status, &tag, &message));
             }
             Err(RequestError::NotSent | RequestError::Lost | RequestError::Unreadable(_)) => {
-                // Never repeat an approval automatically; refresh the list to see if it settled.
-                self.asks.answer_failed(kind, session, id);
+                // Never repeat an approval automatically; lock answering until a fresh list
+                // issued after this failure confirms the request is still pending.
+                self.asks.answer_lost(kind, session, id);
                 self.notice = Some("Could not confirm the answer with OpenCode.".to_owned());
                 if self.connected {
                     let generation = self.generation;
+                    let snapshot_seq = self.asks.next_refresh_seq();
                     match kind {
                         AskKind::Permission => {
                             self.call(
                                 effects,
                                 Request::Permissions { session: session.to_owned() },
-                                PendingCall::RefreshPermissions { generation, session: session.to_owned() },
+                                PendingCall::RefreshPermissions {
+                                    generation,
+                                    session: session.to_owned(),
+                                    snapshot_seq,
+                                },
                             );
                         }
                         AskKind::Form => {
                             self.call(
                                 effects,
                                 Request::Forms { session: session.to_owned() },
-                                PendingCall::RefreshForms { generation, session: session.to_owned() },
+                                PendingCall::RefreshForms { generation, session: session.to_owned(), snapshot_seq },
                             );
                         }
                     }
@@ -1214,7 +1373,7 @@ impl Chat {
             self.apply_session_info(body);
         }
         if let Some(body) = &sync.messages_body {
-            self.conversation.apply_newest_snapshot(body, generation);
+            self.conversation.apply_newest_snapshot(body, generation, None);
             self.loaded = true;
         }
         let delivered_ids = self.conversation.message_ids();
@@ -1231,12 +1390,12 @@ impl Chat {
         if let Some(body) = &sync.permissions_body
             && let Some(session) = self.session.as_deref()
         {
-            self.asks.apply_permissions_snapshot(self.session.as_deref(), session, body);
+            self.asks.apply_permissions_snapshot(self.session.as_deref(), session, body, sync.permissions_snapshot_seq);
         }
         if let Some(body) = &sync.forms_body
             && let Some(session) = self.session.as_deref()
         {
-            self.asks.apply_forms_snapshot(self.session.as_deref(), session, body);
+            self.asks.apply_forms_snapshot(self.session.as_deref(), session, body, sync.forms_snapshot_seq);
         }
 
         // Replay all events of this generation that arrived during snapshot fetching.
@@ -1249,10 +1408,11 @@ impl Chat {
             && let Some(session) = self.session.clone()
         {
             // Buffer overflowed during sync: trigger a fresh message & active refresh.
+            let snapshot_seq = self.conversation.mutation_seq();
             self.call(
                 effects,
                 Request::Messages { session: session.clone(), cursor: None },
-                PendingCall::RefreshMessages { generation },
+                PendingCall::RefreshMessages { generation, snapshot_seq },
             );
             self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
         }
@@ -1320,8 +1480,12 @@ impl Chat {
 
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
         match command {
-            Command::Send(text) => {
-                if text.trim().is_empty() {
+            Command::Send { id, text } => {
+                if id.is_empty() || text.trim().is_empty() {
+                    return;
+                }
+                // A Send with an ID already known in the outbox or conversation does nothing.
+                if self.outbox.has_id(&id) || self.conversation.has_message(&id) {
                     return;
                 }
                 if text.len() > MAX_PROMPT_BYTES {
@@ -1334,7 +1498,6 @@ impl Chat {
                     effects.push(Effect::Update(Update::PutBack(text)));
                     return;
                 }
-                let id = generate_id("msg_");
                 let has_session = self.session.is_some();
                 self.outbox.enqueue_new(id, text, has_session);
                 if has_session {
@@ -1343,23 +1506,50 @@ impl Chat {
                     self.maybe_create_session(now, effects);
                 }
             }
+            Command::Adopt(unsent) => {
+                let delivered = self.conversation.message_ids();
+                let needs_check = self.outbox.adopt(unsent, &delivered, self.may_have_session());
+                if needs_check && self.connected {
+                    if let Some(session) = self.session.clone() {
+                        if self.sync.is_none() {
+                            let generation = self.generation;
+                            let ticket = self.call(
+                                effects,
+                                Request::Inbox { session },
+                                PendingCall::RefreshInbox { generation },
+                            );
+                            self.outbox.mark_inbox_check_in_flight(ticket);
+                        }
+                    } else if self.planned_session.is_some() && !self.planned_session_absent {
+                        self.ensure_planned_session_probe(effects);
+                    }
+                }
+            }
             Command::Resend(id) => {
                 if let Some(reason) = self.sending_blocked_reason() {
                     self.notice = Some(reason);
                     return;
                 }
                 let has_session = self.session.is_some();
-                let actions = self.outbox.resend(&id, self.connected, has_session);
+                let may_have_session = self.may_have_session();
+                let actions = self.outbox.resend(&id, self.connected, has_session, may_have_session);
                 self.apply_outbox_actions(actions, effects);
                 if has_session {
                     self.dispatch_pending_sends(now, effects);
+                } else if !self.planned_session_absent && self.planned_session.is_some() {
+                    self.ensure_planned_session_probe(effects);
                 } else {
                     self.maybe_create_session(now, effects);
                 }
             }
             Command::TakeBack(id) => {
-                let actions = self.outbox.take_back(&id, self.connected, self.session.is_some());
+                let has_session = self.session.is_some();
+                let may_have_session = self.may_have_session();
+                let actions = self.outbox.take_back(&id, self.connected, has_session, may_have_session);
                 self.apply_outbox_actions(actions, effects);
+                if !has_session && self.planned_session.is_some() && !self.planned_session_absent {
+                    self.ensure_planned_session_probe(effects);
+                }
                 self.dispatch_pending_sends(now, effects);
             }
             Command::Stop => {
@@ -1407,47 +1597,61 @@ impl Chat {
                     self.dispatch_pending_selections(effects);
                 }
             }
-            Command::Permission { id, decision, message } => {
+            Command::Permission { key, decision, message } => {
                 if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
                     self.notice = Some("Cannot answer permission request while disconnected.".to_owned());
                     return;
                 }
-                if let Some(session) = self.asks.start_answer(AskKind::Permission, &id) {
-                    let message = message
-                        .filter(|_| decision == Decision::Reject)
-                        .map(|m| m.trim().to_owned())
-                        .filter(|m| !m.is_empty());
-                    self.call(
-                        effects,
-                        Request::PermissionReply { session: session.clone(), id: id.clone(), decision, message },
-                        PendingCall::PermissionReply { session, id, decision },
-                    );
+                match self.asks.start_answer(AskKind::Permission, &key, Some(decision)) {
+                    Ok(()) => {
+                        let message = message
+                            .filter(|_| decision == Decision::Reject)
+                            .map(|m| m.trim().to_owned())
+                            .filter(|m| !m.is_empty());
+                        self.call(
+                            effects,
+                            Request::PermissionReply {
+                                session: key.session.clone(),
+                                id: key.id.clone(),
+                                decision,
+                                message,
+                            },
+                            PendingCall::PermissionReply { session: key.session, id: key.id, decision },
+                        );
+                    }
+                    Err(err) => self.note_ask_rejected(err),
                 }
             }
-            Command::FormReply { id, answer } => {
+            Command::FormReply { key, answer } => {
                 if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
                     self.notice = Some("Cannot answer form while disconnected.".to_owned());
                     return;
                 }
-                if let Some(session) = self.asks.start_answer(AskKind::Form, &id) {
-                    self.call(
-                        effects,
-                        Request::FormReply { session: session.clone(), id: id.clone(), answer },
-                        PendingCall::FormReply { session, id },
-                    );
+                match self.asks.start_answer(AskKind::Form, &key, None) {
+                    Ok(()) => {
+                        self.call(
+                            effects,
+                            Request::FormReply { session: key.session.clone(), id: key.id.clone(), answer },
+                            PendingCall::FormReply { session: key.session, id: key.id },
+                        );
+                    }
+                    Err(err) => self.note_ask_rejected(err),
                 }
             }
-            Command::FormCancel { id } => {
+            Command::FormCancel { key } => {
                 if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
                     self.notice = Some("Cannot cancel form while disconnected.".to_owned());
                     return;
                 }
-                if let Some(session) = self.asks.start_answer(AskKind::Form, &id) {
-                    self.call(
-                        effects,
-                        Request::FormCancel { session: session.clone(), id: id.clone() },
-                        PendingCall::FormCancel { session, id },
-                    );
+                match self.asks.start_answer(AskKind::Form, &key, None) {
+                    Ok(()) => {
+                        self.call(
+                            effects,
+                            Request::FormCancel { session: key.session.clone(), id: key.id.clone() },
+                            PendingCall::FormCancel { session: key.session, id: key.id },
+                        );
+                    }
+                    Err(err) => self.note_ask_rejected(err),
                 }
             }
             Command::StartServer => {
@@ -1495,25 +1699,32 @@ impl Chat {
 
         // 3. Confirm settled asks if the SSE event didn't arrive within `ASK_CONFIRM_DELAY`.
         for (kind, session) in self.asks.take_due_confirmations(now) {
+            let snapshot_seq = self.asks.next_refresh_seq();
             match kind {
                 AskKind::Permission => {
                     self.call(
                         effects,
                         Request::Permissions { session: session.clone() },
-                        PendingCall::RefreshPermissions { generation, session },
+                        PendingCall::RefreshPermissions { generation, session, snapshot_seq },
                     );
                 }
                 AskKind::Form => {
                     self.call(
                         effects,
                         Request::Forms { session: session.clone() },
-                        PendingCall::RefreshForms { generation, session },
+                        PendingCall::RefreshForms { generation, session, snapshot_seq },
                     );
                 }
             }
         }
 
-        // 4. Retry `NotSent` prompts or `CreateSession`.
+        // 4. Retry planned-session existence probe after a transient error.
+        if self.planned_probe_retry_at.is_some_and(|at| now >= at) {
+            self.planned_probe_retry_at = None;
+            self.ensure_planned_session_probe(effects);
+        }
+
+        // 5. Retry `NotSent` prompts or `CreateSession`.
         if self.outbox.on_tick(now) {
             if self.session.is_none() {
                 self.maybe_create_session(now, effects);
@@ -1523,8 +1734,31 @@ impl Chat {
         }
     }
 
+    fn note_ask_rejected(&mut self, err: StartAnswerError) {
+        match err {
+            StartAnswerError::Stale => {
+                self.notice = Some("That request changed or is no longer pending.".to_owned());
+            }
+            StartAnswerError::AlreadyAnswering => {}
+            StartAnswerError::AwaitingConfirm => {
+                self.notice = Some("Waiting to confirm whether that request is still pending.".to_owned());
+            }
+            StartAnswerError::IncompleteScope => {
+                self.notice = Some(
+                    "This permission request could not be shown in full; open it in OpenCode or reject it here."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
     fn maybe_create_session(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         if self.session.is_some() || !self.connected || self.sending_blocked_reason().is_some() {
+            return;
+        }
+        // Never create a session while the planned session's existence is still unknown.
+        if self.planned_session.is_some() && !self.planned_session_absent {
+            self.ensure_planned_session_probe(effects);
             return;
         }
         let needs_session = self.outbox.entries.iter().any(|e| matches!(e.phase, send::OutPhase::WaitingForSession));
@@ -1536,12 +1770,17 @@ impl Chat {
         {
             return;
         }
-        let (ses_id, retries) = self
-            .outbox
-            .creating_session
-            .as_ref()
-            .map(|c| (c.id.clone(), c.retries))
-            .unwrap_or_else(|| (generate_id("ses_"), 0));
+        let (ses_id, retries) = if let Some(creating) = &self.outbox.creating_session {
+            (creating.id.clone(), creating.retries)
+        } else if let Some(planned) = &self.planned_session {
+            (planned.clone(), 0)
+        } else {
+            let fresh = generate_id("ses_");
+            // Remember the generated session ID so retries or later resends never make a second one.
+            self.planned_session = Some(fresh.clone());
+            self.planned_session_absent = true;
+            (fresh, 0)
+        };
         let req = Request::CreateSession {
             id: ses_id.clone(),
             folder: self.folder.clone(),
@@ -1669,10 +1908,14 @@ impl Chat {
     }
 
     fn next_wake(&self) -> Option<Instant> {
+        if !self.connected {
+            return None;
+        }
         [
             self.gap_poll_at,
             self.agents_retry_at,
             self.models_retry_at,
+            self.planned_probe_retry_at,
             self.asks.next_deadline(),
             self.outbox.next_deadline(),
         ]
@@ -1709,6 +1952,7 @@ impl Machine for Chat {
             Input::Reply { ticket, result } => self.handle_reply(now, ticket, result, &mut effects),
             Input::Command(cmd) => self.handle_command(now, cmd, &mut effects),
             Input::Tick => self.handle_tick(now, &mut effects),
+            Input::Resync => self.handle_resync(),
         }
         self.flush_updates(&mut effects);
         effects

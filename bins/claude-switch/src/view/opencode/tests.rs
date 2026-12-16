@@ -50,8 +50,9 @@ impl FakePort {
 }
 
 impl Port for FakePort {
-    fn send(&self, command: Command) {
+    fn send(&self, command: Command) -> bool {
         self.inner.lock().unwrap().commands.push(command);
+        true
     }
 
     fn drain(&self) -> Vec<Update> {
@@ -421,7 +422,7 @@ fn composer_enter_sends_shift_enter_adds_newline_and_paste_undo_work() {
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     let cmds = port.take_commands();
     assert_eq!(cmds.len(), 1);
-    assert!(matches!(&cmds[0], Command::Send(s) if s.starts_with("line one\nline two")));
+    assert!(matches!(&cmds[0], Command::Send { text: s, .. } if s.starts_with("line one\nline two")));
     assert_eq!(pane.draft(), "");
 }
 
@@ -450,7 +451,9 @@ fn send_and_stop_buttons_follow_running_and_draft_rules() {
     click(&mut pane, small_stop_r, now);
     assert_eq!(port.take_commands(), vec![Command::Stop]);
     click(&mut pane, send_r, now);
-    assert_eq!(port.take_commands(), vec![Command::Send("follow-up question".into())]);
+    let cmds = port.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "follow-up question"));
 
     // Stopping disables Stop button.
     st.run = RunState::Stopping;
@@ -536,7 +539,9 @@ fn connection_and_run_states_behave_and_offer_correct_actions() {
     draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
     assert!(pane.status().notice.is_some());
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
-    assert_eq!(port.take_commands(), vec![Command::Send("keep me".into())]);
+    let cmds = port.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "keep me"));
 }
 
 #[test]
@@ -800,13 +805,13 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
     let mut st = ready_status();
     st.outgoing = vec![Outgoing { id: "u1".into(), text: "retry me".into(), state: SendState::Uncertain }];
     st.asks = vec![Ask::Permission(PermissionAsk {
-        id: "p1".into(),
-        session: "ses_01".into(),
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "p1".into(), revision: 1 },
         subagent: None,
         action: "bash".into(),
         resources: vec!["cargo test".into()],
         save: vec![],
         message: None,
+        incomplete: false,
     })];
     port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
     port.push_status(st);
@@ -860,21 +865,24 @@ fn ime_preedit_blocks_enter_send_until_commit() {
 
     // Now Enter sends normally.
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
-    assert_eq!(port.take_commands(), vec![Command::Send("日本".into())]);
+    let cmds = port.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "日本"));
 }
 
 #[test]
 fn asks_keyboard_isolation_and_real_card_routing() {
     let port = FakePort::new();
     let mut st = ready_status();
+    let perm_key = crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "perm_1".into(), revision: 1 };
     let perm = Ask::Permission(PermissionAsk {
-        id: "perm_1".into(),
-        session: "ses_01".into(),
+        key: perm_key.clone(),
         subagent: None,
         action: "edit".into(),
         resources: vec!["src/main.rs".into()],
         save: vec!["src/**".into()],
         message: None,
+        incomplete: false,
     });
     st.asks = vec![perm];
     port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
@@ -899,13 +907,12 @@ fn asks_keyboard_isolation_and_real_card_routing() {
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
     assert_eq!(
         port.take_commands(),
-        vec![Command::Permission { id: "perm_1".into(), decision: Decision::Once, message: None }]
+        vec![Command::Permission { key: perm_key, decision: Decision::Once, message: None }]
     );
 
     // Terminal-only form: Tab to OpenTerminal and Enter returns PaneEvent::OpenTerminal.
     st.asks = vec![Ask::Form(FormAsk {
-        id: "frm_term".into(),
-        session: "ses_01".into(),
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "frm_term".into(), revision: 1 },
         subagent: None,
         title: "Sign in to provider".into(),
         fields: None,
@@ -1098,13 +1105,17 @@ fn opencode_pane_pictures() {
             let mut st = ready_status();
             st.run = RunState::Running;
             st.asks = vec![Ask::Permission(PermissionAsk {
-                id: "per_shot".into(),
-                session: "ses_01".into(),
+                key: crate::opencode_chat::types::AskKey {
+                    session: "ses_01".into(),
+                    id: "per_shot".into(),
+                    revision: 1,
+                },
                 subagent: None,
                 action: "shell".into(),
                 resources: vec!["cargo test -p claude-switch --locked".into()],
                 save: vec!["cargo test *".into()],
                 message: Some("Run the crate test suite to verify the changes.".into()),
+                incomplete: false,
             })];
             port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
             port.push_status(st);
@@ -1121,8 +1132,11 @@ fn opencode_pane_pictures() {
             let mut st = ready_status();
             st.run = RunState::Running;
             st.asks = vec![Ask::Form(FormAsk {
-                id: "frm_shot".into(),
-                session: "ses_01".into(),
+                key: crate::opencode_chat::types::AskKey {
+                    session: "ses_01".into(),
+                    id: "frm_shot".into(),
+                    revision: 1,
+                },
                 subagent: Some("planner".into()),
                 title: "How should we structure the migration?".into(),
                 fields: Some(vec![

@@ -178,9 +178,9 @@ fn reconnect_after_sse_cut_bumps_generation_and_delivers_inflight_ticket_once_as
 
     let hub = Hub::with_config(test_hub_config(reg_path));
     let (machine, log) = TestMachine::with_handler(|_, input| match input {
-        Input::Command(Command::Send(text)) => vec![Effect::Call {
+        Input::Command(Command::Send { id, text }) => vec![Effect::Call {
             ticket: 77,
-            request: Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: text.clone() },
+            request: Request::Prompt { session: "ses_1".into(), id: id.clone(), text: text.clone() },
         }],
         _ => Vec::new(),
     });
@@ -189,7 +189,7 @@ fn reconnect_after_sse_cut_bumps_generation_and_delivers_inflight_ticket_once_as
     log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
 
     // Fire a prompt and wait until the server has received it and is holding at the gate.
-    port.send(Command::Send("hello".into()));
+    assert!(port.send(Command::Send { id: "msg_1".into(), text: "hello".into() }));
     entered_rx.recv_timeout(Duration::from_secs(5)).expect("request reached gate");
 
     // Cut the SSE stream while ticket 77 is still in flight.
@@ -235,7 +235,7 @@ fn changed_password_causes_401_then_recovers_with_new_registration() {
     server.write_registration(&reg_path);
 
     // Next HTTP call using the old client hits 401 -> delivered once, and hub reloads service.json.
-    port.send(Command::Earlier);
+    assert!(port.send(Command::Earlier));
     let inputs = log.wait_for(Duration::from_secs(5), |xs| {
         xs.iter()
             .any(|i| matches!(i, Input::Reply { ticket: 10, result: Err(RequestError::Refused { status: 401, .. }) }))
@@ -375,11 +375,11 @@ fn slow_requests_do_not_delay_stop_or_replies() {
         Input::Command(Command::Stop) => {
             vec![Effect::Call { ticket: 3, request: Request::Interrupt { session: "ses_1".into() } }]
         }
-        Input::Command(Command::Permission { id, decision, message }) => vec![Effect::Call {
+        Input::Command(Command::Permission { key, decision, message }) => vec![Effect::Call {
             ticket: 4,
             request: Request::PermissionReply {
-                session: "ses_1".into(),
-                id: id.clone(),
+                session: key.session.clone(),
+                id: key.id.clone(),
                 decision: *decision,
                 message: message.clone(),
             },
@@ -390,13 +390,17 @@ fn slow_requests_do_not_delay_stop_or_replies() {
     log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
 
     // Saturate all 2 normal workers.
-    port.send(Command::Earlier);
+    assert!(port.send(Command::Earlier));
     e1_rx.recv_timeout(Duration::from_secs(5)).expect("slow req 1 entered");
     e2_rx.recv_timeout(Duration::from_secs(5)).expect("slow req 2 entered");
 
     // Stop and PermissionReply must finish immediately while slow requests are still blocked!
-    port.send(Command::Stop);
-    port.send(Command::Permission { id: "per_1".into(), decision: Decision::Once, message: None });
+    assert!(port.send(Command::Stop));
+    assert!(port.send(Command::Permission {
+        key: crate::opencode_chat::types::AskKey { session: "ses_1".into(), id: "per_1".into(), revision: 1 },
+        decision: Decision::Once,
+        message: None,
+    }));
 
     let inputs = log.wait_for(Duration::from_secs(5), |xs| {
         xs.iter().any(|i| matches!(i, Input::Reply { ticket: 3, result: Ok(v) } if v["interrupted"] == true))
@@ -442,7 +446,7 @@ fn mutating_commands_of_one_chat_execute_in_strict_order() {
 
     let hub = Hub::with_config(test_hub_config(reg_path));
     let (machine, log) = TestMachine::with_handler(|_, input| match input {
-        Input::Command(Command::Send(_)) => vec![
+        Input::Command(Command::Send { .. }) => vec![
             Effect::Call {
                 ticket: 1,
                 request: Request::SetModel {
@@ -461,7 +465,7 @@ fn mutating_commands_of_one_chat_execute_in_strict_order() {
     let port = hub.open(Attach::default(), machine, || {});
     log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
 
-    port.send(Command::Send("burst".into()));
+    assert!(port.send(Command::Send { id: "msg_1".into(), text: "burst".into() }));
     m_entered_rx.recv_timeout(Duration::from_secs(5)).expect("SetModel reached server");
 
     // While SetModel is held, SetAgent and Prompt must NOT have been sent yet!
@@ -628,7 +632,7 @@ fn start_server_runs_only_when_absent_and_looks_again_first() {
     log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer { .. }))));
     assert_eq!(starter_calls.load(Ordering::SeqCst), 0, "server must never start unasked");
 
-    port.send(Command::StartServer);
+    assert!(port.send(Command::StartServer));
     let inputs = log.wait_for(Duration::from_secs(5), |xs| {
         xs.iter().any(|i| matches!(i, Input::Link(LinkState::Starting)))
             && xs.iter().any(|i| matches!(i, Input::Connected { version, .. } if version == "2.5.1"))
@@ -663,7 +667,7 @@ fn start_server_runs_only_when_absent_and_looks_again_first() {
     let existing = FakeServer::start("pw-existing", "2.5.1");
     existing.write_registration(&reg2);
 
-    port2.send(Command::StartServer);
+    assert!(port2.send(Command::StartServer));
     log2.wait_for(Duration::from_secs(5), |xs| {
         xs.iter().any(|i| matches!(i, Input::Connected { version, .. } if version == "2.5.1"))
     });
@@ -679,9 +683,9 @@ fn unsupported_version_disables_mutations_and_recovers_when_replaced() {
 
     let hub = Hub::with_config(test_hub_config(reg_path.clone()));
     let (machine, log) = TestMachine::with_handler(|_, input| match input {
-        Input::Command(Command::Send(text)) => vec![Effect::Call {
+        Input::Command(Command::Send { id, text }) => vec![Effect::Call {
             ticket: 55,
-            request: Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: text.clone() },
+            request: Request::Prompt { session: "ses_1".into(), id: id.clone(), text: text.clone() },
         }],
         _ => Vec::new(),
     });
@@ -691,7 +695,7 @@ fn unsupported_version_disables_mutations_and_recovers_when_replaced() {
         xs.iter().any(|i| matches!(i, Input::Link(LinkState::Unsupported { version, .. }) if version == "3.0.0"))
     });
     // Mutating requests on Unsupported are refused locally as NotSent.
-    port.send(Command::Send("blocked".into()));
+    assert!(port.send(Command::Send { id: "msg_1".into(), text: "blocked".into() }));
     log.wait_for(Duration::from_secs(5), |xs| {
         xs.iter().any(|i| matches!(i, Input::Reply { ticket: 55, result: Err(RequestError::NotSent) }))
     });
@@ -768,7 +772,7 @@ fn unauthorized_reply_still_settles_queued_mutations_once_as_lost() {
 
     let hub = Hub::with_config(cfg);
     let (machine, log) = TestMachine::with_handler(|_, input| match input {
-        Input::Command(Command::Send(_)) => vec![
+        Input::Command(Command::Send { .. }) => vec![
             Effect::Call { ticket: 101, request: Request::SetAgent { session: "ses_1".into(), agent: "plan".into() } },
             Effect::Call {
                 ticket: 102,
@@ -784,7 +788,7 @@ fn unauthorized_reply_still_settles_queued_mutations_once_as_lost() {
     server.set_password("pw-new");
     server.write_registration(&reg_path);
 
-    port.send(Command::Send("go".into()));
+    assert!(port.send(Command::Send { id: "msg_1".into(), text: "go".into() }));
     log.wait_for(Duration::from_secs(5), |xs| {
         xs.iter()
             .any(|i| matches!(i, Input::Reply { ticket: 101, result: Err(RequestError::Refused { status: 401, .. }) }))
@@ -793,4 +797,147 @@ fn unauthorized_reply_still_settles_queued_mutations_once_as_lost() {
     });
     let count_102 = log.snapshot().into_iter().filter(|i| matches!(i, Input::Reply { ticket: 102, .. })).count();
     assert_eq!(count_102, 1, "queued mutation ticket must be settled exactly once as Lost on 401");
+}
+
+#[test]
+fn port_send_returns_false_when_hub_is_dropped_or_command_queue_is_full() {
+    let dir = Scratch::created("oc-hub-send-bool");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-bool", "2.5.1");
+    server.write_registration(&reg_path);
+
+    // 1. Block the coordinator thread inside a machine callback so commands pile up in the queue.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(release_rx);
+    let (machine, _log) = TestMachine::with_handler(move |_, input| {
+        if matches!(input, Input::Command(Command::Stop))
+            && let Some(tx) = entered_tx.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+        Vec::new()
+    });
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let port = hub.open(Attach::default(), machine, || {});
+    assert!(port.send(Command::Stop));
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("coordinator entered handler");
+
+    // Fill the per-chat command queue to its limit, then assert the next send returns false.
+    let mut accepted = 0usize;
+    let mut rejected = false;
+    for _ in 0..512 {
+        if port.send(Command::Earlier) {
+            accepted += 1;
+        } else {
+            rejected = true;
+            break;
+        }
+    }
+    assert!(accepted > 0 && rejected, "full command queue must report false instead of swallowing");
+    let _ = release_tx.send(());
+
+    // 2. Dropping the Hub causes subsequent sends on the port to return false.
+    drop(hub);
+    assert!(!port.send(Command::Stop), "send after hub shutdown must return false");
+}
+
+#[test]
+fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_status() {
+    use crate::opencode_chat::session::Chat;
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+
+    // 1. Unit check: `push_coalesced` preserves BOTH existing and incoming `PutBack` on overflow.
+    let mut q = VecDeque::new();
+    let item = |n: u64| Update::Items {
+        reset: false,
+        upsert: vec![(
+            ItemId { offset: n, block: 0 },
+            Item { timestamp: None, kind: ItemKind::Assistant { markdown: format!("m{n}"), thought: false } },
+        )],
+        remove: Vec::new(),
+    };
+    assert!(!push_coalesced(&mut q, Update::PutBack("first".into()), 2));
+    assert!(!push_coalesced(&mut q, item(1), 2));
+    // Queue is now at capacity (len == 2). Incoming `PutBack("second")` triggers overflow AND
+    // must NOT be dropped!
+    assert!(push_coalesced(&mut q, Update::PutBack("second".into()), 2));
+    assert_eq!(
+        q.iter().cloned().collect::<Vec<_>>(),
+        vec![Update::PutBack("first".into()), Update::PutBack("second".into())]
+    );
+
+    // 2. End-to-end Hub + Chat overflow: pane drops stale updates, keeps PutBack, and receives a
+    // full `reset: true` transcript + `Status` on resync even when the server snapshot is unchanged.
+    let dir = Scratch::created("oc-hub-resync-full");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-resync", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_r", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": { "id": "ses_r", "title": "Resync chat" } }),
+    });
+    server.on("GET", "/api/session/ses_r/message", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({
+            "data": [
+                { "id": "msg_u1", "type": "user", "text": "hello before overflow" }
+            ]
+        }),
+    });
+    server.on("GET", "/api/session/ses_r/inbox", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/session/active", |_| ResponseAction::Json { status: 200, body: json!({ "data": {} }) });
+    server.on("GET", "/api/session/ses_r/permission", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": [] }),
+    });
+    server.on("GET", "/api/session/ses_r/form", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/session", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/agent", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.on("GET", "/api/model", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+
+    let mut cfg = test_hub_config(reg_path);
+    cfg.max_updates_per_chat = 2;
+    let hub = Hub::with_config(cfg);
+    let attach = Attach {
+        folder: dir.to_path_buf(),
+        session: Some("ses_r".into()),
+        planned_session: None,
+        project: None,
+        unsent: Vec::new(),
+    };
+    let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), || {});
+
+    // Wait until initial snapshot has loaded, without draining the port yet — then trigger an
+    // oversized Send that produces `Update::PutBack` on top of the full queue!
+    std::thread::sleep(Duration::from_millis(200));
+    let oversized = "x".repeat(1024 * 1024 + 8);
+    assert!(port.send(Command::Send { id: "msg_big".into(), text: oversized.clone() }));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_put_back = false;
+    let mut saw_reset_with_msg = false;
+    let mut saw_status = false;
+    while Instant::now() < deadline && !(saw_put_back && saw_reset_with_msg && saw_status) {
+        for upd in port.drain() {
+            match upd {
+                Update::PutBack(t) if t == oversized => saw_put_back = true,
+                Update::Items { reset: true, upsert, .. } => {
+                    if upsert.iter().any(
+                        |(_, it)| matches!(&it.kind, ItemKind::Prompt { text, .. } if text == "hello before overflow"),
+                    ) {
+                        saw_reset_with_msg = true;
+                    }
+                }
+                Update::Status(st) if st.title.as_deref() == Some("Resync chat") => saw_status = true,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_put_back, "incoming PutBack must never be dropped on overflow");
+    assert!(saw_reset_with_msg, "resync after overflow must re-emit full transcript with reset: true");
+    assert!(saw_status, "resync after overflow must re-emit Status");
 }

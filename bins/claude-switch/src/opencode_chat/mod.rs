@@ -15,3 +15,16 @@ pub mod link;
 mod live_tests;
 pub mod session;
 pub mod types;
+
+/// Generates a random OpenCode message ID (`msg_<24 hex>`) for the window to persist before
+/// dispatching [`types::Command::Send`].
+pub fn new_message_id() -> String {
+    session::new_message_id()
+}
+
+/// Generates a random OpenCode session ID (`ses_<24 hex>`) for the window to persist in
+/// [`types::Attach::planned_session`] before the first message creates the session.
+#[allow(dead_code)] // Used by the window/tab layer once joined.
+pub fn new_session_id() -> String {
+    session::new_session_id()
+}

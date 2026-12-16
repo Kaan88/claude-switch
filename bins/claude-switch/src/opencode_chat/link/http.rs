@@ -659,7 +659,7 @@ impl HttpClient {
         if !(200..300).contains(&status) {
             let err_bytes =
                 response.body_mut().with_config().limit(MAX_ERROR_BODY_BYTES as u64).read_to_vec().unwrap_or_default();
-            let (tag, message) = parse_error_body(&err_bytes);
+            let (tag, message) = parse_error_body(&err_bytes, &self.registration.password);
             return Err(RequestError::Refused { status, tag, message });
         }
 
@@ -693,16 +693,32 @@ fn classify_transport_error(err: &ureq::Error, send_state: &SendState) -> Reques
     }
 }
 
-fn parse_error_body(bytes: &[u8]) -> (String, String) {
+fn parse_error_body(bytes: &[u8], secret: &super::service::Secret) -> (String, String) {
+    // Reject the entire error body if the server echoed our password or Authorization token
+    // anywhere (even past the character truncation boundary).
+    if let Ok(raw_body) = std::str::from_utf8(bytes)
+        && secret.appears_in(raw_body)
+    {
+        return (String::new(), String::new());
+    }
     let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(bytes) else {
         return (String::new(), String::new());
     };
-    let tag =
-        obj.get("_tag").and_then(Value::as_str).map(|s| sanitize_bounded(s, MAX_ERROR_TAG_CHARS)).unwrap_or_default();
+    let tag = obj
+        .get("_tag")
+        .and_then(Value::as_str)
+        .filter(|s| !secret.appears_in(s))
+        .map(|s| sanitize_bounded(s, MAX_ERROR_TAG_CHARS))
+        .filter(|s| {
+            !secret.appears_in(s) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+        .unwrap_or_default();
     let message = obj
         .get("message")
         .and_then(Value::as_str)
+        .filter(|s| !secret.appears_in(s))
         .map(|s| sanitize_bounded(s, MAX_ERROR_MESSAGE_CHARS))
+        .filter(|s| !secret.appears_in(s))
         .unwrap_or_default();
     (tag, message)
 }

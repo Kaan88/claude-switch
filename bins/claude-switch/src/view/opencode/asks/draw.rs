@@ -210,7 +210,7 @@ impl Asks {
         y = row_y + 10.0;
 
         let reject_rect = Rect::new(x, y, w, FIELD_H);
-        self.draw_reject_box(p, pal, &perm.id, reject_rect, enabled, body_origin_y, body_clip_rect, painted);
+        self.draw_reject_box(p, pal, &perm.key.id, reject_rect, enabled, body_origin_y, body_clip_rect, painted);
         y += FIELD_H + 10.0;
 
         p.restore(body_clip);
@@ -347,7 +347,7 @@ impl Asks {
     ) {
         let scale = p.scale;
         let edge = look::edge(pal);
-        let ask_id = form.id.clone();
+        let ask_id = form.key.id.clone();
 
         // Measure header + body + pinned footer.
         let mut head_total = HEAD_H + HEAD_GAP;

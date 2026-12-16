@@ -192,7 +192,10 @@ fn make_chat_tab(
         Box::new(pane)
     }));
     let id = st
-        .open_opencode_chat_tab(Attach { folder, session: session.map(str::to_owned), project: None, unsent }, None)
+        .open_opencode_chat_tab(
+            Attach { folder, session: session.map(str::to_owned), planned_session: None, project: None, unsent },
+            None,
+        )
         .unwrap();
     st.opencode_pane_factory = None;
     (id, log)

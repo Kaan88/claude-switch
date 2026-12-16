@@ -250,17 +250,17 @@ impl Asks {
 
         // Keep drafts and reject-reason fields for requests still in the list; drop gone ones.
         self.drafts.retain(|id, _| self.asks.iter().any(|a| a.id() == id));
-        self.reject_fields.retain(|id, _| self.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.id == *id)));
+        self.reject_fields.retain(|id, _| self.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.id == *id)));
         for ask in &self.asks {
             match ask {
-                Ask::Form(FormAsk { id, fields: Some(fields), .. }) => {
+                Ask::Form(FormAsk { key, fields: Some(fields), .. }) => {
                     self.drafts
-                        .entry(id.clone())
+                        .entry(key.id.clone())
                         .and_modify(|d| d.sync(fields))
                         .or_insert_with(|| FormDraft::for_fields(fields));
                 }
                 Ask::Permission(perm) => {
-                    self.reject_fields.entry(perm.id.clone()).or_insert_with(TextEntry::new);
+                    self.reject_fields.entry(perm.key.id.clone()).or_insert_with(TextEntry::new);
                 }
                 Ask::Form(_) => {}
             }
@@ -726,8 +726,8 @@ impl Asks {
                     Ask::Permission(perm) => {
                         // Enter never approves a permission unless the user explicitly focused a button.
                         if self.focus == Some(FocusTarget::RejectField) {
-                            let id = perm.id.clone();
-                            self.submit_reject_reason(id, now)
+                            let key = perm.key.clone();
+                            self.submit_reject_reason(key, now)
                         } else if let Some(focus) = self.focus {
                             self.activate_focus(focus, now)
                         } else {
@@ -828,14 +828,14 @@ impl Asks {
 
     fn front_reject_entry(&self) -> Option<&TextEntry> {
         match self.asks.first()? {
-            Ask::Permission(perm) => self.reject_fields.get(&perm.id),
+            Ask::Permission(perm) => self.reject_fields.get(&perm.key.id),
             Ask::Form(_) => None,
         }
     }
 
     fn front_reject_entry_mut(&mut self) -> Option<&mut TextEntry> {
         let id = match self.asks.first()? {
-            Ask::Permission(perm) => perm.id.clone(),
+            Ask::Permission(perm) => perm.key.id.clone(),
             Ask::Form(_) => return None,
         };
         self.reject_fields.get_mut(&id)
@@ -1140,23 +1140,23 @@ impl Asks {
                 self.focus = Some(FocusTarget::ToggleExpand);
                 Some(AskEvent::Redraw)
             }
-            (Ask::Permission(perm), Hit::AllowOnce) => self.send_permission(perm.id, Decision::Once, None, now),
+            (Ask::Permission(perm), Hit::AllowOnce) => self.send_permission(perm.key, Decision::Once, None, now),
             (Ask::Permission(perm), Hit::AlwaysAllow) if !perm.save.is_empty() => {
-                self.send_permission(perm.id, Decision::Always, None, now)
+                self.send_permission(perm.key, Decision::Always, None, now)
             }
             (Ask::Permission(perm), Hit::Reject | Hit::Close) => {
-                self.send_permission(perm.id, Decision::Reject, None, now)
+                self.send_permission(perm.key, Decision::Reject, None, now)
             }
-            (Ask::Permission(perm), Hit::RejectSend) => self.submit_reject_reason(perm.id, now),
+            (Ask::Permission(perm), Hit::RejectSend) => self.submit_reject_reason(perm.key, now),
             (Ask::Form(_), Hit::OpenTerminal) => Some(AskEvent::Terminal),
             (Ask::Form(form), Hit::Dismiss | Hit::Close) => {
-                self.mark_pending(form.id.clone(), now);
-                Some(AskEvent::Command(Command::FormCancel { id: form.id }))
+                self.mark_pending(form.key.id.clone(), now);
+                Some(AskEvent::Command(Command::FormCancel { key: form.key }))
             }
             (Ask::Form(form), Hit::FieldOption(fi, oi)) => {
                 let fields = form.fields.as_deref()?;
                 let required = fields.get(fi).is_some_and(|f| f.required);
-                let draft = self.drafts.get_mut(&form.id)?;
+                let draft = self.drafts.get_mut(&form.key.id)?;
                 if let Some(m) = draft.missing.get_mut(fi) {
                     *m = false;
                 }
@@ -1182,7 +1182,7 @@ impl Asks {
             (Ask::Form(form), Hit::FieldYesNo(fi, yes)) => {
                 let fields = form.fields.as_deref()?;
                 let required = fields.get(fi).is_some_and(|f| f.required);
-                let draft = self.drafts.get_mut(&form.id)?;
+                let draft = self.drafts.get_mut(&form.key.id)?;
                 if let Some(m) = draft.missing.get_mut(fi) {
                     *m = false;
                 }
@@ -1204,21 +1204,21 @@ impl Asks {
 
     fn send_permission(
         &mut self,
-        id: String,
+        key: crate::opencode_chat::types::AskKey,
         decision: Decision,
         message: Option<String>,
         now: Instant,
     ) -> Option<AskEvent> {
-        self.mark_pending(id.clone(), now);
-        Some(AskEvent::Command(Command::Permission { id, decision, message }))
+        self.mark_pending(key.id.clone(), now);
+        Some(AskEvent::Command(Command::Permission { key, decision, message }))
     }
 
-    fn submit_reject_reason(&mut self, id: String, now: Instant) -> Option<AskEvent> {
-        let trimmed = self.reject_fields.get(&id).map(|e| e.field.text().trim().to_owned()).unwrap_or_default();
+    fn submit_reject_reason(&mut self, key: crate::opencode_chat::types::AskKey, now: Instant) -> Option<AskEvent> {
+        let trimmed = self.reject_fields.get(&key.id).map(|e| e.field.text().trim().to_owned()).unwrap_or_default();
         if trimmed.is_empty() {
             return None;
         }
-        self.send_permission(id, Decision::Reject, Some(trimmed), now)
+        self.send_permission(key, Decision::Reject, Some(trimmed), now)
     }
 
     fn mark_pending(&mut self, id: String, now: Instant) {
@@ -1235,7 +1235,7 @@ impl Asks {
         let mut first_missing: Option<usize> = None;
 
         {
-            let draft = self.drafts.entry(form.id.clone()).or_insert_with(|| FormDraft::for_fields(fields));
+            let draft = self.drafts.entry(form.key.id.clone()).or_insert_with(|| FormDraft::for_fields(fields));
             draft.sync(fields);
             for (fi, (field, fdraft)) in fields.iter().zip(&draft.fields).enumerate() {
                 let value = extract_field_value(field, fdraft);
@@ -1264,8 +1264,8 @@ impl Asks {
             return Some(AskEvent::Redraw);
         }
 
-        self.mark_pending(form.id.clone(), now);
-        Some(AskEvent::Command(Command::FormReply { id: form.id.clone(), answer }))
+        self.mark_pending(form.key.id.clone(), now);
+        Some(AskEvent::Command(Command::FormReply { key: form.key.clone(), answer }))
     }
 }
 

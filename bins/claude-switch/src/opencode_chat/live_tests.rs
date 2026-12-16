@@ -22,8 +22,10 @@ use super::hub::{Hub, HubConfig};
 use super::link::{CancelHandle, HttpClient, LinkConfig, Registration};
 use super::session::Chat;
 use super::types::{
-    Ask, Attach, Command, Decision, FieldKind, LinkState, ModelRef, Port, Request, RunState, SendState, Status, Update,
+    Ask, Attach, Command, Decision, FieldKind, LinkState, ModelRef, Port, Request, RunState, SendState, Status, Unsent,
+    Update,
 };
+use super::{new_message_id, new_session_id};
 
 const TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -127,7 +129,13 @@ impl WindowChat {
     }
 
     fn send(&self, cmd: Command) {
-        self.port.send(cmd);
+        assert!(self.port.send(cmd), "live test command rejected by port");
+    }
+
+    fn send_text(&self, text: &str) -> String {
+        let id = new_message_id();
+        self.send(Command::Send { id: id.clone(), text: text.to_owned() });
+        id
     }
 
     fn drain(&mut self) {
@@ -487,7 +495,7 @@ fn live_01_new_chat_creates_session_streams_reasoning_and_text() {
     win.wait_ready();
     assert!(win.status.session.is_none());
 
-    win.send(Command::Send("[SCENARIO:reasoning-and-text] Say hello with reasoning.".into()));
+    win.send_text("[SCENARIO:reasoning-and-text] Say hello with reasoning.");
     let mut saw_running = false;
     let mut saw_live_stream = false;
     win.wait_until(TIMEOUT, "scenario 1 idle with reasoning and text", |w| {
@@ -531,7 +539,7 @@ fn live_02_tool_call_edit_diff_and_execute_with_failing_inner_call() {
         let hub = Hub::with_config(live_hub_config(direct_reg));
         let mut win = WindowChat::open(&hub, Attach { folder: direct_ws, ..Attach::default() });
         win.wait_ready();
-        win.send(Command::Send("[SCENARIO:direct-tools] Run shell, read, and edit.".into()));
+        win.send_text("[SCENARIO:direct-tools] Run shell, read, and edit.");
         win.wait_until(TIMEOUT, "direct tools completed", |w| {
             w.status.run == RunState::Idle
                 && w.assistant_texts().iter().any(|t| t.contains("All direct tools completed."))
@@ -554,7 +562,7 @@ fn live_02_tool_call_edit_diff_and_execute_with_failing_inner_call() {
         let hub = Hub::with_config(live_hub_config(cm_reg));
         let mut win = WindowChat::open(&hub, Attach { folder: cm_ws, ..Attach::default() });
         win.wait_ready();
-        win.send(Command::Send("[SCENARIO:codemode-with-fail] Run execute with failing inner call.".into()));
+        win.send_text("[SCENARIO:codemode-with-fail] Run execute with failing inner call.");
         win.wait_until(TIMEOUT, "codemode execute with failure completed", |w| {
             w.status.run == RunState::Idle
                 && w.assistant_texts().iter().any(|t| t.contains("Code Mode execute failure handled."))
@@ -583,14 +591,14 @@ fn live_03_two_messages_during_turn_queued_delivered_and_take_back() {
     win.wait_ready();
 
     // Start a turn with a 1.8s tool so we have time to queue messages while it runs.
-    win.send(Command::Send("[SCENARIO:slow-tool-then-answer] Prompt 1 starts tool.".into()));
+    win.send_text("[SCENARIO:slow-tool-then-answer] Prompt 1 starts tool.");
     win.wait_until(TIMEOUT, "turn 1 running", |w| w.status.run == RunState::Running && w.status.session.is_some());
 
     // Queue three messages during the running turn: two stay queued and are delivered in order,
     // and the third is taken back while queued.
-    win.send(Command::Send("[SCENARIO:steer-prompt] Prompt 2 delivered first.".into()));
-    win.send(Command::Send("[SCENARIO:plain] Prompt 3 delivered second.".into()));
-    win.send(Command::Send("[SCENARIO:queue-prompt] Prompt 4 taken back.".into()));
+    win.send_text("[SCENARIO:steer-prompt] Prompt 2 delivered first.");
+    win.send_text("[SCENARIO:plain] Prompt 3 delivered second.");
+    win.send_text("[SCENARIO:queue-prompt] Prompt 4 taken back.");
 
     win.wait_until(TIMEOUT, "three messages queued in order", |w| {
         let queued: Vec<_> = w.status.outgoing.iter().filter(|o| o.state == SendState::Queued).collect();
@@ -632,7 +640,7 @@ fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
     win.wait_ready();
 
     // Part A: Stop during streamed text.
-    win.send(Command::Send("[SCENARIO:slow-answer] Stream slowly for stop.".into()));
+    win.send_text("[SCENARIO:slow-answer] Stream slowly for stop.");
     win.wait_until(TIMEOUT, "partial text visible", |w| {
         w.status.run == RunState::Running && w.assistant_texts().iter().any(|t| t.contains("chunk-01"))
     });
@@ -645,10 +653,10 @@ fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
     );
 
     // Part B: Stop during a running tool while a message is queued -> queued message stays queued!
-    win.send(Command::Send("[SCENARIO:slow-tool] Long running tool.".into()));
+    win.send_text("[SCENARIO:slow-tool] Long running tool.");
     win.wait_until(TIMEOUT, "slow tool running", |w| w.status.run == RunState::Running && !w.tool_items().is_empty());
 
-    win.send(Command::Send("[SCENARIO:plain] Stay queued across Stop.".into()));
+    win.send_text("[SCENARIO:plain] Stay queued across Stop.");
     win.wait_until(TIMEOUT, "message queued behind slow tool", |w| {
         w.status.outgoing.iter().any(|o| o.state == SendState::Queued && o.text.contains("Stay queued across Stop."))
     });
@@ -692,18 +700,18 @@ fn live_05_permissions_once_always_reject_and_subagent() {
     });
 
     // 1. Once
-    win.send(Command::Send("[SCENARIO:perm-once] Run shell once.".into()));
+    win.send_text("[SCENARIO:perm-once] Run shell once.");
     win.wait_until(TIMEOUT, "permission ask for once", |w| {
         w.status.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.action == "shell"))
     });
-    let perm_id = match win.status.asks.first().unwrap() {
+    let perm_key = match win.status.asks.first().unwrap() {
         Ask::Permission(p) => {
             assert!(p.resources.iter().any(|r| r.contains("perm-once")), "unexpected resources: {:?}", p.resources);
-            p.id.clone()
+            p.key.clone()
         }
         other => panic!("expected Permission ask, got {other:?}"),
     };
-    win.send(Command::Permission { id: perm_id, decision: Decision::Once, message: None });
+    win.send(Command::Permission { key: perm_key, decision: Decision::Once, message: None });
     win.wait_until(TIMEOUT, "perm-once completed", |w| {
         w.status.run == RunState::Idle
             && w.status.asks.is_empty()
@@ -711,18 +719,18 @@ fn live_05_permissions_once_always_reject_and_subagent() {
     });
 
     // 2. Always (runs twice, asks only once!)
-    win.send(Command::Send("[SCENARIO:perm-always] Run shell twice with always.".into()));
+    win.send_text("[SCENARIO:perm-always] Run shell twice with always.");
     win.wait_until(TIMEOUT, "permission ask for always", |w| {
         w.status.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.action == "shell"))
     });
-    let always_id = match win.status.asks.first().unwrap() {
+    let always_key = match win.status.asks.first().unwrap() {
         Ask::Permission(p) => {
             assert!(!p.save.is_empty(), "Always requires non-empty save patterns");
-            p.id.clone()
+            p.key.clone()
         }
         other => panic!("expected Permission ask, got {other:?}"),
     };
-    win.send(Command::Permission { id: always_id, decision: Decision::Always, message: None });
+    win.send(Command::Permission { key: always_key, decision: Decision::Always, message: None });
     win.wait_until(TIMEOUT, "perm-always completed without second ask", |w| {
         w.status.run == RunState::Idle
             && w.status.asks.is_empty()
@@ -730,22 +738,22 @@ fn live_05_permissions_once_always_reject_and_subagent() {
     });
 
     // 3. Reject
-    win.send(Command::Send("[SCENARIO:perm-reject] Reject shell.".into()));
+    win.send_text("[SCENARIO:perm-reject] Reject shell.");
     win.wait_until(TIMEOUT, "permission ask for reject", |w| {
         w.status.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.action == "shell"))
     });
-    let reject_id = win.status.asks.first().unwrap().id().to_owned();
-    win.send(Command::Permission { id: reject_id, decision: Decision::Reject, message: None });
+    let reject_key = win.status.asks.first().unwrap().key().clone();
+    win.send(Command::Permission { key: reject_key, decision: Decision::Reject, message: None });
     win.wait_until(TIMEOUT, "perm-reject settled", |w| w.status.run == RunState::Idle && w.status.asks.is_empty());
 
     // 3b. Reject with a reason: the model hears it and goes on.
-    win.send(Command::Send("[SCENARIO:perm-reject] Reject shell with a reason.".into()));
+    win.send_text("[SCENARIO:perm-reject] Reject shell with a reason.");
     win.wait_until(TIMEOUT, "permission ask for reject with a reason", |w| {
         w.status.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.action == "shell"))
     });
-    let reason_id = win.status.asks.first().unwrap().id().to_owned();
+    let reason_key = win.status.asks.first().unwrap().key().clone();
     win.send(Command::Permission {
-        id: reason_id,
+        key: reason_key,
         decision: Decision::Reject,
         message: Some("Use the other script".into()),
     });
@@ -756,28 +764,28 @@ fn live_05_permissions_once_always_reject_and_subagent() {
     });
 
     // 4. Subagent permission (child session asks `shell: printf from-child`, answered on child session)
-    win.send(Command::Send("[SCENARIO:subagent:general] Spawn subagent.".into()));
+    win.send_text("[SCENARIO:subagent:general] Spawn subagent.");
     win.wait_until(TIMEOUT, "subagent permission ask", |w| {
         w.status.asks.iter().any(|a| {
             matches!(
                 a,
                 Ask::Permission(p)
-                    if p.session != session
+                    if p.key.session != session
                         && p.subagent.is_some()
                         && p.resources.iter().any(|r| r.contains("from-child"))
             )
         })
     });
-    let child_perm_id = win
+    let child_perm_key = win
         .status
         .asks
         .iter()
         .find_map(|a| match a {
-            Ask::Permission(p) if p.session != session => Some(p.id.clone()),
+            Ask::Permission(p) if p.key.session != session => Some(p.key.clone()),
             _ => None,
         })
         .unwrap();
-    win.send(Command::Permission { id: child_perm_id, decision: Decision::Once, message: None });
+    win.send(Command::Permission { key: child_perm_key, decision: Decision::Once, message: None });
     win.wait_until(TIMEOUT, "parent received subagent result", |w| {
         w.status.run == RunState::Idle
             && w.status.asks.is_empty()
@@ -800,22 +808,22 @@ fn live_06_questions_single_multi_and_cancelled() {
     win.wait_ready();
 
     // 1. Single-choice + multi-choice form.
-    win.send(Command::Send("[SCENARIO:question-choices] Ask single and multi.".into()));
+    win.send_text("[SCENARIO:question-choices] Ask single and multi.");
     win.wait_until(TIMEOUT, "question-choices form ask", |w| w.status.asks.iter().any(|a| matches!(a, Ask::Form(_))));
-    let form_id = match win.status.asks.first().unwrap() {
+    let form_key = match win.status.asks.first().unwrap() {
         Ask::Form(f) => {
             let fields = f.fields.as_ref().expect("supported question form fields");
             assert_eq!(fields.len(), 2, "expected 2 question fields: {fields:?}");
             assert!(matches!(fields[0].kind, FieldKind::One { .. }));
             assert!(matches!(fields[1].kind, FieldKind::Many { .. }));
-            f.id.clone()
+            f.key.clone()
         }
         other => panic!("expected Form ask, got {other:?}"),
     };
     let mut answer = Map::new();
     answer.insert("q0".into(), json!("Blue"));
     answer.insert("q1".into(), json!(["Logs", "Trace"]));
-    win.send(Command::FormReply { id: form_id, answer });
+    win.send(Command::FormReply { key: form_key, answer });
     win.wait_until(TIMEOUT, "question-choices answered", |w| {
         w.status.run == RunState::Idle
             && w.status.asks.is_empty()
@@ -823,10 +831,10 @@ fn live_06_questions_single_multi_and_cancelled() {
     });
 
     // 2. Cancelled question form.
-    win.send(Command::Send("[SCENARIO:question-cancel] Ask then cancel.".into()));
+    win.send_text("[SCENARIO:question-cancel] Ask then cancel.");
     win.wait_until(TIMEOUT, "question-cancel form ask", |w| w.status.asks.iter().any(|a| matches!(a, Ask::Form(_))));
-    let cancel_id = win.status.asks.first().unwrap().id().to_owned();
-    win.send(Command::FormCancel { id: cancel_id });
+    let cancel_key = win.status.asks.first().unwrap().key().clone();
+    win.send(Command::FormCancel { key: cancel_key });
     win.wait_until(TIMEOUT, "question-cancel settled", |w| w.status.run == RunState::Idle && w.status.asks.is_empty());
     assert_eq!(win.count_prompt("Ask single and multi."), 1);
     assert_eq!(win.count_prompt("Ask then cancel."), 1);
@@ -843,7 +851,7 @@ fn live_07_sse_cut_mid_answer_matches_fresh_snapshot() {
     let mut win = WindowChat::open(&hub, Attach { folder: workspace.clone(), ..Attach::default() });
     win.wait_ready();
 
-    win.send(Command::Send("[SCENARIO:slow-answer-medium] Stream 12 parts.".into()));
+    win.send_text("[SCENARIO:slow-answer-medium] Stream 12 parts.");
     win.wait_until(TIMEOUT, "mid-answer text visible", |w| {
         w.status.run == RunState::Running && w.assistant_texts().iter().any(|t| t.contains("part-02"))
     });
@@ -881,7 +889,7 @@ fn live_08_server_crash_restart_new_port_same_db_broken_then_continues() {
     let mut win = WindowChat::open(&hub, Attach { folder: crash_ws, ..Attach::default() });
     win.wait_ready();
 
-    win.send(Command::Send("[SCENARIO:slow-answer] Crash mid-turn.".into()));
+    win.send_text("[SCENARIO:slow-answer] Crash mid-turn.");
     win.wait_until(TIMEOUT, "mid-turn before crash", |w| {
         w.status.run == RunState::Running && w.assistant_texts().iter().any(|t| t.contains("chunk-01"))
     });
@@ -904,7 +912,7 @@ fn live_08_server_crash_restart_new_port_same_db_broken_then_continues() {
     assert_eq!(win.count_prompt("Crash mid-turn."), 1);
 
     // Sending a new message continues cleanly.
-    win.send(Command::Send("[SCENARIO:plain] Continue after crash.".into()));
+    win.send_text("[SCENARIO:plain] Continue after crash.");
     win.wait_until(TIMEOUT, "continued after crash", |w| {
         w.status.run == RunState::Idle
             && w.status.outgoing.is_empty()
@@ -926,7 +934,7 @@ fn live_09_lost_send_reply_finds_message_once_and_never_resends() {
     win.wait_ready();
 
     // First turn creates the session normally.
-    win.send(Command::Send("[SCENARIO:fast] Seed session.".into()));
+    win.send_text("[SCENARIO:fast] Seed session.");
     win.wait_until(TIMEOUT, "seed turn idle", |w| {
         w.status.session.is_some() && w.status.run == RunState::Idle && w.count_prompt("Seed session.") == 1
     });
@@ -935,7 +943,7 @@ fn live_09_lost_send_reply_finds_message_once_and_never_resends() {
 
     // Part A: Drop the HTTP 200 reply for POST /prompt after the real server accepts it (SSE stays up).
     proxy.arm_drop_next_prompt_reply(false);
-    win.send(Command::Send("[SCENARIO:plain] Lost reply message.".into()));
+    win.send_text("[SCENARIO:plain] Lost reply message.");
 
     win.wait_until(TIMEOUT, "lost-reply message recovered and completed", |w| {
         proxy.dropped_prompt_replies() == 1
@@ -950,7 +958,7 @@ fn live_09_lost_send_reply_finds_message_once_and_never_resends() {
     // reconcile via reconnect + GET /message/{id} + GET /inbox without resending!
     let prompts_before_b = proxy.prompt_requests();
     proxy.arm_drop_next_prompt_reply(true);
-    win.send(Command::Send("[SCENARIO:plain] Lost reply with SSE cut.".into()));
+    win.send_text("[SCENARIO:plain] Lost reply with SSE cut.");
 
     win.wait_until(TIMEOUT, "lost-reply + SSE-cut message recovered and completed", |w| {
         proxy.dropped_prompt_replies() == 2
@@ -1073,7 +1081,7 @@ fn live_11_agents_and_models_cold_start_and_changed() {
                 && w.status.models.iter().any(|m| m.provider == "stub" && m.id == "stub-beta")
         });
 
-        win.send(Command::Send("[SCENARIO:plain] Initial turn on alpha.".into()));
+        win.send_text("[SCENARIO:plain] Initial turn on alpha.");
         win.wait_until(TIMEOUT, "initial turn complete", |w| {
             w.status.session.is_some()
                 && w.status.run == RunState::Idle
@@ -1088,12 +1096,136 @@ fn live_11_agents_and_models_cold_start_and_changed() {
                 && w.status.model.as_ref().is_some_and(|m| m.provider == "stub" && m.id == "stub-beta")
         });
 
-        win.send(Command::Send("[SCENARIO:plain] Second turn on beta.".into()));
+        win.send_text("[SCENARIO:plain] Second turn on beta.");
         win.wait_until(TIMEOUT, "second turn uses stub-beta", |w| {
             w.status.run == RunState::Idle
                 && w.assistant_texts().iter().any(|t| t.contains("Plain reply from stub-beta."))
         });
         assert_eq!(win.count_prompt("Initial turn on alpha."), 1);
         assert_eq!(win.count_prompt("Second turn on beta."), 1);
+    }
+}
+
+#[test]
+#[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
+fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+
+    // Part A: Process ends RIGHT AFTER the first Send of a new chat (drop the hub immediately),
+    // then a new hub attaches with only `planned_session` and `unsent`. Nothing is doubled or lost.
+    {
+        let planned = new_session_id();
+        let msg_id = new_message_id();
+        let text = "[SCENARIO:plain] Immediate crash right after first send.".to_owned();
+
+        let hub1 = Hub::with_config(live_hub_config(reg.clone()));
+        let mut win1 = WindowChat::open(
+            &hub1,
+            Attach { folder: workspace.clone(), planned_session: Some(planned.clone()), ..Attach::default() },
+        );
+        win1.wait_ready();
+        win1.send(Command::Send { id: msg_id.clone(), text: text.clone() });
+        // Simulate immediate process exit right after Send!
+        drop(win1);
+        drop(hub1);
+
+        let hub2 = Hub::with_config(live_hub_config(reg.clone()));
+        let mut win2 = WindowChat::open(
+            &hub2,
+            Attach {
+                folder: workspace.clone(),
+                session: None,
+                planned_session: Some(planned.clone()),
+                project: None,
+                unsent: vec![Unsent { id: msg_id.clone(), text: text.clone() }],
+            },
+        );
+        win2.wait_until(TIMEOUT, "reattached after immediate drop", |w| {
+            matches!(w.status.link, LinkState::Ready { .. }) && w.status.loaded
+        });
+
+        // Wait briefly for inbox/message reconciliation if the session already existed.
+        if win2.status.session.is_none() || win2.status.outgoing.iter().any(|o| o.state == SendState::Uncertain) {
+            win2.send(Command::Resend(msg_id.clone()));
+        }
+
+        win2.wait_until(TIMEOUT, "recovered first prompt completed once", |w| {
+            w.status.session.as_deref() == Some(planned.as_str())
+                && w.status.run == RunState::Idle
+                && w.status.outgoing.is_empty()
+                && w.count_prompt("Immediate crash right after first send.") == 1
+                && w.assistant_texts().iter().any(|t| t.contains("Plain reply from stub-alpha."))
+        });
+
+        // Verify directly on the server that strictly ONE prompt exists in `planned`.
+        let client = raw_client(&reg);
+        let msgs = client
+            .call(&Request::Messages { session: planned, cursor: None }, &CancelHandle::new())
+            .expect("fetch server messages");
+        let count = msgs["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["type"] == "user" && m["id"].as_str() == Some(msg_id.as_str()))
+            .count();
+        assert_eq!(count, 1, "server must have strictly one prompt for {msg_id}");
+    }
+
+    // Part B: First hub reaches OpenCode and creates `planned_b` + submits `msg_b`, then crashes
+    // before the window saved `session`. Second hub attaches with ONLY `planned_session` + `unsent`
+    // and must find the existing session and prompt without making a second session or doubling it.
+    {
+        let planned = new_session_id();
+        let msg_id = new_message_id();
+        let text = "[SCENARIO:plain] Crash after server accepted first send.".to_owned();
+
+        let hub1 = Hub::with_config(live_hub_config(reg.clone()));
+        let mut win1 = WindowChat::open(
+            &hub1,
+            Attach { folder: workspace.clone(), planned_session: Some(planned.clone()), ..Attach::default() },
+        );
+        win1.wait_ready();
+        win1.send(Command::Send { id: msg_id.clone(), text: text.clone() });
+        win1.wait_until(TIMEOUT, "first hub created planned session", |w| {
+            w.status.session.as_deref() == Some(planned.as_str())
+                && (w.status.outgoing.iter().any(|o| o.state == SendState::Queued) || w.count_prompt(&text) == 1)
+        });
+        drop(win1);
+        drop(hub1);
+
+        // Attach fresh hub as if Switch crashed before writing `session` to disk (only `planned_session` + `unsent`).
+        let hub2 = Hub::with_config(live_hub_config(reg.clone()));
+        let mut win2 = WindowChat::open(
+            &hub2,
+            Attach {
+                folder: workspace,
+                session: None,
+                planned_session: Some(planned.clone()),
+                project: None,
+                unsent: vec![Unsent { id: msg_id.clone(), text: text.clone() }],
+            },
+        );
+        // Must attach to `planned` automatically and finish WITHOUT any Resend!
+        win2.wait_until(TIMEOUT, "auto-attached to planned_session and settled without resend", |w| {
+            w.status.session.as_deref() == Some(planned.as_str())
+                && w.status.loaded
+                && w.status.run == RunState::Idle
+                && w.status.outgoing.is_empty()
+                && w.count_prompt("Crash after server accepted first send.") == 1
+                && w.assistant_texts().iter().any(|t| t.contains("Plain reply from stub-alpha."))
+        });
+
+        let client = raw_client(&reg);
+        let msgs = client
+            .call(&Request::Messages { session: planned, cursor: None }, &CancelHandle::new())
+            .expect("fetch server messages");
+        let count = msgs["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["type"] == "user" && m["id"].as_str() == Some(msg_id.as_str()))
+            .count();
+        assert_eq!(count, 1, "server must hold strictly one copy of {msg_id}");
     }
 }

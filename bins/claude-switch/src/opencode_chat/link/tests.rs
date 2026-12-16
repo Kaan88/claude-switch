@@ -710,3 +710,63 @@ fn cancel_handle_unblocks_blocked_sse_stream_and_releases_on_drop() {
     drop(stream);
     assert_eq!(sse_cancel.active_streams(), 0);
 }
+
+#[test]
+fn http_error_body_echoing_password_or_authorization_never_leaks_into_request_error() {
+    use base64::Engine as _;
+
+    let secret_pw = "super-secret-pw-9911";
+    let basic_b64 = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{secret_pw}"));
+
+    let dir = Scratch::created("oc-link-secret-err");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start(secret_pw, "2.5.1");
+    server.write_registration(&reg_path);
+    let cfg = fast_config(reg_path);
+    let reg = cfg.read_registration().unwrap();
+    let client = super::http::HttpClient::new(reg, cfg.connect_timeout, cfg.request_timeout, cfg.max_response_bytes);
+    let cancel = CancelHandle::new();
+
+    // 1. Server echoes raw password in `message` and `_tag`.
+    server.on_next(
+        "GET",
+        "/api/session/ses_pw",
+        ResponseAction::Json {
+            status: 400,
+            body: json!({ "_tag": format!("Bad_{secret_pw}"), "message": format!("rejected {secret_pw}") }),
+        },
+    );
+    let err = client.call(&Request::Session { session: "ses_pw".into() }, &cancel).unwrap_err();
+    let dbg = format!("{err:?}");
+    assert!(!dbg.contains(secret_pw), "raw password must never appear in RequestError: {dbg}");
+    assert_eq!(err, RequestError::Refused { status: 400, tag: String::new(), message: String::new() });
+
+    // 2. Server echoes the HTTP Basic Authorization header value (even beyond truncation boundary).
+    server.on_next(
+        "GET",
+        "/api/session/ses_auth",
+        ResponseAction::Json {
+            status: 500,
+            body: json!({
+                "_tag": "AuthEchoError",
+                "message": format!("{} Authorization: Basic {basic_b64}", "a".repeat(300))
+            }),
+        },
+    );
+    let err2 = client.call(&Request::Session { session: "ses_auth".into() }, &cancel).unwrap_err();
+    let dbg2 = format!("{err2:?}");
+    assert!(!dbg2.contains(&basic_b64), "Basic token must never appear in RequestError: {dbg2}");
+    assert_eq!(err2, RequestError::Refused { status: 500, tag: String::new(), message: String::new() });
+
+    // 3. Safe error without credentials still preserves status and clean `_tag`.
+    server.on_next(
+        "GET",
+        "/api/session/ses_ok_err",
+        ResponseAction::Json { status: 409, body: json!({ "_tag": "ConflictError", "message": "already exists" }) },
+    );
+    let err3 = client.call(&Request::Session { session: "ses_ok_err".into() }, &cancel).unwrap_err();
+    assert_eq!(
+        err3,
+        RequestError::Refused { status: 409, tag: "ConflictError".into(), message: "already exists".into() }
+    );
+}

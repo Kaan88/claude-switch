@@ -192,17 +192,19 @@ struct ChatPort {
 }
 
 impl Port for ChatPort {
-    fn send(&self, command: Command) {
+    fn send(&self, command: Command) -> bool {
         let (lock, cv) = &*self.inbox;
         let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.shutdown {
-            return;
+            return false;
         }
         let count = guard.commands.iter().filter(|(id, _)| *id == self.chat_id).count();
-        if count < MAX_PENDING_COMMANDS_PER_CHAT {
-            guard.commands.push_back((self.chat_id, command));
-            cv.notify_one();
+        if count >= MAX_PENDING_COMMANDS_PER_CHAT {
+            return false;
         }
+        guard.commands.push_back((self.chat_id, command));
+        cv.notify_one();
+        true
     }
 
     fn drain(&self) -> Vec<Update> {
@@ -335,6 +337,7 @@ struct ChatEntry {
     pending_mutations: VecDeque<QueuedMutation>,
     overflow_latched: bool,
     paused_until_drain: bool,
+    needs_full_resync: bool,
 }
 
 impl ChatEntry {
@@ -352,6 +355,7 @@ impl ChatEntry {
             pending_mutations: VecDeque::new(),
             overflow_latched: false,
             paused_until_drain: false,
+            needs_full_resync: false,
         }
     }
 }
@@ -469,9 +473,6 @@ impl Coordinator {
             for req in attaches {
                 self.handle_attach(req, now);
             }
-            for chat_id in detaches {
-                self.handle_detach(chat_id);
-            }
             for chat_id in drained {
                 self.handle_drained(chat_id, now);
             }
@@ -490,6 +491,9 @@ impl Coordinator {
             for (chat_id, cmd) in commands {
                 self.deliver_input(chat_id, Input::Command(cmd), now);
                 self.drain_local_inputs(now);
+            }
+            for chat_id in detaches {
+                self.handle_detach(chat_id);
             }
 
             self.run_timers(now);
@@ -605,11 +609,16 @@ impl Coordinator {
         let Some(chat) = self.chats.get_mut(&chat_id) else {
             return;
         };
-        let needs_resync = chat.paused_until_drain;
+        let needs_resync = chat.paused_until_drain || chat.needs_full_resync;
         chat.overflow_latched = false;
         chat.paused_until_drain = false;
-        if needs_resync && let Some(version) = ready_version {
-            self.resync_single_chat(chat_id, version, now);
+        if needs_resync {
+            if let Some(version) = ready_version {
+                self.resync_single_chat(chat_id, version, now);
+            } else {
+                chat.needs_full_resync = false;
+                self.local_inputs.push_back((chat_id, Input::Resync));
+            }
             self.drain_local_inputs(now);
         }
     }
@@ -726,10 +735,15 @@ impl Coordinator {
 
                 let ids: Vec<ChatId> = self.chats.keys().copied().collect();
                 for chat_id in ids {
+                    let mut needs_resync = false;
                     if let Some(chat) = self.chats.get_mut(&chat_id) {
                         chat.generation = generation;
                         chat.overflow_latched = false;
                         chat.paused_until_drain = false;
+                        needs_resync = std::mem::take(&mut chat.needs_full_resync);
+                    }
+                    if needs_resync {
+                        self.deliver_input(chat_id, Input::Resync, now);
                     }
                     self.deliver_input(chat_id, Input::Connected { generation, version: version.clone() }, now);
                 }
@@ -814,8 +828,10 @@ impl Coordinator {
         let new_gen = self.alloc_generation();
         if let Some(chat) = self.chats.get_mut(&chat_id) {
             chat.generation = new_gen;
+            chat.needs_full_resync = false;
         }
         self.fail_chat_tickets_lost(chat_id);
+        self.local_inputs.push_back((chat_id, Input::Resync));
         self.local_inputs.push_back((chat_id, Input::Connected { generation: new_gen, version }));
         let _ = now;
     }
@@ -920,9 +936,13 @@ impl Coordinator {
         if self.link_state == state {
             return;
         }
+        let connected = matches!(state, LinkState::Ready { .. });
         self.link_state = state.clone();
         let ids: Vec<ChatId> = self.chats.keys().copied().collect();
         for chat_id in ids {
+            if !connected && let Some(chat) = self.chats.get_mut(&chat_id) {
+                chat.wake_at = None;
+            }
             self.deliver_input(chat_id, Input::Link(state.clone()), now);
         }
         self.drain_local_inputs(now);
@@ -986,17 +1006,34 @@ impl Coordinator {
             };
 
             if overflow {
-                let mut out = chat.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                out.updates.retain(|u| matches!(u, Update::PutBack(_)));
-                out.notify_on_drain = true;
-                if !chat.overflow_latched {
-                    // Retain PutBack entries while discarding stale partial updates; a new
-                    // generation will immediately re-read snapshots and send a fresh reset.
+                let retained_len = {
+                    let mut out = chat.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    out.updates.retain(|u| matches!(u, Update::PutBack(_)));
+                    out.notify_on_drain = true;
+                    out.updates.len()
+                };
+                chat.needs_full_resync = true;
+                if !chat.overflow_latched && retained_len < max_updates {
+                    // Retain PutBack entries while discarding stale partial updates; a resync
+                    // will immediately re-emit full state and re-read snapshots.
                     chat.overflow_latched = true;
                 } else {
                     chat.paused_until_drain = true;
                 }
-                (true, None)
+                let wake_now = if retained_len > 0 {
+                    let can_wake_now = chat.last_wake.is_none_or(|t| now.saturating_duration_since(t) >= wake_interval);
+                    if can_wake_now {
+                        chat.last_wake = Some(now);
+                        chat.wake_pending = false;
+                        Some(Arc::clone(&chat.wake))
+                    } else {
+                        chat.wake_pending = true;
+                        None
+                    }
+                } else {
+                    None
+                };
+                (true, wake_now)
             } else {
                 let can_wake_now = chat.last_wake.is_none_or(|t| now.saturating_duration_since(t) >= wake_interval);
                 if can_wake_now {
@@ -1013,10 +1050,17 @@ impl Coordinator {
         if let Some(wake) = wake_to_call {
             wake();
         }
-        if overflowed && let Some(version) = ready_version {
+        if overflowed {
             let paused = self.chats.get(&chat_id).is_some_and(|c| c.paused_until_drain);
             if !paused {
-                self.resync_single_chat(chat_id, version, now);
+                if let Some(version) = ready_version {
+                    self.resync_single_chat(chat_id, version, now);
+                } else {
+                    if let Some(chat) = self.chats.get_mut(&chat_id) {
+                        chat.needs_full_resync = false;
+                    }
+                    self.local_inputs.push_back((chat_id, Input::Resync));
+                }
             }
         }
     }
@@ -1460,12 +1504,21 @@ fn is_mutating(request: &Request) -> bool {
 }
 
 /// Appends `update` into `queue`, coalescing strictly adjacent `Status` and `Items` updates while
-/// preserving exact relative order. Returns `true` if the bounded queue overflowed.
+/// preserving exact relative order. `Update::PutBack` is never dropped even on overflow.
+/// Returns `true` if the bounded queue overflowed.
 pub(crate) fn push_coalesced(queue: &mut VecDeque<Update>, update: Update, max_updates: usize) -> bool {
     let max_updates = max_updates.max(1);
     let max_merged_items = max_updates.saturating_mul(4);
 
     match (queue.back_mut(), update) {
+        (_, put_back @ Update::PutBack(_)) => {
+            let overflow = queue.len() >= max_updates;
+            if overflow {
+                queue.retain(|u| matches!(u, Update::PutBack(_)));
+            }
+            queue.push_back(put_back);
+            overflow
+        }
         (Some(Update::Status(prev)), Update::Status(next)) => {
             *prev = next;
             false
