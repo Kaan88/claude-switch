@@ -254,7 +254,6 @@ struct CallDone {
     generation: u64,
     ticket: u64,
     result: Result<Value, RequestError>,
-    is_ordered_mutation: bool,
 }
 
 enum ConnSignal {
@@ -332,7 +331,9 @@ struct ChatEntry {
     wake_at: Option<Instant>,
     last_wake: Option<Instant>,
     wake_pending: bool,
-    dispatched_tickets: HashSet<u64>,
+    read_tickets: HashSet<u64>,
+    mutation_tickets: HashSet<u64>,
+    mutation_cancel: CancelHandle,
     mutation_in_flight: Option<(u64, u64)>,
     pending_mutations: VecDeque<QueuedMutation>,
     overflow_latched: bool,
@@ -350,7 +351,9 @@ impl ChatEntry {
             wake_at: None,
             last_wake: None,
             wake_pending: false,
-            dispatched_tickets: HashSet::new(),
+            read_tickets: HashSet::new(),
+            mutation_tickets: HashSet::new(),
+            mutation_cancel: CancelHandle::new(),
             mutation_in_flight: None,
             pending_mutations: VecDeque::new(),
             overflow_latched: false,
@@ -503,6 +506,9 @@ impl Coordinator {
     }
 
     fn teardown(&mut self) {
+        for chat in self.chats.values() {
+            chat.mutation_cancel.cancel();
+        }
         if let Some((_, cancel)) = self.in_flight_attempt.take() {
             cancel.cancel();
         }
@@ -575,7 +581,9 @@ impl Coordinator {
     }
 
     fn handle_detach(&mut self, chat_id: ChatId) {
-        self.chats.remove(&chat_id);
+        if let Some(chat) = self.chats.remove(&chat_id) {
+            chat.mutation_cancel.cancel();
+        }
         if self.chats.is_empty() {
             // Last port gone: close the server connection and clear timers immediately.
             if let Some((_, cancel)) = self.in_flight_attempt.take() {
@@ -614,7 +622,7 @@ impl Coordinator {
         chat.paused_until_drain = false;
         if needs_resync {
             if let Some(version) = ready_version {
-                self.resync_single_chat(chat_id, version, now);
+                self.resync_single_chat(chat_id, version);
             } else {
                 chat.needs_full_resync = false;
                 self.local_inputs.push_back((chat_id, Input::Resync));
@@ -737,6 +745,9 @@ impl Coordinator {
                 for chat_id in ids {
                     let mut needs_resync = false;
                     if let Some(chat) = self.chats.get_mut(&chat_id) {
+                        if chat.mutation_cancel.is_cancelled() {
+                            continue;
+                        }
                         chat.generation = generation;
                         chat.overflow_latched = false;
                         chat.paused_until_drain = false;
@@ -769,8 +780,8 @@ impl Coordinator {
             || self.active_conn.as_ref().is_some_and(|c| c.attempt_id == attempt_id)
     }
 
-    /// Invalidates the current server connection, settles every outstanding ticket of that
-    /// connection once as `Lost`, updates `LinkState`, and schedules reconnection.
+    /// Invalidates the connection and cancels outstanding requests. Transmitting workers keep
+    /// their tickets until their completion comes back to the coordinator.
     fn invalidate_connection(&mut self, now: Instant, immediate_swap: bool, overflow: bool) {
         if let Some((_, cancel)) = self.in_flight_attempt.take() {
             cancel.cancel();
@@ -780,7 +791,7 @@ impl Coordinator {
         }
         self.next_reg_check_at = None;
 
-        // Settle every outstanding ticket of the dying connection once as `Lost`.
+        // Only reads and mutations still in the coordinator's queue can settle immediately.
         let chat_ids: Vec<ChatId> = self.chats.keys().copied().collect();
         for chat_id in chat_ids {
             self.fail_chat_tickets_lost(chat_id);
@@ -813,9 +824,11 @@ impl Coordinator {
         let Some(chat) = self.chats.get_mut(&chat_id) else {
             return;
         };
-        let mut tickets: Vec<u64> = chat.dispatched_tickets.drain().collect();
+        if !chat.mutation_tickets.is_empty() && !chat.mutation_cancel.is_cancelled() {
+            chat.mutation_cancel.cancel();
+        }
+        let mut tickets: Vec<u64> = chat.read_tickets.drain().collect();
         tickets.sort_unstable();
-        chat.mutation_in_flight = None;
         while let Some(queued) = chat.pending_mutations.pop_front() {
             tickets.push(queued.ticket);
         }
@@ -824,16 +837,20 @@ impl Coordinator {
         }
     }
 
-    fn resync_single_chat(&mut self, chat_id: ChatId, version: String, now: Instant) {
-        let new_gen = self.alloc_generation();
-        if let Some(chat) = self.chats.get_mut(&chat_id) {
-            chat.generation = new_gen;
-            chat.needs_full_resync = false;
-        }
+    fn resync_single_chat(&mut self, chat_id: ChatId, version: String) {
         self.fail_chat_tickets_lost(chat_id);
+        let Some(chat) = self.chats.get_mut(&chat_id) else { return };
+        if chat.mutation_cancel.is_cancelled() {
+            // Resync reads may prove absence only after the old workers have stopped.
+            chat.needs_full_resync = true;
+            return;
+        }
+        let new_gen = self.alloc_generation();
+        let chat = self.chats.get_mut(&chat_id).unwrap();
+        chat.generation = new_gen;
+        chat.needs_full_resync = false;
         self.local_inputs.push_back((chat_id, Input::Resync));
         self.local_inputs.push_back((chat_id, Input::Connected { generation: new_gen, version }));
-        let _ = now;
     }
 
     fn handle_sse_event(&mut self, attempt_id: u64, event: Value, now: Instant) {
@@ -848,7 +865,7 @@ impl Coordinator {
             let Some(chat) = self.chats.get(&chat_id) else {
                 continue;
             };
-            if chat.paused_until_drain {
+            if chat.paused_until_drain || chat.mutation_cancel.is_cancelled() {
                 continue;
             }
             let generation = chat.generation;
@@ -859,25 +876,37 @@ impl Coordinator {
 
     fn handle_reply(&mut self, done: CallDone, now: Instant) {
         let is_401 = matches!(done.result, Err(RequestError::Refused { status: 401, .. }));
-        let deliver = {
-            let Some(chat) = self.chats.get_mut(&done.chat_id) else {
-                return;
-            };
-            if chat.generation != done.generation || !chat.dispatched_tickets.remove(&done.ticket) {
+        let waiting_for_mutations = {
+            let Some(chat) = self.chats.get_mut(&done.chat_id) else { return };
+            if chat.generation != done.generation
+                || !(chat.mutation_tickets.remove(&done.ticket) || chat.read_tickets.remove(&done.ticket))
+            {
                 return;
             }
-            if chat.dispatched_tickets.is_empty() && chat.dispatched_tickets.capacity() > 32 {
-                chat.dispatched_tickets.shrink_to(8);
+            if chat.read_tickets.is_empty() && chat.read_tickets.capacity() > 32 {
+                chat.read_tickets.shrink_to(8);
             }
-            if done.is_ordered_mutation && chat.mutation_in_flight == Some((done.generation, done.ticket)) {
+            if chat.mutation_in_flight == Some((done.generation, done.ticket)) {
                 chat.mutation_in_flight = None;
             }
-            true
+            chat.mutation_cancel.is_cancelled()
         };
 
-        if deliver {
-            self.deliver_input(done.chat_id, Input::Reply { ticket: done.ticket, result: done.result }, now);
-            self.drain_local_inputs(now);
+        self.deliver_input(done.chat_id, Input::Reply { ticket: done.ticket, result: done.result }, now);
+        self.drain_local_inputs(now);
+
+        if waiting_for_mutations {
+            let Some(chat) = self.chats.get_mut(&done.chat_id) else { return };
+            if chat.mutation_tickets.is_empty() {
+                chat.mutation_cancel = CancelHandle::new();
+                if !chat.paused_until_drain
+                    && let Some(ActiveConn { kind: ActiveConnKind::Ready { version }, .. }) = &self.active_conn
+                {
+                    self.resync_single_chat(done.chat_id, version.clone());
+                    self.drain_local_inputs(now);
+                }
+            }
+            return;
         }
 
         if is_401 {
@@ -940,8 +969,13 @@ impl Coordinator {
         self.link_state = state.clone();
         let ids: Vec<ChatId> = self.chats.keys().copied().collect();
         for chat_id in ids {
-            if !connected && let Some(chat) = self.chats.get_mut(&chat_id) {
-                chat.wake_at = None;
+            if let Some(chat) = self.chats.get_mut(&chat_id) {
+                if connected && chat.mutation_cancel.is_cancelled() {
+                    continue;
+                }
+                if !connected {
+                    chat.wake_at = None;
+                }
             }
             self.deliver_input(chat_id, Input::Link(state.clone()), now);
         }
@@ -1052,7 +1086,7 @@ impl Coordinator {
             let paused = self.chats.get(&chat_id).is_some_and(|c| c.paused_until_drain);
             if !paused {
                 if let Some(version) = ready_version {
-                    self.resync_single_chat(chat_id, version, now);
+                    self.resync_single_chat(chat_id, version);
                 } else {
                     if let Some(chat) = self.chats.get_mut(&chat_id) {
                         chat.needs_full_resync = false;
@@ -1075,27 +1109,11 @@ impl Coordinator {
         let Some(chat) = self.chats.get(&chat_id) else {
             return;
         };
-        let generation = chat.generation;
-
-        if is_urgent(&request) {
-            let client = conn.client.clone();
-            let cancel = conn.request_cancel.clone();
-            let inbox = Arc::clone(&self.inbox);
-            if let Some(chat) = self.chats.get_mut(&chat_id) {
-                chat.dispatched_tickets.insert(ticket);
-            }
-            let submitted = self.urgent_pool.try_submit(move || {
-                let result = client.call(&request, &cancel);
-                send_call_done(&inbox, CallDone { chat_id, generation, ticket, result, is_ordered_mutation: false });
-            });
-            if !submitted {
-                if let Some(chat) = self.chats.get_mut(&chat_id) {
-                    chat.dispatched_tickets.remove(&ticket);
-                }
-                self.local_inputs.push_back((chat_id, Input::Reply { ticket, result: Err(RequestError::NotSent) }));
-            }
+        if chat.mutation_cancel.is_cancelled() {
+            self.local_inputs.push_back((chat_id, Input::Reply { ticket, result: Err(RequestError::NotSent) }));
             return;
         }
+        let generation = chat.generation;
 
         if is_ordered_mutation(&request) {
             let queued = QueuedMutation { generation, ticket, request };
@@ -1117,57 +1135,40 @@ impl Coordinator {
             return;
         }
 
-        // Normal read request.
-        let client = conn.client.clone();
-        let cancel = conn.request_cancel.clone();
-        let inbox = Arc::clone(&self.inbox);
-        if let Some(chat) = self.chats.get_mut(&chat_id) {
-            chat.dispatched_tickets.insert(ticket);
-        }
-        let submitted = self.normal_pool.try_submit(move || {
-            let result = client.call(&request, &cancel);
-            send_call_done(&inbox, CallDone { chat_id, generation, ticket, result, is_ordered_mutation: false });
-        });
-        if !submitted {
-            if let Some(chat) = self.chats.get_mut(&chat_id) {
-                chat.dispatched_tickets.remove(&ticket);
-            }
-            self.local_inputs.push_back((chat_id, Input::Reply { ticket, result: Err(RequestError::NotSent) }));
-        }
+        self.submit_http(chat_id, ticket, request);
     }
 
     fn dispatch_ordered_mutation(&mut self, chat_id: ChatId, item: QueuedMutation) {
-        let Some(conn) = &self.active_conn else {
-            self.local_inputs
-                .push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(RequestError::Lost) }));
-            return;
-        };
-        let Some(chat) = self.chats.get_mut(&chat_id) else {
-            return;
-        };
-        if chat.generation != item.generation {
+        let Some(chat) = self.chats.get_mut(&chat_id) else { return };
+        if self.active_conn.is_none() || chat.generation != item.generation {
             self.local_inputs
                 .push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(RequestError::Lost) }));
             return;
         }
+        chat.mutation_in_flight = Some((item.generation, item.ticket));
+        self.submit_http(chat_id, item.ticket, item.request);
+    }
+
+    fn submit_http(&mut self, chat_id: ChatId, ticket: u64, request: Request) {
+        let (Some(conn), Some(chat)) = (&self.active_conn, self.chats.get_mut(&chat_id)) else { return };
+        let generation = chat.generation;
+        let urgent = is_urgent(&request);
+        let (tickets, cancel) = if is_mutating(&request) {
+            (&mut chat.mutation_tickets, chat.mutation_cancel.clone())
+        } else {
+            (&mut chat.read_tickets, conn.request_cancel.clone())
+        };
+        tickets.insert(ticket);
         let client = conn.client.clone();
-        let cancel = conn.request_cancel.clone();
         let inbox = Arc::clone(&self.inbox);
-        let ticket = item.ticket;
-        let generation = item.generation;
-        let request = item.request;
-
-        chat.mutation_in_flight = Some((generation, ticket));
-        chat.dispatched_tickets.insert(ticket);
-
-        let submitted = self.normal_pool.try_submit(move || {
+        let pool = if urgent { &self.urgent_pool } else { &self.normal_pool };
+        if !pool.try_submit(move || {
             let result = client.call(&request, &cancel);
-            send_call_done(&inbox, CallDone { chat_id, generation, ticket, result, is_ordered_mutation: true });
-        });
-        if !submitted {
-            if let Some(chat) = self.chats.get_mut(&chat_id) {
+            send_call_done(&inbox, CallDone { chat_id, generation, ticket, result });
+        }) {
+            tickets.remove(&ticket);
+            if chat.mutation_in_flight == Some((generation, ticket)) {
                 chat.mutation_in_flight = None;
-                chat.dispatched_tickets.remove(&ticket);
             }
             self.local_inputs.push_back((chat_id, Input::Reply { ticket, result: Err(RequestError::NotSent) }));
         }

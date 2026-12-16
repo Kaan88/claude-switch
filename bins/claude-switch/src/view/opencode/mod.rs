@@ -715,7 +715,10 @@ impl OpenCodePane {
         let notice_line_h = if notice_text.is_some() { NOTICE_LINE_H } else { 0.0 };
 
         let composer_layout = self.composer.measure(p, area, column, &self.status, (area.h - notice_line_h).max(0.0));
-        let asks_h = if self.status.asks.is_empty() { 0.0 } else { self.asks.height(box_w, p).max(0.0) };
+        // The pane starts below the title, tabs and banners. Keep the whole card in the space
+        // above the composer so its scroll viewport and input bounds are actually on screen.
+        let available_asks_h = (area.h - composer_layout.total_h - notice_line_h - 6.0).max(0.0);
+        let asks_h = self.asks.height(box_w, p).clamp(0.0, available_asks_h);
         let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
 
         let outgoing_rows = self.measure_outgoing(p, column.1);
@@ -814,9 +817,7 @@ impl OpenCodePane {
         }
 
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
-        if asks_rect.h > 0.0 {
-            self.asks.draw(p, asks_rect, pal);
-        }
+        self.asks.draw(p, asks_rect, pal);
 
         // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu.
         if let Some(menu) = &mut self.conv_menu {

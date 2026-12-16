@@ -1623,3 +1623,87 @@ fn host_text_commit_updates_the_saved_composer_draft() {
     assert!(outcome.handled && outcome.save);
     assert_eq!(crate::opencode_chat_tab::ChatPane::draft(&pane).as_deref(), Some("café"));
 }
+
+#[test]
+fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
+    use super::asks::{FocusTarget, Hit};
+    use crate::opencode_chat::types::{AskKey, Choice, Field, FieldKind};
+    use mdshared_ui::host::KeyPress;
+
+    let port = FakePort::new();
+    let mut status = ready_status();
+    let mut fields = vec![Field {
+        key: "optional".into(),
+        title: "Options".into(),
+        description: String::new(),
+        required: false,
+        kind: FieldKind::Many {
+            options: (0..20)
+                .map(|i| Choice { label: format!("Option {i}"), value: i.to_string(), description: String::new() })
+                .collect(),
+            custom: false,
+        },
+    }];
+    fields.push(Field {
+        key: "confirm".into(),
+        title: "Proceed?".into(),
+        description: String::new(),
+        required: true,
+        kind: FieldKind::YesNo,
+    });
+    status.asks.push(Ask::Form(FormAsk {
+        key: AskKey { session: "ses_1".into(), id: "short".into(), revision: 1 },
+        subagent: None,
+        title: "Confirm the options".into(),
+        fields: Some(fields),
+    }));
+    port.push_status(status);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(760, 480);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    // The title, strip and restore banner occupy the first 118 px of the minimum-height window.
+    let area = Rect::new(0.0, 118.0, 760.0, 362.0);
+    let pal = dark_pal();
+    pane.draw(&mut p, &pal, area, now, false, true);
+    assert_eq!(pane.asks.painted.area, pane.layout.asks);
+    assert!(pane.layout.asks.y >= area.y && pane.layout.asks.bottom() <= area.bottom());
+    assert!(pane.asks.painted.card_over > 0.0);
+    let now = now + Duration::from_secs(1);
+    assert!(pane.asks.enter_focus(false));
+    let back =
+        KeyPress { name: Some(KeyName::Tab), mods: Mods { shift: true, ..Mods::default() }, text: None, repeat: false };
+    pane.asks.key(&back, now);
+    pane.asks.key(&back, now);
+    assert_eq!(pane.asks.focus, Some(FocusTarget::FieldYesNo(1, false)));
+    pane.draw(&mut p, &pal, area, now, false, true);
+    let (last, _) = pane.asks.painted.hits.iter().find(|(_, hit)| *hit == Hit::FieldYesNo(1, false)).unwrap();
+    assert!(last.y >= pane.asks.painted.body_rect.y && last.bottom() <= pane.asks.painted.body_rect.bottom());
+    assert!(last.bottom() <= area.bottom());
+    pane.key(Some(&KeyName::Space), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Enter), Mods { ctrl: true, ..Mods::default() }, None, false, now);
+    assert!(matches!(&port.take_commands()[..], [Command::FormReply { answer, .. }]
+        if answer.get("confirm") == Some(&serde_json::Value::Bool(false))));
+}
+
+#[test]
+fn mouse_send_does_not_include_a_prompt_returned_after_the_press() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft B".into());
+    let now = Instant::now();
+    let pal = dark_pal();
+    draw_frame(&mut pane, &pal, 900.0, 650.0, 1.0, now);
+    let send = pane.composer.hit_rect(ToolbarHit::Send).unwrap();
+    pane.pointer_press(send.cx(), send.cy(), Button::Left, 1, Mods::default(), now);
+    port.push(Update::PutBack { id: "msg_a".into(), text: "returned A".into() });
+    pane.drain();
+    draw_frame(&mut pane, &pal, 900.0, 650.0, 1.0, now);
+    let send = pane.composer.hit_rect(ToolbarHit::Send).unwrap();
+    pane.pointer_release(send.cx(), send.cy(), Button::Left, Mods::default(), now);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "draft B\n\nreturned A");
+    click(&mut pane, send, now);
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "draft B\n\nreturned A"));
+}

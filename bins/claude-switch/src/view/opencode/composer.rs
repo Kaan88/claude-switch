@@ -132,7 +132,8 @@ pub(super) struct Composer {
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
     hover: Option<ToolbarHit>,
-    pressed: Option<ToolbarHit>,
+    /// A Send press carries the draft the user saw at that moment.
+    pressed: Option<(ToolbarHit, Option<String>)>,
     notice_bar: Option<InfoBar>,
     notice_hover: Option<InfoHit>,
     notice_pressed: Option<InfoHit>,
@@ -818,7 +819,7 @@ impl Composer {
                     self.open_picker(kind, status);
                     return ComposerAction::Redraw;
                 }
-                self.pressed = Some(hit);
+                self.pressed = Some((hit, (hit == ToolbarHit::Send).then(|| self.text().to_owned())));
                 return ComposerAction::Redraw;
             }
         }
@@ -935,10 +936,11 @@ impl Composer {
             }
             return ComposerAction::Redraw;
         }
-        if let Some(pressed) = self.pressed.take() {
+        if let Some((pressed, draft)) = self.pressed.take() {
             if self.hit_toolbar(x, y) == Some(pressed) {
                 return match pressed {
-                    ToolbarHit::Send => self.try_send(status, outgoing_count),
+                    ToolbarHit::Send if draft.as_deref() == Some(self.text()) => self.try_send(status, outgoing_count),
+                    ToolbarHit::Send => ComposerAction::Redraw,
                     ToolbarHit::Stop => {
                         if status.run == RunState::Running {
                             ComposerAction::Stop

@@ -1079,3 +1079,107 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
     assert!(resumed_with_reset, "chat must unpause and re-emit reset Items after empty-queue overflow drain");
     assert!(resumed_with_status, "chat must unpause and re-emit Status after empty-queue overflow drain");
 }
+
+#[test]
+fn overflowing_a_chat_cancels_mutations_and_waits_for_the_workers_before_recovery() {
+    use super::{ActiveConn, ActiveConnKind, AttachRequest, CancelHandle, ChatEntry, CoordInbox, Coordinator, Outbox};
+
+    let dir = Scratch::created("oc-hub-worker-fence");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-fence", "2.5.1");
+    server.write_registration(&reg_path);
+    server
+        .on("GET", "/api/session/ses_fence/inbox", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    let mut config = test_hub_config(reg_path);
+    config.normal_workers = 1;
+    config.urgent_workers = 1;
+    config.max_updates_per_chat = 1;
+    let registration = config.link.read_registration().unwrap();
+    let client = config.link.client(registration.clone());
+    let shared = Arc::new((Mutex::new(CoordInbox::default()), Condvar::new()));
+    let mut coord = Coordinator::new(config, Arc::clone(&shared));
+    let session = "ses_fence".to_owned();
+    let session_for_machine = session.clone();
+    let (machine, log) = TestMachine::with_handler(move |_, input| match input {
+        Input::Connected { .. } => {
+            vec![Effect::Call { ticket: 3, request: Request::Inbox { session: session_for_machine.clone() } }]
+        }
+        _ => Vec::new(),
+    });
+    let mut chat = ChatEntry::new(AttachRequest {
+        chat_id: 1,
+        _attach: Attach::default(),
+        machine,
+        outbox: Arc::new(Mutex::new(Outbox::default())),
+        wake: Arc::new(|| {}),
+    });
+    chat.generation = coord.alloc_generation();
+    coord.chats.insert(1, chat);
+    coord.active_conn = Some(ActiveConn {
+        attempt_id: 1,
+        registration,
+        client,
+        kind: ActiveConnKind::Ready { version: "2.5.1".into() },
+        request_cancel: CancelHandle::new(),
+    });
+
+    // Occupy both lanes before submitting the writes. The real HTTP workers cannot start either.
+    let block = |pool: &super::WorkerPool| {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        assert!(pool.try_submit(move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_tx
+    };
+    let unblock_normal = block(&coord.normal_pool);
+    let unblock_urgent = block(&coord.urgent_pool);
+    coord.dispatch_call(1, 1, Request::Prompt { session: session.clone(), id: "msg_new".into(), text: "text".into() });
+    coord.dispatch_call(1, 2, Request::CancelInbox { session, id: "msg_queued".into() });
+    let now = Instant::now();
+    coord.push_chat_update(1, Update::Status(Box::default()), now);
+    coord.push_chat_update(
+        1,
+        Update::Items { reset: false, upsert: vec![dummy_item(1, "overflow")], remove: vec![] },
+        now,
+    );
+    coord.drain_local_inputs(now);
+    assert!(coord.chats[&1].mutation_cancel.is_cancelled());
+    assert_eq!(coord.chats[&1].generation, 1);
+    assert!(log.snapshot().is_empty(), "neither synthetic Lost nor a new absence check is allowed yet");
+
+    let take_reply = || {
+        let (lock, cv) = &*shared;
+        let (mut inbox, _) = cv
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(5), |inbox| inbox.replies.is_empty())
+            .unwrap();
+        inbox.replies.pop_front().expect("worker completion")
+    };
+    unblock_normal.send(()).unwrap();
+    let reply = take_reply();
+    assert_eq!((reply.ticket, reply.result.as_ref()), (1, Err(&RequestError::NotSent)));
+    coord.handle_reply(reply, now);
+    assert_eq!(coord.chats[&1].generation, 1, "the urgent mutation still owns a worker ticket");
+    assert!(!log.snapshot().iter().any(|input| matches!(input, Input::Connected { .. })));
+    assert!(server.requests().is_empty());
+
+    unblock_urgent.send(()).unwrap();
+    let reply = take_reply();
+    assert_eq!((reply.ticket, reply.result.as_ref()), (2, Err(&RequestError::NotSent)));
+    coord.handle_reply(reply, now);
+    assert_eq!(coord.chats[&1].generation, 2);
+    assert!(matches!(
+        &log.snapshot()[..],
+        [
+            Input::Reply { ticket: 1, .. },
+            Input::Reply { ticket: 2, .. },
+            Input::Resync,
+            Input::Connected { generation: 2, .. }
+        ]
+    ));
+    assert_eq!(take_reply().ticket, 3);
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(server.requests()[0].method, "GET");
+}

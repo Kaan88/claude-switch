@@ -507,6 +507,9 @@ impl Asks {
     pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette) {
         if self.asks.is_empty() || area.w <= 0.0 || area.h <= 0.0 {
             self.painted = PaintedLayout::default();
+            self.painted_gen = None;
+            self.pressed = None;
+            self.clear_focus();
             return;
         }
         let now = self.clock_now();
@@ -1415,7 +1418,9 @@ impl Asks {
                 self.notice = None;
                 Some(AskEvent::Redraw)
             }
-            (Ask::Form(form), Hit::SendAnswer) => self.submit_form(&form, key, now),
+            (Ask::Form(form), Hit::SendAnswer) if self.painted.hits.iter().any(|(_, hit)| *hit == Hit::SendAnswer) => {
+                self.submit_form(&form, key, now)
+            }
             _ => None,
         }
     }

@@ -5,9 +5,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::theme::Palette;
+use regex_automata::meta::Regex;
 
 use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk, PermissionAsk};
 use crate::view::look;
@@ -56,32 +58,31 @@ pub(super) const TERMINAL_ONLY_TEXT: &str = "This question can only be answered 
 /// Warning shown on a permission card when its scope was truncated or had unreadable entries.
 pub(super) const INCOMPLETE_SCOPE_TEXT: &str = "The full permission scope could not be shown here. Approval is disabled; reject it or review in OpenCode's terminal.";
 
-/// Returns true for Unicode directional formatting and line/paragraph separator characters that
-/// can visually reorder or spoof a command or permission pattern.
-fn is_bidi_or_line_format(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x061C | 0x200E | 0x200F | 0x2028 | 0x2029 | 0x202A..=0x202E | 0x2066..=0x2069
-    )
-}
-
-/// Escapes backslashes, control characters, and directional formatting characters visibly so
-/// hidden escapes, literal `\n`, or bidi overrides cannot disguise permission resources or patterns.
+/// Escape invisible Unicode as well as backslashes so the user can distinguish the exact scope.
 pub(super) fn escape_visible(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    static INVISIBLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\\\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}[\p{Z}--[ ]]\u{2800}]")
+            .expect("permission scope character class")
+    });
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_bidi_or_line_format(c) => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{{{:04X}}}", c as u32);
+    let mut end = 0;
+    for found in INVISIBLE.find_iter(text) {
+        out.push_str(&text[end..found.start()]);
+        match &text[found.range()] {
+            "\\" => out.push_str("\\\\"),
+            "\n" => out.push_str("\\n"),
+            "\r" => out.push_str("\\r"),
+            "\t" => out.push_str("\\t"),
+            escaped => {
+                let ch = escaped.chars().next().unwrap();
+                let _ = write!(out, "\\u{{{:04X}}}", ch as u32);
             }
-            c => out.push(c),
         }
+        end = found.end();
     }
+    out.push_str(&text[end..]);
     out
 }
 

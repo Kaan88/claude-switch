@@ -1207,3 +1207,27 @@ fn tab_can_reveal_the_last_form_field_at_the_width_used_for_paint() {
     assert_eq!(asks.focus, None, "a field in a viewport with no room cannot retain focus");
     assert!(!asks.focus_stops().contains(&FocusTarget::FieldYesNo(1, true)));
 }
+
+#[test]
+fn invisible_characters_are_distinct_in_resources_and_save_patterns() {
+    let mut bmp = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let plain = "report.txt";
+    // Zero-width space, non-default-ignorable Cf, invisible operator, combining grapheme
+    // joiner, variation selectors in both planes, Hangul filler, and a blank braille cell.
+    for ch in
+        ['\u{200B}', '\u{0600}', '\u{2062}', '\u{034F}', '\u{FE0F}', '\u{E0100}', '\u{3164}', '\u{2800}', '\u{00A0}']
+    {
+        let target = format!("report{ch}.txt");
+        let escaped = format!("report\\u{{{:04X}}}.txt", ch as u32);
+        let (lines, complete) = layout::wrap_resources(&[target.clone(), plain.into()], 250.0, &mut p);
+        assert!(complete);
+        assert_eq!(lines[0].text, escaped);
+        assert_eq!(lines[1].text, plain);
+        let scope = layout::save_scope_text(&[target, plain.into()]);
+        assert_eq!(scope.lines().nth(1).unwrap(), format!("• {escaped}"));
+        assert_eq!(scope.lines().nth(2).unwrap(), "• report.txt");
+        assert_ne!(layout::escape_visible(&escaped), escaped, "a literal escape is distinguishable");
+    }
+}
