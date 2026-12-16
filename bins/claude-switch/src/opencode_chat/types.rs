@@ -195,6 +195,7 @@ pub struct FormAsk {
     pub key: AskKey,
     pub subagent: Option<String>,
     pub title: String,
+    pub description: String,
     /// None: a form this chat cannot show (other field types, conditions, sign-ins, secrets). The
     /// pane says so and offers the terminal.
     pub fields: Option<Vec<Field>>,

@@ -1236,6 +1236,34 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
 }
 
 #[test]
+fn a_changed_form_description_gets_a_new_revision() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    let mut revision = 0;
+    for (i, text) in ["Delete one file?", "Delete all files?"].into_iter().enumerate() {
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("e_revision_{i}"),
+                "type": "form.created",
+                "data": {"form": {
+                    "id": "frm_changed",
+                    "sessionID": "ses_001",
+                    "title": "Confirm",
+                    "description": text,
+                    "fields": [{"key": "confirm", "type": "boolean"}]
+                }}
+            }),
+        });
+        let Ask::Form(form) = &h.status.asks[0] else { panic!("expected form") };
+        assert_eq!(form.description, text);
+        assert!(form.key.revision > revision);
+        revision = form.key.revision;
+    }
+}
+
+#[test]
 fn forms_supported_and_unsupported_shapes() {
     let mut h = Harness::new(attach_session("ses_001"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
@@ -1251,6 +1279,7 @@ fn forms_supported_and_unsupported_shapes() {
                 "id": "frm_ok",
                 "sessionID": "ses_001",
                 "title": "Typed",
+                "description": "Review these settings before answering.",
                 "fields": [
                     {"key": "one", "title": "One", "type": "string", "required": true, "custom": false, "options": [{"value": "a", "label": "A"}]},
                     {"key": "many", "title": "Many", "type": "multiselect", "custom": true, "options": [{"value": "x", "label": "X"}]},
@@ -1262,6 +1291,7 @@ fn forms_supported_and_unsupported_shapes() {
     });
     match &h.status.asks[0] {
         Ask::Form(f) => {
+            assert_eq!(f.description, "Review these settings before answering.");
             let fields = f.fields.as_ref().expect("supported form");
             assert_eq!(fields.len(), 4);
             assert!(matches!(fields[0].kind, FieldKind::One { custom: false, .. }));

@@ -98,6 +98,7 @@ fn sample_form(id: &str) -> Ask {
         key: ask_key(id),
         subagent: None,
         title: "Configure build".into(),
+        description: String::new(),
         fields: Some(vec![
             Field {
                 key: "target".into(),
@@ -175,7 +176,8 @@ fn permission_shows_always_allow_only_when_save_is_non_empty_and_displays_projec
 
     // With save patterns: Always allow appears and shows exact patterns for this project.
     let perm_with_save = sample_permission("p2", vec!["cargo test *", "git status"]);
-    let scope = layout::save_scope_text(&["cargo test *".into(), "git status".into()]);
+    let (scope, complete) = layout::save_scope_text(&["cargo test *".into(), "git status".into()], 600.0, 1.0);
+    assert!(complete);
     assert!(scope.contains(r#""cargo test *""#));
     assert!(scope.contains(r#""git status""#));
     assert!(scope.to_ascii_lowercase().contains("this project"));
@@ -391,6 +393,7 @@ fn single_choice_custom_text_overrides_option_selection() {
         key: ask_key("f_one"),
         subagent: None,
         title: "Pick a colour".into(),
+        description: String::new(),
         fields: Some(vec![Field {
             key: "color".into(),
             title: "Colour".into(),
@@ -435,6 +438,7 @@ fn terminal_only_form_offers_open_in_terminal_and_dismiss() {
         key: ask_key("f_term"),
         subagent: Some("explore".into()),
         title: "Sign in to provider".into(),
+        description: String::new(),
         fields: None,
     });
     let mut asks = Asks::default();
@@ -491,6 +495,7 @@ fn full_keyboard_navigation_works_for_form_and_permission() {
         key: ask_key("f_kb"),
         subagent: None,
         title: "Continue?".into(),
+        description: String::new(),
         fields: Some(vec![Field {
             key: "ok".into(),
             title: "Proceed".into(),
@@ -504,6 +509,8 @@ fn full_keyboard_navigation_works_for_form_and_permission() {
     let h = measure_height(&asks, 540.0);
     paint_asks(&mut asks, Rect::new(20.0, 20.0, 540.0, h), t0);
 
+    assert_eq!(asks.key(&key(KeyName::Tab), t1), Some(AskEvent::Redraw));
+    assert_eq!(asks.focus, Some(FocusTarget::FormIntro));
     assert_eq!(asks.key(&key(KeyName::Tab), t1), Some(AskEvent::Redraw));
     assert_eq!(asks.focus, Some(FocusTarget::FieldYesNo(0, true)));
     assert_eq!(asks.key(&key(KeyName::Space), t1), Some(AskEvent::Redraw));
@@ -605,6 +612,7 @@ fn text_field_supports_drag_double_click_triple_click_menu_undo_ime_and_lost_pre
         key: ask_key("f_txt"),
         subagent: None,
         title: "Text field test".into(),
+        description: String::new(),
         fields: Some(vec![Field {
             key: "msg".into(),
             title: "Message".into(),
@@ -785,6 +793,7 @@ fn narrow_width_with_long_options_renders_cleanly_in_light_and_dark() {
         key: ask_key("f_narrow"),
         subagent: Some("code-reviewer-subagent".into()),
         title: "Choose how the migration should handle existing configuration files in nested workspaces".into(),
+        description: String::new(),
         fields: Some(vec![Field {
             key: "mode".into(),
             title: "Migration strategy".into(),
@@ -907,7 +916,8 @@ fn incomplete_permission_disables_approvals_escapes_control_and_bidi_and_lists_s
     let pat2 = "read\x1b[0m *";
 
     // 1. Save patterns are listed one per row (never comma-joined) and visibly escaped.
-    let scope_text = layout::save_scope_text(&[pat1.into(), pat2.into()]);
+    let (scope_text, complete) = layout::save_scope_text(&[pat1.into(), pat2.into()], 600.0, 1.0);
+    assert!(complete);
     let lines: Vec<&str> = scope_text.lines().collect();
     assert_eq!(lines.len(), 3, "heading + one line per pattern: {scope_text:?}");
     assert_eq!(lines[0], "For this project:");
@@ -977,7 +987,7 @@ fn escape_visible_distinguishes_literal_backslash_escapes_from_real_control_char
     assert_eq!(literal_rlo, r"x\\u{202E}y");
     assert_ne!(real_rlo, literal_rlo, "real bidi control and literal escape must render distinctly");
 
-    let scope = layout::save_scope_text(&["cmd\nrm".into(), r"cmd\nrm".into()]);
+    let (scope, _) = layout::save_scope_text(&["cmd\nrm".into(), r"cmd\nrm".into()], 600.0, 1.0);
     let lines: Vec<&str> = scope.lines().collect();
     assert_eq!(lines.len(), 3);
     assert_ne!(lines[1], lines[2], "save patterns with real newline vs literal \\n must differ");
@@ -994,6 +1004,7 @@ fn form_schema_change_revalidates_or_clears_selections_by_key_and_option_value()
             key: AskKey { session: "ses_f".into(), id: "frm_schema".into(), revision: rev },
             subagent: None,
             title: "Choose actions".into(),
+            description: String::new(),
             fields: Some(vec![
                 Field {
                     key: key.into(),
@@ -1083,6 +1094,7 @@ fn revisions_that_change_the_question_clear_the_recorded_answer() {
         key,
         subagent: None,
         title: "Proceed?".into(),
+        description: String::new(),
         fields: Some(vec![Field {
             key: "decision".into(),
             title: "Proceed?".into(),
@@ -1093,16 +1105,16 @@ fn revisions_that_change_the_question_clear_the_recorded_answer() {
     };
     let now = Instant::now();
     let mut asks = Asks::default();
-    for change_description in [true, false] {
+    for changed in 0..3 {
         let ask = Ask::Form(form.clone());
         let dk = draft_key(&ask);
         asks.set(&[ask]);
         asks.drafts.get_mut(&dk).unwrap().fields[0] = FieldDraft::YesNo(Some(true));
         form.key.revision += 1;
-        if change_description {
-            form.fields.as_mut().unwrap()[0].description = "Apply the change".into();
-        } else {
-            form.title = "Proceed with all changes?".into();
+        match changed {
+            0 => form.fields.as_mut().unwrap()[0].description = "Apply the change".into(),
+            1 => form.title = "Proceed with all changes?".into(),
+            _ => form.description = "Apply the change to all files".into(),
         }
         asks.set(&[Ask::Form(form.clone())]);
         assert_eq!(asks.submit_form(&form, form.key.clone(), now), Some(AskEvent::Redraw));
@@ -1190,6 +1202,7 @@ fn tab_can_reveal_the_last_form_field_at_the_width_used_for_paint() {
         key: ask_key("scroll"),
         subagent: None,
         title: String::new(),
+        description: String::new(),
         fields: Some(fields),
     })]);
     paint_asks(&mut asks, area, now);
@@ -1234,9 +1247,10 @@ fn invisible_characters_are_distinct_in_resources_and_save_patterns() {
         assert!(complete);
         assert_eq!(lines[0].text, format!("\"{escaped}\""));
         assert_eq!(lines[1].text, format!("\"{plain}\""));
-        let scope = layout::save_scope_text(&[target, plain.into()]);
-        assert_eq!(scope.lines().nth(1).unwrap(), format!("• \"{escaped}\""));
-        assert_eq!(scope.lines().nth(2).unwrap(), "• \"report.txt\"");
+        let (scope, complete) = layout::save_scope_text(&[target, plain.into()], 600.0, 1.0);
+        assert!(complete);
+        assert_eq!(scope.lines().nth(1).unwrap(), format!("•\u{00A0}\"{escaped}\""));
+        assert_eq!(scope.lines().nth(2).unwrap(), "•\u{00A0}\"report.txt\"");
         assert_ne!(layout::escape_visible(&escaped), escaped, "a literal escape is distinguishable");
     }
 }
@@ -1307,6 +1321,7 @@ fn a_tall_form_field_starts_at_its_heading_and_requires_contiguous_review() {
         key: ask_key("tall"),
         subagent: None,
         title: "Review changes".into(),
+        description: String::new(),
         fields: Some(vec![Field {
             key: "apply".into(),
             title: "Apply to these files?".into(),
@@ -1318,13 +1333,14 @@ fn a_tall_form_field_starts_at_its_heading_and_requires_contiguous_review() {
     let area = Rect::new(10.0, 118.0, 640.0, 245.0);
     paint_asks(&mut asks, area, now);
     let ready = now + ARM_DELAY;
-    let shift_tab = key_mods(KeyName::Tab, Mods { shift: true, ..Mods::default() });
+    let tab = key(KeyName::Tab);
     let submit = key_mods(KeyName::Enter, Mods { ctrl: true, ..Mods::default() });
 
-    // From the footer, keyboard focus goes to the heading, even when it targets the last button.
+    // Keyboard entry visits the title, then focusing a tall field starts at its heading.
     assert!(asks.enter_focus(false));
-    asks.key(&shift_tab, ready);
-    asks.key(&shift_tab, ready);
+    assert_eq!(asks.focus, Some(FocusTarget::FormIntro));
+    asks.key(&tab, ready);
+    asks.key(&tab, ready);
     assert_eq!(asks.focus, Some(FocusTarget::FieldYesNo(0, false)));
     assert_eq!(asks.card_scroll, asks.painted.field_spans[0].0);
     let reviewed = asks.reviewed_through[0];
@@ -1402,15 +1418,14 @@ fn resources_and_saved_patterns_keep_readable_text_and_escape_ascii_lookalikes()
     let (lines, complete) = layout::wrap_resources(&raw, 500.0, &mut p);
     assert!(complete);
     assert_eq!(lines.into_iter().map(|line| line.text).collect::<Vec<_>>(), expected);
-    assert_eq!(
-        layout::save_scope_text(&raw).lines().skip(1).map(|line| line.strip_prefix("• ").unwrap()).collect::<Vec<_>>(),
-        expected
-    );
+    let (scope, complete) = layout::save_scope_text(&raw, 600.0, 1.0);
+    assert!(complete);
+    assert_eq!(scope.lines().skip(1).map(|line| line.strip_prefix("•\u{00A0}").unwrap()).collect::<Vec<_>>(), expected);
 
     let (wrapped, complete) = layout::wrap_resources(&raw[..1], 49.0, &mut p);
     assert!(complete);
     assert!(wrapped.len() > 1);
-    assert_eq!(wrapped.into_iter().map(|line| line.text).collect::<String>(), expected[0]);
+    assert_eq!(wrapped.into_iter().map(|line| line.text).collect::<String>().replace('␠', " "), expected[0]);
 }
 
 #[test]
@@ -1421,6 +1436,7 @@ fn a_choice_with_a_long_description_can_be_selected_and_reviewed() {
         key: ask_key("long-choice"),
         subagent: None,
         title: String::new(),
+        description: String::new(),
         fields: Some(vec![Field {
             key: "choice".into(),
             title: "Choose a policy".into(),
@@ -1453,4 +1469,111 @@ fn a_choice_with_a_long_description_can_be_selected_and_reviewed() {
     assert!(asks.field_reviewed(0));
     assert!(matches!(asks.key(&submit, ready), Some(AskEvent::Command(Command::FormReply { answer, .. }))
         if answer.get("choice") == Some(&json!("details"))));
+}
+
+#[test]
+fn permission_scope_shows_a_space_at_a_soft_wrap() {
+    use mdshared_ui::gfx::Face;
+
+    let mut bmp = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let prefix = "P".repeat(35);
+    let with_space = format!("{prefix} final.txt");
+    let without_space = format!("{prefix}final.txt");
+    let width = p.measure(Face::Mono, layout::MONO_SIZE, &format!("\"{prefix}")) + 0.01;
+
+    let (spaced, complete) = layout::wrap_resources(std::slice::from_ref(&with_space), width, &mut p);
+    let (plain, plain_complete) = layout::wrap_resources(std::slice::from_ref(&without_space), width, &mut p);
+    assert!(complete && plain_complete);
+    assert!(spaced.len() > 1 && plain.len() > 1);
+    assert_ne!(spaced, plain);
+    assert!(plain.iter().all(|line| !line.text.contains('␠')));
+    assert_eq!(
+        spaced.into_iter().map(|line| line.text).collect::<String>().replace('␠', " "),
+        layout::scope_literal(&with_space)
+    );
+
+    let width =
+        layout::text_layout(&format!("•\u{00A0}\"{prefix}"), &DARK, DARK.muted, 1.0, 600.0, layout::NOTE_SIZE, false)
+            .width()
+            + 0.01;
+    let (spaced, complete) = layout::save_scope_text(&[with_space], width, 1.0);
+    let (plain, plain_complete) = layout::save_scope_text(&[without_space], width, 1.0);
+    assert!(complete && plain_complete);
+    assert_ne!(spaced, plain);
+    assert!(!plain.contains('␠'));
+
+    // In both fonts the first word fits with room for a marker, but not the whole next word.
+    let line = "cargo exceptionalunbrokenpermissiontestname.txt".to_owned();
+    let (resource, complete) = layout::wrap_resources(std::slice::from_ref(&line), 150.0, &mut p);
+    assert!(complete);
+    assert!(resource.iter().any(|line| line.text.contains('␠')));
+    let (scope, complete) = layout::save_scope_text(&[line], 150.0, 1.0);
+    assert!(complete);
+    assert!(scope.contains("cargo␠"));
+}
+
+#[test]
+fn unseen_form_introduction_blocks_mouse_and_keyboard_submit_until_reviewed() {
+    let t0 = Instant::now();
+    let ready = t0 + ARM_DELAY;
+    let area = Rect::new(0.0, 0.0, 640.0, 245.0);
+    let submit = key_mods(KeyName::Enter, Mods { ctrl: true, ..Mods::default() });
+    let long = (0..35).map(|n| format!("Affected file {n}\n")).collect::<String>() + "Delete these files?";
+
+    for (title, description) in
+        [(long.clone(), String::new()), ("Confirm this operation".into(), long.clone()), (String::new(), long)]
+    {
+        let mut asks = Asks::default();
+        asks.set(&[Ask::Form(FormAsk {
+            key: ask_key("intro"),
+            subagent: None,
+            title,
+            description,
+            fields: Some(vec![Field {
+                key: "confirm".into(),
+                title: "Confirm".into(),
+                description: String::new(),
+                required: true,
+                kind: FieldKind::YesNo,
+            }]),
+        })]);
+        paint_asks(&mut asks, area, t0);
+
+        // Entering from either side returns to the first line even after scrolling past it.
+        for forward in [true, false] {
+            asks.card_scroll = asks.painted.card_over;
+            paint_asks(&mut asks, area, ready);
+            asks.clear_focus();
+            assert!(asks.enter_focus(forward));
+            assert_eq!(asks.focus, Some(FocusTarget::FormIntro));
+            assert_eq!(asks.card_scroll, 0.0);
+            paint_asks(&mut asks, area, ready);
+        }
+        asks.key(&key(KeyName::Tab), ready);
+        paint_asks(&mut asks, area, ready);
+        assert_eq!(asks.focus, Some(FocusTarget::FieldYesNo(0, true)));
+        asks.key(&key(KeyName::Space), ready);
+        assert!(asks.field_reviewed(0));
+        assert!(asks.reviewed_intro < asks.painted.form_intro_h);
+
+        let send = hit_rect(&asks, Hit::SendAnswer);
+        assert_eq!(click(&mut asks, send, ready), Some(AskEvent::Redraw));
+        assert_eq!(asks.key(&submit, ready), Some(AskEvent::Redraw));
+        assert!(asks.pending.is_none());
+
+        asks.card_scroll = 0.0;
+        paint_asks(&mut asks, area, ready);
+        for _ in 0..30 {
+            if asks.reviewed_intro >= asks.painted.form_intro_h {
+                break;
+            }
+            asks.wheel(area.cx(), area.cy(), -55.0);
+            paint_asks(&mut asks, area, ready);
+        }
+        assert!(asks.reviewed_intro >= asks.painted.form_intro_h);
+        assert!(matches!(asks.key(&submit, ready), Some(AskEvent::Command(Command::FormReply { answer, .. }))
+            if answer.get("confirm") == Some(&json!(true))));
+    }
 }

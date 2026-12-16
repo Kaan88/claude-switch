@@ -14,7 +14,7 @@ use crate::opencode_chat::types::{Ask, Choice, Field, FieldKind, FormAsk, Permis
 use crate::view::look;
 
 use super::layout::{
-    self, ASK_SIZE, BODY_SIZE, BOTTOM_PAD, BUTTON_GAP, BUTTON_H, CHIP_SIZE, CHOICE_NOTE_GAP, CHOICE_PAD_Y, CHOICE_SIZE,
+    self, BODY_SIZE, BOTTOM_PAD, BUTTON_GAP, BUTTON_H, CHIP_SIZE, CHOICE_NOTE_GAP, CHOICE_PAD_Y, CHOICE_SIZE,
     FIELD_GAP, FIELD_H, FOOT_H, HEAD_GAP, HEAD_H, INCOMPLETE_SCOPE_TEXT, INSET, MONO_SIZE, NOTE_SIZE, STATUS_H,
     SUBAGENT_GAP, SUBAGENT_H, TERMINAL_ONLY_TEXT, TITLE_SIZE, TOP_PAD, WELL_BAR_H, WELL_GAP, WELL_LINE, WELL_PAD_X,
     WELL_PAD_Y, YESNO_H,
@@ -129,14 +129,9 @@ impl Asks {
             + status.map_or(0.0, |(s, _)| layout::text_height(s, scale, w, NOTE_SIZE, false).max(STATUS_H) + 4.0);
         let foot_top = area.bottom() - BOTTOM_PAD - foot_h;
         let well = (!perm.resources.is_empty()).then(|| layout::measure_well(perm, w, self.well_expanded, p));
-        let choice_rows = layout::permission_choice_rows(perm, w, scale);
+        let choices = layout::permission_choice_rows(perm, w, scale);
         let choice_w = (w - 28.0).max(40.0);
-        let scope_fits = choice_rows.iter().all(|(_, scope, _)| {
-            scope.is_empty()
-                || (choice_w <= w - 14.0
-                    && layout::text_layout(scope, pal, pal.muted, scale, choice_w, NOTE_SIZE, false).width()
-                        <= choice_w)
-        });
+        let scope_fits = choices.scope_complete && (perm.save.is_empty() || choice_w <= w - 14.0);
         let title_w = head_title_width(p, Rect::new(x, area.y, w, HEAD_H), total_asks) - 34.0;
         painted.permission_scope_complete = !perm.incomplete
             && scope_fits
@@ -205,14 +200,14 @@ impl Asks {
         y += prompt_layout.height().ceil() + 8.0;
 
         // Permission choices list.
-        let list_h: f32 = choice_rows.iter().map(|(_, _, m)| m.row_h).sum();
+        let list_h: f32 = choices.rows.iter().map(|(_, _, m)| m.row_h).sum();
         let list_rect = Rect::new(x, y, w, list_h);
         let edge = look::edge(pal);
         p.frame(list_rect, 10.0, pal.page, edge);
 
         let mut row_y = y;
         let has_always = !perm.save.is_empty();
-        for (i, (label, desc, m)) in choice_rows.iter().enumerate() {
+        for (i, (label, desc, m)) in choices.rows.iter().enumerate() {
             let row = Rect::new(x, row_y, w, m.row_h);
             let (hit, focus_id) = match (i, has_always) {
                 (0, _) => (Hit::AllowOnce, FocusTarget::AllowOnce),
@@ -332,7 +327,7 @@ impl Asks {
                 p.fill(Rect::new(rect.x + 8.0, top, (rect.w - 16.0).max(0.0), p.px()), sep_color);
             }
             let cy = top + WELL_LINE / 2.0;
-            p.text(Face::Mono, MONO_SIZE, text_x, cy, line.ink_text(), pal.text, text_w);
+            p.text(Face::Mono, MONO_SIZE, text_x, cy, &line.text, pal.text, text_w);
         }
         p.restore(clip);
 
@@ -457,10 +452,21 @@ impl Asks {
         let body_origin_y = scroll_top;
         let mut y = scroll_top - self.card_scroll;
 
-        if !form.title.trim().is_empty() {
-            let tl = layout::text_layout(&form.title, pal, pal.text, scale, body_w, ASK_SIZE, true);
+        let intro_top = y;
+        let mut intro_fits = x >= body_rect.x && x + body_w <= body_rect.right();
+        for (text, size, semibold) in layout::form_intro(form) {
+            let tl = layout::text_layout(text, pal, pal.text, scale, body_w, size, semibold);
+            intro_fits &= tl.width() <= body_w;
             tl.draw(p, x, y, None, pal);
-            y += tl.height().ceil() + 10.0;
+            y += tl.height().ceil();
+            painted.form_intro_h = y - intro_top;
+            y += 10.0;
+        }
+        if self.focus == Some(FocusTarget::FormIntro) {
+            let intro = intersect(Rect::new(x, intro_top, body_w, painted.form_intro_h), body_rect);
+            if intro.h > 0.0 && intro.w > 0.0 {
+                draw_ring(p, pal, intro, 5.0);
+            }
         }
 
         match &form.fields {
@@ -504,7 +510,7 @@ impl Asks {
         }
 
         if uncovered {
-            self.record_form_review(painted, body_w, scale);
+            self.record_form_review(painted, body_w, scale, intro_fits);
         }
 
         // Pinned footer (status notice + Dismiss + Send answer / Open in terminal).

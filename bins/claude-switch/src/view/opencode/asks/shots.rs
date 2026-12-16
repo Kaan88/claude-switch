@@ -209,6 +209,7 @@ fn permission_shell_ask() -> Vec<Ask> {
             key: AskKey { session: "ses_1".into(), id: "frm_003".into(), revision: 1 },
             subagent: None,
             title: "Follow-up".into(),
+            description: String::new(),
             fields: None,
         }),
     ]
@@ -249,6 +250,7 @@ fn question_rich_form() -> Ask {
         key: AskKey { session: "ses_1".into(), id: "frm_rich".into(), revision: 1 },
         subagent: None,
         title: "Where should the elevation tiles be cached?".into(),
+        description: String::new(),
         fields: Some(vec![
             Field {
                 key: "cache".into(),
@@ -306,6 +308,7 @@ fn form_validation_and_text() -> Ask {
         key: AskKey { session: "ses_1".into(), id: "frm_err".into(), revision: 1 },
         subagent: None,
         title: "Tag release".into(),
+        description: String::new(),
         fields: Some(vec![
             Field {
                 key: "tag".into(),
@@ -331,6 +334,7 @@ fn form_terminal_only() -> Ask {
         key: AskKey { session: "ses_child".into(), id: "frm_term".into(), revision: 1 },
         subagent: Some("explore".into()),
         title: "Authenticate with external provider".into(),
+        description: String::new(),
         fields: None,
     })
 }

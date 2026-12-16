@@ -135,6 +135,10 @@ impl TextLayout {
         self.layout.len()
     }
 
+    pub(crate) fn line_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.layout.lines().map(|line| line.text_range())
+    }
+
     pub fn width(&self) -> f32 {
         self.layout.width() / self.scale
     }
