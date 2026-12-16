@@ -21,14 +21,23 @@ as the fallback. There is no web view or OpenCode crate dependency.
   by most recent update, with times in local time. The check mark identifies the current session.
   **New session** opens another blank chat. Choosing a conversation opens its own tab or focuses
   its existing tab. Drafts and unsent messages stay with their original tabs.
-- For a terminal launched with an exact session ID, choose **Open in Switch's chat** in its tab
-  menu or the command palette. A terminal started with only a folder offers **Browse sessions in
-  Switch's chat…** instead. Switch opens a blank chat with the picker and leaves the terminal alone.
+- The terminal tab menu and palette offer **Open in Switch's chat** or **Browse sessions in
+  Switch's chat…**. Both open a blank chat with the project picker. OpenCode can change sessions
+  inside the terminal, and `/api/session/active` only reports work in progress. When the launch
+  session is still listed, **Started with** marks the suggested row. Confirm it or pick another.
+  Reopening a saved terminal as a chat uses the same confirmation.
+- Switch checks the selected session's directory and project again before opening it and on
+  attachment. If verification fails, the picker refreshes. Switching tabs closes the picker
+  and cancels any pending choice. Repeated Enter presses cannot activate rows. A toolbar
+  command preserves drafts, including leading spaces and unrelated slash tokens.
 - The manual reopen banner offers both modes, with the configured mode highlighted. The choice
   applies to the eligible OpenCode tabs in that batch. A saved draft, unconfirmed session or
   unsent message always returns to native chat. Automatic restore keeps the saved mode and defers
-  exact terminal launches for a click. Folder-only terminals still use the CLI’s `--continue`
-  rule when restored as terminals.
+  saved terminal IDs for a click. For a terminal without an ID, Switch looks up the newest
+  root session in the folder. It checks the resolved ID before launching the terminal, skips
+  duplicates with a notice and starts fresh only for an empty list. If the server cannot verify
+  the session, the row stays available for retry. Saved split shells reopen in their own tabs
+  when the main pane becomes a chat or reuses another tab.
 - The Sessions list and the session rows in the command palette come from Claude’s transcripts.
   OpenCode history is fetched on demand and stays out of that index.
 

@@ -108,6 +108,7 @@ impl Harness {
             "data": {
                 "id": "ses_1",
                 "title": "Test",
+                "location":{"directory":"C:/repo"},
                 "agent": "build",
                 "revert": revert,
             }
@@ -521,13 +522,13 @@ fn sending_waits_for_successful_session_metadata_and_replayed_revert_state() {
     h.advance(TEST_TIMEOUT);
     h.feed(Input::Tick);
     let (retry, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
-    h.reply(retry, Ok(json!({"data": {"id": "ses_1", "revert": {"files": []}}})));
+    h.reply(retry, Ok(json!({"data": {"id": "ses_1", "location":{"directory":"C:/repo"}, "revert": {"files": []}}})));
     assert!(h.status.session_sync_pending, "malformed revert metadata must keep the send gate closed");
 
     h.advance(TEST_TIMEOUT);
     h.feed(Input::Tick);
     let (retry, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
-    h.reply(retry, Ok(json!({"data": {"id": "ses_1", "revert": {"messageID": "msg_u2", "files": []}}})));
+    h.reply(retry, Ok(json!({"data": {"id": "ses_1", "location":{"directory":"C:/repo"}, "revert": {"messageID": "msg_u2", "files": []}}})));
     assert!(!h.status.session_sync_pending);
     assert!(h.status.revert.is_some());
     h.feed(Input::Command(Command::Send { operation: 4, id: "msg_staged".into(), text: "unconfirmed".into() }));
@@ -824,9 +825,13 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
         body: json!({ "data": [{ "name": "review", "description": "Review branch" }] }),
     });
     let st_s = Arc::clone(&state);
+    let folder = temp.to_path_buf();
     srv.on("GET", "/api/session/ses_f1", move |_| {
         let rev = st_s.lock().unwrap().0.clone();
-        ResponseAction::Json { status: 200, body: json!({ "data": { "id": "ses_f1", "revert": rev } }) }
+        ResponseAction::Json {
+            status: 200,
+            body: json!({ "data": { "id": "ses_f1", "location":{"directory":folder}, "revert": rev } }),
+        }
     });
     let st_m = Arc::clone(&state);
     srv.on("GET", "/api/session/ses_f1/message", move |_| {
@@ -980,4 +985,23 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
     let expected = super::actions::parse_revert(&state.lock().unwrap().0).expect("staged revert");
     assert!(port.send(Command::RevertClear { expected, restore_files: true }));
     wait("revert cleared", Box::new(|st, _, _| st.revert.is_none()));
+}
+
+#[test]
+fn attach_refuses_foreign_missing_or_reassigned_location_before_replaying_history() {
+    for location in [json!({"directory":"C:/elsewhere"}), Value::Null, json!({"directory":"C:/repo"})] {
+        let mut h = Harness::attached("ses_1");
+        h.chat.project = Some("original".into());
+        h.connect();
+        let (ticket, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
+        let project = if location["directory"] == "C:/repo" { "different" } else { "original" };
+        h.reply(ticket, Ok(json!({"data":{"id":"ses_1","projectID":project,"location":location}})));
+        h.settle_sync(two_turn_messages(), Value::Null, json!({"data":{}}));
+        assert!(h.status.wrong_location && h.status.session_sync_pending && !h.status.loaded);
+        assert!(h.status.notice.as_deref().unwrap().contains("project"));
+        h.feed(Input::Command(Command::Send { operation: 7, id: "msg_wrong".into(), text: "keep this".into() }));
+        assert_eq!(h.put_backs, ["keep this"]);
+        assert!(h.items.is_empty());
+        assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
+    }
 }

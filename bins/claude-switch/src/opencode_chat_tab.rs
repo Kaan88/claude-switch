@@ -55,7 +55,7 @@ pub struct DrawCtx {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
     /// Open another native chat in the source folder. None requests a fresh tab.
-    OpenSession(Option<String>),
+    OpenSession(Option<crate::opencode_chat::types::SessionTarget>),
     /// Open this session in an OpenCode terminal tab beside the chat tab.
     OpenTerminal,
     /// Put text on the system clipboard.
@@ -110,8 +110,12 @@ pub trait ChatPane {
     /// Returns true while animating (requests another frame).
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool;
 
-    /// A folder-only terminal cannot identify its current session. Let the user choose it.
-    fn browse_sessions_when_ready(&mut self) {}
+    /// A terminal's launch argument is only a hint. The TUI can change sessions internally.
+    fn browse_sessions_when_ready(&mut self, _started_with: Option<String>) {}
+
+    fn leave_tab(&mut self) {
+        self.press_lost();
+    }
 
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome;
     fn text(&mut self, _now: Instant, _text: &str) -> InputOutcome {
@@ -418,6 +422,13 @@ impl AppState {
                 })
             })
         {
+            if !tab
+                .opencode
+                .as_deref()
+                .is_some_and(|cwd| crate::opencode_chat::session::listing::same_folder(cwd, &attach.folder))
+            {
+                return Err("This session is already open in another folder.".into());
+            }
             if let Some(pane) = tab.opencode_chat.as_mut()
                 && (draft.is_some() || !attach.unsent.is_empty())
             {
@@ -457,13 +468,11 @@ impl AppState {
         Ok(id)
     }
 
-    /// Terminal tabs may know only their folder. In that case ask which session to
-    /// attach, since the last session in the folder may belong to a different tab.
-    pub(crate) fn open_project_chat(&mut self, folder: PathBuf, session: Option<String>) -> Result<u64, String> {
-        let browse = session.is_none();
-        let id = self.open_opencode_chat_tab(Attach { folder, session, ..Attach::default() }, None)?;
-        if browse && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
-            pane.browse_sessions_when_ready();
+    /// A live or saved terminal's launch ID is a hint until the user confirms it.
+    pub(crate) fn browse_project_chat(&mut self, folder: PathBuf, started_with: Option<String>) -> Result<u64, String> {
+        let id = self.open_opencode_chat_tab(Attach { folder, ..Attach::default() }, None)?;
+        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+            pane.browse_sessions_when_ready(started_with);
         }
         Ok(id)
     }
@@ -471,7 +480,8 @@ impl AppState {
     pub(crate) fn open_terminal_in_chat(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id).filter(|t| !t.is_opencode_chat()) else { return };
         let Some(folder) = tab.opencode.clone() else { return };
-        if let Err(e) = self.open_project_chat(folder, tab.opencode_companion.clone()) {
+        let started_with = tab.opencode_companion.clone();
+        if let Err(e) = self.browse_project_chat(folder, started_with) {
             self.error("Could not open OpenCode chat", e);
         }
     }
@@ -766,9 +776,11 @@ impl AppState {
     ) {
         for action in actions {
             match action {
-                HostAction::OpenSession(session) => {
+                HostAction::OpenSession(target) => {
+                    let (session, project) = target.map_or((None, None), |t| (Some(t.id), t.project));
                     let Some(folder) = self.tabs.get(tab_id).and_then(|t| t.opencode.clone()) else { continue };
-                    if let Err(e) = self.open_opencode_chat_tab(Attach { folder, session, ..Default::default() }, None)
+                    if let Err(e) =
+                        self.open_opencode_chat_tab(Attach { folder, session, project, ..Default::default() }, None)
                     {
                         self.error("Could not open OpenCode chat", e);
                     }

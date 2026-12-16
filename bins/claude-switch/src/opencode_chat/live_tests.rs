@@ -1527,7 +1527,12 @@ fn live_17_sessions_lists_project_and_opens_exact_history_in_another_chat() {
     assert!(rows.windows(2).all(|pair| pair[0].updated >= pair[1].updated));
     let selected = rows.iter().find(|r| r.id == saved).expect("saved root listed");
     assert!(selected.updated > 0 && !selected.title.is_empty());
-    let mut reopened = WindowChat::open(&hub, Attach { session: Some(selected.id.clone()), ..attach });
+    source.send(Command::CheckSession { request: 2, session: selected.id.clone() });
+    source.wait_until(TIMEOUT, "verify session folder", |w| w.status.session_check.is_some());
+    let target = source.status.session_check.as_ref().unwrap().target.as_ref().unwrap();
+    assert_eq!(target.id, saved);
+    let mut reopened =
+        WindowChat::open(&hub, Attach { session: Some(target.id.clone()), project: target.project.clone(), ..attach });
     reopened.wait_until(TIMEOUT, "selected history", |w| w.count_prompt(prompt) == 1);
     assert_eq!(reopened.status.session.as_ref(), Some(&saved));
     source.drain();

@@ -810,3 +810,21 @@ fn http_error_body_echoing_password_or_authorization_never_leaks_into_request_er
         RequestError::Refused { status: 409, tag: "ConflictError".into(), message: "already exists".into() }
     );
 }
+
+#[test]
+fn session_moved_after_attach_blocks_the_last_prompt_preflight() {
+    let dir = Scratch::created("oc-folder-preflight");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("private", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data":{"id":"ses_1","projectID":"proj","location":{"directory":"C:/moved"}}}),
+    });
+    let config = fast_config(reg_path);
+    let client = config.client(config.read_registration().unwrap());
+    let prompt = Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "draft".into() };
+    let result = client.call_in_location(&prompt, &CancelHandle::new(), Some((Path::new("C:/original"), Some("proj"))));
+    assert!(matches!(result, Err(RequestError::Refused { status: 409, .. })));
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}

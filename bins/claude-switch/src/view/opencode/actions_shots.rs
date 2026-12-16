@@ -212,6 +212,7 @@ fn opencode_actions_shots() {
             .into_iter()
             .enumerate()
             .map(|(i, (id, title))| SessionSummary {
+                project: None,
                 id: id.into(),
                 title: title.into(),
                 updated: 1797394320000 - i as u64 * 41040000,

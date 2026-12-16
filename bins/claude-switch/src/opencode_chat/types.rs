@@ -297,9 +297,22 @@ impl Ask {
 /// One root session in the current project, with the server's millisecond timestamp.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSummary {
+    pub project: Option<String>,
     pub id: String,
     pub title: String,
     pub updated: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTarget {
+    pub id: String,
+    pub project: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCheck {
+    pub request: u64,
+    pub target: Result<SessionTarget, &'static str>,
 }
 
 /// Only the latest picker request is kept. Status updates during streaming share its rows.
@@ -323,6 +336,8 @@ pub struct Status {
     pub models: Vec<ModelInfo>,
     pub commands: Vec<CommandInfo>,
     pub sessions: Option<SessionList>,
+    pub session_check: Option<SessionCheck>,
+    pub wrong_location: bool,
     pub compaction: CompactionState,
     pub revert: Option<RevertInfo>,
     pub revert_busy: Option<RevertBusy>,
@@ -362,6 +377,10 @@ pub enum Update {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    CheckSession {
+        request: u64,
+        session: String,
+    },
     ListSessions {
         request: u64,
     },
@@ -706,6 +725,11 @@ pub enum Effect {
 /// One chat's state. `now` is passed in, so tests need no clock.
 pub trait Machine: Send {
     fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect>;
+
+    /// Expected location for the HTTP worker's last metadata read before a turn write.
+    fn write_location(&self) -> Option<(PathBuf, Option<String>)> {
+        None
+    }
 
     /// Recheck ordered writes against state that may have changed since their effects were emitted.
     fn validate_dispatch(&self, _request: &Request) -> Result<(), RequestError> {

@@ -3,7 +3,7 @@
 //! "OpenCode tabs".
 //!
 //! The installed CLI (checked with `opencode --help`, v2.4.1) takes `opencode [flags] [<directory>]`
-//! with `--prompt <text>` for a first prompt and `--continue` for the folder's last session.
+//! with `--prompt <text>` for a first prompt and `--session <id>` to resume a verified session.
 
 use std::path::{Path, PathBuf};
 
@@ -20,8 +20,6 @@ pub const GLYPH: &str =
 pub enum Start {
     /// A new session.
     Fresh,
-    /// Reopened at startup: the folder's last OpenCode session, and never a prompt again.
-    Continue,
     /// A handover: this text is the first prompt.
     Prompt(String),
     /// An exact session opened beside a native OpenCode chat tab (`--session <id>`).
@@ -42,7 +40,6 @@ pub fn launch(program: &Path, folder: &Path, start: &Start) -> Launch {
     l.env_remove.push("PWD".into());
     match start {
         Start::Fresh => {}
-        Start::Continue => l.args.push("--continue".into()),
         Start::Prompt(text) => l.args.extend(["--prompt".into(), text.clone()]),
         Start::Session(id) => l.args.extend(["--session".into(), id.clone()]),
     }
@@ -86,7 +83,6 @@ impl AppState {
             let mut term = crate::term::Term::empty(self.grid);
             let what: std::borrow::Cow<'_, str> = match &start {
                 Start::Fresh => "new session".into(),
-                Start::Continue => "--continue".into(),
                 Start::Prompt(_) => "--prompt with the handover".into(),
                 Start::Session(id) => format!("--session {id}").into(),
             };

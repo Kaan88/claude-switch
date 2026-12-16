@@ -155,6 +155,7 @@ pub(super) fn resolve_line(draft: &str, status: &Status) -> Option<SlashDispatch
 #[derive(Default)]
 pub(super) struct SlashMenu {
     pub open: bool,
+    toolbar: bool,
     selected: usize,
     moved: bool,
     hover: Option<usize>,
@@ -191,6 +192,7 @@ impl SlashMenu {
             self.close();
         } else {
             self.open = true;
+            self.toolbar = true;
             self.selected = 0;
             self.moved = false;
         }
@@ -201,6 +203,7 @@ impl SlashMenu {
     pub fn sync_from_draft(&mut self, draft: &str) {
         let should_open = draft.starts_with('/') && !draft.contains('\n') && !draft.contains(char::is_whitespace);
         if should_open {
+            self.toolbar = false;
             self.open = true;
             self.selected = 0;
             self.moved = false;
@@ -253,7 +256,7 @@ impl SlashMenu {
             return;
         }
         let entries = catalog(status);
-        let matches = matching_indices(&entries, draft);
+        let matches = matching_indices(&entries, if self.toolbar { "" } else { draft });
         let avail_h = (anchor_box.y - window.y - POPUP_GAP - 8.0).max(0.0);
         let max_rows = ((avail_h - PICKER_HEADER - 4.0) / PICKER_ROW).floor().max(0.0) as usize;
         if max_rows == 0 {
@@ -377,13 +380,13 @@ impl SlashMenu {
             return SlashOutcome::Redraw;
         }
         let entries = catalog(status);
-        let matches = matching_indices(&entries, draft);
+        let matches = matching_indices(&entries, if self.toolbar { "" } else { draft });
         let Some(&idx) = matches.get(pressed) else {
             return SlashOutcome::Redraw;
         };
         let entry = &entries[idx];
         let trimmed = draft.trim();
-        let typed = trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace);
+        let typed = draft.starts_with('/') && !draft.contains(char::is_whitespace);
         let q = commands::query(trimmed);
         let exact = typed && !q.is_empty() && entry.name.eq_ignore_ascii_case(q);
         self.close();
@@ -391,7 +394,7 @@ impl SlashMenu {
             EntryKind::Client(action) if is_destructive_builtin(action) => {
                 if exact {
                     SlashOutcome::Dispatch(client_dispatch(action))
-                } else if trimmed.is_empty() || typed {
+                } else if draft.is_empty() || (typed && !self.toolbar) {
                     SlashOutcome::Fill(complete_entry(entry, draft))
                 } else {
                     SlashOutcome::Redraw
@@ -399,7 +402,7 @@ impl SlashMenu {
             }
             EntryKind::Client(action) => SlashOutcome::Dispatch(client_dispatch(action)),
             EntryKind::Server => {
-                if trimmed.is_empty() || typed {
+                if draft.is_empty() || (typed && !self.toolbar) {
                     SlashOutcome::Fill(complete_entry(entry, draft))
                 } else {
                     SlashOutcome::Redraw
@@ -413,7 +416,7 @@ impl SlashMenu {
             return SlashOutcome::Unused;
         }
         let entries = catalog(status);
-        let len = matching_indices(&entries, draft).len();
+        let len = matching_indices(&entries, if self.toolbar { "" } else { draft }).len();
         self.step(len, dy < 0.0);
         SlashOutcome::Redraw
     }
@@ -426,7 +429,7 @@ impl SlashMenu {
             return SlashOutcome::Unused;
         }
         let entries = catalog(status);
-        let matches = matching_indices(&entries, draft);
+        let matches = matching_indices(&entries, if self.toolbar { "" } else { draft });
         match name {
             KeyName::Escape => {
                 self.close();
@@ -441,9 +444,8 @@ impl SlashMenu {
                 SlashOutcome::Redraw
             }
             KeyName::Tab if !mods.shift => {
-                let trimmed = draft.trim();
-                let typed = trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace);
-                if (trimmed.is_empty() || typed)
+                let typed = draft.starts_with('/') && !draft.contains(char::is_whitespace);
+                if (draft.is_empty() || (typed && !self.toolbar))
                     && let Some(&idx) = matches.get(self.selected.min(matches.len().saturating_sub(1)))
                 {
                     let filled = complete_entry(&entries[idx], draft);
@@ -459,7 +461,7 @@ impl SlashMenu {
                     return SlashOutcome::Taken;
                 }
                 let trimmed = draft.trim();
-                let typed = trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace);
+                let typed = draft.starts_with('/') && !draft.contains(char::is_whitespace);
                 let q = commands::query(trimmed);
                 let chosen = matches.get(self.selected.min(matches.len().saturating_sub(1))).map(|&i| &entries[i]);
 
@@ -477,7 +479,7 @@ impl SlashMenu {
 
                 if let Some(entry) = chosen {
                     self.close();
-                    if trimmed.is_empty() || typed {
+                    if draft.is_empty() || (typed && !self.toolbar) {
                         return SlashOutcome::Fill(complete_entry(entry, draft));
                     }
                     // Opened via `/ …` while non-slash draft text is in the box: never overwrite

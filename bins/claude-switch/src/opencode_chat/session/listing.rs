@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::{Chat, Effect, PendingCall, Request, RequestError};
-use crate::opencode_chat::types::{SessionList, SessionSummary};
+use crate::opencode_chat::types::{SessionCheck, SessionList, SessionSummary, SessionTarget};
 
 // Protect against a server that returns fresh cursors forever.
 const MAX_PAGES: usize = 500;
@@ -15,14 +15,14 @@ const DISCONNECTED: &str = "Connect to OpenCode to list sessions";
 const FAILED: &str = "Could not load sessions. Try /sessions again.";
 
 #[derive(Default)]
-pub(super) struct Listing {
+pub(crate) struct Listing {
     request: u64,
     cursors: HashSet<String>,
     rows: HashMap<String, SessionSummary>,
 }
 
 impl Listing {
-    fn append(&mut self, body: &Value, folder: &Path) -> Result<Option<String>, &'static str> {
+    pub(crate) fn append(&mut self, body: &Value, folder: &Path) -> Result<Option<String>, &'static str> {
         let data = body["data"].as_array().ok_or(FAILED)?;
         // Even the final non-empty page can have a next cursor.
         if data.is_empty() {
@@ -35,9 +35,7 @@ impl Listing {
             let Some(id) = row["id"].as_str().filter(|id| crate::opencode_chat_tab::valid_id(id)) else {
                 continue;
             };
-            if let Some(dir) = row["location"]["directory"].as_str()
-                && !same_folder(Path::new(dir), folder)
-            {
+            if !in_folder(row, folder, None) {
                 continue;
             }
             let updated = row["time"]["updated"].as_u64().or_else(|| row["time"]["created"].as_u64()).unwrap_or(0);
@@ -53,7 +51,8 @@ impl Listing {
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect::<String>();
             let title = if title.is_empty() { id.to_owned() } else { title };
-            self.rows.insert(id.to_owned(), SessionSummary { id: id.to_owned(), title, updated });
+            let project = row["projectID"].as_str().map(str::to_owned);
+            self.rows.insert(id.to_owned(), SessionSummary { id: id.to_owned(), title, updated, project });
         }
         let next = body["cursor"]["next"].as_str().filter(|c| !c.is_empty());
         if let Some(cursor) = next
@@ -65,7 +64,15 @@ impl Listing {
     }
 }
 
-fn same_folder(left: &Path, right: &Path) -> bool {
+pub(crate) const WRONG_LOCATION: &str =
+    "Cannot verify this session in this project. Choose a session from the refreshed list.";
+
+pub(crate) fn in_folder(row: &Value, folder: &Path, project: Option<&str>) -> bool {
+    row["location"]["directory"].as_str().is_some_and(|dir| !dir.is_empty() && same_folder(Path::new(dir), folder))
+        && project.is_none_or(|id| row["projectID"].as_str() == Some(id))
+}
+
+pub(crate) fn same_folder(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         use claude_switch_core::sessions::folder_key;
@@ -77,8 +84,52 @@ fn same_folder(left: &Path, right: &Path) -> bool {
     }
 }
 
+impl Listing {
+    pub(crate) fn sorted(self) -> Vec<SessionSummary> {
+        let mut rows: Vec<_> = self.rows.into_values().collect();
+        rows.sort_unstable_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        rows
+    }
+}
+
 impl Chat {
+    pub(super) fn check_session(&mut self, request: u64, session: String, effects: &mut Vec<Effect>) {
+        self.checking = Some(request);
+        self.session_check = None;
+        if self.connected {
+            self.call(
+                effects,
+                Request::Session { session: session.clone() },
+                PendingCall::CheckSession { request, session },
+            );
+        } else {
+            self.end_listing_on_disconnect();
+        }
+    }
+
+    pub(super) fn session_checked(&mut self, request: u64, session: String, result: Result<Value, RequestError>) {
+        if self.checking != Some(request) {
+            return;
+        }
+        self.checking = None;
+        let target = result
+            .ok()
+            .and_then(|body| {
+                let row = self.sessions.as_ref()?.rows.as_ref().ok()?.iter().find(|r| r.id == session)?;
+                let data = &body["data"];
+                (super::session_revert(&body, &session).is_ok()
+                    && in_folder(data, &self.folder, row.project.as_deref())
+                    && data["parentID"].is_null()
+                    && data["time"]["archived"].is_null())
+                .then(|| SessionTarget { id: session, project: data["projectID"].as_str().map(str::to_owned) })
+            })
+            .ok_or(WRONG_LOCATION);
+        self.session_check = Some(SessionCheck { request, target });
+    }
+
     pub(super) fn list_sessions(&mut self, request: u64, effects: &mut Vec<Effect>) {
+        self.checking = None;
+        self.session_check = None;
         self.sessions = None;
         self.listing = Some(Listing { request, ..Listing::default() });
         if self.connected {
@@ -89,6 +140,9 @@ impl Chat {
     }
 
     pub(super) fn end_listing_on_disconnect(&mut self) {
+        if let Some(request) = self.checking.take() {
+            self.session_check = Some(SessionCheck { request, target: Err(DISCONNECTED) });
+        }
         if let Some(listing) = self.listing.take() {
             self.sessions = Some(SessionList { request: listing.request, rows: Err(DISCONNECTED) });
         }
@@ -116,8 +170,7 @@ impl Chat {
                 return;
             }
             Ok(None) => {
-                let mut rows: Vec<_> = listing.rows.into_values().collect();
-                rows.sort_unstable_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+                let rows = listing.sorted();
                 Ok(rows.into())
             }
             Err(message) => Err(message),

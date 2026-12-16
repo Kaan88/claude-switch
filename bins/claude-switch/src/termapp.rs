@@ -340,7 +340,7 @@ impl AppState {
                 pane.chat.end_drag(None);
             }
             if let Some(chat) = &mut tab.opencode_chat {
-                chat.press_lost();
+                chat.leave_tab();
             }
         }
         // A hidden OpenCode chat suppresses paint timers while away; catch up overdue ones when shown.

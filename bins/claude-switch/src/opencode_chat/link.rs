@@ -127,3 +127,45 @@ pub fn probe_server(config: &LinkConfig, registration: Registration, cancel: &Ca
         Compatibility::Unsupported { version, why } => ProbeOutcome::Unsupported { client, version, why },
     }
 }
+
+/// Resolve a saved terminal before spawning it. A bare --continue can pick a
+/// different conversation by the time the child starts. Only an empty list
+/// permits a fresh start. A failed lookup leaves the row available for retry.
+pub(crate) fn resolve_terminal(
+    config: &LinkConfig,
+    folder: &std::path::Path,
+    exact: Option<&str>,
+    project: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    use super::session::listing::{Listing, WRONG_LOCATION, in_folder};
+    const OFFLINE: &str = "start the OpenCode server and retry to verify the saved session";
+    let cancel = CancelHandle::new();
+    let registration = config.read_registration().map_err(|_| OFFLINE)?;
+    let ProbeOutcome::Ready { client, .. } = probe_server(config, registration, &cancel) else {
+        return Err(OFFLINE);
+    };
+    let (session, expected) = if let Some(id) = exact {
+        (id.to_owned(), project.map(str::to_owned))
+    } else {
+        let mut listing = Listing::default();
+        let mut cursor = None;
+        loop {
+            let page =
+                client.call(&Request::Sessions { folder: folder.to_owned(), cursor }, &cancel).map_err(|_| OFFLINE)?;
+            cursor = listing.append(&page, folder)?;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let Some(row) = listing.sorted().into_iter().next() else { return Ok(None) };
+        (row.id, row.project)
+    };
+    let body = client
+        .call(&Request::Session { session: session.clone() }, &cancel)
+        .map_err(|_| "could not verify the saved OpenCode session")?;
+    let data = &body["data"];
+    if data["id"].as_str() != Some(&session) || !in_folder(data, folder, expected.as_deref()) {
+        return Err(WRONG_LOCATION);
+    }
+    Ok(Some(session))
+}

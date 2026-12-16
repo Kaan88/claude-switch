@@ -27,7 +27,11 @@ pub(super) const OFFER_CAP: usize = 20;
 
 impl Restore {
     pub(super) fn paused_row(&self) -> Option<&Entry> {
-        if let Some(super::RestorePause::Version(row, _)) = &self.pause { Some(row) } else { None }
+        if let Some(super::RestorePause::Version(row, _) | super::RestorePause::OpenCode(row, _)) = &self.pause {
+            Some(row)
+        } else {
+            None
+        }
     }
 
     /// The paused row is already owned by the batch. Keep other rows from a reread in order.

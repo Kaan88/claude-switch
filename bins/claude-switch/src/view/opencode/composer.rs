@@ -86,6 +86,8 @@ enum PickerChoice {
 struct PickerMenu {
     kind: PickerKind,
     waiting: Option<u64>,
+    started_with: Option<String>,
+    checking: Option<u64>,
     cascade: Cascade<PickerChoice>,
     filter_input: FieldInput,
     clear_held: bool,
@@ -107,7 +109,8 @@ pub(super) enum ComposerAction {
     StartServer,
     OpenTerminal,
     ListSessions(u64),
-    OpenSession(Option<String>),
+    NewSession,
+    CheckSession(u64, String),
     PickModel(ModelRef),
     PickAgent(String),
     Copy(String),
@@ -346,7 +349,8 @@ impl Composer {
 
     /// Cancels every held drag or button press without firing any action.
     pub fn cancel(&mut self) -> bool {
-        let mut changed = self.pressed.take().is_some() || self.notice_pressed.take().is_some();
+        let mut changed = self.pressed.take().is_some();
+        changed |= self.notice_pressed.take().is_some();
         changed |= self.slash.cancel();
         changed |= self.editor.cancel();
         if let Some(picker) = &mut self.picker {
@@ -684,6 +688,26 @@ impl Composer {
         }
     }
 
+    pub fn leave_tab(&mut self) {
+        self.picker = None;
+        self.slash.close();
+        self.editor.close_menu();
+    }
+
+    pub fn finish_check(&mut self, request: u64) -> bool {
+        if !self.picker.as_ref().is_some_and(|p| p.checking == Some(request)) {
+            return false;
+        }
+        self.picker = None;
+        true
+    }
+
+    pub fn mark_started_with(&mut self, id: Option<String>) {
+        if let Some(picker) = &mut self.picker {
+            picker.started_with = id;
+        }
+    }
+
     pub fn browse_sessions(&mut self, status: &Status) -> ComposerAction {
         self.session_request = self.session_request.wrapping_add(1);
         self.open_picker(PickerKind::Sessions, status);
@@ -700,12 +724,19 @@ impl Composer {
         picker.waiting = None;
         let anchor =
             self.hits.iter().find(|(_, h)| *h == ToolbarHit::Commands).map_or(self.layout.toolbar, |(r, _)| *r);
-        let mut cascade = build_sessions_cascade(anchor, status, Some(list));
+        let mut cascade = build_sessions_cascade(anchor, status, Some(list), picker.started_with.as_deref());
         cascade.set_high_contrast(self.high_contrast);
         if let Some(old) = picker.cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
             && let Some(new) = cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
         {
             std::mem::swap(old, new);
+        }
+        if let Some(id) = &picker.started_with
+            && let Ok(rows) = &list.rows
+            && cascade.menu(0).is_some_and(|menu| menu.query().is_empty())
+            && let Some(i) = rows.iter().position(|row| &row.id == id)
+        {
+            cascade.highlight(0, i + 1);
         }
         picker.cascade = cascade;
     }
@@ -730,14 +761,23 @@ impl Composer {
         self.slash.close();
         self.editor.close_menu();
         let mut cascade = match kind {
-            PickerKind::Sessions => build_sessions_cascade(anchor, status, None),
+            PickerKind::Sessions => build_sessions_cascade(anchor, status, None, None),
             PickerKind::Model => build_model_cascade(status, anchor),
             PickerKind::Agent => build_agent_cascade(status, anchor),
         };
         cascade.set_high_contrast(self.high_contrast);
         let filter_input = FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true);
         let waiting = (kind == PickerKind::Sessions).then_some(self.session_request);
-        self.picker = Some(PickerMenu { kind, waiting, cascade, filter_input, clear_held: false, has_preedit: false });
+        self.picker = Some(PickerMenu {
+            kind,
+            waiting,
+            started_with: None,
+            checking: None,
+            cascade,
+            filter_input,
+            clear_held: false,
+            has_preedit: false,
+        });
         self.hover = None;
         self.notice_hover = None;
     }
@@ -1187,6 +1227,9 @@ impl Composer {
     }
 
     fn picker_key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, repeat: bool) -> ComposerAction {
+        if repeat && name == Some(&KeyName::Enter) {
+            return ComposerAction::Taken;
+        }
         let Some(picker) = &mut self.picker else { return ComposerAction::Unused };
         let Some(name) = name else {
             return match text.filter(|t| !t.is_empty()) {
@@ -1217,10 +1260,17 @@ impl Composer {
 
     fn apply_cascade_outcome(&mut self, outcome: CascadeOutcome<PickerChoice>) -> ComposerAction {
         match outcome {
+            CascadeOutcome::Chosen(PickerChoice::Session(Some(id))) => {
+                self.session_request = self.session_request.wrapping_add(1);
+                if let Some(picker) = &mut self.picker {
+                    picker.checking = Some(self.session_request);
+                }
+                ComposerAction::CheckSession(self.session_request, id)
+            }
             CascadeOutcome::Chosen(choice) => {
                 self.picker = None;
                 match choice {
-                    PickerChoice::Session(session) => ComposerAction::OpenSession(session),
+                    PickerChoice::Session(_) => ComposerAction::NewSession,
                     PickerChoice::Model(model) => ComposerAction::PickModel(model),
                     PickerChoice::Agent(agent) => ComposerAction::PickAgent(agent),
                     PickerChoice::Empty => ComposerAction::Redraw,
@@ -1363,9 +1413,8 @@ impl Composer {
 
     /// Clears the draft only when the box holds a single `/<token>` (no arguments or extra text),
     /// ensuring built-in actions opened from the `/ …` button never discard an existing draft.
-    fn clear_if_slash_token(&mut self) {
-        let trimmed = self.editor.text().trim();
-        if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
+    fn clear_if_slash_token(&mut self, token: &str) {
+        if self.editor.text().eq_ignore_ascii_case(token) {
             self.clear_draft();
         } else {
             self.slash.close();
@@ -1376,35 +1425,34 @@ impl Composer {
         match dispatch {
             SlashDispatch::Compact => {
                 let text = self.editor.text();
-                let trimmed = text.trim();
-                let raw = (trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace)).then(|| text.to_owned());
+                let raw = text.eq_ignore_ascii_case("/compact").then(|| text.to_owned());
                 self.slash.close();
                 ComposerAction::Compact(raw)
             }
             SlashDispatch::Undo => {
-                self.clear_if_slash_token();
+                self.clear_if_slash_token("/undo");
                 ComposerAction::Undo
             }
             SlashDispatch::Redo => {
-                self.clear_if_slash_token();
+                self.clear_if_slash_token("/redo");
                 ComposerAction::Redo
             }
             SlashDispatch::OpenModelPicker => {
-                self.clear_if_slash_token();
+                self.clear_if_slash_token("/model");
                 self.open_picker(PickerKind::Model, status);
                 ComposerAction::Redraw
             }
             SlashDispatch::OpenAgentPicker => {
-                self.clear_if_slash_token();
+                self.clear_if_slash_token("/agent");
                 self.open_picker(PickerKind::Agent, status);
                 ComposerAction::Redraw
             }
             SlashDispatch::OpenSessions => {
-                self.clear_if_slash_token();
+                self.clear_if_slash_token("/sessions");
                 self.browse_sessions(status)
             }
             SlashDispatch::OpenTerminal => {
-                self.clear_if_slash_token();
+                self.clear_if_slash_token("/terminal");
                 ComposerAction::OpenTerminal
             }
             SlashDispatch::ServerCommand { name, text, raw } => {
@@ -1675,7 +1723,12 @@ pub(super) fn agent_chip_label(status: &Status) -> String {
     format!("{name} ▾")
 }
 
-fn build_sessions_cascade(anchor: Rect, status: &Status, list: Option<&SessionList>) -> Cascade<PickerChoice> {
+fn build_sessions_cascade(
+    anchor: Rect,
+    status: &Status,
+    list: Option<&SessionList>,
+    started_with: Option<&str>,
+) -> Cascade<PickerChoice> {
     let mut nodes = vec![MarkedNode::new(Item::new(PickerChoice::Session(None), "New session"))];
     let message = match list.map(|list| &list.rows) {
         None => Some("Loading sessions…"),
@@ -1689,7 +1742,12 @@ fn build_sessions_cascade(anchor: Rect, status: &Status, list: Option<&SessionLi
                 } else {
                     crate::details::local_date_time(row.updated, offset)
                 };
-                let mut item = Item::new(PickerChoice::Session(Some(row.id.clone())), row.title.clone())
+                let title = if started_with == Some(row.id.as_str()) {
+                    format!("Started with · {}", row.title)
+                } else {
+                    row.title.clone()
+                };
+                let mut item = Item::new(PickerChoice::Session(Some(row.id.clone())), title)
                     .checked(status.session.as_ref() == Some(&row.id))
                     .hint(time);
                 item.separator_before = i == 0;

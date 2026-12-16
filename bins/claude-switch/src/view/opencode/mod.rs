@@ -65,7 +65,7 @@ const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
 /// What `OpenCodePane` asks its host (tab/window) to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
-    OpenSession(Option<String>),
+    NewSession,
     OpenTerminal,
     Copy(String),
     Cut(String),
@@ -172,6 +172,7 @@ pub struct OpenCodePane {
     defer_checkpoint: bool,
     composer: Composer,
     browse_on_ready: bool,
+    started_with: Option<String>,
     asks: Asks,
     panel: SidePanel,
     revert: RevertCard,
@@ -244,6 +245,7 @@ impl OpenCodePane {
             defer_checkpoint: false,
             composer: Composer::new(draft),
             browse_on_ready: false,
+            started_with: None,
             asks: Asks::default(),
             panel: SidePanel::default(),
             revert: RevertCard::default(),
@@ -336,6 +338,9 @@ impl OpenCodePane {
                         self.composer.set_notice(REVERT_CHANGED);
                     } else if st.session_sync_pending || !matches!(st.link, LinkState::Ready { .. }) {
                         self.revert.close();
+                    }
+                    if st.wrong_location && !self.status.wrong_location {
+                        self.browse_on_ready = true;
                     }
                     if let Some(list) = &st.sessions {
                         self.composer.session_results(&st, list);
@@ -640,6 +645,24 @@ impl OpenCodePane {
         FieldArea::new(rect, FieldHit { area: rect, face: Face::Ui, size: 13.0, scale: self.scale })
     }
 
+    // Either a paint timer or a hub wake may drain the verification result first.
+    fn session_actions(&mut self, now: Instant) -> Vec<HostAction> {
+        let mut actions = Vec::new();
+        if let Some(check) = &self.status.session_check
+            && self.composer.finish_check(check.request)
+        {
+            match &check.target {
+                Ok(target) => actions.push(HostAction::OpenSession(Some(target.clone()))),
+                Err(reason) => {
+                    self.composer.set_notice(*reason);
+                    let action = self.composer.browse_sessions(&self.status);
+                    self.handle_composer_action(action, now);
+                }
+            }
+        }
+        actions
+    }
+
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut changed = self.drain();
         changed |= self.composer.tick(now);
@@ -911,12 +934,15 @@ impl OpenCodePane {
             self.blink,
         );
 
-        // A terminal without an id opens a new chat with the picker. Wait for both
+        // A terminal opens a new chat with the picker. Wait for both
         // a live link and the toolbar anchor, and never interrupt a draft begun meanwhile.
         if self.browse_on_ready && matches!(self.status.link, LinkState::Ready { .. }) {
             self.browse_on_ready = false;
-            if self.draft().is_empty() && !self.popup_open() && self.status.session.is_none() {
+            if !self.popup_open()
+                && (self.status.wrong_location || (self.draft().is_empty() && self.status.session.is_none()))
+            {
                 let action = self.composer.browse_sessions(&self.status);
+                self.composer.mark_started_with(self.started_with.take());
                 self.handle_composer_action(action, now);
             }
         }
@@ -1505,7 +1531,13 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
-            ComposerAction::OpenSession(session) => Some(PaneEvent::OpenSession(session)),
+            ComposerAction::NewSession => Some(PaneEvent::NewSession),
+            ComposerAction::CheckSession(request, session) => {
+                if !self.port.send(Command::CheckSession { request, session }) {
+                    self.composer.set_notice("Could not verify this session. Try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
             ComposerAction::PickModel(model) => {
                 if !self.port.send(Command::Model(model)) {
@@ -2460,7 +2492,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
         InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, checkpoint_send, actions: Vec::new() };
     if let Some(ev) = ev {
         match ev {
-            PaneEvent::OpenSession(session) => out.actions.push(HostAction::OpenSession(session)),
+            PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
@@ -2472,7 +2504,8 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
-    fn browse_sessions_when_ready(&mut self) {
+    fn browse_sessions_when_ready(&mut self, started_with: Option<String>) {
+        self.started_with = started_with;
         self.browse_on_ready = true;
     }
 
@@ -2548,6 +2581,13 @@ impl ChatPane for OpenCodePane {
         OpenCodePane::focus(self, focused)
     }
 
+    fn leave_tab(&mut self) {
+        self.lost_press();
+        self.composer.leave_tab();
+        self.browse_on_ready = false;
+        self.started_with = None;
+    }
+
     fn press_lost(&mut self) {
         self.lost_press();
     }
@@ -2561,14 +2601,14 @@ impl ChatPane for OpenCodePane {
         let before_attach = self.attach();
         let redraw = OpenCodePane::tick(self, now);
         let save = self.draft() != before_draft || self.attach() != before_attach;
-        InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: Vec::new() }
+        InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: self.session_actions(now) }
     }
 
     fn deadline(&self) -> Option<Instant> {
         self.next_deadline()
     }
 
-    fn drain(&mut self, _now: Instant) -> Drained {
+    fn drain(&mut self, now: Instant) -> Drained {
         let before_title = self.title().map(str::to_owned);
         let before_running = self.running();
         let before_attach = self.attach();
@@ -2579,7 +2619,8 @@ impl ChatPane for OpenCodePane {
         }
         let strip = self.title().map(str::to_owned) != before_title || self.running() != before_running;
         let save = self.attach() != before_attach || self.draft() != before_draft;
-        Drained { changed, strip, save, actions: Vec::new() }
+        let actions = self.session_actions(now);
+        Drained { changed, strip, save, actions }
     }
 
     fn cursor(&self, x: f32, y: f32) -> Cursor {
