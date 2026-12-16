@@ -993,3 +993,37 @@ fn update_restart_blocks_parked_drafts_and_unconfirmed_messages() {
         assert!(app.switch_restart_allowed().is_ok());
     }
 }
+
+#[test]
+fn new_session_never_reuses_the_parked_creation_id() {
+    for already_open in [false, true] {
+        let mut app = demo();
+        let folder = app.sessions[0].cwd.clone();
+        let planned = "ses_lost";
+        let id = app
+            .open_opencode_chat_tab(
+                Attach { folder: folder.clone(), planned_session: Some(planned.into()), ..Default::default() },
+                Some("keep this draft".into()),
+            )
+            .unwrap();
+        app.flip_opencode(id);
+        if already_open {
+            app.open_opencode_chat_tab(
+                Attach { folder, session: Some(planned.into()), ..Default::default() },
+                Some("other chat".into()),
+            )
+            .unwrap();
+            app.show_tab(id);
+        }
+        app.flip_opencode(id);
+        app.apply_opencode_actions(id, Instant::now(), vec![HostAction::OpenSession(None)]);
+        let pane = app.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+        assert_eq!(app.tabs.active, Some(id));
+        assert_eq!(pane.draft().as_deref(), Some("keep this draft"));
+        let attach = pane.attach();
+        assert!(attach.session.is_none());
+        assert_ne!(attach.planned_session.as_deref().unwrap(), planned);
+        assert!(attach.unsent.is_empty());
+        assert_eq!(app.tabs.list.iter().filter(|t| t.owns_opencode_chat(planned)).count(), usize::from(already_open));
+    }
+}

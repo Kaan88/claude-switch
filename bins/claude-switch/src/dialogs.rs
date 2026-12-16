@@ -187,6 +187,7 @@ pub enum Pending {
         yes_then: Option<&'static str>,
     },
     RestartOpenCode(crate::opencode_status::Restart),
+    ReopenOpencodeTerminal(u64),
     /// Open an OpenCode chat session in a companion terminal tab after the one-time server warning.
     OpenOpencodeTerminal {
         replace: bool,
@@ -939,6 +940,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::UnarchiveAll) => st.unarchive(now, None),
             (OK | CANCEL, Pending::UseHelper { piece, yes_then }) => st.answer_helper(piece, id == OK, yes_then),
             (OK | CANCEL, Pending::RestartOpenCode(request)) => st.confirm_restart_opencode(request, id == OK),
+            (OK, Pending::ReopenOpencodeTerminal(tab)) => st.confirm_reopen_opencode_terminal(tab),
             (OK, Pending::OpenOpencodeTerminal { tab, session, folder, replace }) => {
                 st.confirm_open_opencode_terminal(tab, session, folder, replace);
             }

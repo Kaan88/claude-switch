@@ -28,7 +28,8 @@ as the fallback. There is no web view or OpenCode crate dependency.
   when the folder is unavailable. **Started with** is a hint because the terminal can change
   sessions. The terminal stays alive until chat attaches.
   Its split shells move to separate tabs. Unfinished answers and rejection reasons stay in memory
-  through a switch and return when OpenCode loads the matching requests. Switch warns before
+  through a switch. **Review unfinished work…** shows them while requests load. Once OpenCode
+  returns the request list, Switch keeps answers only for requests still present. Switch warns before
   discarding work on **Close**, **Close others**, closing the main pane of a split tab, or
   quitting. **Restart to update** waits until you resolve the unfinished OpenCode work.
 - If the session was deleted or moved, or its folder is missing, open **Review unfinished work…**
@@ -37,7 +38,9 @@ as the fallback. There is no web view or OpenCode crate dependency.
   Neither action sends anything or changes the original. **Close tab…** asks before discarding
   the original work. When a missing folder returns, press Enter to retry opening chat.
 - Choosing a session already in another chat focuses that tab, including while OpenCode is
-  acknowledging its first message. The original picker keeps its own work.
+  acknowledging its first message. The original picker keeps its own work. If the original
+  session creation was never acknowledged, **New session** keeps the parked draft and starts
+  with a fresh ID. It never reconnects to the earlier ID.
 - A parked draft or unsent message stays recoverable while a terminal is reopening, even if
   another terminal has the same folder or launch ID. Closing a second window saves this work
   in its private recovery file. Ignoring the reopen offer leaves the work available for manual
@@ -77,9 +80,10 @@ as the fallback. There is no web view or OpenCode crate dependency.
   applies to the eligible OpenCode tabs in that batch. A native chat with a draft, unconfirmed session or
   unsent message stays in chat. Work saved inside a switched terminal stays with that terminal. Automatic restore keeps the saved mode and defers
   saved terminal IDs for a click. For a terminal without an ID, Switch looks up the newest
-  root session in the folder. Automatic restore and the first terminal session launch after
-  manual restore or retry show the server replacement warning. Press Enter or choose
-  **Reopen session in OpenCode** from the tab menu to confirm the launch. Switch rechecks the
+  root session in the folder. When prompted, press Enter or choose **Reopen session in OpenCode**
+  from the tab menu. Before the first launch, Switch activates that tab and displays the server
+  replacement warning. Only **Open** accepts it. **Cancel** leaves the warning in place for
+  the next attempt. Switch rechecks the
   session ID, directory and known project after confirmation. After five seconds it repeats
   verification, including the folder search if the previous list was empty. **Started with**
   appears only after a terminal launches with a session ID. Switch skips a duplicate with a notice

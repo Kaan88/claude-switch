@@ -410,7 +410,7 @@ impl crate::tabs::Tab {
 
     pub(crate) fn can_review_work(&self) -> bool {
         let work = self.opencode_work();
-        work.parked || (work.any() && self.opencode_chat.as_ref().is_some_and(|pane| !pane.attached()))
+        work.parked || work.answers || (work.any() && self.opencode_chat.as_ref().is_some_and(|pane| !pane.attached()))
     }
 
     fn review_text(&self) -> String {
@@ -581,30 +581,35 @@ impl AppState {
             self.toast("Finish or clear the message before choosing a session.".into(), Instant::now());
             return;
         }
-        if let Some(sid) = &attach.session
+        let mut separate = false;
+        let saved = tab.parked_work();
+        let mut draft = None;
+        if let Some((saved, text)) = saved {
+            if saved.session == attach.session {
+                // Restore the work only. The previous planned ID may already
+                // exist on the server after a lost creation reply.
+                attach.unsent = saved.unsent;
+                draft = text;
+            } else {
+                separate = tab.opencode_work().any();
+            }
+        }
+        if let Some(sid) = attach.session.as_ref().or(attach.planned_session.as_ref())
             && let Some(owner) = self.tabs.list.iter().find(|t| t.id != id && t.owns_opencode_chat(sid))
         {
             self.show_tab(owner.id);
             self.toast("This session is already open. Your original tab is unchanged.".into(), Instant::now());
             return;
         }
-        let saved = tab.parked_work();
-        let mut draft = None;
-        if let Some((saved, text)) = saved {
-            if saved.session == attach.session {
-                attach.unsent = saved.unsent;
-                attach.planned_session = saved.planned_session;
-                draft = text;
-            } else if tab.opencode_work().any() {
-                match self.open_opencode_chat_tab(attach, None) {
-                    Ok(_) => self.toast(
-                        "Opened separately to keep your unfinished work in the original tab.".into(),
-                        Instant::now(),
-                    ),
-                    Err(e) => self.error("Could not open a separate chat", e),
-                }
-                return;
+        if separate {
+            match self.open_opencode_chat_tab(attach, None) {
+                Ok(_) => self.toast(
+                    "Opened separately to keep your unfinished work in the original tab.".into(),
+                    Instant::now(),
+                ),
+                Err(e) => self.error("Could not open a separate chat", e),
             }
+            return;
         }
         let tab = self.tabs.get_mut(id).unwrap();
         if tab.flipping == Some(Transition::Attaching) {
@@ -790,12 +795,7 @@ impl AppState {
             return;
         };
         if !self.opencode_terminal_warned {
-            self.dialog = Some(Dialog::Confirm {
-                title: "Open in terminal?".into(),
-                text: TERMINAL_WARNING.into(),
-                ok: "Open".into(),
-                then: Pending::OpenOpencodeTerminal { tab: id, session, folder, replace },
-            });
+            self.warn_opencode_launch(id, Pending::OpenOpencodeTerminal { tab: id, session, folder, replace });
             return;
         }
         if replace {
@@ -803,6 +803,17 @@ impl AppState {
         } else {
             self.open_opencode_terminal_now(id, &session, &folder);
         }
+    }
+
+    pub(crate) fn warn_opencode_launch(&mut self, id: u64, then: Pending) {
+        self.show_tab(id);
+        self.confirm_scroll = 0.0;
+        self.dialog = Some(Dialog::Confirm {
+            title: "Open in terminal?".into(),
+            text: TERMINAL_WARNING.into(),
+            ok: "Open".into(),
+            then,
+        });
     }
 
     /// Called when the user confirms the one-time server-restart warning.

@@ -383,6 +383,8 @@ pub(super) struct PaintedLayout {
 
 #[derive(Default)]
 pub struct Asks {
+    // An empty loaded snapshot is authoritative. A port still syncing has no snapshot.
+    loaded: bool,
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
     pub(super) reject_fields: HashMap<AskDraftKey, TextEntry>,
@@ -461,11 +463,13 @@ impl Asks {
         self.drafts.extend(old.drafts.drain());
         self.reject_fields.extend(old.reject_fields.drain());
         // The replacement port may already have produced its first snapshot.
-        self.set(&self.asks.clone());
+        if self.loaded {
+            self.set(&self.asks.clone());
+        }
     }
 
     pub(super) fn suspend(&mut self) {
-        if !self.asks.is_empty() {
+        if self.loaded {
             let mut old = std::mem::take(self);
             self.inherit_drafts(&mut old);
         }
@@ -480,20 +484,21 @@ impl Asks {
         let prev_front_dkey = self.asks.first().map(draft_key);
         let next_front_dkey = asks.first().map(draft_key);
 
-        // Drop departed cards, but keep inherited drafts until their matching
-        // cards arrive. Subagent requests may load after the root snapshot.
-        for old in &self.asks {
-            let dk = draft_key(old);
-            match old {
-                Ask::Form(_) if !asks.iter().any(|a| matches!(a, Ask::Form(f) if f.key.session == dk.0 && f.key.id == dk.1 && f.fields.is_some())) => {
-                    self.drafts.remove(&dk);
-                }
-                Ask::Permission(_) if !asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.session == dk.0 && p.key.id == dk.1)) => {
-                    self.reject_fields.remove(&dk);
-                }
-                _ => {}
-            }
-        }
+        self.loaded = true;
+        // Inherited drafts may never have had a card in this pane. Reconcile
+        // both maps against the incoming snapshot, including an empty one.
+        self.drafts.retain(|(session, id), _| {
+            asks.iter().any(|ask| {
+                matches!(ask, Ask::Form(f)
+                if f.fields.is_some() && f.key.session == *session && f.key.id == *id)
+            })
+        });
+        self.reject_fields.retain(|(session, id), _| {
+            asks.iter().any(|ask| {
+                matches!(ask, Ask::Permission(p)
+                if p.key.session == *session && p.key.id == *id)
+            })
+        });
         self.asks = asks.to_vec();
         for ask in &self.asks {
             match ask {

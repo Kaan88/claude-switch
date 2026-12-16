@@ -338,7 +338,7 @@ impl OpenCodePane {
                     self.staged_sends.retain(|s| s.operation > ack);
                     self.adopting_unsent.retain(|s| s.operation > ack);
                     self.staged_take_backs.retain(|s| s.operation > ack);
-                    if st.wrong_location || st.session_sync_pending {
+                    if st.wrong_location || st.session_sync_pending || (!st.loaded && st.asks.is_empty()) {
                         self.asks.suspend();
                     } else {
                         self.asks.set(&st.asks);

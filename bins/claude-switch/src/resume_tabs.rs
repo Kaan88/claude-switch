@@ -2422,12 +2422,22 @@ impl AppState {
     pub(crate) fn retry_opencode_lookup(&mut self, id: u64) {
         match self.tabs.get(id).and_then(|t| t.opencode_lookup.as_ref()) {
             Some(TerminalLookup::Chat) => return self.flip_opencode(id),
-            Some(TerminalLookup::Confirm) => self.opencode_terminal_warned = true,
-            Some(TerminalLookup::Retry) => {}
+            Some(TerminalLookup::Confirm) if !self.opencode_terminal_warned => {
+                self.warn_opencode_launch(id, crate::dialogs::Pending::ReopenOpencodeTerminal(id));
+                return;
+            }
+            Some(TerminalLookup::Confirm | TerminalLookup::Retry) => {}
             _ => return,
         }
         self.start_opencode_lookup(id, false);
         self.drain_opencode_lookups(Instant::now());
+    }
+
+    pub(crate) fn confirm_reopen_opencode_terminal(&mut self, id: u64) {
+        if self.tabs.get(id).is_some_and(|t| matches!(t.opencode_lookup, Some(TerminalLookup::Confirm))) {
+            self.opencode_terminal_warned = true;
+            self.retry_opencode_lookup(id);
+        }
     }
 
     fn start_opencode_lookup(&mut self, id: u64, automatic: bool) {
@@ -3937,6 +3947,14 @@ mod tests {
         assert!(app.tabs.list[1].is_opencode_chat());
     }
 
+    fn accept_launch_warning(app: &mut AppState) {
+        assert!(matches!(
+            app.dialog,
+            Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::ReopenOpencodeTerminal(_), .. })
+        ));
+        crate::dialogs::click(app, Instant::now(), crate::dialogs::OK, 0.0);
+    }
+
     #[test]
     fn manual_opencode_reopen_can_change_modes_but_keeps_drafts_and_unsent_in_chat() {
         use crate::opencode_chat::types::Unsent;
@@ -3960,6 +3978,7 @@ mod tests {
         app.restore_with_opencode(Instant::now(), false);
         assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Confirm)));
         app.retry_opencode_lookup(app.tabs.list[0].id);
+        accept_launch_warning(&mut app);
         assert_eq!(app.tabs.list[0].opencode_companion.as_deref(), Some("ses_clean"));
         assert_eq!(app.tabs.list[1].opencode_chat.as_ref().unwrap().draft().as_deref(), Some("keep draft"));
         assert_eq!(app.tabs.list[2].opencode_work().unsent, 1);
@@ -4351,6 +4370,7 @@ mod tests {
                 let tab = app.tabs.shown().unwrap();
                 assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
                 app.retry_opencode_lookup(tab.id);
+                accept_launch_warning(&mut app);
                 wait_for_lookups(&mut app);
             } else {
                 app.restore_opencode(row);
@@ -4386,6 +4406,7 @@ mod tests {
         assert!(tab.opencode_companion.is_none());
         assert_eq!(tab.opencode_chat_action(), Some("Browse sessions in Switch's chat…"));
         app.retry_opencode_lookup(tab.id);
+        accept_launch_warning(&mut app);
         wait_for_lookups(&mut app);
         let tab = app.tabs.shown().unwrap();
         assert_eq!(tab.opencode_companion.as_deref(), Some("ses_latest"));
@@ -4411,6 +4432,7 @@ mod tests {
                 repeat: false,
             },
         );
+        accept_launch_warning(&mut app);
         wait_for_lookups(&mut app);
         assert!(app.tabs.shown().unwrap().term.screen.row_text(0).contains("--session ses_latest"));
         assert_eq!(server.requests().iter().filter(|r| r.path == "/api/session/ses_latest").count(), 2);
@@ -4516,6 +4538,8 @@ mod tests {
             assert_eq!(app.tabs.list[0].id, first);
             assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Confirm)));
             app.retry_opencode_lookup(first);
+            assert_eq!(app.tabs.active, Some(first));
+            accept_launch_warning(&mut app);
             wait_for_lookups(&mut app);
             assert!(app.tabs.list[0].panes.is_split());
             assert_eq!(app.tabs.list[0].opencode_companion.as_deref(), Some("ses_latest"));
@@ -4573,6 +4597,7 @@ mod tests {
                 } else {
                     assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
                     app.retry_opencode_lookup(tab.id);
+                    accept_launch_warning(&mut app);
                     wait_for_lookups(&mut app);
                     let tab = app.tabs.shown().unwrap();
                     assert_eq!(tab.opencode_companion.as_deref(), Some("ses_latest"));
@@ -4668,6 +4693,7 @@ mod tests {
                     assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
                     let id = tab.id;
                     app.retry_opencode_lookup(id);
+                    accept_launch_warning(&mut app);
                     assert_eq!(app.tabs.get(id).unwrap().opencode_companion.as_deref(), Some("ses_known"));
                 }
                 assert!(app.restore.opencode_choice.is_none());
@@ -4727,6 +4753,7 @@ mod tests {
         assert_eq!(next.tabs.list.len(), 1);
         assert!(matches!(next.tabs.list[0].opencode_lookup, Some(TerminalLookup::Confirm)));
         next.retry_opencode_lookup(next.tabs.list[0].id);
+        accept_launch_warning(&mut next);
         let tab = &next.tabs.list[0];
         assert_eq!(tab.opencode_companion.as_deref(), Some("ses_comp_99"));
         assert!(tab.term.screen.row_text(0).contains("--session ses_comp_99"));

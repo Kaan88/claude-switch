@@ -3406,6 +3406,8 @@ fn retry_after_typing_in_restored_picker_stays_in_chat_and_terminal_requires_con
     assert!(tab.opencode_companion.is_none());
     assert!(!app.opencode_terminal_warned);
     app.retry_opencode_lookup(id);
+    assert!(!app.opencode_terminal_warned);
+    crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
     assert!(app.opencode_terminal_warned);
     assert_eq!(app.tabs.shown().unwrap().opencode_companion, row.opencode_companion);
 }
@@ -3421,4 +3423,33 @@ fn generic_lookup_retry_does_not_confirm_session_launch() {
     assert!(matches!(app.tabs.shown().unwrap().opencode_lookup, Some(TerminalLookup::Confirm)));
     assert!(!app.opencode_terminal_warned);
     assert!(app.tabs.shown().unwrap().opencode_companion.is_none());
+}
+
+#[test]
+fn inactive_terminal_menu_requires_visible_warning_and_explicit_acceptance() {
+    use crate::dialogs::{self, Dialog, Pending};
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    let now = Instant::now();
+    app.restore_opencode(row.clone());
+    app.drain_opencode_lookups(now);
+    let id = app.tabs.active.unwrap();
+    let other = open_tab(&mut app, A);
+    for choice in [dialogs::CANCEL, dialogs::OK] {
+        app.show_tab(other);
+        app.tab_menu(id, mdshared_ui::gfx::Rect::default());
+        let menu = app.menu.take().unwrap().1;
+        let item = menu.items.iter().find(|item| item.label == "Reopen session in OpenCode").unwrap();
+        assert_eq!(app.tabs.active, Some(other));
+        app.tab_menu_chosen(now, id, item.id);
+        assert_eq!(app.tabs.active, Some(id));
+        assert!(matches!(&app.dialog,Some(Dialog::Confirm{then:Pending::ReopenOpencodeTerminal(t),text,..})
+            if *t==id && text==crate::opencode_chat_tab::TERMINAL_WARNING));
+        assert!(!app.opencode_terminal_warned);
+        assert!(app.tabs.shown().unwrap().opencode_companion.is_none());
+        dialogs::click(&mut app, now, choice, 0.0);
+        assert_eq!(app.opencode_terminal_warned, choice == dialogs::OK);
+        assert_eq!(app.tabs.shown().unwrap().opencode_companion.is_some(), choice == dialogs::OK);
+    }
+    assert_eq!(app.tabs.shown().unwrap().opencode_companion, row.opencode_companion);
 }

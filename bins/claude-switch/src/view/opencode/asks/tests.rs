@@ -1617,9 +1617,8 @@ fn check_inherited_answers(flip: bool) {
     app.apply_opencode_actions(source, Instant::now(), vec![HostAction::OpenSession(Some(target))]);
     assert_eq!(app.tabs.active, Some(id));
     let new = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
-    new.set(&[]);
     assert!(new.is_empty());
-    new.set(std::slice::from_ref(&form));
+    assert!(new.has_drafts());
     new.set(&[form.clone(), perm.clone()]);
     assert_eq!(new.drafts[&draft_key(&form)].fields[1].text_entry().unwrap().field.text(), "answer");
     assert_eq!(new.reject_fields[&draft_key(&perm)].field.text(), "reason");
@@ -1750,4 +1749,48 @@ fn close_main_pane_names_all_parked_work() {
     );
     crate::dialogs::click(&mut app, std::time::Instant::now(), crate::dialogs::CANCEL, 0.0);
     assert!(app.tabs.get(id).unwrap().panes.is_split());
+}
+
+#[test]
+fn loaded_snapshots_prune_resolved_answers_before_or_after_inheritance() {
+    for loaded_first in [false, true] {
+        for snapshot in [vec![], vec![sample_form("other"), sample_permission("another", vec![])]] {
+            let mut app = quiet_chat_app();
+            let id = chat_with_answers(&mut app, "obsolete answer", "obsolete reason");
+            app.flip_opencode(id);
+            app.flip_opencode(id);
+            let tab = app.tabs.get_mut(id).unwrap();
+            let mut saved = tab.parked_answers.take().unwrap();
+            let new = tab.opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+            if loaded_first {
+                new.set(&snapshot);
+            }
+            new.inherit_drafts(&mut saved);
+            if !loaded_first {
+                new.suspend();
+                assert!(new.has_drafts());
+                assert!(!new.review_drafts().is_empty());
+                new.set(&snapshot);
+            }
+            assert!(!new.has_drafts());
+            assert!(new.review_drafts().is_empty());
+            assert!(!tab.opencode_work().any());
+            assert!(app.switch_restart_allowed().is_ok());
+        }
+    }
+}
+
+#[test]
+fn partial_snapshot_keeps_only_matching_answers_and_they_are_reviewable() {
+    let mut app = quiet_chat_app();
+    chat_with_answers(&mut app, "still here", "resolved");
+    let pane = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap();
+    let asks = pane.asks_mut().unwrap();
+    asks.suspend();
+    asks.set(&[sample_form("q")]);
+    assert!(asks.reject_fields.is_empty());
+    assert!(asks.review_drafts().join(" ").contains("still here"));
+    assert!(app.tabs.shown().unwrap().can_review_work());
+    app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap().set(&[]);
+    assert!(app.switch_restart_allowed().is_ok());
 }
