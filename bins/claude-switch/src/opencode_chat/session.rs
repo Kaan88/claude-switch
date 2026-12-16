@@ -33,7 +33,6 @@ pub fn new_message_id() -> String {
     generate_id("msg_")
 }
 
-#[allow(dead_code)] // Re-exported as `opencode_chat::new_session_id` for the window/tab layer.
 pub fn new_session_id() -> String {
     generate_id("ses_")
 }

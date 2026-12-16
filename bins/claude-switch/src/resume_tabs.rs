@@ -57,6 +57,7 @@ pub use drawing::draw_toasts;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenCodeChatRow {
     session: Option<String>,
+    planned_session: Option<String>,
     project: Option<String>,
     draft: Option<String>,
     unsent: Vec<crate::opencode_chat::types::Unsent>,
@@ -88,6 +89,9 @@ fn decode_oc_unsent(v: &Value) -> Vec<crate::opencode_chat::types::Unsent> {
 }
 
 fn merge_opencode_chat(kept: &mut OpenCodeChatRow, extra: OpenCodeChatRow) {
+    if kept.session.is_none() && kept.planned_session.is_none() {
+        kept.planned_session = extra.planned_session;
+    }
     if kept.project.is_none() {
         kept.project = extra.project;
     }
@@ -518,19 +522,25 @@ fn decode(text: &str) -> VecDeque<Entry> {
             let Some(active) = row["active"].as_bool() else { continue };
             let session =
                 row["sessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
+            let planned_session = if session.is_some() {
+                None
+            } else {
+                row["plannedSessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned)
+            };
             let project =
                 row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
             let draft = row["draft"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
             let unsent = decode_oc_unsent(&row["unsent"]);
-            let oc = OpenCodeChatRow { session, project, draft, unsent };
-            if let Some(sid) = &oc.session {
-                if let Some(&idx) = oc_sessions.get(sid) {
+            let oc = OpenCodeChatRow { session, planned_session, project, draft, unsent };
+            let dedup_id = oc.session.as_ref().or(oc.planned_session.as_ref()).cloned();
+            if let Some(sid) = dedup_id {
+                if let Some(&idx) = oc_sessions.get(&sid) {
                     if let Some(kept) = out[idx].opencode_chat.as_mut() {
                         merge_opencode_chat(kept, oc);
                     }
                     continue;
                 }
-                oc_sessions.insert(sid.clone(), out.len());
+                oc_sessions.insert(sid, out.len());
             }
             out.push_back(Entry::opencode_chat(cwd, active, oc, offered_of(&row)));
             continue;
@@ -631,6 +641,10 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                     });
                     if let Some(sid) = oc.session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
                         obj["sessionID"] = json!(sid);
+                    } else if let Some(psid) =
+                        oc.planned_session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s))
+                    {
+                        obj["plannedSessionID"] = json!(psid);
                     }
                     if let Some(pid) = oc.project.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
                         obj["projectID"] = json!(pid);
@@ -829,13 +843,18 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             if let Some(pane) = &t.opencode_chat {
                 let attach = pane.attach();
                 let session = attach.session.filter(|s| crate::opencode_chat_tab::valid_id(s));
+                let planned_session = if session.is_some() {
+                    None
+                } else {
+                    attach.planned_session.filter(|s| crate::opencode_chat_tab::valid_id(s))
+                };
                 let project = attach.project.filter(|s| crate::opencode_chat_tab::valid_id(s));
                 let draft = pane.draft().filter(|s| !s.is_empty());
                 let unsent = clean_oc_unsent(&attach.unsent);
                 return Some(Entry::opencode_chat(
                     attach.folder,
                     tabs.active == Some(t.id),
-                    OpenCodeChatRow { session, project, draft, unsent },
+                    OpenCodeChatRow { session, planned_session, project, draft, unsent },
                     0,
                 ));
             }
@@ -1458,6 +1477,9 @@ impl AppState {
 
     pub fn save_tab_restore(&mut self) -> Result<(), Refusal> {
         self.autosave_drain();
+        // Drain any pending OpenCode hub updates so quit snapshots include the latest session ID
+        // and settled/unsent outbox before detaching.
+        self.drain_opencode_chats(Instant::now());
         let restarting = self.switch_update.restarting;
         // The saved tabs are the first window's: a second one neither restores nor replaces them
         // while the first runs, so they survive whichever window closes first.
@@ -2087,9 +2109,13 @@ impl AppState {
         if let Some(oc) = &item.opencode_chat {
             // Never open the same exact OpenCode session twice; merge any extra saved draft and
             // unsent messages onto the open tab without sending anything by itself.
-            if let Some(sid) = &oc.session
-                && let Some(existing) =
-                    self.tabs.list.iter_mut().find(|t| t.opencode_chat_session().as_deref() == Some(sid.as_str()))
+            if let Some(sid) = oc.session.as_deref().or(oc.planned_session.as_deref())
+                && let Some(existing) = self.tabs.list.iter_mut().find(|t| {
+                    t.opencode_chat.as_ref().is_some_and(|p| {
+                        let a = p.attach();
+                        a.session.as_deref() == Some(sid) || a.planned_session.as_deref() == Some(sid)
+                    })
+                })
             {
                 if let Some(pane) = existing.opencode_chat.as_mut() {
                     pane.merge_saved(oc.draft.as_deref(), &oc.unsent);
@@ -2099,7 +2125,7 @@ impl AppState {
             let attach = crate::opencode_chat::types::Attach {
                 folder: item.cwd.clone(),
                 session: oc.session.clone(),
-                planned_session: None,
+                planned_session: oc.planned_session.clone(),
                 project: oc.project.clone(),
                 unsent: oc.unsent.clone(),
             };
@@ -3359,6 +3385,7 @@ mod tests {
             true,
             OpenCodeChatRow {
                 session: Some("ses_u".into()),
+                planned_session: None,
                 project: None,
                 draft: Some("open draft".into()),
                 unsent: vec![Unsent { id: "u1".into(), text: "first unsent".into() }],
@@ -3370,6 +3397,7 @@ mod tests {
             false,
             OpenCodeChatRow {
                 session: Some("ses_u".into()),
+                planned_session: None,
                 project: Some("proj_u".into()),
                 draft: Some("other window draft".into()),
                 unsent: vec![
@@ -3410,6 +3438,7 @@ mod tests {
             false,
             OpenCodeChatRow {
                 session: Some("ses_open".into()),
+                planned_session: None,
                 project: None,
                 draft: Some("restored draft".into()),
                 unsent: vec![
@@ -3449,6 +3478,7 @@ mod tests {
             true,
             OpenCodeChatRow {
                 session: Some("ses_big".into()),
+                planned_session: None,
                 project: None,
                 draft: Some(part_a.clone()),
                 unsent: unsent_a,
@@ -3460,6 +3490,7 @@ mod tests {
             false,
             OpenCodeChatRow {
                 session: Some("ses_big".into()),
+                planned_session: None,
                 project: None,
                 draft: Some(part_b.clone()),
                 unsent: unsent_b,
@@ -3493,7 +3524,13 @@ mod tests {
         // Open a native OpenCode chat and its companion terminal, then close the native chat.
         let chat_id = app
             .open_opencode_chat_tab(
-                Attach { folder: folder.clone(), session: Some("ses_comp_99".into()), project: None, unsent: vec![] },
+                Attach {
+                    folder: folder.clone(),
+                    session: Some("ses_comp_99".into()),
+                    planned_session: None,
+                    project: None,
+                    unsent: vec![],
+                },
                 None,
             )
             .unwrap();
@@ -3545,5 +3582,63 @@ mod tests {
         assert_eq!(legacy_app.tabs.list.len(), 1);
         assert_eq!(legacy_app.tabs.list[0].opencode_companion, None);
         assert!(legacy_app.tabs.list[0].term.screen.row_text(0).contains("--continue"));
+    }
+
+    #[test]
+    fn planned_session_and_cancelling_entries_round_trip_in_saved_rows() {
+        use crate::opencode_chat::types::{Attach, Command, Outgoing, Port, SendState, Status, Unsent, Update};
+        use crate::view::opencode::OpenCodePane;
+
+        struct StaticPort(std::sync::Mutex<Vec<Update>>);
+        impl Port for StaticPort {
+            fn send(&self, _command: Command) -> bool {
+                true
+            }
+            fn drain(&self) -> Vec<Update> {
+                std::mem::take(&mut *self.0.lock().unwrap())
+            }
+        }
+
+        let folder = std::env::temp_dir().join("cs-oc-planned-cancelling");
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+
+        app.opencode_pane_factory = Some(Box::new(|attach, draft, _wake| {
+            let st = Status {
+                outgoing: vec![Outgoing {
+                    id: "msg_c1".into(),
+                    text: "cancel in flight".into(),
+                    state: SendState::Cancelling,
+                }],
+                ..Status::default()
+            };
+            let port = Box::new(StaticPort(std::sync::Mutex::new(vec![Update::Status(Box::new(st))])));
+            Box::new(OpenCodePane::with_attach(port, attach, draft.unwrap_or_default()))
+        }));
+        let _id = app
+            .open_opencode_chat_tab(
+                Attach {
+                    folder: folder.clone(),
+                    session: None,
+                    planned_session: Some("ses_planned_42".into()),
+                    project: None,
+                    unsent: vec![],
+                },
+                None,
+            )
+            .unwrap();
+        app.opencode_pane_factory = None;
+
+        let saved = snapshot(&app.tabs);
+        assert_eq!(saved.len(), 1);
+        let oc = saved[0].opencode_chat.as_ref().unwrap();
+        assert_eq!(oc.session, None);
+        assert_eq!(oc.planned_session.as_deref(), Some("ses_planned_42"));
+        assert_eq!(oc.unsent, vec![Unsent { id: "msg_c1".into(), text: "cancel in flight".into() }]);
+
+        let json_text = encode(saved.clone());
+        let raw: Vec<Value> = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(raw[0]["plannedSessionID"], "ses_planned_42");
+        assert_eq!(decode(&json_text), saved);
     }
 }

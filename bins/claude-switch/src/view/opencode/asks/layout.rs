@@ -9,7 +9,7 @@ use std::rc::Rc;
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::theme::Palette;
 
-use crate::opencode_chat::types::{Ask, Field, FieldKind, FormAsk, PermissionAsk};
+use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk, PermissionAsk};
 use crate::view::look;
 use crate::view::text::TextLayout;
 
@@ -53,6 +53,36 @@ pub(super) const CHIP_SIZE: f32 = 11.5;
 
 /// Fallback text when `FormAsk::fields` is `None`.
 pub(super) const TERMINAL_ONLY_TEXT: &str = "This question can only be answered in OpenCode's terminal.";
+/// Warning shown on a permission card when its scope was truncated or had unreadable entries.
+pub(super) const INCOMPLETE_SCOPE_TEXT: &str = "The full permission scope could not be shown here. Approval is disabled; reject it or review in OpenCode's terminal.";
+
+/// Returns true for Unicode directional formatting and line/paragraph separator characters that
+/// can visually reorder or spoof a command or permission pattern.
+fn is_bidi_or_line_format(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x061C | 0x200E | 0x200F | 0x2028 | 0x2029 | 0x202A..=0x202E | 0x2066..=0x2069
+    )
+}
+
+/// Escapes control and directional formatting characters visibly so hidden escapes or bidi
+/// overrides cannot disguise permission resources or save patterns.
+pub(super) fn escape_visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_bidi_or_line_format(c) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:04X}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// A cached wrapped text block; ink is part of the key because parley bakes brush colour in.
 pub(super) fn text_layout(
@@ -120,9 +150,15 @@ pub(super) fn permission_heading(perm: &PermissionAsk) -> (String, &'static str)
     }
 }
 
-/// Scope sentence shown under "Always allow", listing every pattern verbatim.
+/// Scope lines shown under "Always allow", one visibly escaped pattern per row.
 pub(super) fn save_scope_text(save: &[String]) -> String {
-    format!("For this project: {}", save.join(", "))
+    let mut out = String::from("For this project:");
+    for pattern in save {
+        out.push('\n');
+        out.push_str("• ");
+        out.push_str(&escape_visible(pattern));
+    }
+    out
 }
 
 /// One wrapped line inside the monospace resource/command well.
@@ -146,13 +182,14 @@ pub(super) fn wrap_resources(resources: &[String], inner_w: f32, mono_char_w: f3
             continue;
         }
         for raw_line in res.split('\n') {
-            let clean = raw_line.trim_end_matches('\r');
+            let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let clean = escape_visible(stripped);
             if clean.is_empty() {
                 out.push(WellLine { text: String::new(), item_start: first_of_item });
                 first_of_item = false;
                 continue;
             }
-            wrap_mono_line(clean, max_cols, &mut first_of_item, &mut out);
+            wrap_mono_line(&clean, max_cols, &mut first_of_item, &mut out);
         }
     }
     out
@@ -308,10 +345,10 @@ pub(super) fn action_buttons_height(primary: &str, secondary: &str, inner_w: f32
 /// Status line text (warning or muted) if anything should be shown in the card's footer.
 pub(super) fn status_line(
     pending: Option<&PendingReply>,
-    ask_id: &str,
+    ask_key: &AskKey,
     notice: Option<(&str, bool)>,
 ) -> Option<(String, bool)> {
-    if pending.is_some_and(|p| p.id == ask_id) {
+    if pending.is_some_and(|p| &p.key == ask_key) {
         return Some(("Sending…".into(), false));
     }
     notice.map(|(text, warn)| (text.to_owned(), warn))
@@ -344,6 +381,9 @@ pub(super) fn measure_card_height(
             if !perm.resources.is_empty() {
                 let well = measure_well(perm, inner_w, expanded, p);
                 h += well.total_h + WELL_GAP;
+            }
+            if perm.incomplete {
+                h += text_height(INCOMPLETE_SCOPE_TEXT, scale, inner_w, NOTE_SIZE, false) + 8.0;
             }
             h += text_height("Do you want to allow this?", scale, inner_w, CHOICE_SIZE, true) + 8.0;
             let choices = permission_choice_rows(perm, inner_w, scale);

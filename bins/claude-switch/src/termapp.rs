@@ -333,7 +333,8 @@ impl AppState {
             return;
         }
         self.clear_session_text_focus();
-        self.opencode_ime_leave(before);
+        let at = Instant::now();
+        self.opencode_ime_leave(before, at);
         if let Some(tab) = before.and_then(|id| self.tabs.get_mut(id)) {
             tab.focused_term_mut().stop_pointer();
             if let Some(pane) = &mut tab.pane {
@@ -343,7 +344,6 @@ impl AppState {
                 chat.press_lost();
             }
         }
-        let at = Instant::now();
         // A hidden OpenCode chat suppresses paint timers while away; catch up overdue ones when shown.
         if let Some(tab) = now.and_then(|id| self.tabs.get_mut(id))
             && let Some(chat) = &mut tab.opencode_chat
@@ -457,7 +457,7 @@ impl AppState {
         self.delete_after_dropped(id);
         let before = self.tabs.active;
         if before == Some(id) {
-            self.opencode_ime_leave(Some(id));
+            self.opencode_ime_leave(Some(id), Instant::now());
             self.tabs.close(id);
             let now = self.tabs.active;
             if let Some(tab) = now.and_then(|n| self.tabs.get_mut(n)) {

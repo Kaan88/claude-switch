@@ -85,6 +85,9 @@ fn drain_pane_until(pane: &mut OpenCodePane, timeout: Duration, mut pred: impl F
 }
 
 fn wire_standard_routes(server: &FakeServer, messages_json: Arc<Mutex<Vec<Value>>>) {
+    let sessions: Arc<Mutex<std::collections::HashSet<String>>> =
+        Arc::new(Mutex::new(["ses_1", "ses_saved"].into_iter().map(str::to_owned).collect()));
+    let sessions_post = Arc::clone(&sessions);
     server.on("GET", "/api/agent", |_| ResponseAction::Json {
         status: 200,
         body: json!({"data": [{"id": "build", "name": "Build", "mode": "primary", "hidden": false}]}),
@@ -93,9 +96,10 @@ fn wire_standard_routes(server: &FakeServer, messages_json: Arc<Mutex<Vec<Value>
         status: 200,
         body: json!({"data": [{"id": "stub-1", "providerID": "stub", "name": "Stub 1", "enabled": true, "variants": []}]}),
     });
-    server.on("POST", "/api/session", |req| {
+    server.on("POST", "/api/session", move |req| {
         let body = req.json().unwrap_or_default();
         let id = body["id"].as_str().unwrap_or("ses_created").to_owned();
+        sessions_post.lock().unwrap().insert(id.clone());
         ResponseAction::Json {
             status: 200,
             body: json!({"data": {"id": id, "projectID": "proj_1", "title": "Native Chat"}}),
@@ -117,6 +121,12 @@ fn wire_standard_routes(server: &FakeServer, messages_json: Arc<Mutex<Vec<Value>
             return ResponseAction::Json { status: 200, body: json!({"data": []}) };
         }
         let sid = req.path.trim_start_matches("/api/session/").split('/').next().unwrap_or("ses_1");
+        if !sessions.lock().unwrap().contains(sid) {
+            return ResponseAction::Json {
+                status: 404,
+                body: json!({"_tag": "SessionNotFoundError", "message": "not found"}),
+            };
+        }
         ResponseAction::Json {
             status: 200,
             body: json!({"data": {"id": sid, "projectID": "proj_1", "title": "Native Chat"}}),
@@ -156,9 +166,9 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     let mut st = demo();
     let hub_for_tab = Arc::clone(&hub);
     st.opencode_pane_factory = Some(Box::new(move |attach, draft, wake| {
-        let folder = attach.folder.clone();
+        let pane_attach = attach.clone();
         let port = hub_for_tab.open(attach.clone(), Box::new(Chat::new(attach)), move || wake());
-        Box::new(OpenCodePane::new(port, folder, draft.unwrap_or_default()))
+        Box::new(OpenCodePane::with_attach(port, pane_attach, draft.unwrap_or_default()))
     }));
     let tab_id = st.open_opencode_chat_tab(Attach { folder: folder.clone(), ..Default::default() }, None).unwrap();
     assert!(server.wait_for_sse_connections(1, Duration::from_secs(5)));
@@ -169,13 +179,15 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     }));
     drain_tab_until(&mut st, tab_id, Duration::from_secs(5), |_| true);
 
-    // Send first message through the AppState tab's pane.
+    // Send first message through the AppState tab's pane (including checkpoint-before-dispatch).
     let now = Instant::now();
-    {
+    let out = {
         let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
         let _ = pane.text(now, "Hello OpenCode");
-        let _ = pane.key(now, &key(KeyName::Enter));
-    }
+        pane.key(now, &key(KeyName::Enter))
+    };
+    assert!(out.checkpoint_send, "first send stages id+planned_session for checkpoint before dispatch");
+    st.finish_opencode_input(tab_id, now, out);
 
     // Session created and prompt sent!
     assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {

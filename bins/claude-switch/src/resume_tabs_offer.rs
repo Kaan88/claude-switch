@@ -58,9 +58,10 @@ impl Restore {
 /// What makes two rows the same tab.
 pub(super) fn key(row: &Entry) -> String {
     if let Some(oc) = &row.opencode_chat {
-        match &oc.session {
-            Some(sid) => format!("opencode-chat\nsession\n{sid}"),
-            None => {
+        match (&oc.session, &oc.planned_session) {
+            (Some(sid), _) => format!("opencode-chat\nsession\n{sid}"),
+            (None, Some(psid)) => format!("opencode-chat\nplanned\n{psid}"),
+            (None, None) => {
                 let draft = oc.draft.as_deref().unwrap_or("");
                 let unsent: Vec<(&str, &str)> = oc.unsent.iter().map(|u| (u.id.as_str(), u.text.as_str())).collect();
                 format!("opencode-chat\nblank\n{}\n{draft}\n{unsent:?}", folder_key(&row.cwd))

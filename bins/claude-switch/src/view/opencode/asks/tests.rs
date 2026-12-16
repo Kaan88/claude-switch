@@ -330,7 +330,7 @@ fn form_validates_required_fields_and_emits_typed_answers() {
     let send = hit_rect(&asks, Hit::SendAnswer);
     assert_eq!(click(&mut asks, send, t1), Some(AskEvent::Redraw));
     assert!(asks.pending.is_none());
-    let draft = asks.drafts.get("f1").unwrap();
+    let draft = asks.drafts.get(&("ses_1".into(), "f1".into())).unwrap();
     assert_eq!(draft.missing, vec![true, false, true, true]);
 
     // Pick option 1 ("Release" -> value "rel") for field 0.
@@ -468,7 +468,7 @@ fn draft_text_and_ticks_stay_when_queue_changes_behind_front_ask() {
     asks.set(&[f1.clone(), p2.clone(), p3]);
     asks.set(&[f1, p2]);
 
-    let draft = asks.drafts.get("f1").expect("draft preserved");
+    let draft = asks.drafts.get(&("ses_1".into(), "f1".into())).expect("draft preserved");
     assert!(matches!(draft.fields[0], FieldDraft::One { selected: Some(0), .. }));
     assert_eq!(draft.fields[1].text_entry().unwrap().field.text(), "keep-me");
 }
@@ -621,19 +621,20 @@ fn text_field_supports_drag_double_click_triple_click_menu_undo_ime_and_lost_pre
     paint_asks(&mut asks, area, t1);
     assert!(asks.ime_rect().is_some(), "focused text field reports IME caret rect");
 
+    let dk = ("ses_1".to_owned(), "f_txt".to_owned());
     // Undo (Ctrl+Z) undoes the last word step and Redo (Ctrl+Y) restores it.
     let ctrl = Mods { ctrl: true, ..Mods::default() };
     asks.key(&key_mods(KeyName::Char('z'), ctrl), t1);
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text(), "alpha beta ");
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.text(), "alpha beta ");
     asks.key(&key_mods(KeyName::Char('y'), ctrl), t1);
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text(), "alpha beta gamma");
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.text(), "alpha beta gamma");
 
     // Drag selection from left padding to right end.
     let t_drag = t1 + Duration::from_secs(2);
     asks.pointer_press(field_rect.x + 4.0, field_rect.cy(), Button::Left, Mods::default(), t_drag);
     asks.pointer_move(field_rect.right() - 4.0, field_rect.cy(), t_drag);
     asks.pointer_release(field_rect.right() - 4.0, field_rect.cy(), Button::Left, t_drag);
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.selected_text(), "alpha beta gamma");
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.selected_text(), "alpha beta gamma");
 
     // Double click selects a word; triple click selects all.
     let x = field_rect.x + 16.0;
@@ -643,56 +644,56 @@ fn text_field_supports_drag_double_click_triple_click_menu_undo_ime_and_lost_pre
     asks.pointer_release(x, y, Button::Left, t_dbl);
     asks.pointer_press(x, y, Button::Left, Mods::default(), t_dbl + Duration::from_millis(60));
     asks.pointer_release(x, y, Button::Left, t_dbl + Duration::from_millis(60));
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.selected_text(), "alpha");
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.selected_text(), "alpha");
     asks.pointer_press(x, y, Button::Left, Mods::default(), t_dbl + Duration::from_millis(120));
     asks.pointer_release(x, y, Button::Left, t_dbl + Duration::from_millis(120));
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.selected_text(), "alpha beta gamma");
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.selected_text(), "alpha beta gamma");
 
     // Right-click opens edit menu with Undo/Redo rows; Escape closes menu without dismissing card.
     asks.pointer_press(x, y, Button::Right, Mods::default(), t_dbl + Duration::from_millis(300));
-    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
-    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.edit_menu().is_some());
+    assert!(asks.drafts[&dk].fields[0].text_entry().unwrap().input.menu_open());
+    assert!(asks.drafts[&dk].fields[0].text_entry().unwrap().input.edit_menu().is_some());
     assert_eq!(asks.cursor_at(x, y), Some(Cursor::Default));
     let esc = asks.key(&key(KeyName::Escape), t_dbl + Duration::from_millis(320));
     assert_eq!(esc, Some(AskEvent::Redraw));
-    assert!(!asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    assert!(!asks.drafts[&dk].fields[0].text_entry().unwrap().input.menu_open());
     assert!(asks.pending.is_none(), "Escape closed edit menu, did NOT dismiss the card");
 
     // Shift+F10 opens edit menu from keyboard; Undo via menu edits text and closes menu.
     let shift = Mods { shift: true, ..Mods::default() };
     asks.key(&key_mods(KeyName::F(10), shift), t_dbl + Duration::from_millis(350));
-    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    assert!(asks.drafts[&dk].fields[0].text_entry().unwrap().input.menu_open());
     // Draw once with menu open so menu placement runs, then choose Undo (first enabled item: Down + Enter).
     paint_asks(&mut asks, area, t_dbl + Duration::from_millis(350));
     asks.key(&key(KeyName::Down), t_dbl + Duration::from_millis(360));
     asks.key(&key(KeyName::Enter), t_dbl + Duration::from_millis(370));
-    assert!(!asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text(), "alpha beta ");
+    assert!(!asks.drafts[&dk].fields[0].text_entry().unwrap().input.menu_open());
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.text(), "alpha beta ");
     // Re-open menu via Shift+F10; lost() closes it.
     asks.key(&key_mods(KeyName::F(10), shift), t_dbl + Duration::from_millis(380));
-    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    assert!(asks.drafts[&dk].fields[0].text_entry().unwrap().input.menu_open());
     assert_eq!(asks.lost(), Some(AskEvent::Redraw));
-    assert!(!asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    assert!(!asks.drafts[&dk].fields[0].text_entry().unwrap().input.menu_open());
     // Redo back to full text before lost-drag check.
     asks.key(&key_mods(KeyName::Char('y'), ctrl), t_dbl + Duration::from_millis(390));
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text(), "alpha beta gamma");
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.text(), "alpha beta gamma");
 
     // Lost press in the middle of a drag ends the drag so subsequent moves do not select.
     let t_lost = t_dbl + Duration::from_secs(2);
     asks.pointer_press(field_rect.x + 12.0, y, Button::Left, Mods::default(), t_lost);
-    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.is_dragging());
+    assert!(asks.drafts[&dk].fields[0].text_entry().unwrap().input.is_dragging());
     asks.lost();
-    assert!(!asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.is_dragging());
+    assert!(!asks.drafts[&dk].fields[0].text_entry().unwrap().input.is_dragging());
     asks.pointer_move(field_rect.right() - 4.0, y, t_lost);
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.selected_text(), "");
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.selected_text(), "");
 
     // IME preedit and commit.
     let pre = Preedit::new("nihon".into(), Some((0, 5)));
     assert_eq!(asks.preedit(pre), Some(AskEvent::Redraw));
-    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.preedit().unwrap().text, "nihon");
+    assert_eq!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.preedit().unwrap().text, "nihon");
     assert_eq!(asks.text("日本", t_lost), Some(AskEvent::Redraw));
-    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.preedit().is_none());
-    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text().contains("日本"));
+    assert!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.preedit().is_none());
+    assert!(asks.drafts[&dk].fields[0].text_entry().unwrap().field.text().contains("日本"));
 }
 
 #[test]
@@ -814,4 +815,137 @@ fn narrow_width_with_long_options_renders_cleanly_in_light_and_dark() {
             assert!(r.y >= area.y - 0.5 && r.bottom() <= area.bottom() + 0.5, "hit {r:?} outside {area:?}");
         }
     }
+}
+
+#[test]
+fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let area = Rect::new(20.0, 20.0, 620.0, 420.0);
+
+    let root_rev1 = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "ses_root".into(), id: "per_shared".into(), revision: 1 },
+        subagent: None,
+        action: "shell".into(),
+        resources: vec!["echo safe".into()],
+        save: vec!["echo *".into()],
+        message: None,
+        incomplete: false,
+    });
+    let root_rev2 = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "ses_root".into(), id: "per_shared".into(), revision: 2 },
+        subagent: None,
+        action: "shell".into(),
+        resources: vec!["rm -rf /tmp/changed".into()],
+        save: vec!["rm *".into()],
+        message: None,
+        incomplete: false,
+    });
+    let child_same_id = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "ses_child".into(), id: "per_shared".into(), revision: 1 },
+        subagent: Some("worker".into()),
+        action: "shell".into(),
+        resources: vec!["git push --force".into()],
+        save: vec![],
+        message: None,
+        incomplete: false,
+    });
+
+    // 1. Revision bump on the same (session, id) while AllowOnce is pressed cancels the press.
+    let mut asks = Asks::default();
+    asks.set(&[root_rev1.clone(), child_same_id.clone()]);
+    paint_asks(&mut asks, area, t0);
+    let allow_r = hit_rect(&asks, Hit::AllowOnce);
+    asks.pointer_press(allow_r.cx(), allow_r.cy(), Button::Left, Mods::default(), t1);
+    asks.set(&[root_rev2.clone(), child_same_id.clone()]);
+    let rel = asks.pointer_release(allow_r.cx(), allow_r.cy(), Button::Left, t1);
+    assert!(!matches!(rel, Some(AskEvent::Command(_))), "revision change under held press must not approve");
+
+    // 2. Root ask settles under held press, revealing a child ask with the same bare id: release must NOT answer child.
+    let t2 = t1 + Duration::from_secs(1);
+    let t3 = t2 + ARM_DELAY + Duration::from_millis(50);
+    paint_asks(&mut asks, area, t2);
+    let allow_r2 = hit_rect(&asks, Hit::AllowOnce);
+    asks.pointer_press(allow_r2.cx(), allow_r2.cy(), Button::Left, Mods::default(), t3);
+    asks.set(std::slice::from_ref(&child_same_id));
+    let rel2 = asks.pointer_release(allow_r2.cx(), allow_r2.cy(), Button::Left, t3);
+    assert!(!matches!(rel2, Some(AskEvent::Command(_))), "session change under held press must not approve child");
+
+    // 3. After repaint and cooldown on the child card, clicking AllowOnce dispatches the exact child AskKey.
+    let t4 = t3 + Duration::from_secs(1);
+    let t5 = t4 + ARM_DELAY + Duration::from_millis(50);
+    paint_asks(&mut asks, area, t4);
+    let allow_child = hit_rect(&asks, Hit::AllowOnce);
+    assert_eq!(
+        click(&mut asks, allow_child, t5),
+        Some(AskEvent::Command(Command::Permission {
+            key: AskKey { session: "ses_child".into(), id: "per_shared".into(), revision: 1 },
+            decision: Decision::Once,
+            message: None,
+        }))
+    );
+}
+
+#[test]
+fn incomplete_permission_disables_approvals_escapes_control_and_bidi_and_lists_save_one_per_row() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let area = Rect::new(20.0, 20.0, 620.0, 460.0);
+
+    // Control chars (ESC, bare CR, tab) and bidi override (RLO U+202E, LRI U+2066) in resources & save patterns.
+    let spoofed_cmd = "echo ok\r\x1b[31mrm -rf /\u{202E}txt.exe\u{2066}";
+    let pat1 = "bash, \u{202E}safe\t*";
+    let pat2 = "read\x1b[0m *";
+
+    // 1. Save patterns are listed one per row (never comma-joined) and visibly escaped.
+    let scope_text = layout::save_scope_text(&[pat1.into(), pat2.into()]);
+    let lines: Vec<&str> = scope_text.lines().collect();
+    assert_eq!(lines.len(), 3, "heading + one line per pattern: {scope_text:?}");
+    assert_eq!(lines[0], "For this project:");
+    assert!(lines[1].contains("\\u{202E}") && lines[1].contains("\\t"), "bidi & tab escaped: {}", lines[1]);
+    assert!(lines[2].contains("\\u{001B}"), "ESC escaped: {}", lines[2]);
+
+    // 2. Resource well visibly escapes control and bidi formatting characters.
+    let wrapped = layout::wrap_resources(&[spoofed_cmd.into()], 600.0, 7.5);
+    let joined: String = wrapped.iter().map(|l| l.text.as_str()).collect();
+    assert!(joined.contains("\\r"), "bare CR visibly escaped: {joined}");
+    assert!(joined.contains("\\u{001B}"), "ESC visibly escaped: {joined}");
+    assert!(joined.contains("\\u{202E}"), "RLO bidi override visibly escaped: {joined}");
+    assert!(joined.contains("\\u{2066}"), "LRI bidi isolate visibly escaped: {joined}");
+    assert!(!joined.contains('\u{202E}') && !joined.contains('\x1b'));
+
+    // 3. When `incomplete == true`, AllowOnce and AlwaysAllow are disabled (no hit rect, not focusable,
+    // and refused if triggered), while Reject remains enabled.
+    let incomplete = Ask::Permission(PermissionAsk {
+        key: AskKey { session: "ses_1".into(), id: "per_inc".into(), revision: 1 },
+        subagent: None,
+        action: "shell".into(),
+        resources: vec![spoofed_cmd.into()],
+        save: vec![pat1.into(), pat2.into()],
+        message: None,
+        incomplete: true,
+    });
+    let mut asks = Asks::default();
+    asks.set(&[incomplete]);
+    paint_asks(&mut asks, area, t0);
+
+    assert!(!asks.painted.hits.iter().any(|(_, h)| *h == Hit::AllowOnce), "AllowOnce disabled on incomplete ask");
+    assert!(!asks.painted.hits.iter().any(|(_, h)| *h == Hit::AlwaysAllow), "AlwaysAllow disabled on incomplete ask");
+    assert!(asks.painted.hits.iter().any(|(_, h)| *h == Hit::Reject), "Reject stays enabled");
+
+    let stops = asks.focus_stops();
+    assert!(!stops.contains(&FocusTarget::AllowOnce));
+    assert!(!stops.contains(&FocusTarget::AlwaysAllow));
+    assert!(stops.contains(&FocusTarget::Reject));
+
+    // Reject still emits Decision::Reject with the full AskKey.
+    let reject_r = hit_rect(&asks, Hit::Reject);
+    assert_eq!(
+        click(&mut asks, reject_r, t1),
+        Some(AskEvent::Command(Command::Permission {
+            key: AskKey { session: "ses_1".into(), id: "per_inc".into(), revision: 1 },
+            decision: Decision::Reject,
+            message: None,
+        }))
+    );
 }

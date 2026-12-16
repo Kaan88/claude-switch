@@ -53,7 +53,7 @@ use mdshared_ui::theme::Palette;
 use serde_json::Value;
 
 use crate::fieldmouse::with_gfx;
-use crate::opencode_chat::types::{Ask, Command, Decision, Field, FieldKind, FormAsk};
+use crate::opencode_chat::types::{Ask, AskKey, Command, Decision, Field, FieldKind, FormAsk};
 
 /// How long a newly appeared or moved card ignores clicks and keys, matching Claude's cards.
 const ARM_DELAY: Duration = Duration::from_millis(500);
@@ -200,14 +200,21 @@ impl FormDraft {
     }
 }
 
+pub(super) type AskDraftKey = (String, String);
+
+pub(super) fn draft_key(ask: &Ask) -> AskDraftKey {
+    (ask.session().to_owned(), ask.id().to_owned())
+}
+
 pub(super) struct PendingReply {
-    pub(super) id: String,
+    pub(super) key: AskKey,
     pub(super) until: Instant,
 }
 
 #[derive(Default)]
 pub(super) struct PaintedLayout {
     pub(super) area: Rect,
+    pub(super) key: Option<AskKey>,
     pub(super) body_rect: Rect,
     pub(super) well_rect: Option<Rect>,
     pub(super) card_over: f32,
@@ -220,8 +227,8 @@ pub(super) struct PaintedLayout {
 #[derive(Default)]
 pub struct Asks {
     pub(super) asks: Vec<Ask>,
-    pub(super) drafts: HashMap<String, FormDraft>,
-    pub(super) reject_fields: HashMap<String, TextEntry>,
+    pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
+    pub(super) reject_fields: HashMap<AskDraftKey, TextEntry>,
     card_gen: u64,
     painted_gen: Option<u64>,
     last_area: Option<Rect>,
@@ -229,7 +236,7 @@ pub struct Asks {
     pub(super) pending: Option<PendingReply>,
     pub(super) focus: Option<FocusTarget>,
     pub(super) hover: Option<Hit>,
-    pressed: Option<(u64, Hit)>,
+    pressed: Option<(u64, AskKey, Hit)>,
     pub(super) card_scroll: f32,
     pub(super) well_scroll: f32,
     pub(super) well_expanded: bool,
@@ -241,55 +248,76 @@ pub struct Asks {
 
 impl Asks {
     /// Updates the queue of pending asks (oldest first). Preserves typed text and ticks
-    /// for requests that remain in the list; resets input state when the front ask changes.
+    /// for requests that remain in the list; cancels held presses and re-arms whenever the
+    /// front request's full [`AskKey`] (session, id, or revision) changes.
     pub fn set(&mut self, asks: &[Ask]) {
-        let prev_front = self.asks.first().map(|a| a.id().to_owned());
-        let next_front = asks.first().map(|a| a.id().to_owned());
+        let prev_front_key = self.asks.first().map(|a| a.key().clone());
+        let next_front_key = asks.first().map(|a| a.key().clone());
+        let prev_front_dkey = self.asks.first().map(draft_key);
+        let next_front_dkey = asks.first().map(draft_key);
 
         self.asks = asks.to_vec();
 
-        // Keep drafts and reject-reason fields for requests still in the list; drop gone ones.
-        self.drafts.retain(|id, _| self.asks.iter().any(|a| a.id() == id));
-        self.reject_fields.retain(|id, _| self.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.id == *id)));
+        // Keep drafts and reject-reason fields keyed by (session, id) so root and subagent asks never collide.
+        self.drafts.retain(|dk, _| self.asks.iter().any(|a| a.session() == dk.0 && a.id() == dk.1));
+        self.reject_fields.retain(|dk, _| {
+            self.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.session == dk.0 && p.key.id == dk.1))
+        });
         for ask in &self.asks {
             match ask {
                 Ask::Form(FormAsk { key, fields: Some(fields), .. }) => {
                     self.drafts
-                        .entry(key.id.clone())
+                        .entry((key.session.clone(), key.id.clone()))
                         .and_modify(|d| d.sync(fields))
                         .or_insert_with(|| FormDraft::for_fields(fields));
                 }
                 Ask::Permission(perm) => {
-                    self.reject_fields.entry(perm.key.id.clone()).or_insert_with(TextEntry::new);
+                    self.reject_fields
+                        .entry((perm.key.session.clone(), perm.key.id.clone()))
+                        .or_insert_with(TextEntry::new);
                 }
                 Ask::Form(_) => {}
             }
         }
 
-        // Clear pending lock as soon as the answered request leaves the list.
+        // Clear pending lock as soon as the answered request (at that exact key/revision) leaves the list.
         if let Some(pending) = &self.pending
-            && !self.asks.iter().any(|a| a.id() == pending.id)
+            && !self.asks.iter().any(|a| a.key() == &pending.key)
         {
             self.pending = None;
         }
 
-        if prev_front != next_front {
+        if prev_front_key != next_front_key {
             self.card_gen = self.card_gen.wrapping_add(1);
             self.cancel_all_fields();
             self.clear_all_preedits();
             self.pressed = None;
-            self.hover = None;
-            self.focus = None;
-            self.notice = None;
-            self.card_scroll = 0.0;
-            self.well_scroll = 0.0;
-            self.well_expanded = false;
+            self.painted.key = None;
             self.armed_at = None;
-            self.last_area = None;
+            if prev_front_dkey != next_front_dkey {
+                self.hover = None;
+                self.focus = None;
+                self.notice = None;
+                self.card_scroll = 0.0;
+                self.well_scroll = 0.0;
+                self.well_expanded = false;
+                self.last_area = None;
+            } else if matches!(self.asks.first(), Some(Ask::Permission(p)) if p.incomplete)
+                && matches!(self.focus, Some(FocusTarget::AllowOnce | FocusTarget::AlwaysAllow))
+            {
+                self.focus = None;
+            }
             if self.asks.is_empty() {
                 self.painted = PaintedLayout::default();
             }
         }
+    }
+
+    /// Called when the port rejected an ask command (queue full or shut down) so the card unlocks
+    /// and tells the user instead of staying stuck in "Sending…".
+    pub fn send_failed(&mut self) {
+        self.pending = None;
+        self.notice = Some(("Could not send reply right now — try again.".into(), true));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -340,9 +368,12 @@ impl Asks {
         let Some(front) = self.asks.first() else {
             return 0.0;
         };
-        let status =
-            layout::status_line(self.pending.as_ref(), front.id(), self.notice.as_ref().map(|(s, w)| (s.as_str(), *w)));
-        let draft = self.drafts.get(front.id());
+        let status = layout::status_line(
+            self.pending.as_ref(),
+            front.key(),
+            self.notice.as_ref().map(|(s, w)| (s.as_str(), *w)),
+        );
+        let draft = self.drafts.get(&draft_key(front));
         let (_, capped) = layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
         capped
     }
@@ -491,21 +522,28 @@ impl Asks {
             return closed.then_some(AskEvent::Redraw);
         }
 
-        // Inside the card: check unseen / cooldown guard.
-        if self.painted_gen != Some(self.card_gen) || self.is_cooling(now) {
+        // Inside the card: check unseen / key-revision mismatch / cooldown guard.
+        let painted_key = self.painted.key.clone();
+        if self.painted_gen != Some(self.card_gen) || painted_key.as_ref() != self.front_key() || self.is_cooling(now) {
             self.pressed = None;
             if button == Button::Left && self.hit_at(x, y).is_some() {
                 self.notice = Some(("Just appeared — wait a moment.".into(), false));
             }
             return Some(AskEvent::Redraw);
         }
+        let Some(painted_key) = painted_key else {
+            return Some(AskEvent::Redraw);
+        };
 
         let hit = self.hit_at(x, y);
 
         // While waiting for a reply, only the read-only resource expand toggle remains active.
         if self.is_pending(now) {
-            self.pressed = (button == Button::Left && hit == Some(Hit::ToggleExpand))
-                .then_some((self.card_gen, Hit::ToggleExpand));
+            self.pressed = (button == Button::Left && hit == Some(Hit::ToggleExpand)).then_some((
+                self.card_gen,
+                painted_key,
+                Hit::ToggleExpand,
+            ));
             return Some(AskEvent::Redraw);
         }
 
@@ -516,7 +554,7 @@ impl Asks {
         }
 
         if button == Button::Left {
-            self.pressed = hit.map(|h| (self.card_gen, h));
+            self.pressed = hit.map(|h| (self.card_gen, painted_key, h));
             if self.focused_field_slot().is_some() {
                 self.clear_all_preedits();
                 self.focus = None;
@@ -546,12 +584,17 @@ impl Asks {
             return timer_changed.then_some(AskEvent::Redraw);
         }
 
-        let Some((press_gen, target)) = self.pressed.take() else {
+        let Some((press_gen, press_key, target)) = self.pressed.take() else {
             return timer_changed.then_some(AskEvent::Redraw);
         };
 
-        // Ignore releases from another card, before paint, or outside the pressed target.
-        if press_gen != self.card_gen || self.painted_gen != Some(self.card_gen) || self.is_cooling(now) {
+        // Ignore releases from another card, revision, before paint, or outside the pressed target.
+        if press_gen != self.card_gen
+            || self.painted_gen != Some(self.card_gen)
+            || self.painted.key.as_ref() != Some(&press_key)
+            || self.front_key() != Some(&press_key)
+            || self.is_cooling(now)
+        {
             return Some(AskEvent::Redraw);
         }
         if self.is_pending(now) && target != Hit::ToggleExpand {
@@ -561,7 +604,7 @@ impl Asks {
             return Some(AskEvent::Redraw);
         }
 
-        self.activate_hit(target, now)
+        self.activate_hit(press_key, target, now)
     }
 
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Option<AskEvent> {
@@ -622,14 +665,18 @@ impl Asks {
             return Some(AskEvent::Redraw);
         }
 
-        // Unseen card or cooldown: block actions and typing until armed.
-        if self.painted_gen != Some(self.card_gen) || self.is_cooling(now) {
+        // Unseen card, stale revision, or cooldown: block actions and typing until armed.
+        if self.painted_gen != Some(self.card_gen)
+            || self.painted.key.as_ref() != self.front_key()
+            || self.is_cooling(now)
+        {
             if matches!(k.name, Some(KeyName::Enter | KeyName::Space | KeyName::Escape)) && !k.repeat {
                 self.notice = Some(("Just appeared — wait a moment.".into(), false));
                 return Some(AskEvent::Redraw);
             }
             return None;
         }
+        let painted_key = self.painted.key.clone()?;
 
         // Pending reply: disable all action keys.
         if self.is_pending(now) {
@@ -674,7 +721,7 @@ impl Asks {
                 if k.repeat {
                     return Some(AskEvent::Redraw);
                 }
-                self.activate_hit(Hit::Close, now)
+                self.activate_hit(painted_key, Hit::Close, now)
             }
             KeyName::Tab if !k.mods.ctrl && !k.mods.alt => {
                 self.step_focus(!k.mods.shift, true);
@@ -716,12 +763,12 @@ impl Asks {
                     return Some(AskEvent::Redraw);
                 }
                 let focus = self.focus?;
-                self.activate_focus(focus, now)
+                self.activate_focus(painted_key, focus, now)
             }
             KeyName::Enter if k.mods.ctrl && !k.mods.alt && !k.repeat => {
                 // Ctrl+Enter submits a form (never approves a permission).
                 if matches!(self.asks.first(), Some(Ask::Form(FormAsk { fields: Some(_), .. }))) {
-                    self.activate_hit(Hit::SendAnswer, now)
+                    self.activate_hit(painted_key, Hit::SendAnswer, now)
                 } else {
                     None
                 }
@@ -731,13 +778,12 @@ impl Asks {
                     return Some(AskEvent::Redraw);
                 }
                 match self.asks.first()? {
-                    Ask::Permission(perm) => {
+                    Ask::Permission(_) => {
                         // Enter never approves a permission unless the user explicitly focused a button.
                         if self.focus == Some(FocusTarget::RejectField) {
-                            let key = perm.key.clone();
-                            self.submit_reject_reason(key, now)
+                            self.submit_reject_reason(painted_key, now)
                         } else if let Some(focus) = self.focus {
-                            self.activate_focus(focus, now)
+                            self.activate_focus(painted_key, focus, now)
                         } else {
                             self.notice = Some(("Use Tab or arrow keys to choose an action.".into(), false));
                             Some(AskEvent::Redraw)
@@ -747,13 +793,13 @@ impl Asks {
                         Some(FocusTarget::FieldText(_)) => {
                             let single = form.fields.as_ref().is_some_and(|f| f.len() == 1);
                             if single {
-                                self.activate_hit(Hit::SendAnswer, now)
+                                self.activate_hit(painted_key, Hit::SendAnswer, now)
                             } else {
                                 self.step_focus(true, false);
                                 Some(AskEvent::Redraw)
                             }
                         }
-                        Some(focus) => self.activate_focus(focus, now),
+                        Some(focus) => self.activate_focus(painted_key, focus, now),
                         None => None,
                     },
                 }
@@ -771,7 +817,11 @@ impl Asks {
         if self.open_menu_field().is_some() {
             return Some(AskEvent::Redraw);
         }
-        if self.painted_gen != Some(self.card_gen) || self.is_cooling(now) || self.is_pending(now) {
+        if self.painted_gen != Some(self.card_gen)
+            || self.painted.key.as_ref() != self.front_key()
+            || self.is_cooling(now)
+            || self.is_pending(now)
+        {
             return None;
         }
         let slot = self.focused_field_slot()?;
@@ -820,33 +870,37 @@ impl Asks {
         Instant::now()
     }
 
-    fn front_id(&self) -> Option<&str> {
-        self.asks.first().map(Ask::id)
+    fn front_key(&self) -> Option<&AskKey> {
+        self.asks.first().map(Ask::key)
+    }
+
+    fn front_draft_key(&self) -> Option<AskDraftKey> {
+        self.asks.first().map(draft_key)
     }
 
     fn front_draft(&self) -> Option<&FormDraft> {
-        let id = self.front_id()?;
-        self.drafts.get(id)
+        let dk = self.front_draft_key()?;
+        self.drafts.get(&dk)
     }
 
     fn front_draft_mut(&mut self) -> Option<&mut FormDraft> {
-        let id = self.front_id()?.to_owned();
-        self.drafts.get_mut(&id)
+        let dk = self.front_draft_key()?;
+        self.drafts.get_mut(&dk)
     }
 
     fn front_reject_entry(&self) -> Option<&TextEntry> {
         match self.asks.first()? {
-            Ask::Permission(perm) => self.reject_fields.get(&perm.key.id),
+            Ask::Permission(perm) => self.reject_fields.get(&(perm.key.session.clone(), perm.key.id.clone())),
             Ask::Form(_) => None,
         }
     }
 
     fn front_reject_entry_mut(&mut self) -> Option<&mut TextEntry> {
-        let id = match self.asks.first()? {
-            Ask::Permission(perm) => perm.key.id.clone(),
+        let dk = match self.asks.first()? {
+            Ask::Permission(perm) => (perm.key.session.clone(), perm.key.id.clone()),
             Ask::Form(_) => return None,
         };
-        self.reject_fields.get_mut(&id)
+        self.reject_fields.get_mut(&dk)
     }
 
     fn focused_field_slot(&self) -> Option<FieldSlot> {
@@ -890,12 +944,12 @@ impl Asks {
     }
 
     fn is_pending(&self, now: Instant) -> bool {
-        let Some(id) = self.front_id() else { return false };
-        self.pending.as_ref().is_some_and(|p| p.id == id && now < p.until)
+        let Some(key) = self.front_key() else { return false };
+        self.pending.as_ref().is_some_and(|p| &p.key == key && now < p.until)
     }
 
-    pub(super) fn is_disabled_for_paint(&self, ask_id: &str) -> bool {
-        self.pending.as_ref().is_some_and(|p| p.id == ask_id)
+    pub(super) fn is_disabled_for_paint(&self, ask_key: &AskKey) -> bool {
+        self.pending.as_ref().is_some_and(|p| &p.key == ask_key)
     }
 
     fn expire_timers(&mut self, now: Instant) -> bool {
@@ -1042,9 +1096,11 @@ impl Asks {
                 if self.painted.hits.iter().any(|(_, h)| *h == Hit::ToggleExpand) {
                     stops.push(FocusTarget::ToggleExpand);
                 }
-                stops.push(FocusTarget::AllowOnce);
-                if !perm.save.is_empty() {
-                    stops.push(FocusTarget::AlwaysAllow);
+                if !perm.incomplete {
+                    stops.push(FocusTarget::AllowOnce);
+                    if !perm.save.is_empty() {
+                        stops.push(FocusTarget::AlwaysAllow);
+                    }
                 }
                 stops.push(FocusTarget::Reject);
                 stops.push(FocusTarget::RejectField);
@@ -1120,7 +1176,7 @@ impl Asks {
         }
     }
 
-    fn activate_focus(&mut self, target: FocusTarget, now: Instant) -> Option<AskEvent> {
+    fn activate_focus(&mut self, key: AskKey, target: FocusTarget, now: Instant) -> Option<AskEvent> {
         let hit = match target {
             FocusTarget::ToggleExpand => Hit::ToggleExpand,
             FocusTarget::AllowOnce => Hit::AllowOnce,
@@ -1134,11 +1190,14 @@ impl Asks {
             FocusTarget::SendAnswer => Hit::SendAnswer,
             FocusTarget::OpenTerminal => Hit::OpenTerminal,
         };
-        self.activate_hit(hit, now)
+        self.activate_hit(key, hit, now)
     }
 
-    fn activate_hit(&mut self, hit: Hit, now: Instant) -> Option<AskEvent> {
+    fn activate_hit(&mut self, key: AskKey, hit: Hit, now: Instant) -> Option<AskEvent> {
         let front = self.asks.first()?.clone();
+        if front.key() != &key {
+            return Some(AskEvent::Redraw);
+        }
         match (front, hit) {
             (_, Hit::ToggleExpand) => {
                 self.well_expanded = !self.well_expanded;
@@ -1148,23 +1207,25 @@ impl Asks {
                 self.focus = Some(FocusTarget::ToggleExpand);
                 Some(AskEvent::Redraw)
             }
-            (Ask::Permission(perm), Hit::AllowOnce) => self.send_permission(perm.key, Decision::Once, None, now),
+            (Ask::Permission(perm), Hit::AllowOnce | Hit::AlwaysAllow) if perm.incomplete => {
+                self.notice = Some(("Approval is disabled because the full scope could not be shown.".into(), true));
+                Some(AskEvent::Redraw)
+            }
+            (Ask::Permission(_), Hit::AllowOnce) => self.send_permission(key, Decision::Once, None, now),
             (Ask::Permission(perm), Hit::AlwaysAllow) if !perm.save.is_empty() => {
-                self.send_permission(perm.key, Decision::Always, None, now)
+                self.send_permission(key, Decision::Always, None, now)
             }
-            (Ask::Permission(perm), Hit::Reject | Hit::Close) => {
-                self.send_permission(perm.key, Decision::Reject, None, now)
-            }
-            (Ask::Permission(perm), Hit::RejectSend) => self.submit_reject_reason(perm.key, now),
+            (Ask::Permission(_), Hit::Reject | Hit::Close) => self.send_permission(key, Decision::Reject, None, now),
+            (Ask::Permission(_), Hit::RejectSend) => self.submit_reject_reason(key, now),
             (Ask::Form(_), Hit::OpenTerminal) => Some(AskEvent::Terminal),
-            (Ask::Form(form), Hit::Dismiss | Hit::Close) => {
-                self.mark_pending(form.key.id.clone(), now);
-                Some(AskEvent::Command(Command::FormCancel { key: form.key }))
+            (Ask::Form(_), Hit::Dismiss | Hit::Close) => {
+                self.mark_pending(key.clone(), now);
+                Some(AskEvent::Command(Command::FormCancel { key }))
             }
             (Ask::Form(form), Hit::FieldOption(fi, oi)) => {
                 let fields = form.fields.as_deref()?;
                 let required = fields.get(fi).is_some_and(|f| f.required);
-                let draft = self.drafts.get_mut(&form.key.id)?;
+                let draft = self.drafts.get_mut(&(key.session.clone(), key.id.clone()))?;
                 if let Some(m) = draft.missing.get_mut(fi) {
                     *m = false;
                 }
@@ -1190,7 +1251,7 @@ impl Asks {
             (Ask::Form(form), Hit::FieldYesNo(fi, yes)) => {
                 let fields = form.fields.as_deref()?;
                 let required = fields.get(fi).is_some_and(|f| f.required);
-                let draft = self.drafts.get_mut(&form.key.id)?;
+                let draft = self.drafts.get_mut(&(key.session.clone(), key.id.clone()))?;
                 if let Some(m) = draft.missing.get_mut(fi) {
                     *m = false;
                 }
@@ -1205,45 +1266,52 @@ impl Asks {
                 self.notice = None;
                 Some(AskEvent::Redraw)
             }
-            (Ask::Form(form), Hit::SendAnswer) => self.submit_form(&form, now),
+            (Ask::Form(form), Hit::SendAnswer) => self.submit_form(&form, key, now),
             _ => None,
         }
     }
 
     fn send_permission(
         &mut self,
-        key: crate::opencode_chat::types::AskKey,
+        key: AskKey,
         decision: Decision,
         message: Option<String>,
         now: Instant,
     ) -> Option<AskEvent> {
-        self.mark_pending(key.id.clone(), now);
+        self.mark_pending(key.clone(), now);
         Some(AskEvent::Command(Command::Permission { key, decision, message }))
     }
 
-    fn submit_reject_reason(&mut self, key: crate::opencode_chat::types::AskKey, now: Instant) -> Option<AskEvent> {
-        let trimmed = self.reject_fields.get(&key.id).map(|e| e.field.text().trim().to_owned()).unwrap_or_default();
+    fn submit_reject_reason(&mut self, key: AskKey, now: Instant) -> Option<AskEvent> {
+        let trimmed = self
+            .reject_fields
+            .get(&(key.session.clone(), key.id.clone()))
+            .map(|e| e.field.text().trim().to_owned())
+            .unwrap_or_default();
         if trimmed.is_empty() {
             return None;
         }
         self.send_permission(key, Decision::Reject, Some(trimmed), now)
     }
 
-    fn mark_pending(&mut self, id: String, now: Instant) {
+    fn mark_pending(&mut self, key: AskKey, now: Instant) {
         self.cancel_all_fields();
         self.clear_all_preedits();
         self.pressed = None;
         self.notice = None;
-        self.pending = Some(PendingReply { id, until: now + PENDING_TIMEOUT });
+        self.pending = Some(PendingReply { key, until: now + PENDING_TIMEOUT });
     }
 
-    fn submit_form(&mut self, form: &FormAsk, now: Instant) -> Option<AskEvent> {
+    fn submit_form(&mut self, form: &FormAsk, key: AskKey, now: Instant) -> Option<AskEvent> {
         let fields = form.fields.as_deref()?;
         let mut answer = serde_json::Map::new();
         let mut first_missing: Option<usize> = None;
 
         {
-            let draft = self.drafts.entry(form.key.id.clone()).or_insert_with(|| FormDraft::for_fields(fields));
+            let draft = self
+                .drafts
+                .entry((key.session.clone(), key.id.clone()))
+                .or_insert_with(|| FormDraft::for_fields(fields));
             draft.sync(fields);
             for (fi, (field, fdraft)) in fields.iter().zip(&draft.fields).enumerate() {
                 let value = extract_field_value(field, fdraft);
@@ -1272,8 +1340,8 @@ impl Asks {
             return Some(AskEvent::Redraw);
         }
 
-        self.mark_pending(form.key.id.clone(), now);
-        Some(AskEvent::Command(Command::FormReply { key: form.key.clone(), answer }))
+        self.mark_pending(key.clone(), now);
+        Some(AskEvent::Command(Command::FormReply { key, answer }))
     }
 }
 

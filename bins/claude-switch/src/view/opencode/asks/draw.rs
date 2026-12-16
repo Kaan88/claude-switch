@@ -15,10 +15,11 @@ use crate::view::look;
 
 use super::layout::{
     self, ASK_SIZE, BODY_SIZE, BOTTOM_PAD, BUTTON_GAP, BUTTON_H, CHIP_SIZE, CHOICE_NOTE_GAP, CHOICE_PAD_Y, CHOICE_SIZE,
-    FIELD_GAP, FIELD_H, FOOT_H, HEAD_GAP, HEAD_H, INSET, MONO_SIZE, NOTE_SIZE, STATUS_H, SUBAGENT_GAP, SUBAGENT_H,
-    TERMINAL_ONLY_TEXT, TITLE_SIZE, TOP_PAD, WELL_BAR_H, WELL_GAP, WELL_LINE, WELL_PAD_X, WELL_PAD_Y, YESNO_H,
+    FIELD_GAP, FIELD_H, FOOT_H, HEAD_GAP, HEAD_H, INCOMPLETE_SCOPE_TEXT, INSET, MONO_SIZE, NOTE_SIZE, STATUS_H,
+    SUBAGENT_GAP, SUBAGENT_H, TERMINAL_ONLY_TEXT, TITLE_SIZE, TOP_PAD, WELL_BAR_H, WELL_GAP, WELL_LINE, WELL_PAD_X,
+    WELL_PAD_Y, YESNO_H,
 };
-use super::{Asks, FieldDraft, FocusTarget, Hit, PaintedLayout};
+use super::{AskDraftKey, Asks, FieldDraft, FocusTarget, Hit, PaintedLayout, draft_key};
 
 impl Asks {
     pub(super) fn draw_inner(&mut self, p: &mut Painter, area: Rect, pal: &Palette) {
@@ -26,12 +27,13 @@ impl Asks {
             self.painted = PaintedLayout::default();
             return;
         };
-        let mut painted = PaintedLayout { area, ..PaintedLayout::default() };
+        let ask_key = front.key().clone();
+        let dkey = draft_key(&front);
+        let mut painted = PaintedLayout { area, key: Some(ask_key.clone()), ..PaintedLayout::default() };
         let total_asks = self.asks.len();
-        let ask_id = front.id().to_owned();
-        let enabled = !self.is_disabled_for_paint(&ask_id);
+        let enabled = !self.is_disabled_for_paint(&ask_key);
         let status =
-            layout::status_line(self.pending.as_ref(), &ask_id, self.notice.as_ref().map(|(s, w)| (s.as_str(), *w)));
+            layout::status_line(self.pending.as_ref(), &ask_key, self.notice.as_ref().map(|(s, w)| (s.as_str(), *w)));
         let strong = self.focus.is_some();
         look::raised_box(p, pal, area, strong);
 
@@ -75,12 +77,12 @@ impl Asks {
 
         // Draw any open text field edit menu last, outside the card's clip, bounded by the window.
         let window = Rect::new(0.0, 0.0, p.bmp.width as f32 / p.scale, p.bmp.height as f32 / p.scale);
-        if let Some(entry) = self.reject_fields.get_mut(&ask_id)
+        if let Some(entry) = self.reject_fields.get_mut(&dkey)
             && entry.input.menu_open()
         {
             entry.input.draw_menu(p, pal, window);
         }
-        if let Some(draft) = self.drafts.get_mut(&ask_id) {
+        if let Some(draft) = self.drafts.get_mut(&dkey) {
             for field in &mut draft.fields {
                 if let Some(entry) = field.text_entry_mut()
                     && entry.input.menu_open()
@@ -155,6 +157,12 @@ impl Asks {
             y += well.total_h + WELL_GAP;
         }
 
+        if perm.incomplete {
+            let warn_layout = layout::text_layout(INCOMPLETE_SCOPE_TEXT, pal, pal.warn, scale, w, NOTE_SIZE, false);
+            warn_layout.draw(p, x, y, None, pal);
+            y += warn_layout.height().ceil() + 8.0;
+        }
+
         let prompt_layout =
             layout::text_layout("Do you want to allow this?", pal, pal.text, scale, w, CHOICE_SIZE, true);
         prompt_layout.draw(p, x, y, None, pal);
@@ -176,8 +184,9 @@ impl Asks {
                 (1, true) => (Hit::AlwaysAllow, FocusTarget::AlwaysAllow),
                 _ => (Hit::Reject, FocusTarget::Reject),
             };
-            let focused = self.focus == Some(focus_id);
-            let hot = enabled && self.hover == Some(hit);
+            let row_enabled = enabled && !(perm.incomplete && matches!(hit, Hit::AllowOnce | Hit::AlwaysAllow));
+            let focused = row_enabled && self.focus == Some(focus_id);
+            let hot = row_enabled && self.hover == Some(hit);
             if hot {
                 p.rbox(row.inset(2.0), 8.0, pal.hover);
             }
@@ -186,7 +195,7 @@ impl Asks {
             }
             let tx = x + 14.0;
             let text_w = (w - 28.0).max(40.0);
-            let ink = if enabled { pal.text } else { pal.muted };
+            let ink = if row_enabled { pal.text } else { pal.muted };
             let label_y = if desc.is_empty() { row.cy() - m.label_h / 2.0 } else { row_y + CHOICE_PAD_Y };
             layout::text_layout(label, pal, ink, scale, text_w, CHOICE_SIZE, true).draw(p, tx, label_y, None, pal);
             if !desc.is_empty() {
@@ -197,12 +206,12 @@ impl Asks {
             if focused {
                 draw_ring(p, pal, row.inset(2.0), 8.0);
             }
-            painted.focus_spans.push((
-                focus_id,
-                row_y - body_origin_y + self.card_scroll,
-                row_y + m.row_h - body_origin_y + self.card_scroll,
-            ));
-            if enabled {
+            if row_enabled {
+                painted.focus_spans.push((
+                    focus_id,
+                    row_y - body_origin_y + self.card_scroll,
+                    row_y + m.row_h - body_origin_y + self.card_scroll,
+                ));
                 painted.hits.push((row, hit));
             }
             row_y += m.row_h;
@@ -210,7 +219,8 @@ impl Asks {
         y = row_y + 10.0;
 
         let reject_rect = Rect::new(x, y, w, FIELD_H);
-        self.draw_reject_box(p, pal, &perm.key.id, reject_rect, enabled, body_origin_y, body_clip_rect, painted);
+        let perm_dkey = (perm.key.session.clone(), perm.key.id.clone());
+        self.draw_reject_box(p, pal, &perm_dkey, reject_rect, enabled, body_origin_y, body_clip_rect, painted);
         y += FIELD_H + 10.0;
 
         p.restore(body_clip);
@@ -347,14 +357,14 @@ impl Asks {
     ) {
         let scale = p.scale;
         let edge = look::edge(pal);
-        let ask_id = form.key.id.clone();
+        let dkey = (form.key.session.clone(), form.key.id.clone());
 
         // Measure header + body + pinned footer.
         let mut head_total = HEAD_H + HEAD_GAP;
         if form.subagent.as_deref().is_some_and(|s| !s.is_empty()) {
             head_total += SUBAGENT_H + SUBAGENT_GAP;
         }
-        let body_h = layout::measure_form_body_height(form, self.drafts.get(&ask_id), w, scale);
+        let body_h = layout::measure_form_body_height(form, self.drafts.get(&dkey), w, scale);
         let foot_h = layout::measure_form_footer_height(form, status, w, p);
         let natural = (TOP_PAD + head_total + body_h + foot_h + BOTTOM_PAD).ceil();
 
@@ -412,7 +422,7 @@ impl Asks {
                     let fh = self.draw_field(
                         p,
                         pal,
-                        &ask_id,
+                        &dkey,
                         fi,
                         field,
                         x,
@@ -508,7 +518,7 @@ impl Asks {
         &mut self,
         p: &mut Painter,
         pal: &Palette,
-        ask_id: &str,
+        ask_id: &AskDraftKey,
         fi: usize,
         field: &Field,
         x: f32,
@@ -640,7 +650,7 @@ impl Asks {
         &mut self,
         p: &mut Painter,
         pal: &Palette,
-        ask_id: &str,
+        ask_id: &AskDraftKey,
         fi: usize,
         options: &[Choice],
         choices: &[layout::ChoiceMetrics],
@@ -743,7 +753,7 @@ impl Asks {
         &mut self,
         p: &mut Painter,
         pal: &Palette,
-        ask_id: &str,
+        ask_id: &AskDraftKey,
         fi: usize,
         rect: Rect,
         placeholder: &str,
@@ -788,7 +798,7 @@ impl Asks {
         &mut self,
         p: &mut Painter,
         pal: &Palette,
-        ask_id: &str,
+        ask_id: &AskDraftKey,
         rect: Rect,
         enabled: bool,
         body_origin_y: f32,

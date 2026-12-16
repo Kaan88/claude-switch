@@ -24,7 +24,6 @@ pub fn new_message_id() -> String {
 
 /// Generates a random OpenCode session ID (`ses_<24 hex>`) for the window to persist in
 /// [`types::Attach::planned_session`] before the first message creates the session.
-#[allow(dead_code)] // Used by the window/tab layer once joined.
 pub fn new_session_id() -> String {
     session::new_session_id()
 }

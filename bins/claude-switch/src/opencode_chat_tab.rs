@@ -29,6 +29,10 @@ use crate::view::{Reading, look};
 /// Maximum byte length of an OpenCode session, project, or message id we persist or pass to CLI.
 pub const MAX_ID_LEN: usize = 256;
 
+/// Short grace window after cancelling an OpenCode IME composition to drop a synchronous/queued
+/// flushed commit without swallowing ordinary characters typed later in the next tab.
+pub(crate) const IME_CANCEL_GRACE: Duration = Duration::from_millis(100);
+
 /// Confirmation text shown once before the first `opencode --session` terminal launch.
 pub const TERMINAL_WARNING: &str = "Opening the terminal can restart OpenCode's background server if its version differs. Anything OpenCode is doing could be interrupted.";
 
@@ -70,6 +74,9 @@ pub struct InputOutcome {
     pub redraw: bool,
     /// Saved-tab state (draft, unsent, session) may have changed.
     pub save: bool,
+    /// A new message send has been staged in `attach()` and must be checkpointed to disk before
+    /// [`ChatPane::dispatch_staged_send`] sends `Command::Send` over the port.
+    pub checkpoint_send: bool,
     pub actions: Vec<HostAction>,
 }
 
@@ -79,7 +86,7 @@ impl InputOutcome {
     }
 
     pub fn handled(redraw: bool) -> Self {
-        Self { handled: true, redraw, save: false, actions: Vec::new() }
+        Self { handled: true, redraw, save: false, checkpoint_send: false, actions: Vec::new() }
     }
 }
 
@@ -177,6 +184,12 @@ pub trait ChatPane {
     /// Merges a saved draft and unsent messages from a duplicate tab row for this session
     /// without sending anything automatically.
     fn merge_saved(&mut self, _draft: Option<&str>, _unsent: &[Unsent]) {}
+
+    /// Dispatches a staged send after the window has checkpointed its saved record to disk.
+    /// Returns true if the send was accepted and the composer cleared.
+    fn dispatch_staged_send(&mut self) -> bool {
+        false
+    }
 }
 
 /// Validates an OpenCode session/project/message id: non-empty, bounded, printable, and never
@@ -265,7 +278,7 @@ impl ChatPane for StubPane {
             return InputOutcome::handled(false);
         }
         self.draft.push_str(text);
-        InputOutcome { handled: true, redraw: true, save: true, actions: Vec::new() }
+        InputOutcome { handled: true, redraw: true, save: true, checkpoint_send: false, actions: Vec::new() }
     }
 
     fn paste(&mut self, now: Instant, text: &str, _html: Option<&str>) -> InputOutcome {
@@ -361,17 +374,20 @@ impl ChatPane for StubPane {
 }
 
 /// Constructs the pane for an OpenCode chat tab. Demo mode starts nothing and never touches the hub.
-pub fn make_pane(attach: Attach, draft: Option<String>, wake: Wake, demo: bool) -> Box<dyn ChatPane> {
+pub fn make_pane(mut attach: Attach, draft: Option<String>, wake: Wake, demo: bool) -> Box<dyn ChatPane> {
+    if attach.session.is_none() && attach.planned_session.is_none() {
+        attach.planned_session = Some(crate::opencode_chat::new_session_id());
+    }
     if demo {
         return Box::new(StubPane::new(attach, draft, true));
     }
-    let folder = attach.folder.clone();
+    let pane_attach = attach.clone();
     let port = crate::opencode_chat::hub::open(
         attach.clone(),
         Box::new(crate::opencode_chat::session::Chat::new(attach)),
         move || wake(),
     );
-    Box::new(crate::view::opencode::OpenCodePane::new(port, folder, draft.unwrap_or_default()))
+    Box::new(crate::view::opencode::OpenCodePane::with_attach(port, pane_attach, draft.unwrap_or_default()))
 }
 
 impl AppState {
@@ -393,9 +409,12 @@ impl AppState {
 
     /// Opens an OpenCode chat tab for `attach` (with optional restored `draft`) and shows it.
     /// Uses an empty terminal (no subprocess); demo mode starts nothing.
-    pub fn open_opencode_chat_tab(&mut self, attach: Attach, draft: Option<String>) -> Result<u64, String> {
+    pub fn open_opencode_chat_tab(&mut self, mut attach: Attach, draft: Option<String>) -> Result<u64, String> {
         if !self.source.is_demo() && !attach.folder.is_dir() {
             return Err(format!("{} is not an available folder.", attach.folder.display()));
+        }
+        if attach.session.is_none() && attach.planned_session.is_none() {
+            attach.planned_session = Some(crate::opencode_chat::new_session_id());
         }
         let folder = attach.folder.clone();
         let label = crate::opencode_tab::label(&folder);
@@ -517,7 +536,7 @@ impl AppState {
     }
 
     /// Clears local preedit and requests native IME cancellation when focus leaves an OpenCode chat tab.
-    pub(crate) fn opencode_ime_leave(&mut self, leaving_tab: Option<u64>) {
+    pub(crate) fn opencode_ime_leave(&mut self, leaving_tab: Option<u64>, now: Instant) {
         let mut was_composing = false;
         if let Some(id) = leaving_tab {
             if self.opencode_ime_composing == Some(id) {
@@ -545,7 +564,8 @@ impl AppState {
         }
         if was_composing {
             self.opencode_ime_cancel_needed = true;
-            self.opencode_ime_drop_commit = true;
+            self.opencode_ime_drop_commit_until = Some(now + IME_CANCEL_GRACE);
+            self.opencode_ime_clear_on_draw = false;
         }
     }
 
@@ -554,7 +574,8 @@ impl AppState {
     pub(crate) fn opencode_ime_note_preedit(&mut self, now: Instant, preedit: Option<Preedit>) -> bool {
         let is_some = preedit.is_some();
         if is_some {
-            self.opencode_ime_drop_commit = false;
+            self.opencode_ime_drop_commit_until = None;
+            self.opencode_ime_clear_on_draw = false;
         }
         if let Some(id) = self.active_opencode_ime_tab() {
             self.opencode_ime_owner = Some(id);
@@ -567,7 +588,7 @@ impl AppState {
             return true;
         }
         if let Some(prev) = self.opencode_ime_composing {
-            self.opencode_ime_leave(Some(prev));
+            self.opencode_ime_leave(Some(prev), now);
             return true;
         }
         false
@@ -592,33 +613,45 @@ impl AppState {
 
     /// True if an incoming `Event::Text` commit came from a cancelled OpenCode IME composition and
     /// must be dropped before reaching another tab or field.
-    pub(crate) fn opencode_ime_should_drop_commit(&mut self) -> bool {
+    pub(crate) fn opencode_ime_should_drop_commit(&mut self, now: Instant) -> bool {
         let current = self.active_opencode_ime_tab();
         if let Some(comp_id) = self.opencode_ime_composing {
             if current != Some(comp_id) {
-                self.opencode_ime_leave(Some(comp_id));
+                self.opencode_ime_leave(Some(comp_id), now);
             } else if let Some(pane) = self.tabs.get_mut(comp_id).and_then(|t| t.opencode_chat.as_mut())
                 && pane.take_ime_cancel()
             {
                 self.opencode_ime_cancel_needed = true;
-                self.opencode_ime_drop_commit = true;
+                self.opencode_ime_drop_commit_until = Some(now + IME_CANCEL_GRACE);
+                self.opencode_ime_clear_on_draw = false;
                 self.opencode_ime_composing = None;
             }
         }
-        if std::mem::take(&mut self.opencode_ime_drop_commit) {
-            return true;
+        if let Some(until) = self.opencode_ime_drop_commit_until.take() {
+            self.opencode_ime_clear_on_draw = false;
+            if now <= until {
+                return true;
+            }
         }
         self.opencode_ime_composing = None;
         false
     }
 
+    /// Clears any leftover drop-commit window on the next frame after a synchronous cancel succeeded.
+    pub(crate) fn opencode_ime_after_draw(&mut self) {
+        if std::mem::take(&mut self.opencode_ime_clear_on_draw) {
+            self.opencode_ime_drop_commit_until = None;
+        }
+    }
+
     /// Synchronizes IME focus transitions out of OpenCode editors (tab switch, overlay, or internal
     /// field switch) and asks the host to cancel any native composition before focus moves on.
     pub(crate) fn sync_opencode_ime_transition(&mut self, cx: &mut Cx<'_, Msg>) {
+        let now = cx.now();
         let current = self.active_opencode_ime_tab();
         if self.opencode_ime_owner != current {
             if let Some(prev) = self.opencode_ime_owner {
-                self.opencode_ime_leave(Some(prev));
+                self.opencode_ime_leave(Some(prev), now);
             }
             self.opencode_ime_owner = current;
         }
@@ -627,12 +660,17 @@ impl AppState {
             && pane.take_ime_cancel()
         {
             self.opencode_ime_cancel_needed = true;
-            self.opencode_ime_drop_commit = true;
+            self.opencode_ime_drop_commit_until = Some(now + IME_CANCEL_GRACE);
+            self.opencode_ime_clear_on_draw = false;
             self.opencode_ime_composing = None;
         }
         if std::mem::take(&mut self.opencode_ime_cancel_needed) {
             let cancelled = cx.cancel_ime_composition();
-            if !cancelled && self.opencode_ime_drop_commit {
+            if cancelled {
+                if self.opencode_ime_drop_commit_until.is_some() {
+                    self.opencode_ime_clear_on_draw = true;
+                }
+            } else if self.opencode_ime_drop_commit_until.is_some() {
                 // On platforms where `cancel_ime_composition` is unsupported, detaching IME until
                 // the next frame discards the in-flight composition.
                 cx.set_ime_focus(None);
@@ -811,8 +849,16 @@ impl AppState {
         (shown_changed, strip_changed)
     }
 
-    fn finish_opencode_input(&mut self, tab_id: u64, now: Instant, out: InputOutcome) {
-        if out.save {
+    pub(crate) fn finish_opencode_input(&mut self, tab_id: u64, now: Instant, out: InputOutcome) {
+        if out.checkpoint_send {
+            // Persist the staged message id + text (and planned_session) to disk BEFORE dispatching
+            // `Command::Send`, so a crash or quit right after send never loses the prompt or session.
+            self.checkpoint_input(now);
+            if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
+                let _ = pane.dispatch_staged_send();
+            }
+            self.autosave_soon(now);
+        } else if out.save {
             self.autosave_soon(now);
         }
         if !out.actions.is_empty() {

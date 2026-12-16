@@ -383,8 +383,12 @@ pub struct AppState {
     pub(crate) opencode_ime_composing: Option<u64>,
     /// True when focus left an OpenCode editor and `cx.cancel_ime_composition()` must run.
     pub(crate) opencode_ime_cancel_needed: bool,
-    /// Drops a stale `Event::Text` commit emitted while cancelling an OpenCode IME composition.
-    pub(crate) opencode_ime_drop_commit: bool,
+    /// Drops a stale `Event::Text` commit emitted while cancelling an OpenCode IME composition,
+    /// bounded to a short grace window so ordinary typing in the next tab is never dropped.
+    pub(crate) opencode_ime_drop_commit_until: Option<Instant>,
+    /// True once `cancel_ime_composition()` succeeded synchronously, so the next frame clears
+    /// any remaining grace window if no stale commit arrived.
+    pub(crate) opencode_ime_clear_on_draw: bool,
     /// Optional pane constructor for tests or custom embeddings (`opencode_chat_tab`).
     pub(crate) opencode_pane_factory: Option<crate::opencode_chat_tab::PaneFactory>,
     pub menu: Option<(MenuKind, Menu<u32>)>,
@@ -591,7 +595,8 @@ impl AppState {
             opencode_ime_owner: None,
             opencode_ime_composing: None,
             opencode_ime_cancel_needed: false,
-            opencode_ime_drop_commit: false,
+            opencode_ime_drop_commit_until: None,
+            opencode_ime_clear_on_draw: false,
             opencode_pane_factory: None,
             menu: None,
             context_folder: None,

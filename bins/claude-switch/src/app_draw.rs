@@ -83,6 +83,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     }
     st.draw_session_overlay(p, &pal, window);
     windowlook::draw_overlays(st, cx, p, window);
+    st.opencode_ime_after_draw();
     st.sync_opencode_ime_transition(cx);
     if st.terminal_shown() && st.opencode_chat_active() && st.nothing_over() && !st.picture_overlay() {
         st.opencode_ime_managed = true;

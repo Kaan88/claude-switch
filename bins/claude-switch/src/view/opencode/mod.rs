@@ -94,9 +94,20 @@ pub struct OpenCodePane {
     model: Model,
     ui: Ui,
     status: Status,
-    /// Unsent messages merged from a duplicate saved tab row for this already-open session;
-    /// kept visible as uncertain so they are neither lost nor sent automatically.
-    extra_unsent: Vec<Outgoing>,
+    /// Session ID generated before the first send on a new tab; persisted in `Attach.planned_session`
+    /// until the core confirms a real `status.session`.
+    planned_session: Option<String>,
+    /// A new send staged in `attach()` waiting for the host to checkpoint saved tabs before
+    /// `dispatch_staged_send` dispatches `Command::Send` over the port.
+    pending_send: Option<Unsent>,
+    /// Sends accepted by `Port::send` whose first `Update::Status` from the core has not yet arrived.
+    staged_sends: Vec<Unsent>,
+    /// Saved messages dispatched via `Command::Adopt` awaiting the core's reconciled `Update::Status`.
+    adopting_unsent: Vec<Unsent>,
+    /// Saved messages whose `Command::Adopt` was refused by a full/closed port; retried on drain.
+    unadopted_unsent: Vec<Unsent>,
+    /// True while inside `ChatPane::{key, pointer_release}` so sends stage for host checkpointing.
+    defer_send: bool,
     composer: Composer,
     asks: Asks,
     layout: PaneLayout,
@@ -127,16 +138,38 @@ pub struct OpenCodePane {
 }
 
 impl OpenCodePane {
+    #[cfg(test)]
     pub fn new(port: Box<dyn Port>, folder: PathBuf, draft: String) -> Self {
+        Self::with_attach(port, Attach { folder, ..Attach::default() }, draft)
+    }
+
+    /// Constructs the pane seeded from `attach` so immediate saves or quits after restore keep the
+    /// session, planned session, project, and unsent prompts even before the first hub status arrives.
+    pub fn with_attach(port: Box<dyn Port>, attach: Attach, draft: String) -> Self {
         let mut ui = Ui::default();
         ui.set_chat(true);
+        let planned_session =
+            if attach.session.is_some() { None } else { attach.planned_session.filter(|s| !s.is_empty()) };
+        let seeded_outgoing: Vec<Outgoing> = attach
+            .unsent
+            .into_iter()
+            .filter(|u| !u.id.is_empty() && !u.text.is_empty())
+            .map(|u| Outgoing { id: u.id, text: u.text, state: SendState::Uncertain })
+            .collect();
+        let status =
+            Status { session: attach.session, project: attach.project, outgoing: seeded_outgoing, ..Status::default() };
         let mut pane = Self {
             port,
-            folder,
+            folder: attach.folder,
             model: Model::in_memory(),
             ui,
-            status: Status::default(),
-            extra_unsent: Vec::new(),
+            status,
+            planned_session,
+            pending_send: None,
+            staged_sends: Vec::new(),
+            adopting_unsent: Vec::new(),
+            unadopted_unsent: Vec::new(),
+            defer_send: false,
             composer: Composer::new(draft),
             asks: Asks::default(),
             layout: PaneLayout::default(),
@@ -172,6 +205,17 @@ impl OpenCodePane {
     /// Drains updates from the port into the in-memory model and status.
     /// Safe to call for hidden tabs without ever calling [`draw`](Self::draw).
     pub fn drain(&mut self) -> bool {
+        if !self.unadopted_unsent.is_empty() {
+            let batch = self.unadopted_unsent.clone();
+            if self.port.send(Command::Adopt(batch)) {
+                let moved = std::mem::take(&mut self.unadopted_unsent);
+                for u in moved {
+                    if !self.adopting_unsent.iter().any(|a| a.id == u.id) {
+                        self.adopting_unsent.push(u);
+                    }
+                }
+            }
+        }
         let updates = self.port.drain();
         if updates.is_empty() {
             return false;
@@ -181,6 +225,13 @@ impl OpenCodePane {
         for update in updates {
             match update {
                 Update::Items { reset, upsert, remove } => {
+                    for (_, item) in &upsert {
+                        if let claude_switch_core::transcript::ItemKind::Prompt { text, .. } = &item.kind
+                            && let Some(pos) = self.staged_sends.iter().position(|s| s.text == *text)
+                        {
+                            self.staged_sends.remove(pos);
+                        }
+                    }
                     if reset {
                         self.model.set_items(upsert);
                         self.earlier_pending = false;
@@ -207,14 +258,21 @@ impl OpenCodePane {
                         self.turn_started = None;
                         self.working_deadline = None;
                     }
+                    if st.session.is_some() {
+                        self.planned_session = None;
+                    }
                     self.model.has_earlier = st.has_earlier;
                     self.model.loaded = st.loaded;
-                    self.extra_unsent.retain(|e| !st.outgoing.iter().any(|o| o.id == e.id));
+                    self.staged_sends.retain(|s| !st.outgoing.iter().any(|o| o.id == s.id));
+                    self.adopting_unsent.clear();
                     self.asks.set(&st.asks);
                     self.status = *st;
                     changed = true;
                 }
                 Update::PutBack(text) => {
+                    if let Some(pos) = self.staged_sends.iter().position(|s| s.text == text) {
+                        self.staged_sends.remove(pos);
+                    }
                     changed |= self.composer.put_back(&text);
                 }
             }
@@ -228,48 +286,100 @@ impl OpenCodePane {
     }
 
     fn outgoing_count(&self) -> usize {
-        self.status.outgoing.len() + self.extra_unsent.len()
+        self.status.outgoing.len()
+            + self.staged_sends.iter().filter(|s| !self.status.outgoing.iter().any(|o| o.id == s.id)).count()
+            + usize::from(self.pending_send.is_some())
     }
 
-    /// The tab's saved row: folder, session, project, and unsent messages (never queued ones).
+    /// The tab's saved row: folder, session, planned session, project, and unsent messages
+    /// (keeping `Sending`, `Cancelling`, `Uncertain`, `Failed`, plus staged/pending sends and
+    /// unconfirmed adopted prompts; never `Queued`).
     pub fn attach(&self) -> Attach {
         let mut unsent: Vec<Unsent> = self
             .status
             .outgoing
             .iter()
-            .filter(|o| !matches!(o.state, SendState::Queued))
+            .filter(|o| {
+                matches!(
+                    o.state,
+                    SendState::Sending | SendState::Cancelling | SendState::Uncertain | SendState::Failed(_)
+                )
+            })
             .map(|o| Unsent { id: o.id.clone(), text: o.text.clone() })
             .collect();
-        for o in &self.extra_unsent {
-            if !unsent.iter().any(|u| u.id == o.id) {
-                unsent.push(Unsent { id: o.id.clone(), text: o.text.clone() });
+        for u in self
+            .staged_sends
+            .iter()
+            .chain(self.pending_send.iter())
+            .chain(self.adopting_unsent.iter())
+            .chain(self.unadopted_unsent.iter())
+        {
+            if !unsent.iter().any(|existing| existing.id == u.id) {
+                unsent.push(u.clone());
             }
         }
         Attach {
             folder: self.folder.clone(),
             session: self.status.session.clone(),
-            planned_session: None,
+            planned_session: if self.status.session.is_some() { None } else { self.planned_session.clone() },
             project: self.status.project.clone(),
             unsent,
         }
     }
 
     /// Merges a saved draft and unsent messages from a duplicate tab row for the same session
-    /// without sending anything by itself.
+    /// without sending anything by itself. Unsent messages are handed to the core via
+    /// [`Command::Adopt`] so Resend / Take Back only appear after server reconciliation.
     pub fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
         if let Some(d) = draft.filter(|s| !s.trim().is_empty())
             && self.composer.text().trim() != d.trim()
         {
             self.composer.put_back(d);
         }
+        let mut to_adopt = Vec::new();
         for u in unsent {
             if u.id.is_empty() || u.text.is_empty() {
                 continue;
             }
-            if self.status.outgoing.iter().any(|o| o.id == u.id) || self.extra_unsent.iter().any(|o| o.id == u.id) {
+            if self.status.outgoing.iter().any(|o| o.id == u.id)
+                || self.staged_sends.iter().any(|o| o.id == u.id)
+                || self.adopting_unsent.iter().any(|o| o.id == u.id)
+                || self.unadopted_unsent.iter().any(|o| o.id == u.id)
+                || to_adopt.iter().any(|o: &Unsent| o.id == u.id)
+            {
                 continue;
             }
-            self.extra_unsent.push(Outgoing { id: u.id.clone(), text: u.text.clone(), state: SendState::Uncertain });
+            to_adopt.push(u.clone());
+        }
+        if to_adopt.is_empty() {
+            return;
+        }
+        if self.port.send(Command::Adopt(to_adopt.clone())) {
+            self.adopting_unsent.extend(to_adopt);
+        } else {
+            self.unadopted_unsent.extend(to_adopt);
+            self.composer.set_notice("Could not reconcile restored messages right now — will retry.");
+        }
+    }
+
+    /// Dispatches a send previously staged in `pending_send` (after the host checkpointed `attach()`).
+    /// Clears the composer only when `Port::send` accepts the command; otherwise rolls back staging,
+    /// keeps the text in the box, and displays a visible notice.
+    pub fn dispatch_staged_send(&mut self) -> bool {
+        let Some(staged) = self.pending_send.take() else {
+            return false;
+        };
+        let id = staged.id.clone();
+        let text = staged.text.clone();
+        if self.port.send(Command::Send { id: id.clone(), text }) {
+            if !self.staged_sends.iter().any(|s| s.id == id) {
+                self.staged_sends.push(staged);
+            }
+            self.composer.clear_draft();
+            true
+        } else {
+            self.composer.set_notice("Could not send right now — the message is still in the box.");
+            false
         }
     }
 
@@ -575,12 +685,12 @@ impl OpenCodePane {
     fn is_welcome(&self) -> bool {
         self.model.items.is_empty()
             && self.status.outgoing.is_empty()
-            && self.extra_unsent.is_empty()
+            && self.staged_sends.is_empty()
             && self.status.asks.is_empty()
     }
 
     fn empty_conversation_line(&self) -> Option<&'static str> {
-        if !self.model.items.is_empty() || !self.status.outgoing.is_empty() || !self.extra_unsent.is_empty() {
+        if !self.model.items.is_empty() || !self.status.outgoing.is_empty() || !self.staged_sends.is_empty() {
             return None;
         }
         match self.status.link {
@@ -657,8 +767,14 @@ impl OpenCodePane {
     }
 
     fn measure_outgoing(&self, p: &mut Painter, col_w: f32) -> Vec<OutgoingRowLayout> {
-        let mut out = Vec::with_capacity(self.status.outgoing.len() + self.extra_unsent.len());
-        for item in self.status.outgoing.iter().chain(&self.extra_unsent) {
+        let staged_items: Vec<Outgoing> = self
+            .staged_sends
+            .iter()
+            .filter(|s| !self.status.outgoing.iter().any(|o| o.id == s.id))
+            .map(|s| Outgoing { id: s.id.clone(), text: s.text.clone(), state: SendState::Sending })
+            .collect();
+        let mut out = Vec::with_capacity(self.status.outgoing.len() + staged_items.len());
+        for item in self.status.outgoing.iter().chain(&staged_items) {
             let bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
             let (note, warn, buttons) = match &item.state {
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
@@ -939,8 +1055,11 @@ impl OpenCodePane {
 
     fn flush_earlier(&mut self) {
         if self.model.take_earlier_requested() {
-            self.earlier_pending = true;
-            let _ = self.port.send(Command::Earlier);
+            if self.port.send(Command::Earlier) {
+                self.earlier_pending = true;
+            } else {
+                self.composer.set_notice("Could not load earlier messages right now — try again.");
+            }
         }
     }
 
@@ -950,24 +1069,39 @@ impl OpenCodePane {
             ComposerAction::Taken => None,
             ComposerAction::Redraw => Some(PaneEvent::Redraw),
             ComposerAction::Send(text) => {
-                let _ = self.port.send(Command::Send { id: crate::opencode_chat::new_message_id(), text });
+                if self.status.session.is_none() && self.planned_session.is_none() {
+                    self.planned_session = Some(crate::opencode_chat::new_session_id());
+                }
+                let id = crate::opencode_chat::new_message_id();
+                self.pending_send = Some(Unsent { id, text });
+                if !self.defer_send {
+                    let _ = self.dispatch_staged_send();
+                }
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Stop => {
-                let _ = self.port.send(Command::Stop);
+                if !self.port.send(Command::Stop) {
+                    self.composer.set_notice("Could not send Stop right now — try again.");
+                }
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::StartServer => {
-                let _ = self.port.send(Command::StartServer);
+                if !self.port.send(Command::StartServer) {
+                    self.composer.set_notice("Could not ask to start OpenCode right now — try again.");
+                }
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
             ComposerAction::PickModel(model) => {
-                let _ = self.port.send(Command::Model(model));
+                if !self.port.send(Command::Model(model)) {
+                    self.composer.set_notice("Could not change model right now — try again.");
+                }
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::PickAgent(agent) => {
-                let _ = self.port.send(Command::Agent(agent));
+                if !self.port.send(Command::Agent(agent)) {
+                    self.composer.set_notice("Could not change agent right now — try again.");
+                }
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Copy(text) => Some(PaneEvent::Copy(text)),
@@ -977,7 +1111,9 @@ impl OpenCodePane {
     fn handle_ask_event(&mut self, event: Option<AskEvent>) -> Option<PaneEvent> {
         match event? {
             AskEvent::Command(cmd) => {
-                let _ = self.port.send(cmd);
+                if !self.port.send(cmd) {
+                    self.asks.send_failed();
+                }
                 Some(PaneEvent::Redraw)
             }
             AskEvent::Terminal => Some(PaneEvent::OpenTerminal),
@@ -1261,19 +1397,13 @@ impl OpenCodePane {
             if self.hit_outgoing(x, y).as_ref() == Some(&hit) {
                 match hit {
                     OutgoingHit::Resend(id) => {
-                        if let Some(pos) = self.extra_unsent.iter().position(|o| o.id == id) {
-                            let item = self.extra_unsent.remove(pos);
-                            let _ = self.port.send(Command::Send { id: item.id, text: item.text });
-                        } else {
-                            let _ = self.port.send(Command::Resend(id));
+                        if !self.port.send(Command::Resend(id)) {
+                            self.composer.set_notice("Could not resend right now — try again.");
                         }
                     }
                     OutgoingHit::TakeBack(id) => {
-                        if let Some(pos) = self.extra_unsent.iter().position(|o| o.id == id) {
-                            let item = self.extra_unsent.remove(pos);
-                            self.composer.put_back(&item.text);
-                        } else {
-                            let _ = self.port.send(Command::TakeBack(id));
+                        if !self.port.send(Command::TakeBack(id)) {
+                            self.composer.set_notice("Could not take back right now — try again.");
                         }
                     }
                 }
@@ -1662,8 +1792,9 @@ fn format_elapsed(age: u64) -> String {
     }
 }
 
-fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool) -> InputOutcome {
-    let mut out = InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, actions: Vec::new() };
+fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: bool) -> InputOutcome {
+    let mut out =
+        InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, checkpoint_send, actions: Vec::new() };
     if let Some(ev) = ev {
         match ev {
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
@@ -1689,27 +1820,29 @@ impl ChatPane for OpenCodePane {
 
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome {
         let before_draft = self.draft().to_owned();
-        let before_extra = self.extra_unsent.len();
+        self.defer_send = true;
         let ev = OpenCodePane::key(self, key.name.as_ref(), key.mods, key.text.as_deref(), key.repeat, now);
-        let save = self.draft() != before_draft || self.extra_unsent.len() != before_extra;
-        pane_event_to_outcome(ev, save)
+        self.defer_send = false;
+        let checkpoint_send = self.pending_send.is_some();
+        let save = checkpoint_send || self.draft() != before_draft;
+        pane_event_to_outcome(ev, save, checkpoint_send)
     }
 
     fn text(&mut self, now: Instant, text: &str) -> InputOutcome {
         let before_draft = self.draft().to_owned();
         let ev = OpenCodePane::text(self, text, now);
         let save = self.draft() != before_draft;
-        pane_event_to_outcome(ev, save)
+        pane_event_to_outcome(ev, save, false)
     }
 
     fn preedit(&mut self, preedit: Option<Preedit>) -> InputOutcome {
         let ev = OpenCodePane::preedit(self, preedit);
-        pane_event_to_outcome(ev, false)
+        pane_event_to_outcome(ev, false, false)
     }
 
     fn ime_disabled(&mut self) -> InputOutcome {
         let ev = OpenCodePane::ime_disabled(self);
-        pane_event_to_outcome(ev, false)
+        pane_event_to_outcome(ev, false, false)
     }
 
     fn has_preedit(&self) -> bool {
@@ -1732,27 +1865,29 @@ impl ChatPane for OpenCodePane {
         let before_draft = self.draft().to_owned();
         let ev = OpenCodePane::paste(self, text, html, now);
         let save = self.draft() != before_draft;
-        pane_event_to_outcome(ev, save)
+        pane_event_to_outcome(ev, save, false)
     }
 
     fn pointer_press(&mut self, now: Instant, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> InputOutcome {
         let before_draft = self.draft().to_owned();
         let ev = OpenCodePane::pointer_press(self, x, y, button, clicks, mods, now);
         let save = self.draft() != before_draft;
-        pane_event_to_outcome(ev, save)
+        pane_event_to_outcome(ev, save, false)
     }
 
     fn pointer_move(&mut self, now: Instant, x: f32, y: f32, _mods: Mods) -> InputOutcome {
         let ev = OpenCodePane::pointer_move(self, x, y, now);
-        pane_event_to_outcome(ev, false)
+        pane_event_to_outcome(ev, false, false)
     }
 
     fn pointer_release(&mut self, now: Instant, x: f32, y: f32, button: Button, mods: Mods) -> InputOutcome {
         let before_draft = self.draft().to_owned();
-        let before_extra = self.extra_unsent.len();
+        self.defer_send = true;
         let ev = OpenCodePane::pointer_release(self, x, y, button, mods, now);
-        let save = self.draft() != before_draft || self.extra_unsent.len() != before_extra;
-        pane_event_to_outcome(ev, save)
+        self.defer_send = false;
+        let checkpoint_send = self.pending_send.is_some();
+        let save = checkpoint_send || self.draft() != before_draft;
+        pane_event_to_outcome(ev, save, checkpoint_send)
     }
 
     fn pointer_leave(&mut self) -> bool {
@@ -1780,7 +1915,7 @@ impl ChatPane for OpenCodePane {
         let before_attach = self.attach();
         let redraw = OpenCodePane::tick(self, now);
         let save = self.draft() != before_draft || self.attach() != before_attach;
-        InputOutcome { handled: redraw, redraw, save, actions: Vec::new() }
+        InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: Vec::new() }
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -1824,6 +1959,10 @@ impl ChatPane for OpenCodePane {
 
     fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
         OpenCodePane::merge_saved(self, draft, unsent);
+    }
+
+    fn dispatch_staged_send(&mut self) -> bool {
+        OpenCodePane::dispatch_staged_send(self)
     }
 }
 

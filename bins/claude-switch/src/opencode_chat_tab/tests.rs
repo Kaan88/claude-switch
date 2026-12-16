@@ -72,14 +72,14 @@ impl ChatPane for SpyPane {
     fn key(&mut self, _now: Instant, key: &KeyPress) -> InputOutcome {
         self.log.borrow_mut().keys.push(key.name.clone());
         let actions = std::mem::take(&mut self.next_actions);
-        InputOutcome { handled: true, redraw: true, save: false, actions }
+        InputOutcome { handled: true, redraw: true, save: false, checkpoint_send: false, actions }
     }
 
     fn text(&mut self, _now: Instant, text: &str) -> InputOutcome {
         self.log.borrow_mut().texts.push(text.to_owned());
         self.preedit = None;
         self.draft.push_str(text);
-        InputOutcome { handled: true, redraw: true, save: true, actions: Vec::new() }
+        InputOutcome { handled: true, redraw: true, save: true, checkpoint_send: false, actions: Vec::new() }
     }
 
     fn preedit(&mut self, preedit: Option<Preedit>) -> InputOutcome {
@@ -103,7 +103,7 @@ impl ChatPane for SpyPane {
     fn paste(&mut self, _now: Instant, text: &str, _html: Option<&str>) -> InputOutcome {
         self.log.borrow_mut().pastes.push(text.to_owned());
         self.draft.push_str(text);
-        InputOutcome { handled: true, redraw: true, save: true, actions: Vec::new() }
+        InputOutcome { handled: true, redraw: true, save: true, checkpoint_send: false, actions: Vec::new() }
     }
 
     fn pointer_press(
@@ -548,7 +548,13 @@ fn closing_chat_tab_with_draft_asks_on_close_close_others_and_unsaved_quit() {
     // Whitespace-only draft closes immediately without asking.
     let blank_id = st
         .open_opencode_chat_tab(
-            Attach { folder: folder.clone(), session: Some("ses_blank".into()), project: None, unsent: vec![] },
+            Attach {
+                folder: folder.clone(),
+                session: Some("ses_blank".into()),
+                planned_session: None,
+                project: None,
+                unsent: vec![],
+            },
             Some("   \n\t ".into()),
         )
         .unwrap();
@@ -559,7 +565,13 @@ fn closing_chat_tab_with_draft_asks_on_close_close_others_and_unsaved_quit() {
     // Non-empty draft: single close asks first; Cancel keeps it, OK closes it.
     let draft_id = st
         .open_opencode_chat_tab(
-            Attach { folder: folder.clone(), session: Some("ses_draft".into()), project: None, unsent: vec![] },
+            Attach {
+                folder: folder.clone(),
+                session: Some("ses_draft".into()),
+                planned_session: None,
+                project: None,
+                unsent: vec![],
+            },
             Some("finish review".into()),
         )
         .unwrap();
@@ -630,28 +642,53 @@ fn ime_composition_in_opencode_chat_is_cancelled_on_tab_switch_and_overlay_never
     );
     assert!(st.opencode_ime_cancel_needed, "leaving requests native IME cancellation");
     assert!(
-        st.opencode_ime_should_drop_commit(),
+        st.opencode_ime_should_drop_commit(Instant::now()),
         "a late Event::Text commit from the cancelled OpenCode composition must be dropped"
     );
     // Subsequent normal commits after the dropped one are not swallowed.
-    assert!(!st.opencode_ime_should_drop_commit());
+    assert!(!st.opencode_ime_should_drop_commit(Instant::now()));
 
     // Staying in the same OpenCode tab allows normal commits through.
     st.show_tab(oc_id);
     st.opencode_ime_cancel_needed = false;
     assert!(st.opencode_ime_note_preedit(now, Preedit::new("かな".into(), Some((0, 6)))));
-    assert!(!st.opencode_ime_should_drop_commit(), "commit in the same OpenCode tab is accepted");
+    assert!(!st.opencode_ime_should_drop_commit(now), "commit in the same OpenCode tab is accepted");
 
     // Opening a modal dialog over a composing OpenCode tab also cancels and drops a late commit.
     assert!(st.opencode_ime_note_preedit(now, Preedit::new("かん".into(), Some((0, 6)))));
     st.dialog =
         Some(Dialog::Confirm { title: "Notice".into(), text: "Modal".into(), ok: "OK".into(), then: Pending::Quit });
-    assert!(st.opencode_ime_should_drop_commit(), "commit must not land in a newly opened dialog");
+    assert!(st.opencode_ime_should_drop_commit(now), "commit must not land in a newly opened dialog");
     assert!(
         !st.tabs.get(oc_id).unwrap().opencode_chat.as_ref().unwrap().has_preedit(),
         "local preedit cleared when dialog takes focus"
     );
     assert!(st.opencode_ime_cancel_needed);
+
+    // Item 6: if no stale commit arrives after switching away from OpenCode, ordinary text typed in
+    // the next (Claude) tab is NOT dropped once the short grace window elapses or after the next frame.
+    st.dialog = None;
+    st.show_tab(oc_id);
+    let t_leave = Instant::now();
+    assert!(st.opencode_ime_note_preedit(t_leave, Preedit::new("に".into(), Some((0, 3)))));
+    st.show_tab(other_id);
+    assert!(st.opencode_ime_drop_commit_until.is_some());
+    assert!(
+        !st.opencode_ime_should_drop_commit(t_leave + IME_CANCEL_GRACE + Duration::from_millis(50)),
+        "ordinary character typed after the grace window must not be dropped"
+    );
+
+    // And if Windows cancel succeeded synchronously, the next frame clears the grace window immediately.
+    st.show_tab(oc_id);
+    let t2 = Instant::now();
+    assert!(st.opencode_ime_note_preedit(t2, Preedit::new("は".into(), Some((0, 3)))));
+    st.show_tab(other_id);
+    st.opencode_ime_clear_on_draw = true;
+    st.opencode_ime_after_draw();
+    assert!(
+        !st.opencode_ime_should_drop_commit(t2),
+        "next frame after synchronous cancel clears the drop flag so the next character lands"
+    );
 }
 
 #[test]

@@ -201,7 +201,6 @@ impl Ask {
         &self.key().id
     }
 
-    #[allow(dead_code)] // Used by the pane/tab layer once joined.
     pub fn session(&self) -> &str {
         &self.key().session
     }
@@ -255,7 +254,6 @@ pub enum Command {
     /// Saved messages from another row of the same session. They enter the outbox under their own
     /// ids and go through server reconciliation before anything is offered; never sent by
     /// themselves.
-    #[allow(dead_code)] // Dispatched by the pane layer once joined.
     Adopt(Vec<Unsent>),
     /// The user's own click on an uncertain or failed message: the same id and text once more.
     Resend(String),

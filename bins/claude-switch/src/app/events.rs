@@ -272,8 +272,9 @@ impl AppState {
                 }
             }
             Event::Key(k) => {
-                if k.name.is_some() {
-                    self.opencode_ime_drop_commit = false;
+                if k.name.is_some() || k.text.as_deref().is_some_and(|t| !t.is_empty()) {
+                    self.opencode_ime_drop_commit_until = None;
+                    self.opencode_ime_clear_on_draw = false;
                 }
                 crate::keytrace::time("handle", || self.key(cx, k));
             }
@@ -293,7 +294,7 @@ impl AppState {
                 }
             }
             Event::Text(t) => crate::keytrace::time("handle", || {
-                if self.opencode_ime_should_drop_commit() {
+                if self.opencode_ime_should_drop_commit(cx.now()) {
                     return;
                 }
                 if self.dialog.is_some() {

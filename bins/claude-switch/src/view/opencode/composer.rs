@@ -196,6 +196,15 @@ impl Composer {
         self.limit_notice.as_deref()
     }
 
+    pub fn set_notice(&mut self, msg: impl Into<String>) {
+        self.limit_notice = Some(msg.into());
+    }
+
+    pub fn clear_draft(&mut self) {
+        self.limit_notice = None;
+        self.editor.set_text("");
+    }
+
     fn would_exceed_draft_limit(&self, added_bytes: usize) -> bool {
         if added_bytes == 0 {
             return false;
@@ -1207,7 +1216,6 @@ impl Composer {
             return ComposerAction::Redraw;
         }
         self.limit_notice = None;
-        self.editor.set_text("");
         ComposerAction::Send(text)
     }
 
