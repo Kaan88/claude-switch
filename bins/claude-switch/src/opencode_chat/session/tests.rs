@@ -189,8 +189,12 @@ struct FixtureLine {
 }
 
 fn load_fixture(version: &str, name: &str) -> Vec<FixtureLine> {
-    let path = fixtures_dir().join(version).join(name);
-    let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    read_fixture(&fixtures_dir().join(version).join(name))
+}
+
+fn read_fixture(path: &Path) -> Vec<FixtureLine> {
+    let content = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert!(!content.trim().is_empty(), "empty fixture {}", path.display());
     content
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -225,8 +229,7 @@ fn find_last_message_snapshot(lines: &[FixtureLine], session: &str) -> Option<Va
 
 /// Replays a recorded fixture through `Chat` (handling multi-stream reconnects in fixtures 10 and
 /// 11 with their recorded mid-stream/post-crash snapshots) and returns the resulting `Harness`.
-fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Value>) {
-    let lines = load_fixture(version, name);
+fn play_fixture(version: &str, lines: &[FixtureLine], name: &str, session: &str) -> (Harness, Option<Value>) {
     let mut h = Harness::new(attach_session(session));
 
     // Track most recent HTTP responses for snapshot replies on reconnect.
@@ -283,7 +286,7 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
     // For fixture 01 (no SSE events), connect once and answer Agents/Models.
     let has_sse = lines.iter().any(|l| l.kind == "sse");
     if !has_sse {
-        for l in &lines {
+        for l in lines {
             if l.kind == "http" && l.status == 200 {
                 let path = l.path.as_deref().unwrap_or("");
                 if path.starts_with("/api/agent") {
@@ -309,6 +312,7 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
         return (h, None);
     }
 
+    let mut awaiting_restart = false;
     for (idx, line) in lines.iter().enumerate() {
         if line.kind == "http" && line.status == 200 {
             let path = line.path.as_deref().unwrap_or("");
@@ -317,6 +321,21 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
                 last_session_res = res;
             } else if path.starts_with(&format!("/api/session/{session}/message?")) {
                 last_messages_res = res;
+                if awaiting_restart {
+                    awaiting_restart = false;
+                    answer_pending_snapshots(
+                        &mut h,
+                        &last_session_res,
+                        &last_messages_res,
+                        &last_inbox_res,
+                        &last_active_res,
+                        &last_perms_res,
+                        &last_forms_res,
+                        &last_children_res,
+                        &last_agents_res,
+                        &last_models_res,
+                    );
+                }
             } else if path == format!("/api/session/{session}/inbox") {
                 last_inbox_res = res;
             } else if path == "/api/session/active" {
@@ -342,9 +361,12 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
                     h.feed(Input::Link(LinkState::Lost));
                 }
                 current_gen = line.stream;
-                // In fixture 11 (crash-and-restart), the post-restart HTTP snapshots are recorded
-                // immediately *after* stream 2's `server.connected` line; peek ahead before next SSE
-                // so the machine gets the exact post-restart snapshot.
+                h.feed(Input::Connected { generation: current_gen, version: version.to_owned() });
+                // Chat buffers intervening events until the restart snapshot arrives.
+                if current_gen == 2 && name == "11-crash-and-restart.jsonl" {
+                    awaiting_restart = true;
+                    continue;
+                }
                 for ahead in &lines[idx + 1..] {
                     if ahead.kind == "sse" {
                         break;
@@ -363,7 +385,6 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
                         }
                     }
                 }
-                h.feed(Input::Connected { generation: current_gen, version: version.to_owned() });
                 answer_pending_snapshots(
                     &mut h,
                     &last_session_res,
@@ -382,7 +403,8 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
         }
     }
 
-    let final_snap = find_last_message_snapshot(&lines, session);
+    assert!(!awaiting_restart);
+    let final_snap = find_last_message_snapshot(lines, session);
     (h, final_snap)
 }
 
@@ -427,19 +449,90 @@ const ALL_FIXTURES: [&str; 13] = [
 ];
 
 fn assert_version_fixtures(version: &str) {
-    for name in ALL_FIXTURES {
-        let (h, final_snap) = play_fixture(version, name, "ses_001");
+    assert_recordings(version, &fixtures_dir().join(version), &ALL_FIXTURES);
+}
+
+#[test]
+#[ignore = "requires a fresh recording from tools/opencode-compat.ps1"]
+fn opencode_compat_recording() {
+    let dir = PathBuf::from(std::env::var_os("OPENCODE_RECORDINGS").expect("scratch directory"));
+    let name = std::env::var("OPENCODE_RECORDING").expect("recording name");
+    assert!(ALL_FIXTURES.contains(&name.as_str()));
+    assert_recordings(dir.file_name().unwrap().to_str().unwrap(), &dir, &[&name]);
+}
+
+fn assert_prompt_retries(lines: &[FixtureLine]) {
+    let http = |method: &str, path: &str| {
+        lines
+            .iter()
+            .filter(|l| l.method.as_deref() == Some(method) && l.path.as_deref() == Some(path))
+            .collect::<Vec<_>>()
+    };
+    let prompts = http("POST", "/api/session/ses_001/prompt");
+    let ids: Vec<_> = prompts
+        .iter()
+        .map(|l| {
+            assert_eq!(l.status, 200);
+            l.res.as_ref().unwrap()["data"]["id"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(ids, ["msg_001", "msg_001", "msg_001", "msg_001", "msg_003", "msg_003"]);
+    let inbox = http("GET", "/api/session/ses_001/inbox");
+    let contents: Vec<Vec<_>> = inbox
+        .iter()
+        .map(|l| {
+            assert_eq!(l.status, 200);
+            l.res.as_ref().unwrap()["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    // A waiting retry stays single, delivery is durable, and a cancelled ID can be queued again.
+    assert_eq!(contents, [vec!["msg_001"], vec!["msg_001"], vec![], vec![], vec![], vec!["msg_003"]]);
+    let delivered = http("GET", "/api/session/ses_001/message/msg_001");
+    assert_eq!(delivered[0].status, 200);
+    assert_eq!(delivered[0].res.as_ref().unwrap()["data"]["id"], "msg_001");
+    assert_eq!(http("DELETE", "/api/session/ses_001/inbox/msg_003")[0].status, 204);
+    assert_eq!(http("POST", "/api/session/ses_002/prompt")[0].status, 409, "cross-session ID reuse");
+    let deliveries = lines.iter().filter_map(|l| l.event.as_ref()).filter(|e| e["type"] == "session.inbox.delivered");
+    assert_eq!(deliveries.count(), 1, "retry must not redeliver");
+}
+
+fn assert_recordings(version: &str, dir: &Path, names: &[&str]) {
+    for &name in names {
+        let lines = read_fixture(&dir.join(name));
+        let events = || lines.iter().filter_map(|l| l.event.as_ref());
+        let seen = |kind: &str| events().any(|e| e["type"] == kind);
+        let (h, final_snap) = play_fixture(version, &lines, name, "ses_001");
+        // The original retry recordings predate the final message list.
+        let legacy = name == "09-same-message-id-retry.jsonl" && dir == fixtures_dir().join(version);
+        if name != "01-info-and-auth.jsonl" && !legacy {
+            assert!(final_snap.is_some(), "{version}/{name}: missing message snapshot");
+        }
         if let Some(snap) = &final_snap {
             let expected = snapshot_only_items(version, "ses_001", snap);
             assert_eq!(h.item_values(), expected, "{version}/{name}: live SSE end state must match final snapshot");
         }
         match name {
             "01-info-and-auth.jsonl" => {
+                let statuses: Vec<_> =
+                    lines.iter().filter(|l| l.path.as_deref() == Some("/api/info")).map(|l| l.status).collect();
+                assert_eq!(statuses, [401, 401, 200]);
                 let agent_ids: Vec<&str> = h.status.agents.iter().map(|a| a.id.as_str()).collect();
                 assert_eq!(agent_ids, vec!["build", "plan"], "{version}: filtered primary non-hidden agents");
                 let model_ids: Vec<&str> = h.status.models.iter().map(|m| m.id.as_str()).collect();
                 assert_eq!(model_ids, vec!["stub-alpha", "stub-beta"], "{version}: enabled models");
                 assert_eq!(h.status.models[1].variants, vec!["low", "medium", "high"]);
+            }
+            "02-session-stream-and-error.jsonl" => {
+                assert!(seen("session.reasoning.delta") && seen("session.text.delta"));
+                assert!(seen("session.execution.succeeded"));
+                assert!(
+                    events().any(|e| e["type"] == "session.execution.failed" && e["data"]["error"]["status"] == 400)
+                );
             }
             "03a-tools-direct.jsonl" => {
                 let tools: Vec<&ItemKind> =
@@ -486,6 +579,7 @@ fn assert_version_fixtures(version: &str) {
                 ));
             }
             "04-permissions.jsonl" => {
+                assert!(seen("permission.asked") && seen("permission.replied"));
                 assert!(h.status.asks.is_empty(), "{version}/04: all permissions settled");
                 if version == "0.0.0-dev-1441" {
                     // Code Mode swallows reject into tool.success with metadata.error: true;
@@ -499,6 +593,7 @@ fn assert_version_fixtures(version: &str) {
                 }
             }
             "05-forms-and-questions.jsonl" => {
+                assert!(seen("form.created") && seen("form.replied") && seen("form.cancelled"));
                 assert!(h.status.asks.is_empty(), "{version}/05: all forms settled");
             }
             "06-model-and-agent.jsonl" => {
@@ -515,10 +610,18 @@ fn assert_version_fixtures(version: &str) {
                 );
             }
             "08-inbox-steer-and-queue.jsonl" => {
+                let delivery: Vec<_> = events()
+                    .filter(|e| e["type"] == "session.inbox.enqueued")
+                    .map(|e| e["data"]["item"]["delivery"].as_str().unwrap())
+                    .collect();
+                assert_eq!(delivery, ["steer", "steer", "queue"]);
+                assert_eq!(events().filter(|e| e["type"] == "session.inbox.delivered").count(), 3);
                 assert!(h.status.outgoing.is_empty());
                 assert_eq!(h.status.run, RunState::Idle);
             }
+            "09-same-message-id-retry.jsonl" => assert_prompt_retries(&lines),
             "10-sse-reconnect-and-midstream-snapshot.jsonl" => {
+                assert_eq!(events().filter(|e| e["type"] == "server.connected").count(), 2);
                 let answer = h
                     .items
                     .values()
@@ -559,7 +662,7 @@ fn assert_version_fixtures(version: &str) {
                     "{version}/12: subagent completion notice present"
                 );
             }
-            _ => {}
+            _ => panic!("missing contract for {name}"),
         }
     }
 }

@@ -168,6 +168,10 @@ class FixtureSanitizer:
 
     def sanitize_value(self, value: Any, key_hint: str | None = None) -> Any:
         if isinstance(value, str):
+            # OpenCode reports the shell resolved from PATH, which may be under
+            # the user's profile (for example a Scoop installation of pwsh).
+            if key_hint == "shell" and Path(value).is_absolute():
+                value = "<SHELL_DIR>/" + Path(value).name
             return self.sanitize_string(value)
         if isinstance(value, int) and not isinstance(value, bool):
             if key_hint == "pid" and value in self._pid_map:

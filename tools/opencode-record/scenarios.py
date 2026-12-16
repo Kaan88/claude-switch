@@ -672,6 +672,7 @@ def scenario_09_same_message_id_retry(rec: ScenarioRecorder, isolated: IsolatedR
             f"/api/session/{sid_b}/prompt",
             body={"id": msg_a, "text": "[SCENARIO:plain] Reused in session B."},
         )
+        rec.request("GET", f"/api/session/{sid_a}/message?order=desc&limit=100")
     finally:
         rec.close_all_sse()
 
