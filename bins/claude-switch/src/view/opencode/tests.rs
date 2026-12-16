@@ -1165,3 +1165,112 @@ fn opencode_pane_pictures() {
     }
     eprintln!("Wrote OpenCodePane inspection PNGs to {}", dir.display());
 }
+
+#[test]
+fn composer_refuses_typing_pasting_and_sending_over_limits_with_visible_notice() {
+    use super::composer::{MAX_DRAFT_BYTES, MAX_OUTGOING_UNSENT};
+
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let now = Instant::now();
+
+    // 1. Draft at the 1 MiB limit refuses typing, Shift+Enter, and pasting with a visible notice.
+    let at_limit = "a".repeat(MAX_DRAFT_BYTES);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), at_limit.clone());
+    pane.key(Some(&KeyName::Char('x')), Mods::default(), Some("x"), false, now);
+    assert_eq!(pane.draft().len(), MAX_DRAFT_BYTES, "typing past 1 MiB is refused");
+    assert!(pane.composer.limit_notice().is_some(), "visible refusal notice shown");
+
+    pane.key(Some(&KeyName::Enter), Mods { shift: true, ..Mods::default() }, None, false, now);
+    assert_eq!(pane.draft().len(), MAX_DRAFT_BYTES, "Shift+Enter past 1 MiB is refused");
+
+    assert!(pane.paste("more", None, now).is_some());
+    assert_eq!(pane.draft().len(), MAX_DRAFT_BYTES, "pasting past 1 MiB is refused");
+    assert!(pane.composer.limit_notice().is_some());
+
+    // 2. An already-oversized restored/merged draft is preserved in full, refused on Send with
+    // text left in place, and can still be shortened with Backspace.
+    let oversized = "b".repeat(MAX_DRAFT_BYTES + 16);
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), oversized.clone());
+    assert_eq!(pane.draft().len(), oversized.len(), "restored oversized draft is never clipped");
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().is_empty(), "oversized draft is not sent");
+    assert_eq!(pane.draft().len(), oversized.len(), "refused send leaves text in the box");
+    assert!(pane.composer.limit_notice().is_some());
+
+    pane.key(Some(&KeyName::Backspace), Mods::default(), None, false, now);
+    assert_eq!(pane.draft().len(), oversized.len() - 1, "shortening an oversized draft still works");
+
+    // 3. When 32 unsent/outgoing messages are already waiting, sending a 33rd is refused with text intact.
+    let port2 = FakePort::new();
+    let mut st = ready_status();
+    st.outgoing = (0..MAX_OUTGOING_UNSENT)
+        .map(|i| Outgoing { id: format!("m_{i}"), text: format!("prompt {i}"), state: SendState::Uncertain })
+        .collect();
+    port2.push_status(st);
+    let mut pane2 = OpenCodePane::new(Box::new(port2.clone()), PathBuf::from("C:/work/proj"), "33rd message".into());
+    pane2.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port2.take_commands().is_empty(), "33rd outgoing send is refused");
+    assert_eq!(pane2.draft(), "33rd message", "refused send keeps text in the composer");
+    assert!(pane2.composer.limit_notice().is_some(), "visible refusal line explains the 32-message limit");
+}
+
+#[test]
+fn internal_editor_switch_clears_preedit_and_requests_ime_cancel() {
+    let port = FakePort::new();
+    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/proj"), String::new());
+    let now = Instant::now();
+    let pal = light_pal();
+    draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, now);
+
+    // Start IME composition in the composer.
+    pane.preedit(Preedit::new("かな".into(), Some((0, 6))));
+    assert!(pane.has_preedit());
+    assert!(!pane.take_ime_cancel());
+
+    // Opening Find switches editors internally -> clears preedit and requests native IME cancel.
+    pane.key(Some(&KeyName::Char('f')), Mods { ctrl: true, shift: true, ..Mods::default() }, None, false, now);
+    assert!(pane.find_focused());
+    assert!(!pane.has_preedit(), "composer preedit cleared on switch to Find");
+    assert!(pane.take_ime_cancel(), "native IME cancel requested on internal editor switch");
+
+    // Start IME composition in Find, then press Escape to return to composer -> cancels again.
+    pane.preedit(Preedit::new("けん".into(), Some((0, 6))));
+    assert!(pane.has_preedit());
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert!(!pane.find_focused());
+    assert!(!pane.has_preedit(), "find preedit cleared on Escape back to composer");
+    assert!(pane.take_ime_cancel(), "native IME cancel requested when leaving Find");
+}
+
+#[test]
+fn running_pane_tick_clears_expired_working_deadline_and_draw_catches_up() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.run = RunState::Running;
+    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/proj"), String::new());
+    let t0 = Instant::now();
+    let pal = light_pal();
+
+    draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, t0);
+    let first_due = pane.next_deadline().expect("running pane schedules elapsed-time deadline");
+    assert!(first_due > t0);
+
+    // Tick after the deadline expires clears the stale working deadline instead of leaving it expired.
+    let t_later = first_due + Duration::from_secs(4);
+    assert!(pane.tick(t_later));
+    assert!(
+        pane.next_deadline().is_none_or(|d| d > t_later),
+        "tick must not leave an already-expired paint deadline armed"
+    );
+
+    // Drawing when shown again catches up elapsed time and schedules a fresh future deadline.
+    draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, t_later);
+    let next_due = pane.next_deadline().expect("shown running pane re-schedules next second");
+    assert!(next_due > t_later);
+}

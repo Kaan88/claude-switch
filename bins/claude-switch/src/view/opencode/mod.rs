@@ -80,6 +80,14 @@ struct PaneLayout {
     asks: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImeSurface {
+    Composer,
+    Find,
+    Asks,
+    PickerFilter,
+}
+
 pub struct OpenCodePane {
     port: Box<dyn Port>,
     folder: PathBuf,
@@ -114,6 +122,8 @@ pub struct OpenCodePane {
     window_focused: bool,
     conv_focused: bool,
     earlier_pending: bool,
+    ime_surface: ImeSurface,
+    ime_cancel_needed: bool,
 }
 
 impl OpenCodePane {
@@ -152,6 +162,8 @@ impl OpenCodePane {
             window_focused: true,
             conv_focused: false,
             earlier_pending: false,
+            ime_surface: ImeSurface::Composer,
+            ime_cancel_needed: false,
         };
         pane.drain();
         pane
@@ -164,6 +176,7 @@ impl OpenCodePane {
         if updates.is_empty() {
             return false;
         }
+        let had_preedit = self.has_preedit();
         let mut changed = false;
         for update in updates {
             match update {
@@ -206,11 +219,16 @@ impl OpenCodePane {
                 }
             }
         }
+        self.sync_ime_surface(had_preedit);
         changed
     }
 
     pub fn draft(&self) -> &str {
         self.composer.text()
+    }
+
+    fn outgoing_count(&self) -> usize {
+        self.status.outgoing.len() + self.extra_unsent.len()
     }
 
     /// The tab's saved row: folder, session, project, and unsent messages (never queued ones).
@@ -318,14 +336,62 @@ impl OpenCodePane {
                 changed |= o.redraw();
             }
         }
-        if self.working_deadline.is_some_and(|due| now >= due)
-            || self.anim_deadline.is_some_and(|due| now >= due)
-            || self.ui.scroll_deadline().is_some_and(|due| now >= due)
+        if self.working_deadline.is_some_and(|due| now >= due) {
+            self.working_deadline = None;
+            changed = true;
+        }
+        if self.anim_deadline.is_some_and(|due| now >= due) {
+            self.anim_deadline = None;
+            changed = true;
+        }
+        if self.ui.scroll_deadline().is_some_and(|due| now >= due)
             || self.ui.find_deadline().is_some_and(|due| now >= due)
         {
             changed = true;
         }
         changed
+    }
+
+    fn current_ime_surface(&self) -> ImeSurface {
+        if self.find_focused() {
+            ImeSurface::Find
+        } else if self.composer.picker_has_filter() {
+            ImeSurface::PickerFilter
+        } else if self.asks.has_focus() {
+            ImeSurface::Asks
+        } else {
+            ImeSurface::Composer
+        }
+    }
+
+    pub fn has_preedit(&self) -> bool {
+        self.composer.has_preedit()
+            || self.asks.has_preedit()
+            || self.ui.find().is_some_and(|f| f.field.preedit().is_some())
+    }
+
+    pub fn clear_all_preedits(&mut self) -> bool {
+        let mut cleared = self.composer.clear_all_preedits();
+        cleared |= self.asks.preedit(None).is_some();
+        if let Some(find) = self.ui.find_mut() {
+            cleared |= self.find_input.preedit(&mut find.field, None).redraw();
+        }
+        cleared
+    }
+
+    fn sync_ime_surface(&mut self, had_preedit: bool) {
+        let next = self.current_ime_surface();
+        if next != self.ime_surface {
+            if had_preedit || self.has_preedit() {
+                self.clear_all_preedits();
+                self.ime_cancel_needed = true;
+            }
+            self.ime_surface = next;
+        }
+    }
+
+    pub fn take_ime_cancel(&mut self) -> bool {
+        std::mem::take(&mut self.ime_cancel_needed)
     }
 
     pub fn ime_caret(&self) -> Option<Rect> {
@@ -383,7 +449,11 @@ impl OpenCodePane {
         let column = self.ui.column_for(area.x, area.w);
         let (_, box_w) = Composer::column_box(area, column);
 
-        let notice_text = self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let (notice_text, notice_warn) = if let Some(msg) = self.composer.limit_notice() {
+            (Some(msg.to_owned()), true)
+        } else {
+            (self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), false)
+        };
         let notice_line_h = if notice_text.is_some() { NOTICE_LINE_H } else { 0.0 };
 
         let composer_layout = self.composer.measure(p, area, column, &self.status, (area.h - notice_line_h).max(0.0));
@@ -476,12 +546,13 @@ impl OpenCodePane {
             self.blink,
         );
 
-        // 4. Quiet one-line `Status.notice` under the box.
+        // 4. Quiet one-line `Status.notice` (or composer limit refusal) under the box.
         if let Some(notice) = notice_text
             && notice_line_rect.h > 0.0
             && notice_line_rect.w > 8.0
         {
-            p.text(Face::Ui, 11.5, notice_line_rect.x, notice_line_rect.cy(), &notice, pal.muted, notice_line_rect.w);
+            let ink = if notice_warn { pal.warn } else { pal.muted };
+            p.text(Face::Ui, 11.5, notice_line_rect.x, notice_line_rect.cy(), &notice, ink, notice_line_rect.w);
         }
 
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
@@ -1012,6 +1083,21 @@ impl OpenCodePane {
         mods: Mods,
         now: Instant,
     ) -> Option<PaneEvent> {
+        let had_preedit = self.has_preedit();
+        let ev = self.pointer_press_inner(x, y, button, clicks, mods, now);
+        self.sync_ime_surface(had_preedit);
+        ev
+    }
+
+    fn pointer_press_inner(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Button,
+        clicks: u32,
+        mods: Mods,
+        now: Instant,
+    ) -> Option<PaneEvent> {
         self.mouse = (x, y);
         // 1. Conversation context menu.
         if let Some(mut menu) = self.conv_menu.take() {
@@ -1142,6 +1228,13 @@ impl OpenCodePane {
     }
 
     pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
+        let had_preedit = self.has_preedit();
+        let ev = self.pointer_release_inner(x, y, button, mods, now);
+        self.sync_ime_surface(had_preedit);
+        ev
+    }
+
+    fn pointer_release_inner(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
         self.mouse = (x, y);
         if self.find_input.is_dragging() {
             let area = self.find_field_area();
@@ -1186,7 +1279,8 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        let comp = self.composer.pointer_release(x, y, button, now, &self.status);
+        let outgoing_count = self.outgoing_count();
+        let comp = self.composer.pointer_release(x, y, button, now, &self.status, outgoing_count);
         if comp.taken() {
             return self.handle_composer_action(comp);
         }
@@ -1244,6 +1338,20 @@ impl OpenCodePane {
         repeat: bool,
         now: Instant,
     ) -> Option<PaneEvent> {
+        let had_preedit = self.has_preedit();
+        let ev = self.key_inner(name, mods, text, repeat, now);
+        self.sync_ime_surface(had_preedit);
+        ev
+    }
+
+    fn key_inner(
+        &mut self,
+        name: Option<&KeyName>,
+        mods: Mods,
+        text: Option<&str>,
+        repeat: bool,
+        now: Instant,
+    ) -> Option<PaneEvent> {
         // 1. Conversation context menu.
         if let Some(mut menu) = self.conv_menu.take() {
             if let Some(name) = name {
@@ -1276,7 +1384,8 @@ impl OpenCodePane {
 
         // 2. Composer popup (model/agent picker or editor context menu).
         if self.composer.popup_open() {
-            let act = self.composer.key(name, mods, text, repeat, &self.status);
+            let outgoing_count = self.outgoing_count();
+            let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
             return self.handle_composer_action(act);
         }
 
@@ -1348,7 +1457,8 @@ impl OpenCodePane {
         }
 
         // 7. Composer editor.
-        let act = self.composer.key(name, mods, text, repeat, &self.status);
+        let outgoing_count = self.outgoing_count();
+        let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
         if act.taken() {
             return self.handle_composer_action(act);
         }
@@ -1363,6 +1473,13 @@ impl OpenCodePane {
     }
 
     pub fn menu_key(&mut self, now: Instant) -> Option<PaneEvent> {
+        let had_preedit = self.has_preedit();
+        let ev = self.menu_key_inner(now);
+        self.sync_ime_surface(had_preedit);
+        ev
+    }
+
+    fn menu_key_inner(&mut self, now: Instant) -> Option<PaneEvent> {
         if self.find_focused() {
             let shift = Mods { shift: true, ..Mods::default() };
             return self.find_key(Some(&KeyName::F(10)), shift, None, now);
@@ -1438,18 +1555,7 @@ impl OpenCodePane {
     }
 
     pub fn ime_disabled(&mut self) -> Option<PaneEvent> {
-        if self.find_focused()
-            && let Some(find) = self.ui.find_mut()
-        {
-            let o = self.find_input.preedit(&mut find.field, None);
-            return o.redraw().then_some(PaneEvent::Redraw);
-        }
-        if self.asks.has_focus() && !self.composer.popup_open() {
-            let ev = self.asks.preedit(None);
-            return self.handle_ask_event(ev);
-        }
-        let act = self.composer.ime_disabled();
-        self.handle_composer_action(act)
+        self.clear_all_preedits().then_some(PaneEvent::Redraw)
     }
 
     fn find_key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, now: Instant) -> Option<PaneEvent> {
@@ -1602,6 +1708,18 @@ impl ChatPane for OpenCodePane {
     fn ime_disabled(&mut self) -> InputOutcome {
         let ev = OpenCodePane::ime_disabled(self);
         pane_event_to_outcome(ev, false)
+    }
+
+    fn has_preedit(&self) -> bool {
+        OpenCodePane::has_preedit(self)
+    }
+
+    fn clear_preedit(&mut self) -> bool {
+        OpenCodePane::clear_all_preedits(self)
+    }
+
+    fn take_ime_cancel(&mut self) -> bool {
+        OpenCodePane::take_ime_cancel(self)
     }
 
     fn ime_caret(&self) -> Option<Rect> {

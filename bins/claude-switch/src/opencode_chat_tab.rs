@@ -112,6 +112,15 @@ pub trait ChatPane {
     fn ime_disabled(&mut self) -> InputOutcome {
         InputOutcome::ignored()
     }
+    fn has_preedit(&self) -> bool {
+        false
+    }
+    fn clear_preedit(&mut self) -> bool {
+        self.ime_disabled().redraw
+    }
+    fn take_ime_cancel(&mut self) -> bool {
+        false
+    }
     fn ime_caret(&self) -> Option<Rect> {
         None
     }
@@ -501,24 +510,134 @@ impl AppState {
         self.finish_opencode_input(tab_id, now, out);
     }
 
-    pub fn opencode_chat_preedit(&mut self, cx: &mut Cx<'_, Msg>, preedit: Option<Preedit>) {
-        let now = cx.now();
-        let Some((tab_id, out)) =
-            self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut().map(|p| (t.id, p.preedit(preedit))))
-        else {
-            return;
-        };
-        self.finish_opencode_input(tab_id, now, out);
+    pub(crate) fn active_opencode_ime_tab(&self) -> Option<u64> {
+        (self.terminal_shown() && self.opencode_chat_active() && self.nothing_over() && !self.picture_overlay())
+            .then_some(self.tabs.active)
+            .flatten()
     }
 
-    pub fn opencode_chat_ime_disabled(&mut self, cx: &mut Cx<'_, Msg>) {
-        let now = cx.now();
-        let Some((tab_id, out)) =
-            self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut().map(|p| (t.id, p.ime_disabled())))
-        else {
-            return;
-        };
-        self.finish_opencode_input(tab_id, now, out);
+    /// Clears local preedit and requests native IME cancellation when focus leaves an OpenCode chat tab.
+    pub(crate) fn opencode_ime_leave(&mut self, leaving_tab: Option<u64>) {
+        let mut was_composing = false;
+        if let Some(id) = leaving_tab {
+            if self.opencode_ime_composing == Some(id) {
+                was_composing = true;
+                self.opencode_ime_composing = None;
+            }
+            if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+                if pane.has_preedit() {
+                    was_composing = true;
+                }
+                pane.clear_preedit();
+                let _ = pane.take_ime_cancel();
+            }
+            if self.opencode_ime_owner == Some(id) {
+                self.opencode_ime_owner = None;
+                self.opencode_ime_cancel_needed = true;
+            }
+        }
+        if let Some(id) = self.opencode_ime_composing.take() {
+            was_composing = true;
+            if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+                pane.clear_preedit();
+                let _ = pane.take_ime_cancel();
+            }
+        }
+        if was_composing {
+            self.opencode_ime_cancel_needed = true;
+            self.opencode_ime_drop_commit = true;
+        }
+    }
+
+    /// Handles an `Event::Preedit` update and tracks which OpenCode chat tab owns the active composition.
+    /// Returns true if an OpenCode pane handled or cleared preedit state.
+    pub(crate) fn opencode_ime_note_preedit(&mut self, now: Instant, preedit: Option<Preedit>) -> bool {
+        let is_some = preedit.is_some();
+        if is_some {
+            self.opencode_ime_drop_commit = false;
+        }
+        if let Some(id) = self.active_opencode_ime_tab() {
+            self.opencode_ime_owner = Some(id);
+            self.opencode_ime_composing = is_some.then_some(id);
+            let Some(out) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut().map(|p| p.preedit(preedit)))
+            else {
+                return false;
+            };
+            self.finish_opencode_input(id, now, out);
+            return true;
+        }
+        if let Some(prev) = self.opencode_ime_composing {
+            self.opencode_ime_leave(Some(prev));
+            return true;
+        }
+        false
+    }
+
+    /// Handles `Event::ImeDisabled` by clearing preedit on any composing OpenCode chat tab.
+    pub(crate) fn opencode_ime_note_disabled(&mut self, now: Instant) -> bool {
+        let mut handled = false;
+        if let Some(prev) = self.opencode_ime_composing.take()
+            && let Some(pane) = self.tabs.get_mut(prev).and_then(|t| t.opencode_chat.as_mut())
+        {
+            handled |= pane.clear_preedit();
+        }
+        if let Some(id) = self.active_opencode_ime_tab()
+            && let Some(out) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut().map(|p| p.ime_disabled()))
+        {
+            self.finish_opencode_input(id, now, out);
+            handled = true;
+        }
+        handled
+    }
+
+    /// True if an incoming `Event::Text` commit came from a cancelled OpenCode IME composition and
+    /// must be dropped before reaching another tab or field.
+    pub(crate) fn opencode_ime_should_drop_commit(&mut self) -> bool {
+        let current = self.active_opencode_ime_tab();
+        if let Some(comp_id) = self.opencode_ime_composing {
+            if current != Some(comp_id) {
+                self.opencode_ime_leave(Some(comp_id));
+            } else if let Some(pane) = self.tabs.get_mut(comp_id).and_then(|t| t.opencode_chat.as_mut())
+                && pane.take_ime_cancel()
+            {
+                self.opencode_ime_cancel_needed = true;
+                self.opencode_ime_drop_commit = true;
+                self.opencode_ime_composing = None;
+            }
+        }
+        if std::mem::take(&mut self.opencode_ime_drop_commit) {
+            return true;
+        }
+        self.opencode_ime_composing = None;
+        false
+    }
+
+    /// Synchronizes IME focus transitions out of OpenCode editors (tab switch, overlay, or internal
+    /// field switch) and asks the host to cancel any native composition before focus moves on.
+    pub(crate) fn sync_opencode_ime_transition(&mut self, cx: &mut Cx<'_, Msg>) {
+        let current = self.active_opencode_ime_tab();
+        if self.opencode_ime_owner != current {
+            if let Some(prev) = self.opencode_ime_owner {
+                self.opencode_ime_leave(Some(prev));
+            }
+            self.opencode_ime_owner = current;
+        }
+        if let Some(id) = current
+            && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut())
+            && pane.take_ime_cancel()
+        {
+            self.opencode_ime_cancel_needed = true;
+            self.opencode_ime_drop_commit = true;
+            self.opencode_ime_composing = None;
+        }
+        if std::mem::take(&mut self.opencode_ime_cancel_needed) {
+            let cancelled = cx.cancel_ime_composition();
+            if !cancelled && self.opencode_ime_drop_commit {
+                // On platforms where `cancel_ime_composition` is unsupported, detaching IME until
+                // the next frame discards the in-flight composition.
+                cx.set_ime_focus(None);
+            }
+        }
     }
 
     pub fn opencode_chat_ime_caret(&self) -> Option<Rect> {
@@ -612,7 +731,10 @@ impl AppState {
     }
 
     pub fn opencode_chat_deadline(&self) -> Option<Instant> {
-        self.tabs.list.iter().filter_map(|t| t.opencode_chat.as_ref()?.deadline()).min()
+        if !self.terminal_shown() {
+            return None;
+        }
+        self.tabs.shown()?.opencode_chat.as_ref()?.deadline()
     }
 
     pub fn opencode_chat_cursor(&self, x: f32, y: f32) -> Option<Cursor> {
@@ -620,31 +742,31 @@ impl AppState {
         self.opencode_chat_area.contains(x, y).then(|| pane.cursor(x, y))
     }
 
-    /// Runs due timer ticks for OpenCode chat panes (shown or hidden). True when a redraw is needed.
+    /// Runs due paint/interaction timer ticks for the shown OpenCode chat pane only.
+    /// Hidden chat tabs drain via `Msg::OpenCode` and catch up when shown.
     pub fn opencode_chat_tick(&mut self, cx: &mut Cx<'_, Msg>, now: Instant) -> bool {
-        let mut redraw = false;
-        let mut save = false;
-        let mut pending_actions = Vec::new();
-        let active = self.tabs.active;
-        for tab in &mut self.tabs.list {
-            let Some(pane) = &mut tab.opencode_chat else { continue };
-            if pane.deadline().is_some_and(|at| at <= now) {
-                let out = pane.tick(now);
-                redraw |= out.redraw && active == Some(tab.id);
-                save |= out.save;
-                if !out.actions.is_empty() {
-                    pending_actions.push((tab.id, out.actions));
-                }
-            }
+        let _ = cx;
+        self.opencode_chat_tick_at(now)
+    }
+
+    pub(crate) fn opencode_chat_tick_at(&mut self, now: Instant) -> bool {
+        if !self.terminal_shown() {
+            return false;
         }
-        for (tab_id, actions) in pending_actions {
-            self.apply_opencode_actions(tab_id, now, actions);
+        let Some((tab_id, out)) = self.tabs.shown_mut().and_then(|tab| {
+            let pane = tab.opencode_chat.as_mut()?;
+            pane.deadline().is_some_and(|at| at <= now).then(|| (tab.id, pane.tick(now)))
+        }) else {
+            return false;
+        };
+        let mut redraw = out.redraw;
+        if !out.actions.is_empty() {
+            self.apply_opencode_actions(tab_id, now, out.actions);
             redraw = true;
         }
-        if save {
+        if out.save {
             self.autosave_soon(now);
         }
-        let _ = cx;
         redraw
     }
 

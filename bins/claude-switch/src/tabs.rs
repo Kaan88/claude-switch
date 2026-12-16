@@ -139,6 +139,10 @@ impl Tab {
         self.opencode_chat.as_ref().map_or(0, |p| p.unsent_count())
     }
 
+    pub fn opencode_chat_has_draft(&self) -> bool {
+        self.opencode_chat.as_ref().and_then(|p| p.draft()).is_some_and(|d| !d.trim().is_empty())
+    }
+
     pub(crate) fn waiting_to_resume(&self) -> bool {
         self.memory.asleep().is_some() || self.stream.as_ref().is_some_and(|stream| stream.waiting.is_some())
     }

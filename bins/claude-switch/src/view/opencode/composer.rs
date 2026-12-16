@@ -77,6 +77,7 @@ struct PickerMenu {
     cascade: Cascade<PickerChoice>,
     filter_input: FieldInput,
     clear_held: bool,
+    has_preedit: bool,
 }
 
 /// What the composer wants `OpenCodePane` to act on.
@@ -100,6 +101,17 @@ impl ComposerAction {
     }
 }
 
+/// Maximum message/draft size accepted on typing, pasting, or sending (1 MiB).
+/// Saved rows and merged/restored text are never clipped silently; limits are refused up front.
+pub const MAX_DRAFT_BYTES: usize = 1024 * 1024;
+/// Maximum unresolved outgoing prompts allowed before refusing a new send.
+pub const MAX_OUTGOING_UNSENT: usize = 32;
+
+const DRAFT_LIMIT_MSG: &str = "Message box is at the 1 MiB limit. Shorten the draft to add more text.";
+const SEND_SIZE_LIMIT_MSG: &str = "This message is over the 1 MiB limit. Shorten it before sending.";
+const OUTGOING_LIMIT_MSG: &str =
+    "Too many unsent messages waiting (limit 32). Take one back or wait for one to send first.";
+
 /// Measured heights for laying out the composer inside a pane column.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BoxLayout {
@@ -122,6 +134,7 @@ pub(super) struct Composer {
     notice_hover: Option<InfoHit>,
     notice_pressed: Option<InfoHit>,
     picker: Option<PickerMenu>,
+    limit_notice: Option<String>,
     caret: Option<Rect>,
     scale: f32,
     high_contrast: bool,
@@ -167,6 +180,7 @@ impl Composer {
             notice_hover: None,
             notice_pressed: None,
             picker: None,
+            limit_notice: None,
             caret: None,
             scale: 1.0,
             high_contrast: false,
@@ -176,6 +190,19 @@ impl Composer {
 
     pub fn text(&self) -> &str {
         self.editor.text()
+    }
+
+    pub fn limit_notice(&self) -> Option<&str> {
+        self.limit_notice.as_deref()
+    }
+
+    fn would_exceed_draft_limit(&self, added_bytes: usize) -> bool {
+        if added_bytes == 0 {
+            return false;
+        }
+        let current = self.editor.text().len();
+        let replacing = if self.editor.has_selection() { self.editor.selected_text().len() } else { 0 };
+        current.saturating_sub(replacing).saturating_add(added_bytes) > MAX_DRAFT_BYTES
     }
 
     pub fn has_selection(&self) -> bool {
@@ -211,6 +238,27 @@ impl Composer {
 
     pub fn picker_kind(&self) -> Option<PickerKind> {
         self.picker.as_ref().map(|p| p.kind)
+    }
+
+    pub fn picker_has_filter(&self) -> bool {
+        self.picker.as_ref().and_then(|p| p.cascade.menu(0)).is_some_and(mdshared_ui::menu::Menu::has_filter)
+    }
+
+    pub fn has_preedit(&self) -> bool {
+        self.editor.preedit().is_some() || self.picker.as_ref().is_some_and(|p| p.has_preedit)
+    }
+
+    pub fn clear_all_preedits(&mut self) -> bool {
+        let mut changed = self.editor.preedit_input(None).redraw();
+        if let Some(picker) = &mut self.picker {
+            picker.has_preedit = false;
+            if let Some(root) = picker.cascade.menu_mut(0)
+                && let Some(ff) = root.filter_field_mut()
+            {
+                changed |= picker.filter_input.preedit(ff.field_mut(), None).redraw();
+            }
+        }
+        changed
     }
 
     pub fn ime_caret(&self) -> Option<Rect> {
@@ -586,7 +634,7 @@ impl Composer {
         };
         cascade.set_high_contrast(self.high_contrast);
         let filter_input = FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true);
-        self.picker = Some(PickerMenu { kind, cascade, filter_input, clear_held: false });
+        self.picker = Some(PickerMenu { kind, cascade, filter_input, clear_held: false, has_preedit: false });
         self.hover = None;
         self.notice_hover = None;
     }
@@ -812,7 +860,15 @@ impl Composer {
         self.apply_cascade_outcome(outcome)
     }
 
-    pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, now: Instant, status: &Status) -> ComposerAction {
+    pub fn pointer_release(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Button,
+        now: Instant,
+        status: &Status,
+        outgoing_count: usize,
+    ) -> ComposerAction {
         if let Some(picker) = &mut self.picker {
             let scale = self.scale;
             if let Some(root) = picker.cascade.menu_mut(0)
@@ -860,7 +916,7 @@ impl Composer {
         if let Some(pressed) = self.pressed.take() {
             if self.hit_toolbar(x, y) == Some(pressed) {
                 return match pressed {
-                    ToolbarHit::Send => self.try_send(status),
+                    ToolbarHit::Send => self.try_send(status, outgoing_count),
                     ToolbarHit::Stop => {
                         if status.run == RunState::Running {
                             ComposerAction::Stop
@@ -902,6 +958,7 @@ impl Composer {
         text: Option<&str>,
         repeat: bool,
         status: &Status,
+        outgoing_count: usize,
     ) -> ComposerAction {
         if self.picker.is_some() {
             return self.picker_key(name, mods, text, repeat);
@@ -921,9 +978,14 @@ impl Composer {
             if self.editor.preedit().is_none() {
                 match name {
                     KeyName::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
-                        return self.try_send(status);
+                        return self.try_send(status, outgoing_count);
                     }
                     KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt => {
+                        if self.would_exceed_draft_limit(1) {
+                            self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
+                            return ComposerAction::Redraw;
+                        }
+                        self.limit_notice = None;
                         self.editor.insert("\n");
                         return ComposerAction::Redraw;
                     }
@@ -938,6 +1000,7 @@ impl Composer {
                         if self.editor.has_selection() {
                             let cut = self.editor.selected_text().to_owned();
                             self.editor.delete_selection();
+                            self.limit_notice = None;
                             return ComposerAction::Copy(cut);
                         }
                         return ComposerAction::Taken;
@@ -947,6 +1010,14 @@ impl Composer {
                         return ComposerAction::Redraw;
                     }
                     _ => {}
+                }
+                if !mods.ctrl
+                    && !mods.alt
+                    && let Some(typed) = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+                    && self.would_exceed_draft_limit(typed.len())
+                {
+                    self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
+                    return ComposerAction::Redraw;
                 }
             }
         }
@@ -1019,6 +1090,7 @@ impl Composer {
                 && root.has_filter()
                 && let Some(ff) = root.filter_field_mut()
             {
+                picker.has_preedit = false;
                 let o = picker.filter_input.text(ff.field_mut(), text);
                 if o == FieldOutcome::Edited {
                     root.hover = None;
@@ -1027,6 +1099,11 @@ impl Composer {
             }
             return ComposerAction::Taken;
         }
+        if !text.is_empty() && self.would_exceed_draft_limit(text.len()) {
+            self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
+            return ComposerAction::Redraw;
+        }
+        self.limit_notice = None;
         let o = self.editor.text_input(text);
         self.map_editor_outcome(o)
     }
@@ -1037,17 +1114,15 @@ impl Composer {
                 && root.has_filter()
                 && let Some(ff) = root.filter_field_mut()
             {
+                picker.has_preedit = preedit.is_some();
                 let o = picker.filter_input.preedit(ff.field_mut(), preedit);
                 return if o.redraw() { ComposerAction::Redraw } else { ComposerAction::Taken };
             }
+            picker.has_preedit = false;
             return ComposerAction::Taken;
         }
         let o = self.editor.preedit_input(preedit);
         self.map_editor_outcome(o)
-    }
-
-    pub fn ime_disabled(&mut self) -> ComposerAction {
-        self.preedit_input(None)
     }
 
     fn map_editor_outcome(&mut self, outcome: Outcome) -> ComposerAction {
@@ -1063,6 +1138,7 @@ impl Composer {
                 if self.editor.has_selection() {
                     let cut = self.editor.selected_text().to_owned();
                     self.editor.delete_selection();
+                    self.limit_notice = None;
                     ComposerAction::Copy(cut)
                 } else {
                     ComposerAction::Redraw
@@ -1076,9 +1152,11 @@ impl Composer {
                 self.paste_clipboard(true);
                 ComposerAction::Redraw
             }
-            Outcome::Edited | Outcome::Redraw | Outcome::Focus | Outcome::Find | Outcome::AppMenu(_) => {
+            Outcome::Edited => {
+                self.limit_notice = None;
                 ComposerAction::Redraw
             }
+            Outcome::Redraw | Outcome::Focus | Outcome::Find | Outcome::AppMenu(_) => ComposerAction::Redraw,
             Outcome::Taken => ComposerAction::Taken,
             Outcome::Unused => ComposerAction::Unused,
             _ => ComposerAction::Redraw,
@@ -1091,6 +1169,11 @@ impl Composer {
             return false;
         }
         let text = if as_plain { plain } else { crate::view::chat::rich_paste(plain, || html) };
+        if self.would_exceed_draft_limit(text.len()) {
+            self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
+            return true;
+        }
+        self.limit_notice = None;
         self.editor.insert(&text)
     }
 
@@ -1099,10 +1182,15 @@ impl Composer {
             return;
         };
         let text = if as_plain { plain } else { crate::view::chat::rich_paste(plain, platform::clipboard_html) };
+        if self.would_exceed_draft_limit(text.len()) {
+            self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
+            return;
+        }
+        self.limit_notice = None;
         self.editor.insert(&text);
     }
 
-    fn try_send(&mut self, status: &Status) -> ComposerAction {
+    fn try_send(&mut self, status: &Status, outgoing_count: usize) -> ComposerAction {
         if !matches!(status.link, LinkState::Ready { .. }) {
             return ComposerAction::Taken;
         }
@@ -1110,6 +1198,15 @@ impl Composer {
         if text.trim().is_empty() {
             return ComposerAction::Taken;
         }
+        if text.len() > MAX_DRAFT_BYTES {
+            self.limit_notice = Some(SEND_SIZE_LIMIT_MSG.into());
+            return ComposerAction::Redraw;
+        }
+        if outgoing_count >= MAX_OUTGOING_UNSENT {
+            self.limit_notice = Some(OUTGOING_LIMIT_MSG.into());
+            return ComposerAction::Redraw;
+        }
+        self.limit_notice = None;
         self.editor.set_text("");
         ComposerAction::Send(text)
     }

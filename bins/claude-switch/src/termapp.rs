@@ -333,6 +333,7 @@ impl AppState {
             return;
         }
         self.clear_session_text_focus();
+        self.opencode_ime_leave(before);
         if let Some(tab) = before.and_then(|id| self.tabs.get_mut(id)) {
             tab.focused_term_mut().stop_pointer();
             if let Some(pane) = &mut tab.pane {
@@ -342,10 +343,17 @@ impl AppState {
                 chat.press_lost();
             }
         }
+        let at = Instant::now();
+        // A hidden OpenCode chat suppresses paint timers while away; catch up overdue ones when shown.
+        if let Some(tab) = now.and_then(|id| self.tabs.get_mut(id))
+            && let Some(chat) = &mut tab.opencode_chat
+            && chat.deadline().is_some_and(|due| due <= at)
+        {
+            chat.tick(at);
+        }
         if !self.window_focused {
             return;
         }
-        let at = Instant::now();
         for (id, on) in [(before, false), (now, true)] {
             if let Some(tab) = id.and_then(|id| self.tabs.get_mut(id)) {
                 if let Some(chat) = &mut tab.opencode_chat {
@@ -387,20 +395,27 @@ impl AppState {
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
         if tab.is_opencode_chat() {
-            // Closing an OpenCode chat leaves its session running on the server; ask only when
-            // a message may not have reached OpenCode yet.
+            // Closing an OpenCode chat leaves its session running on the server; ask when
+            // messages may not have reached OpenCode yet or the message box holds a draft.
             let unsent = tab.opencode_chat_unsent_count();
-            if unsent > 0 {
-                let text = if unsent == 1 {
-                    "This message may not have reached OpenCode. Closing the tab discards it; the session keeps running in OpenCode.".to_owned()
-                } else {
-                    format!(
-                        "These {unsent} messages may not have reached OpenCode. Closing the tab discards them; the session keeps running in OpenCode."
-                    )
-                };
+            let has_draft = tab.opencode_chat_has_draft();
+            if unsent > 0 || has_draft {
+                let mut parts = Vec::new();
+                match unsent {
+                    0 => {}
+                    1 => parts
+                        .push("This message may not have reached OpenCode. Closing the tab discards it.".to_owned()),
+                    n => parts.push(format!(
+                        "These {n} messages may not have reached OpenCode. Closing the tab discards them."
+                    )),
+                }
+                if has_draft {
+                    parts.push("The message box holds an unsent draft. Closing the tab discards it.".to_owned());
+                }
+                parts.push("The session keeps running in OpenCode.".to_owned());
                 self.dialog = Some(Dialog::Confirm {
                     title: "Close this tab?".into(),
-                    text,
+                    text: parts.join(" "),
                     ok: "Close".into(),
                     then: Pending::CloseTab(id),
                 });
@@ -442,13 +457,23 @@ impl AppState {
         self.delete_after_dropped(id);
         let before = self.tabs.active;
         if before == Some(id) {
+            self.opencode_ime_leave(Some(id));
             self.tabs.close(id);
             let now = self.tabs.active;
-            if let Some(tab) = now.and_then(|n| self.tabs.get(n))
-                && self.window_focused
-                && let Some(b) = input::encode_focus(true, &tab.focused_term().screen.modes())
-            {
-                tab.focused_term().write(&b);
+            if let Some(tab) = now.and_then(|n| self.tabs.get_mut(n)) {
+                if let Some(chat) = &mut tab.opencode_chat {
+                    let at = Instant::now();
+                    if chat.deadline().is_some_and(|due| due <= at) {
+                        chat.tick(at);
+                    }
+                    if self.window_focused {
+                        chat.focus(at, true);
+                    }
+                } else if self.window_focused
+                    && let Some(b) = input::encode_focus(true, &tab.focused_term().screen.modes())
+                {
+                    tab.focused_term().write(&b);
+                }
             }
         } else {
             self.tabs.close(id);
@@ -478,8 +503,11 @@ impl AppState {
         }
         let n = self.tabs.running();
         let unsent: usize = self.tabs.list.iter().map(crate::tabs::Tab::opencode_chat_unsent_count).sum();
+        let saved = self.win_file.restore_tabs != crate::winfile::RestoreTabs::Never;
+        let lost_drafts: usize =
+            if saved { 0 } else { self.tabs.list.iter().filter(|tab| tab.opencode_chat_has_draft()).count() };
         let handovers = self.handover_close_note();
-        if n == 0 && unsent == 0 && handovers.is_none() {
+        if n == 0 && unsent == 0 && lost_drafts == 0 && handovers.is_none() {
             return true;
         }
         // The confirmation replaces the dialog: an open review waits in the strip if you stay.
@@ -490,7 +518,6 @@ impl AppState {
             1 => parts.push("A terminal tab is still running. Its program ends.".to_string()),
             n => parts.push(format!("{n} terminal tabs are still running. Their programs end.")),
         }
-        let saved = self.win_file.restore_tabs != crate::winfile::RestoreTabs::Never;
         match (unsent, saved) {
             (0, _) => {}
             (1, true) => parts.push("This message may not have reached OpenCode. It is kept in the saved tab.".into()),
@@ -499,6 +526,11 @@ impl AppState {
                 parts.push(format!("{m} messages may not have reached OpenCode. They are kept in the saved tabs."));
             }
             (m, false) => parts.push(format!("{m} messages may not have reached OpenCode.")),
+        }
+        match lost_drafts {
+            0 => {}
+            1 => parts.push("An OpenCode chat tab holds an unsent draft. Closing the window discards it.".into()),
+            m => parts.push(format!("{m} OpenCode chat tabs hold unsent drafts. Closing the window discards them.")),
         }
         if let Some(note) = handovers {
             parts.push(note);
