@@ -28,15 +28,21 @@ as the fallback. There is no web view or OpenCode crate dependency.
   when the folder is unavailable. **Started with** is a hint because the terminal can change
   sessions. The terminal stays alive until chat attaches.
   Its split shells move to separate tabs. Unfinished answers and rejection reasons stay in memory
-  through a switch. **Review unfinished work…** shows them while requests load. Once OpenCode
-  returns the request list, Switch keeps answers only for requests still present. Switch warns before
-  discarding work on **Close**, **Close others**, closing the main pane of a split tab, or
-  quitting. **Restart to update** waits until you resolve the unfinished OpenCode work.
+  through a switch. **Review unfinished work…** shows them while requests load. Switch removes
+  an answer only when a complete question list for its own session no longer includes the request.
+  A rejection reason follows the permission list for that session. A parent session’s list cannot
+  clear subagent drafts. Failed or unreadable lists leave the corresponding work intact.
+  If a list remains unavailable, choose **Discard answers…** in the review and confirm.
+  This clears only the answers and rejection reasons shown. It leaves the message draft and
+  unsent messages alone. Switch warns before discarding work on **Close**, **Close others**,
+  closing the main pane of a split tab, or quitting. **Restart to update** waits until you
+  resolve the unfinished OpenCode work.
 - If the session was deleted or moved, or its folder is missing, open **Review unfinished work…**
   from the original tab's menu. The scrollable view works offline. **Copy** copies its text.
   **Copy to new chat** puts a copy in a new draft in the original folder when it is available.
-  Neither action sends anything or changes the original. **Close tab…** asks before discarding
-  the original work. When a missing folder returns, press Enter to retry opening chat.
+  Neither action sends anything or changes the original. When no answers are pending,
+  **Close tab…** asks before discarding the original work. When a missing folder returns,
+  press Enter to retry opening chat.
 - Choosing a session already in another chat focuses that tab, including while OpenCode is
   acknowledging its first message. The original picker keeps its own work. If the original
   session creation was never acknowledged, **New session** keeps the parked draft and starts
@@ -98,8 +104,47 @@ as the fallback. There is no web view or OpenCode crate dependency.
   chat IDs and terminals launched in that batch. Earlier terminal launch hints cannot block a
   chat from reopening. Saved split shells reopen in their own tabs
   when the main pane becomes a chat or reuses another tab.
-- The Sessions list and the session rows in the command palette come from Claude’s transcripts.
-  OpenCode history is fetched on demand and stays out of that index.
+
+## Sessions and the command palette
+
+**Show OpenCode sessions** is on by default. Use the switch beside Archive in Sessions
+or the same switch in **Settings → OpenCode**, just below the chat preference. It controls
+both Sessions and Ctrl+K. Turning it off removes the OpenCode rows and leaves Claude’s
+selection, transcript index and scan alone. The chat’s folder-specific `/sessions` picker
+works either way.
+
+With **All** selected, look for the **OpenCode** badge beside the folder. Search by title
+or folder, including `title:` and `in:`. The palette searches titles and shows OpenCode
+and the folder in the hint. The rows use the server’s last update time. Claude’s pins,
+threads and group order stay in place. Claude-only filters and conversation search,
+handover, usage and account history use only Claude sessions.
+
+The list refreshes in the background on enable and alongside a normal refresh. It reads
+the chat server registration, checks compatibility and walks `GET /api/session` without a
+directory filter. All pages share a five-second deadline. Only unarchived root sessions
+are shown. A missing server, timeout or error leaves the list with a quiet **Unavailable**
+beside the switch. Listing never starts a server, invokes the CLI or writes OpenCode data.
+
+Switch automatically selects only Claude rows. To open an OpenCode session, select it
+with the arrow keys and press Enter, double-click it or choose it in Ctrl+K. If new rows
+would change a pressed row or displace the selection from the palette results, reopen
+Ctrl+K to see them. Both clicks in Sessions must hit the same target. A selected row
+follows its session ID across refreshes. Enter verifies the folder and project displayed
+when you press it. Switch reuses an open tab when possible. A terminal’s launch ID and
+folder are the only available hint if someone changed sessions inside the terminal.
+For a new tab, **Use Switch's own chat for new
+OpenCode tabs** chooses native chat or `opencode --session`. The first terminal launch
+asks for confirmation. Switch verifies the ID, directory, project and root status before
+opening or reusing a tab, after any confirmation. During that check Switch ignores input
+so it cannot reach the previous session. Escape cancels. The check ends within five seconds.
+Switch ignores repeats of the opening key and any keys pressed during verification
+until you release each one, even after cancellation or failure.
+Reusing a split terminal focuses its OpenCode pane. A remaining shell alone
+does not count as a running OpenCode session.
+
+The private live harness checks handover and switching both ways in `live_18`. In `live_19`
+it creates sessions in two folders, lists both and verifies each target. Run these scenarios
+through `tools/opencode-record/live.py` only.
 
 ## Decisions
 

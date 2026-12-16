@@ -95,7 +95,8 @@ impl AppState {
 
     /// No popup, menu, palette or dialog is over the window.
     pub fn nothing_over(&self) -> bool {
-        self.dialog.is_none()
+        !self.oc_history.pending()
+            && self.dialog.is_none()
             && self.palette.is_none()
             && self.menu.is_none()
             && !self.accounts_dd.is_open()
@@ -721,6 +722,9 @@ impl AppState {
     }
 
     pub fn paste(&mut self) {
+        if self.oc_history.pending() {
+            return;
+        }
         if self.opencode_chat_paste(Instant::now()) {
             return;
         }

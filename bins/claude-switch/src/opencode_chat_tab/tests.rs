@@ -924,7 +924,9 @@ fn missing_session_work_can_be_reviewed_and_copied_without_attaching() {
     let other = app.tabs.active.unwrap();
     assert_ne!(other, id);
     app.tab_menu_chosen(now, id, crate::tabcontrols::REVIEW_OPENCODE);
-    let Some(Dialog::Confirm { then: Pending::ReviewOpenCode(tab), text, .. }) = app.dialog.as_ref() else { panic!() };
+    let Some(Dialog::Confirm { then: Pending::ReviewOpenCode { tab, .. }, text, .. }) = app.dialog.as_ref() else {
+        panic!()
+    };
     assert_eq!(*tab, id);
     assert!(text.contains("taken back") && text.contains("uncertain"));
     let expected = text.clone();

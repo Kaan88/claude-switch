@@ -322,6 +322,20 @@ pub struct SessionList {
     pub rows: Result<std::sync::Arc<[SessionSummary]>, &'static str>,
 }
 
+/// A successful request list can retire drafts only for its own session and kind.
+/// The sequence distinguishes a new empty list from an unrelated status update.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct RequestLists {
+    pub forms: std::collections::HashMap<String, RequestList>,
+    pub permissions: std::collections::HashMap<String, RequestList>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestList {
+    pub sequence: u64,
+    pub ids: std::collections::HashSet<String>,
+}
+
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
@@ -344,6 +358,7 @@ pub struct Status {
     pub outgoing: Vec<Outgoing>,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
+    pub request_lists: std::sync::Arc<RequestLists>,
     /// Older messages can be loaded ([`Command::Earlier`]).
     pub has_earlier: bool,
     /// The conversation was read at least once (it may be empty).
@@ -496,6 +511,9 @@ pub trait Port: Send {
 /// subagent's permission is answered on the subagent's session.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
+    AllSessions {
+        cursor: Option<String>,
+    },
     Sessions {
         folder: PathBuf,
         cursor: Option<String>,

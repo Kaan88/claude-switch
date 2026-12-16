@@ -2,12 +2,14 @@
 //! model catalog filtering and selection tracking.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::opencode_chat::types::{
     AgentInfo, Ask, AskKey, Choice, Decision, Field, FieldKind, FormAsk, ModelInfo, ModelRef, PermissionAsk,
+    RequestList, RequestLists,
 };
 
 const MAX_CHILDREN: usize = 64;
@@ -63,6 +65,7 @@ pub(super) struct AsksState {
     settled_order: VecDeque<(AskKind, String, String)>,
     next_revision: u64,
     refresh_seq: u64,
+    pub(super) lists: Arc<RequestLists>,
 }
 
 impl AsksState {
@@ -81,6 +84,7 @@ impl AsksState {
     /// timers, marks any previously in-flight answers as needing fresh confirmation, and bumps
     /// every pending ask's revision so stale UI clicks from the previous connection cannot fire.
     pub(super) fn on_connected(&mut self) {
+        self.lists = Arc::default();
         self.settled.clear();
         self.settled_order.clear();
         let seq = self.refresh_seq;
@@ -277,6 +281,36 @@ impl AsksState {
         true
     }
 
+    /// Record absence only for complete, readable lists. The card queue can be
+    /// capped or changed by a subsequent event, so it cannot prove absence.
+    fn record_list(&mut self, kind: AskKind, session: &str, rows: &[Value], sequence: u64) {
+        if rows.len() > MAX_ASKS {
+            return;
+        }
+        let mut ids = HashSet::new();
+        for row in rows {
+            let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else { return };
+            if row["sessionID"].as_str() != Some(session) {
+                return;
+            }
+            if kind == AskKind::Form
+                && let Some(status) = row["state"]["status"].as_str()
+                && status != "pending"
+            {
+                continue;
+            }
+            ids.insert(id.to_owned());
+        }
+        let lists = Arc::make_mut(&mut self.lists);
+        let by_session = match kind {
+            AskKind::Form => &mut lists.forms,
+            AskKind::Permission => &mut lists.permissions,
+        };
+        if by_session.get(session).is_none_or(|old| old.sequence < sequence) {
+            by_session.insert(session.to_owned(), RequestList { sequence, ids });
+        }
+    }
+
     /// Replaces all pending permissions for `session` with the server snapshot (keeping any that
     /// were not settled and preserving oldest-first order for already-known entries).
     pub(super) fn apply_permissions_snapshot(
@@ -287,6 +321,9 @@ impl AsksState {
         snapshot_seq: u64,
     ) {
         let Some(arr) = extract_data_array(body) else { return };
+        if self.is_owned_session(root, session) && body["more"] != true {
+            self.record_list(AskKind::Permission, session, arr, snapshot_seq);
+        }
         let mut live_ids: HashSet<String> = HashSet::new();
         for item in arr.iter().take(MAX_ASKS) {
             if let Some(perm) = parse_permission(root, self, item) {
@@ -310,6 +347,9 @@ impl AsksState {
     /// Replaces all pending forms for `session` with the server snapshot.
     pub(super) fn apply_forms_snapshot(&mut self, root: Option<&str>, session: &str, body: &Value, snapshot_seq: u64) {
         let Some(arr) = extract_data_array(body) else { return };
+        if self.is_owned_session(root, session) && body["more"] != true {
+            self.record_list(AskKind::Form, session, arr, snapshot_seq);
+        }
         let mut live_ids: HashSet<String> = HashSet::new();
         for item in arr.iter().take(MAX_ASKS) {
             if let Some(status) = item.get("state").and_then(|s| s.get("status")).and_then(Value::as_str)

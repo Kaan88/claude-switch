@@ -2791,6 +2791,7 @@ impl Chat {
                     _ => None,
                 }))
                 .collect(),
+            request_lists: self.asks.lists.clone(),
             asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
             has_earlier: self.conversation.has_earlier(),
             loaded: self.loaded,

@@ -428,10 +428,17 @@ impl crate::tabs::Tab {
                 parts.push(format!("{status}\n{}", message.text));
             }
         }
-        if let Some(answers) = self.parked_answers.as_deref().or_else(|| self.opencode_chat.as_ref()?.answers()) {
-            parts.extend(answers.review_drafts());
-        }
+        parts.extend(self.review_answers());
         parts.join("\n\n")
+    }
+
+    fn review_answers(&self) -> Vec<String> {
+        self.parked_answers
+            .as_deref()
+            .into_iter()
+            .chain(self.opencode_chat.as_ref().and_then(|pane| pane.answers()))
+            .flat_map(crate::view::opencode::Asks::review_drafts)
+            .collect()
     }
 
     fn park_answers(&mut self) {
@@ -451,8 +458,35 @@ impl AppState {
             title: "Unfinished OpenCode work".into(),
             text: tab.review_text(),
             ok: "Copy".into(),
-            then: Pending::ReviewOpenCode(id),
+            then: Pending::ReviewOpenCode { tab: id, answers: tab.opencode_work().answers },
         });
+    }
+
+    pub(crate) fn ask_discard_opencode_answers(&mut self, id: u64) {
+        let Some(tab) = self.tabs.get(id) else { return };
+        let text = tab.review_answers().join("\n\n");
+        if text.is_empty() {
+            return;
+        }
+        self.confirm_scroll = 0.0;
+        self.dialog = Some(Dialog::Confirm {
+            title: "Discard these answers and reasons?".into(),
+            text,
+            ok: "Discard".into(),
+            then: Pending::DiscardOpenCodeAnswers(id),
+        });
+    }
+
+    pub(crate) fn discard_opencode_answers(&mut self, id: u64, reviewed: &str) {
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        if tab.review_answers().join("\n\n") != reviewed {
+            self.toast("Answers changed. Review them again before discarding.".into(), Instant::now());
+            return;
+        }
+        tab.parked_answers = None;
+        if let Some(asks) = tab.opencode_chat.as_mut().and_then(|pane| pane.asks_mut()) {
+            asks.discard_drafts();
+        }
     }
 
     pub(crate) fn copy_work_to_new_chat(&mut self, id: u64, text: String) {
@@ -677,7 +711,7 @@ impl AppState {
         self.open_native_chat(attach, draft, false)
     }
 
-    fn open_native_chat(
+    pub(crate) fn open_native_chat(
         &mut self,
         mut attach: Attach,
         mut draft: Option<String>,

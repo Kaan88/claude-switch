@@ -324,6 +324,7 @@ pub fn tip_of(t: Target) -> Option<&'static str> {
         Target::Refresh => "Read the sessions again (F5)",
         Target::MenuButton => "Accounts, settings and more",
         Target::NewSession => "Choose a folder, account and app for a new session (Ctrl+N)",
+        Target::OpenCodeSessions => crate::list::opencode::LABEL,
         Target::ArchiveMenu => "Archive older sessions or manage the archive",
         Target::ArchivePick(_) => "Select this archived session for unarchiving",
         Target::SearchClear => "Clear the search",

@@ -1,7 +1,7 @@
 //! One on-demand project listing per pane. A second opening supersedes any unfinished
 //! walk. Each page goes back through the hub so other chats and Stop can make progress.
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -18,11 +18,15 @@ const FAILED: &str = "Could not load sessions. Try /sessions again.";
 pub(crate) struct Listing {
     request: u64,
     cursors: HashSet<String>,
-    rows: HashMap<String, SessionSummary>,
+    rows: HashMap<String, (SessionSummary, PathBuf)>,
 }
 
 impl Listing {
     pub(crate) fn append(&mut self, body: &Value, folder: &Path) -> Result<Option<String>, &'static str> {
+        self.append_page(body, Some(folder))
+    }
+
+    pub(crate) fn append_page(&mut self, body: &Value, folder: Option<&Path>) -> Result<Option<String>, &'static str> {
         let data = body["data"].as_array().ok_or(FAILED)?;
         // Even the final non-empty page can have a next cursor.
         if data.is_empty() {
@@ -35,11 +39,19 @@ impl Listing {
             let Some(id) = row["id"].as_str().filter(|id| crate::opencode_chat_tab::valid_id(id)) else {
                 continue;
             };
-            if !in_folder(row, folder, None) {
+            let Some(dir) = row["location"]["directory"].as_str().filter(|s| !s.is_empty()) else { continue };
+            if folder.is_some_and(|f| !same_folder(Path::new(dir), f))
+                || (folder.is_none() && !Path::new(dir).is_absolute())
+            {
                 continue;
             }
             let updated = row["time"]["updated"].as_u64().or_else(|| row["time"]["created"].as_u64()).unwrap_or(0);
-            if self.rows.get(id).is_some_and(|prev| prev.updated >= updated) {
+            // Only history feeds the calendar, which applies a local offset
+            // to signed milliseconds. Ignore dates beyond the year 9999.
+            if folder.is_none() && updated > 253_402_300_799_999 {
+                continue;
+            }
+            if self.rows.get(id).is_some_and(|prev| prev.0.updated >= updated) {
                 continue;
             }
             let title = row["title"]
@@ -52,7 +64,8 @@ impl Listing {
                 .collect::<String>();
             let title = if title.is_empty() { id.to_owned() } else { title };
             let project = row["projectID"].as_str().map(str::to_owned);
-            self.rows.insert(id.to_owned(), SessionSummary { id: id.to_owned(), title, updated, project });
+            self.rows
+                .insert(id.to_owned(), (SessionSummary { id: id.to_owned(), title, updated, project }, dir.into()));
         }
         let next = body["cursor"]["next"].as_str().filter(|c| !c.is_empty());
         if let Some(cursor) = next
@@ -86,8 +99,11 @@ pub(crate) fn same_folder(left: &Path, right: &Path) -> bool {
 
 impl Listing {
     pub(crate) fn sorted(self) -> Vec<SessionSummary> {
+        self.all().into_iter().map(|(s, _)| s).collect()
+    }
+    pub(crate) fn all(self) -> Vec<(SessionSummary, PathBuf)> {
         let mut rows: Vec<_> = self.rows.into_values().collect();
-        rows.sort_unstable_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        rows.sort_unstable_by(|(a, _), (b, _)| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
         rows
     }
 }

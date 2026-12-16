@@ -1596,3 +1596,23 @@ fn live_18_handover_and_flip_both_ways() {
     other.drain();
     assert_eq!(other.count_prompt("Continue private handover."), 1);
 }
+
+#[test]
+#[ignore = "live test: run via tools/opencode-record/live.py"]
+fn live_19_sessions_all_folders_and_verified_open() {
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let other = folder.join("other-folder");
+    std::fs::create_dir_all(&other).unwrap();
+    let seeds = [folder, other].map(|dir| (seed_session_with_permissions(&reg, &dir, json!([])), dir));
+    let config = live_hub_config(reg).link;
+    let budget = Duration::from_secs(5);
+    let rows = super::link::list_all(config.clone(), budget).unwrap();
+    for (id, dir) in seeds {
+        let (row, path) = rows.iter().find(|(row, _)| row.id == id).expect("root listed");
+        assert!(super::session::listing::same_folder(path, &dir));
+        assert!(!row.title.is_empty() && row.updated > 0);
+        let target = super::types::SessionTarget { id, project: row.project.clone() };
+        assert_eq!(super::link::verify_listed(config.clone(), dir, target.clone(), budget).unwrap(), target);
+    }
+}

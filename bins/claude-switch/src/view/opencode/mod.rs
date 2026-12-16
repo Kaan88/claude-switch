@@ -338,10 +338,10 @@ impl OpenCodePane {
                     self.staged_sends.retain(|s| s.operation > ack);
                     self.adopting_unsent.retain(|s| s.operation > ack);
                     self.staged_take_backs.retain(|s| s.operation > ack);
-                    if st.wrong_location || st.session_sync_pending || (!st.loaded && st.asks.is_empty()) {
+                    if st.wrong_location || st.session_sync_pending {
                         self.asks.suspend();
                     } else {
-                        self.asks.set(&st.asks);
+                        self.asks.update_requests(&st.asks, &st.request_lists);
                     }
                     if self.revert.boundary_changed(st.revert.as_ref()) {
                         self.revert.close();

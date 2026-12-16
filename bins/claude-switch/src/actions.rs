@@ -406,7 +406,9 @@ impl AppState {
                 }
             }
             OPEN_LAST => {
-                if let Some(id) = self.selected_session().map(|s| s.id.clone()) {
+                if let Some(choice) = self.selected_history() {
+                    self.open_history(choice);
+                } else if let Some(id) = self.selected_session().map(|s| s.id.clone()) {
                     self.open_last(now, &id);
                 }
             }
@@ -463,7 +465,9 @@ impl AppState {
                 }
             }
             x if x >= SESSION_BASE => {
-                if let Some(id) = self.palette_session(x).map(str::to_owned) {
+                if let Some(choice) = self.oc_history.palette.get(&x).cloned() {
+                    self.open_history(choice);
+                } else if let Some(id) = self.palette_session(x).map(str::to_owned) {
                     self.select(&id);
                     self.reveal_selected();
                     self.command(now, OPEN_LAST, None);
@@ -1920,6 +1924,7 @@ impl AppState {
         for (k, a) in self.config.accounts.iter().enumerate() {
             entries.push(Entry::new(ACCOUNT_BASE + k as u32, format!("Switch to account {}", a.name)).group(1));
         }
+        let mut times = Vec::new();
         for (i, s) in self.sessions.iter().enumerate() {
             if !self.listed(s) {
                 continue;
@@ -1928,6 +1933,17 @@ impl AppState {
             let entry = SESSION_BASE + i as u32;
             session_entries.insert(entry, s.id.clone());
             entries.push(Entry::new(entry, format!("Open {}", self.title_of(s))).hint(folder).group(2));
+            if self.config.show_opencode_sessions {
+                times.push(s.last_active_ms);
+            }
+        }
+        self.oc_history.palette.clear();
+        self.oc_history.snapshot = None;
+        if self.config.show_opencode_sessions {
+            if self.oc_history.loading.is_some() && self.oc_history.rows.is_empty() {
+                self.oc_history.snapshot = Some((entries.clone(), times.clone()));
+            }
+            entries = self.oc_history.merge_palette(entries, times);
         }
         let mut p = Palette::new();
         p.set_groups(vec![(0, "Commands".into()), (1, "Accounts".into()), (2, "Sessions".into())]);
@@ -1946,7 +1962,9 @@ impl AppState {
 
     pub fn row_menu(&mut self, entry: usize, anchor: Rect) {
         if let Some(mdshared_ui::sections::Entry::Heading(g)) = self.sections.entry(entry) {
-            if let Some(key) = self.groups[g].key.strip_prefix("folder:") {
+            if let Some(key) = self.groups[g].key.strip_prefix("folder:")
+                && self.groups[g].rows.iter().any(|&i| i < self.sessions.len())
+            {
                 self.context_folder = Some(key.to_string());
                 let mut items = vec![
                     Item::new(HIDE_FOLDER, "Folder hidden"),

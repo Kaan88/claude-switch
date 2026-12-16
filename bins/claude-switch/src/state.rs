@@ -140,6 +140,7 @@ pub enum Target {
     Pin(usize),
     ListMode(claude_switch_core::grouping::Mode),
     ListGrouping,
+    OpenCodeSessions,
     ThreadToggle(usize),
     Related(usize),
     ListFilter(Filter),
@@ -224,6 +225,8 @@ pub struct ViewGroup {
     pub name: String,
     /// The folder, lower case, as the key of its collapsed state.
     pub key: String,
+    /// View indices. Values below sessions.len() are Claude rows. Higher
+    /// indices address OpenCode history only. Use session_at or history_at.
     pub rows: Vec<usize>,
 }
 
@@ -384,12 +387,14 @@ pub struct AppState {
     pub menu: Option<(MenuKind, Menu<u32>)>,
     pub context_folder: Option<String>,
     pub palette: Option<Palette>,
+    pub oc_history: crate::list::opencode::History,
     pub palette_sessions: HashMap<u32, String>,
     pub keymap: Keymap,
     pub tip: Tooltip<Target>,
     pub hits: Vec<(Rect, Target)>,
     pub hover: Option<Target>,
     pub pressed: Option<Target>,
+    pub(crate) list_press: Option<crate::list::RowPress>,
     /// A Chat press belongs to this tab and, on a card, to the painted revision and page.
     pub chat_press_subject: Option<(u64, Option<(u64, usize)>)>,
     pub mouse: (f32, f32),
@@ -585,12 +590,14 @@ impl AppState {
             menu: None,
             context_folder: None,
             palette: None,
+            oc_history: Default::default(),
             palette_sessions: HashMap::new(),
             keymap: Keymap::new(crate::actions::COMMANDS),
             tip: Tooltip::new(),
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            list_press: None,
             chat_press_subject: None,
             mouse: (-1.0, -1.0),
             row_anchor: None,
@@ -735,6 +742,7 @@ impl AppState {
         .ok();
         if self.scan_job.is_some() {
             self.last_scan = Some(now);
+            self.load_opencode_history();
         }
     }
 
@@ -786,6 +794,7 @@ impl AppState {
         if let Some(reader) = &mut self.details_reader {
             changed |= crate::keytrace::time("details_collect", || reader.collect());
         }
+        changed |= self.collect_opencode_history();
         changed |= self.take_conversation_search();
         changed |= self.take_related();
         changed |= self.take_folder_check();
@@ -854,6 +863,9 @@ impl AppState {
         self.reload_new_session();
         let keep = self.selected.clone();
         self.last_account = None;
+        if self.history_cursor().is_some() {
+            return;
+        }
         match keep {
             Some(id)
                 if self.by_id.contains_key(&id)
@@ -876,6 +888,9 @@ impl AppState {
 
     /// The session of a list entry, when it is a row.
     pub fn session_at(&self, entry: usize) -> Option<usize> {
+        self.view_index(entry).filter(|&i| i < self.sessions.len())
+    }
+    pub fn view_index(&self, entry: usize) -> Option<usize> {
         match self.sections.entry(entry)? {
             Entry::Row { group, row } => self.groups.get(group)?.rows.get(row).copied(),
             Entry::Heading(_) => None,
@@ -894,7 +909,15 @@ impl AppState {
     }
 
     pub fn select_first(&mut self) {
-        match self.sections.nav(None, mdshared_ui::rows::Nav::Home).and_then(|e| self.session_at(e)) {
+        self.oc_history.selected = None;
+        // Automatic selection belongs to the transcript list. Only explicit
+        // pointer or keyboard navigation can select an OpenCode row.
+        let first = self.sections.nav(None, mdshared_ui::rows::Nav::Home);
+        match first.and_then(|e| {
+            (e..self.sections.len())
+                .filter(|&entry| self.sections.is_shown(entry))
+                .find_map(|entry| self.session_at(entry))
+        }) {
             Some(i) => {
                 let id = self.sessions[i].id.clone();
                 self.select(&id);
@@ -910,6 +933,7 @@ impl AppState {
 
     /// Selects a session and starts reading its preview.
     pub fn select(&mut self, id: &str) {
+        self.oc_history.selected = None;
         if self.selected.as_deref() == Some(id) {
             return;
         }

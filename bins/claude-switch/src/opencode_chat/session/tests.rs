@@ -1198,6 +1198,9 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
         h.reply(ticket, res);
     }
 
+    assert!(h.status.request_lists.forms.contains_key("ses_001"));
+    assert!(!h.status.request_lists.forms.contains_key("ses_child"));
+    assert!(!h.status.request_lists.permissions.contains_key("ses_child"));
     // Machine asks child's permissions and forms.
     let (cp, _) =
         h.take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child")).expect("child perms");
@@ -1209,6 +1212,8 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
     );
     h.reply(cf, Ok(json!({"data": []})));
 
+    assert!(h.status.request_lists.permissions["ses_child"].ids.contains("per_child"));
+    assert!(h.status.request_lists.forms["ses_child"].ids.is_empty());
     // Oldest first: parent then child, child carries subagent label.
     assert_eq!(h.status.asks.len(), 2);
     assert_eq!(h.status.asks[0].id(), "per_parent");
@@ -3046,4 +3051,35 @@ fn rejected_attachment_hides_and_blocks_child_permissions_and_forms() {
         r,
         Request::PermissionReply { .. } | Request::FormReply { .. } | Request::FormCancel { .. }
     )));
+}
+
+#[test]
+fn history_success_does_not_confirm_failed_or_unreadable_request_lists() {
+    for forms_failed in [true, false] {
+        for result in [
+            Err(RequestError::Refused { status: 500, tag: "error".into(), message: "failed".into() }),
+            Err(RequestError::Unreadable("broken json".into())),
+            Ok(json!({"data":null})),
+            Ok(json!({"data":[{}]})),
+            Ok(json!({"data":[],"more":true})),
+        ] {
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+            let (ticket, _) = h
+                .take_call(|r| {
+                    if forms_failed {
+                        matches!(r, Request::Forms { .. })
+                    } else {
+                        matches!(r, Request::Permissions { .. })
+                    }
+                })
+                .unwrap();
+            h.reply(ticket, result);
+            h.reply_all_sync_empty("ses_001");
+            assert!(h.status.loaded && !h.status.session_sync_pending);
+            let lists = &h.status.request_lists;
+            assert_eq!(lists.forms.contains_key("ses_001"), !forms_failed);
+            assert_eq!(lists.permissions.contains_key("ses_001"), forms_failed);
+        }
+    }
 }

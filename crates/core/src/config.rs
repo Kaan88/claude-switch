@@ -353,6 +353,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         meaning,
         helpers,
         opencode_chat: flag("openCodeChat", true),
+        show_opencode_sessions: flag("showOpenCodeSessions", true),
         updates: UpdatePrefs::read(&file["updates"]),
         welcome_seen: flag("welcomeSeen", damaged || !file.is_null() || app_files_exist(roots)),
         import_folder: str_field(&file, "importFolder").unwrap_or_default().to_owned(),
@@ -567,6 +568,7 @@ fn config_value(config: &Config) -> Value {
         "compact": config.compact.json(),
         "meaning": config.meaning.json(),
         "helpers": config.helpers.json(),
+        "showOpenCodeSessions": config.show_opencode_sessions,
         "openCodeChat": config.opencode_chat,
         "updates": config.updates.json(),
         "welcomeSeen": config.welcome_seen,
@@ -1006,9 +1008,12 @@ mod tests {
         assert!(c.opencode_chat);
         put(&file, "{}");
         assert!(load(&roots).opencode_chat);
+        assert!(c.show_opencode_sessions);
+        c.show_opencode_sessions = false;
         c.opencode_chat = true;
         save(&roots, &c).unwrap();
         assert!(load(&roots).opencode_chat);
+        assert!(!load(&roots).show_opencode_sessions);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"openCodeChat\""), "{text}");
         let mut edited = load(&roots);

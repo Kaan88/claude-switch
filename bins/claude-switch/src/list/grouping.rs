@@ -143,14 +143,14 @@ impl AppState {
             .collect();
         // Better matches first within each group, newest first among equals.
         rows.sort_unstable_by_key(|&(score, i)| (std::cmp::Reverse(score), newest(&i)));
-        let rows: Vec<usize> = rows.into_iter().map(|(_, i)| i).collect();
+        let ranked = rows;
         by_id.sort_unstable_by_key(newest);
 
         let mut groups = Vec::<ViewGroup>::new();
         let mut by_key = HashMap::new();
         let mut buckets: [Vec<usize>; 5] = Default::default();
         let mut pinned = Vec::new();
-        for i in rows {
+        for &(_, i) in &ranked {
             let s = &self.sessions[i];
             let (key, name) = match mode {
                 Mode::Threads => {
@@ -225,6 +225,7 @@ impl AppState {
         if !by_id.is_empty() {
             groups.insert(0, ViewGroup { name: "Session id".into(), key: "session-id".into(), rows: by_id });
         }
+        self.merge_history(&mut groups, &parsed, &calendar, &ranked);
         groups
     }
 
@@ -234,7 +235,12 @@ impl AppState {
 
     pub(crate) fn project_heading_summary(&self, group: &ViewGroup, now: u64, offset: i32) -> Option<String> {
         let counts = self.grouping.project_summary.get(&group.key)?;
-        let newest = self.sessions[*group.rows.first()?].last_active_ms;
+        let i = *group.rows.first()?;
+        let newest = if let Some(s) = self.sessions.get(i) {
+            s.last_active_ms
+        } else {
+            self.oc_history.rows.get(i - self.sessions.len())?.0.updated
+        };
         Some(format!("{} · {counts}", crate::list::ago_at(now, newest, offset)))
     }
 

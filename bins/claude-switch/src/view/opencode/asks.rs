@@ -41,6 +41,7 @@ mod shots;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mdshared_ui::cursor::Cursor;
@@ -52,7 +53,7 @@ use mdshared_ui::theme::Palette;
 use serde_json::Value;
 
 use crate::fieldmouse::with_gfx;
-use crate::opencode_chat::types::{Ask, AskKey, Command, Decision, Field, FieldKind, FormAsk};
+use crate::opencode_chat::types::{Ask, AskKey, Command, Decision, Field, FieldKind, FormAsk, RequestLists};
 
 /// How long a newly appeared or moved card ignores clicks and keys, matching Claude's cards.
 const ARM_DELAY: Duration = Duration::from_millis(500);
@@ -383,8 +384,7 @@ pub(super) struct PaintedLayout {
 
 #[derive(Default)]
 pub struct Asks {
-    // An empty loaded snapshot is authoritative. A port still syncing has no snapshot.
-    loaded: bool,
+    lists: Arc<RequestLists>,
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
     pub(super) reject_fields: HashMap<AskDraftKey, TextEntry>,
@@ -455,6 +455,15 @@ impl Asks {
         notes
     }
 
+    /// A local discard leaves the requests and any in-flight reply alone.
+    pub(crate) fn discard_drafts(&mut self) {
+        self.clear_focus();
+        self.pressed = None;
+        self.drafts.clear();
+        self.reject_fields.clear();
+        self.set(&self.asks.clone());
+    }
+
     /// Carry only editable answers. Cards, authorization and pointer state must
     /// come from the newly verified session.
     pub(crate) fn inherit_drafts(&mut self, old: &mut Self) {
@@ -463,16 +472,44 @@ impl Asks {
         self.drafts.extend(old.drafts.drain());
         self.reject_fields.extend(old.reject_fields.drain());
         // The replacement port may already have produced its first snapshot.
-        if self.loaded {
-            self.set(&self.asks.clone());
-        }
+        let lists = std::mem::take(&mut self.lists);
+        self.update_requests(&self.asks.clone(), &lists);
     }
 
     pub(super) fn suspend(&mut self) {
-        if self.loaded {
-            let mut old = std::mem::take(self);
-            self.inherit_drafts(&mut old);
+        if !self.asks.is_empty() {
+            // Keep the last consumed sequences. A failed refresh must not
+            // turn an older successful list into new evidence of absence.
+            self.cancel_all_fields();
+            self.clear_all_preedits();
+            *self = Self {
+                drafts: std::mem::take(&mut self.drafts),
+                reject_fields: std::mem::take(&mut self.reject_fields),
+                lists: self.lists.clone(),
+                ..Self::default()
+            };
         }
+    }
+
+    /// A history load, an event or another session's list is not evidence
+    /// that a request disappeared. Apply each successful list just once.
+    pub(super) fn update_requests(&mut self, asks: &[Ask], lists: &Arc<RequestLists>) {
+        if !Arc::ptr_eq(&self.lists, lists) {
+            self.drafts.retain(|(session, id), _| {
+                lists.forms.get(session).is_none_or(|list| {
+                    self.lists.forms.get(session).is_some_and(|old| old.sequence >= list.sequence)
+                        || list.ids.contains(id)
+                })
+            });
+            self.reject_fields.retain(|(session, id), _| {
+                lists.permissions.get(session).is_none_or(|list| {
+                    self.lists.permissions.get(session).is_some_and(|old| old.sequence >= list.sequence)
+                        || list.ids.contains(id)
+                })
+            });
+            self.lists = lists.clone();
+        }
+        self.set(asks);
     }
 
     /// Updates the queue of pending asks (oldest first). Preserves typed text and ticks
@@ -484,21 +521,6 @@ impl Asks {
         let prev_front_dkey = self.asks.first().map(draft_key);
         let next_front_dkey = asks.first().map(draft_key);
 
-        self.loaded = true;
-        // Inherited drafts may never have had a card in this pane. Reconcile
-        // both maps against the incoming snapshot, including an empty one.
-        self.drafts.retain(|(session, id), _| {
-            asks.iter().any(|ask| {
-                matches!(ask, Ask::Form(f)
-                if f.fields.is_some() && f.key.session == *session && f.key.id == *id)
-            })
-        });
-        self.reject_fields.retain(|(session, id), _| {
-            asks.iter().any(|ask| {
-                matches!(ask, Ask::Permission(p)
-                if p.key.session == *session && p.key.id == *id)
-            })
-        });
         self.asks = asks.to_vec();
         for ask in &self.asks {
             match ask {
