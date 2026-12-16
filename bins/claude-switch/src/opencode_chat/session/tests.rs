@@ -3121,7 +3121,7 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
             h.advance(Duration::from_secs(20));
             h.feed(Input::Tick);
             assert_eq!(h.status.answers.processed, 1);
-            assert_eq!(h.status.answers.dispatched, 1);
+            assert!(h.status.answers.possible.is_empty());
             assert_eq!(h.status.answers.in_flight, [(kind, "ses_001".into(), "req".into())]);
             let before = h.status.request_lists.clone();
             assert!(before.settled.is_empty());
@@ -3141,7 +3141,7 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
                         }
                     }));
                     assert_eq!(h.status.answers.processed, 2);
-                    assert_eq!(h.status.answers.dispatched, 1);
+                    assert_eq!(h.status.answers.possible, [1]);
                 }
                 "refused" => {
                     h.reply(
@@ -3167,6 +3167,70 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
             assert_eq!(before.forms, after.forms);
             assert_eq!(before.permissions, after.permissions);
             assert_eq!(after.settled.contains(&(kind, "ses_001".into(), "req".into())), !failed);
+        }
+    }
+}
+
+#[test]
+fn refused_or_unsent_retry_never_replaces_a_timed_out_answer() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for refusal in [
+            RequestError::NotSent,
+            RequestError::Refused { status: 409, tag: "settled".into(), message: "already settled".into() },
+            RequestError::Refused { status: 400, tag: "invalid".into(), message: "invalid answer".into() },
+        ] {
+            for event_first in [true, false] {
+                let mut h = Harness::new(attach_session("ses_001"));
+                h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+                h.reply_all_sync_empty("ses_001");
+                let (created, settled, request) = match kind {
+                    AskKind::Form => (
+                        "form.created",
+                        "form.replied",
+                        json!({"id":"req","sessionID":"ses_001","title":"Answer","fields":[{"key":"text","type":"string"}]}),
+                    ),
+                    AskKind::Permission => (
+                        "permission.asked",
+                        "permission.replied",
+                        json!({"id":"req","sessionID":"ses_001","action":"shell","resources":["ls"],"save":[]}),
+                    ),
+                };
+                h.feed(Input::Event { generation: 1, event: json!({"id":"new","type":created,"data":request}) });
+                let submit = |h: &mut Harness, text: &str| {
+                    let key = h.ask_key("req");
+                    h.feed(Input::Command(match kind {
+                        AskKind::Form => {
+                            Command::FormReply { key, answer: [("text".into(), json!(text))].into_iter().collect() }
+                        }
+                        AskKind::Permission => {
+                            Command::Permission { key, decision: Decision::Reject, message: Some(text.into()) }
+                        }
+                    }));
+                    h.take_call(|r| matches!(r, Request::FormReply { .. } | Request::PermissionReply { .. })).unwrap().0
+                };
+                let first = submit(&mut h, "A");
+                h.reply(first, Err(RequestError::Lost));
+                let (refresh, _) =
+                    h.take_call(|r| matches!(r, Request::Forms { .. } | Request::Permissions { .. })).unwrap();
+                h.reply(refresh, Ok(json!({"data":[request]})));
+                let retry = submit(&mut h, "B");
+                assert_eq!(h.status.answers.possible, [1]);
+                let event = Input::Event {
+                    generation: 1,
+                    event: json!({"id":"settled","type":settled,"data":{"sessionID":"ses_001","requestID":"req","id":"req"}}),
+                };
+                if event_first {
+                    h.feed(event);
+                    assert!(!h.status.answers.in_flight.is_empty());
+                    h.reply(retry, Err(refusal.clone()));
+                } else {
+                    h.reply(retry, Err(refusal.clone()));
+                    h.feed(event);
+                }
+                assert_eq!(h.status.answers.processed, 2);
+                assert!(h.status.answers.in_flight.is_empty() && h.status.asks.is_empty());
+                assert_eq!(h.status.answers.possible, [1]);
+            }
         }
     }
 }

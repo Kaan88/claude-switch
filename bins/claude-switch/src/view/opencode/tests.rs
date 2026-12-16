@@ -1924,3 +1924,41 @@ fn resend_blocks_switch_until_worker_acknowledges() {
     pane.drain();
     assert!(!pane.switching_blocked());
 }
+
+#[test]
+fn current_request_error_and_retained_answer_have_separate_lines() {
+    use crate::opencode_chat::types::{AskKey, AskKind};
+    let port = FakePort::new();
+    let mut st = ready_status();
+    let permission = |id: &str| {
+        Ask::Permission(PermissionAsk {
+            key: AskKey { session: "ses_01".into(), id: id.into(), revision: 1 },
+            subagent: None,
+            action: "edit".into(),
+            resources: vec!["src/main.rs".into()],
+            save: vec![],
+            message: None,
+            incomplete: false,
+        })
+    };
+    st.asks = vec![permission("old")];
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.asks.reject_fields.values_mut().next().unwrap().field.set_text("unsent");
+    Arc::make_mut(&mut st.request_lists).settled.insert((AskKind::Permission, "ses_01".into(), "old".into()));
+    st.asks = vec![permission("new")];
+    port.push_status(st.clone());
+    pane.drain();
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900., 760., 1., now);
+    let y = pane.layout.asks.y;
+    st.notice = Some("OpenCode refused the new reply.".into());
+    port.push_status(st);
+    pane.drain();
+    let lines = pane.notice_lines();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].0, "OpenCode refused the new reply.");
+    assert!(lines[1].0.contains("Review unfinished work"));
+    draw_frame(&mut pane, &dark_pal(), 900., 760., 1., now);
+    assert_eq!(pane.layout.asks.y, y - super::NOTICE_LINE_H);
+}

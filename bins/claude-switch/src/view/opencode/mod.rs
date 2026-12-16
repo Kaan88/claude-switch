@@ -753,6 +753,23 @@ impl OpenCodePane {
         true
     }
 
+    fn notice_lines(&self) -> Vec<(String, bool)> {
+        let mut lines = Vec::new();
+        if let Some(message) = self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push((message.to_owned(), false));
+        }
+        if let Some(message) = self.composer.limit_notice() {
+            lines.push((message.to_owned(), true));
+        }
+        // Without a live request the recovery notice has its own card.
+        if !self.asks.is_empty()
+            && let Some(note) = self.asks.retained_notice()
+        {
+            lines.push((format!("{note} Review unfinished work in the tab menu."), true));
+        }
+        lines
+    }
+
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, now: Instant, motion: bool, focused: bool) {
         self.scale = p.scale;
         self.window_focused = focused;
@@ -774,16 +791,8 @@ impl OpenCodePane {
         let column = self.ui.column_for(main_area.x, main_area.w);
         let (_, box_w) = Composer::column_box(main_area, column);
 
-        let (notice_text, notice_warn) = if let Some(msg) = self.composer.limit_notice() {
-            (Some(msg.to_owned()), true)
-        } else if !self.asks.is_empty()
-            && let Some(notice) = self.asks.retained_notice()
-        {
-            (Some(format!("{notice} Review unfinished work in the tab menu.")), true)
-        } else {
-            (self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), false)
-        };
-        let notice_line_h = if notice_text.is_some() { NOTICE_LINE_H } else { 0.0 };
+        let notices = self.notice_lines();
+        let notice_line_h = NOTICE_LINE_H * notices.len() as f32;
 
         let composer_layout =
             self.composer.measure(p, main_area, column, &self.status, (main_area.h - notice_line_h).max(0.0));
@@ -921,13 +930,13 @@ impl OpenCodePane {
             }
         }
 
-        // 4. Quiet one-line `Status.notice` (or composer limit refusal) under the box.
-        if let Some(notice) = notice_text
-            && notice_line_rect.h > 0.0
-            && notice_line_rect.w > 8.0
-        {
-            let ink = if notice_warn { pal.warn } else { pal.muted };
-            p.text(Face::Ui, 11.5, notice_line_rect.x, notice_line_rect.cy(), &notice, ink, notice_line_rect.w);
+        // 4. Each notice has its own line under the composer.
+        if notice_line_rect.w > 8.0 {
+            for (i, (notice, warning)) in notices.iter().enumerate() {
+                let ink = if *warning { pal.warn } else { pal.muted };
+                let y = notice_line_rect.y + (i as f32 + 0.5) * NOTICE_LINE_H;
+                p.text(Face::Ui, 11.5, notice_line_rect.x, y, notice, ink, notice_line_rect.w);
+            }
         }
 
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.

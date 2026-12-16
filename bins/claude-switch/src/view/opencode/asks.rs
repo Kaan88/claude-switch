@@ -453,29 +453,74 @@ fn reason_version(entry: &TextEntry) -> Vec<AnswerField> {
 
 type RequestKey = (AskKind, String, String);
 
+type Version = Vec<AnswerField>;
+
+#[derive(Default)]
+struct Submissions {
+    possible: Vec<Version>,
+    edited: bool,
+}
+
+struct Attempt {
+    seq: u64,
+    version: Version,
+    // A settlement event or list can beat the HTTP result. Keep the
+    // current answer available for review until we know that result.
+    settled: Option<Version>,
+}
+
 #[derive(Default)]
 struct AnswerHistory {
-    submitted: HashMap<RequestKey, Vec<AnswerField>>,
+    submitted: HashMap<RequestKey, Submissions>,
+    pending: HashMap<RequestKey, Attempt>,
     retained: Vec<String>,
     earlier_sent: bool,
 }
 
 impl AnswerHistory {
-    fn settle(&mut self, key: RequestKey, current: Vec<AnswerField>) {
-        let sent = self.submitted.remove(&key);
-        if current.is_empty() || sent.as_ref() == Some(&current) {
+    fn settle(&mut self, key: RequestKey, current: Version) {
+        if let Some(attempt) = self.pending.get_mut(&key) {
+            attempt.settled = Some(current);
             return;
         }
-        self.earlier_sent |= sent.is_some();
+        let sent = self.submitted.remove(&key).unwrap_or_default();
+        if current.is_empty() || (!sent.edited && sent.possible.contains(&current)) {
+            return;
+        }
+        self.earlier_sent |= !sent.possible.is_empty();
         self.retained.extend(current.iter().map(AnswerField::review));
+    }
+
+    fn finish(&mut self, progress: &AnswerProgress) {
+        let done: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(key, attempt)| attempt.seq <= progress.processed && !progress.in_flight.contains(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in done {
+            let attempt = self.pending.remove(&key).unwrap();
+            if progress.possible.contains(&attempt.seq) {
+                let sent = self.submitted.entry(key.clone()).or_default();
+                if !sent.possible.contains(&attempt.version) {
+                    sent.possible.push(attempt.version);
+                }
+                sent.edited = false;
+            }
+            if let Some(current) = attempt.settled {
+                self.settle(key, current);
+            }
+        }
+    }
+
+    fn awaiting_result(&self) -> impl Iterator<Item = &AnswerField> {
+        self.pending.values().filter_map(|a| a.settled.as_ref()).flatten()
     }
 }
 
 #[derive(Default)]
 pub struct Asks {
     history: AnswerHistory,
-    // Captured at handoff, promoted only if the worker dispatched the command.
-    queued_answer: Option<(u64, RequestKey, Vec<AnswerField>)>,
     lists: Arc<RequestLists>,
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
@@ -504,6 +549,7 @@ pub struct Asks {
 impl Asks {
     pub(crate) fn has_drafts(&self) -> bool {
         !self.history.retained.is_empty()
+            || self.history.awaiting_result().next().is_some()
             || self.reject_fields.values().any(|entry| !entry.field.text().is_empty())
             || self.drafts.values().flat_map(|form| &form.fields).any(|field| {
                 field.text_entry().is_some_and(|entry| !entry.field.text().is_empty())
@@ -519,6 +565,7 @@ impl Asks {
     /// Read-only recovery does not need the original server cards to be available.
     pub(crate) fn review_drafts(&self) -> Vec<String> {
         let mut notes = self.history.retained.clone();
+        notes.extend(self.history.awaiting_result().map(AnswerField::review));
         for field in self
             .drafts
             .values()
@@ -535,7 +582,6 @@ impl Asks {
     pub(crate) fn discard_drafts(&mut self) {
         self.clear_focus();
         self.pressed = None;
-        self.queued_answer = None;
         self.history = AnswerHistory::default();
         self.drafts.clear();
         self.reject_fields.clear();
@@ -547,6 +593,10 @@ impl Asks {
     pub(crate) fn inherit_drafts(&mut self, old: &mut Self) {
         old.cancel_all_fields();
         old.clear_all_preedits();
+        // Reply sequence numbers belong to the old worker. Without its final
+        // result, keep any answer whose card already disappeared.
+        self.history.retained.extend(old.history.awaiting_result().map(AnswerField::review));
+        old.history.pending.clear();
         self.history.submitted.extend(old.history.submitted.drain());
         self.history.retained.append(&mut old.history.retained);
         self.history.earlier_sent |= std::mem::take(&mut old.history.earlier_sent);
@@ -565,7 +615,6 @@ impl Asks {
             self.clear_all_preedits();
             *self = Self {
                 history: std::mem::take(&mut self.history),
-                queued_answer: self.queued_answer.take(),
                 drafts: std::mem::take(&mut self.drafts),
                 reject_fields: std::mem::take(&mut self.reject_fields),
                 lists: self.lists.clone(),
@@ -606,7 +655,9 @@ impl Asks {
     }
 
     pub(super) fn retained_notice(&self) -> Option<&'static str> {
-        if self.history.earlier_sent {
+        if self.history.awaiting_result().next().is_some() {
+            Some("Request closed. Waiting for the reply result.")
+        } else if self.history.earlier_sent {
             Some("An earlier version was sent. Your edits are unsent.")
         } else if !self.history.retained.is_empty() {
             Some("Request closed. Your answers are unsent.")
@@ -676,8 +727,9 @@ impl Asks {
     /// and tells the user instead of staying stuck in "Sending…".
     pub fn send_failed(&mut self) {
         // Port rejection is synchronous. The worker never saw this command.
-        self.queued_answer = None;
-        self.answers.in_flight.pop();
+        if let Some(key) = self.answers.in_flight.pop() {
+            self.history.pending.remove(&key);
+        }
         self.answers.processed -= 1;
         self.slow_at = None;
         self.notice = Some(("Could not send reply right now — try again.".into(), true));
@@ -1325,11 +1377,7 @@ impl Asks {
         // A status queued before our latest click cannot unlock it. Once
         // caught up, the worker's outstanding HTTP requests are authoritative.
         if progress.processed >= self.answers.processed {
-            if let Some((seq, key, version)) = self.queued_answer.take()
-                && progress.dispatched == seq
-            {
-                self.history.submitted.insert(key, version);
-            }
+            self.history.finish(progress);
             self.answers.clone_from(progress);
             if !self.is_pending() {
                 self.slow_at = None;
@@ -1467,13 +1515,28 @@ impl Asks {
             self.hover = None;
             self.clear_all_preedits();
         }
-        if outcome == FieldOutcome::Edited || outcome == FieldOutcome::Focus {
+        if outcome == FieldOutcome::Edited {
             self.on_field_edited(slot);
+        } else if outcome == FieldOutcome::Focus {
+            self.prepare_field(slot);
         }
         Some(AskEvent::Redraw)
     }
 
+    fn note_edit(&mut self) {
+        let Some(ask) = self.asks.first() else { return };
+        let kind = if matches!(ask, Ask::Form(_)) { AskKind::Form } else { AskKind::Permission };
+        if let Some(sent) = self.history.submitted.get_mut(&(kind, ask.session().to_owned(), ask.id().to_owned())) {
+            sent.edited = true;
+        }
+    }
+
     fn on_field_edited(&mut self, slot: FieldSlot) {
+        self.note_edit();
+        self.prepare_field(slot);
+    }
+
+    fn prepare_field(&mut self, slot: FieldSlot) {
         self.notice = None;
         let FieldSlot::Form(fi) = slot else { return };
         let Some(draft) = self.front_draft_mut() else { return };
@@ -1720,6 +1783,7 @@ impl Asks {
                     }
                     _ => return None,
                 }
+                self.note_edit();
                 self.focus = Some(FocusTarget::FieldOption(fi, oi));
                 self.notice = None;
                 Some(AskEvent::Redraw)
@@ -1738,6 +1802,7 @@ impl Asks {
                         *val = Some(yes);
                     }
                 }
+                self.note_edit();
                 self.focus = Some(FocusTarget::FieldYesNo(fi, yes));
                 self.notice = None;
                 Some(AskEvent::Redraw)
@@ -1782,7 +1847,11 @@ impl Asks {
             AskKind::Form => self.drafts.get(&draft).map(FormDraft::version),
             AskKind::Permission => self.reject_fields.get(&draft).map(reason_version),
         };
-        self.queued_answer = version.map(|value| (self.answers.processed, (kind, draft.0, draft.1), value));
+        if let Some(version) = version {
+            self.history
+                .pending
+                .insert((kind, draft.0, draft.1), Attempt { seq: self.answers.processed, version, settled: None });
+        }
     }
 
     fn mark_pending(&mut self, key: AskKey, now: Instant) {

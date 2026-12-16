@@ -1772,7 +1772,7 @@ fn submitted_answers(asks: &mut Asks) {
         let seq = asks.answers.processed + 1;
         asks.answers.processed = seq;
         asks.queue_version(kind, &ask_key(id));
-        asks.sync_answers(&AnswerProgress { processed: seq, dispatched: seq, ..Default::default() });
+        asks.sync_answers(&AnswerProgress { processed: seq, possible: [seq].into(), ..Default::default() });
     }
 }
 
@@ -1994,7 +1994,8 @@ fn slow_answer(success: bool) {
         asks.sync_answers(&AnswerProgress::default());
         assert!(asks.is_pending());
         let request = (kind, "ses_1".to_owned(), "req".to_owned());
-        let mut progress = AnswerProgress { processed: 1, dispatched: 1, in_flight: vec![request.clone()] };
+        let mut progress =
+            AnswerProgress { processed: 1, possible: Default::default(), in_flight: vec![request.clone()] };
         asks.sync_answers(&progress);
         let late = armed + Duration::from_secs(20);
         asks.tick(late);
@@ -2009,6 +2010,9 @@ fn slow_answer(success: bool) {
         assert!(!matches!(click(&mut asks, rect, late), Some(AskEvent::Command(_))));
         assert_eq!(asks.review_drafts(), before);
         progress.in_flight.clear();
+        if success {
+            progress.possible.push_back(1);
+        }
         asks.sync_answers(&progress);
         if success {
             let mut lists = RequestLists::default();
@@ -2081,14 +2085,14 @@ fn timeout_then_settlement(kind: AskKind, edited: bool) {
         assert!(matches!(asks.key(&key(KeyName::Enter), armed), Some(AskEvent::Command(_))));
         // Start and timeout may coalesce into one status. No settlement yet.
         let late = armed + Duration::from_secs(31);
-        asks.sync_answers(&AnswerProgress { processed: 1, dispatched: 1, ..Default::default() });
+        asks.sync_answers(&AnswerProgress { processed: 1, possible: [1].into(), ..Default::default() });
         assert!(!asks.is_pending());
         if edited {
             assert_eq!(asks.paste(" edited ", late), Some(AskEvent::Redraw));
             // A retry rejected by the worker while it checks the first reply
             // must not replace the original submission.
             assert!(matches!(asks.key(&key(KeyName::Enter), late), Some(AskEvent::Command(_))));
-            asks.sync_answers(&AnswerProgress { processed: 2, dispatched: 1, ..Default::default() });
+            asks.sync_answers(&AnswerProgress { processed: 2, possible: [1].into(), ..Default::default() });
         }
         let lists = if by_list {
             root_lists(1, &[])
@@ -2133,4 +2137,86 @@ fn settlement_never_claims_a_local_only_answer_was_sent() {
     asks.update_requests(&[], &root_lists(1, &[]));
     assert_eq!(asks.review_drafts(), before);
     assert!(asks.retained_notice().unwrap().contains("unsent"));
+}
+
+#[test]
+fn settlement_before_or_after_refused_retry_keeps_both_kinds_of_edits() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for event_first in [false, true] {
+            for accepted in [false, true] {
+                let mut app = quiet_chat_app();
+                let id = chat_with_answers(&mut app, "", "");
+                let asks = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+                let card = match kind {
+                    AskKind::Form => sample_form("q"),
+                    AskKind::Permission => sample_permission("p", vec![]),
+                };
+                asks.set(std::slice::from_ref(&card));
+                let key = card.key().clone();
+                let request = (kind, key.session.clone(), key.id.clone());
+                for (seq, text) in [(1, "A"), (2, "B")] {
+                    match kind {
+                        AskKind::Form => asks.drafts.get_mut(&draft_key(&card)).unwrap().fields[1]
+                            .text_entry_mut()
+                            .unwrap()
+                            .field
+                            .set_text(text),
+                        AskKind::Permission => {
+                            asks.reject_fields.get_mut(&draft_key(&card)).unwrap().field.set_text(text)
+                        }
+                    };
+                    asks.note_edit();
+                    asks.mark_pending(key.clone(), Instant::now());
+                    asks.queue_version(kind, &key);
+                    if seq == 1 {
+                        asks.sync_answers(&AnswerProgress { processed: 1, possible: [1].into(), ..Default::default() });
+                        asks.update_requests(std::slice::from_ref(&card), &root_lists(1, std::slice::from_ref(&card)));
+                    }
+                }
+                asks.sync_answers(&AnswerProgress {
+                    processed: 2,
+                    possible: [1].into(),
+                    in_flight: vec![request.clone()],
+                });
+                let mut lists = RequestLists::default();
+                lists.settled.insert(request);
+                let lists = Arc::new(lists);
+                if event_first {
+                    asks.update_requests(&[], &lists);
+                    assert!(asks.has_drafts() && asks.review_drafts()[0].ends_with("B"));
+                }
+                asks.sync_answers(&AnswerProgress {
+                    processed: 2,
+                    possible: if accepted { [1, 2].into() } else { [1].into() },
+                    ..Default::default()
+                });
+                asks.update_requests(&[], &lists);
+                asks.update_requests(&[], &root_lists(2, &[]));
+                assert_eq!(asks.has_drafts(), !accepted);
+                if !accepted {
+                    assert!(asks.review_drafts()[0].ends_with("B"));
+                    assert!(app.tabs.get(id).unwrap().opencode_work().answers);
+                    assert!(app.switch_restart_allowed().is_err());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn editing_back_to_an_earlier_answer_does_not_authorize_discard() {
+    let mut app = quiet_chat_app();
+    chat_with_answers(&mut app, "original", "");
+    let asks = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+    submitted_answers(asks);
+    for text in ["changed", "original"] {
+        asks.drafts.get_mut(&draft_key(&sample_form("q"))).unwrap().fields[1]
+            .text_entry_mut()
+            .unwrap()
+            .field
+            .set_text(text);
+        asks.on_field_edited(FieldSlot::Form(1));
+    }
+    asks.update_requests(&[], &root_lists(1, &[]));
+    assert!(asks.review_drafts()[0].ends_with("original"));
 }

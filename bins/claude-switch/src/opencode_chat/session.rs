@@ -82,9 +82,7 @@ enum PendingCall {
     Interrupt,
     SetAgent { agent: String },
     SetModel { model: ModelRef },
-    PermissionReply { session: String, id: String, decision: Decision },
-    FormReply { session: String, id: String },
-    FormCancel { session: String, id: String },
+    Answer { seq: u64, kind: AskKind, session: String, id: String, decision: Option<Decision> },
     Mcp { generation: u64 },
     SessionDiff { generation: u64 },
     RunCommand { id: String, name: String, raw: String },
@@ -96,8 +94,7 @@ enum PendingCall {
 impl PendingCall {
     fn answer(&self) -> Option<(AskKind, &str, &str)> {
         match self {
-            Self::PermissionReply { session, id, .. } => Some((AskKind::Permission, session, id)),
-            Self::FormReply { session, id } | Self::FormCancel { session, id } => Some((AskKind::Form, session, id)),
+            Self::Answer { kind, session, id, .. } => Some((*kind, session, id)),
             _ => None,
         }
     }
@@ -221,7 +218,7 @@ pub struct Chat {
     scheduled_wake: Option<Instant>,
     last_status: Option<Status>,
     answer_commands: u64,
-    dispatched_answer: u64,
+    possible_answers: VecDeque<u64>,
     acknowledged_operation: u64,
     handover_id: Option<String>,
 }
@@ -288,7 +285,7 @@ impl Chat {
             scheduled_wake: None,
             last_status: None,
             answer_commands: 0,
-            dispatched_answer: 0,
+            possible_answers: VecDeque::new(),
             acknowledged_operation: 0,
             handover_id: None,
         }
@@ -306,9 +303,6 @@ impl Chat {
     fn call(&mut self, effects: &mut Vec<Effect>, request: Request, kind: PendingCall) -> u64 {
         let ticket = self.next_ticket;
         self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
-        if kind.answer().is_some() {
-            self.dispatched_answer = self.answer_commands;
-        }
         self.pending_calls.insert(ticket, kind);
         effects.push(Effect::Call { ticket, request });
         ticket
@@ -1510,11 +1504,16 @@ impl Chat {
                     }
                 }
             }
-            PendingCall::PermissionReply { session, id, decision } => {
-                self.handle_ask_reply(now, AskKind::Permission, &session, &id, Some(decision), result, effects);
-            }
-            PendingCall::FormReply { session, id } | PendingCall::FormCancel { session, id } => {
-                self.handle_ask_reply(now, AskKind::Form, &session, &id, None, result, effects);
+            PendingCall::Answer { seq, kind, session, id, decision } => {
+                // Dispatch alone proves nothing. Keep positive evidence across
+                // coalesced statuses, including timeouts and unreadable replies.
+                if matches!(result, Ok(_) | Err(RequestError::Lost | RequestError::Unreadable(_))) {
+                    self.possible_answers.push_back(seq);
+                    if self.possible_answers.len() > 128 {
+                        self.possible_answers.pop_front();
+                    }
+                }
+                self.handle_ask_reply(now, kind, &session, &id, decision, result, effects);
             }
             PendingCall::Mcp { generation } => {
                 if generation == self.generation {
@@ -2216,7 +2215,13 @@ impl Chat {
                                 decision,
                                 message,
                             },
-                            PendingCall::PermissionReply { session: key.session, id: key.id, decision },
+                            PendingCall::Answer {
+                                seq: self.answer_commands,
+                                kind: AskKind::Permission,
+                                session: key.session,
+                                id: key.id,
+                                decision: Some(decision),
+                            },
                         );
                     }
                     Err(err) => self.note_ask_rejected(err),
@@ -2232,7 +2237,13 @@ impl Chat {
                         self.call(
                             effects,
                             Request::FormReply { session: key.session.clone(), id: key.id.clone(), answer },
-                            PendingCall::FormReply { session: key.session, id: key.id },
+                            PendingCall::Answer {
+                                seq: self.answer_commands,
+                                kind: AskKind::Form,
+                                session: key.session,
+                                id: key.id,
+                                decision: None,
+                            },
                         );
                     }
                     Err(err) => self.note_ask_rejected(err),
@@ -2248,7 +2259,13 @@ impl Chat {
                         self.call(
                             effects,
                             Request::FormCancel { session: key.session.clone(), id: key.id.clone() },
-                            PendingCall::FormCancel { session: key.session, id: key.id },
+                            PendingCall::Answer {
+                                seq: self.answer_commands,
+                                kind: AskKind::Form,
+                                session: key.session,
+                                id: key.id,
+                                decision: None,
+                            },
                         );
                     }
                     Err(err) => self.note_ask_rejected(err),
@@ -2822,7 +2839,7 @@ impl Chat {
                 .collect(),
             answers: AnswerProgress {
                 processed: self.answer_commands,
-                dispatched: self.dispatched_answer,
+                possible: self.possible_answers.clone(),
                 in_flight: self
                     .pending_calls
                     .values()
