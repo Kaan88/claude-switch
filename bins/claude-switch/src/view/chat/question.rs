@@ -503,6 +503,55 @@ impl MenuShown {
     pub(super) fn panel(&self) -> bool {
         self.choices.is_empty()
     }
+
+    /// Card-identity key for cooldown and focus: preserves the menu/form page's identity while
+    /// ignoring mutable checkbox tick marks and per-tab answered checkmarks so toggling options
+    /// on a terminal-read multi-select form never restarts the card cooldown.
+    fn card_key(&self) -> MenuKey {
+        let choices = self
+            .choices
+            .iter()
+            .map(|c| match screens::checkbox(c) {
+                Some((_, rest)) => (true, rest.to_owned()),
+                None => (false, c.clone()),
+            })
+            .collect();
+        let form_tabs = self.form.as_ref().map(|f| FormTabsKey {
+            questions: f.questions.iter().map(|(label, _)| label.clone()).collect(),
+            answers: f.answers.clone(),
+        });
+        MenuKey {
+            title: self.title.clone(),
+            choices,
+            rows: self.rows.clone(),
+            esc: self.esc,
+            notes: self.notes.clone(),
+            question: self.question,
+            // For multi-tab forms `form_panel` derives `header` from the first unticked tab when
+            // no ANSI reverse-video highlight is present, so ticking a checkbox can flip it while
+            // staying on the same page; `title` + `choices` + `form_tabs` identify the page.
+            header: if self.form.is_some() { String::new() } else { self.header.clone() },
+            form_tabs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FormTabsKey {
+    questions: Vec<String>,
+    answers: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuKey {
+    title: String,
+    choices: Vec<(bool, String)>,
+    rows: Vec<String>,
+    esc: bool,
+    notes: Vec<String>,
+    question: bool,
+    header: String,
+    form_tabs: Option<FormTabsKey>,
 }
 
 /// The menu, panel or question the screen shows, as the menu card reads it: a question's preview
@@ -576,7 +625,7 @@ enum CardKey {
         item: ItemId,
         shown: Option<Shown>,
     },
-    Menu(Box<MenuShown>),
+    Menu(Box<MenuKey>),
 }
 
 #[derive(Default)]
@@ -738,13 +787,13 @@ pub(super) struct Picks {
 }
 
 impl Picks {
-    /// Fits the form's storage to `questions`, keeping existing picks and "Other" text for any
-    /// question matched by text and any option matched by label (e.g. when a stream form swaps
-    /// from the request payload to the transcript's tool call for the same request).
+    /// Fits the form's storage to `questions`, keeping existing picks and "Other" text only when
+    /// question text and option labels have a unique exact match (no space-squashing and no
+    /// guessing on ambiguous duplicates; unmatched or ambiguous answers are cleared).
     pub(super) fn fit(&mut self, questions: &[Question]) {
         let new_sig: Vec<(String, Vec<String>)> = questions
             .iter()
-            .map(|q| (squash(&q.question), q.options.iter().map(|o| squash(&o.label)).collect()))
+            .map(|q| (q.question.clone(), q.options.iter().map(|o| o.label.clone()).collect()))
             .collect();
         if self.sig == new_sig
             && self.chosen.len() == questions.len()
@@ -754,7 +803,6 @@ impl Picks {
             return;
         }
         let mut old = std::mem::take(self);
-        let mut used = vec![false; old.sig.len()];
         let mut chosen: Vec<Vec<bool>> = questions.iter().map(|q| vec![false; q.options.len()]).collect();
         let mut fields: Vec<TextField> = (0..questions.len())
             .map(|_| {
@@ -766,10 +814,12 @@ impl Picks {
         let mut missing = vec![false; questions.len()];
         let mut active_field = None;
         for (new_qi, (new_q, new_opts)) in new_sig.iter().enumerate() {
-            let Some(old_qi) = old.sig.iter().enumerate().position(|(i, (oq, _))| !used[i] && oq == new_q) else {
-                continue;
+            let new_q_unique = new_sig.iter().filter(|(q, _)| q == new_q).count() == 1;
+            let mut old_matches = old.sig.iter().enumerate().filter(|(_, (oq, _))| oq == new_q);
+            let old_qi = match (new_q_unique, old_matches.next(), old_matches.next()) {
+                (true, Some((i, _)), None) => i,
+                _ => continue,
             };
-            used[old_qi] = true;
             if let Some(old_field) = old.fields.get_mut(old_qi) {
                 fields[new_qi] = std::mem::take(old_field);
                 fields[new_qi].set_undo(true);
@@ -781,16 +831,21 @@ impl Picks {
                 active_field = Some(new_qi);
             }
             if let (Some(old_chosen), Some((_, old_opts))) = (old.chosen.get(old_qi), old.sig.get(old_qi)) {
+                let picked_count = old_chosen.iter().filter(|&&on| on).count();
+                if !questions[new_qi].multi_select && picked_count > 1 {
+                    continue;
+                }
                 for (old_oi, &on) in old_chosen.iter().enumerate() {
                     if !on {
                         continue;
                     }
                     let Some(old_label) = old_opts.get(old_oi) else { continue };
-                    if let Some(new_oi) = new_opts.iter().position(|nl| nl == old_label) {
+                    if old_opts.iter().filter(|l| *l == old_label).count() != 1 {
+                        continue;
+                    }
+                    let mut new_matches = new_opts.iter().enumerate().filter(|(_, nl)| *nl == old_label);
+                    if let (Some((new_oi, _)), None) = (new_matches.next(), new_matches.next()) {
                         chosen[new_qi][new_oi] = true;
-                        if !questions[new_qi].multi_select {
-                            break;
-                        }
                     }
                 }
             }
@@ -2043,7 +2098,7 @@ impl Chat {
         {
             CardKey::Item { generation: model.chat.generation, item, shown: self.question.shown.clone() }
         } else if let Some(menu) = &self.question.menu {
-            CardKey::Menu(Box::new(menu.clone()))
+            CardKey::Menu(Box::new(menu.card_key()))
         } else {
             CardKey::None
         };
@@ -3254,6 +3309,7 @@ impl Draw<'_> {
         chat.question.painted_tasks = chat.question.agents.iter().map(|a| a.task.clone()).collect();
         chat.question.well_rect = None;
         chat.question.well_over = 0.0;
+        chat.question.previews.clear_hits();
         chat.question.focus_stops.clear();
         chat.question.expire_cooldown(self.now);
         let r = chat.question.rect;

@@ -80,6 +80,8 @@ struct Pane {
     dragging: bool,
     /// Where the last frame drew the shown grid: inside its box, and its top (scrolled).
     view: Rect,
+    /// Visible slice of `view` clipped to the card's scroll body (empty when scrolled offscreen).
+    hit: Rect,
     top: f32,
 }
 
@@ -135,6 +137,7 @@ impl Pane {
     fn clear(&mut self) {
         self.laid = None;
         self.view = Rect::default();
+        self.hit = Rect::default();
         self.dragging = false;
         self.selection = None;
     }
@@ -195,7 +198,7 @@ impl Pane {
     }
 
     fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if !self.view.contains(x, y) {
+        if !self.hit.contains(x, y) {
             return false;
         }
         let rows = self.grid().map_or(0, |g| (g.height() / self.cell()).round() as usize);
@@ -205,7 +208,11 @@ impl Pane {
             return false;
         }
         let step = 3;
-        self.scroll = if dy < 0.0 { (self.scroll + step).min(over) } else { self.scroll.saturating_sub(step) };
+        let next = if dy < 0.0 { (self.scroll + step).min(over) } else { self.scroll.saturating_sub(step) };
+        if next == self.scroll {
+            return false;
+        }
+        self.scroll = next;
         true
     }
 
@@ -343,9 +350,34 @@ impl State {
         any
     }
 
-    /// The wheel over any preview pane: true when it scrolled.
+    /// Clears every pane's visible hit rectangle before a new frame paints, so panes scrolled
+    /// completely offscreen never retain stale rectangles from an earlier frame.
+    pub(super) fn clear_hits(&mut self) {
+        for pane in &mut self.panes {
+            pane.hit = Rect::default();
+        }
+    }
+
+    /// Clips every painted pane's wheel hit rectangle to the card's visible scroll viewport.
+    pub(super) fn clip_hits(&mut self, shown: Rect) {
+        for pane in &mut self.panes {
+            pane.hit = cards::clip_rect(pane.hit, shown).unwrap_or_default();
+        }
+    }
+
+    /// The wheel over any visible preview pane: true when it scrolled.
     pub(in crate::view::chat) fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
         self.panes.iter_mut().any(|pane| pane.wheel(x, y, dy))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pane_hit(&self, qi: usize) -> Rect {
+        self.panes.get(qi).map_or_else(Rect::default, |p| p.hit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pane_scroll(&self, qi: usize) -> usize {
+        self.panes.get(qi).map_or(0, |p| p.scroll)
     }
 }
 
@@ -440,9 +472,10 @@ impl Draw<'_> {
             Rect::new(frame.x + INNER, frame.y + INNER, (frame.w - 2.0 * INNER).max(0.0), size.rows as f32 * size.cell);
         let target = Target::Chat(Control::Question(Hit::Preview(qi)));
         hits.push((frame, target));
-        let Pane { laid, look, scroll, selection, view, top, .. } = state;
+        let Pane { laid, look, scroll, selection, view, hit, top, .. } = state;
         let Some(grid) = laid.as_ref().and_then(|laid| laid.grids.get(shown)).and_then(Option::as_ref) else {
             *view = Rect::default();
+            *hit = Rect::default();
             p.text(
                 Face::Ui,
                 12.0,
@@ -458,6 +491,7 @@ impl Draw<'_> {
         let over = rows.saturating_sub(size.rows);
         *scroll = (*scroll).min(over);
         *view = inside;
+        *hit = inside;
         *top = inside.y - *scroll as f32 * size.cell;
         look.scheme = Some(self.scheme);
         look.loud = true;

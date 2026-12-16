@@ -1591,6 +1591,7 @@ impl Draw<'_> {
         let body = if pinned { Rect::new(r.x, r.y, r.w, (foot_y - 6.0 - r.y).max(0.0)) } else { r };
         chat.question.body_h = body.h;
         chat.question.form.spans.fill((0.0, 0.0));
+        chat.question.previews.clear_hits();
         let clip = p.clip(body);
         let first = hits.len();
         let body_start = r.y + INSET;
@@ -1670,6 +1671,8 @@ impl Draw<'_> {
         }
         p.restore(clip);
         clip_hits(hits, first, body);
+        chat.question.previews.clip_hits(body);
+        chat.question.well_rect = chat.question.well_rect.and_then(|w| clip_rect(w, body));
         if pinned {
             // The foot stays in view over the scrolled parts, with a hairline and the scroll's
             // place along the card's right edge.
@@ -1931,16 +1934,20 @@ impl Draw<'_> {
     }
 }
 
+/// Intersects `r` with `shown`, returning `None` when wholly outside.
+pub(super) fn clip_rect(r: Rect, shown: Rect) -> Option<Rect> {
+    let (x0, y0) = (r.x.max(shown.x), r.y.max(shown.y));
+    let (x1, y1) = (r.right().min(shown.right()), r.bottom().min(shown.bottom()));
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
 /// Every hit pushed since `first` takes clicks only where it shows inside `shown`: one wholly
 /// outside goes.
 pub(super) fn clip_hits(hits: &mut Vec<(Rect, Target)>, first: usize, shown: Rect) {
     let mut at = first;
     while at < hits.len() {
-        let r = hits[at].0;
-        let (x0, y0) = (r.x.max(shown.x), r.y.max(shown.y));
-        let (x1, y1) = (r.right().min(shown.right()), r.bottom().min(shown.bottom()));
-        if x1 > x0 && y1 > y0 {
-            hits[at].0 = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        if let Some(clipped) = clip_rect(hits[at].0, shown) {
+            hits[at].0 = clipped;
             at += 1;
         } else {
             hits.remove(at);
@@ -2827,5 +2834,142 @@ mod tests {
         chat(&mut st, id).question.previews.hover_for(1, 1);
         assert_eq!(chat(&mut st, id).question.previews.copy_text_for(0, false).as_deref(), Some("cache/\n  tile.png"));
         assert_eq!(chat(&mut st, id).question.previews.copy_text_for(1, false).as_deref(), Some("[DARK PREVIEW]"));
+    }
+
+    /// Follow-up #3 (P2): ticking a checkbox on a terminal-read multi-select form updates the
+    /// choice mark (`[ ]` -> `[✔]`) and tab answered mark without restarting the 500 ms cooldown,
+    /// while moving to another form page DOES restart cooldown.
+    #[test]
+    fn toggling_a_terminal_checkbox_never_restarts_card_cooldown() {
+        use super::super::screens::recorded::{FORM_MULTI, FORM_MULTI_APPLE, FORM_SECOND};
+
+        let demo = Transcript::new_showcase(None).unwrap();
+        let (mut st, id) = shots::chat_window(true, &demo);
+        shots::running(&mut st, id, "Waiting for your answer");
+        let t0 = shots::show(&mut st, id, FORM_MULTI, Instant::now() + Duration::from_secs(1));
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, t0, WINDOW);
+        let gen0 = chat(&mut st, id).question.card_gen;
+        assert!(chat(&mut st, id).question.menu.is_some(), "screen-read multi-select form");
+
+        // Advance past initial cooldown so the form is armed.
+        let t1 = t0 + ARM_DELAY;
+        shots::frame_at(&mut st, &mut anim, t1, WINDOW);
+        assert!(!chat(&mut st, id).question.is_cooling(t1));
+
+        // Terminal updates after Apple is ticked (`[✔] Apple` and answered checkmark on tab 0).
+        let t2 = shots::show(&mut st, id, FORM_MULTI_APPLE, t1 + Duration::from_millis(50));
+        shots::frame_at(&mut st, &mut anim, t2, WINDOW);
+        assert_eq!(chat(&mut st, id).question.card_gen, gen0, "checkbox tick must not bump card_gen");
+        assert!(chat(&mut st, id).question.armed_at.is_none(), "checkbox tick must not restart cooldown");
+        let quick = t2 + Duration::from_millis(100);
+        assert!(!chat(&mut st, id).question.is_cooling(quick));
+
+        // Clicking Pear (Option 2) 100 ms later works immediately instead of being discarded.
+        let pear_rect = card_hits(&st).into_iter().find(|(_, h)| *h == Hit::Option(2)).expect("Pear hit").0;
+        assert!(st.chat_press_at(
+            Some(Target::Chat(Control::Question(Hit::Option(2)))),
+            pear_rect.cx(),
+            pear_rect.cy(),
+            1,
+            Mods::default(),
+            quick,
+        ));
+        assert_eq!(st.pressed, Some(Target::Chat(Control::Question(Hit::Option(2)))));
+        chat(&mut st, id).writes.clear();
+        assert!(press(shots::tab(&mut st, id), quick, Hit::Option(2)));
+        assert!(!chat(&mut st, id).writes.is_empty(), "Pear click within 500 ms navigates immediately");
+
+        // Switching to the next form page (Size) DOES bump card_gen and restart cooldown.
+        let t3 = shots::show(&mut st, id, FORM_SECOND, quick + Duration::from_millis(50));
+        shots::frame_at(&mut st, &mut anim, t3, WINDOW);
+        assert_ne!(chat(&mut st, id).question.card_gen, gen0, "a different form page starts fresh");
+        assert!(chat(&mut st, id).question.is_cooling(t3 + Duration::from_millis(100)));
+    }
+
+    /// Follow-up #4 (P2): once a preview pane scrolls offscreen in a short form, its stale hit
+    /// rectangle is cleared/clipped so wheel events go to the visible preview or form instead.
+    #[test]
+    fn an_offscreen_preview_pane_never_steals_wheel_input_from_visible_previews_or_the_form() {
+        let long_preview = |tag: &str| (1..=25).map(|i| format!("{tag} line {i:02}")).collect::<Vec<_>>().join("\n");
+        let input = serde_json::json!({
+            "questions": [
+                {
+                    "header": "First",
+                    "question": "First visual question?",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "Alpha", "description": "First A", "preview": long_preview("Q0-A")},
+                        {"label": "Beta", "description": "First B", "preview": long_preview("Q0-B")}
+                    ]
+                },
+                {
+                    "header": "Second",
+                    "question": "Second visual question?",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "Gamma", "description": "Second G", "preview": long_preview("Q1-G")},
+                        {"label": "Delta", "description": "Second D", "preview": long_preview("Q1-D")}
+                    ]
+                },
+                {
+                    "header": "Third",
+                    "question": "Third question to give the form room to scroll past Q0?",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "One", "description": "First choice"},
+                        {"label": "Two", "description": "Second choice"},
+                        {"label": "Three", "description": "Third choice"}
+                    ]
+                }
+            ]
+        });
+        let demo = Transcript::new_asking("Pick both.", "Two long previews.", input).unwrap();
+        let (mut st, id) = shots::chat_window(true, &demo);
+        shots::running(&mut st, id, "Waiting for your answer");
+        let now = shots::show(&mut st, id, shots::IDLE, Instant::now() + Duration::from_secs(1));
+        let mut anim = mdshared_ui::anim::Animator::new();
+        // Short window so Q0's preview shows first and Q1's preview scrolls into view below it.
+        let short = Size { w: 1100.0, h: 520.0, scale: 1.0 };
+        shots::frame_at(&mut st, &mut anim, now, short);
+        let q0_hit = chat(&mut st, id).question.previews.pane_hit(0);
+        assert!(q0_hit.w > 0.0 && q0_hit.h > 0.0, "Q0 preview is visible initially: {q0_hit:?}");
+
+        // Scroll the form card down (outside Q0's preview) until Q0's preview is completely offscreen
+        // and Q1's preview is visible on screen.
+        let card_rect = chat(&mut st, id).question.rect;
+        for _ in 0..30 {
+            if chat(&mut st, id).question.previews.pane_hit(0).h == 0.0
+                && chat(&mut st, id).question.previews.pane_hit(1).h > 0.0
+            {
+                break;
+            }
+            let _ = chat(&mut st, id).question_wheel(card_rect.x + 20.0, card_rect.cy(), -1.0);
+            shots::frame_at(&mut st, &mut anim, now, short);
+        }
+        let q0_after = chat(&mut st, id).question.previews.pane_hit(0);
+        let q1_after = chat(&mut st, id).question.previews.pane_hit(1);
+        assert_eq!(q0_after.h, 0.0, "offscreen Q0 preview must clear its hit rect: {q0_after:?}");
+        assert!(q1_after.w > 0.0 && q1_after.h > 0.0, "Q1 preview is visible: {q1_after:?}");
+
+        // Wheeling at Q0's former screen coordinates (which now lie over Q1 / the form) never
+        // scrolls the hidden Q0 pane.
+        let q0_scroll_before = chat(&mut st, id).question.previews.pane_scroll(0);
+        let _ = chat(&mut st, id).question_wheel(q0_hit.cx(), q0_hit.cy(), -1.0);
+        assert_eq!(chat(&mut st, id).question.previews.pane_scroll(0), q0_scroll_before, "offscreen Q0 ignores wheel");
+
+        // Wheeling over Q1's visible preview scrolls Q1, and once Q1 hits its bottom limit it
+        // stops consuming wheel events so the parent form can scroll.
+        assert!(chat(&mut st, id).question.previews.wheel(q1_after.cx(), q1_after.cy(), -1.0));
+        assert!(chat(&mut st, id).question.previews.pane_scroll(1) > 0, "visible Q1 preview scrolled");
+        for _ in 0..20 {
+            if !chat(&mut st, id).question.previews.wheel(q1_after.cx(), q1_after.cy(), -1.0) {
+                break;
+            }
+        }
+        assert!(
+            !chat(&mut st, id).question.previews.wheel(q1_after.cx(), q1_after.cy(), -1.0),
+            "a preview at its scroll limit releases wheel input to the card"
+        );
     }
 }

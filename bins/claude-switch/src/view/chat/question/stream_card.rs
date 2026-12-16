@@ -492,8 +492,13 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
             card.toggle_well();
             return true;
         }
+        Hit::More => return card.prompt_more(),
         Hit::Preview(_) | Hit::CopyPreview(_) => return false,
         _ => {}
+    }
+    if card.prompt.is_some() && matches!(hit, Hit::Option(_)) && card.prompt_view.painted_unready() {
+        card.error = Some(card.prompt_view.block_reason());
+        return true;
     }
     // A click (or Esc, or Close) on what was painted before the card changed (another request,
     // task or call took its place) answers nothing.
@@ -1460,5 +1465,202 @@ mod tests {
         let (id, input) = allowed(&fake).expect("submitted preserved answers");
         assert_eq!(id, "f_swap");
         assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Plum", "Why?": "Freshness"}));
+    }
+
+    /// Follow-up #1 (P1): remapping across a source swap requires exact, unique question text and
+    /// option labels (no space-squashing); missing exact matches or ambiguous duplicates clear
+    /// that answer instead of substituting another option.
+    #[test]
+    fn stream_form_remapping_requires_exact_unique_labels_and_clears_ambiguous_or_space_only_matches() {
+        let option =
+            |label: &str| QuestionOption { label: label.into(), description: String::new(), preview: String::new() };
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f_exact","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Pick?","header":"Pick","options":[{"label":"A B","description":""},{"label":"AB","description":""},{"label":"C","description":""}],"multiSelect":false},{"question":"Why?","header":"Why","options":[{"label":"Fast","description":""},{"label":"Safe","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_exact"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        // Select "AB" (index 1) on Q0 and "Fast" (index 0) on Q1.
+        assert!(press_on(&mut app, tab, Hit::FormOption(0, 1)));
+        assert!(press_on(&mut app, tab, Hit::FormOption(1, 0)));
+
+        // Transcript arrives with Q0 reordered to ["A B", "C", "AB"]: must match exact "AB" at 2,
+        // never "A B" at 0.
+        let reordered = vec![
+            Question {
+                header: "Pick".into(),
+                question: "Pick?".into(),
+                options: vec![option("A B"), option("C"), option("AB")],
+                multi_select: false,
+            },
+            Question {
+                header: "Why".into(),
+                question: "Why?".into(),
+                options: vec![option("Fast"), option("Safe")],
+                multi_select: false,
+            },
+        ];
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let kind = ItemKind::Tool {
+                id: "toolu_exact".into(),
+                name: QUESTION_TOOL.into(),
+                summary: QUESTION_TOOL.into(),
+                file_path: None,
+                state: ToolState::Running,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: None,
+                card: Some(ToolCard::Questions(reordered)),
+            };
+            pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+            pane.model.chat.pending = Some(AT);
+        }
+        let _ = crate::view::chat::stream::drain(
+            app.tabs.get_mut(tab).unwrap(),
+            Instant::now(),
+            true,
+            true,
+            &app.cc_update,
+            false,
+        );
+        assert_eq!(card(&app, tab).form.chosen[0], [false, false, true], "exact match keeps AB, never A B");
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Submit));
+        let (id, input) = allowed(&fake).expect("exact answer sent");
+        assert_eq!(id, "f_exact");
+        assert_eq!(input["answers"], serde_json::json!({"Pick?": "AB", "Why?": "Fast"}));
+
+        // Direct Picks::fit edge cases: space-only mismatch, duplicate option labels, and duplicate
+        // question texts must clear the answer rather than guess.
+        let mut picks = super::super::Picks::default();
+        let initial = vec![Question {
+            header: "Pick".into(),
+            question: "Pick?".into(),
+            options: vec![option("A B"), option("AB"), option("C")],
+            multi_select: false,
+        }];
+        picks.fit(&initial);
+        picks.chosen[0][1] = true; // "AB"
+        // Space-only match ("A B" only, no exact "AB"): cleared.
+        let space_only = vec![Question {
+            header: "Pick".into(),
+            question: "Pick?".into(),
+            options: vec![option("A B"), option("C")],
+            multi_select: false,
+        }];
+        picks.fit(&space_only);
+        assert_eq!(picks.chosen[0], [false, false], "must not squash spaces to match A B");
+
+        // Ambiguous duplicate option label in new options: cleared.
+        picks.fit(&initial);
+        picks.chosen[0][1] = true;
+        let dup_opts = vec![Question {
+            header: "Pick".into(),
+            question: "Pick?".into(),
+            options: vec![option("A B"), option("AB"), option("AB")],
+            multi_select: false,
+        }];
+        picks.fit(&dup_opts);
+        assert_eq!(picks.chosen[0], [false, false, false], "ambiguous duplicate option clears selection");
+
+        // Ambiguous duplicate question text: cleared.
+        picks.fit(&initial);
+        picks.chosen[0][1] = true;
+        picks.fields[0].set_text("note");
+        let dup_qs = vec![initial[0].clone(), initial[0].clone()];
+        picks.fit(&dup_qs);
+        assert_eq!(picks.chosen[0], [false, false, false]);
+        assert_eq!(picks.chosen[1], [false, false, false]);
+        assert_eq!(picks.fields[0].text(), "");
+    }
+
+    /// Paints the stream tab's card in a `w x h` window at `now` and returns its painted `Hit`s.
+    fn paint_stream_card(app: &mut AppState, tab: u64, w: f32, h: f32, now: Instant) -> Vec<Hit> {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::gfx::{Gfx, Painter, Rect};
+        app.layout_chat(Rect::new(0.0, 0.0, w, h));
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(w as u32, h as u32);
+        let mut hits = Vec::new();
+        {
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let pal = mdshared_ui::theme::DARK;
+            p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            super::super::Draw {
+                pal: &pal,
+                scheme: mdshared_ui::termview::Scheme::from_palette(&pal),
+                hover: None,
+                focused: true,
+                now,
+            }
+            .card(&mut p, &mut pane.chat, &pane.model, &mut hits);
+        }
+        hits.into_iter()
+            .filter_map(|(_, target)| match target {
+                crate::view::Target::Chat(crate::view::chat::Control::Question(hit)) => Some(hit),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Follow-up #2 (P2): long stream subagent prompts advance via `Hit::More` on both click and
+    /// keyboard Tab+Enter until every row has been shown, then unlock approval.
+    #[test]
+    fn a_long_stream_subagent_prompt_advances_on_more_click_and_enter_before_approving() {
+        use mdshared_ui::keys::{KeyName, Mods};
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let long_cmd = (1..=24).map(|i| format!("echo step {i}")).collect::<Vec<_>>().join("\\n");
+        let ask1 = format!(
+            r#"{{"type":"control_request","request_id":"sa_long_1","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"{long_cmd}"}},"agent_id":"worker1"}}}}"#
+        );
+        feed(&mut app, tab, &fake, &ask1);
+        let t0 = Instant::now();
+        let (w, h) = (752.0, 430.0);
+        let hits = paint_stream_card(&mut app, tab, w, h, t0);
+        assert!(hits.contains(&Hit::More), "short window offers More: {hits:?}");
+        assert!(!hits.contains(&Hit::Option(0)), "choices stay disabled until scrolled to the end");
+        // Premature Option(0) sends nothing while painted unread.
+        let armed = t0 + super::super::ARM_DELAY;
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::Option(0)));
+        assert!(allowed(&fake).is_none());
+
+        // Path A: clicking Hit::More advances page by page until choices unlock.
+        let mut clicks = 0;
+        while paint_stream_card(&mut app, tab, w, h, armed).contains(&Hit::More) {
+            assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::More));
+            clicks += 1;
+            assert!(clicks < 20, "More must reach the end");
+        }
+        assert!(clicks > 0);
+        let final_hits = paint_stream_card(&mut app, tab, w, h, armed);
+        assert!(final_hits.contains(&Hit::Option(0)), "choices unlock after reaching the end");
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::Option(0)));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("sa_long_1"));
+
+        // Path B: keyboard Tab + Enter on Hit::More advances to the end, then Tab + Enter approves.
+        let ask2 = ask1.replace("sa_long_1", "sa_long_2");
+        feed(&mut app, tab, &fake, &ask2);
+        let t1 = armed + std::time::Duration::from_secs(1);
+        let hits = paint_stream_card(&mut app, tab, w, h, t1);
+        assert!(hits.contains(&Hit::More));
+        let armed2 = t1 + super::super::ARM_DELAY;
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(card(&app, tab).focus_target, Some(Hit::More));
+        let mut presses = 0;
+        while paint_stream_card(&mut app, tab, w, h, armed2).contains(&Hit::More) {
+            assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Enter, Mods::default(), None));
+            presses += 1;
+            assert!(presses < 20, "Enter on More must reach the end");
+        }
+        assert!(presses > 0);
+        assert_eq!(card(&app, tab).focus_target, None, "stale More focus clears once the end is reached");
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(card(&app, tab).focus_target, Some(Hit::Option(0)));
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Enter, Mods::default(), None));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("sa_long_2"));
     }
 }

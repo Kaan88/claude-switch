@@ -380,6 +380,12 @@ impl View {
         !self.lines.is_empty() && self.revealed >= self.lines.len()
     }
 
+    /// True when the prompt has already been painted on screen and cannot be answered yet
+    /// (still clipped or not yet scrolled through to the end).
+    pub(super) fn painted_unready(&self) -> bool {
+        self.painted.is_some() && (self.clipped || !self.read_all())
+    }
+
     /// Why a click on a prompt choice is currently blocked (during cooldown or before reading all).
     pub(super) fn block_reason(&self) -> &'static str {
         if self.clipped {
@@ -410,6 +416,16 @@ impl Card {
     /// The card shows a permission prompt read from the screen whose top is above the terminal.
     pub(in crate::view::chat) fn prompt_cut(&self) -> bool {
         self.prompt.as_ref().is_some_and(|prompt| !prompt.whole)
+    }
+
+    /// Advances a scrolling prompt card by one page (`Hit::More`).
+    pub(super) fn prompt_more(&mut self) -> bool {
+        if self.prompt.is_none() {
+            return false;
+        }
+        let room = self.prompt_view.room.max(1);
+        self.prompt_view.scroll_by(true, room);
+        true
     }
 
     /// The wheel over the card scrolls a prompt longer than the card.
@@ -693,6 +709,9 @@ impl Draw<'_> {
         y += STATUS;
         // Always: a decline with text is given in the terminal.
         let more_label = format!("{more} more ▾");
+        if more == 0 && chat.question.focus_target == Some(Hit::More) {
+            chat.question.focus_target = None;
+        }
         let mut right = Vec::new();
         if more > 0 {
             right.push((more_label.as_str(), Hit::More));
