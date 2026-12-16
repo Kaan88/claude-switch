@@ -892,3 +892,37 @@ fn the_warning_takes_its_last_row_when_the_symlink_words_wrap_alone() {
     let outside = rows(&["Create file", "a.md", r"This will modify C:\x\a.md (outside working directory)", "1 hi"]);
     assert_eq!(screens::warning(&outside), Some(2..3));
 }
+
+/// Finding #7: a scrolling prompt wraps at the paint width (with scrollbar gutter subtracted) so
+/// long ASCII command rows never set the sticky `clipped` flag and choices unlock at the end.
+#[test]
+fn a_scrolling_prompt_wraps_for_the_scrollbar_width_and_enables_choices_at_the_end() {
+    // Long ASCII command rows that fill every column of a wrapped line in a short window where
+    // the well scrolls and reserves the 8 px scrollbar gutter.
+    let wide_cmd = "echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let screen = tall(24).replace("echo step 1\r", &format!("{wide_cmd}\r"));
+    for (w, h) in [(500.0, 430.0), (700.0, 430.0)] {
+        let mut f = Live::new();
+        f.turn();
+        let now = f.now;
+        f.tab().term.screen = Screen::new(100, 40, 0);
+        f.tab().term.screen.feed(screen.as_bytes());
+        f.chat().output(now, true, false);
+        f.pass(QUIET);
+        let mut reached_end = false;
+        for _ in 0..40 {
+            let hits = f.paint(w, h);
+            assert!(
+                !f.card().prompt_view.clipped,
+                "wrapped ASCII line must not clip against scrollbar width at {w}x{h}"
+            );
+            if !hits.contains(&Hit::More) {
+                assert!(hits.contains(&Hit::Option(0)), "choices unlock once scrolled to the end at {w}x{h}");
+                reached_end = true;
+                break;
+            }
+            f.click(Hit::More);
+        }
+        assert!(reached_end, "never reached the end of the prompt at {w}x{h}");
+    }
+}

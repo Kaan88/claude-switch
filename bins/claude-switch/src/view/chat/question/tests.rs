@@ -1746,6 +1746,70 @@ fn enter_in_a_forms_field_moves_to_the_next_field_and_ctrl_enter_submits() {
     assert!(f.chat().question.step.is_some());
 }
 
+/// Finding #5: Enter in an Other field on a single multi-select form leaves the field without
+/// submitting; submission requires explicitly focusing Submit answers (or pressing Ctrl+Enter).
+#[test]
+fn enter_in_an_other_field_never_submits_a_single_multi_select_form() {
+    let qs = [fruits()];
+    let mut f = Fixture::new(qs.to_vec());
+    let now = Instant::now();
+    f.screen(&form_screen(&qs, 0, 0, &[false; 3], None), now);
+    f.chat().question.rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+
+    // Click Other, type "kiwi", press plain Enter: must NOT submit before selecting Apple.
+    assert!(press(f.tab(), now, Hit::FormField(0)));
+    {
+        let pane = f.tab().pane.as_mut().unwrap();
+        assert!(text(&mut pane.chat, &pane.model, now, "kiwi"));
+    }
+    assert_eq!(f.chat().question.form.fields[0].text(), "kiwi");
+    assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
+    assert!(f.writes().is_empty(), "Enter in Other must never submit");
+    assert!(f.chat().question.step.is_none());
+    assert!(!f.chat().question.focus && f.chat().question.focus_target.is_none());
+
+    // A second plain Enter with nothing focused still does not submit.
+    assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
+    assert!(f.writes().is_empty());
+    assert_eq!(f.chat().question.guard_notice(), Some(ENTER_GUARD_NOTICE));
+
+    // User ticks Apple, then Tabs to Submit answers and presses Enter: now it submits.
+    assert!(press(f.tab(), now, Hit::FormOption(0, 0)));
+    for _ in 0..10 {
+        if f.chat().question.focus_target == Some(Hit::Submit) {
+            break;
+        }
+        assert!(key(f.tab(), now, &KeyName::Tab, Mods::default(), None));
+    }
+    assert_eq!(f.chat().question.focus_target, Some(Hit::Submit));
+    assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
+    assert_eq!(f.writes(), [b"\r".to_vec()], "Submit starts once Submit answers was focused");
+    assert!(f.chat().question.step.is_some());
+
+    // On a two-question form, Enter in Q0's Other field moves focus to Q1's Other field without
+    // submitting; Enter in Q1's Other field leaves text focus without submitting.
+    let two = [fruits(), size()];
+    let mut f2 = Fixture::new(two.to_vec());
+    f2.screen(&form_screen(&two, 0, 0, &[false; 3], None), now);
+    f2.chat().question.rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+    assert!(press(f2.tab(), now, Hit::FormField(0)));
+    {
+        let pane = f2.tab().pane.as_mut().unwrap();
+        assert!(text(&mut pane.chat, &pane.model, now, "kiwi"));
+    }
+    assert!(key(f2.tab(), now, &KeyName::Enter, Mods::default(), None));
+    assert_eq!(f2.chat().question.focus_target, Some(Hit::FormField(1)), "Enter moves to the next Other field");
+    assert_eq!(f2.chat().question.form.active_field, Some(1));
+    assert!(f2.writes().is_empty());
+    {
+        let pane = f2.tab().pane.as_mut().unwrap();
+        assert!(text(&mut pane.chat, &pane.model, now, "XL"));
+    }
+    assert!(key(f2.tab(), now, &KeyName::Enter, Mods::default(), None));
+    assert!(f2.writes().is_empty(), "Enter on the last Other field never submits either");
+    assert!(!f2.chat().question.focus && f2.chat().question.focus_target.is_none());
+}
+
 #[test]
 fn all_questions_of_a_form_appear_on_one_card_with_radios_checkboxes_other_fields_and_submit() {
     let qs = [fruits(), size()];
@@ -3091,7 +3155,7 @@ fn a_question_with_previews_shows_the_one_under_the_pointer_or_the_keys_and_copi
     // Nothing to copy without a selection; the press goes nowhere near the terminal.
     f.chat().question.previews.hover(0);
     assert_eq!(f.chat().question.previews.copy_text(true), None);
-    assert!(!press(f.tab(), now, Hit::Preview) && !press(f.tab(), now, Hit::CopyPreview));
+    assert!(!press(f.tab(), now, Hit::Preview(0)) && !press(f.tab(), now, Hit::CopyPreview(0)));
     assert!(f.writes().is_empty());
     // A question without previews has no preview part.
     let mut plain = Fixture::new(vec![question(false)]);

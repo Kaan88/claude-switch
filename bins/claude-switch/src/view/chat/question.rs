@@ -382,10 +382,10 @@ pub enum Hit {
     AskRetry,
     /// Show or fold the list of denied permissions (nothing is sent).
     Denials(bool),
-    /// The preview of an option: a press starts a selection in it (nothing is sent).
-    Preview,
-    /// Copy the shown preview's text (nothing is sent).
-    CopyPreview,
+    /// The preview of question `0`: a press starts a selection in it (nothing is sent).
+    Preview(usize),
+    /// Copy the shown preview's text for question `0` (nothing is sent).
+    CopyPreview(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -557,27 +557,26 @@ pub(super) struct Shown {
 /// new card appears (triggering the 500 ms input cooldown and clearing keyboard focus), while
 /// staying stable across in-card interactions such as picking options, typing or expanding the well.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum CardKey {
+enum CardKey {
     #[default]
     None,
-    Stream(String),
+    Stream {
+        request: String,
+        prompt: Option<prompt::Prompt>,
+        shown: Option<Shown>,
+    },
     Rewind(bool),
-    Prompt {
-        head: String,
-        question: String,
-        choices: Vec<String>,
+    Prompt(prompt::Prompt),
+    Blocked {
+        entries: Vec<String>,
+        detail: Vec<String>,
     },
-    Blocked,
     Item {
+        generation: u64,
         item: ItemId,
-        question: Option<String>,
-        choices: Vec<String>,
+        shown: Option<Shown>,
     },
-    Menu {
-        title: String,
-        choices: Vec<String>,
-        panel: bool,
-    },
+    Menu(Box<MenuShown>),
 }
 
 #[derive(Default)]
@@ -708,10 +707,8 @@ pub(super) struct Card {
     /// The terminal shows the question without "Chat about this" (Claude Code 2.1.340 on): the
     /// card does not offer it either. False while the screen shows no question.
     pub(super) no_chat_about: bool,
-    /// The previews of the question's options, as the card shows them.
+    /// The previews of the question's options, as the card shows them (one pane per question with previews).
     pub(in crate::view::chat) previews: preview::State,
-    /// Which question in a form owns `previews` (0 for a single question).
-    pub(super) preview_question: Option<usize>,
     /// Last painted body viewport height, for scrolling an unanswered form question into view.
     pub(super) body_h: f32,
     /// The card stands in the composer's place: it waits for an answer, and nothing is sent
@@ -727,6 +724,9 @@ pub(super) struct Card {
 /// each owns its own "Other" free-text field; nothing reaches the terminal before Submit.
 #[derive(Default)]
 pub(super) struct Picks {
+    /// Squashed `(question, option_labels)` for each slot so source swaps for the same request
+    /// preserve answers matched by question text and option label.
+    sig: Vec<(String, Vec<String>)>,
     pub(super) chosen: Vec<Vec<bool>>,
     pub(super) fields: Vec<TextField>,
     pub(super) hits: Vec<Option<FieldHit>>,
@@ -738,28 +738,72 @@ pub(super) struct Picks {
 }
 
 impl Picks {
-    /// Starts over unless the picks are for these questions.
-    fn fit(&mut self, questions: &[Question]) {
-        let same = self.chosen.len() == questions.len()
+    /// Fits the form's storage to `questions`, keeping existing picks and "Other" text for any
+    /// question matched by text and any option matched by label (e.g. when a stream form swaps
+    /// from the request payload to the transcript's tool call for the same request).
+    pub(super) fn fit(&mut self, questions: &[Question]) {
+        let new_sig: Vec<(String, Vec<String>)> = questions
+            .iter()
+            .map(|q| (squash(&q.question), q.options.iter().map(|o| squash(&o.label)).collect()))
+            .collect();
+        if self.sig == new_sig
+            && self.chosen.len() == questions.len()
             && self.fields.len() == questions.len()
-            && self.chosen.iter().zip(questions).all(|(chosen, q)| chosen.len() == q.options.len());
-        if !same {
-            let fields = (0..questions.len())
-                .map(|_| {
-                    let mut f = TextField::new();
-                    f.set_undo(true);
-                    f
-                })
-                .collect();
-            *self = Picks {
-                chosen: questions.iter().map(|q| vec![false; q.options.len()]).collect(),
-                fields,
-                hits: vec![None; questions.len()],
-                missing: vec![false; questions.len()],
-                active_field: None,
-                spans: vec![(0.0, 0.0); questions.len()],
-            };
+            && self.chosen.iter().zip(questions).all(|(chosen, q)| chosen.len() == q.options.len())
+        {
+            return;
         }
+        let mut old = std::mem::take(self);
+        let mut used = vec![false; old.sig.len()];
+        let mut chosen: Vec<Vec<bool>> = questions.iter().map(|q| vec![false; q.options.len()]).collect();
+        let mut fields: Vec<TextField> = (0..questions.len())
+            .map(|_| {
+                let mut f = TextField::new();
+                f.set_undo(true);
+                f
+            })
+            .collect();
+        let mut missing = vec![false; questions.len()];
+        let mut active_field = None;
+        for (new_qi, (new_q, new_opts)) in new_sig.iter().enumerate() {
+            let Some(old_qi) = old.sig.iter().enumerate().position(|(i, (oq, _))| !used[i] && oq == new_q) else {
+                continue;
+            };
+            used[old_qi] = true;
+            if let Some(old_field) = old.fields.get_mut(old_qi) {
+                fields[new_qi] = std::mem::take(old_field);
+                fields[new_qi].set_undo(true);
+            }
+            if let Some(&old_missing) = old.missing.get(old_qi) {
+                missing[new_qi] = old_missing;
+            }
+            if old.active_field == Some(old_qi) {
+                active_field = Some(new_qi);
+            }
+            if let (Some(old_chosen), Some((_, old_opts))) = (old.chosen.get(old_qi), old.sig.get(old_qi)) {
+                for (old_oi, &on) in old_chosen.iter().enumerate() {
+                    if !on {
+                        continue;
+                    }
+                    let Some(old_label) = old_opts.get(old_oi) else { continue };
+                    if let Some(new_oi) = new_opts.iter().position(|nl| nl == old_label) {
+                        chosen[new_qi][new_oi] = true;
+                        if !questions[new_qi].multi_select {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        *self = Picks {
+            sig: new_sig,
+            chosen,
+            fields,
+            hits: vec![None; questions.len()],
+            missing,
+            active_field,
+            spans: vec![(0.0, 0.0); questions.len()],
+        };
     }
 
     /// First non-empty text across the form's fields (preferring the active field).
@@ -896,7 +940,7 @@ impl Card {
     }
 
     /// Bumps [`Self::card_gen`] and resets cooldown/focus whenever the shown card subject changes.
-    pub(super) fn sync_card_key(&mut self, key: CardKey) {
+    fn sync_card_key(&mut self, key: CardKey) {
         if self.card_key != key {
             self.card_key = key;
             self.card_gen = self.card_gen.wrapping_add(1);
@@ -904,14 +948,28 @@ impl Card {
             self.cooling_notice = false;
             self.focus_notice = false;
             self.focus_target = None;
+            self.focus = false;
+            self.form.active_field = None;
             self.focus_stops.clear();
         }
     }
 
-    /// True while a newly painted card is still in its first [`ARM_DELAY`] half-second (or a new
-    /// card replaced a previously painted one and has not been painted yet).
+    /// True while a newly painted docked card is still in its first [`ARM_DELAY`] half-second (or a
+    /// new docked card replaced a previously painted one and has not been painted yet). Never true
+    /// when no docked card is active (such as a denial strip or background strip over the composer).
     pub(super) fn is_cooling(&self, now: Instant) -> bool {
+        if self.card_key == CardKey::None {
+            return false;
+        }
         self.armed_at.is_some_and(|at| now < at) || self.painted_gen.is_some_and(|g| g != self.card_gen)
+    }
+
+    /// True when a pointer press or click on `hit` must be ignored because the card is cooling.
+    /// Used on both mouse-down and activation so a press started during cooldown never acts on release.
+    pub(super) fn press_blocked_by_cooldown(&self, hit: Hit, now: Instant) -> bool {
+        !matches!(hit, Hit::Preview(_) | Hit::CopyPreview(_) | Hit::Denials(_) | Hit::More)
+            && self.blocked.is_none()
+            && self.is_cooling(now)
     }
 
     /// Clears the cooldown once `now` reaches `armed_at`. Returns true when state changed.
@@ -1094,7 +1152,7 @@ impl Card {
         }
         match hit {
             Hit::Option(at) => self.previews.hover(at),
-            Hit::FormOption(qi, at) if self.preview_question == Some(qi) => self.previews.hover(at),
+            Hit::FormOption(qi, at) => self.previews.hover_for(qi, at),
             _ => {}
         }
         if let Some((top, bottom)) = span
@@ -1977,23 +2035,15 @@ impl Chat {
         let next_key = if rewind_shown(&self.question, model) {
             CardKey::Rewind(self.question.rewind.as_ref().is_some_and(|r| r.choosing()))
         } else if let Some(p) = &self.question.prompt {
-            CardKey::Prompt {
-                head: p.rows.first().cloned().unwrap_or_default(),
-                question: p.question.clone(),
-                choices: p.choices.clone(),
-            }
-        } else if self.question.blocked.is_some() {
-            CardKey::Blocked
+            CardKey::Prompt(p.clone())
+        } else if let Some(b) = &self.question.blocked {
+            CardKey::Blocked { entries: b.entries.clone(), detail: b.detail.clone() }
         } else if let Some(item) = self.question.item
             && (self.question.shown.is_some() || matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Question(_))))
         {
-            CardKey::Item {
-                item,
-                question: self.question.shown.as_ref().map(|s| s.question.clone()),
-                choices: self.question.shown.as_ref().map(|s| s.choices.clone()).unwrap_or_default(),
-            }
+            CardKey::Item { generation: model.chat.generation, item, shown: self.question.shown.clone() }
         } else if let Some(menu) = &self.question.menu {
-            CardKey::Menu { title: menu.title.clone(), choices: menu.choices.clone(), panel: menu.panel() }
+            CardKey::Menu(Box::new(menu.clone()))
         } else {
             CardKey::None
         };
@@ -2121,7 +2171,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     if tab.stream.is_some() {
         let pane = tab.pane.as_mut().expect("Chat pane");
         pane.chat.question.expire_cooldown(now);
-        if !matches!(hit, Hit::Preview | Hit::CopyPreview | Hit::Denials(_)) && pane.chat.question.is_cooling(now) {
+        if pane.chat.question.press_blocked_by_cooldown(hit, now) {
             pane.chat.question.cooling_notice = true;
             return true;
         }
@@ -2133,13 +2183,13 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     }
     let pane = tab.pane.as_mut().expect("Chat pane");
     pane.chat.question.expire_cooldown(now);
-    // `More` only scrolls a long screen prompt; `blocked` enforces its own 750 ms `prompt::SEEN`
+    // `More` only scrolls a long screen prompt; `blocked` enforces its own `prompt::SEEN`
     // dwell on every mark/apply action while still letting the user inspect other blocked calls.
-    if !matches!(hit, Hit::Preview | Hit::CopyPreview | Hit::Denials(_) | Hit::More)
-        && pane.chat.question.blocked.is_none()
-        && pane.chat.question.is_cooling(now)
-    {
+    if pane.chat.question.press_blocked_by_cooldown(hit, now) {
         pane.chat.question.cooling_notice = true;
+        if pane.chat.question.prompt.is_some() && matches!(hit, Hit::Option(_)) {
+            pane.chat.question.error = Some(pane.chat.question.prompt_view.block_reason());
+        }
         return true;
     }
     pane.chat.question.focus_notice = false;
@@ -2177,6 +2227,12 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
             return true;
         }
         Hit::FormField(qi) => {
+            if let Some(Kind::Question(Some(questions))) = card_call(&chat.question, &pane.model).map(|p| p.kind)
+                && form(questions)
+            {
+                let questions = questions.to_vec();
+                chat.question.form.fit(&questions);
+            }
             chat.question.focus = true;
             chat.question.form.active_field = Some(qi);
             chat.question.focus_target = Some(Hit::FormField(qi));
@@ -2192,7 +2248,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         }
         Hit::Denials(_) | Hit::Review | Hit::AskRetry => return denials::press(tab, now, hit),
         // The preview only looks: a press there selects (see `input.rs`), Copy is the window's.
-        Hit::Preview | Hit::CopyPreview => return false,
+        Hit::Preview(_) | Hit::CopyPreview(_) => return false,
         Hit::Option(_) | Hit::Escape | Hit::Close if rewind_shown(&chat.question, &pane.model) => {
             return rewind::press(tab, now, hit);
         }
@@ -2333,6 +2389,8 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     };
     chat.question.error = None;
     chat.question.focus = false;
+    chat.question.form.active_field = None;
+    chat.question.focus_target = None;
     let epoch = chat.output_epoch;
     let step = Step { item: Some(item), subject, target, then, stage: Stage::Moving, due: now + STEP, epoch };
     start(tab, now, step, from)
@@ -2407,6 +2465,8 @@ fn submit_form(tab: &mut Tab, now: Instant, item: ItemId, questions: Vec<Questio
     };
     chat.question.error = None;
     chat.question.focus = false;
+    chat.question.form.active_field = None;
+    chat.question.focus_target = None;
     let epoch = chat.output_epoch;
     run.expect = expect;
     run.why = why;
@@ -2454,7 +2514,14 @@ fn start(tab: &mut Tab, now: Instant, mut step: Step, from: usize) -> bool {
     };
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     match result {
-        Ok(()) => chat.question.step = Some(step),
+        Ok(()) => {
+            if step.then != Then::Rest {
+                chat.question.focus = false;
+                chat.question.form.active_field = None;
+                chat.question.focus_target = None;
+            }
+            chat.question.step = Some(step);
+        }
         Err(error) => {
             if let Subject::HandoverRead { path, .. } = &step.subject {
                 super::in_place::read_gave_up(path, error);
@@ -2482,6 +2549,8 @@ fn escape(tab: &mut Tab, now: Instant, item: Option<ItemId>, subject: Subject) -
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             chat.question.error = None;
             chat.question.focus = false;
+            chat.question.form.active_field = None;
+            chat.question.focus_target = None;
             chat.question.step = Some(step);
         }
         Err(error) => tab.pane.as_mut().unwrap().chat.question_failed(error),
@@ -2652,7 +2721,14 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     };
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     match result {
-        Ok(()) => chat.question.step = Some(step),
+        Ok(()) => {
+            if step.then != Then::Rest {
+                chat.question.focus = false;
+                chat.question.form.active_field = None;
+                chat.question.focus_target = None;
+            }
+            chat.question.step = Some(step);
+        }
         Err(error) => {
             if let Subject::HandoverRead { path, .. } = &step.subject {
                 super::in_place::read_gave_up(path, error);
@@ -2753,14 +2829,15 @@ fn look(screen: &Screen, step: &Step, now: Instant, may_act: bool) -> Action {
     }
 }
 
-/// A key while a card is shown. A newly appeared card ignores keys for its first [`ARM_DELAY`];
-/// Tab and arrows focus controls; Enter approves or activates only once a control was focused.
+/// A key while a docked card is shown. A newly appeared card ignores keys for its first
+/// [`ARM_DELAY`]; Tab and arrows focus controls; Enter approves or activates only once a control
+/// was focused. Non-docked overlays (denial strip, background strip) never capture composer keys.
 pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text: Option<&str>) -> bool {
     let pane = tab.pane.as_mut().expect("Chat pane");
     let chat = &mut pane.chat;
     chat.question.expire_cooldown(now);
     let card_active =
-        chat.question.visible() || chat.question.asks(&pane.model) || rewind_shown(&chat.question, &pane.model);
+        chat.question.docked() || chat.question.asks(&pane.model) || rewind_shown(&chat.question, &pane.model);
     if !card_active {
         chat.question.focus = false;
         chat.question.form.active_field = None;
@@ -2792,11 +2869,9 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
     if mods.none() && matches!(name, KeyName::Up | KeyName::Down) {
         let down = *name == KeyName::Down;
         if chat.question.focus_target.is_none() && chat.question.previews.step(down) {
-            if let Some(at) = chat.question.previews.shown_option() {
-                let hit = match chat.question.preview_question {
-                    Some(qi) if matches!(card_call(&chat.question, &pane.model).map(|p| p.kind), Some(Kind::Question(Some(qs))) if form(qs)) => {
-                        Hit::FormOption(qi, at)
-                    }
+            if let Some((qi, at)) = chat.question.previews.shown_option() {
+                let hit = match card_call(&chat.question, &pane.model).map(|p| p.kind) {
+                    Some(Kind::Question(Some(qs))) if form(qs) => Hit::FormOption(qi, at),
                     _ => Hit::Option(at),
                 };
                 chat.question.apply_focus_target(hit, None);
@@ -2838,11 +2913,15 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
         if let Some(qi) = chat.question.form.active_field {
             match name {
                 KeyName::Enter if mods.none() => {
-                    let count = chat.question.form.fields.len();
-                    if count <= 1 {
-                        press(tab, now, Hit::Submit);
-                    } else if qi + 1 < count {
-                        chat.question.apply_focus_target(Hit::FormField(qi + 1), None);
+                    // Enter in an Other field moves to the next Other field and never submits
+                    // unless Submit answers is explicitly focused (or Ctrl+Enter is pressed).
+                    let next_field = chat
+                        .question
+                        .focus_stops_for(&pane.model)
+                        .into_iter()
+                        .find(|(hit, _)| matches!(hit, Hit::FormField(next) if *next > qi));
+                    if let Some((hit, span)) = next_field {
+                        chat.question.apply_focus_target(hit, span);
                     } else {
                         chat.question.focus = false;
                         chat.question.form.active_field = None;
@@ -2899,12 +2978,14 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
 
 pub(super) fn text(chat: &mut Chat, model: &Model, now: Instant, text: &str) -> bool {
     chat.question.expire_cooldown(now);
-    if !chat.question.visible() {
+    let card_active = chat.question.docked() || chat.question.asks(model) || rewind_shown(&chat.question, model);
+    if !card_active {
         chat.question.focus = false;
         chat.question.form.active_field = None;
         chat.question.focus_target = None;
+        return false;
     }
-    if chat.question.docked() && chat.question.is_cooling(now) {
+    if chat.question.is_cooling(now) {
         return true;
     }
     if !chat.question.focus {
@@ -3017,7 +3098,6 @@ fn kept_height(kept: &mut Option<(KeptKey, f32)>, key: Option<KeptKey>, natural:
 pub(super) fn place(chat: &mut Chat, model: &Model) {
     chat.question.hit = None; // Only a field painted in this frame may take a drag.
     chat.question.form.hits.fill(None);
-    chat.question.preview_question = None;
     let frame = chat.layout.box_frame;
     let inner_w = (frame.w - 2.0 * cards::INSET).max(1.0);
     if let Some(Kind::Question(Some(questions))) = card_call(&chat.question, model).map(|p| p.kind)
@@ -3040,18 +3120,12 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         cards::no_terminal(parts);
     }
     if let Some(parts) = &mut parts {
-        let (preview_q, options) = match card_call(&chat.question, model).map(|p| p.kind) {
-            Some(Kind::Question(Some(questions))) if !questions.is_empty() => {
-                match questions.iter().enumerate().find(|(_, q)| q.options.iter().any(|o| !o.preview.is_empty())) {
-                    Some((qi, q)) => (Some(qi), q.options.clone()),
-                    None => (None, Vec::new()),
-                }
-            }
-            _ => (None, Vec::new()),
+        let questions = match card_call(&chat.question, model).map(|p| p.kind) {
+            Some(Kind::Question(Some(questions))) if !questions.is_empty() => questions.to_vec(),
+            _ => Vec::new(),
         };
-        chat.question.preview_question = preview_q;
         let scale = chat.question.scale();
-        preview::lay(&mut chat.question, parts, inner_w, scale, &options);
+        preview::lay_all(&mut chat.question, parts, inner_w, scale, &questions);
         cards::wrap_notes(parts, inner_w, scale);
     } else {
         chat.question.previews.clear();
@@ -3059,7 +3133,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     let (wanted, docked) = if rewind {
         (chat.question.rewind.as_ref().map(|r| old(rewind::height(r))), true)
     } else if screen_prompt {
-        (Some(prompt::height(&mut chat.question, prompt::text_width(frame.w))), true)
+        (Some(prompt::height(&mut chat.question, frame.w)), true)
     } else if let Some(inside) = blocked::height(&chat.question) {
         (Some(old(inside)), true)
     } else if let Some(parts) = &parts {
@@ -3188,12 +3262,18 @@ impl Draw<'_> {
         // frame. No card is drawn then; before, it fell through to the denials' strip and read
         // "✗ 0 permissions denied" for a frame (owner, 2026-12-03).
         let Some(body) = body(&chat.question, model).filter(|_| r.h > 0.0) else { return };
-        if chat.question.docked && chat.question.painted_gen != Some(chat.question.card_gen) {
-            chat.question.painted_gen = Some(chat.question.card_gen);
-            chat.question.armed_at = Some(self.now + ARM_DELAY);
-            chat.question.focus_target = None;
+        if chat.question.docked {
+            if chat.question.painted_gen != Some(chat.question.card_gen) {
+                chat.question.painted_gen = Some(chat.question.card_gen);
+                chat.question.armed_at = Some(self.now + ARM_DELAY);
+                chat.question.focus_target = None;
+                chat.question.cooling_notice = false;
+                chat.question.focus_notice = false;
+            }
+        } else {
+            chat.question.painted_gen = None;
+            chat.question.armed_at = None;
             chat.question.cooling_notice = false;
-            chat.question.focus_notice = false;
         }
         let pal = self.pal;
         if chat.question.docked {

@@ -890,6 +890,18 @@ impl AppState {
         }
     }
 
+    /// True while a card's text field is blocked by the new-card half-second cooldown.
+    pub(crate) fn question_field_cooling(&mut self, now: Instant) -> bool {
+        let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) else { return false };
+        let card = &mut pane.chat.question;
+        card.expire_cooldown(now);
+        if card.is_cooling(now) {
+            card.cooling_notice = true;
+            return true;
+        }
+        false
+    }
+
     /// The answer field's text changed through its menu.
     pub(crate) fn question_field_edited(&mut self) {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
@@ -944,6 +956,18 @@ impl AppState {
     }
 
     pub fn chat_press(&mut self, cx: &Cx<'_, Msg>, target: Option<Target>, x: f32, y: f32, clicks: u32) -> bool {
+        self.chat_press_at(target, x, y, clicks, cx.mods(), cx.now())
+    }
+
+    pub(crate) fn chat_press_at(
+        &mut self,
+        target: Option<Target>,
+        x: f32,
+        y: f32,
+        clicks: u32,
+        mods: Mods,
+        now: Instant,
+    ) -> bool {
         if !self.chat_active() || self.picture_overlay() {
             return false;
         }
@@ -953,7 +977,7 @@ impl AppState {
         // A click says where the keyboard goes: keys held for a shell are let go.
         chat.release_shell_keys();
         use super::question::Hit as Q;
-        if !matches!(target, Some(Target::Chat(Control::Question(Q::Preview | Q::CopyPreview)))) {
+        if !matches!(target, Some(Target::Chat(Control::Question(Q::Preview(_) | Q::CopyPreview(_))))) {
             chat.question.previews.unselect();
         }
         if !matches!(
@@ -1001,27 +1025,40 @@ impl AppState {
                     chat.editor_words = Some(chat.editor.selection());
                     chat.editor_drag = true;
                 } else {
-                    chat.editor.point(x, y, cx.mods().shift);
+                    chat.editor.point(x, y, mods.shift);
                     chat.editor_drag = true;
                 }
                 true
             }
             Some(Target::Chat(Control::CommandBackground)) => true,
-            Some(Target::Chat(Control::Question(super::question::Hit::Preview))) => {
-                chat.question.previews.press(x, y);
+            Some(Target::Chat(Control::Question(super::question::Hit::Preview(qi)))) => {
+                chat.question.previews.press_for(qi, x, y);
                 true
             }
             // The answer field places its caret and selects as the app's other fields do.
             Some(t) if Self::is_question_field(t) => {
-                let now = cx.now();
                 chat.question.expire_cooldown(now);
                 if chat.question.is_cooling(now) {
                     chat.question.cooling_notice = true;
                     chat.question.focus = false;
                     chat.question.form.active_field = None;
+                    self.pressed = None;
+                    self.chat_press_subject = None;
                     return true;
                 }
-                self.field_press(x, y, cx.mods(), now);
+                self.field_press(x, y, mods, now);
+                true
+            }
+            Some(Target::Chat(Control::Question(hit))) => {
+                chat.question.expire_cooldown(now);
+                if chat.question.press_blocked_by_cooldown(hit, now) {
+                    chat.question.cooling_notice = true;
+                    self.pressed = None;
+                    self.chat_press_subject = None;
+                    return true;
+                }
+                self.chat_press_subject = target.and_then(|target| self.chat_subject(target));
+                self.pressed = target;
                 true
             }
             Some(Target::Chat(_)) => {
@@ -1144,10 +1181,10 @@ impl AppState {
                 self.goal_row_click();
                 return self.arm_chat_tick(cx);
             }
-            Control::Question(super::question::Hit::CopyPreview) => {
+            Control::Question(super::question::Hit::CopyPreview(qi)) => {
                 let text = self.tabs.shown().and_then(|t| t.pane.as_ref()).and_then(|pane| {
                     let previews = &pane.chat.question.previews;
-                    previews.copy_text(true).or_else(|| previews.copy_text(false))
+                    previews.copy_text_for(qi, true).or_else(|| previews.copy_text_for(qi, false))
                 });
                 if let Some(text) = text {
                     platform::set_clipboard_text(&text);

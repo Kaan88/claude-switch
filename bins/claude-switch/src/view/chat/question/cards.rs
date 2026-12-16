@@ -746,8 +746,8 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
         parts.push(Part::Choices { rows, enabled: can_answer, side: None, kind: ChoiceKind::Radio, missing: false });
         let previews = question.options.iter().any(|o| !o.preview.is_empty());
         if previews {
-            // Sized and placed (beside the list or under it) by `preview::lay`.
-            parts.push(Part::Preview(preview::Size { w: width, rows: 0, cell: 0.0 }));
+            // Sized and placed (beside the list or under it) by `preview::lay_all`.
+            parts.push(Part::Preview(preview::Size { question: 0, w: width, rows: 0, cell: 0.0 }));
         } else if can_answer {
             parts.push(Part::Field { placeholder: "Something else…", send: Send::Arrow(Hit::Answer) });
         }
@@ -770,7 +770,6 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
         (chip, if q.multi_select { "Select one or more".into() } else { String::new() })
     };
     let mut parts = vec![Part::Head { chip: chip.into(), title: String::new(), icon: "", note, close }];
-    let preview_q = questions.iter().position(|q| q.options.iter().any(|o| !o.preview.is_empty()));
     for (qi, q) in questions.iter().enumerate() {
         let missing = card.form.missing.get(qi).copied().unwrap_or(false);
         if multi_q {
@@ -807,8 +806,8 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
         let kind = if q.multi_select { ChoiceKind::Check } else { ChoiceKind::Radio };
         parts.push(Part::Choices { rows, enabled: can_answer, side: None, kind, missing });
         let q_has_preview = q.options.iter().any(|o| !o.preview.is_empty());
-        if preview_q == Some(qi) {
-            parts.push(Part::Preview(preview::Size { w: width, rows: 0, cell: 0.0 }));
+        if q_has_preview {
+            parts.push(Part::Preview(preview::Size { question: qi, w: width, rows: 0, cell: 0.0 }));
         }
         if can_answer && !q_has_preview {
             let placeholder = if q.multi_select { "Add your own answer…" } else { "Or type your own answer…" };
@@ -1570,10 +1569,8 @@ impl Draw<'_> {
             Some(Target::Chat(Control::Question(Hit::Option(at)))) => {
                 chat.question.previews.hover(at);
             }
-            Some(Target::Chat(Control::Question(Hit::FormOption(qi, at))))
-                if chat.question.preview_question == Some(qi) =>
-            {
-                chat.question.previews.hover(at);
+            Some(Target::Chat(Control::Question(Hit::FormOption(qi, at)))) => {
+                chat.question.previews.hover_for(qi, at);
             }
             _ => {}
         }
@@ -2010,11 +2007,12 @@ mod tests {
         let mut anim = mdshared_ui::anim::Animator::new();
         chat(&mut st, id).question.field.set_text("one two three");
         shots::frame_at(&mut st, &mut anim, now, WINDOW);
+        let armed = now + ARM_DELAY;
         let field = card_hits(&st).into_iter().find(|(_, h)| *h == Hit::Field).unwrap().0;
-        assert!(st.field_press(field.x + 1.0, field.cy(), Default::default(), now));
-        assert_eq!(st.field_drag(field.right() - 1.0, field.cy(), now), Some(true));
+        assert!(st.field_press(field.x + 1.0, field.cy(), Default::default(), armed));
+        assert_eq!(st.field_drag(field.right() - 1.0, field.cy(), armed), Some(true));
         assert_eq!(chat(&mut st, id).question.field.selected_text(), "one two three");
-        let next = shots::show(&mut st, id, crate::view::chat::question::screens::recorded::BLOCKED_ONE, now);
+        let next = shots::show(&mut st, id, crate::view::chat::question::screens::recorded::BLOCKED_ONE, armed);
         shots::frame_at(&mut st, &mut anim, next, WINDOW);
         assert!(chat(&mut st, id).question.visible());
         assert!(!card_hits(&st).iter().any(|(_, hit)| *hit == Hit::Field));
@@ -2235,7 +2233,7 @@ mod tests {
         assert!(choice_height(&rows[1], Density::Roomy) > choice_height(&rows[0], Density::Roomy));
         assert_eq!(choice_height(&rows[1], Density::Plain), CHOICE_ROW, "a short window still drops it");
         // Beside a preview the list is narrower: more lines.
-        let side = preview::Size { w: 200.0, rows: 3, cell: 16.0 };
+        let side = preview::Size { question: 0, w: 200.0, rows: 3, cell: 16.0 };
         let mut parts = vec![Part::Choices {
             rows: vec![choice(long)],
             enabled: true,
@@ -2603,12 +2601,13 @@ mod tests {
         let field1 = hits.iter().find(|(_, h)| *h == Hit::FormField(1)).expect("question 1 Other field painted").0;
         assert!(hits.iter().any(|(_, h)| *h == Hit::Submit), "Submit button painted");
         // Per-question Other field supports full pointer selection and edit menu through FieldMouse.
+        let armed = now + ARM_DELAY;
         chat(&mut st, id).question.form.fields[1].set_text("custom name");
-        shots::frame_at(&mut st, &mut anim, now, WINDOW);
-        assert!(st.field_press(field1.x + 1.0, field1.cy(), Default::default(), now));
-        assert_eq!(st.field_drag(field1.right() - 1.0, field1.cy(), now), Some(true));
+        shots::frame_at(&mut st, &mut anim, armed, WINDOW);
+        assert!(st.field_press(field1.x + 1.0, field1.cy(), Default::default(), armed));
+        assert_eq!(st.field_drag(field1.right() - 1.0, field1.cy(), armed), Some(true));
         assert_eq!(chat(&mut st, id).question.form.fields[1].selected_text(), "custom name");
-        assert!(st.field_menu(field1.cx(), field1.cy(), now));
+        assert!(st.field_menu(field1.cx(), field1.cy(), armed));
         assert!(st.menu.is_some());
     }
 
@@ -2649,5 +2648,184 @@ mod tests {
         assert_eq!(chat(&mut st, id).question.focus_target, Some(Hit::Option(0)));
         assert!(key(shots::tab(&mut st, id), armed, &KeyName::Enter, Mods::default(), None));
         assert_eq!(chat(&mut st, id).writes, [b"\r".to_vec()], "Enter approves once choice 0 was focused");
+    }
+
+    /// Finding #2: a second permission prompt with the same header, question and choices but a
+    /// different command never inherits the previous prompt's keyboard focus or skips cooldown.
+    #[test]
+    fn a_different_command_with_the_same_header_and_choices_never_inherits_approval_focus_or_skips_cooldown() {
+        let first_screen = super::super::screens::recorded::PERM_AGENT_BASH;
+        let second_screen = first_screen.replace("mkdir sub_probe_five", "rm -rf /tmp/different_cmd");
+        assert_ne!(first_screen, second_screen);
+        let demo = Transcript::new_showcase(None).unwrap();
+        let (mut st, id) = shots::chat_window(true, &demo);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        let t0 = shots::show(&mut st, id, first_screen, Instant::now() + Duration::from_secs(1));
+        shots::frame_at(&mut st, &mut anim, t0, WINDOW);
+        let armed1 = t0 + ARM_DELAY;
+        assert!(key(shots::tab(&mut st, id), armed1, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(chat(&mut st, id).question.focus_target, Some(Hit::Option(0)), "Yes focused on first request");
+
+        // Second Bash request from the same subagent replaces the first directly.
+        let t1 = shots::show(&mut st, id, &second_screen, armed1);
+        assert_eq!(chat(&mut st, id).question.focus_target, None, "focus cleared for different command");
+        shots::frame_at(&mut st, &mut anim, t1, WINDOW);
+        assert!(chat(&mut st, id).question.is_cooling(t1), "fresh cooldown started for second command");
+        assert_eq!(chat(&mut st, id).question.focus_target, None);
+
+        // Enter during cooldown and even after cooldown does nothing without fresh Tab/arrows.
+        assert!(key(shots::tab(&mut st, id), t1 + Duration::from_millis(200), &KeyName::Enter, Mods::default(), None));
+        assert!(chat(&mut st, id).writes.is_empty());
+        let armed2 = t1 + ARM_DELAY;
+        assert!(key(shots::tab(&mut st, id), armed2, &KeyName::Enter, Mods::default(), None));
+        assert!(chat(&mut st, id).writes.is_empty(), "Enter must not approve second command without fresh focus");
+        assert_eq!(chat(&mut st, id).question.guard_notice(), Some(ENTER_GUARD_NOTICE));
+    }
+
+    /// Finding #3: a mouse-down that started during the 500 ms cooldown must not arm a click that
+    /// acts on release after cooldown expires.
+    #[test]
+    fn a_click_started_during_cooldown_never_acts_on_release_after_cooldown() {
+        let (_demo, mut st, id, shown_at) = window(BENCH, shots::PERMISSION);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, shown_at, WINDOW);
+        let yes_target = Draw::target(Hit::Option(0));
+        let yes_rect = st.hits.iter().find(|(_, t)| *t == yes_target).expect("Yes choice painted").0;
+
+        // Press Yes at 300 ms (during cooldown): must NOT record `self.pressed` or `chat_press_subject`.
+        let during = shown_at + Duration::from_millis(300);
+        assert!(st.chat_press_at(Some(yes_target), yes_rect.cx(), yes_rect.cy(), 1, Mods::default(), during));
+        assert_eq!(st.pressed, None, "mouse-down during cooldown is not recorded");
+        assert!(!st.same_chat_press(yes_target), "release at 600 ms cannot match a blocked press");
+        assert_eq!(chat(&mut st, id).question.guard_notice(), Some(COOLING_NOTICE));
+        assert!(chat(&mut st, id).writes.is_empty());
+
+        // Press Yes at 600 ms (after cooldown): recorded normally.
+        let after = shown_at + Duration::from_millis(600);
+        assert!(st.chat_press_at(Some(yes_target), yes_rect.cx(), yes_rect.cy(), 1, Mods::default(), after));
+        assert_eq!(st.pressed, Some(yes_target));
+        assert!(st.same_chat_press(yes_target));
+    }
+
+    /// Finding #4: after a docked card closes and leaves a non-docked denial strip visible over
+    /// the composer, typing and Enter must reach the composer instead of being swallowed.
+    #[test]
+    fn a_denial_strip_over_the_composer_never_swallows_composer_keys_after_a_card_closes() {
+        use claude_switch_core::transcript::{Denial, DenialKind, Item, ItemId};
+        let (_demo, mut st, id, shown_at) = window(BENCH, shots::PERMISSION);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, shown_at, WINDOW);
+        assert!(chat(&mut st, id).question.docked());
+
+        // Add a denied tool call in the current turn and return the terminal to idle so only the
+        // non-docked denial strip shows over the composer.
+        {
+            let pane = shots::tab(&mut st, id).pane.as_mut().unwrap();
+            let at = pane.model.chat.prompt.unwrap() + 1;
+            pane.model.chat.pending = None;
+            let denial =
+                Denial { kind: DenialKind::AutoMode, before_run: None, reason: "Blocked".into(), rule_source: None };
+            let kind = ItemKind::Tool {
+                id: "toolu_denied".into(),
+                name: "Bash".into(),
+                summary: "rm -rf old".into(),
+                file_path: None,
+                state: ToolState::Failed,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: Some(Box::new(denial)),
+                card: Some(ToolCard::Shell { command: "rm -rf old".into(), result: vec![] }),
+            };
+            pane.model.items.insert(ItemId { offset: at, block: 0 }, Item { kind, timestamp: None });
+        }
+        let later = shots::show(&mut st, id, shots::IDLE, shown_at + Duration::from_secs(1));
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        assert!(chat(&mut st, id).question.visible(), "denial strip is visible");
+        assert!(!chat(&mut st, id).question.docked(), "denial strip is not a docked card");
+        assert!(!chat(&mut st, id).question.is_cooling(later), "denial strip is never cooling");
+
+        // Neither key() nor text() may swallow composer input.
+        assert!(!key(shots::tab(&mut st, id), later, &KeyName::Char('a'), Mods::default(), Some("a")));
+        assert!(!key(shots::tab(&mut st, id), later, &KeyName::Enter, Mods::default(), None));
+        let pane = shots::tab(&mut st, id).pane.as_mut().unwrap();
+        assert!(!text(&mut pane.chat, &pane.model, later, "hello"));
+    }
+
+    /// Finding #8: every question with visual previews in a multi-question form gets its own
+    /// preview pane (side-by-side when wide, stacked when narrow) with independent hover and copy.
+    #[test]
+    fn every_question_with_previews_in_a_form_gets_its_own_preview_pane() {
+        let input = serde_json::json!({
+            "questions": [
+                {
+                    "header": "Layout",
+                    "question": "Which folder layout?",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "Flat", "description": "One dir", "preview": "cache/\n  tile.png"},
+                        {"label": "Nested", "description": "By zoom", "preview": "cache/\n  12/tile.png"}
+                    ]
+                },
+                {
+                    "header": "Theme",
+                    "question": "Which colour theme?",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "Light", "description": "Bright", "preview": "[LIGHT PREVIEW]"},
+                        {"label": "Dark", "description": "Dim", "preview": "[DARK PREVIEW]"}
+                    ]
+                }
+            ]
+        });
+        let demo = Transcript::new_asking("Pick both.", "Two visual choices.", input).unwrap();
+        let (mut st, id) = shots::chat_window(true, &demo);
+        shots::running(&mut st, id, "Waiting for your answer");
+        let now = shots::show(&mut st, id, shots::IDLE, Instant::now() + Duration::from_secs(1));
+
+        // Wide layout: both questions' Choices carry their own side preview.
+        let (wide_sides, narrow_previews) = {
+            let pane = shots::tab(&mut st, id).pane.as_mut().unwrap();
+            let qs = match super::super::card_call(&pane.chat.question, &pane.model).map(|p| p.kind) {
+                Some(Kind::Question(Some(qs))) => qs.to_vec(),
+                _ => panic!("expected questions"),
+            };
+            let mut wide = parts(&pane.chat, &pane.model, 900.0).unwrap();
+            preview::lay_all(&mut pane.chat.question, &mut wide, 900.0, 1.0, &qs);
+            let sides: Vec<usize> = wide
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Choices { side: Some(s), .. } => Some(s.question),
+                    _ => None,
+                })
+                .collect();
+            let mut narrow = parts(&pane.chat, &pane.model, 420.0).unwrap();
+            preview::lay_all(&mut pane.chat.question, &mut narrow, 420.0, 1.0, &qs);
+            let stacked: Vec<usize> = narrow
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Preview(s) => Some(s.question),
+                    _ => None,
+                })
+                .collect();
+            (sides, stacked)
+        };
+        assert_eq!(wide_sides, [0, 1], "wide form gives both questions a side preview");
+        assert_eq!(narrow_previews, [0, 1], "narrow form gives both questions a stacked preview");
+
+        // Full window paint: both Preview and CopyPreview hits are painted, and hovering question 1
+        // updates question 1's preview without changing question 0's.
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, now, WINDOW);
+        let hits = card_hits(&st);
+        assert!(hits.iter().any(|(_, h)| *h == Hit::Preview(0)));
+        assert!(hits.iter().any(|(_, h)| *h == Hit::Preview(1)));
+        assert!(hits.iter().any(|(_, h)| *h == Hit::CopyPreview(0)));
+        assert!(hits.iter().any(|(_, h)| *h == Hit::CopyPreview(1)));
+        assert_eq!(chat(&mut st, id).question.previews.copy_text_for(0, false).as_deref(), Some("cache/\n  tile.png"));
+        assert_eq!(chat(&mut st, id).question.previews.copy_text_for(1, false).as_deref(), Some("[LIGHT PREVIEW]"));
+        chat(&mut st, id).question.previews.hover_for(1, 1);
+        assert_eq!(chat(&mut st, id).question.previews.copy_text_for(0, false).as_deref(), Some("cache/\n  tile.png"));
+        assert_eq!(chat(&mut st, id).question.previews.copy_text_for(1, false).as_deref(), Some("[DARK PREVIEW]"));
     }
 }

@@ -273,14 +273,28 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
     {
         return background_changed;
     }
+    let same_request = request.is_some() && card.stream_request == request;
+    let prompt_changed = card.prompt != prompt || !same_request;
     card.stream_request = request.clone();
     card.stream_call = call;
     card.answerable = answerable;
     card.approval = approval;
-    card.shown = shown;
-    card.prompt = prompt;
-    card.sync_card_key(request.map(super::CardKey::Stream).unwrap_or(super::CardKey::None));
-    changed(card);
+    card.shown = shown.clone();
+    card.prompt = prompt.clone();
+    if prompt_changed {
+        card.prompt_view = Default::default();
+    }
+    card.sync_card_key(match request {
+        Some(request) => super::CardKey::Stream { request, prompt, shown },
+        None => super::CardKey::None,
+    });
+    changed(card, !same_request);
+    if let Some(Kind::Question(Some(questions))) = super::card_call(card, model).map(|p| p.kind)
+        && form(questions)
+    {
+        let questions = questions.to_vec();
+        card.form.fit(&questions);
+    }
     true
 }
 
@@ -410,16 +424,18 @@ const NOT_STOPPED: &str = "Claude Code did not stop the task.";
 /// How long "Run in background" stays on its way without the call moving.
 const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn changed(card: &mut Card) {
+fn changed(card: &mut Card, reset_form: bool) {
     card.revision += 1;
     card.laid = None;
     card.relayout = true;
     card.error = None;
-    card.well_scroll = 0.0;
-    card.well_expanded = false;
-    card.well_rect = None;
-    card.well_over = 0.0;
-    card.form = Default::default();
+    if reset_form {
+        card.well_scroll = 0.0;
+        card.well_expanded = false;
+        card.well_rect = None;
+        card.well_over = 0.0;
+        card.form = Default::default();
+    }
 }
 
 /// The input a question's answer sends: the request's own input plus `answers`, keyed by the
@@ -444,7 +460,7 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
     let card = &mut pane.chat.question;
     card.expire_cooldown(now);
-    if !matches!(hit, Hit::Preview | Hit::CopyPreview | Hit::Denials(_)) && card.is_cooling(now) {
+    if card.press_blocked_by_cooldown(hit, now) {
         card.cooling_notice = true;
         return true;
     }
@@ -457,6 +473,12 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
             return true;
         }
         Hit::FormField(qi) => {
+            if let Some(Kind::Question(Some(questions))) = super::card_call(card, &pane.model).map(|p| p.kind)
+                && form(questions)
+            {
+                let questions = questions.to_vec();
+                card.form.fit(&questions);
+            }
             card.focus = true;
             card.form.active_field = Some(qi);
             card.focus_target = Some(Hit::FormField(qi));
@@ -470,7 +492,7 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
             card.toggle_well();
             return true;
         }
-        Hit::Preview | Hit::CopyPreview => return false,
+        Hit::Preview(_) | Hit::CopyPreview(_) => return false,
         _ => {}
     }
     // A click (or Esc, or Close) on what was painted before the card changed (another request,
@@ -499,8 +521,9 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
         st.flush();
         card.field = Default::default();
         card.focus = false;
+        card.focus_target = None;
         let _ = now;
-        changed(card);
+        changed(card, true);
     }
     true
 }
@@ -1283,5 +1306,159 @@ mod tests {
         assert_eq!(card(&app, tab).focus_target, Some(Hit::Option(0)));
         assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed, &KeyName::Enter, Mods::default(), None));
         assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("r_cool"));
+    }
+
+    /// Finding #1: replacing subagent A (Yes / No) with subagent B (Yes / Always allow / No) at
+    /// the exact same window width and scale rebuilds the prompt layout cache so lines, badge and
+    /// choice labels always match B and clicking No never grants B's Always allow suggestion.
+    #[test]
+    fn a_second_subagent_request_at_the_same_width_never_reuses_the_previous_requests_command_or_button_labels() {
+        let (mut app, tab, fake) = app(vec![]);
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            pane.model.chat.pending = None;
+            pane.model.agents.push(claude_switch_core::transcript::Subagent {
+                id: "ag_a".into(),
+                agent_type: Some("Explore".into()),
+                ..Default::default()
+            });
+            pane.model.agents.push(claude_switch_core::transcript::Subagent {
+                id: "ag_b".into(),
+                agent_type: Some("Worker".into()),
+                ..Default::default()
+            });
+        }
+        feed(&mut app, tab, &fake, READY);
+        let ask_a = r#"{"type":"control_request","request_id":"req_a","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo alpha"},"agent_id":"ag_a"}}"#;
+        feed(&mut app, tab, &fake, ask_a);
+        let t0 = Instant::now();
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            pane.chat.layout.box_frame = mdshared_ui::gfx::Rect::new(0.0, 400.0, 752.0, 80.0);
+            super::super::place(&mut pane.chat, &pane.model);
+            pane.chat.question.prompt_painted(t0);
+        }
+        let choices_a: Vec<String> = card(&app, tab).prompt.as_ref().unwrap().choices.clone();
+        assert_eq!(choices_a, ["Yes", "No"]);
+
+        // Subagent B replaces A at the exact same width (752.0) and scale (1.0), with 3 choices.
+        feed(&mut app, tab, &fake, r#"{"type":"control_cancel_request","request_id":"req_a"}"#);
+        let ask_b = r#"{"type":"control_request","request_id":"req_b","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo beta"},"agent_id":"ag_b","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}"#;
+        feed(&mut app, tab, &fake, ask_b);
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            pane.chat.layout.box_frame = mdshared_ui::gfx::Rect::new(0.0, 400.0, 752.0, 80.0);
+            super::super::place(&mut pane.chat, &pane.model);
+        }
+        let c = card(&app, tab);
+        let p = c.prompt.as_ref().unwrap();
+        assert_eq!(p.subagent.as_deref(), Some("Worker"));
+        assert_eq!(p.choices, ["Yes", "Yes, and allow edits for this session", "No"]);
+        let view_labels: Vec<String> = c.prompt_view_choice_labels();
+        assert_eq!(view_labels, ["Yes", "Yes, and allow edits for this session", "No"], "choice labels match B");
+        let view_text = c.prompt_view_text();
+        assert!(
+            view_text.contains("echo beta") && !view_text.contains("echo alpha"),
+            "prompt text matches B: {view_text}"
+        );
+        paint(&mut app, tab);
+        // Clicking the 3rd button (index 2, "No") denies B rather than granting.
+        assert!(press_on(&mut app, tab, Hit::Option(2)));
+        assert!(denied(&fake, "req_b"));
+        assert!(allowed(&fake).is_none());
+
+        // Even if `prompt_view` is reused directly without being reset, changing `prompt` or
+        // `stream_request` at identical `(width, scale, revision)` invalidates the layout cache.
+        let mut reuse = Card::default();
+        let p_a = super::super::prompt::Prompt {
+            rows: vec!["Bash".into(), "$ echo one".into()],
+            question: "Do you want to proceed?".into(),
+            choices: vec!["Yes".into(), "No".into()],
+            whole: true,
+            subagent: Some("Explore".into()),
+        };
+        let p_b = super::super::prompt::Prompt {
+            rows: vec!["Bash".into(), "$ echo two".into()],
+            question: "Do you want to proceed?".into(),
+            choices: vec!["Yes".into(), "Yes, always".into(), "No".into()],
+            whole: true,
+            subagent: Some("Worker".into()),
+        };
+        reuse.prompt = Some(p_a);
+        reuse.stream_request = Some("r1".into());
+        let _ = super::super::prompt::height(&mut reuse, 752.0);
+        assert_eq!(reuse.prompt_view_choice_labels(), ["Yes", "No"]);
+        reuse.prompt = Some(p_b);
+        reuse.stream_request = Some("r2".into());
+        let _ = super::super::prompt::height(&mut reuse, 752.0);
+        assert_eq!(reuse.prompt_view_choice_labels(), ["Yes", "Yes, always", "No"]);
+        assert!(reuse.prompt_view_text().contains("echo two") && !reuse.prompt_view_text().contains("echo one"));
+    }
+
+    /// Finding #6: when the transcript catches up and replaces the request-built fallback call for
+    /// the same stream `AskUserQuestion`, picked options (matched by label) and Other text survive.
+    #[test]
+    fn stream_form_answers_survive_when_the_transcript_call_replaces_the_request_fallback() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f_swap","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","header":"Fruit","options":[{"label":"Apple","description":""},{"label":"Plum","description":""}],"multiSelect":true},{"question":"Why?","header":"Why","options":[{"label":"Taste","description":""},{"label":"Price","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_swap"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        assert_eq!(card(&app, tab).answerable, Some(super::super::REQUEST_ITEM.offset));
+
+        // User picks "Plum" on Q0 and types "Freshness" in Q1's Other field before transcript arrives.
+        assert!(press_on(&mut app, tab, Hit::FormOption(0, 1)));
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question.form.fields[1].set_text("Freshness");
+
+        // Now the transcript arrives with the matching tool_use_id (even with Q0 options reordered).
+        let option =
+            |label: &str| QuestionOption { label: label.into(), description: String::new(), preview: String::new() };
+        let transcript_qs = vec![
+            Question {
+                header: "Fruit".into(),
+                question: "Fruits?".into(),
+                options: vec![option("Plum"), option("Apple")],
+                multi_select: true,
+            },
+            Question {
+                header: "Why".into(),
+                question: "Why?".into(),
+                options: vec![option("Taste"), option("Price")],
+                multi_select: false,
+            },
+        ];
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let kind = ItemKind::Tool {
+                id: "toolu_swap".into(),
+                name: QUESTION_TOOL.into(),
+                summary: QUESTION_TOOL.into(),
+                file_path: None,
+                state: ToolState::Running,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: None,
+                card: Some(ToolCard::Questions(transcript_qs)),
+            };
+            pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+            pane.model.chat.pending = Some(AT);
+        }
+        let _ = crate::view::chat::stream::drain(
+            app.tabs.get_mut(tab).unwrap(),
+            Instant::now(),
+            true,
+            true,
+            &app.cc_update,
+            false,
+        );
+        assert_eq!(card(&app, tab).answerable, Some(AT), "swapped to transcript call");
+        assert_eq!(card(&app, tab).form.chosen[0], [true, false], "Plum matched by label at its new index");
+        assert_eq!(card(&app, tab).form.fields[1].text(), "Freshness", "Other text kept across source swap");
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Submit));
+        let (id, input) = allowed(&fake).expect("submitted preserved answers");
+        assert_eq!(id, "f_swap");
+        assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Plum", "Why?": "Freshness"}));
     }
 }

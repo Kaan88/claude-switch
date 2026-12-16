@@ -282,6 +282,9 @@ impl AppState {
         if matches!(id, FieldId::Settings(_)) {
             return false; // The form takes its own presses.
         }
+        if matches!(id, FieldId::Question | FieldId::QuestionForm(_)) && self.question_field_cooling(now) {
+            return false;
+        }
         self.focus_field(id);
         let mut mouse = std::mem::take(&mut self.field_mouse);
         self.with_field(id, |field, hit| hit.is_some_and(|hit| mouse.press(id, field, hit, (x, y), mods, now)));
@@ -366,6 +369,9 @@ impl AppState {
     /// A right press on a field opens Cut, Copy, Paste, Select all. True when it did.
     pub(crate) fn field_menu(&mut self, x: f32, y: f32, now: Instant) -> bool {
         let Some(id) = self.field_under(x, y) else { return false };
+        if matches!(id, FieldId::Question | FieldId::QuestionForm(_)) && self.question_field_cooling(now) {
+            return true;
+        }
         self.mouse = (x, y);
         self.field_mouse.cancel();
         self.focus_field(id);
