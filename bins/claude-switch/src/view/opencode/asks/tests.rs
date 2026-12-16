@@ -1589,21 +1589,9 @@ fn flip_keeps_form_answers_and_rejection_until_cards_reload() {
 }
 
 fn check_inherited_answers(flip: bool) {
-    use crate::opencode_chat::types::{Attach, Port, SessionTarget, Update};
+    use crate::opencode_chat::types::{Attach, SessionTarget};
     use crate::opencode_chat_tab::HostAction;
-    use crate::view::opencode::OpenCodePane;
-    struct Quiet;
-    impl Port for Quiet {
-        fn send(&self, _: Command) -> bool {
-            panic!("draft was submitted")
-        }
-        fn drain(&self) -> Vec<Update> {
-            vec![]
-        }
-    }
-    let mut app = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
-    app.opencode_pane_factory =
-        Some(Box::new(|attach, _, _| Box::new(OpenCodePane::with_attach(Box::new(Quiet), attach, String::new()))));
+    let mut app = quiet_chat_app();
     let id = app
         .open_opencode_chat_tab(
             Attach { folder: "C:/old".into(), session: Some("ses_1".into()), ..Default::default() },
@@ -1635,4 +1623,96 @@ fn check_inherited_answers(flip: bool) {
     new.set(&[form.clone(), perm.clone()]);
     assert_eq!(new.drafts[&draft_key(&form)].fields[1].text_entry().unwrap().field.text(), "answer");
     assert_eq!(new.reject_fields[&draft_key(&perm)].field.text(), "reason");
+}
+
+fn quiet_chat_app() -> crate::state::AppState {
+    use crate::opencode_chat::types::{Port, Update};
+    use crate::view::opencode::OpenCodePane;
+    struct Quiet;
+    impl Port for Quiet {
+        fn send(&self, _: Command) -> bool {
+            panic!("draft was submitted")
+        }
+        fn drain(&self) -> Vec<Update> {
+            vec![]
+        }
+    }
+    let mut app = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+    app.opencode_pane_factory =
+        Some(Box::new(|attach, _, _| Box::new(OpenCodePane::with_attach(Box::new(Quiet), attach, String::new()))));
+
+    app.opencode_terminal_warned = true;
+    app
+}
+
+fn chat_with_answers(app: &mut crate::state::AppState, answer: &str, reason: &str) -> u64 {
+    use crate::opencode_chat::types::Attach;
+    let id = app
+        .open_opencode_chat_tab(
+            Attach { folder: "C:/old".into(), session: Some("ses_1".into()), ..Default::default() },
+            None,
+        )
+        .unwrap();
+    let form = sample_form("q");
+    let perm = sample_permission("p", vec![]);
+    let asks = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+    asks.set(&[form.clone(), perm.clone()]);
+    asks.drafts.get_mut(&draft_key(&form)).unwrap().fields[1].text_entry_mut().unwrap().field.set_text(answer);
+    asks.reject_fields.get_mut(&draft_key(&perm)).unwrap().field.set_text(reason);
+    id
+}
+
+#[test]
+fn different_session_preserves_both_parked_and_newer_answers() {
+    use crate::opencode_chat::types::SessionTarget;
+    use crate::opencode_chat_tab::HostAction;
+    let mut app = quiet_chat_app();
+    let old = chat_with_answers(&mut app, "old", "first");
+    app.flip_opencode(old);
+    let live = chat_with_answers(&mut app, "new", "second");
+    app.show_tab(old);
+    app.flip_opencode(old);
+    app.apply_opencode_actions(
+        old,
+        std::time::Instant::now(),
+        vec![HostAction::OpenSession(Some(SessionTarget { id: "ses_2".into(), project: None }))],
+    );
+    assert_eq!(app.tabs.shown().unwrap().opencode_chat_session().as_deref(), Some("ses_2"));
+    for (id, answer, reason) in [(old, "old", "first"), (live, "new", "second")] {
+        let tab = app.tabs.get_mut(id).unwrap();
+        let asks = if id == old {
+            tab.parked_answers.as_mut().unwrap()
+        } else {
+            tab.opencode_chat.as_mut().unwrap().asks_mut().unwrap()
+        };
+        assert_eq!(asks.drafts[&draft_key(&sample_form("q"))].fields[1].text_entry().unwrap().field.text(), answer);
+        assert_eq!(asks.reject_fields[&draft_key(&sample_permission("p", vec![]))].field.text(), reason);
+    }
+}
+
+#[test]
+fn answer_or_rejection_alone_warns_on_close_close_others_and_quit() {
+    use crate::opencode_chat::types::Attach;
+    for parked in [false, true] {
+        for (answer, reason) in [("unfinished", ""), ("", "because")] {
+            let mut app = quiet_chat_app();
+            let id = chat_with_answers(&mut app, answer, reason);
+            if parked {
+                app.flip_opencode(id);
+            }
+            let keep =
+                app.open_opencode_chat_tab(Attach { folder: "C:/other".into(), ..Default::default() }, None).unwrap();
+            for action in 0..3 {
+                match action {
+                    0 => app.ask_close_tab(id),
+                    1 => app.tab_menu_chosen(std::time::Instant::now(), keep, 2),
+                    _ => assert!(!app.ask_quit()),
+                }
+                assert!(
+                    matches!(app.dialog.take(),Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains("answers or rejection reasons"))
+                );
+                assert!(app.tabs.get(id).is_some());
+            }
+        }
+    }
 }

@@ -393,12 +393,12 @@ impl AppState {
     /// them, and the question says so rather than losing them unseen (review 2, 2026-12-03).
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
-        if tab.is_opencode_chat() || tab.parked_chat.is_some() {
+        if tab.is_opencode_chat() || tab.has_parked_work() {
             // Closing an OpenCode chat leaves its session running on the server; ask when
             // messages may not have reached OpenCode yet or the message box holds a draft.
             let unsent = tab.opencode_chat_unsent_count();
             let has_draft = tab.opencode_chat_has_draft();
-            if unsent > 0 || has_draft || tab.any_running() {
+            if unsent > 0 || has_draft || tab.has_answer_drafts() || tab.any_running() {
                 let mut parts = Vec::new();
                 match unsent {
                     0 => {}
@@ -407,6 +407,9 @@ impl AppState {
                     n => parts.push(format!(
                         "These {n} messages may not have reached OpenCode. Closing the tab discards them."
                     )),
+                }
+                if tab.has_answer_drafts() {
+                    parts.push("Closing the tab discards unfinished OpenCode answers or rejection reasons.".into());
                 }
                 if has_draft {
                     parts.push("The message box holds an unsent draft. Closing the tab discards it.".to_owned());
@@ -509,7 +512,8 @@ impl AppState {
         let lost_drafts: usize =
             if saved { 0 } else { self.tabs.list.iter().filter(|tab| tab.opencode_chat_has_draft()).count() };
         let handovers = self.handover_close_note();
-        if n == 0 && unsent == 0 && lost_drafts == 0 && handovers.is_none() {
+        let answers = self.tabs.list.iter().any(crate::tabs::Tab::has_answer_drafts);
+        if !answers && n == 0 && unsent == 0 && lost_drafts == 0 && handovers.is_none() {
             return true;
         }
         // The confirmation replaces the dialog: an open review waits in the strip if you stay.
@@ -528,6 +532,9 @@ impl AppState {
                 parts.push(format!("{m} messages may not have reached OpenCode. They are kept in the saved tabs."));
             }
             (m, false) => parts.push(format!("{m} messages may not have reached OpenCode.")),
+        }
+        if answers {
+            parts.push("Closing the window discards unfinished OpenCode answers or rejection reasons.".into());
         }
         match lost_drafts {
             0 => {}

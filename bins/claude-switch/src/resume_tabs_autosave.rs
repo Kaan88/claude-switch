@@ -845,31 +845,14 @@ pub(super) fn union(mut rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>
     // tabs in the same folder in one snapshot must survive the next save.
     let mut copies = HashMap::<String, usize>::new();
     let mut sessions = HashMap::new();
-    let mut oc_sessions: HashMap<String, usize> = HashMap::new();
-    for (idx, row) in rows.iter().enumerate() {
+    for row in &rows {
         *copies.entry(super::offer::key(row)).or_default() += 1;
         if !row.id.is_empty() {
             sessions.insert(row.id.to_ascii_lowercase(), row.draft.clone());
         }
-        if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()) {
-            oc_sessions.entry(sid.to_owned()).or_insert(idx);
-        }
     }
     let mut active = rows.iter().any(|r| r.active);
     for mut row in extra {
-        if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()).map(str::to_owned) {
-            if let Some(&idx) = oc_sessions.get(&sid) {
-                if let (Some(kept), Some(extra_oc)) = (rows[idx].opencode_chat.as_mut(), row.opencode_chat) {
-                    super::merge_opencode_chat(kept, extra_oc);
-                }
-                continue;
-            }
-            oc_sessions.insert(sid, rows.len());
-            row.active &= !active;
-            active |= row.active;
-            rows.push(row);
-            continue;
-        }
         if !row.id.is_empty() {
             match sessions.entry(row.id.to_ascii_lowercase()) {
                 std::collections::hash_map::Entry::Occupied(seen) => {

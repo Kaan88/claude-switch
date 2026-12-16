@@ -229,7 +229,8 @@ impl AppState {
                     .sum();
                 let drafts: usize =
                     self.tabs.list.iter().filter(|tab| tab.id != id && tab.opencode_chat_has_draft()).count();
-                if running || unsent > 0 || drafts > 0 {
+                let answers = self.tabs.list.iter().any(|tab| tab.id != id && tab.has_answer_drafts());
+                if running || unsent > 0 || drafts > 0 || answers {
                     let mut parts = Vec::new();
                     if running {
                         parts.push("Their running programs will end.".to_owned());
@@ -242,6 +243,11 @@ impl AppState {
                         n => parts.push(format!(
                             "These {n} messages may not have reached OpenCode. Closing their tabs discards them."
                         )),
+                    }
+                    if answers {
+                        parts.push(
+                            "Closing these tabs discards unfinished OpenCode answers or rejection reasons.".into(),
+                        );
                     }
                     match drafts {
                         0 => {}

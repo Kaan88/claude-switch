@@ -446,48 +446,6 @@ impl OpenCodePane {
         }
     }
 
-    /// Merges a saved draft and unsent messages from a duplicate tab row for the same session
-    /// without sending anything by itself. Unsent messages are handed to the core via
-    /// [`Command::Adopt`] so Resend / Take Back only appear after server reconciliation.
-    pub fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
-        if let Some(d) = draft.filter(|s| !s.trim().is_empty())
-            && self.composer.text().trim() != d.trim()
-        {
-            self.composer.put_back(d);
-        }
-        let mut to_adopt = Vec::new();
-        for u in unsent {
-            if u.id.is_empty() || u.text.is_empty() {
-                continue;
-            }
-            if (!u.cancelling && self.status.outgoing.iter().any(|o| o.id == u.id))
-                || self.status.outgoing.iter().any(|o| o.id == u.id && o.state.is_cancelling())
-                || self.staged_sends.iter().any(|o| o.record.id == u.id && (!u.cancelling || o.record.cancelling))
-                || self.pending_ops.iter().any(|op| op.unsent().id == u.id && (!u.cancelling || op.unsent().cancelling))
-                || self.staged_take_backs.iter().any(|o| o.record.id == u.id)
-                || self.adopting_unsent.iter().any(|o| o.record.id == u.id && (!u.cancelling || o.record.cancelling))
-                || self.unadopted_unsent.iter().any(|o| o.id == u.id && (!u.cancelling || o.cancelling))
-                || to_adopt.iter().any(|o: &Unsent| o.id == u.id)
-            {
-                continue;
-            }
-            to_adopt.push(u.clone());
-        }
-        if !to_adopt.is_empty() {
-            let refused = self.submit_adoptions(to_adopt);
-            if !refused.is_empty() {
-                self.composer.set_notice("Could not reconcile restored messages right now — will retry.");
-            }
-            for u in refused {
-                if let Some(existing) = self.unadopted_unsent.iter_mut().find(|a| a.id == u.id) {
-                    existing.cancelling |= u.cancelling;
-                } else {
-                    self.unadopted_unsent.push(u);
-                }
-            }
-        }
-    }
-
     fn operation_token(&mut self) -> u64 {
         let token = self.next_operation;
         self.next_operation += 1;
@@ -2578,6 +2536,10 @@ impl ChatPane for OpenCodePane {
         self.has_untagged_staged_ops()
     }
 
+    fn has_answer_drafts(&self) -> bool {
+        self.asks.has_drafts()
+    }
+
     fn asks_mut(&mut self) -> Option<&mut Asks> {
         Some(&mut self.asks)
     }
@@ -2728,10 +2690,6 @@ impl ChatPane for OpenCodePane {
 
     fn running(&self) -> bool {
         matches!(self.status.run, RunState::Running | RunState::Stopping)
-    }
-
-    fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
-        OpenCodePane::merge_saved(self, draft, unsent);
     }
 
     fn awaiting_checkpoint(&self) -> bool {

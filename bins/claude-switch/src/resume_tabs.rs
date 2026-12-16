@@ -100,35 +100,6 @@ fn decode_oc_unsent(v: &Value) -> Vec<crate::opencode_chat::types::Unsent> {
     out
 }
 
-fn merge_opencode_chat(kept: &mut OpenCodeChatRow, extra: OpenCodeChatRow) {
-    if kept.session.is_none() && kept.planned_session.is_none() {
-        kept.planned_session = extra.planned_session;
-    }
-    if kept.project.is_none() {
-        kept.project = extra.project;
-    }
-    if let Some(d) = extra.draft.filter(|s| !s.is_empty()) {
-        match &mut kept.draft {
-            None => kept.draft = Some(d),
-            Some(cur) if cur.trim() != d.trim() => {
-                cur.push_str("\n\n");
-                cur.push_str(&d);
-            }
-            Some(_) => {}
-        }
-    }
-    for u in extra.unsent {
-        if !crate::opencode_chat_tab::valid_id(&u.id) || u.text.is_empty() {
-            continue;
-        }
-        if let Some(existing) = kept.unsent.iter_mut().find(|k| k.id == u.id) {
-            existing.cancelling |= u.cancelling;
-        } else {
-            kept.unsent.push(u);
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     /// The session to resume. Empty for an OpenCode tab, and for a new conversation that had
@@ -673,7 +644,7 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
 fn decode(text: &str) -> VecDeque<Entry> {
     let Ok(Value::Array(rows)) = serde_json::from_str(text) else { return VecDeque::new() };
     let mut ids = HashSet::new();
-    let mut oc_sessions: HashMap<String, usize> = HashMap::new();
+    let mut oc_sessions = HashSet::new();
     let mut out: VecDeque<Entry> = VecDeque::new();
     for row in rows {
         if row["kind"] == "opencode" && row["mode"] == "chat" {
@@ -682,17 +653,10 @@ fn decode(text: &str) -> VecDeque<Entry> {
             };
             let Some(active) = row["active"].as_bool() else { continue };
             let oc = read_chat(&row);
-            let dedup_id = oc.session.as_ref().or(oc.planned_session.as_ref()).cloned();
-            if let Some(sid) = dedup_id {
-                if let Some(&idx) = oc_sessions.get(&sid) {
-                    if let Some(kept) = out[idx].opencode_chat.as_mut() {
-                        merge_opencode_chat(kept, oc);
-                    }
-                    continue;
-                }
-                oc_sessions.insert(sid, out.len());
+            let entry = Entry::opencode_chat(cwd, active, oc, offered_of(&row));
+            if entry.saved_opencode_id().is_none() || oc_sessions.insert(offer::key(&entry)) {
+                out.push_back(entry);
             }
-            out.push_back(Entry::opencode_chat(cwd, active, oc, offered_of(&row)));
             continue;
         }
         let entry = (|| -> Option<Entry> {
@@ -2369,6 +2333,21 @@ impl AppState {
     }
 
     pub(crate) fn resume_from_picker(&mut self, id: u64) {
+        self.leave_pending_picker(id);
+        self.start_opencode_lookup(id, true);
+    }
+
+    // The user is now writing in a separate chat. Keep the old terminal
+    // available without starting a lookup or launching anything behind it.
+    pub(crate) fn park_lookup_after_picker(&mut self, id: u64) {
+        self.leave_pending_picker(id);
+        let tab = self.tabs.get_mut(id).unwrap();
+        tab.opencode_lookup = Some(TerminalLookup::Retry);
+        tab.term = Term::empty(self.grid);
+        tab.term.feed(b"Your unfinished work is here. Switch to chat or press Enter to retry.\r\n");
+    }
+
+    fn leave_pending_picker(&mut self, id: u64) {
         let tab = self.tabs.get_mut(id).unwrap();
         let pending = tab.pending_opencode.as_mut().unwrap();
         pending.candidate = pending.row.saved_opencode_id().map(|sid| SessionTarget { id: sid.into(), project: None });
@@ -2376,7 +2355,6 @@ impl AppState {
         tab.opencode_chat = None;
         tab.flipping = None;
         tab.opencode_batch = Some(self.restore.opencode_batch);
-        self.start_opencode_lookup(id, true);
     }
 
     pub(crate) fn retry_opencode_lookup(&mut self, id: u64) {
@@ -2513,8 +2491,8 @@ impl AppState {
         {
             let other = other.id;
             let panes = item.panes.clone();
-            if let Some((saved, draft)) = tab.parked_work() {
-                self.keep_chat_in_background(id, saved, draft)?;
+            if tab.has_parked_work() {
+                return Err("Session already open. Your unfinished work stays here. Close the other session tab before retrying.".into());
             }
             let message = format!("{} (duplicate session already open)", self.tabs.get(id).unwrap().label);
             if self.tabs.active == Some(id) {
@@ -2561,11 +2539,12 @@ impl AppState {
             && let Some(sid) = item.saved_opencode_id()
             && let Some(tab) = self.tabs.list.iter().find(|t| owns_chat(t, sid))
         {
+            if item.has_saved_draft() {
+                return Err("Session already open. Your saved work is kept separately for retry.".into());
+            }
             let label = crate::opencode_tab::label(&item.cwd);
             self.restore.failures.push(format!("{label} (duplicate session already open)"));
-            if !item.has_saved_draft() {
-                return Ok(tab.id);
-            }
+            return Ok(tab.id);
         }
         if let Some(oc) = &item.opencode_chat {
             let attach = Attach {
@@ -3740,14 +3719,14 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_opencode_chat_rows_merge_drafts_and_unsent_in_decode_union_and_restore() {
+    fn duplicate_chat_work_stays_separate_through_decode_union_and_restore() {
         use crate::opencode_chat::types::{Attach, Unsent};
 
         let mut app = AppState::new(Source::Demo, None, Default::default());
         app.apply_scan(crate::demo::scan(&app.config));
         let folder = app.sessions[0].cwd.clone();
 
-        // 1. decode merges two rows of the same session: both drafts and both unsent lists survive.
+        // 1. Keep each draft with its own unsent list.
         let raw = json!([
             {
                 "kind": "opencode",
@@ -3771,13 +3750,16 @@ mod tests {
         ])
         .to_string();
         let decoded = decode(&raw);
-        assert_eq!(decoded.len(), 1);
-        let oc = decoded[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(oc.project.as_deref(), Some("proj_dup"));
-        assert_eq!(oc.draft.as_deref(), Some("first draft\n\nsecond draft"));
-        assert_eq!(oc.unsent, [Unsent::new("m1", "unsent one"), Unsent::new("m2", "unsent two")]);
+        assert_eq!(decoded.len(), 2);
+        let first = decoded[0].opencode_chat.as_ref().unwrap();
+        assert_eq!(first.draft.as_deref(), Some("first draft"));
+        assert_eq!(first.unsent, [Unsent::new("m1", "unsent one")]);
+        let second = decoded[1].opencode_chat.as_ref().unwrap();
+        assert_eq!(second.project.as_deref(), Some("proj_dup"));
+        assert_eq!(second.draft.as_deref(), Some("second draft"));
+        assert_eq!(second.unsent, [Unsent::new("m1", "unsent one"), Unsent::new("m2", "unsent two")]);
 
-        // 2. union merges a second row's differing draft and unsent messages into the kept row.
+        // 2. Autosave may discard only identical copies of work.
         let kept = Entry::opencode_chat(
             folder.clone(),
             true,
@@ -3802,14 +3784,10 @@ mod tests {
             },
             0,
         );
-        let merged = autosave::union(vec![kept], [extra]);
-        assert_eq!(merged.len(), 1);
-        let oc_u = merged[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(oc_u.project.as_deref(), Some("proj_u"));
-        assert_eq!(oc_u.draft.as_deref(), Some("open draft\n\nother window draft"));
-        assert_eq!(oc_u.unsent, [Unsent::new("u1", "first unsent"), Unsent::new("u2", "second unsent")]);
+        let combined = autosave::union(vec![kept.clone()], [kept.clone(), extra.clone()]);
+        assert_eq!(combined, [kept, extra]);
 
-        // 3. restore_opencode on an already-open session merges draft and unsent into the open tab.
+        // 3. The second row stays available for retry without touching the live chat.
         let tab_id = app
             .open_opencode_chat_tab(
                 Attach {
@@ -3834,15 +3812,16 @@ mod tests {
             },
             0,
         );
-        app.restore_opencode(saved);
+        app.restore_opencode(saved.clone());
+        assert_eq!(app.restore.kept[0].opencode_chat, saved.opencode_chat);
         assert_eq!(app.tabs.list.len(), 1, "still only one tab for ses_open");
         let pane = app.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap();
-        assert_eq!(pane.draft().as_deref(), Some("live draft\n\nrestored draft"));
-        assert_eq!(pane.attach().unsent, [Unsent::new("k1", "already here"), Unsent::new("k2", "from disk")]);
+        assert_eq!(pane.draft().as_deref(), Some("live draft"));
+        assert_eq!(pane.attach().unsent, [Unsent::new("k1", "already here")]);
     }
 
     #[test]
-    fn opencode_chat_merge_and_decode_never_clip_or_drop_past_limits() {
+    fn opencode_chat_union_and_decode_never_clip_or_drop_past_limits() {
         use crate::opencode_chat::types::Unsent;
 
         let folder = std::env::temp_dir().join("cs-oc-merge-full");
@@ -3875,20 +3854,9 @@ mod tests {
             },
             0,
         );
-        let merged = autosave::union(vec![kept], [extra]);
-        assert_eq!(merged.len(), 1);
-        let oc = merged[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(
-            oc.draft.as_deref().map(str::len),
-            Some(part_a.len() + 2 + part_b.len()),
-            "merged draft > 1 MiB must be preserved whole without clipping"
-        );
-        assert_eq!(oc.unsent.len(), 40, "merged unsent messages past 32 must all be preserved");
-
-        let decoded = decode(&encode(merged));
-        let oc2 = decoded[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(oc2.draft.as_deref().map(str::len), Some(part_a.len() + 2 + part_b.len()));
-        assert_eq!(oc2.unsent.len(), 40);
+        let combined = autosave::union(vec![kept.clone()], [extra.clone()]);
+        assert_eq!(combined, [kept, extra]);
+        assert_eq!(decode(&encode(combined.clone())), combined);
     }
 
     #[test]

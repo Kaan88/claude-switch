@@ -1375,7 +1375,7 @@ fn seeded_attach_staged_send_and_port_send_failure_keep_draft_and_show_notice() 
 }
 
 #[test]
-fn merge_saved_dispatches_command_adopt_and_waits_for_core_reconciliation() {
+fn submit_adoptions_dispatches_command_adopt_and_waits_for_core_reconciliation() {
     let port = FakePort::new();
     port.push_status(ready_status());
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), "live draft".into());
@@ -1383,7 +1383,7 @@ fn merge_saved_dispatches_command_adopt_and_waits_for_core_reconciliation() {
     let pal = light_pal();
 
     let saved = vec![Unsent::new("msg_dup_1", "maybe already delivered")];
-    pane.merge_saved(Some("second draft"), &saved);
+    assert!(pane.submit_adoptions(saved.clone()).is_empty());
 
     // Must dispatch Command::Adopt (never Command::Send) and NOT expose Resend/Take Back yet.
     assert_eq!(port.take_commands(), vec![Command::Adopt { operation: 1, unsent: saved.clone() }]);
@@ -1494,7 +1494,7 @@ fn adopted_unsent_survives_stale_status_until_operation_ack() {
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
 
     let saved = vec![Unsent::new("msg_adopt_keep", "still pending"), Unsent::new("msg_adopt_done", "already there")];
-    pane.merge_saved(None, &saved);
+    assert!(pane.submit_adoptions(saved.clone()).is_empty());
     assert_eq!(port.take_commands(), vec![Command::Adopt { operation: 1, unsent: saved.clone() }]);
 
     // A stale Status queued BEFORE Adopt was processed must NOT wipe adopting_unsent.
@@ -1547,7 +1547,7 @@ fn old_adoption_status_cannot_retire_a_later_cancellation_for_that_id() {
     let port = FakePort::new();
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let mut saved = Unsent::new("msg_same", "keep the intent");
-    pane.merge_saved(None, std::slice::from_ref(&saved));
+    pane.unadopted_unsent = pane.submit_adoptions(vec![saved.clone()]);
     let old_status = Status {
         outgoing: vec![Outgoing { id: saved.id.clone(), text: saved.text.clone(), state: SendState::Queued }],
         acknowledged_operation: 1,
@@ -1556,7 +1556,7 @@ fn old_adoption_status_cannot_retire_a_later_cancellation_for_that_id() {
     // This duplicate row has a newer intent, but the first attempt to hand it to the port fails.
     saved.cancelling = true;
     port.set_reject_sends(true);
-    pane.merge_saved(None, std::slice::from_ref(&saved));
+    pane.unadopted_unsent = pane.submit_adoptions(vec![saved.clone()]);
     port.set_reject_sends(false);
     port.push_status(old_status.clone());
     assert!(pane.drain());

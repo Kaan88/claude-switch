@@ -57,7 +57,11 @@ impl Restore {
 
 /// What makes two rows the same tab.
 pub(super) fn key(row: &Entry) -> String {
-    if let Some(oc) = &row.opencode_chat {
+    if row.opencode && row.has_saved_draft() {
+        // A session can have independent drafts in different windows.
+        // Only an identical copy (apart from focus and offer age) can replace it.
+        row.answer_key()
+    } else if let Some(oc) = &row.opencode_chat {
         match (&oc.session, &oc.planned_session) {
             (Some(sid), _) => format!("opencode-chat\nsession\n{sid}"),
             (None, Some(psid)) => format!("opencode-chat\nplanned\n{psid}"),
@@ -67,10 +71,6 @@ pub(super) fn key(row: &Entry) -> String {
                 format!("opencode-chat\nblank\n{}\n{draft}\n{unsent:?}", folder_key(&row.cwd))
             }
         }
-    } else if row.parked_chat.is_some() && row.has_saved_draft() {
-        // A folder or a launch hint cannot identify the work behind a terminal.
-        // Only an identical copy (apart from focus and offer age) can replace it.
-        row.answer_key()
     } else if let Some(sid) = &row.opencode_companion {
         format!("opencode-terminal\nsession\n{sid}")
     } else if row.opencode {

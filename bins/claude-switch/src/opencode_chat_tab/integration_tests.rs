@@ -593,24 +593,16 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
         "restored unsent message must NEVER be sent automatically"
     );
 
-    // Merging a duplicate saved row for the same already-open session preserves both drafts and
-    // both unsent messages without sending anything.
-    {
-        let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
-        pane.merge_saved(
-            Some("Second saved draft"),
-            &[
-                Unsent::new("msg_unsent_1", "Did this reach OpenCode?"),
-                Unsent::new("msg_unsent_2", "Another unsent message"),
-            ],
-        );
-        assert_eq!(pane.draft().as_deref(), Some("Unfinished draft\n\nSecond saved draft"));
-        let ids: Vec<String> = pane.attach().unsent.into_iter().map(|u| u.id).collect();
-        assert_eq!(ids, vec!["msg_unsent_1".to_owned(), "msg_unsent_2".to_owned()]);
-    }
+    // A duplicate must never inject text or pending messages into the live pane.
+    let mut duplicate = st.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap().attach();
+    duplicate.unsent.push(Unsent::new("msg_unsent_2", "Another unsent message"));
+    assert!(st.open_opencode_chat_tab(duplicate, Some("Second saved draft".into())).is_err());
+    let pane = st.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(pane.draft().as_deref(), Some("Unfinished draft"));
+    assert_eq!(pane.attach().unsent.len(), 1);
     assert!(
         !server.requests().iter().any(|r| r.method == "POST" && r.path.ends_with("/prompt")),
-        "merging saved rows must NEVER send anything"
+        "a duplicate saved row must NEVER send anything"
     );
 }
 

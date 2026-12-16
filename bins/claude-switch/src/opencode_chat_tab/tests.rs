@@ -884,11 +884,11 @@ fn changing_session_during_attachment_keeps_previous_work() {
                 project: None,
             }))],
         );
-        assert!(app.tabs.shown().unwrap().flipping == Some(Transition::Attaching));
+        assert!(app.tabs.get(id).unwrap().flipping == Some(Transition::Attaching));
     }
-    assert_eq!(app.tabs.active, Some(id));
+    assert_ne!(app.tabs.active, Some(id));
     assert_eq!(app.tabs.shown().unwrap().opencode_chat_session().as_deref(), Some("ses_new"));
-    let old = app.tabs.list.iter().find(|t| t.id != id).unwrap().opencode_chat.as_ref().unwrap();
+    let old = app.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
     assert_eq!(old.attach(), attach);
     assert_eq!(old.draft().as_deref(), Some("original draft"));
 }

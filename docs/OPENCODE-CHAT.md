@@ -23,14 +23,20 @@ as the fallback. There is no web view or OpenCode crate dependency.
   (including **Send again**) and Take Back requests to be confirmed before switching.
 - The terminal keeps the draft, including text returned by Take Back, and unsent messages with
   their original IDs. Choose the same conversation in the project picker to recover them without
-  sending. Choosing a different conversation opens any saved work in its own chat. **Started with**
-  is a hint because the terminal can change sessions. The terminal stays alive until chat attaches.
+  sending. If you have unfinished work, choosing another conversation or typing a new message
+  in the empty picker opens a separate chat. Your earlier work stays in the original tab, even
+  when the folder is unavailable. **Started with** is a hint because the terminal can change
+  sessions. The terminal stays alive until chat attaches.
   Its split shells move to separate tabs. Unfinished answers and rejection reasons stay in memory
-  through a switch and return when OpenCode loads the matching requests.
+  through a switch and return when OpenCode loads the matching requests. Switch warns before
+  discarding answers or rejection reasons on **Close**, **Close others** or quit.
 - A parked draft or unsent message stays recoverable while a terminal is reopening, even if
   another terminal has the same folder or launch ID. Closing a second window saves this work
   in its private recovery file. Ignoring the reopen offer leaves the work available for manual
-  retry. A late duplicate-session result keeps the selected tab in focus.
+  retry. If a session is already open, Switch keeps different saved drafts separate. A duplicate
+  terminal with work stays in its tab for retry. A duplicate chat with work stays in the reopen
+  list. Close the other session tab before retrying. A late lookup leaves the selected tab and
+  its message box untouched.
 - **In OpenCode** sends the handover text as the first message in a new chat in the original
   folder. It uses the message box's save-before-send path. If the connection or hand-off fails,
   review the message in the box. A refusal to create the session or accept the prompt also
@@ -67,8 +73,8 @@ as the fallback. There is no web view or OpenCode crate dependency.
   **Reopen session in OpenCode** from the tab menu to confirm the launch. Switch rechecks the
   session ID, directory and known project after confirmation. After five seconds it repeats
   verification, including the folder search if the previous list was empty. **Started with**
-  appears only after a terminal launches with a session ID. Switch skips duplicates with a
-  notice and starts fresh only for an empty list. The terminal tab opens
+  appears only after a terminal launches with a session ID. Switch skips a duplicate with a notice
+  only if it has no unfinished work. It starts fresh only for an empty list. The terminal tab opens
   immediately in its saved position and shows **Finding the session…**. Claude tabs and keyboard
   shortcuts work while the lookup runs. Switch saves the original row in place until the terminal
   starts. If verification fails, press Enter in the tab or choose **Retry session lookup** in
