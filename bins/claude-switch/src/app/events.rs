@@ -271,7 +271,12 @@ impl AppState {
                     self.moved(cx, x, y);
                 }
             }
-            Event::Key(k) => crate::keytrace::time("handle", || self.key(cx, k)),
+            Event::Key(k) => {
+                if k.name.is_some() {
+                    self.opencode_ime_drop_commit = false;
+                }
+                crate::keytrace::time("handle", || self.key(cx, k));
+            }
             Event::FilesDropped(drop) => {
                 if !self.files_dropped(&drop.paths) {
                     return;
@@ -288,6 +293,9 @@ impl AppState {
                 }
             }
             Event::Text(t) => crate::keytrace::time("handle", || {
+                if self.opencode_ime_should_drop_commit() {
+                    return;
+                }
                 if self.dialog.is_some() {
                     dialogs::text_input(self, &t);
                 } else if self.find_focused() {
@@ -307,24 +315,12 @@ impl AppState {
                 }
             }),
             Event::Preedit(p) => {
-                if self.terminal_shown()
-                    && self.nothing_over()
-                    && !self.picture_overlay()
-                    && self.opencode_chat_active()
-                {
-                    self.opencode_chat_preedit(cx, p);
-                } else {
+                if !self.opencode_ime_note_preedit(cx.now(), p) {
                     return;
                 }
             }
             Event::ImeDisabled => {
-                if self.terminal_shown()
-                    && self.nothing_over()
-                    && !self.picture_overlay()
-                    && self.opencode_chat_active()
-                {
-                    self.opencode_chat_ime_disabled(cx);
-                } else {
+                if !self.opencode_ime_note_disabled(cx.now()) {
                     return;
                 }
             }
@@ -466,6 +462,7 @@ impl AppState {
             Event::CloseRequested => self.request_window_close(cx),
             _ => {}
         }
+        self.sync_opencode_ime_transition(cx);
         if self.exit_if_requested(cx) {
             return;
         }

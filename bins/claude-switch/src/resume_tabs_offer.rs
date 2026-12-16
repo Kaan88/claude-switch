@@ -66,6 +66,8 @@ pub(super) fn key(row: &Entry) -> String {
                 format!("opencode-chat\nblank\n{}\n{draft}\n{unsent:?}", folder_key(&row.cwd))
             }
         }
+    } else if let Some(sid) = &row.opencode_companion {
+        format!("opencode-terminal\nsession\n{sid}")
     } else if row.opencode {
         format!("opencode\n{}", folder_key(&row.cwd))
     } else if row.id.is_empty() {

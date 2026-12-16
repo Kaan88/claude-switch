@@ -211,7 +211,9 @@ impl AppState {
                     .filter(|tab| tab.id != id)
                     .map(crate::tabs::Tab::opencode_chat_unsent_count)
                     .sum();
-                if running || unsent > 0 {
+                let drafts: usize =
+                    self.tabs.list.iter().filter(|tab| tab.id != id && tab.opencode_chat_has_draft()).count();
+                if running || unsent > 0 || drafts > 0 {
                     let mut parts = Vec::new();
                     if running {
                         parts.push("Their running programs will end.".to_owned());
@@ -223,6 +225,15 @@ impl AppState {
                         ),
                         n => parts.push(format!(
                             "These {n} messages may not have reached OpenCode. Closing their tabs discards them."
+                        )),
+                    }
+                    match drafts {
+                        0 => {}
+                        1 => parts.push(
+                            "An OpenCode chat tab holds an unsent draft. Closing its tab discards it.".to_owned(),
+                        ),
+                        n => parts.push(format!(
+                            "{n} OpenCode chat tabs hold unsent drafts. Closing their tabs discards them."
                         )),
                     }
                     self.dialog = Some(Dialog::Confirm {

@@ -300,6 +300,14 @@ impl Asks {
         !self.asks.is_empty() && (self.focus.is_some() || self.open_menu_field().is_some())
     }
 
+    pub fn has_preedit(&self) -> bool {
+        self.reject_fields.values().any(|e| e.field.preedit().is_some())
+            || self
+                .drafts
+                .values()
+                .any(|d| d.fields.iter().any(|f| f.text_entry().is_some_and(|e| e.field.preedit().is_some())))
+    }
+
     pub fn menu_open(&self) -> bool {
         self.open_menu_field().is_some()
     }
