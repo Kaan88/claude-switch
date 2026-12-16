@@ -1848,3 +1848,53 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
     assert!(!pane.panel_overlay_open());
 }
+
+#[test]
+fn handover_checkpoints_once_and_recovers_refusal() {
+    use crate::opencode_chat_tab::ChatPane;
+    for reject in [false, true] {
+        let port = FakePort::new();
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/demo"), "Continue here".into());
+        pane.arm_handover();
+        let now = Instant::now();
+        let mut status = ready_status();
+        status.session = None;
+        status.session_sync_pending = true;
+        port.push_status(status.clone());
+        pane.drain();
+        assert!(!pane.stage_handover(now));
+        status.session_sync_pending = false;
+        port.push_status(status);
+        pane.drain();
+        assert!(pane.stage_handover(now));
+        assert!(pane.switching_blocked());
+        assert_eq!(pane.attach().unsent[0].text, "Continue here");
+        assert!(port.take_commands().is_empty());
+        pane.tag_staged_ops(7);
+        port.set_reject_sends(reject);
+        pane.dispatch_staged_ops(7);
+        assert!(!pane.stage_handover(now));
+        pane.dispatch_staged_ops(8);
+        assert_eq!(port.take_commands().len(), usize::from(!reject));
+        assert_eq!(pane.draft(), if reject { "Continue here" } else { "" });
+    }
+}
+#[test]
+fn switching_waits_for_send_and_take_back_confirmation() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/demo"), String::new());
+    for state in [
+        SendState::Sending,
+        SendState::Uncertain,
+        SendState::Cancelling,
+        SendState::CancelUnconfirmed,
+        SendState::Failed("offline".into()),
+    ] {
+        let mut status = ready_status();
+        status.outgoing.push(Outgoing { id: "msg_1".into(), text: "keep".into(), state: state.clone() });
+        port.push_status(status);
+        pane.drain();
+        assert_eq!(pane.switching_blocked(), !matches!(state, SendState::Failed(_)));
+    }
+}

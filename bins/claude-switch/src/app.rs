@@ -134,6 +134,7 @@ impl AppState {
             Target::DismissTabs => self.dismiss_tab_restore(),
             Target::IdleHandoverAccept => self.accept_idle_offer(now),
             Target::IdleHandoverDismiss => self.dismiss_idle_offer(now),
+            Target::FlipOpenCode(id) => self.flip_opencode(id),
             Target::SessionToggle => self.toggle_session_view(),
             Target::ChatMode(enabled) => self.set_chat_layout(enabled),
             Target::Chat(control) => self.chat_control(cx, control),

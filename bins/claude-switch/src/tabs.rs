@@ -94,10 +94,12 @@ pub struct Tab {
     pub attention: crate::attention::TabAttention,
     /// An OpenCode tab: the folder it runs in. Not a Claude session: no account, transcript or pane.
     pub opencode: Option<PathBuf>,
-    /// Native OpenCode chat pane (`opencode_chat_tab`); `term` is empty while this is set.
+    /// Native chat. During a switch the terminal stays alive until attachment succeeds.
     pub opencode_chat: Option<Box<dyn crate::opencode_chat_tab::ChatPane>>,
-    /// Companion terminal tab opened via "Open in terminal" from an OpenCode chat tab for this
-    /// session id; excluded from folder-based restore while its chat tab exists.
+    /// Chat saved behind the terminal. Its session can differ from the launch hint.
+    pub parked_chat: Option<(crate::opencode_chat::types::Attach, Option<String>)>,
+    pub flipping: Option<crate::opencode_chat_tab::Transition>,
+    /// The terminal launch hint, never proof of the current conversation.
     pub opencode_companion: Option<String>,
     /// A terminal's launch id is evidence for duplicate detection only within its restore batch.
     pub(crate) opencode_batch: Option<u64>,
@@ -131,6 +133,10 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub fn flip_label(&self) -> &'static str {
+        if self.is_opencode_chat() { "Switch to terminal" } else { "Switch to chat" }
+    }
+
     pub fn is_opencode_chat(&self) -> bool {
         self.opencode_chat.is_some()
     }
@@ -153,10 +159,12 @@ impl Tab {
 
     pub fn opencode_chat_unsent_count(&self) -> usize {
         self.opencode_chat.as_ref().map_or(0, |p| p.unsent_count())
+            + self.parked_chat.as_ref().map_or(0, |(a, _)| a.unsent.len())
     }
 
     pub fn opencode_chat_has_draft(&self) -> bool {
         self.opencode_chat.as_ref().and_then(|p| p.draft()).is_some_and(|d| !d.trim().is_empty())
+            || self.parked_chat.as_ref().is_some_and(|(_, d)| d.is_some())
     }
 
     pub(crate) fn waiting_to_resume(&self) -> bool {
@@ -417,6 +425,8 @@ impl Tabs {
             pane: None,
             opencode: None,
             opencode_chat: None,
+            parked_chat: None,
+            flipping: None,
             opencode_companion: None,
             pending_opencode: None,
             opencode_lookup: None,
@@ -607,7 +617,14 @@ pub fn draw(
         (t.id, title, Some(t.color), ended)
     }));
     let natural: Vec<f32> = labels.iter().map(|(_, l, _, _)| chrome::tab_natural_width(p, l)).collect();
-    let chat_reserve = if look.chat.is_some() { crate::view::chat::STRIP_RESERVE } else { 0.0 };
+    let oc = tabs.shown().filter(|t| t.opencode.is_some());
+    let chat_reserve = if oc.is_some() {
+        146.0
+    } else if look.chat.is_some() {
+        crate::view::chat::STRIP_RESERVE
+    } else {
+        0.0
+    };
     let avail = (w - 2.0 * LEFT - chat_reserve - if look.session_view.is_some() { 112.0 } else { 0.0 }).max(0.0);
     let widths = chrome::tab_widths(&natural, avail);
     let active = tabs.shown_id();
@@ -726,7 +743,13 @@ pub fn draw(
         p.text_center(Face::Semibold, 12.0, r, "Session view", pal.text);
         hits.push((r, target));
     }
-    if let Some(chat) = look.chat {
+    if let Some(tab) = oc {
+        let r = Rect::new(strip.right() - 140.0, strip.y + 6.0, 128.0, strip.h - 12.0);
+        let target = Target::FlipOpenCode(tab.id);
+        p.rbox(r, 5.0, if look.hover == Some(target) || look.pressed == Some(target) { pal.hover } else { pal.on });
+        p.text_center(Face::Semibold, 12.0, r, tab.flip_label(), pal.text);
+        hits.push((r, target));
+    } else if let Some(chat) = look.chat {
         crate::view::chat::strip_button(p, pal, strip, chat, look.hover, hits);
     }
     moving

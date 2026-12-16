@@ -393,12 +393,12 @@ impl AppState {
     /// them, and the question says so rather than losing them unseen (review 2, 2026-12-03).
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
-        if tab.is_opencode_chat() {
+        if tab.is_opencode_chat() || tab.parked_chat.is_some() {
             // Closing an OpenCode chat leaves its session running on the server; ask when
             // messages may not have reached OpenCode yet or the message box holds a draft.
             let unsent = tab.opencode_chat_unsent_count();
             let has_draft = tab.opencode_chat_has_draft();
-            if unsent > 0 || has_draft {
+            if unsent > 0 || has_draft || tab.any_running() {
                 let mut parts = Vec::new();
                 match unsent {
                     0 => {}
@@ -411,7 +411,11 @@ impl AppState {
                 if has_draft {
                     parts.push("The message box holds an unsent draft. Closing the tab discards it.".to_owned());
                 }
-                parts.push("The session keeps running in OpenCode.".to_owned());
+                if tab.any_running() {
+                    parts.push("The terminal and its split shells will close.".into());
+                } else {
+                    parts.push("The session keeps running in OpenCode.".to_owned());
+                }
                 self.dialog = Some(Dialog::Confirm {
                     title: "Close this tab?".into(),
                     text: parts.join(" "),

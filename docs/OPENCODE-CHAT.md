@@ -1,6 +1,6 @@
 # Native chat for OpenCode tabs
 
-Status: **started 2026-12-16** on `feature/opencode-native-chat`. Off by default, behind a setting.
+Switch opens new OpenCode tabs in native chat by default. An explicit choice in Settings takes precedence.
 The full plan this was cut from is [OPENCODE-CHAT-PLAN.md](OPENCODE-CHAT-PLAN.md); where the two differ,
 this file wins.
 
@@ -15,7 +15,21 @@ as the fallback. There is no web view or OpenCode crate dependency.
 
 - Choose **New OpenCode tab…** in the top bar’s **⋯** menu or the command palette (Ctrl+K).
   Pick a folder. **Settings → OpenCode → Use Switch's own chat for new OpenCode tabs** selects
-  native chat when on and a terminal when off. Handovers still start a terminal with the first prompt.
+  native chat when on and a terminal when off. A missing setting means chat.
+- **Switch to terminal** and **Switch to chat** sit at the right end of the tab strip. The same
+  actions appear in the tab menu and command palette. Switching keeps the tab in place and leaves
+  the default alone. Switch asks once before launching `opencode --session`, which can replace a
+  running server of another version. A blank chat starts a fresh terminal. Wait for pending sends
+  and Take Back requests to be confirmed before switching.
+- The terminal keeps the draft, including text returned by Take Back, and unsent messages with
+  their original IDs. Choose the same conversation in the project picker to recover them without
+  sending. Choosing a different conversation opens any saved work in its own chat. **Started with**
+  is a hint because the terminal can change sessions. The terminal stays alive until chat attaches.
+  Its split shells move to separate tabs.
+- **In OpenCode** sends the handover text as the first message in a new chat in the original
+  folder. It uses the message box's save-before-send path. If the connection or hand-off fails,
+  review the message in the box. Restarting never submits it. With chat off, the existing terminal
+  prompt and long-prompt file handling apply.
 - In a native chat, type **/sessions** and press Enter, or use the **/ …** button. Search by title
   and use the arrow keys and Enter, or click a row. The picker shows root sessions in this folder
   by most recent update, with times in local time. The check mark identifies the current session.
@@ -39,8 +53,8 @@ as the fallback. There is no web view or OpenCode crate dependency.
   close when you switch tabs. Repeated Enter presses cannot activate rows. A toolbar
   command preserves drafts, including leading spaces and unrelated slash tokens.
 - The manual reopen banner offers both modes, with the configured mode highlighted. The choice
-  applies to the eligible OpenCode tabs in that batch. A saved draft, unconfirmed session or
-  unsent message always returns to native chat. Automatic restore keeps the saved mode and defers
+  applies to the eligible OpenCode tabs in that batch. A native chat with a draft, unconfirmed session or
+  unsent message stays in chat. Work saved inside a switched terminal stays with that terminal. Automatic restore keeps the saved mode and defers
   saved terminal IDs for a click. For a terminal without an ID, Switch looks up the newest
   root session in the folder. If automatic restore finds one, press Enter or choose
   **Reopen session in OpenCode** from the tab menu to confirm the launch. Switch rechecks the
@@ -65,7 +79,7 @@ as the fallback. There is no web view or OpenCode crate dependency.
 1. Claude's tabs must not change in behaviour.
 2. Attach to the owner's running OpenCode server. Start one only on an explicit click: a start, and
    `opencode --session`, can replace a server of another version that another app is using.
-3. Closing a tab leaves the session running in OpenCode. The terminal opens in a tab beside the chat.
+3. Closing a tab leaves the session running in OpenCode. **Open in terminal** still opens a separate tab beside the chat.
 4. **Sending while a turn runs is allowed.** The server queues it; the message shows as "Queued" until
    the server says it was delivered. (The full plan forbade it to keep the first version simple.)
 5. A message keeps one id for its whole life and is never sent again by itself. When the answer to a
@@ -104,6 +118,17 @@ private server with a stub model (`tools/opencode-record`).
 - The model list can be empty for a moment after a server start: ask again.
 
 Not recorded: a graceful server swap, provider retries, `opencode --session`.
+
+## Checking a switch
+
+Run `py tools/opencode-record/live.py --binary "<path to opencode.exe>"` for each build.
+The handover and switch scenario uses a private server and the stub model. It checks the
+session from a second API client and reattaches the original tab. The terminal launch uses
+Switch's demo terminal so it cannot discover or replace a desktop server.
+
+For the two offscreen views, set `OC_ACTIONS_SHOTS` to a folder outside the repository and run
+`cargo test -p claude-switch opencode_switch_shots -- --ignored`. The test writes
+`switch-chat.png` and `switch-terminal.png`.
 
 ## Stages
 

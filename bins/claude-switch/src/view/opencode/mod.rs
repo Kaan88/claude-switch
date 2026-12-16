@@ -172,6 +172,7 @@ pub struct OpenCodePane {
     /// True while inside `ChatPane::{key, pointer_release}` so Send/TakeBack stage for host checkpointing.
     defer_checkpoint: bool,
     composer: Composer,
+    handover: Option<String>,
     browse_on_ready: bool,
     terminal_picker: bool,
     started_with: Option<String>,
@@ -246,6 +247,7 @@ impl OpenCodePane {
             unadopted_unsent: Vec::new(),
             defer_checkpoint: false,
             composer: Composer::new(draft),
+            handover: None,
             browse_on_ready: false,
             terminal_picker: false,
             started_with: None,
@@ -2512,6 +2514,52 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    fn attached(&self) -> bool {
+        matches!(self.status.link, LinkState::Ready { .. })
+            && !self.status.wrong_location
+            && !self.status.session_sync_pending
+            && (self.status.session.is_none() || self.status.loaded)
+    }
+
+    fn switching_blocked(&self) -> bool {
+        !self.pending_ops.is_empty()
+            || !self.staged_sends.is_empty()
+            || !self.staged_take_backs.is_empty()
+            || self.status.outgoing.iter().any(|o| {
+                matches!(
+                    o.state,
+                    SendState::Sending | SendState::Cancelling | SendState::CancelUnconfirmed | SendState::Uncertain
+                )
+            })
+    }
+
+    fn arm_handover(&mut self) {
+        self.handover = Some(self.draft().to_owned());
+    }
+
+    fn stage_handover(&mut self, now: Instant) -> bool {
+        let Some(text) = self.handover.as_ref() else { return false };
+        if text != self.draft() || self.status.session.is_some() || self.switching_blocked() {
+            self.handover = None;
+            return false;
+        }
+        if matches!(self.status.link, LinkState::Connecting | LinkState::Starting)
+            || (matches!(self.status.link, LinkState::Ready { .. }) && self.status.session_sync_pending)
+        {
+            return false;
+        }
+        self.handover = None;
+        if !self.attached() {
+            self.composer.set_notice("Handover not sent. Check the connection and send it from the box.");
+            return false;
+        }
+        let action = self.composer.try_send(&self.status, self.outgoing_count());
+        self.defer_checkpoint = true;
+        self.handle_composer_action(action, now);
+        self.defer_checkpoint = false;
+        self.has_untagged_staged_ops()
+    }
+
     fn asks_mut(&mut self) -> Option<&mut Asks> {
         Some(&mut self.asks)
     }

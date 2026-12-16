@@ -341,6 +341,7 @@ pub fn tip_of(t: Target) -> Option<&'static str> {
         }
         Target::ListFilter(Filter::Archived) => "Sessions archived in Switch, not the Desktop app's archive",
         Target::Account => "The account sessions are opened as",
+        Target::FlipOpenCode(_) => "Switch this OpenCode tab between chat and terminal",
         Target::SessionToggle => "Toggle session view (Ctrl+Shift+E)",
         Target::Find(control) => return crate::termfind::tip_of(control),
         _ => return None,

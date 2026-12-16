@@ -1485,7 +1485,7 @@ impl Composer {
         }
     }
 
-    fn try_send(&mut self, status: &Status, outgoing_count: usize) -> ComposerAction {
+    pub(super) fn try_send(&mut self, status: &Status, outgoing_count: usize) -> ComposerAction {
         let text = self.editor.text().to_owned();
         if text.trim().is_empty() {
             return ComposerAction::Taken;
