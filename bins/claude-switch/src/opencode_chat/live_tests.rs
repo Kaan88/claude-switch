@@ -2,9 +2,7 @@
 //! through [`super::types::Port`] ONLY against an isolated private `opencode serve` launched by
 //! `tools/opencode-record/live.py`.
 //!
-//! All tests are `#[ignore]`d and refuse to run unless `OPENCODE_LIVE_SERVICE_JSON` points to a
-//! registration file inside the system temporary folder. Never touches `~/.local/state/opencode`
-//! or the user's own OpenCode server.
+//! Each ignored test requires the private runner manifest and verified child registration.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -31,37 +29,7 @@ const TIMEOUT: Duration = Duration::from_secs(25);
 
 // ---- safety guards & harness ----------------------------------------------------------------
 
-fn require_temp_path(env_key: &str) -> PathBuf {
-    let raw = std::env::var_os(env_key).unwrap_or_else(|| {
-        panic!("Refusing to run live OpenCode test: environment variable {env_key} is not set.");
-    });
-    assert!(!raw.is_empty(), "Refusing to run live OpenCode test: {env_key} is empty.");
-    let path = PathBuf::from(raw);
-    let canon = std::fs::canonicalize(&path).unwrap_or_else(|e| {
-        panic!("Refusing to run live OpenCode test: {env_key} ({}) unreadable: {e}", path.display())
-    });
-    let temp = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp_dir");
-    assert!(
-        canon.starts_with(&temp),
-        "SAFETY ABORT: {env_key} ({}) is outside temporary root ({})",
-        canon.display(),
-        temp.display()
-    );
-    let lower = canon.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
-    assert!(
-        !lower.contains("/.local/state/opencode"),
-        "SAFETY ABORT: {env_key} must never point into ~/.local/state/opencode"
-    );
-    // Keep the validated canonical location, using the drive-path spelling Git accepts
-    // when OpenCode passes this directory to its snapshot engine on Windows.
-    #[cfg(windows)]
-    if let Some(drive_path) = canon.to_str().and_then(|path| path.strip_prefix(r"\\?\"))
-        && drive_path.as_bytes().get(1) == Some(&b':')
-    {
-        return PathBuf::from(drive_path);
-    }
-    canon
-}
+mod guard;
 
 fn live_hub_config(reg_path: PathBuf) -> HubConfig {
     HubConfig {
@@ -96,8 +64,7 @@ fn raw_client(reg_path: &Path) -> HttpClient {
 }
 
 fn control_post(route: &str) -> Value {
-    let base = std::env::var("OPENCODE_LIVE_CONTROL_URL").expect("OPENCODE_LIVE_CONTROL_URL not set");
-    assert!(base.starts_with("http://127.0.0.1:"), "control URL must be 127.0.0.1");
+    let base = guard::control();
     let url = format!("{base}{route}");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
@@ -506,8 +473,7 @@ fn proxy_conn(mut client: TcpStream, inner: Arc<ProxyInner>) {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_01_new_chat_creates_session_streams_reasoning_and_text() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let hub = Hub::with_config(live_hub_config(reg));
     let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
     win.wait_ready();
@@ -543,10 +509,8 @@ fn live_01_new_chat_creates_session_streams_reasoning_and_text() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_02_tool_call_edit_diff_and_execute_with_failing_inner_call() {
-    let main_reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let main_ws = require_temp_path("OPENCODE_LIVE_WORKSPACE");
-    let alt_reg = require_temp_path("OPENCODE_LIVE_ALT_SERVICE_JSON");
-    let alt_ws = require_temp_path("OPENCODE_LIVE_ALT_WORKSPACE");
+    let (main_reg, main_ws) = guard::server("main");
+    let (alt_reg, alt_ws) = guard::server("alt");
     let main_is_codemode = std::env::var("OPENCODE_LIVE_MAIN_CODEMODE").as_deref() == Ok("1");
 
     let (direct_reg, direct_ws, cm_reg, cm_ws) =
@@ -602,8 +566,7 @@ fn live_02_tool_call_edit_diff_and_execute_with_failing_inner_call() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_03_two_messages_during_turn_queued_delivered_and_take_back() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let hub = Hub::with_config(live_hub_config(reg));
     let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
     win.wait_ready();
@@ -651,8 +614,7 @@ fn live_03_two_messages_during_turn_queued_delivered_and_take_back() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let hub = Hub::with_config(live_hub_config(reg));
     let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
     win.wait_ready();
@@ -699,8 +661,7 @@ fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_05_permissions_once_always_reject_and_subagent() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let session = seed_session_with_permissions(
         &reg,
         &workspace,
@@ -819,8 +780,7 @@ fn live_05_permissions_once_always_reject_and_subagent() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_06_questions_single_multi_and_cancelled() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let hub = Hub::with_config(live_hub_config(reg));
     let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
     win.wait_ready();
@@ -861,8 +821,7 @@ fn live_06_questions_single_multi_and_cancelled() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_07_sse_cut_mid_answer_matches_fresh_snapshot() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let proxy = LiveProxy::start_for(&reg, "sse-cut");
 
     let hub = Hub::with_config(live_hub_config(proxy.reg_path()));
@@ -900,8 +859,7 @@ fn live_07_sse_cut_mid_answer_matches_fresh_snapshot() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_08_server_crash_restart_new_port_same_db_broken_then_continues() {
-    let crash_reg = require_temp_path("OPENCODE_LIVE_CRASH_SERVICE_JSON");
-    let crash_ws = require_temp_path("OPENCODE_LIVE_CRASH_WORKSPACE");
+    let (crash_reg, crash_ws) = guard::server("crash");
     let old_url = read_temp_registration(&crash_reg).url.to_string();
     let hub = Hub::with_config(live_hub_config(crash_reg));
     let mut win = WindowChat::open(&hub, Attach { folder: crash_ws, ..Attach::default() });
@@ -914,6 +872,7 @@ fn live_08_server_crash_restart_new_port_same_db_broken_then_continues() {
 
     // Kill the isolated crash server mid-turn and restart on a new port with the SAME DB.
     let restarted = control_post("/restart-crash");
+    guard::publish_restart(&restarted);
     let new_url = restarted["url"].as_str().expect("restarted url");
     assert!(new_url.starts_with("http://127.0.0.1:"));
     assert_ne!(new_url, old_url, "restarted server must listen on a new port");
@@ -941,8 +900,7 @@ fn live_08_server_crash_restart_new_port_same_db_broken_then_continues() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_09_lost_send_reply_finds_message_once_and_never_resends() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let proxy = LiveProxy::start_for(&reg, "drop-reply");
 
     let hub = Hub::with_config(live_hub_config(proxy.reg_path()));
@@ -1007,8 +965,7 @@ fn live_09_lost_send_reply_finds_message_once_and_never_resends() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_10_attach_existing_session_over_100_messages_and_earlier_loads_without_doubles() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let client = raw_client(&reg);
     let cancel = CancelHandle::new();
 
@@ -1076,10 +1033,7 @@ fn live_11_agents_and_models_cold_start_and_changed() {
     // Part A: Cold-start server (spawned without waiting for async plugins to finish).
     {
         let spawned = control_post("/spawn-cold");
-        let cold_reg = PathBuf::from(spawned["service_json"].as_str().unwrap());
-        let cold_ws = PathBuf::from(spawned["workspace"].as_str().unwrap());
-        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-        assert!(std::fs::canonicalize(&cold_reg).unwrap().starts_with(&temp));
+        let (cold_reg, cold_ws) = guard::cold(&spawned);
 
         let hub = Hub::with_config(live_hub_config(cold_reg));
         let mut win = WindowChat::open(&hub, Attach { folder: cold_ws, ..Attach::default() });
@@ -1099,8 +1053,7 @@ fn live_11_agents_and_models_cold_start_and_changed() {
 
     // Part B: Change agent and model on an active session and verify the server uses them.
     {
-        let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-        let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+        let (reg, workspace) = guard::server("main");
         let hub = Hub::with_config(live_hub_config(reg));
         let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
         win.wait_until(TIMEOUT, "ready with catalogs", |w| {
@@ -1137,8 +1090,7 @@ fn live_11_agents_and_models_cold_start_and_changed() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
 
     // Part A: Process ends RIGHT AFTER the first Send of a new chat (drop the hub immediately),
     // then a new hub attaches with only `planned_session` and `unsent`. Nothing is doubled or lost.
@@ -1263,10 +1215,8 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
 fn live_13_panels_context_mcp_and_diff() {
     use crate::opencode_chat::panels::{DiffLoadState, MagicContextSidebarState, McpLoadState};
 
-    let main_reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let main_ws = require_temp_path("OPENCODE_LIVE_WORKSPACE");
-    let alt_reg = require_temp_path("OPENCODE_LIVE_ALT_SERVICE_JSON");
-    let alt_ws = require_temp_path("OPENCODE_LIVE_ALT_WORKSPACE");
+    let (main_reg, main_ws) = guard::server("main");
+    let (alt_reg, alt_ws) = guard::server("alt");
     let main_is_codemode = std::env::var("OPENCODE_LIVE_MAIN_CODEMODE").as_deref() == Ok("1");
 
     let (direct_reg, direct_ws) = if main_is_codemode { (alt_reg, alt_ws) } else { (main_reg, main_ws) };
@@ -1301,8 +1251,7 @@ fn live_13_panels_context_mcp_and_diff() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_14_compact_streams_progress_and_records_compaction_summary() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let hub = Hub::with_config(live_hub_config(reg.clone()));
     let mut win = WindowChat::open(&hub, Attach { folder: workspace.clone(), ..Attach::default() });
     win.wait_ready();
@@ -1354,8 +1303,7 @@ fn live_14_compact_streams_progress_and_records_compaction_summary() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_15_undo_redo_stages_restores_files_and_interrupts_running_turn() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let target_file = workspace.join("undo_target.txt");
     std::fs::write(&target_file, "undo-before\n").expect("reset undo_target.txt");
 
@@ -1484,8 +1432,7 @@ fn live_15_undo_redo_stages_restores_files_and_interrupts_running_turn() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_16_slash_command_catalog_and_dispatch() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, workspace) = guard::server("main");
     let hub = Hub::with_config(live_hub_config(reg));
     let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
     win.wait_until(TIMEOUT, "ready with ping-stub in command catalog", |w| {
@@ -1512,8 +1459,7 @@ fn live_16_slash_command_catalog_and_dispatch() {
 #[test]
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_17_sessions_lists_project_and_opens_exact_history_in_another_chat() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, folder) = guard::server("main");
     let hub = Hub::with_config(live_hub_config(reg));
     let attach = Attach { folder, ..Attach::default() };
     let mut seed = WindowChat::open(&hub, attach.clone());
@@ -1552,8 +1498,7 @@ fn live_17_sessions_lists_project_and_opens_exact_history_in_another_chat() {
 #[ignore = "run through tools/opencode-record/live.py"]
 fn live_18_handover_and_flip_both_ways() {
     use crate::{opencode_chat_tab::HostAction, source::Source, state::AppState, view::opencode::OpenCodePane};
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, folder) = guard::server("main");
     let hub = Arc::new(Hub::with_config(live_hub_config(reg)));
     let mut app = AppState::new(Source::Demo, None, Default::default());
     app.apply_scan(crate::demo::scan(&app.config));
@@ -1607,8 +1552,7 @@ fn live_18_handover_and_flip_both_ways() {
 #[test]
 #[ignore = "live test: run via tools/opencode-record/live.py"]
 fn live_19_sessions_all_folders_and_verified_open() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let (reg, folder) = guard::server("main");
     let other = folder.join("other-folder");
     std::fs::create_dir_all(&other).unwrap();
     let seeds = [folder, other].map(|dir| (seed_session_with_permissions(&reg, &dir, json!([])), dir));
@@ -1629,9 +1573,8 @@ fn live_19_sessions_all_folders_and_verified_open() {
 #[test]
 #[ignore = "live test: run with --magic-context-plugin through tools/opencode-record/live.py"]
 fn live_20_magic_context_plugin_sidebar_and_detail_reach_switch() {
-    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
-    let storage = require_temp_path("OPENCODE_LIVE_MAGIC_STORAGE");
+    let (reg, folder) = guard::server("main");
+    let storage = guard::magic_storage();
     let mut config = live_hub_config(reg);
     config.magic_context = super::magic_context::Storage::Dir(storage);
     let hub = Hub::with_config(config);
@@ -1659,7 +1602,7 @@ fn live_20_magic_context_plugin_sidebar_and_detail_reach_switch() {
     match &win.status.panels.magic_detail {
         super::panels::MagicContextDetailState::Ready(detail) => {
             let version = detail.plugin_version.as_deref().expect("plugin version from live detail RPC");
-            assert!(!version.is_empty());
+            assert_eq!(version, "0.49.143");
             eprintln!("[live] Magic Context plugin version: {version}");
         }
         other => panic!("expected live plugin detail data, got {other:?}"),
@@ -1671,7 +1614,7 @@ mod ui;
 #[test]
 #[ignore = "run through tools/opencode-record/live.py"]
 fn live_21_tui() {
-    ui::round_trip(false);
+    ui::round_trip();
 }
 
 #[test]
@@ -1684,14 +1627,4 @@ fn live_22_menus_and_picker() {
 #[ignore = "run through tools/opencode-record/live.py"]
 fn live_23_history() {
     ui::history();
-}
-
-#[test]
-#[ignore = "paid opt-in via live.py --private-model only"]
-fn live_provider() {
-    assert!(std::env::var_os("OPENCODE_LIVE_SHOTS").is_none());
-    let model = std::env::var("OPENCODE_LIVE_MODEL").unwrap();
-    ui::provider(&model);
-    ui::round_trip(true);
-    eprintln!("measure done");
 }

@@ -33,37 +33,14 @@ from typing import Any
 
 LISTEN_RE = re.compile(r"server listening on (http://127\.0\.0\.1:(\d+))")
 
-SENSITIVE_ENV_PREFIXES = (
-    "MAGIC_CONTEXT_",
-    "CLAUDE_SWITCH_",
-    "BUN_",
-    "NPM_",
-    "OPENCODE_",
-    "OPENAI_",
-    "ANTHROPIC_",
-    "GEMINI_",
-    "GOOGLE_",
-    "OPENROUTER_",
-    "GROQ_",
-    "DEEPSEEK_",
-    "XAI_",
-    "AZURE_",
-    "AWS_",
-    "COHERE_",
-    "MISTRAL_",
-    "TOGETHER_",
-    "FIREWORKS_",
-    "CEREBRAS_",
-    "GITHUB_",
-    "GH_",
-    "GITLAB_",
-    "PERPLEXITY_",
-    "EXA_",
-    "TAVILY_",
-    "HF_",
-    "HUGGINGFACE_",
-    "CLAUDE_",
-)
+MAGIC_PLUGIN = "@cortexkit/opencode-magic-context@0.49.143"
+
+
+# Only OS and executable lookup settings. Never forward arbitrary provider or tool variables.
+def system_env() -> dict[str, str]:
+    names = ("PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "SystemDrive",
+             "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "LANG", "LC_ALL", "TZ")
+    return {name: os.environ[name] for name in names if name in os.environ}
 
 
 @dataclass
@@ -100,13 +77,14 @@ class IsolatedRoot:
     @classmethod
     def create(
         cls, stub_base_url: str, *, live: bool = False, magic_context_plugin: str | None = None,
-        private_model: bool = False,
     ) -> "IsolatedRoot":
         # OpenCode adds two 40-character hashes under its snapshot directory.
         # Git for Windows rejects a long GIT_DIR even with core.longpaths enabled.
         # Keep live roots short while preserving the recorder's sanitization prefix.
         short = live and os.name == "nt"
-        prefix = "oc-model-" if private_model else ("oc-" if short else "opencode-record-")
+        if magic_context_plugin is not None and magic_context_plugin != MAGIC_PLUGIN:
+            raise ValueError("Only the pinned Magic Context package is allowed")
+        prefix = "oc-" if short else "opencode-record-"
         root = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
         xdg_state = root / "xdg_state"
         xdg_data = root / ("d" if short else "xdg_data")
@@ -131,6 +109,8 @@ class IsolatedRoot:
             tmp_dir,
             workspace,
             magic_storage,
+            root / "bun-cache",
+            root / "npm-cache",
         ):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -199,7 +179,7 @@ class IsolatedRoot:
         # Initialize a local git repo inside the isolated workspace so OpenCode's
         # snapshot engine can track and restore files during revert/stage & redo.
         git_env = {
-            **{key: val for key, val in os.environ.items() if not key.upper().startswith("GIT_")},
+            **system_env(),
             "HOME": str(home),
             "USERPROFILE": str(home),
             "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
@@ -249,16 +229,7 @@ class IsolatedRoot:
         )
 
     def build_env(self, extra_flags: str | None = None) -> dict[str, str]:
-        env: dict[str, str] = {}
-        for k, v in os.environ.items():
-            ku = k.upper()
-            if ku.startswith("GIT_") or any(ku.startswith(prefix) for prefix in SENSITIVE_ENV_PREFIXES):
-                continue
-            # Also drop proxy vars so loopback traffic cannot be proxied.
-            if ku in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
-                continue
-            env[k] = v
-
+        env = system_env()
         env.update(
             {
                 "XDG_STATE_HOME": str(self.xdg_state),
@@ -316,13 +287,11 @@ class IsolatedServer:
     stdout_lines: list[str] = field(default_factory=list)
     stderr_lines: list[str] = field(default_factory=list)
 
-    def start(self, timeout_s: float = 30.0, wait_for_models: bool = True, *, quiet: bool = False) -> IsolationProof:
+    def start(self, timeout_s: float = 30.0, wait_for_models: bool = True) -> IsolationProof:
         if not self.binary.is_file():
             raise FileNotFoundError(f"OpenCode binary not found: {self.binary}")
 
         cmd = [str(self.binary), "serve", "--hostname", "127.0.0.1", "--port", "0"]
-        if quiet:
-            cmd.extend(["--log-level", "none"])
         env = self.isolated.build_env(extra_flags=self.extra_flags)
 
         self.stdout_lines = []
@@ -347,8 +316,7 @@ class IsolatedServer:
             assert self.proc and self.proc.stdout
             for line in self.proc.stdout:
                 stripped = line.rstrip("\r\n")
-                if not quiet:
-                    self.stdout_lines.append(stripped)
+                self.stdout_lines.append(stripped)
                 m = LISTEN_RE.search(stripped)
                 if m and not found_url:
                     found_url.append((m.group(1), int(m.group(2))))
@@ -357,8 +325,7 @@ class IsolatedServer:
         def _read_stderr() -> None:
             assert self.proc and self.proc.stderr
             for line in self.proc.stderr:
-                if not quiet:
-                    self.stderr_lines.append(line.rstrip("\r\n"))
+                self.stderr_lines.append(line.rstrip("\r\n"))
 
         threading.Thread(target=_read_stdout, daemon=True).start()
         threading.Thread(target=_read_stderr, daemon=True).start()

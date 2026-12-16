@@ -14,9 +14,6 @@ use mdshared_ui::{
 #[derive(Default)]
 struct Snapshot {
     request: Option<u64>,
-    streamed: bool,
-    question: bool,
-    allowed: bool,
     status: Status,
     items: BTreeMap<ItemId, Item>,
 }
@@ -38,9 +35,6 @@ impl Port for Tap {
         if let Command::ListSessions { request } = &command {
             self.1.lock().unwrap().request = Some(*request);
         }
-        if matches!(command, Command::Permission { decision: Decision::Once, .. }) {
-            self.1.lock().unwrap().allowed = true;
-        }
         self.0.send(command)
     }
     fn drain(&self) -> Vec<Update> {
@@ -60,8 +54,6 @@ impl Port for Tap {
                 }
                 _ => {}
             }
-            view.streamed |= view.status.run == RunState::Running && view.replies() > 0;
-            view.question |= view.status.asks.iter().any(|a| matches!(a, Ask::Form(_)));
         }
         updates
     }
@@ -75,8 +67,7 @@ struct Ui {
 }
 impl Ui {
     fn new() -> Self {
-        let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
-        let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+        let (reg, folder) = guard::server("main");
         let hub = Arc::new(Hub::with_config(live_hub_config(reg.clone())));
         let client = hub.clone();
         let mut app = readme_shots::window(true);
@@ -173,13 +164,14 @@ impl Ui {
         assert!(tab.opencode_chat.is_none());
         // Demo mode intentionally never discovers an installed CLI. Replace only its inert
         // terminal with Switch's real launch, forcing the verified private URL.
-        let binary = PathBuf::from(std::env::var_os("OPENCODE_LIVE_BINARY").unwrap());
-        assert!(binary.is_absolute());
-        assert_eq!(require_temp_path("OPENCODE_CONFIG_DIR").parent(), self.folder.parent());
+        let binary = guard::binary(&self.reg);
         let url = read_temp_registration(&self.reg).url.to_string();
         assert!(url.starts_with("http://127.0.0.1:"));
         let mut launch =
             crate::opencode_tab::launch(&binary, &self.folder, &crate::opencode_tab::Start::Session(sid.into()));
+        launch.env_remove.extend(
+            std::env::vars_os().filter_map(|(k, _)| k.into_string().ok().filter(|k| k.starts_with("OPENCODE_LIVE_"))),
+        );
         launch.args.splice(..0, ["--server".into(), url]);
         // Like AppState::opencode_term, start at the full grid measured by the preceding
         // chat frame. A resize during the capture cannot repaint the TUI in that frame.
@@ -201,12 +193,12 @@ impl Ui {
         }
     }
 }
-pub(super) fn round_trip(real: bool) {
+pub(super) fn round_trip() {
     let mut ui = Ui::new();
     let id = ui.app.open_opencode_chat_tab(Attach { folder: ui.folder.clone(), ..Default::default() }, None).unwrap();
     ui.wait("ready", |_, v| matches!(v.status.link, LinkState::Ready { .. }) && !v.status.session_sync_pending);
     ui.shot("blank");
-    ui.send(if real { "Reply with just AtlasOne." } else { "[SCENARIO:plain] AtlasOne" });
+    ui.send("[SCENARIO:plain] AtlasOne");
     ui.wait("first reply", |_, v| v.replies() > 0 && v.status.run == RunState::Idle);
     let sid = ui.app.tabs.shown().unwrap().opencode_chat_session().unwrap();
     let draft = "Reply with just AtlasThree.";
@@ -368,82 +360,4 @@ pub(super) fn history() {
     ui.attached(&second);
     assert_eq!(ui.app.tabs.list.len(), 2);
     ui.shot("palette-open");
-}
-
-// No provider output in diagnostics. Only the exact benign fixture command may be approved.
-pub(super) fn provider(model: &str) {
-    let mut ui = Ui::new();
-    let sid = seed_session_with_permissions(
-        &ui.reg,
-        &ui.folder,
-        json!([
-            {"action":"*","resource":"*","effect":"ask"},
-            {"action":"shell","resource":"*","effect":"ask"}
-        ]),
-    );
-    let id = ui
-        .app
-        .open_opencode_chat_tab(Attach { folder: ui.folder.clone(), session: Some(sid), ..Default::default() }, None)
-        .unwrap();
-    ui.ready();
-    ui.wait("model", |_, v| {
-        v.status.loaded && v.status.models.iter().any(|m| format!("{}/{}", m.provider, m.id) == model)
-    });
-    eprintln!("measure ready");
-    ui.send("In 40 words describe how a rainbow forms. No tools.");
-    ui.wait("normal", |_, v| v.status.run == RunState::Idle && v.replies() > 0);
-    let view = ui.latest.lock().unwrap().clone();
-    {
-        let v = view.lock().unwrap();
-        let ctx = &v.status.panels.context;
-        let actual = ctx.step_model.as_ref().unwrap();
-        assert_eq!(format!("{}/{}", actual.provider, actual.id), model);
-        eprintln!(
-            "measure normal {} {} {}",
-            u8::from(v.streamed),
-            ctx.tokens.unwrap_or_default(),
-            ctx.total_cost_nanos
-        );
-    }
-    ui.send("Run exactly echo ORCHID via the shell tool once. Report its output. No other commands.");
-    ui.wait("card", |_, v| !v.status.asks.is_empty() || v.replies() > 1 && v.status.run == RunState::Idle);
-    ui.shot("permission");
-    let safe = matches!(view.lock().unwrap().status.asks.first(),Some(Ask::Permission(p)) if p.action=="shell" && !p.incomplete && p.resources==["echo ORCHID"]);
-    eprintln!("measure card {}", u8::from(safe));
-    if safe {
-        std::thread::sleep(Duration::from_millis(650));
-        let now = Instant::now();
-        let pane = ui.app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap();
-        let out =
-            pane.key(now, &KeyPress { name: Some(KeyName::Tab), text: None, mods: Mods::default(), repeat: false });
-        ui.app.finish_opencode_input(id, now, out);
-        ui.input(None);
-        ui.wait("allowed", |_, v| {
-            v.allowed && v.status.asks.is_empty() && v.status.run == RunState::Idle && v.replies() > 1
-        });
-    }
-    {
-        let v = view.lock().unwrap();
-        let tool = v.items.values().any(|i| matches!(i.kind, ItemKind::Tool { state: ToolState::Ok, .. }));
-        let ctx = &v.status.panels.context;
-        eprintln!(
-            "measure tool {} {} {} {}",
-            u8::from(tool),
-            u8::from(v.question),
-            ctx.tokens.unwrap_or_default(),
-            ctx.total_cost_nanos
-        );
-        if !v.status.asks.is_empty() {
-            return;
-        }
-    }
-    ui.send("/compact");
-    ui.wait("compact", |_, v| {
-        v.status.compaction == CompactionState::Idle
-            && v.status.run == RunState::Idle
-            && v.items
-                .values()
-                .any(|i| matches!(&i.kind,ItemKind::Notice{kind:NoticeKind::Compaction,text} if !text.is_empty()))
-    });
-    eprintln!("measure compact");
 }
