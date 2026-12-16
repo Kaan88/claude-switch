@@ -1677,6 +1677,189 @@ fn outgoing_room_rejects_a_partly_clipped_button() {
     assert!(pane.hit_outgoing(360.0, 10.0).is_none());
 }
 
+fn small_queue(status: Status, count: usize) -> (OpenCodePane, FakePort) {
+    let port = FakePort::new();
+    let mut status = status;
+    status.run = RunState::Running;
+    status.outgoing = (1..=count)
+        .map(|i| Outgoing {
+            id: i.to_string(),
+            text: format!("Review follow-up {i}\nAdditional context"),
+            state: SendState::Queued,
+        })
+        .collect();
+    port.push_status(status);
+    (OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new()), port)
+}
+
+fn queue_key(pane: &mut OpenCodePane, key: KeyName, now: Instant) {
+    pane.key(Some(&key), Mods::default(), None, false, now);
+}
+
+fn queue_frame(pane: &mut OpenCodePane, scale: f32, now: Instant, shot: &str) {
+    let bmp = draw_frame(pane, &dark_pal(), 760.0, 362.0, scale, now);
+    if !shot.is_empty()
+        && let Some(dir) = std::env::var_os("SWITCH_OUTGOING_SHOTS")
+    {
+        bmp.write_png(&PathBuf::from(dir).join(format!("{shot}-{}pct.png", scale * 100.0))).unwrap();
+    }
+}
+
+#[test]
+fn outgoing_room_permission_and_strip_controls() {
+    use super::asks::{FocusTarget, Hit};
+    for scale in [1.0, 1.5, 2.0] {
+        for count in [1, 3] {
+            for keyboard in [false, true] {
+                let mut st = ready_status();
+                st.asks = vec![Ask::Permission(PermissionAsk {
+                    key: crate::opencode_chat::types::AskKey {
+                        session: "ses_01".into(),
+                        id: "edit".into(),
+                        revision: 1,
+                    },
+                    subagent: None,
+                    action: "edit".into(),
+                    resources: vec!["src/main.rs".into()],
+                    save: vec!["src/**".into()],
+                    message: None,
+                    incomplete: false,
+                })];
+                let (mut pane, port) = small_queue(st, count);
+                let start = Instant::now();
+                draw_frame(&mut pane, &dark_pal(), 760.0, 300.0, scale, start);
+                assert!(pane.asks.painted.hits.iter().any(|(_, h)| *h == Hit::AllowOnce));
+                assert!(pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).is_some());
+                queue_frame(&mut pane, scale, start, "");
+                let now = Instant::now() + Duration::from_secs(1);
+                queue_frame(&mut pane, scale, now, &format!("permission-{count}"));
+                let allow = pane
+                    .asks
+                    .painted
+                    .hits
+                    .iter()
+                    .find(|(_, h)| *h == Hit::AllowOnce)
+                    .expect("visible scope and Allow once")
+                    .0;
+                assert!(pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).is_some());
+                if keyboard {
+                    for _ in 0..6 {
+                        queue_key(&mut pane, KeyName::Tab, now);
+                        if pane.asks.focus == Some(FocusTarget::AllowOnce) {
+                            break;
+                        }
+                    }
+                    assert_eq!(pane.asks.focus, Some(FocusTarget::AllowOnce));
+                    queue_key(&mut pane, KeyName::Enter, now);
+                } else {
+                    click(&mut pane, allow, now);
+                }
+                assert!(matches!(&port.take_commands()[..], [Command::Permission { decision: Decision::Once, .. }]));
+            }
+        }
+        let (mut pane, port) = small_queue(tall_form_status(), 3);
+        let now = Instant::now();
+        queue_frame(&mut pane, scale, now, "");
+        let band = pane.layout.outgoing;
+        for _ in 0..7 {
+            pane.wheel(band.cx(), band.cy(), 0.0, -4.0, now);
+        }
+        assert_eq!(pane.outgoing_first, 0);
+        pane.wheel(band.cx(), band.cy(), 0.0, -4.0, now);
+        assert_eq!(pane.outgoing_first, 1);
+        for (hit, index) in [(OutgoingHit::Next, 2), (OutgoingHit::Previous, 1)] {
+            queue_frame(&mut pane, scale, now, "");
+            let r = pane.outgoing_hit_rect(&hit).unwrap();
+            click(&mut pane, r, now);
+            assert_eq!(pane.outgoing_first, index);
+        }
+        queue_frame(&mut pane, scale, now, "");
+        queue_key(&mut pane, KeyName::Tab, now);
+        queue_key(&mut pane, KeyName::Space, now);
+        assert_eq!(pane.outgoing_first, 0);
+        queue_frame(&mut pane, scale, now, "");
+        queue_key(&mut pane, KeyName::Tab, now);
+        queue_key(&mut pane, KeyName::Enter, now);
+        assert_eq!(pane.outgoing_first, 1);
+        queue_frame(&mut pane, scale, now, "");
+        queue_key(&mut pane, KeyName::Tab, now);
+        queue_key(&mut pane, KeyName::Enter, now);
+        assert_eq!(port.take_commands(), vec![Command::TakeBack { operation: 1, id: "2".into() }]);
+    }
+}
+
+#[test]
+fn outgoing_room_all_six_options_before_and_after_validation() {
+    use super::asks::{FieldDraft, Hit};
+    use crate::opencode_chat::types::FieldKind;
+    for scale in [1.0, 1.5, 2.0] {
+        for validate in [false, true] {
+            let mut status = tall_form_status();
+            let Ask::Form(form) = &mut status.asks[0] else { unreachable!() };
+            let fields = form.fields.as_mut().unwrap();
+            fields.truncate(1);
+            fields[0].required = true;
+            let FieldKind::Many { options, .. } = &mut fields[0].kind else { unreachable!() };
+            options.truncate(6);
+            let (mut keyboard, _) = small_queue(status.clone(), 3);
+            queue_frame(&mut keyboard, scale, Instant::now(), "");
+            let armed = Instant::now() + Duration::from_secs(1);
+            queue_key(&mut keyboard, KeyName::Up, armed);
+            if validate {
+                keyboard.key(Some(&KeyName::Enter), Mods { ctrl: true, ..Mods::default() }, None, false, armed);
+                assert!(keyboard.asks.notice.is_some());
+            } else {
+                queue_key(&mut keyboard, KeyName::Tab, armed);
+            }
+            for i in 0..6 {
+                if i > 0 {
+                    queue_key(&mut keyboard, KeyName::Down, armed);
+                }
+                queue_frame(&mut keyboard, scale, armed, "");
+                queue_key(&mut keyboard, KeyName::Space, armed);
+                let FieldDraft::Many { checked, .. } = &keyboard.asks.drafts.values().next().unwrap().fields[0] else {
+                    unreachable!()
+                };
+                assert!(checked[i], "option {i} keyboard, validation {validate}");
+            }
+            let (mut pane, _) = small_queue(status, 3);
+            queue_frame(&mut pane, scale, Instant::now(), "");
+            let now = Instant::now() + Duration::from_secs(1);
+            queue_frame(&mut pane, scale, now, "");
+            for i in 0..6 {
+                if validate {
+                    let send = pane.asks.painted.hits.iter().find(|(_, h)| *h == Hit::SendAnswer).unwrap().0;
+                    click(&mut pane, send, now);
+                    assert!(pane.asks.notice.is_some());
+                }
+                for step in 0..12 {
+                    queue_frame(
+                        &mut pane,
+                        scale,
+                        now,
+                        if validate && i == 0 && step == 0 { "validation-3" } else { "" },
+                    );
+                    let body = pane.asks.painted.body_rect;
+                    assert!(body.h >= 38.0);
+                    if let Some(&(r, _)) = pane.asks.painted.hits.iter().find(|(_, h)| *h == Hit::FieldOption(0, i)) {
+                        assert!(r.y >= body.y && r.bottom() <= body.bottom());
+                        click(&mut pane, r, now);
+                        let FieldDraft::Many { checked, .. } = &pane.asks.drafts.values().next().unwrap().fields[0]
+                        else {
+                            unreachable!()
+                        };
+                        assert!(checked[i]);
+                        click(&mut pane, r, now);
+                        break;
+                    }
+                    assert!(step < 11, "missing option {i}");
+                    pane.wheel(body.cx(), body.cy(), 0.0, -48.0, now);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn outgoing_room_keeps_each_take_back_reachable() {
     let now = Instant::now();
@@ -1707,7 +1890,7 @@ fn outgoing_room_keeps_each_take_back_reachable() {
                     assert_eq!(pane.asks.height(pane.layout.asks.w, &mut p), 480.0);
                     assert!(pane.asks.painted.card_over > 0.0);
                     assert!(band.bottom() <= pane.layout.asks.y);
-                    assert_eq!(pane.outgoing_hits.len(), 1);
+                    assert_eq!(pane.outgoing_hits.len(), if count == 1 { 1 } else { 3 });
                     if let Some(dir) = &shots {
                         bmp.write_png(&dir.join(format!("queue-{count}-row-{i}-{}pct.png", scale * 100.0))).unwrap();
                     }

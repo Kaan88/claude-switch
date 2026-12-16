@@ -415,6 +415,10 @@ impl Composer {
         let notice_h = bar.as_ref().map_or(0.0, |b| b.height(p, (inner_w - 4.0).max(0.0)).ceil() + 4.0);
         self.notice_bar = bar;
 
+        // When a decision needs the space, keep a single-line draft instead
+        // of placing a clipped toolbar over the card.
+        let toolbar_h = if available_h < 30.0 + toolbar_h + notice_h + LINE { 0.0 } else { toolbar_h };
+        let notice_h = notice_h.min((available_h - 30.0 - LINE).max(0.0));
         let chrome = 30.0 + toolbar_h + notice_h;
         let max_box_h = (available_h * MAX_SHARE + 16.0).max(chrome + COMPACT_EDITOR);
         let max_editor_h = (max_box_h - chrome).max(COMPACT_EDITOR);
@@ -523,7 +527,9 @@ impl Composer {
             );
         }
 
-        self.draw_toolbar(p, pal, status);
+        if layout.toolbar.h > 0.0 {
+            self.draw_toolbar(p, pal, status);
+        }
         p.restore(box_clip);
     }
 

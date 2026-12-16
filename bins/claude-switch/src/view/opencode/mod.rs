@@ -77,11 +77,17 @@ pub enum PaneEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum OutgoingHit {
+    Previous,
+    Next,
     Resend(String),
     TakeBack(String),
 }
 
+const STRIP_H: f32 = 32.0;
+
 struct OutgoingRowLayout {
+    first_line: String,
+    queued: bool,
     bubble_text: String,
     note: String,
     warn: bool,
@@ -182,6 +188,8 @@ pub struct OpenCodePane {
     panel: SidePanel,
     revert: RevertCard,
     layout: PaneLayout,
+    outgoing_focus: Option<OutgoingHit>,
+    outgoing_delta: f32,
     outgoing_first: usize,
     outgoing_last_start: usize,
     outgoing_hits: Vec<(Rect, OutgoingHit)>,
@@ -265,6 +273,8 @@ impl OpenCodePane {
             panel: SidePanel::default(),
             revert: RevertCard::default(),
             layout: PaneLayout::default(),
+            outgoing_focus: None,
+            outgoing_delta: 0.0,
             outgoing_first: 0,
             outgoing_last_start: 0,
             outgoing_hits: Vec::new(),
@@ -674,7 +684,7 @@ impl OpenCodePane {
     }
 
     fn current_ime_surface(&self) -> ImeSurface {
-        if self.revert_owns_keys() || self.panel.overlay_open() {
+        if self.revert_owns_keys() || self.panel.overlay_open() || self.outgoing_focus.is_some() {
             ImeSurface::Overlay
         } else if self.find_focused() {
             ImeSurface::Find
@@ -720,6 +730,9 @@ impl OpenCodePane {
 
     #[cfg(test)]
     pub fn ime_caret(&self) -> Option<Rect> {
+        if self.outgoing_focus.is_some() {
+            return None;
+        }
         if self.find_focused() && self.find_field_rect.w > 0.0 {
             return Some(self.find_field_rect);
         }
@@ -809,11 +822,14 @@ impl OpenCodePane {
         let raw_outgoing_h: f32 =
             outgoing_rows.iter().map(|r| r.total_h).sum::<f32>() + if outgoing_rows.is_empty() { 0.0 } else { 8.0 };
 
-        // Snap the queue to whole rows. Budget for the tallest controls, including
-        // stacked buttons in narrow columns, before the scrollable card takes space.
-        let reserve = outgoing_rows.iter().map(|r| r.total_h + 8.0).fold(0.0, f32::max);
+        let (card_h, card_min) = self.asks.heights(box_w, p);
+        let reserve = raw_outgoing_h.min(STRIP_H);
         let remaining = (main_area.h - notice_line_h - reserve).max(0.0);
-        let composer_layout = self.composer.measure(p, main_area, column, &self.status, remaining);
+        // Give the composer its compact layout before squeezing a decision below
+        // its measured minimum. The card takes priority in very short panes.
+        let composer_room =
+            if reserve > 0.0 && card_h > 0.0 { (remaining - card_min - 6.0).max(0.0) } else { remaining };
+        let composer_layout = self.composer.measure(p, main_area, column, &self.status, composer_room);
         // The pane starts below the title, tabs and banners. Keep the whole card in the space
         // above the composer so its scroll viewport and input bounds are actually on screen.
         let available_card_h = (remaining - composer_layout.total_h).max(0.0);
@@ -824,13 +840,13 @@ impl OpenCodePane {
         };
         let revert_gap = if revert_h > 0.0 { 6.0 } else { 0.0 };
         let available_asks_h = (available_card_h - revert_h - revert_gap - 6.0).max(0.0);
-        let asks_h = self.asks.height(box_w, p).clamp(0.0, available_asks_h);
+        let asks_h = card_h.clamp(0.0, available_asks_h);
         let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
 
         let empty_welcome = self.is_welcome();
         let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap + revert_h + revert_gap;
         let max_outgoing_h = (main_area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
-        let outgoing_h = raw_outgoing_h.min(max_outgoing_h.max(reserve)).min((main_area.h - bottom_fixed).max(0.0));
+        let outgoing_h = if raw_outgoing_h <= max_outgoing_h { raw_outgoing_h } else { reserve };
 
         let (conv_rect, welcome_rect, outgoing_rect, asks_rect, revert_rect, composer_top, notice_line_rect) =
             if empty_welcome {
@@ -926,10 +942,18 @@ impl OpenCodePane {
 
         // 2. Outgoing messages directly under the conversation.
         self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
+        self.outgoing_hits.sort_by(|a, b| a.0.y.total_cmp(&b.0.y).then(a.0.x.total_cmp(&b.0.x)));
+        if self.outgoing_focus.as_ref().is_some_and(|hit| !self.outgoing_hits.iter().any(|(_, h)| h == hit)) {
+            self.outgoing_focus = None;
+        }
 
         // 3. Composer box.
-        let composer_focused =
-            focused && !self.find_focused() && !self.asks.has_focus() && !self.revert.is_open() && !self.popup_open();
+        let composer_focused = focused
+            && self.outgoing_focus.is_none()
+            && !self.find_focused()
+            && !self.asks.has_focus()
+            && !self.revert.is_open()
+            && !self.popup_open();
         self.composer.draw(
             p,
             pal,
@@ -1181,7 +1205,17 @@ impl OpenCodePane {
             };
             let controls_h = if stacked { note_h + 4.0 + OUTGOING_BTN_H } else { note_h.max(OUTGOING_BTN_H) };
             let total_h = OUTGOING_BUBBLE_H + 5.0 + controls_h + 8.0;
-            out.push(OutgoingRowLayout { bubble_text, note, warn, buttons: measured_btns, stacked, note_h, total_h });
+            out.push(OutgoingRowLayout {
+                first_line: item.text.lines().next().unwrap_or_default().chars().take(OUTGOING_BUBBLE_CHARS).collect(),
+                queued: matches!(effective_state, SendState::Queued),
+                bubble_text,
+                note,
+                warn,
+                buttons: measured_btns,
+                stacked,
+                note_h,
+                total_h,
+            });
         }
         out
     }
@@ -1195,33 +1229,54 @@ impl OpenCodePane {
         mouse: (f32, f32),
     ) {
         self.outgoing_hits.clear();
-        // Stop at the first row of the last page, even after removals or a resize.
-        let mut page_h = 8.0;
-        self.outgoing_last_start = 0;
-        for (i, row) in rows.iter().enumerate().rev() {
-            page_h += row.total_h;
-            if page_h > area.h {
-                self.outgoing_last_start = (i + 1).min(rows.len() - 1);
-                break;
-            }
-        }
+        self.outgoing_last_start = if area.h <= STRIP_H { rows.len().saturating_sub(1) } else { 0 };
         self.outgoing_first = self.outgoing_first.min(self.outgoing_last_start);
+        if self.outgoing_last_start == 0 {
+            self.outgoing_delta = 0.0;
+        }
         if rows.is_empty() || area.h <= 0.0 || area.w <= 0.0 {
+            self.outgoing_focus = None;
             return;
         }
         let clip = p.clip(area);
         let edge = look::edge(pal);
-        if self.outgoing_last_start > 0 {
-            // Keep the position indicator in the left gutter, clear of Take back.
-            let gutter = Rect::new(area.x, area.y, 12.0, area.h);
-            if let Some((track, thumb)) = mdshared_ui::scroll::scrollbar(
-                gutter,
-                rows.len() as f32,
-                (rows.len() - self.outgoing_last_start) as f32,
-                self.outgoing_first as f32,
-            ) {
-                mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, false);
+        if area.h <= STRIP_H {
+            let row = &rows[self.outgoing_first];
+            let mut buttons = Vec::new();
+            if rows.len() > 1 {
+                buttons.push((OutgoingHit::Previous, "Previous", 70.0));
+                buttons.push((OutgoingHit::Next, "Next", 48.0));
             }
+            buttons.extend_from_slice(&row.buttons);
+            let label = if row.queued {
+                "Queued"
+            } else if row.warn {
+                "Unsent"
+            } else {
+                row.note.as_str()
+            };
+            let count = format!("{label} {} of {}", self.outgoing_first + 1, rows.len());
+            let count_w = p.measure(Face::Semibold, 12.0, &count).ceil();
+            let space = area.w - buttons.iter().map(|b| b.2 + 6.0).sum::<f32>();
+            p.rbox(area, 8.0, pal.field);
+            p.text(
+                Face::Semibold,
+                12.0,
+                area.x + 8.0,
+                area.cy(),
+                &count,
+                if row.warn { pal.warn } else { pal.text },
+                (space - 8.0).max(0.0),
+            );
+            let preview = Rect::new(area.x + 18.0 + count_w, area.y, (space - count_w - 20.0).max(0.0), area.h);
+            let entrance =
+                if self.outgoing_first + 1 == rows.len() { self.ui.motion.outgoing() } else { Default::default() };
+            entrance.draw(p, preview, |p| {
+                p.text(Face::Ui, 12.5, preview.x, preview.cy(), &row.first_line, pal.muted, preview.w);
+            });
+            self.draw_outgoing_buttons(p, pal, area, area.cy() - OUTGOING_BTN_H / 2.0, &buttons, mouse);
+            p.restore(clip);
+            return;
         }
         let max_bubble_w = (area.w * 0.78).floor().max(80.0).min(area.w);
         let mut y = area.y + 4.0;
@@ -1333,7 +1388,13 @@ impl OpenCodePane {
             } else {
                 pal.page
             };
-            let border = if primary && !pressed { mix(edge, pal.accent, 0.45) } else { edge };
+            let border = if self.outgoing_focus.as_ref() == Some(hit) {
+                pal.accent
+            } else if primary && !pressed {
+                mix(edge, pal.accent, 0.45)
+            } else {
+                edge
+            };
             let ink = if hot || primary { pal.text } else { pal.muted };
             p.frame(r, OUTGOING_BTN_H / 2.0, fill, border);
             p.text_center(Face::Semibold, 11.5, r, label, ink);
@@ -1740,6 +1801,46 @@ impl OpenCodePane {
         }
     }
 
+    fn activate_outgoing(&mut self, hit: OutgoingHit) {
+        self.outgoing_delta = 0.0;
+        match hit {
+            OutgoingHit::Previous => {
+                self.outgoing_first = self.outgoing_first.checked_sub(1).unwrap_or(self.outgoing_last_start)
+            }
+            OutgoingHit::Next => self.outgoing_first = (self.outgoing_first + 1) % (self.outgoing_last_start + 1),
+            OutgoingHit::Resend(id) => {
+                if !self.has_pending_or_staged_take_back(&id)
+                    && !self.staged_sends.iter().any(|s| s.record.id == id)
+                    && let Some(item) = self
+                        .status
+                        .outgoing
+                        .iter()
+                        .find(|o| o.id == id && matches!(o.state, SendState::Uncertain | SendState::Failed(_)))
+                {
+                    let record = Unsent::new(id.clone(), item.text.clone());
+                    let operation = self.operation_token();
+                    if self.port.send(Command::Resend { operation, id }) {
+                        self.staged_sends.push(Submitted { operation, record });
+                    } else {
+                        self.composer.set_notice("Could not resend right now — try again.");
+                    }
+                }
+            }
+            OutgoingHit::TakeBack(id) => {
+                if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
+                    && !self.has_pending_or_staged_take_back(&id)
+                {
+                    let record = Unsent { id, text: o.text.clone(), cancelling: true };
+                    self.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(record) });
+                    if !self.defer_checkpoint {
+                        self.tag_staged_ops(0);
+                        let _ = self.dispatch_staged_ops(0);
+                    }
+                }
+            }
+        }
+    }
+
     fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {
         self.outgoing_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
     }
@@ -1885,6 +1986,7 @@ impl OpenCodePane {
         mods: Mods,
         now: Instant,
     ) -> Option<PaneEvent> {
+        self.outgoing_focus = None;
         self.mouse = (x, y);
         // 0. Panel modal overlays (diff viewer / Magic Context detail popup).
         if self.panel.overlay_open() {
@@ -2094,38 +2196,7 @@ impl OpenCodePane {
             && let Some(hit) = self.outgoing_pressed.take()
         {
             if self.hit_outgoing(x, y).as_ref() == Some(&hit) {
-                match hit {
-                    OutgoingHit::Resend(id) => {
-                        if !self.has_pending_or_staged_take_back(&id)
-                            && !self.staged_sends.iter().any(|s| s.record.id == id)
-                            && let Some(item) =
-                                self.status.outgoing.iter().find(|o| {
-                                    o.id == id && matches!(o.state, SendState::Uncertain | SendState::Failed(_))
-                                })
-                        {
-                            let record = Unsent::new(id.clone(), item.text.clone());
-                            let operation = self.operation_token();
-                            if self.port.send(Command::Resend { operation, id }) {
-                                self.staged_sends.push(Submitted { operation, record });
-                            } else {
-                                self.composer.set_notice("Could not resend right now — try again.");
-                            }
-                        }
-                    }
-                    OutgoingHit::TakeBack(id) => {
-                        if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
-                            && !self.has_pending_or_staged_take_back(&id)
-                        {
-                            let record = Unsent { id, text: o.text.clone(), cancelling: true };
-                            self.pending_ops
-                                .push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(record) });
-                            if !self.defer_checkpoint {
-                                self.tag_staged_ops(0);
-                                let _ = self.dispatch_staged_ops(0);
-                            }
-                        }
-                    }
-                }
+                self.activate_outgoing(hit);
             }
             return Some(PaneEvent::Redraw);
         }
@@ -2190,13 +2261,22 @@ impl OpenCodePane {
             return self.handle_ask_event(ev);
         }
         if self.layout.outgoing.contains(x, y) {
-            let first = self.outgoing_first;
-            if dy < 0.0 {
-                self.outgoing_first = (first + 1).min(self.outgoing_last_start);
-            } else if dy > 0.0 {
-                self.outgoing_first = first.saturating_sub(1);
+            if self.outgoing_last_start == 0 {
+                return None;
             }
-            return (first != self.outgoing_first).then_some(PaneEvent::Redraw);
+            self.outgoing_delta -= dy;
+            if self.outgoing_delta.abs() < STRIP_H {
+                return None;
+            }
+            let first = self.outgoing_first;
+            self.outgoing_first =
+                first.saturating_add_signed((self.outgoing_delta / STRIP_H) as isize).min(self.outgoing_last_start);
+            self.outgoing_delta %= STRIP_H;
+            if first != self.outgoing_first {
+                self.outgoing_focus = None;
+                return Some(PaneEvent::Redraw);
+            }
+            return None;
         }
         if self.layout.conv.contains(x, y) {
             return self.ui.wheel(x, y, dy).then_some(PaneEvent::Redraw);
@@ -2281,6 +2361,7 @@ impl OpenCodePane {
         {
             self.revert.close();
             self.asks.clear_focus();
+            self.outgoing_focus = None;
             self.ui.find_open();
             self.conv_focused = false;
             return Some(PaneEvent::Redraw);
@@ -2291,11 +2372,31 @@ impl OpenCodePane {
             return self.find_key(name, mods, text, now);
         }
 
+        // Tab cycles composer -> outgoing controls -> card -> composer.
+        let tab = name == Some(&KeyName::Tab) && !mods.ctrl && !mods.alt;
+        if let Some(hit) = self.outgoing_focus.clone() {
+            if tab {
+                let index = self.outgoing_hits.iter().position(|(_, h)| *h == hit)?;
+                let next = index.wrapping_add_signed(if mods.shift { -1 } else { 1 });
+                self.outgoing_focus = self.outgoing_hits.get(next).map(|(_, h)| h.clone());
+                if self.outgoing_focus.is_none() && !mods.shift {
+                    self.asks.enter_focus(true);
+                }
+            } else if name == Some(&KeyName::Escape) {
+                self.outgoing_focus = None;
+            } else if matches!(name, Some(KeyName::Enter | KeyName::Space)) && mods.none() && !repeat {
+                self.activate_outgoing(hit);
+            }
+            return Some(PaneEvent::Redraw);
+        }
         // 5. Ask cards ONLY when the card itself has keyboard focus (user moved to it with Tab/Up
         // or clicked it). Keys typed while the message box has focus must never answer or reject a card.
         if self.asks.has_focus() {
             let kp = KeyPress { name: name.cloned(), mods, text: text.map(str::to_owned), repeat };
             let ev = self.asks.key(&kp, now);
+            if tab && mods.shift && !self.asks.has_focus() {
+                self.outgoing_focus = self.outgoing_hits.last().map(|(_, h)| h.clone());
+            }
             return self.handle_ask_event(ev);
         }
 
@@ -2307,6 +2408,12 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
+        if tab && (!mods.shift || self.asks.is_empty()) && !self.outgoing_hits.is_empty() {
+            self.outgoing_focus =
+                if mods.shift { self.outgoing_hits.last() } else { self.outgoing_hits.first() }.map(|(_, h)| h.clone());
+            self.conv_focused = false;
+            return Some(PaneEvent::Redraw);
+        }
         // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
         if !self.asks.is_empty()
             && let Some(name) = name
@@ -2374,6 +2481,9 @@ impl OpenCodePane {
     }
 
     fn menu_key_inner(&mut self, now: Instant) -> Option<PaneEvent> {
+        if self.outgoing_focus.is_some() {
+            return None;
+        }
         if self.revert_owns_keys() {
             return Some(PaneEvent::Redraw);
         }
@@ -2396,7 +2506,7 @@ impl OpenCodePane {
     }
 
     pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() {
+        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() || self.outgoing_focus.is_some() {
             return None;
         }
         if self.find_focused()
@@ -2417,7 +2527,7 @@ impl OpenCodePane {
     }
 
     pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() {
+        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() || self.outgoing_focus.is_some() {
             return None;
         }
         if self.find_focused()
@@ -2442,7 +2552,7 @@ impl OpenCodePane {
 
     #[cfg(test)]
     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
-        if self.panel.overlay_open() || self.revert_owns_keys() {
+        if self.panel.overlay_open() || self.revert_owns_keys() || self.outgoing_focus.is_some() {
             return None;
         }
         if self.find_focused()

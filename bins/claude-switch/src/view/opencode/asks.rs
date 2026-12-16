@@ -15,7 +15,7 @@
 //! impl Default for Asks
 //! impl Asks {
 //!     pub fn set(&mut self, asks: &[Ask]);
-//!     pub fn height(&self, width: f32, p: &mut Painter) -> f32;
+//!     pub fn heights(&self, width: f32, p: &mut Painter) -> (f32, f32);
 //!     pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool);
 //!     pub fn key(&mut self, k: &KeyPress, now: Instant) -> Option<AskEvent>;
 //!     pub fn text(&mut self, text: &str, now: Instant) -> Option<AskEvent>;
@@ -771,14 +771,20 @@ impl Asks {
     }
 
     /// The card's wanted height, including a read-only recovery notice.
+    #[cfg(test)]
     pub fn height(&self, width: f32, p: &mut Painter) -> f32 {
+        self.heights(width, p).0
+    }
+
+    pub fn heights(&self, width: f32, p: &mut Painter) -> (f32, f32) {
         let Some(front) = self.asks.first() else {
-            return if self.retained_notice().is_some() { 56.0 } else { 0.0 };
+            return if self.retained_notice().is_some() { (56.0, 56.0) } else { (0.0, 0.0) };
         };
         let status = self.status_line();
         let draft = self.drafts.get(&draft_key(front));
-        let (_, capped) = layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
-        capped
+        let (_, capped, minimum) =
+            layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
+        (capped, minimum)
     }
 
     /// Paints the oldest pending ask inside `area`, plus any open text-field edit menu on top.
@@ -1714,7 +1720,10 @@ impl Asks {
             } else if entering_field {
                 self.card_scroll = heading.clamp(0.0, self.painted.card_over);
                 return;
-            } else if !self.field_reviewed(field) {
+            } else if !self.field_reviewed(field)
+                && !(matches!(target, FocusTarget::FieldOption(..)) && top <= self.card_scroll + view_h + 0.25)
+            {
+                // Follow adjacent options, never jump across unseen instructions.
                 return;
             }
         }

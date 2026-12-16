@@ -427,7 +427,7 @@ pub(super) fn action_buttons_height(primary: &str, secondary: &str, inner_w: f32
     if pw + sw + BUTTON_GAP <= inner_w { BUTTON_H } else { BUTTON_H * 2.0 + BUTTON_GAP }
 }
 
-/// Computes the natural (uncapped) height and the capped height for `ask`.
+/// Returns natural height, capped height and room for a usable decision.
 pub(super) fn measure_card_height(
     ask: &Ask,
     draft: Option<&FormDraft>,
@@ -435,7 +435,8 @@ pub(super) fn measure_card_height(
     status: Option<&(String, bool)>,
     width: f32,
     p: &mut Painter,
-) -> (f32, f32) {
+) -> (f32, f32, f32) {
+    let minimum;
     let inner_w = (width - 2.0 * INSET).max(40.0);
     let scale = p.scale;
     let mut h = TOP_PAD + HEAD_H + HEAD_GAP;
@@ -460,21 +461,25 @@ pub(super) fn measure_card_height(
             }
             h += text_height("Do you want to allow this?", scale, inner_w, CHOICE_SIZE, true) + 8.0;
             let choices = permission_choice_rows(perm, inner_w, scale);
+            // Approval requires the entire scope and the first action on screen together.
+            let approval_bottom = h + choices.rows[0].2.row_h;
             h += choices.rows.iter().map(|(_, _, m)| m.row_h).sum::<f32>() + 10.0;
             h += FIELD_H + 10.0;
+            let footer_start = h;
             if let Some((text, _)) = status {
                 h += text_height(text, scale, inner_w, NOTE_SIZE, false).max(STATUS_H) + 4.0;
             }
             h += FOOT_H + BOTTOM_PAD;
+            minimum = approval_bottom + 6.0 + (h - footer_start);
         }
         Ask::Form(form) => {
-            h += measure_form_body_height(form, draft, inner_w, scale);
-            h += measure_form_footer_height(form, status, inner_w, p);
-            h += BOTTOM_PAD;
+            let footer = measure_form_footer_height(form, status, inner_w, p) + BOTTOM_PAD;
+            minimum = h + 10.0 + CHOICE_MIN_H * 2.0 + footer;
+            h += measure_form_body_height(form, draft, inner_w, scale) + footer;
         }
     }
     let natural = h.ceil();
-    (natural, natural.min(MAX_CARD_H))
+    (natural, natural.min(MAX_CARD_H), minimum.ceil().min(natural))
 }
 
 pub(super) fn form_intro(form: &FormAsk) -> impl Iterator<Item = (&str, f32, bool)> {

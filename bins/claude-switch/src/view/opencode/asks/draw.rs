@@ -138,7 +138,7 @@ impl Asks {
         let scale = p.scale;
 
         // Measure the whole card to decide whether the body needs vertical scrolling.
-        let (natural, _) =
+        let (natural, _, _) =
             layout::measure_card_height(&Ask::Permission(perm.clone()), None, self.well_expanded, status, area.w, p);
         let foot_h = FOOT_H
             + status.map_or(0.0, |(s, _)| layout::text_height(s, scale, w, NOTE_SIZE, false).max(STATUS_H) + 4.0);
@@ -807,7 +807,12 @@ impl Asks {
                     } else {
                         row
                     };
-                    painted.hits.push((hit_row, hit));
+                    // A wheel step may straddle two options. Only the painted part
+                    // is interactive. Permission rows still require full visibility.
+                    let visible = intersect(hit_row, body_clip);
+                    if visible.h > 0.0 && visible.w > 0.0 {
+                        painted.hits.push((visible, hit));
+                    }
                 }
                 ry += m.row_h;
             }
