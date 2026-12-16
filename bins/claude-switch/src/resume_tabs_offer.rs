@@ -27,7 +27,7 @@ pub(super) const OFFER_CAP: usize = 20;
 
 impl Restore {
     pub(super) fn paused_row(&self) -> Option<&Entry> {
-        if let Some(super::RestorePause::Version(row, _) | super::RestorePause::OpenCode(row, _)) = &self.pause {
+        if let Some(super::RestorePause::Version(row, _) | super::RestorePause::OpenCode(row, _, _)) = &self.pause {
             Some(row)
         } else {
             None

@@ -860,3 +860,34 @@ fn loading_sessions_preserves_new_session_over_terminal_hint() {
     assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now), Some(PaneEvent::NewSession));
     assert_eq!(port.take_commands(), [Command::ListSessions { request: 1 }]);
 }
+
+#[test]
+fn terminal_picker_keeps_filtered_selection_when_pointer_leaves_for_tab_strip() {
+    use crate::opencode_chat::types::{SessionList, SessionSummary};
+    use crate::opencode_chat_tab::ChatPane;
+    let port = TestPort::default();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    let mut st = Status { link: LinkState::Ready { version: "2.5.1".into() }, ..Default::default() };
+    port.push(Update::Status(Box::new(st.clone())));
+    pane.drain();
+    pane.browse_sessions_when_ready(Some("ses_A".into()));
+    paint(&mut pane);
+    assert_eq!(port.take_commands(), [Command::ListSessions { request: 1 }]);
+    let rows =
+        ["ses_A", "ses_B"].map(|id| SessionSummary { id: id.into(), title: id.into(), updated: 0, project: None });
+    st.sessions = Some(SessionList { request: 1, rows: Ok(rows.into()) });
+    port.push(Update::Status(Box::new(st)));
+    pane.drain();
+    let now = Instant::now();
+    pane.text("ses_", now);
+    paint(&mut pane);
+    assert_eq!(pane.composer.picker_visible_count(), 2);
+    let second = pane.composer.picker_row(2).0;
+    pane.pointer_move(second.cx(), second.cy(), now);
+    pane.pointer_move(5., 5., now);
+    ChatPane::leave_tab(&mut pane);
+    pane.focus(true);
+    paint(&mut pane);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), [Command::CheckSession { request: 2, session: "ses_B".into() }]);
+}

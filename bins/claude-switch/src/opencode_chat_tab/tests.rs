@@ -759,6 +759,15 @@ mod integration_tests;
 
 #[test]
 fn verified_picker_moves_the_existing_session_tab_with_its_draft_and_unsent() {
+    verify_move(false);
+}
+
+#[test]
+fn verified_picker_moves_planned_session_after_lost_create_reply() {
+    verify_move(true);
+}
+
+fn verify_move(planned: bool) {
     use crate::opencode_chat::types::SessionTarget;
     let mut st = demo();
     let old = std::env::temp_dir().join("old");
@@ -768,10 +777,10 @@ fn verified_picker_moves_the_existing_session_tab_with_its_draft_and_unsent() {
         .open_opencode_chat_tab(
             Attach {
                 folder: old,
-                session: Some("ses_moved".into()),
+                session: (!planned).then(|| "ses_moved".into()),
+                planned_session: planned.then(|| "ses_moved".into()),
                 project: Some("before".into()),
                 unsent: unsent.clone(),
-                ..Default::default()
             },
             Some("draft with spaces  ".into()),
         )
@@ -785,6 +794,8 @@ fn verified_picker_moves_the_existing_session_tab_with_its_draft_and_unsent() {
     assert_eq!(pane.draft().as_deref(), Some("draft with spaces  "));
     let attach = pane.attach();
     assert_eq!(attach.folder, new);
+    assert_eq!(attach.session.as_deref(), Some("ses_moved"));
+    assert!(attach.planned_session.is_none());
     assert_eq!(attach.project.as_deref(), Some("after"));
     assert_eq!(attach.unsent, unsent);
     assert!(st.tabs.get(source).unwrap().opencode_chat_session().is_none());

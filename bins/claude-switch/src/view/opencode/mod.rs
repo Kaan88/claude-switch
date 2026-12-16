@@ -2659,6 +2659,10 @@ impl ChatPane for OpenCodePane {
         OpenCodePane::merge_saved(self, draft, unsent);
     }
 
+    fn awaiting_checkpoint(&self) -> bool {
+        !self.pending_ops.is_empty()
+    }
+
     fn tag_staged_ops(&mut self, seq: u64) {
         OpenCodePane::tag_staged_ops(self, seq);
     }

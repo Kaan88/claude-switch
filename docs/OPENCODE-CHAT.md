@@ -22,7 +22,9 @@ as the fallback. There is no web view or OpenCode crate dependency.
   **New session** opens another blank chat. Choosing a conversation opens its own tab or focuses
   its existing tab, even when the picker was opened in a blank chat. If a session moved,
   choosing it in the new project reconnects its existing tab there, keeping the draft and
-  reconciling unsent messages without sending them.
+  reconciling unsent messages without sending them. This also works if the first create reply
+  was lost and the server verifies the planned session ID. If a send or Take Back is still
+  being saved, wait for the save to finish and select the session again.
 - The terminal tab menu and palette offer **Open in Switch's chat** or **Browse sessions in
   Switch's chat…**. Both open a blank chat with the project picker. OpenCode can change sessions
   inside the terminal, and `/api/session/active` only reports work in progress. When the launch
@@ -42,6 +44,7 @@ as the fallback. There is no web view or OpenCode crate dependency.
   root session in the folder. It checks the resolved ID before launching the terminal, skips
   duplicates with a notice and starts fresh only for an empty list. If the server cannot verify
   the session, the row stays available for retry. Claude rows restore before any terminal lookup.
+  Late results return to their saved positions and respect tab switches during lookup.
   Each lookup has five seconds across all pages and checks. Duplicate detection uses native
   chat IDs and terminals launched in that batch. Earlier terminal launch hints cannot block a
   chat from reopening. Saved split shells reopen in their own tabs

@@ -306,7 +306,7 @@ enum OpenCodeRestore {
 }
 
 enum RestorePause {
-    OpenCode(Box<Entry>, Job<Result<Option<String>, &'static str>>),
+    OpenCode(Box<Entry>, Job<Result<Option<String>, &'static str>>, u64),
     Version(Box<Entry>, crate::cc_update::own::VerificationPending),
     Records(Job<()>),
 }
@@ -405,6 +405,10 @@ pub struct Restore {
     pending: VecDeque<Entry>,
     /// Explicit choice for OpenCode sessions in this reopen batch, including across pauses.
     opencode_choice: Option<bool>,
+    /// While Claude rows open, queue terminal lookups at the back with their strip positions.
+    defer_opencode: bool,
+    opencode_slots: VecDeque<usize>,
+    keep_focus: bool,
     /// Only launches in this batch are evidence for suppressing a duplicate.
     /// An older terminal may have switched sessions internally.
     opencode_launches: HashMap<String, u64>,
@@ -1674,6 +1678,8 @@ impl AppState {
             self.restore.take_retry_rows();
         }
         self.restore.pending.clear();
+        self.restore.opencode_slots.clear();
+        self.restore.keep_focus = false;
         self.restore.opencode_choice = None;
         self.restore.opencode_launches.clear();
         self.restore.waiting = None;
@@ -1800,16 +1806,10 @@ impl AppState {
         if !self.scanned || self.restore.started || self.restore.pending.is_empty() {
             return;
         }
-        // Keep the order within each group. Claude restores (including their
-        // confirmations and profile checks) never queue behind an OpenCode probe.
-        if self
-            .restore
-            .pending
-            .iter()
-            .any(|row| row.opencode && !row.reopens_in_chat(self.restore.opencode_choice, self.config.opencode_chat))
-        {
-            self.restore.pending.make_contiguous().sort_by_key(|row| row.opencode);
-        }
+        self.restore.defer_opencode = self.restore.pending.iter().any(|row| !row.opencode)
+            && self.restore.pending.iter().any(|row| {
+                row.opencode && !row.reopens_in_chat(self.restore.opencode_choice, self.config.opencode_chat)
+            });
         self.restore.timed_out_programs.clear();
         self.restore.initial = self.tabs.active;
         self.restore.started = true;
@@ -1818,6 +1818,16 @@ impl AppState {
 
     fn next_restore_tab(&mut self, now: Instant) {
         while let Some(front) = self.restore.pending.front() {
+            // Delay probes until all Claude rows have run. Count actual tabs here
+            // so a failed or reused Claude row doesn't leave a hole in the strip.
+            if front.opencode
+                && self.restore.defer_opencode
+                && self.restore.pending.len() > self.restore.opencode_slots.len()
+            {
+                self.restore.opencode_slots.push_back(self.tabs.list.len());
+                self.restore.pending.rotate_left(1);
+                continue;
+            }
             if !front.opencode {
                 let account = front.account.clone();
                 if !self.launch_ready(Some(&account)) {
@@ -1877,8 +1887,10 @@ impl AppState {
                 Err(reason) => self.restore_failed(&entry, &reason),
             }
         }
-        let active = self.restore.active.or(self.restore.initial).unwrap_or(SESSIONS);
-        self.show_tab(active);
+        if !std::mem::take(&mut self.restore.keep_focus) {
+            let active = self.restore.active.or(self.restore.initial).unwrap_or(SESSIONS);
+            self.show_tab(active);
+        }
         let failures = std::mem::take(&mut self.restore.failures);
         // Rows kept for their drafts are saved beside the tabs now open.
         self.autosave_soon(now);
@@ -1920,12 +1932,15 @@ impl AppState {
         if self.quit || !self.nothing_over() || self.picture_overlay() {
             return false;
         }
-        if let Some(RestorePause::OpenCode(entry, job)) = &self.restore.pause {
+        if let Some(RestorePause::OpenCode(entry, job, selection)) = &self.restore.pause {
             let resolved = match job.take() {
                 Some(result) => result,
                 None if job.running() => return false,
                 None => Err("session lookup stopped"),
             };
+            if self.tabs.selection_gen() != *selection {
+                self.restore.keep_focus = true;
+            }
             let entry = entry.clone();
             self.restore.pause = None;
             self.restore_opencode(&entry, resolved);
@@ -2277,7 +2292,7 @@ impl AppState {
             crate::opencode_chat::link::resolve_terminal(config, folder, exact, project, budget)
         }) {
             Ok(job) => {
-                self.restore.pause = Some(RestorePause::OpenCode(Box::new(item), job));
+                self.restore.pause = Some(RestorePause::OpenCode(Box::new(item), job, self.tabs.selection_gen()));
                 true
             }
             Err(_) => {
@@ -2288,7 +2303,11 @@ impl AppState {
     }
 
     fn restore_opencode(&mut self, item: &Entry, resolved: Result<Option<String>, &'static str>) {
-        match resolved.map_err(str::to_owned).and_then(|session| self.reopen_opencode(item, session)) {
+        let before = self.tabs.list.len();
+        self.tabs.restoring_in_background = self.restore.keep_focus;
+        let result = resolved.map_err(str::to_owned).and_then(|session| self.reopen_opencode(item, session));
+        self.tabs.restoring_in_background = false;
+        match result {
             Ok(OpenCodeRestore::Pending) => {
                 if let Some(panes) = &item.panes {
                     self.restore_opencode_shells(panes);
@@ -2312,6 +2331,15 @@ impl AppState {
                 let label = crate::opencode_tab::label(&item.cwd);
                 self.restore.failures.push(format!("{label} ({e})"));
             }
+        }
+        if let Some(slot) = self.restore.opencode_slots.pop_front() {
+            // Move the entire group, including any recovered split shells.
+            let added = self.tabs.list.len() - before;
+            self.tabs.list[slot.min(before)..].rotate_right(added);
+            for later in &mut self.restore.opencode_slots {
+                *later += added;
+            }
+            self.see_shown();
         }
     }
 
@@ -3815,6 +3843,54 @@ mod tests {
         let saved = snapshot(&app.tabs);
         assert!(saved[0].opencode_chat.is_some());
         assert_eq!(saved[1], original[1]);
+    }
+
+    #[test]
+    fn mixed_restore_preserves_order_and_user_focus_during_opencode_lookup() {
+        use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
+        use std::sync::{Arc, Mutex, mpsc};
+        let dir = crate::testing::Scratch::created("oc-restore-order");
+        let reg = dir.join("service.json");
+        let server = FakeServer::start("private", "2.5.1");
+        server.write_registration(&reg);
+        let (entered, wait) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        server.on_next(
+            "GET",
+            "/api/session",
+            ResponseAction::Gate {
+                entered,
+                release: Arc::new(Mutex::new(gate)),
+                inner: Box::new(ResponseAction::Json { status: 200, body: json!({"data":[]}) }),
+            },
+        );
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+        let a = app.sessions[2].id.clone();
+        let b = app.sessions[3].id.clone();
+        app.restore.pending =
+            [entry(&a), Entry::opencode(dir.to_path_buf(), false), Entry { active: true, ..entry(&b) }].into();
+        app.restore.test_opencode_registration = Some(reg);
+        app.restore_with_opencode(Instant::now(), false);
+        wait.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_eq!(app.tabs.list.len(), 2);
+        assert_eq!(app.tabs.shown().unwrap().resume_id.as_ref(), Some(&b));
+        let first = app.tabs.list[0].id;
+        app.show_tab(first);
+        let selection = app.tabs.selection_gen();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while app.restore.started {
+            assert!(Instant::now() < deadline);
+            app.continue_paused_restore(Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.tabs.list.len(), 3);
+        assert_eq!(app.tabs.list[0].resume_id.as_ref(), Some(&a));
+        assert_eq!(app.tabs.list[1].opencode.as_ref(), Some(&dir.to_path_buf()));
+        assert_eq!(app.tabs.list[2].resume_id.as_ref(), Some(&b));
+        assert_eq!(app.tabs.shown_id(), first);
+        assert_eq!(app.tabs.selection_gen(), selection);
     }
 
     #[test]

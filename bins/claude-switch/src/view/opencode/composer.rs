@@ -888,7 +888,16 @@ impl Composer {
                     }
                 }
             }
+            // The cascade clears hover on exit. Keep the last selected session
+            // for Enter, including when the pointer travels to the tab strip.
+            let selected = picker.cascade.menu(0).and_then(|menu| menu.hover);
             let changed = picker.cascade.pointer(x, y, now);
+            if picker.kind == PickerKind::Sessions
+                && let Some(index) = selected
+                && picker.cascade.menu(0).is_some_and(|menu| menu.hover.is_none())
+            {
+                picker.cascade.highlight(0, index);
+            }
             return if changed { ComposerAction::Redraw } else { ComposerAction::Taken };
         }
         if self.slash.is_open() {

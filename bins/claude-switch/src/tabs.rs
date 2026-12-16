@@ -316,6 +316,9 @@ pub struct Tabs {
     /// tab), so a background opening knows not to steal focus even if the user switched away and
     /// back.
     selection_gen: u64,
+    /// Set only during synchronous insertion of a late restore result, so
+    /// opening its tabs doesn't send a spurious blur to the user's current tab.
+    pub(crate) restoring_in_background: bool,
     pub drag: Option<crate::tabcontrols::Drag>,
 }
 
@@ -367,7 +370,7 @@ impl Tabs {
 
     /// Opens a tab and shows it. Its id.
     pub fn open(&mut self, new: NewTab, term: Term) -> u64 {
-        self.open_with_focus(new, term, true)
+        self.open_with_focus(new, term, !self.restoring_in_background)
     }
 
     /// Opens a tab without switching focus to it. Its id.

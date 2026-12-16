@@ -179,6 +179,11 @@ pub trait ChatPane {
     /// without sending anything automatically.
     fn merge_saved(&mut self, _draft: Option<&str>, _unsent: &[Unsent]) {}
 
+    /// A replacement pane could replay these operations before their text is durable.
+    fn awaiting_checkpoint(&self) -> bool {
+        false
+    }
+
     /// Tags newly staged Send/TakeBack operations with the host checkpoint generation that must
     /// complete on disk before dispatch.
     fn tag_staged_ops(&mut self, _seq: u64) {}
@@ -440,8 +445,14 @@ impl AppState {
             if different_folder || different_project {
                 // Only a picker result verified against current server metadata can
                 // relocate a tab. Saved rows alone cannot establish a new location.
-                if !verified_choice || old.session.is_none() {
+                if !verified_choice {
                     return Err("This session is already open in another project.".into());
+                }
+                if pane.awaiting_checkpoint() {
+                    return Err(
+                        "This tab is saving a message. Wait for the save to finish, then select the session again."
+                            .into(),
+                    );
                 }
                 moved = Some(tab.id);
                 draft = pane.draft();
@@ -451,7 +462,9 @@ impl AppState {
                     pane.merge_saved(draft.as_deref(), &attach.unsent);
                 }
                 let id = tab.id;
-                self.show_tab(id);
+                if !self.tabs.restoring_in_background {
+                    self.show_tab(id);
+                }
                 return Ok(id);
             }
         }
@@ -470,7 +483,7 @@ impl AppState {
             Some(factory) => factory(attach, draft, wake),
             None => make_pane(attach, draft, wake, demo),
         };
-        if self.window_focused {
+        if self.window_focused && !self.tabs.restoring_in_background {
             pane.focus(Instant::now(), true);
         }
         if let Some(id) = moved {
