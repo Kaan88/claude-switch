@@ -333,13 +333,13 @@ pub enum AskKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnswerProgress {
     pub processed: u64,
-    /// Completed answer commands that succeeded or have an uncertain result.
+    /// Sequence numbers of Switch's successful HTTP replies with an answer or reason.
     /// Missing evidence always leaves the corresponding draft recoverable.
-    pub possible: std::collections::VecDeque<u64>,
+    pub succeeded: std::collections::VecDeque<u64>,
     pub in_flight: Vec<(AskKind, String, String)>,
 }
 
-/// Only Answered is evidence that OpenCode accepted an answer.
+/// How a request ended, independent of who answered it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestOutcome {
     Answered,

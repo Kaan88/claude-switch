@@ -1781,22 +1781,22 @@ fn answered_lists(sequence: u64, asks: &[Ask]) -> Arc<RequestLists> {
 
 // These fixtures represent replies handed off before the switch. A local
 // edit with no submission must survive even a complete empty list.
-fn submitted_answers(asks: &mut Asks) {
+fn lost_answers(asks: &mut Asks) {
     for (kind, id) in [(AskKind::Form, "q"), (AskKind::Permission, "p")] {
         let seq = asks.answers.processed + 1;
         asks.answers.processed = seq;
         asks.queue_version(kind, &ask_key(id));
-        asks.sync_answers(&AnswerProgress { processed: seq, possible: [seq].into(), ..Default::default() });
+        asks.sync_answers(&AnswerProgress { processed: seq, ..Default::default() });
     }
 }
 
 #[test]
-fn answered_snapshots_prune_resolved_answers_before_or_after_inheritance() {
+fn answered_snapshots_keep_lost_answers_before_or_after_inheritance() {
     for loaded_first in [false, true] {
         for snapshot in [vec![], vec![sample_form("other"), sample_permission("another", vec![])]] {
             let mut app = quiet_chat_app();
             let id = chat_with_answers(&mut app, "obsolete answer", "obsolete reason");
-            submitted_answers(app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap());
+            lost_answers(app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap());
             app.flip_opencode(id);
             app.flip_opencode(id);
             let tab = app.tabs.get_mut(id).unwrap();
@@ -1812,21 +1812,20 @@ fn answered_snapshots_prune_resolved_answers_before_or_after_inheritance() {
                 assert!(!new.review_drafts().is_empty());
                 new.update_requests(&snapshot, &answered_lists(1, &snapshot));
             }
-            assert!(!new.has_drafts());
-            assert!(new.review_drafts().is_empty());
-            assert!(!tab.opencode_work().any());
-            assert!(app.switch_restart_allowed().is_ok());
+            assert_eq!(new.review_drafts().len(), 2);
+            assert!(tab.opencode_work().answers);
+            assert!(app.switch_restart_allowed().is_err());
         }
     }
 }
 
 #[test]
-fn partial_snapshot_keeps_only_matching_answers_and_they_are_reviewable() {
+fn partial_snapshot_closes_only_resolved_cards_and_keeps_answers() {
     let mut app = quiet_chat_app();
     chat_with_answers(&mut app, "still here", "resolved");
     let pane = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap();
     let asks = pane.asks_mut().unwrap();
-    submitted_answers(asks);
+    lost_answers(asks);
     asks.suspend();
     let cards = [sample_form("q")];
     asks.update_requests(&cards, &answered_lists(1, &cards));
@@ -1842,7 +1841,7 @@ fn partial_snapshot_keeps_only_matching_answers_and_they_are_reviewable() {
         .asks_mut()
         .unwrap()
         .update_requests(&[], &answered_lists(2, &[]));
-    assert!(app.switch_restart_allowed().is_ok());
+    assert!(app.switch_restart_allowed().is_err());
 }
 
 #[test]
@@ -1881,7 +1880,7 @@ fn missing_request_list_preserves_only_its_own_kind_until_success() {
         let mut app = quiet_chat_app();
         chat_with_answers(&mut app, "my answer", "my reason");
         let old = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
-        submitted_answers(old);
+        lost_answers(old);
         let mut new = Asks::default();
         new.inherit_drafts(old);
         let mut lists = answered_lists(1, &[]);
@@ -1892,11 +1891,12 @@ fn missing_request_list_preserves_only_its_own_kind_until_success() {
             partial.permissions.clear();
         }
         new.update_requests(&[], &lists);
-        let notes = new.review_drafts();
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains(if forms_failed { "my answer" } else { "my reason" }));
+        assert_eq!(new.review_drafts().len(), 2);
+        assert_eq!(!new.drafts.is_empty(), forms_failed);
+        assert_eq!(new.reject_fields.is_empty(), forms_failed);
         new.update_requests(&[], &answered_lists(2, &[]));
-        assert!(!new.has_drafts());
+        assert!(new.drafts.is_empty() && new.reject_fields.is_empty());
+        assert_eq!(new.review_drafts().len(), 2);
     }
 }
 
@@ -1918,12 +1918,12 @@ fn unrelated_status_cannot_reapply_a_previously_empty_list() {
     let perm = sample_permission("p", vec![]);
     asks.set(std::slice::from_ref(&perm));
     asks.reject_fields.get_mut(&draft_key(&perm)).unwrap().field.set_text("entered after snapshot");
-    submitted_answers(asks);
+    lost_answers(asks);
     asks.suspend();
     asks.update_requests(&[], &root_lists(1, &[]));
-    assert!(asks.has_drafts());
+    assert!(!asks.reject_fields.is_empty());
     asks.update_requests(&[], &answered_lists(2, &[]));
-    assert!(!asks.has_drafts());
+    assert!(asks.reject_fields.is_empty() && asks.has_drafts());
 }
 
 #[test]
@@ -1952,12 +1952,12 @@ fn discard_requires_confirmation_and_only_clears_answer_drafts() {
 }
 
 #[test]
-fn settlements_clear_only_the_matching_work_and_unblock_restart() {
+fn settlements_close_only_matching_cards_and_keep_work_for_restart() {
     let mut app = quiet_chat_app();
     let id = chat_with_answers(&mut app, "typed answer", "typed reason");
     let mut lists = Arc::new(RequestLists::default());
     let asks = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
-    submitted_answers(asks);
+    lost_answers(asks);
     Arc::make_mut(&mut lists).settled.extend(
         [
             (AskKind::Form, "other".into(), "q".into()),
@@ -1971,15 +1971,18 @@ fn settlements_clear_only_the_matching_work_and_unblock_restart() {
     Arc::make_mut(&mut lists).settled.insert((AskKind::Form, "ses_1".into(), "q".into()), RequestOutcome::Answered);
     asks.update_requests(&[], &lists);
     assert!(asks.drafts.is_empty());
-    assert_eq!(asks.review_drafts(), ["Rejection reason\ntyped reason"]);
+    assert_eq!(asks.review_drafts().len(), 2);
+    assert!(!asks.reject_fields.is_empty());
     Arc::make_mut(&mut lists)
         .settled
         .insert((AskKind::Permission, "ses_1".into(), "p".into()), RequestOutcome::Answered);
     asks.update_requests(&[], &lists);
-    assert!(!app.tabs.get(id).unwrap().opencode_work().any());
-    assert!(app.switch_restart_allowed().is_ok());
+    assert!(asks.reject_fields.is_empty());
+    assert_eq!(asks.review_drafts().len(), 2);
+    assert!(app.tabs.get(id).unwrap().opencode_work().answers);
+    assert!(app.switch_restart_allowed().is_err());
     app.ask_close_tab(id);
-    assert!(app.dialog.is_none());
+    assert!(app.dialog.is_some());
 }
 
 #[test]
@@ -2018,7 +2021,7 @@ fn slow_answer(success: bool) {
         assert!(asks.is_pending());
         let request = (kind, "ses_1".to_owned(), "req".to_owned());
         let mut progress =
-            AnswerProgress { processed: 1, possible: Default::default(), in_flight: vec![request.clone()] };
+            AnswerProgress { processed: 1, succeeded: Default::default(), in_flight: vec![request.clone()] };
         asks.sync_answers(&progress);
         let late = armed + Duration::from_secs(20);
         asks.tick(late);
@@ -2034,7 +2037,7 @@ fn slow_answer(success: bool) {
         assert_eq!(asks.review_drafts(), before);
         progress.in_flight.clear();
         if success {
-            progress.possible.push_back(1);
+            progress.succeeded.push_back(1);
         }
         asks.sync_answers(&progress);
         if success {
@@ -2068,7 +2071,7 @@ fn timed_out_form_keeps_edits_when_the_original_settles() {
 }
 
 #[test]
-fn timed_out_form_clears_the_unchanged_answer() {
+fn lost_form_keeps_original_after_reply_elsewhere() {
     timeout_then_settlement(AskKind::Form, false);
 }
 
@@ -2078,7 +2081,7 @@ fn timed_out_rejection_keeps_edits_when_the_original_settles() {
 }
 
 #[test]
-fn timed_out_rejection_clears_the_unchanged_reason() {
+fn lost_rejection_keeps_reason_after_reply_elsewhere() {
     timeout_then_settlement(AskKind::Permission, false);
 }
 
@@ -2108,14 +2111,14 @@ fn timeout_then_settlement(kind: AskKind, edited: bool) {
         assert!(matches!(asks.key(&key(KeyName::Enter), armed), Some(AskEvent::Command(_))));
         // Start and timeout may coalesce into one status. No settlement yet.
         let late = armed + Duration::from_secs(31);
-        asks.sync_answers(&AnswerProgress { processed: 1, possible: [1].into(), ..Default::default() });
+        asks.sync_answers(&AnswerProgress { processed: 1, ..Default::default() });
         assert!(!asks.is_pending());
         if edited {
             assert_eq!(asks.paste(" edited ", late), Some(AskEvent::Redraw));
             // A retry rejected by the worker while it checks the first reply
             // must not replace the original submission.
             assert!(matches!(asks.key(&key(KeyName::Enter), late), Some(AskEvent::Command(_))));
-            asks.sync_answers(&AnswerProgress { processed: 2, possible: [1].into(), ..Default::default() });
+            asks.sync_answers(&AnswerProgress { processed: 2, ..Default::default() });
         }
         let lists = if by_list {
             answered_lists(1, &[])
@@ -2127,9 +2130,9 @@ fn timeout_then_settlement(kind: AskKind, edited: bool) {
         asks.update_requests(&[], &lists);
         asks.update_requests(&[], &root_lists(2, &[]));
         assert!(asks.is_empty());
-        assert_eq!(asks.has_drafts(), edited);
+        assert!(asks.has_drafts());
+        assert!(asks.retained_notice().unwrap().contains("answered elsewhere"));
         if edited {
-            assert!(asks.retained_notice().unwrap().contains("earlier version was sent"));
             assert!(asks.review_drafts()[0].ends_with("original edited "));
             let height = measure_height(asks, 640.);
             assert!(height > 0.);
@@ -2144,8 +2147,8 @@ fn timeout_then_settlement(kind: AskKind, edited: bool) {
             crate::dialogs::click(&mut app, late, crate::dialogs::DISCARD_ANSWERS, 0.);
             crate::dialogs::click(&mut app, late, crate::dialogs::OK, 0.);
         } else {
-            assert!(asks.retained_notice().is_none());
-            assert!(asks.review_drafts().is_empty());
+            assert!(asks.review_drafts()[0].ends_with("original"));
+            asks.discard_drafts();
         }
         assert!(app.switch_restart_allowed().is_ok());
     }
@@ -2188,17 +2191,16 @@ fn settlement_before_or_after_refused_retry_keeps_both_kinds_of_edits() {
                             asks.reject_fields.get_mut(&draft_key(&card)).unwrap().field.set_text(text)
                         }
                     };
-                    asks.note_edit();
                     asks.mark_pending(key.clone(), Instant::now());
                     asks.queue_version(kind, &key);
                     if seq == 1 {
-                        asks.sync_answers(&AnswerProgress { processed: 1, possible: [1].into(), ..Default::default() });
+                        asks.sync_answers(&AnswerProgress { processed: 1, ..Default::default() });
                         asks.update_requests(std::slice::from_ref(&card), &root_lists(1, std::slice::from_ref(&card)));
                     }
                 }
                 asks.sync_answers(&AnswerProgress {
                     processed: 2,
-                    possible: [1].into(),
+                    succeeded: Default::default(),
                     in_flight: vec![request.clone()],
                 });
                 let mut lists = RequestLists::default();
@@ -2210,7 +2212,7 @@ fn settlement_before_or_after_refused_retry_keeps_both_kinds_of_edits() {
                 }
                 asks.sync_answers(&AnswerProgress {
                     processed: 2,
-                    possible: if accepted { [1, 2].into() } else { [1].into() },
+                    succeeded: if accepted { [2].into() } else { Default::default() },
                     ..Default::default()
                 });
                 asks.update_requests(&[], &lists);
@@ -2231,14 +2233,14 @@ fn editing_back_to_an_earlier_answer_does_not_authorize_discard() {
     let mut app = quiet_chat_app();
     chat_with_answers(&mut app, "original", "");
     let asks = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
-    submitted_answers(asks);
+    lost_answers(asks);
     for text in ["changed", "original"] {
         asks.drafts.get_mut(&draft_key(&sample_form("q"))).unwrap().fields[1]
             .text_entry_mut()
             .unwrap()
             .field
             .set_text(text);
-        asks.on_field_edited(FieldSlot::Form(1));
+        asks.prepare_field(FieldSlot::Form(1));
     }
     asks.update_requests(&[], &root_lists(1, &[]));
     assert!(asks.review_drafts()[0].ends_with("original"));
@@ -2249,6 +2251,7 @@ fn non_acceptance_keeps_lost_answers_and_reasons_reviewable_until_discard() {
     use crate::dialogs::{self, Dialog};
     for kind in [AskKind::Form, AskKind::Permission] {
         for (outcome, word) in [
+            (RequestOutcome::Answered, "answered elsewhere"),
             (RequestOutcome::Cancelled, "cancelled"),
             (RequestOutcome::Rejected, "rejected"),
             (RequestOutcome::Expired, "expired"),
@@ -2267,7 +2270,7 @@ fn non_acceptance_keeps_lost_answers_and_reasons_reviewable_until_discard() {
                 let key = card.key().clone();
                 asks.mark_pending(key.clone(), Instant::now());
                 asks.queue_version(kind, &key);
-                asks.sync_answers(&AnswerProgress { processed: 1, possible: [1].into(), ..Default::default() });
+                asks.sync_answers(&AnswerProgress { processed: 1, ..Default::default() });
                 asks.suspend();
                 asks.update_requests(std::slice::from_ref(&card), &root_lists(1, std::slice::from_ref(&card)));
                 let mut lists = root_lists(2, &[]);
@@ -2297,6 +2300,75 @@ fn non_acceptance_keeps_lost_answers_and_reasons_reviewable_until_discard() {
                 dialogs::click(&mut app, Instant::now(), dialogs::DISCARD_ANSWERS, 0.);
                 dialogs::click(&mut app, Instant::now(), dialogs::OK, 0.);
                 assert!(app.switch_restart_allowed().is_ok());
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_reject_event_before_http_keeps_the_lost_reason() {
+    let mut asks = Asks::default();
+    let card = sample_permission("p", vec![]);
+    let key = card.key().clone();
+    asks.set(std::slice::from_ref(&card));
+    asks.front_reject_entry_mut().unwrap().field.set_text("my reason");
+    asks.send_permission(key.clone(), Decision::Reject, Some("my reason".into()), Instant::now());
+    asks.sync_answers(&AnswerProgress { processed: 1, ..Default::default() });
+    asks.update_requests(std::slice::from_ref(&card), &root_lists(1, std::slice::from_ref(&card)));
+    asks.send_permission(key.clone(), Decision::Reject, None, Instant::now());
+    let mut lists = RequestLists::default();
+    lists.settled.insert((AskKind::Permission, key.session, key.id), RequestOutcome::Answered);
+    asks.update_requests(&[], &Arc::new(lists));
+    assert_eq!(asks.review_drafts(), ["Rejection reason\nmy reason"]);
+    asks.sync_answers(&AnswerProgress { processed: 2, ..Default::default() });
+    assert_eq!(asks.review_drafts(), ["Rejection reason\nmy reason"]);
+}
+
+#[test]
+fn http_success_clears_exact_answers_and_choices_but_keeps_edits() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for event_first in [false, true] {
+            for edited in [false, true] {
+                let mut asks = Asks::default();
+                let card = if kind == AskKind::Form { sample_form("q") } else { sample_permission("p", vec![]) };
+                let key = card.key().clone();
+                asks.set(&[card]);
+                let set = |asks: &mut Asks, edited: bool| match kind {
+                    AskKind::Form => {
+                        let fields = &mut asks.front_draft_mut().unwrap().fields;
+                        let FieldDraft::One { selected, .. } = &mut fields[0] else { unreachable!() };
+                        *selected = Some(usize::from(edited));
+                        fields[1].text_entry_mut().unwrap().field.set_text("same text");
+                    }
+                    AskKind::Permission => {
+                        asks.front_reject_entry_mut().unwrap().field.set_text(if edited {
+                            "edited"
+                        } else {
+                            "original"
+                        });
+                    }
+                };
+                set(&mut asks, false);
+                asks.mark_pending(key.clone(), Instant::now());
+                asks.queue_version(kind, &key);
+                if edited {
+                    set(&mut asks, true);
+                }
+                let before = asks.review_drafts();
+                assert!(!before.is_empty());
+                let mut lists = RequestLists::default();
+                lists.settled.insert((kind, key.session, key.id), RequestOutcome::Answered);
+                let lists = Arc::new(lists);
+                if event_first {
+                    asks.update_requests(&[], &lists);
+                }
+                asks.sync_answers(&AnswerProgress { processed: 1, succeeded: [1].into(), ..Default::default() });
+                asks.update_requests(&[], &lists);
+                assert_eq!(asks.has_drafts(), edited);
+                if edited {
+                    assert_eq!(asks.review_drafts(), before);
+                    assert!(asks.retained_notice().unwrap().contains("earlier version"));
+                }
             }
         }
     }

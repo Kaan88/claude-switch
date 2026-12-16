@@ -219,7 +219,7 @@ pub struct Chat {
     scheduled_wake: Option<Instant>,
     last_status: Option<Status>,
     answer_commands: u64,
-    possible_answers: VecDeque<u64>,
+    successful_answers: VecDeque<u64>,
     acknowledged_operation: u64,
     handover_id: Option<String>,
 }
@@ -286,7 +286,7 @@ impl Chat {
             scheduled_wake: None,
             last_status: None,
             answer_commands: 0,
-            possible_answers: VecDeque::new(),
+            successful_answers: VecDeque::new(),
             acknowledged_operation: 0,
             handover_id: None,
         }
@@ -1523,14 +1523,12 @@ impl Chat {
                 }
             }
             PendingCall::Answer { seq, kind, session, id, decision, success } => {
-                // Dispatch alone proves nothing. Keep positive evidence across
-                // coalesced statuses, including timeouts and unreadable replies.
-                if success == RequestOutcome::Answered
-                    && matches!(result, Ok(_) | Err(RequestError::Lost | RequestError::Unreadable(_)))
-                {
-                    self.possible_answers.push_back(seq);
-                    if self.possible_answers.len() > 128 {
-                        self.possible_answers.pop_front();
+                // Keep HTTP receipts across coalesced statuses. Events and lists
+                // cannot identify which client (or which version) answered.
+                if success == RequestOutcome::Answered && result.is_ok() {
+                    self.successful_answers.push_back(seq);
+                    if self.successful_answers.len() > 128 {
+                        self.successful_answers.pop_front();
                     }
                 }
                 self.handle_ask_reply(now, kind, &session, &id, decision, success, result, effects);
@@ -2864,7 +2862,7 @@ impl Chat {
                 .collect(),
             answers: AnswerProgress {
                 processed: self.answer_commands,
-                possible: self.possible_answers.clone(),
+                succeeded: self.successful_answers.clone(),
                 in_flight: self
                     .pending_calls
                     .values()

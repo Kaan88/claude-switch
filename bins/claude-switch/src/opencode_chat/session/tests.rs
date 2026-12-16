@@ -3121,7 +3121,7 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
             h.advance(Duration::from_secs(20));
             h.feed(Input::Tick);
             assert_eq!(h.status.answers.processed, 1);
-            assert!(h.status.answers.possible.is_empty());
+            assert!(h.status.answers.succeeded.is_empty());
             assert_eq!(h.status.answers.in_flight, [(kind, "ses_001".into(), "req".into())]);
             let before = h.status.request_lists.clone();
             assert!(before.settled.is_empty());
@@ -3141,7 +3141,7 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
                         }
                     }));
                     assert_eq!(h.status.answers.processed, 2);
-                    assert_eq!(h.status.answers.possible, [1]);
+                    assert!(h.status.answers.succeeded.is_empty());
                 }
                 "refused" => {
                     h.reply(
@@ -3159,6 +3159,7 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
                     assert!(h.status.asks.is_empty());
                 }
             }
+            assert_eq!(h.status.answers.succeeded.contains(&1), outcome == "success");
             if outcome == "success" || failed {
                 assert!(h.status.answers.in_flight.is_empty());
             }
@@ -3221,7 +3222,7 @@ fn refused_or_unsent_retry_never_replaces_a_timed_out_answer() {
                     h.take_call(|r| matches!(r, Request::Forms { .. } | Request::Permissions { .. })).unwrap();
                 h.reply(refresh, Ok(json!({"data":[request]})));
                 let retry = submit(&mut h, "B");
-                assert_eq!(h.status.answers.possible, [1]);
+                assert!(h.status.answers.succeeded.is_empty());
                 let event = Input::Event {
                     generation: 1,
                     event: json!({"id":"settled","type":settled,"data":{"sessionID":"ses_001","requestID":"req","id":"req"}}),
@@ -3236,7 +3237,7 @@ fn refused_or_unsent_retry_never_replaces_a_timed_out_answer() {
                 }
                 assert_eq!(h.status.answers.processed, 2);
                 assert!(h.status.answers.in_flight.is_empty() && h.status.asks.is_empty());
-                assert_eq!(h.status.answers.possible, [1]);
+                assert!(h.status.answers.succeeded.is_empty());
             }
         }
     }
@@ -3275,7 +3276,7 @@ fn reconnect_after_lost_answer(kind: AskKind) -> Harness {
             h.feed(Input::Link(LinkState::Lost));
         }
     }
-    assert_eq!(h.status.answers.possible, [1]);
+    assert!(h.status.answers.succeeded.is_empty());
     h
 }
 
@@ -3314,7 +3315,7 @@ fn dismissal_other_grants_and_conflicts_are_not_successful_answers() {
             };
             assert!(h.status.asks.is_empty());
             assert_eq!(h.status.request_lists.settled[&(kind, "ses_001".into(), "req".into())], expected);
-            assert_eq!(h.status.answers.possible, [1]);
+            assert!(h.status.answers.succeeded.is_empty());
         }
     }
 }
@@ -3347,4 +3348,33 @@ fn request_lists_distinguish_explicit_answers_from_other_terminal_states() {
             assert!(h.status.asks.is_empty());
         }
     }
+}
+
+#[test]
+fn lost_form_then_another_clients_reply_is_not_our_http_success() {
+    let mut h = reconnect_after_lost_answer(AskKind::Form);
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"type":"form.replied","id":"other",
+        "data":{"id":"req","sessionID":"ses_001","answer":{"text":"B"}}}),
+    });
+    assert!(h.status.asks.is_empty());
+    assert!(h.status.answers.succeeded.is_empty());
+}
+
+#[test]
+fn lost_reason_then_empty_reject_with_event_first_has_no_reason_receipt() {
+    let mut h = reconnect_after_lost_answer(AskKind::Permission);
+    let key = h.ask_key("req");
+    h.feed(Input::Command(Command::Permission { key, decision: Decision::Reject, message: None }));
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::PermissionReply { .. })).unwrap();
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"type":"permission.replied","id":"empty",
+        "data":{"requestID":"req","sessionID":"ses_001","reply":"reject"}}),
+    });
+    assert!(h.status.asks.is_empty());
+    assert!(h.status.answers.succeeded.is_empty());
+    h.reply(ticket, Ok(Value::Null));
+    assert!(h.status.answers.succeeded.is_empty());
 }
