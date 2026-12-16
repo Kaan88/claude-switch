@@ -31,9 +31,8 @@ impl Asks {
         let dkey = draft_key(&front);
         let mut painted = PaintedLayout { area, key: Some(ask_key.clone()), ..PaintedLayout::default() };
         let total_asks = self.asks.len();
-        let enabled = !self.is_disabled_for_paint(&ask_key);
-        let status =
-            layout::status_line(self.pending.as_ref(), &ask_key, self.notice.as_ref().map(|(s, w)| (s.as_str(), *w)));
+        let enabled = !self.is_pending();
+        let status = self.status_line();
         let strong = self.focus.is_some();
         look::raised_box(p, pal, area, strong);
 

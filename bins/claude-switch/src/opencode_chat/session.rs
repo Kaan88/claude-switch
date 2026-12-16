@@ -35,8 +35,8 @@ use crate::opencode_chat::panels::{
     MagicContextRequest, PanelActions, PanelTracker, parse_cost_nanos, parse_token_breakdown,
 };
 use crate::opencode_chat::types::{
-    AskKind, Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef, REVERT_CHANGED,
-    Request, RequestError, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status, Update,
+    AnswerProgress, AskKind, Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef,
+    REVERT_CHANGED, Request, RequestError, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status, Update,
 };
 
 pub fn new_message_id() -> String {
@@ -91,6 +91,16 @@ enum PendingCall {
     Compact { id: String, raw: Option<String> },
     RevertStage { message_id: String, restore_text: Option<String> },
     RevertClear,
+}
+
+impl PendingCall {
+    fn answer(&self) -> Option<(AskKind, &str, &str)> {
+        match self {
+            Self::PermissionReply { session, id, .. } => Some((AskKind::Permission, session, id)),
+            Self::FormReply { session, id } | Self::FormCancel { session, id } => Some((AskKind::Form, session, id)),
+            _ => None,
+        }
+    }
 }
 
 struct SyncState {
@@ -210,6 +220,7 @@ pub struct Chat {
     gap_poll_at: Option<Instant>,
     scheduled_wake: Option<Instant>,
     last_status: Option<Status>,
+    answer_commands: u64,
     acknowledged_operation: u64,
     handover_id: Option<String>,
 }
@@ -275,6 +286,7 @@ impl Chat {
             gap_poll_at: None,
             scheduled_wake: None,
             last_status: None,
+            answer_commands: 0,
             acknowledged_operation: 0,
             handover_id: None,
         }
@@ -1986,11 +1998,24 @@ impl Chat {
 
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
         // Ask replies use the urgent queue and bypass ordered mutation validation.
-        // A child snapshot may arrive before the root's location is verified.
-        if (self.wrong_location || self.session_sync_pending())
-            && matches!(command, Command::Permission { .. } | Command::FormReply { .. } | Command::FormCancel { .. })
-        {
-            return;
+        let answer = match &command {
+            Command::Permission { key, .. } => Some((AskKind::Permission, key)),
+            Command::FormReply { key, .. } | Command::FormCancel { key } => Some((AskKind::Form, key)),
+            _ => None,
+        };
+        if let Some((kind, key)) = answer {
+            // Acknowledge even a command rejected before HTTP dispatch. A reconnect
+            // can change a card's revision while the old write is still outstanding.
+            self.answer_commands += 1;
+            if self.wrong_location
+                || self.session_sync_pending()
+                || self
+                    .pending_calls
+                    .values()
+                    .any(|call| call.answer() == Some((kind, key.session.as_str(), key.id.as_str())))
+            {
+                return;
+            }
         }
         let handover = matches!(command, Command::Handover { .. });
         match command {
@@ -2790,6 +2815,15 @@ impl Chat {
                     _ => None,
                 }))
                 .collect(),
+            answers: AnswerProgress {
+                processed: self.answer_commands,
+                in_flight: self
+                    .pending_calls
+                    .values()
+                    .filter_map(PendingCall::answer)
+                    .map(|(kind, session, id)| (kind, session.to_owned(), id.to_owned()))
+                    .collect(),
+            },
             request_lists: self.asks.lists.clone(),
             asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
             has_earlier: self.conversation.has_earlier(),

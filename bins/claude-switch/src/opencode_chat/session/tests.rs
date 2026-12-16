@@ -3088,7 +3088,8 @@ fn history_success_does_not_confirm_failed_or_unreadable_request_lists() {
 #[test]
 fn answer_settlement_reaches_the_pane_without_a_followup_list() {
     for kind in [AskKind::Form, AskKind::Permission] {
-        for outcome in ["replied", "rejected", "cancelled", "success", "failed"] {
+        for outcome in ["replied", "rejected", "cancelled", "success", "failed", "refused"] {
+            let failed = matches!(outcome, "failed" | "refused");
             let mut h = Harness::new(attach_session("ses_001"));
             h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
             h.reply_all_sync_empty("ses_001");
@@ -3117,6 +3118,10 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
             h.feed(Input::Command(command));
             let (ticket, _) =
                 h.take_call(|r| matches!(r, Request::FormReply { .. } | Request::PermissionReply { .. })).unwrap();
+            h.advance(Duration::from_secs(20));
+            h.feed(Input::Tick);
+            assert_eq!(h.status.answers.processed, 1);
+            assert_eq!(h.status.answers.in_flight, [(kind, "ses_001".into(), "req".into())]);
             let before = h.status.request_lists.clone();
             assert!(before.settled.is_empty());
             match outcome {
@@ -3125,6 +3130,12 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
                 }
                 "failed" => {
                     h.reply(ticket, Err(RequestError::Lost));
+                }
+                "refused" => {
+                    h.reply(
+                        ticket,
+                        Err(RequestError::Refused { status: 400, tag: "invalid".into(), message: "Try again".into() }),
+                    );
                 }
                 _ => {
                     let mut data = json!({"sessionID":"ses_001"});
@@ -3136,11 +3147,14 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
                     assert!(h.status.asks.is_empty());
                 }
             }
-            assert_eq!(h.status.asks.is_empty(), outcome != "failed");
+            if outcome == "success" || failed {
+                assert!(h.status.answers.in_flight.is_empty());
+            }
+            assert_eq!(h.status.asks.is_empty(), !failed);
             let after = &h.status.request_lists;
             assert_eq!(before.forms, after.forms);
             assert_eq!(before.permissions, after.permissions);
-            assert_eq!(after.settled.contains(&(kind, "ses_001".into(), "req".into())), outcome != "failed");
+            assert_eq!(after.settled.contains(&(kind, "ses_001".into(), "req".into())), !failed);
         }
     }
 }

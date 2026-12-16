@@ -28,8 +28,10 @@ as the fallback. There is no web view or OpenCode crate dependency.
   when the folder is unavailable. **Started with** is a hint because the terminal can change
   sessions. The terminal stays alive until chat attaches.
   Its split shells move to separate tabs. Unfinished answers and rejection reasons stay in memory
-  through a switch. **Review unfinished work…** shows them while requests load. When OpenCode
-  accepts a reply or reports that a request has settled, Switch clears that request's answer
+  through a switch. **Review unfinished work…** shows them while requests load.
+  While a reply is in flight, the card stays locked. After eight seconds it says
+  **Still sending…**. A failed or timed-out submission leaves the text available to edit.
+  When OpenCode accepts a reply or reports that a request has settled, Switch clears that request's answer
   or rejection reason. A complete question or permission list also clears drafts for requests
   missing from that list in the same session. A parent session’s list cannot
   clear subagent drafts. Failed or unreadable lists leave the corresponding work intact.

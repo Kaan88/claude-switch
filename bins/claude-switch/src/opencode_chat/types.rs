@@ -328,6 +328,14 @@ pub enum AskKind {
     Form,
 }
 
+/// Per-port progress for form and permission commands. Status updates can
+/// be coalesced, including the start and end of a fast reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnswerProgress {
+    pub processed: u64,
+    pub in_flight: Vec<(AskKind, String, String)>,
+}
+
 /// A successful request list can retire drafts only for its own session and kind.
 /// The sequence distinguishes a new empty list from an unrelated status update.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -366,6 +374,7 @@ pub struct Status {
     pub outgoing: Vec<Outgoing>,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
+    pub answers: AnswerProgress,
     pub request_lists: std::sync::Arc<RequestLists>,
     /// Older messages can be loaded ([`Command::Earlier`]).
     pub has_earlier: bool,

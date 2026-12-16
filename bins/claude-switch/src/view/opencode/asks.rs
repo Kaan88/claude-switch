@@ -53,12 +53,14 @@ use mdshared_ui::theme::Palette;
 use serde_json::Value;
 
 use crate::fieldmouse::with_gfx;
-use crate::opencode_chat::types::{Ask, AskKey, AskKind, Command, Decision, Field, FieldKind, FormAsk, RequestLists};
+use crate::opencode_chat::types::{
+    AnswerProgress, Ask, AskKey, AskKind, Command, Decision, Field, FieldKind, FormAsk, RequestLists,
+};
 
 /// How long a newly appeared or moved card ignores clicks and keys, matching Claude's cards.
 const ARM_DELAY: Duration = Duration::from_millis(500);
-/// How long buttons stay disabled after an answer before coming back if the ask never left.
-const PENDING_TIMEOUT: Duration = Duration::from_secs(8);
+/// Only changes the caption. The worker owns the lifetime of the lock.
+const SLOW_REPLY_DELAY: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AskEvent {
@@ -359,11 +361,6 @@ pub(super) fn draft_key(ask: &Ask) -> AskDraftKey {
     (ask.session().to_owned(), ask.id().to_owned())
 }
 
-pub(super) struct PendingReply {
-    pub(super) key: AskKey,
-    pub(super) until: Instant,
-}
-
 #[derive(Default)]
 pub(super) struct PaintedLayout {
     pub(super) area: Rect,
@@ -392,7 +389,8 @@ pub struct Asks {
     painted_gen: Option<u64>,
     last_area: Option<Rect>,
     armed_at: Option<Instant>,
-    pub(super) pending: Option<PendingReply>,
+    answers: AnswerProgress,
+    slow_at: Option<Instant>,
     pub(super) focus: Option<FocusTarget>,
     pub(super) hover: Option<Hit>,
     pressed: Option<(u64, AskKey, Hit)>,
@@ -486,6 +484,7 @@ impl Asks {
                 drafts: std::mem::take(&mut self.drafts),
                 reject_fields: std::mem::take(&mut self.reject_fields),
                 lists: self.lists.clone(),
+                answers: std::mem::take(&mut self.answers),
                 ..Self::default()
             };
         }
@@ -550,11 +549,8 @@ impl Asks {
             }
         }
 
-        // Clear pending lock as soon as the answered request (at that exact key/revision) leaves the list.
-        if let Some(pending) = &self.pending
-            && !self.asks.iter().any(|a| a.key() == &pending.key)
-        {
-            self.pending = None;
+        if !self.is_pending() {
+            self.slow_at = None;
         }
 
         if prev_front_key != next_front_key {
@@ -586,7 +582,10 @@ impl Asks {
     /// Called when the port rejected an ask command (queue full or shut down) so the card unlocks
     /// and tells the user instead of staying stuck in "Sending…".
     pub fn send_failed(&mut self) {
-        self.pending = None;
+        // Port rejection is synchronous. The worker never saw this command.
+        self.answers.in_flight.pop();
+        self.answers.processed -= 1;
+        self.slow_at = None;
         self.notice = Some(("Could not send reply right now — try again.".into(), true));
     }
 
@@ -638,11 +637,7 @@ impl Asks {
         let Some(front) = self.asks.first() else {
             return 0.0;
         };
-        let status = layout::status_line(
-            self.pending.as_ref(),
-            front.key(),
-            self.notice.as_ref().map(|(s, w)| (s.as_str(), *w)),
-        );
+        let status = self.status_line();
         let draft = self.drafts.get(&draft_key(front));
         let (_, capped) = layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
         capped
@@ -672,12 +667,9 @@ impl Asks {
         self.draw_inner(p, area, pal, uncovered);
     }
 
-    /// Next wake-up needed for safe-input arming, pending-reply timeout, or text-field edge scroll / menu.
+    /// Next wake-up needed for safe-input arming, slow-reply caption, or text-field edge scroll / menu.
     pub fn deadline(&self) -> Option<Instant> {
-        let mut earliest = self.armed_at;
-        if let Some(p) = &self.pending {
-            earliest = min_instant(earliest, Some(p.until));
-        }
+        let mut earliest = min_instant(self.armed_at, self.slow_at);
         if let Some(entry) = self.front_reject_entry() {
             earliest = min_instant(earliest, entry.input.deadline());
         }
@@ -691,7 +683,7 @@ impl Asks {
         earliest
     }
 
-    /// Advances timers due at `now` (cooldown, pending reply recovery, and field edge-scroll).
+    /// Advances timers due at `now` (cooldown, slow-reply caption, and field edge-scroll).
     pub fn tick(&mut self, now: Instant) -> Option<AskEvent> {
         let mut changed = self.expire_timers(now);
         for slot in self.front_field_slots() {
@@ -812,7 +804,7 @@ impl Asks {
         let hit = self.hit_at(x, y);
 
         // While waiting for a reply, only the read-only resource expand toggle remains active.
-        if self.is_pending(now) {
+        if self.is_pending() {
             self.pressed = (button == Button::Left && hit == Some(Hit::ToggleExpand)).then_some((
                 self.card_gen,
                 painted_key,
@@ -871,7 +863,7 @@ impl Asks {
         {
             return Some(AskEvent::Redraw);
         }
-        if self.is_pending(now) && target != Hit::ToggleExpand {
+        if self.is_pending() && target != Hit::ToggleExpand {
             return Some(AskEvent::Redraw);
         }
         if self.hit_at(x, y) != Some(target) {
@@ -956,7 +948,7 @@ impl Asks {
         let painted_key = self.painted.key.clone()?;
 
         // Pending reply: disable all action keys.
-        if self.is_pending(now) {
+        if self.is_pending() {
             return None;
         }
 
@@ -1109,7 +1101,7 @@ impl Asks {
         if self.painted_gen != Some(self.card_gen)
             || self.painted.key.as_ref() != self.front_key()
             || self.is_cooling(now)
-            || self.is_pending(now)
+            || self.is_pending()
         {
             return None;
         }
@@ -1141,7 +1133,7 @@ impl Asks {
         if self.asks.is_empty() {
             return None;
         }
-        if self.open_menu_field().is_some() {
+        if self.is_pending() || self.open_menu_field().is_some() {
             return self.clear_all_preedits().then_some(AskEvent::Redraw);
         }
         let Some(slot) = self.focused_field_slot() else {
@@ -1235,13 +1227,33 @@ impl Asks {
         self.armed_at.is_some_and(|at| now < at)
     }
 
-    fn is_pending(&self, now: Instant) -> bool {
-        let Some(key) = self.front_key() else { return false };
-        self.pending.as_ref().is_some_and(|p| &p.key == key && now < p.until)
+    pub(super) fn sync_answers(&mut self, progress: &AnswerProgress) {
+        // A status queued before our latest click cannot unlock it. Once
+        // caught up, the worker's outstanding HTTP requests are authoritative.
+        if progress.processed >= self.answers.processed {
+            self.answers.clone_from(progress);
+            if !self.is_pending() {
+                self.slow_at = None;
+            }
+        }
     }
 
-    pub(super) fn is_disabled_for_paint(&self, ask_key: &AskKey) -> bool {
-        self.pending.as_ref().is_some_and(|p| &p.key == ask_key)
+    fn is_pending(&self) -> bool {
+        let Some(front) = self.asks.first() else { return false };
+        self.answers.in_flight.iter().any(|(kind, session, id)| {
+            session == front.session()
+                && id == front.id()
+                && matches!((kind, front), (AskKind::Permission, Ask::Permission(_)) | (AskKind::Form, Ask::Form(_)))
+        })
+    }
+
+    fn status_line(&self) -> Option<(String, bool)> {
+        if self.is_pending() {
+            let text = if self.slow_at.is_some() { "Sending…" } else { "Still sending…" };
+            Some((text.into(), false))
+        } else {
+            self.notice.clone()
+        }
     }
 
     fn expire_timers(&mut self, now: Instant) -> bool {
@@ -1253,9 +1265,8 @@ impl Asks {
             }
             changed = true;
         }
-        if self.pending.as_ref().is_some_and(|p| now >= p.until) {
-            self.pending = None;
-            self.notice = Some(("No confirmation yet — you can try again.".into(), false));
+        if self.slow_at.is_some_and(|at| now >= at) {
+            self.slow_at = None;
             changed = true;
         }
         changed
@@ -1668,7 +1679,14 @@ impl Asks {
         self.clear_all_preedits();
         self.pressed = None;
         self.notice = None;
-        self.pending = Some(PendingReply { key, until: now + PENDING_TIMEOUT });
+        let kind = match self.asks.first() {
+            Some(Ask::Form(_)) => AskKind::Form,
+            Some(Ask::Permission(_)) => AskKind::Permission,
+            None => unreachable!("only a visible card submits an answer"),
+        };
+        self.answers.processed += 1;
+        self.answers.in_flight.push((kind, key.session, key.id));
+        self.slow_at = Some(now + SLOW_REPLY_DELAY);
     }
 
     fn submit_form(&mut self, form: &FormAsk, key: AskKey, now: Instant) -> Option<AskEvent> {
