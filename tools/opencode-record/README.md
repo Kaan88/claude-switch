@@ -39,6 +39,19 @@ To run only the project session listing and reopen scenario, add
 lists it from a blank chat, and checks that attaching the returned ID in another chat loads the
 saved transcript while the blank chat remains empty.
 
+To load a real Magic Context plugin in the private main server and check the sidebar and detail
+RPC responses through Switch, pass the plugin identifier from the owner config (the harness installs
+it only under its isolated OpenCode config and storage roots):
+
+```powershell
+py tools/opencode-record/live.py --binary "C:\path\to\opencode.exe" `
+  --magic-context-plugin "@cortexkit/opencode-magic-context@latest" `
+  --filter opencode_chat::live_tests::live_20
+```
+
+The plugin's `MAGIC_CONTEXT_STORAGE_DIR`, XDG config/data/cache roots, project, and OpenCode DB
+are all inside that private server's temporary root. The test never reads the owner's plugin data.
+
 ## Isolation guarantees
 
 - Only runs `<binary> serve --hostname 127.0.0.1 --port 0` (never `--service` or any other
@@ -55,3 +68,5 @@ saved transcript while the blank chat remains empty.
   `GET /api/info` returns the spawned child PID and paths inside the temporary root, and
   `OPENCODE_DB` exists inside the temporary root; aborts and stops the child if any check fails.
 - Stops only the child processes it launched.
+- The optional Magic Context plugin run installs into the isolated config and pins all plugin data
+  to an isolated temporary storage directory.

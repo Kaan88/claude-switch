@@ -1616,3 +1616,51 @@ fn live_19_sessions_all_folders_and_verified_open() {
         assert_eq!(super::link::verify_listed(config.clone(), dir, target.clone(), budget).unwrap(), target);
     }
 }
+
+/// Load the configured Magic Context plugin in a private OpenCode server and verify its real RPC
+/// sidebar and detail responses reach Switch. The runner gives the plugin a temp-only storage dir.
+#[test]
+#[ignore = "live test: run with --magic-context-plugin through tools/opencode-record/live.py"]
+fn live_20_magic_context_plugin_sidebar_and_detail_reach_switch() {
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let storage = require_temp_path("OPENCODE_LIVE_MAGIC_STORAGE");
+    let mut config = live_hub_config(reg);
+    config.magic_context = super::magic_context::Storage::Dir(storage);
+    let hub = Hub::with_config(config);
+    let mut win = WindowChat::open(&hub, Attach { folder, ..Attach::default() });
+    win.wait_ready();
+    win.send_text("[SCENARIO:plain] Verify the private Magic Context plugin.");
+    win.wait_until(TIMEOUT, "first plugin-backed session turn", |w| {
+        w.status.run == RunState::Idle && w.status.session.is_some() && !w.assistant_texts().is_empty()
+    });
+
+    win.send(Command::RefreshMagicContext);
+    win.wait_until(TIMEOUT, "real Magic Context sidebar snapshot", |w| {
+        matches!(
+            &w.status.panels.magic_sidebar,
+            super::panels::MagicContextSidebarState::Ready(_)
+        )
+    });
+    let sidebar = match &win.status.panels.magic_sidebar {
+        super::panels::MagicContextSidebarState::Ready(snapshot) => snapshot,
+        other => panic!("expected live plugin sidebar data, got {other:?}"),
+    };
+    assert!(sidebar.context_limit > 0 || sidebar.input_tokens > 0, "empty plugin sidebar: {sidebar:?}");
+
+    win.send(Command::OpenMagicContextDetail);
+    win.wait_until(TIMEOUT, "real Magic Context status detail", |w| {
+        matches!(
+            &w.status.panels.magic_detail,
+            super::panels::MagicContextDetailState::Ready(_)
+        )
+    });
+    match &win.status.panels.magic_detail {
+        super::panels::MagicContextDetailState::Ready(detail) => {
+            let version = detail.plugin_version.as_deref().expect("plugin version from live detail RPC");
+            assert!(!version.is_empty());
+            eprintln!("[live] Magic Context plugin version: {version}");
+        }
+        other => panic!("expected live plugin detail data, got {other:?}"),
+    }
+}

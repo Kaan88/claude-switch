@@ -174,6 +174,11 @@ def main(argv: list[str] | None = None) -> int:
         default="opencode_chat::live_tests",
         help="Cargo test filter (default: opencode_chat::live_tests)",
     )
+    parser.add_argument(
+        "--magic-context-plugin",
+        type=str,
+        help="Load this plugin only in the isolated main server and expose its isolated storage to live_20",
+    )
     args = parser.parse_args(argv)
 
     binary = args.binary.resolve()
@@ -185,7 +190,9 @@ def main(argv: list[str] | None = None) -> int:
     stub.start()
     print(f"[live] stub listening on {stub.base_url}", flush=True)
 
-    main_root = IsolatedRoot.create(stub.base_url, live=True)
+    main_root = IsolatedRoot.create(
+        stub.base_url, live=True, magic_context_plugin=args.magic_context_plugin
+    )
     main_srv = IsolatedServer(binary=binary, isolated=main_root)
     alt_root: IsolatedRoot | None = None
     alt_srv: IsolatedServer | None = None
@@ -240,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
         env["OPENCODE_LIVE_CRASH_SERVICE_JSON"] = str(crash_reg)
         env["OPENCODE_LIVE_CRASH_WORKSPACE"] = str(crash_root.workspace)
         env["OPENCODE_LIVE_CONTROL_URL"] = ctrl.url
+        if args.magic_context_plugin:
+            env["OPENCODE_LIVE_MAGIC_STORAGE"] = str(main_root.magic_storage)
 
         cmd = [
             "cargo",

@@ -91,9 +91,12 @@ class IsolatedRoot:
     db_path: Path
     workspace: Path
     password: str
+    magic_storage: Path
 
     @classmethod
-    def create(cls, stub_base_url: str, *, live: bool = False) -> "IsolatedRoot":
+    def create(
+        cls, stub_base_url: str, *, live: bool = False, magic_context_plugin: str | None = None
+    ) -> "IsolatedRoot":
         # OpenCode adds two 40-character hashes under its snapshot directory.
         # Git for Windows rejects a long GIT_DIR even with core.longpaths enabled.
         # Keep live roots short while preserving the recorder's sanitization prefix.
@@ -109,6 +112,7 @@ class IsolatedRoot:
         localappdata = root / "localappdata"
         tmp_dir = root / "tmp"
         workspace = root / "workspace"
+        magic_storage = root / "magic-context"
         for d in (
             xdg_state,
             xdg_data,
@@ -120,6 +124,7 @@ class IsolatedRoot:
             localappdata,
             tmp_dir,
             workspace,
+            magic_storage,
         ):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -171,6 +176,8 @@ class IsolatedRoot:
                 }
             },
         }
+        if magic_context_plugin:
+            config_obj["plugins"] = [magic_context_plugin]
         (config_dir / "opencode.json").write_text(json.dumps(config_obj, indent=2), encoding="utf-8")
 
         # Seed deterministic fixture files inside workspace.
@@ -222,6 +229,7 @@ class IsolatedRoot:
             db_path=db_path,
             workspace=workspace,
             password=password,
+            magic_storage=magic_storage,
         )
 
     def reset_workspace_files(self) -> None:
@@ -252,6 +260,7 @@ class IsolatedRoot:
                 "XDG_CONFIG_HOME": str(self.xdg_config),
                 "XDG_CACHE_HOME": str(self.xdg_cache),
                 "OPENCODE_CONFIG_DIR": str(self.config_dir),
+                "MAGIC_CONTEXT_STORAGE_DIR": str(self.magic_storage),
                 "OPENCODE_DB": str(self.db_path),
                 "OPENCODE_PASSWORD": self.password,
                 "OPENCODE_DISABLE_AUTOUPDATE": "1",
