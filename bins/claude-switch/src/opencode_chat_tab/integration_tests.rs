@@ -390,6 +390,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     let shift = Mods { shift: true, ..Mods::default() };
     pane.key(Some(&KeyName::Tab), shift, None, false, armed2);
     pane.text("Run only unit tests", armed2);
+    assert!(pane.answers().unwrap().has_drafts());
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2);
     assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| {
@@ -403,6 +404,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "data": {"sessionID": session_id, "requestID": "per_reject", "reply": "reject"}
     }));
     drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
+    assert!(!pane.answers().unwrap().has_drafts());
 
     // 6. Question answered (FormReply).
     server.push_event(&json!({
@@ -429,6 +431,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed3);
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed3);
     pane.text("unit-suite", armed3);
+    assert!(pane.answers().unwrap().has_drafts());
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed3);
     assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| {
@@ -441,6 +444,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "data": {"sessionID": session_id, "id": "frm_1"}
     }));
     drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
+    assert!(!pane.answers().unwrap().has_drafts());
 
     // 7. Connection lost and back in mid-answer: conversation + draft stay, reconnect recovers full text.
     server.push_event(&json!({

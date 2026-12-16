@@ -1914,3 +1914,28 @@ fn discard_requires_confirmation_and_only_clears_answer_drafts() {
         assert!(app.switch_restart_allowed().is_ok());
     }
 }
+
+#[test]
+fn settlements_clear_only_the_matching_work_and_unblock_restart() {
+    let mut app = quiet_chat_app();
+    let id = chat_with_answers(&mut app, "typed answer", "typed reason");
+    let mut lists = Arc::new(RequestLists::default());
+    let asks = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+    Arc::make_mut(&mut lists).settled.extend([
+        (AskKind::Form, "other".into(), "q".into()),
+        (AskKind::Form, "ses_1".into(), "p".into()),
+        (AskKind::Permission, "ses_1".into(), "q".into()),
+    ]);
+    asks.update_requests(&[], &lists);
+    assert_eq!(asks.review_drafts().len(), 2);
+    Arc::make_mut(&mut lists).settled.insert((AskKind::Form, "ses_1".into(), "q".into()));
+    asks.update_requests(&[], &lists);
+    assert!(asks.drafts.is_empty());
+    assert_eq!(asks.review_drafts(), ["Rejection reason\ntyped reason"]);
+    Arc::make_mut(&mut lists).settled.insert((AskKind::Permission, "ses_1".into(), "p".into()));
+    asks.update_requests(&[], &lists);
+    assert!(!app.tabs.get(id).unwrap().opencode_work().any());
+    assert!(app.switch_restart_allowed().is_ok());
+    app.ask_close_tab(id);
+    assert!(app.dialog.is_none());
+}

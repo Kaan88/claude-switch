@@ -656,3 +656,35 @@ fn enter_verifies_the_refreshed_location_of_the_selected_session() {
     assert_eq!(attached.folder, new);
     assert_eq!(attached.project.as_deref(), Some("other"));
 }
+
+#[test]
+fn sessions_and_palette_skip_the_terminal_behind_a_blank_chat() {
+    for palette in [false, true] {
+        let mut st = demo();
+        seed(&mut st);
+        st.open_history(Choice::new(&st.oc_history.rows[0]));
+        let original = st.tabs.active.unwrap();
+        st.flip_opencode(original);
+        dialogs::click(&mut st, Instant::now(), dialogs::OK, 0.);
+        st.flip_opencode(original);
+        let picker = st.tabs.shown_mut().unwrap();
+        picker.opencode_chat.as_mut().unwrap().session_chosen();
+        assert_eq!(picker.opencode_companion.as_deref(), Some("ses_a"));
+        assert!(picker.opencode_chat_session().is_none());
+        st.show_sessions();
+        if palette {
+            st.open_palette();
+            let p = st.palette.as_mut().unwrap();
+            p.set_query("Review the map tile cache");
+            let choice = p.selected_id().unwrap();
+            st.palette = None;
+            st.command(Instant::now(), choice, None);
+        } else {
+            st.open_history(Choice::new(&st.oc_history.rows[0]));
+        }
+        let shown = st.tabs.shown().unwrap();
+        assert_ne!(shown.id, original);
+        assert_eq!(shown.opencode_chat_session().as_deref(), Some("ses_a"));
+        assert!(st.tabs.get(original).unwrap().opencode_chat_session().is_none());
+    }
+}

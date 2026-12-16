@@ -24,8 +24,7 @@ use self::actions::{
     parse_commands, parse_revert, session_revert,
 };
 use self::asks::{
-    AskKind, AsksState, MAX_CATALOG_RETRIES, StartAnswerError, catalog_retry_delay, parse_agents, parse_model_ref,
-    parse_models,
+    AsksState, MAX_CATALOG_RETRIES, StartAnswerError, catalog_retry_delay, parse_agents, parse_model_ref, parse_models,
 };
 use self::reducer::Conversation;
 use self::send::{
@@ -36,8 +35,8 @@ use crate::opencode_chat::panels::{
     MagicContextRequest, PanelActions, PanelTracker, parse_cost_nanos, parse_token_breakdown,
 };
 use crate::opencode_chat::types::{
-    Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef, REVERT_CHANGED, Request,
-    RequestError, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status, Update,
+    AskKind, Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef, REVERT_CHANGED,
+    Request, RequestError, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status, Update,
 };
 
 pub fn new_message_id() -> String {
@@ -1004,7 +1003,7 @@ impl Chat {
             "permission.asked" => {
                 self.asks.upsert_permission_value(self.session.as_deref(), data);
             }
-            "permission.replied" => {
+            "permission.replied" | "permission.rejected" | "permission.cancelled" => {
                 let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
                 let req_id = data.get("requestID").or_else(|| data.get("id")).and_then(Value::as_str).unwrap_or("");
                 if !sid.is_empty() && !req_id.is_empty() && self.asks.is_owned_session(self.session.as_deref(), sid) {
@@ -1015,7 +1014,7 @@ impl Chat {
                 let form = data.get("form").unwrap_or(data);
                 self.asks.upsert_form_value(self.session.as_deref(), form);
             }
-            "form.replied" | "form.cancelled" => {
+            "form.replied" | "form.rejected" | "form.cancelled" => {
                 let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
                 let form_id = data.get("id").and_then(Value::as_str).unwrap_or("");
                 if !sid.is_empty() && !form_id.is_empty() && self.asks.is_owned_session(self.session.as_deref(), sid) {

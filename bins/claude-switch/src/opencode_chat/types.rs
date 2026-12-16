@@ -322,10 +322,18 @@ pub struct SessionList {
     pub rows: Result<std::sync::Arc<[SessionSummary]>, &'static str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AskKind {
+    Permission,
+    Form,
+}
+
 /// A successful request list can retire drafts only for its own session and kind.
 /// The sequence distinguishes a new empty list from an unrelated status update.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RequestLists {
+    /// Recent explicit settlements, even when no subsequent list arrives.
+    pub settled: std::collections::HashSet<(AskKind, String, String)>,
     pub forms: std::collections::HashMap<String, RequestList>,
     pub permissions: std::collections::HashMap<String, RequestList>,
 }

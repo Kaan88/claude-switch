@@ -768,8 +768,9 @@ fn property_answer_before_and_after_event() {
         });
         if reply_first {
             h.reply(ticket, Ok(Value::Null));
-            // Still waits for event (or confirm timer) before vanishing.
-            assert_eq!(h.status.asks.len(), 1);
+            // The worker still awaits confirmation, but the card is no longer editable.
+            assert!(h.status.asks.is_empty());
+            assert!(h.chat.asks.next_deadline().is_some());
             h.feed(Input::Event { generation: 1, event: replied_ev });
         } else {
             h.feed(Input::Event { generation: 1, event: replied_ev });
@@ -1254,7 +1255,7 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
     h.feed(Input::Command(Command::Permission { key: child_key2, decision: Decision::Once, message: None }));
     let (rt3, _) = h.take_call(|r| matches!(r, Request::PermissionReply { id, .. } if id == "per_child")).unwrap();
     h.reply(rt3, Ok(Value::Null));
-    assert!(h.status.asks.iter().any(|a| a.id() == "per_child"), "waits for event or poll");
+    assert!(h.status.asks.is_empty(), "accepted answer disappears before the poll");
     h.advance(Duration::from_secs(3));
     h.feed(Input::Tick);
     let (poll_t, _) =
@@ -3080,6 +3081,66 @@ fn history_success_does_not_confirm_failed_or_unreadable_request_lists() {
             let lists = &h.status.request_lists;
             assert_eq!(lists.forms.contains_key("ses_001"), !forms_failed);
             assert_eq!(lists.permissions.contains_key("ses_001"), forms_failed);
+        }
+    }
+}
+
+#[test]
+fn answer_settlement_reaches_the_pane_without_a_followup_list() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for outcome in ["replied", "rejected", "cancelled", "success", "failed"] {
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+            h.reply_all_sync_empty("ses_001");
+            let (prefix, created) = match kind {
+                AskKind::Form => (
+                    "form",
+                    json!({"type":"form.created","data":{"form":{"id":"req","sessionID":"ses_001","title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}}}),
+                ),
+                AskKind::Permission => (
+                    "permission",
+                    json!({"type":"permission.asked","data":{"id":"req","sessionID":"ses_001","action":"shell","resources":["ls"],"save":[]}}),
+                ),
+            };
+            let mut event = created;
+            event["id"] = json!("evt_create");
+            h.feed(Input::Event { generation: 1, event });
+            let key = h.ask_key("req");
+            let command = match kind {
+                AskKind::Form => {
+                    Command::FormReply { key, answer: [("confirm".into(), json!(true))].into_iter().collect() }
+                }
+                AskKind::Permission => {
+                    Command::Permission { key, decision: Decision::Reject, message: Some("reason".into()) }
+                }
+            };
+            h.feed(Input::Command(command));
+            let (ticket, _) =
+                h.take_call(|r| matches!(r, Request::FormReply { .. } | Request::PermissionReply { .. })).unwrap();
+            let before = h.status.request_lists.clone();
+            assert!(before.settled.is_empty());
+            match outcome {
+                "success" => {
+                    h.reply(ticket, Ok(Value::Null));
+                }
+                "failed" => {
+                    h.reply(ticket, Err(RequestError::Lost));
+                }
+                _ => {
+                    let mut data = json!({"sessionID":"ses_001"});
+                    data[if kind == AskKind::Form { "id" } else { "requestID" }] = json!("req");
+                    h.feed(Input::Event {
+                        generation: 1,
+                        event: json!({"id":"evt_done","type":format!("{prefix}.{outcome}"),"data":data}),
+                    });
+                    assert!(h.status.asks.is_empty());
+                }
+            }
+            assert_eq!(h.status.asks.is_empty(), outcome != "failed");
+            let after = &h.status.request_lists;
+            assert_eq!(before.forms, after.forms);
+            assert_eq!(before.permissions, after.permissions);
+            assert_eq!(after.settled.contains(&(kind, "ses_001".into(), "req".into())), outcome != "failed");
         }
     }
 }

@@ -584,11 +584,11 @@ impl crate::tabs::Tab {
 
     /// An earlier verified row keeps its place while it waits for confirmation.
     fn reserves_session(&self, sid: &str, other: &Self) -> bool {
-        if self.opencode_batch != other.opencode_batch {
+        if self.is_opencode_chat() || self.opencode_batch != other.opencode_batch {
             return false;
         }
         match self.opencode_lookup {
-            None => self.opencode_companion.as_deref() == Some(sid),
+            None => self.visible_opencode_terminal_session() == Some(sid),
             Some(TerminalLookup::Confirm) if self.id < other.id => {
                 self.pending_opencode.as_ref().and_then(|p| p.candidate.as_ref()).is_some_and(|c| c.id == sid)
             }
@@ -4466,6 +4466,18 @@ mod tests {
         expire_held_lookup(&mut app);
         assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Retry)));
         assert_eq!(server.requests().iter().filter(|r| r.path == "/api/session/ses_known").count(), 2);
+    }
+
+    #[test]
+    fn restore_does_not_reserve_a_hidden_terminal_session() {
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        let first = app
+            .open_opencode_tab(std::path::Path::new("atlas"), crate::opencode_tab::Start::Session("ses_a".into()))
+            .unwrap();
+        let other = app.open_opencode_tab(std::path::Path::new("atlas"), crate::opencode_tab::Start::Fresh).unwrap();
+        assert!(app.tabs.get(first).unwrap().reserves_session("ses_a", app.tabs.get(other).unwrap()));
+        app.flip_opencode(first);
+        assert!(!app.tabs.get(first).unwrap().reserves_session("ses_a", app.tabs.get(other).unwrap()));
     }
 
     #[test]

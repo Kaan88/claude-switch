@@ -308,7 +308,7 @@ impl AppState {
             .list
             .iter()
             .find(|t| {
-                t.opencode_companion.as_deref() == Some(id)
+                t.visible_opencode_terminal_session() == Some(id)
                     && t.opencode
                         .as_deref()
                         .is_some_and(|dir| crate::opencode_chat::session::listing::same_folder(dir, folder))

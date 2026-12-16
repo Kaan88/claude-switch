@@ -28,9 +28,10 @@ as the fallback. There is no web view or OpenCode crate dependency.
   when the folder is unavailable. **Started with** is a hint because the terminal can change
   sessions. The terminal stays alive until chat attaches.
   Its split shells move to separate tabs. Unfinished answers and rejection reasons stay in memory
-  through a switch. **Review unfinished work…** shows them while requests load. Switch removes
-  an answer only when a complete question list for its own session no longer includes the request.
-  A rejection reason follows the permission list for that session. A parent session’s list cannot
+  through a switch. **Review unfinished work…** shows them while requests load. When OpenCode
+  accepts a reply or reports that a request has settled, Switch clears that request's answer
+  or rejection reason. A complete question or permission list also clears drafts for requests
+  missing from that list in the same session. A parent session’s list cannot
   clear subagent drafts. Failed or unreadable lists leave the corresponding work intact.
   If a list remains unavailable, choose **Discard answers…** in the review and confirm.
   This clears only the answers and rejection reasons shown. It leaves the message draft and
@@ -132,6 +133,8 @@ Ctrl+K to see them. Both clicks in Sessions must hit the same target. A selected
 follows its session ID across refreshes. Enter verifies the folder and project displayed
 when you press it. Switch reuses an open tab when possible. A terminal’s launch ID and
 folder are the only available hint if someone changed sessions inside the terminal.
+While a picker or chat is in front of a terminal, Switch ignores the hidden terminal’s launch
+ID when looking for an open session.
 For a new tab, **Use Switch's own chat for new
 OpenCode tabs** chooses native chat or `opencode --session`. The first terminal launch
 asks for confirmation. Switch verifies the ID, directory, project and root status before

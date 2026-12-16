@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::opencode_chat::types::{
-    AgentInfo, Ask, AskKey, Choice, Decision, Field, FieldKind, FormAsk, ModelInfo, ModelRef, PermissionAsk,
+    AgentInfo, Ask, AskKey, AskKind, Choice, Decision, Field, FieldKind, FormAsk, ModelInfo, ModelRef, PermissionAsk,
     RequestList, RequestLists,
 };
 
@@ -22,12 +22,6 @@ const MAX_FIELDS: usize = 64;
 const MAX_OPTIONS: usize = 128;
 pub(super) const MAX_CATALOG_RETRIES: u8 = 5;
 pub(super) const ASK_CONFIRM_DELAY: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum AskKind {
-    Permission,
-    Form,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StartAnswerError {
@@ -53,6 +47,12 @@ struct PendingAsk {
     confirm_at: Option<Instant>,
 }
 
+impl PendingAsk {
+    fn settled_in(&self, lists: &RequestLists) -> bool {
+        lists.settled.contains(&(self.kind, self.key.session.clone(), self.key.id.clone()))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AsksState {
     /// Confirmed descendant sessions: `child_session_id -> display_label`.
@@ -61,7 +61,6 @@ pub(super) struct AsksState {
     entries: Vec<PendingAsk>,
     /// Bounded recent settled `(kind, session, id)` so late child snapshots cannot resurrect
     /// an ask already settled by an event in this generation.
-    settled: HashSet<(AskKind, String, String)>,
     settled_order: VecDeque<(AskKind, String, String)>,
     next_revision: u64,
     refresh_seq: u64,
@@ -84,8 +83,8 @@ impl AsksState {
     /// timers, marks any previously in-flight answers as needing fresh confirmation, and bumps
     /// every pending ask's revision so stale UI clicks from the previous connection cannot fire.
     pub(super) fn on_connected(&mut self) {
+        self.entries.retain(|entry| !entry.settled_in(&self.lists));
         self.lists = Arc::default();
-        self.settled.clear();
         self.settled_order.clear();
         let seq = self.refresh_seq;
         for idx in 0..self.entries.len() {
@@ -210,7 +209,7 @@ impl AsksState {
     pub(super) fn upsert_permission_value(&mut self, root: Option<&str>, value: &Value) -> bool {
         let Some(perm) = parse_permission(root, self, value) else { return false };
         let key = (AskKind::Permission, perm.key.session.clone(), perm.key.id.clone());
-        if self.settled.contains(&key) {
+        if self.lists.settled.contains(&key) {
             return false;
         }
         let session = perm.key.session.clone();
@@ -227,7 +226,7 @@ impl AsksState {
         }
         let Some(form) = parse_form(root, self, value) else { return false };
         let key = (AskKind::Form, form.key.session.clone(), form.key.id.clone());
-        if self.settled.contains(&key) {
+        if self.lists.settled.contains(&key) {
             return false;
         }
         let session = form.key.session.clone();
@@ -331,7 +330,7 @@ impl AsksState {
                     continue;
                 }
                 let key = (AskKind::Permission, perm.key.session.clone(), perm.key.id.clone());
-                if self.settled.contains(&key) {
+                if self.lists.settled.contains(&key) {
                     continue;
                 }
                 let sid = perm.key.session.clone();
@@ -362,7 +361,7 @@ impl AsksState {
                     continue;
                 }
                 let key = (AskKind::Form, form.key.session.clone(), form.key.id.clone());
-                if self.settled.contains(&key) {
+                if self.lists.settled.contains(&key) {
                     continue;
                 }
                 let sid = form.key.session.clone();
@@ -375,16 +374,21 @@ impl AsksState {
             .retain(|e| !(e.kind == AskKind::Form && e.key.session == session && !live_ids.contains(&e.key.id)));
     }
 
-    pub(super) fn mark_settled(&mut self, kind: AskKind, session: &str, id: &str) -> bool {
+    fn remember_settlement(&mut self, kind: AskKind, session: &str, id: &str) {
         let key = (kind, session.to_owned(), id.to_owned());
-        if self.settled.insert(key.clone()) {
+        let settled = &mut Arc::make_mut(&mut self.lists).settled;
+        if settled.insert(key.clone()) {
             self.settled_order.push_back(key);
             if self.settled_order.len() > MAX_SETTLED_REMEMBERED
                 && let Some(old) = self.settled_order.pop_front()
             {
-                self.settled.remove(&old);
+                settled.remove(&old);
             }
         }
+    }
+
+    pub(super) fn mark_settled(&mut self, kind: AskKind, session: &str, id: &str) -> bool {
+        self.remember_settlement(kind, session, id);
         let before = self.entries.len();
         self.entries.retain(|e| !(e.kind == kind && e.key.session == session && e.key.id == id));
         self.entries.len() != before
@@ -422,6 +426,9 @@ impl AsksState {
     /// Called when an answer HTTP request returned 204/200: if the ask is still present (the
     /// settlement event hasn't arrived yet), schedule a confirmation poll at `now + ASK_CONFIRM_DELAY`.
     pub(super) fn answer_accepted(&mut self, kind: AskKind, session: &str, id: &str, now: Instant) -> Option<Instant> {
+        // Retire the draft and hide the card immediately. The worker still
+        // tracks it until its event or confirmation poll as before.
+        self.remember_settlement(kind, session, id);
         let entry = self.entries.iter_mut().find(|e| e.kind == kind && e.key.session == session && e.key.id == id)?;
         let at = now + ASK_CONFIRM_DELAY;
         entry.confirm_at = Some(at);
@@ -473,7 +480,7 @@ impl AsksState {
     }
 
     pub(super) fn snapshot(&self) -> Vec<Ask> {
-        self.entries.iter().map(|e| e.ask.clone()).collect()
+        self.entries.iter().filter(|e| !e.settled_in(&self.lists)).map(|e| e.ask.clone()).collect()
     }
 }
 

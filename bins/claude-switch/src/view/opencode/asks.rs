@@ -53,7 +53,7 @@ use mdshared_ui::theme::Palette;
 use serde_json::Value;
 
 use crate::fieldmouse::with_gfx;
-use crate::opencode_chat::types::{Ask, AskKey, Command, Decision, Field, FieldKind, FormAsk, RequestLists};
+use crate::opencode_chat::types::{Ask, AskKey, AskKind, Command, Decision, Field, FieldKind, FormAsk, RequestLists};
 
 /// How long a newly appeared or moved card ignores clicks and keys, matching Claude's cards.
 const ARM_DELAY: Duration = Duration::from_millis(500);
@@ -491,10 +491,21 @@ impl Asks {
         }
     }
 
-    /// A history load, an event or another session's list is not evidence
-    /// that a request disappeared. Apply each successful list just once.
+    /// Only an explicit settlement or a complete list for the same kind
+    /// and session can retire a draft. Consume each change just once.
     pub(super) fn update_requests(&mut self, asks: &[Ask], lists: &Arc<RequestLists>) {
         if !Arc::ptr_eq(&self.lists, lists) {
+            for (kind, session, id) in lists.settled.difference(&self.lists.settled) {
+                let key = (session.clone(), id.clone());
+                match kind {
+                    AskKind::Form => {
+                        self.drafts.remove(&key);
+                    }
+                    AskKind::Permission => {
+                        self.reject_fields.remove(&key);
+                    }
+                }
+            }
             self.drafts.retain(|(session, id), _| {
                 lists.forms.get(session).is_none_or(|list| {
                     self.lists.forms.get(session).is_some_and(|old| old.sequence >= list.sequence)
