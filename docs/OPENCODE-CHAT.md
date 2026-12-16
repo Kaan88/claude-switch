@@ -43,9 +43,11 @@ as the fallback. There is no web view or OpenCode crate dependency.
   unsent message always returns to native chat. Automatic restore keeps the saved mode and defers
   saved terminal IDs for a click. For a terminal without an ID, Switch looks up the newest
   root session in the folder. If automatic restore finds one, press Enter or choose
-  **Reopen session in OpenCode** from the tab menu to confirm the launch. Switch checks the
-  exact ID again after confirmation or when a lookup result is over five seconds old. It skips
-  duplicates with a notice and starts fresh only for an empty list. The terminal tab opens
+  **Reopen session in OpenCode** from the tab menu to confirm the launch. Switch rechecks the
+  session ID, directory and known project after confirmation. After five seconds it repeats
+  verification, including the folder search if the previous list was empty. **Started with**
+  appears only after a terminal launches with a session ID. Switch skips duplicates with a
+  notice and starts fresh only for an empty list. The terminal tab opens
   immediately in its saved position and shows **Finding the session…**. Claude tabs and keyboard
   shortcuts work while the lookup runs. Switch saves the original row in place until the terminal
   starts. If verification fails, press Enter in the tab or choose **Retry session lookup** in

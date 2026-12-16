@@ -112,7 +112,7 @@ impl AppState {
             .tabs
             .list
             .iter()
-            .filter_map(|tab| tab.pending_opencode.as_ref().map(|saved| saved.0.clone()))
+            .filter_map(|tab| tab.pending_opencode.as_ref().map(|saved| saved.row.clone()))
             .collect();
         self.rows_to_save(pending).into_iter().filter(|row| row.offered == UPDATE_RETRY).collect()
     }

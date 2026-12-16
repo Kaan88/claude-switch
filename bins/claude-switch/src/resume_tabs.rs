@@ -11,6 +11,7 @@ use mdshared_app::job::Job;
 use serde_json::{Value, json};
 
 use crate::dialogs::{Dialog, Pending};
+use crate::opencode_chat::types::SessionTarget;
 use crate::source::Source;
 use crate::state::AppState;
 use crate::tabs::{NewTab, SESSIONS, Tabs};
@@ -297,11 +298,15 @@ impl RestoreApproval {
 }
 
 /// Keep the saved row in its tab through lookup, retry or a terminal-to-chat picker.
-pub(crate) struct PendingTerminal(Entry);
+pub(crate) struct PendingTerminal {
+    row: Entry,
+    // A verified candidate is not launch history. Keep its project across rechecks.
+    candidate: Option<SessionTarget>,
+}
 
 #[derive(Clone)]
 pub(crate) struct VerifiedTerminal {
-    session: Option<String>,
+    session: Option<SessionTarget>,
     expires: Instant,
     automatic: bool,
 }
@@ -921,7 +926,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             if let Some(saved) = &t.pending_opencode
                 && t.opencode_lookup.is_some()
             {
-                return Some(Entry { active: tabs.active == Some(t.id), ..saved.0.clone() });
+                return Some(Entry { active: tabs.active == Some(t.id), ..saved.row.clone() });
             }
             if let Some(pane) = &t.opencode_chat {
                 let attach = pane.attach();
@@ -939,7 +944,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                     && draft.is_none()
                     && unsent.is_empty()
                 {
-                    return Some(Entry { active: tabs.active == Some(t.id), ..saved.0.clone() });
+                    return Some(Entry { active: tabs.active == Some(t.id), ..saved.row.clone() });
                 }
                 return Some(Entry::opencode_chat(
                     attach.folder,
@@ -2251,12 +2256,15 @@ impl AppState {
             let tab = self.tabs.get_mut(id).unwrap();
             tab.folder = Some(folder.clone());
             tab.opencode = Some(folder);
-            tab.opencode_companion = item.saved_opencode_id().map(str::to_owned);
+            let candidate = item.saved_opencode_id().map(|id| SessionTarget {
+                id: id.to_owned(),
+                project: item.opencode_chat.as_ref().and_then(|oc| oc.project.clone()),
+            });
             tab.opencode_batch = Some(self.restore.opencode_batch);
             if item.active {
                 self.restore.active = Some(id);
             }
-            tab.pending_opencode = Some(Box::new(PendingTerminal(item)));
+            tab.pending_opencode = Some(Box::new(PendingTerminal { row: item, candidate }));
             self.start_opencode_lookup(id, self.restore.automatic);
             return;
         }
@@ -2292,10 +2300,8 @@ impl AppState {
     fn start_opencode_lookup(&mut self, id: u64, automatic: bool) {
         let Some(tab) = self.tabs.get(id) else { return };
         let Some(saved) = &tab.pending_opencode else { return };
-        let item = &saved.0;
-        let exact = tab.opencode_companion.clone();
-        let folder = item.cwd.clone();
-        let project = item.opencode_chat.as_ref().and_then(|oc| oc.project.clone());
+        let exact = saved.candidate.clone();
+        let folder = saved.row.cwd.clone();
         #[cfg(test)]
         let registration_path = self.restore.test_opencode_registration.clone();
         #[cfg(not(test))]
@@ -2312,7 +2318,7 @@ impl AppState {
                     return Err("no test registration");
                 }
                 let config = crate::opencode_chat::link::LinkConfig { registration_path, ..Default::default() };
-                let session = crate::opencode_chat::link::resolve_terminal(config, folder, exact, project, budget)?;
+                let session = crate::opencode_chat::link::resolve_terminal(config, folder, exact, budget)?;
                 Ok(VerifiedTerminal { session, expires: Instant::now() + budget, automatic })
             }) {
                 Ok(job) => TerminalLookup::Running(job),
@@ -2365,26 +2371,25 @@ impl AppState {
             };
             changed = true;
             let now = now.max(Instant::now());
-            if let Ok(verified) = &result
-                && let Some(sid) = &verified.session
-                && (verified.automatic || now > verified.expires)
-            {
-                // Keep the exact candidate. A click or an expired check must verify it
-                // again, even if another session has since become the newest.
+            if let Ok(verified) = &result {
+                // Recheck the same id and project, or list again for an expired empty result.
                 let tab = self.tabs.get_mut(id).unwrap();
-                tab.opencode_companion = Some(sid.clone());
-                if verified.automatic {
+                tab.pending_opencode.as_mut().unwrap().candidate = verified.session.clone();
+                if now >= verified.expires {
+                    blocked.insert(batch);
+                    self.start_opencode_lookup(id, verified.automatic);
+                    continue;
+                }
+                if verified.automatic && verified.session.is_some() {
                     tab.opencode_lookup = Some(TerminalLookup::Confirm);
                     tab.term = Term::empty(self.grid);
                     tab.term.feed(b"Press Enter to reopen this session in OpenCode.\r\nThis can replace a running OpenCode server of another version.\r\n");
-                } else {
-                    blocked.insert(batch);
-                    self.start_opencode_lookup(id, false);
+                    continue;
                 }
-                continue;
             }
-            if let Err(reason) =
-                result.map_err(str::to_owned).and_then(|v| self.start_resolved_terminal(id, v.session, now))
+            if let Err(reason) = result
+                .map_err(str::to_owned)
+                .and_then(|v| self.start_resolved_terminal(id, v.session.map(|target| target.id), now))
             {
                 let tab = self.tabs.get_mut(id).unwrap();
                 tab.opencode_lookup = Some(TerminalLookup::Retry);
@@ -2403,7 +2408,7 @@ impl AppState {
     fn start_resolved_terminal(&mut self, id: u64, session: Option<String>, now: Instant) -> Result<(), String> {
         use crate::opencode_tab::Start;
         let tab = self.tabs.get(id).unwrap();
-        let item = &tab.pending_opencode.as_ref().unwrap().0;
+        let item = &tab.pending_opencode.as_ref().unwrap().row;
         if let Some(sid) = &session
             && let Some(other) = self.tabs.list.iter().find(|t| {
                 t.id != id
@@ -2433,7 +2438,7 @@ impl AppState {
         tab.opencode_companion = session;
         tab.opencode_lookup = None;
         let saved = tab.pending_opencode.take().unwrap();
-        if let Some(panes) = &saved.0.panes {
+        if let Some(panes) = &saved.row.panes {
             self.restore_panes(id, panes);
         }
         Ok(())
@@ -2477,7 +2482,8 @@ impl AppState {
             return self.open_opencode_chat_tab(attach, oc.draft.clone());
         }
         let id = self.browse_project_chat(item.cwd.clone(), item.opencode_companion.clone())?;
-        self.tabs.get_mut(id).unwrap().pending_opencode = Some(Box::new(PendingTerminal(item.clone())));
+        self.tabs.get_mut(id).unwrap().pending_opencode =
+            Some(Box::new(PendingTerminal { row: item.clone(), candidate: None }));
         Ok(id)
     }
 
@@ -4024,7 +4030,7 @@ mod tests {
             let saved = app.rows_to_save(snapshot(&app.tabs));
             assert_eq!(saved.len(), 3);
             assert_eq!(saved[0].id, *app.tabs.get(a).unwrap().resume_id.as_ref().unwrap());
-            assert_eq!(saved[1], app.tabs.get(o).unwrap().pending_opencode.as_ref().unwrap().0);
+            assert_eq!(saved[1], app.tabs.get(o).unwrap().pending_opencode.as_ref().unwrap().row);
             assert_eq!(saved[2].id, *app.tabs.get(b).unwrap().resume_id.as_ref().unwrap());
             assert!(saved.iter().map(|r| r.active).eq([true, false, false]));
             assert_eq!(saved, app.rows_to_save(rows(&app.tabs, true)));
@@ -4149,14 +4155,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn automatic_folder_restore_waits_for_confirmation_before_exact_launch() {
+    fn expire_held_lookup(app: &mut AppState) {
+        use crate::opencode_chat::fake_server::TEST_TIMEOUT;
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while matches!(&app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Running(job)) if job.running()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        app.drain_opencode_lookups(Instant::now() + std::time::Duration::from_secs(6));
+        wait_for_lookups(app);
+    }
+
+    fn folder_lookup(
+        empty_first: bool,
+    ) -> (crate::testing::Scratch, crate::opencode_chat::fake_server::FakeServer, AppState) {
         use crate::opencode_chat::fake_server::{FakeServer, ResponseAction};
         let dir = crate::testing::Scratch::created("oc-auto-folder");
         let server = FakeServer::start("private", "2.5.1");
         let reg = dir.join("service.json");
         server.write_registration(&reg);
-        let row = json!({"id":"ses_latest","location":{"directory":dir.to_path_buf()},"time":{"updated":100}});
+        let row = json!({"id":"ses_latest","projectID":"A","location":{"directory":dir.to_path_buf()},"time":{"updated":100}});
+        if empty_first {
+            server.on_next("GET", "/api/session", ResponseAction::Json { status: 200, body: json!({"data":[]}) });
+        }
         server.on_next("GET", "/api/session", ResponseAction::Json { status: 200, body: json!({"data":[row]}) });
         server.on("GET", "/api/session/ses_latest", move |_| ResponseAction::Json {
             status: 200,
@@ -4166,6 +4187,75 @@ mod tests {
         app.apply_scan(crate::demo::scan(&app.config));
         app.win_file.restore_tabs = RestoreTabs::Always;
         app.restore.test_opencode_registration = Some(reg);
+        (dir, server, app)
+    }
+
+    #[test]
+    fn confirmation_and_expiry_reject_project_change_in_same_folder() {
+        use crate::opencode_chat::fake_server::ResponseAction;
+        for automatic in [true, false] {
+            let (dir, server, mut app) = folder_lookup(false);
+            for project in ["A", "B"] {
+                server.on_next("GET", "/api/session/ses_latest", ResponseAction::Json {
+                    status: 200,
+                    body: json!({"data":{"id":"ses_latest","projectID":project,"location":{"directory":dir.to_path_buf()}}}),
+                });
+            }
+            let row = Entry::opencode(dir.to_path_buf(), true);
+            if automatic {
+                app.restore.pending.push_back(row);
+                assert!(app.restore_tabs_if_always(Instant::now()));
+                wait_for_lookups(&mut app);
+                let tab = app.tabs.shown().unwrap();
+                assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
+                app.retry_opencode_lookup(tab.id);
+                wait_for_lookups(&mut app);
+            } else {
+                app.restore_opencode(row);
+                expire_held_lookup(&mut app);
+            }
+            assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Retry)));
+            assert_eq!(server.requests().iter().filter(|r| r.path == "/api/session/ses_latest").count(), 2);
+        }
+    }
+
+    #[test]
+    fn expired_empty_lookup_lists_again_and_keeps_automatic_confirmation() {
+        for automatic in [true, false] {
+            let (dir, server, mut app) = folder_lookup(true);
+            app.restore.automatic = automatic;
+            app.restore_opencode(Entry::opencode(dir.to_path_buf(), true));
+            expire_held_lookup(&mut app);
+            assert_eq!(server.requests().iter().filter(|r| r.path == "/api/session").count(), 2);
+            let tab = &app.tabs.list[0];
+            if automatic {
+                assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
+            } else {
+                assert_eq!(tab.opencode_companion.as_deref(), Some("ses_latest"));
+            }
+        }
+    }
+
+    #[test]
+    fn unlaunched_candidate_is_not_a_started_with_hint() {
+        let (dir, _server, mut app) = folder_lookup(false);
+        app.restore.pending.push_back(Entry::opencode(dir.to_path_buf(), true));
+        assert!(app.restore_tabs_if_always(Instant::now()));
+        wait_for_lookups(&mut app);
+        let tab = app.tabs.shown().unwrap();
+        assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
+        assert!(tab.opencode_companion.is_none());
+        assert_eq!(tab.opencode_chat_action(), Some("Browse sessions in Switch's chat…"));
+        app.retry_opencode_lookup(tab.id);
+        wait_for_lookups(&mut app);
+        let tab = app.tabs.shown().unwrap();
+        assert_eq!(tab.opencode_companion.as_deref(), Some("ses_latest"));
+        assert_eq!(tab.opencode_chat_action(), Some(crate::actions::OPEN_CHAT_LABEL));
+    }
+
+    #[test]
+    fn automatic_folder_restore_waits_for_confirmation_before_exact_launch() {
+        let (dir, server, mut app) = folder_lookup(false);
         app.restore.pending.push_back(Entry::opencode(dir.to_path_buf(), true));
         assert!(app.restore_tabs_if_always(Instant::now()));
         wait_for_lookups(&mut app);
@@ -4189,7 +4279,7 @@ mod tests {
 
     #[test]
     fn stale_terminal_result_rechecks_moved_session_before_launch() {
-        use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
+        use crate::opencode_chat::fake_server::{FakeServer, ResponseAction};
         let dir = crate::testing::Scratch::created("oc-expired-result");
         let server = FakeServer::start("private", "2.5.1");
         let reg = dir.join("service.json");
@@ -4212,13 +4302,7 @@ mod tests {
             opencode_companion: Some("ses_known".into()),
             ..Entry::opencode(dir.to_path_buf(), true)
         });
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while matches!(&app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Running(job)) if job.running()) {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        app.drain_opencode_lookups(Instant::now() + std::time::Duration::from_secs(6));
-        wait_for_lookups(&mut app);
+        expire_held_lookup(&mut app);
         assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Retry)));
         assert_eq!(server.requests().iter().filter(|r| r.path == "/api/session/ses_known").count(), 2);
     }
