@@ -90,8 +90,9 @@ OpenCode tabs** chooses native chat or `opencode --session`. The first terminal 
 asks for confirmation. Switch verifies the ID, directory, project and root status before
 opening or reusing a tab, after any confirmation. During that check Switch ignores input
 so it cannot reach the previous session. Escape cancels. The check ends within five seconds.
-If you hold Enter, Switch ignores repeats until you release it, even after cancellation
-or failure. Reusing a split terminal focuses its OpenCode pane. A remaining shell alone
+Switch ignores repeats of the opening key and any keys pressed during verification
+until you release each one, even after cancellation or failure.
+Reusing a split terminal focuses its OpenCode pane. A remaining shell alone
 does not count as a running OpenCode session.
 
 The private live harness’s `live_18` scenario creates sessions in two folders, lists both

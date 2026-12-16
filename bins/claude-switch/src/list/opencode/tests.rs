@@ -469,6 +469,69 @@ fn activating_enter_stays_held_after_failure_or_escape() {
     }
 }
 
+fn check_pending_enter(keyboard_activation: bool) {
+    use winit::keyboard::KeyCode;
+    let mut st = demo();
+    let scratch = Scratch::created("oc-pending-enter");
+    let _server = fake(&mut st, &scratch);
+    st.replace_history(vec![history_row("ses_a", "Atlas", scratch.join("gone"), 1)]);
+    st.open_palette();
+    let entry = *st.oc_history.palette.keys().next().unwrap();
+    st.palette = None;
+    let enter = PhysicalKey::Code(KeyCode::Enter);
+    if keyboard_activation {
+        st.oc_history.physical_key(enter, true, false);
+    }
+    st.command(Instant::now(), entry, None);
+    st.oc_history.end_event();
+    if keyboard_activation {
+        st.oc_history.physical_key(enter, false, false);
+    }
+
+    let press = |st: &mut AppState, physical, name, repeat| {
+        st.oc_history.physical_key(physical, true, repeat);
+        let held = st.oc_history.hold_input(&Event::Key(KeyPress {
+            name: Some(name),
+            text: None,
+            mods: Mods::default(),
+            repeat,
+        }));
+        st.oc_history.end_event();
+        held
+    };
+    assert!(st.oc_history.pending());
+    assert!(press(&mut st, enter, KeyName::Enter, false));
+    let other = PhysicalKey::Code(KeyCode::KeyA);
+    assert!(press(&mut st, other, KeyName::Char('a'), false));
+    if keyboard_activation {
+        finish(&mut st);
+    } else {
+        let deadline = st.oc_history.deadline().unwrap();
+        assert!(st.collect_history_at(deadline));
+    }
+    assert!(!st.oc_history.pending());
+    assert!(st.tabs.list.is_empty());
+    assert!(press(&mut st, enter, KeyName::Enter, true));
+    assert!(press(&mut st, other, KeyName::Char('a'), true));
+    st.oc_history.physical_key(enter, false, false);
+    assert!(!press(&mut st, enter, KeyName::Enter, false));
+    assert!(!press(&mut st, enter, KeyName::Enter, true));
+    assert!(press(&mut st, other, KeyName::Char('a'), true));
+    // A fresh press also recovers from a lost release.
+    assert!(!press(&mut st, other, KeyName::Char('a'), false));
+    assert!(!press(&mut st, other, KeyName::Char('a'), true));
+}
+
+#[test]
+fn mouse_open_suppresses_pending_enter_after_timeout() {
+    check_pending_enter(false);
+}
+
+#[test]
+fn second_enter_during_verification_stays_suppressed_after_failure() {
+    check_pending_enter(true);
+}
+
 #[test]
 fn published_results_are_collected_during_the_wake() {
     use std::sync::{Mutex, mpsc};

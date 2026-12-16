@@ -18,7 +18,7 @@ use claude_switch_core::{
 use mdshared_app::job::Job;
 use mdshared_ui::palette::Entry;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -71,7 +71,7 @@ pub struct History {
     pub loading: Option<Lookup<Vec<Row>>>,
     opening: Option<Opening>,
     physical: Option<PhysicalKey>,
-    activating: Option<PhysicalKey>,
+    suppressed: HashSet<PhysicalKey>,
     #[cfg(test)]
     registration: Option<PathBuf>,
 }
@@ -90,8 +90,8 @@ impl History {
     // ends a previous press whose release was lost while unfocused.
     pub fn physical_key(&mut self, key: PhysicalKey, pressed: bool, repeat: bool) {
         self.physical = pressed.then_some(key);
-        if (!pressed || !repeat) && self.activating == Some(key) {
-            self.activating = None;
+        if !pressed || !repeat {
+            self.suppressed.remove(&key);
         }
     }
 
@@ -99,9 +99,11 @@ impl History {
         self.physical = None;
     }
 
-    fn remember_activator(&mut self) {
-        if self.physical.is_some() {
-            self.activating = self.physical;
+    // A press consumed by activation or verification can outlast the job.
+    // Each key stays suppressed until its own release or fresh press.
+    fn suppress_repeats(&mut self) {
+        if let Some(key) = self.physical {
+            self.suppressed.insert(key);
         }
     }
 
@@ -113,7 +115,8 @@ impl History {
     // reports and IME commits. Never replay it into either session.
     pub fn hold_input(&mut self, event: &mdshared_ui::host::Event) -> bool {
         use mdshared_ui::{host::Event, keys::KeyName};
-        if matches!(event, Event::Key(k) if k.repeat) && self.activating.is_some() && self.physical == self.activating {
+        if matches!(event, Event::Key(k) if k.repeat) && self.physical.is_some_and(|key| self.suppressed.contains(&key))
+        {
             return true;
         }
         if !self.pending() {
@@ -121,6 +124,7 @@ impl History {
         }
         match event {
             Event::Key(key) => {
+                self.suppress_repeats();
                 if key.name == Some(KeyName::Escape) {
                     self.opening = None;
                 }
@@ -183,7 +187,8 @@ impl AppState {
             self.load_opencode_history();
         } else {
             let had_rows = !self.oc_history.rows.is_empty();
-            self.oc_history = History { activating: self.oc_history.activating, ..Default::default() };
+            self.oc_history =
+                History { suppressed: std::mem::take(&mut self.oc_history.suppressed), ..Default::default() };
             if had_rows {
                 self.rebuild_view();
             }
@@ -275,7 +280,7 @@ impl AppState {
     }
 
     pub fn open_history(&mut self, choice: Choice) {
-        self.oc_history.remember_activator();
+        self.oc_history.suppress_repeats();
         let id = &choice.target.id;
         let chat = self.config.opencode_chat;
         if !chat
@@ -324,7 +329,7 @@ impl AppState {
         if !self.config.show_opencode_sessions {
             return;
         }
-        self.oc_history.remember_activator();
+        self.oc_history.suppress_repeats();
         #[cfg(test)]
         let registration_path = self.oc_history.registration.clone();
         #[cfg(not(test))]
