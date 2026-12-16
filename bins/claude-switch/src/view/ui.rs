@@ -164,6 +164,9 @@ pub struct Ui {
     seen: Option<ItemId>,
     /// Chat shows a card that says what Claude waits for: the working line does not repeat it.
     working_hidden: bool,
+    /// A popup painted later can cover the line without changing its layout.
+    pub(super) working_covered: bool,
+    pub(super) working_visible: bool,
     /// The running shell call the CLI offers to move to the background, and whether that key is
     /// on its way: its line in the conversation carries the button.
     offer: Option<(ItemId, bool)>,
@@ -524,6 +527,8 @@ impl Ui {
         now: Instant,
         motion: bool,
     ) {
+        self.jump.visible = false;
+        self.working_visible = false;
         self.cut_hits.clear();
         self.cut_deadline = None;
         self.mouse = mouse;
@@ -850,7 +855,13 @@ impl Ui {
             self.progress_rect = intersection(r, body);
             room -= w + 12.0;
         }
-        let pulse = cy >= body.y && cy <= body.bottom() && !super::chat::question::waits_for_user(&work.label);
+        self.working_visible = !self.working_covered
+            && !self.overlay_open()
+            && room > 0.0
+            && body.h > 0.0
+            && cy >= body.y
+            && cy <= body.bottom();
+        let pulse = self.working_visible && !super::chat::question::waits_for_user(&work.label);
         let alpha = if pulse { self.motion.working() } else { 1.0 };
         let bounds = Rect::new(body.x, cy - 13.0, room, 26.0);
         mdshared_ui::anim::pop(p, bounds, alpha, (0.0, 0.0), |p| {
@@ -1157,6 +1168,8 @@ impl Ui {
         self.overlay.is_some()
     }
     pub(super) fn hide_conversation(&mut self) {
+        self.jump.visible = false;
+        self.working_visible = false;
         self.busy_visible = false;
         self.chat_scroll_wake = None;
         self.conversation_visibility = Visibility::default();

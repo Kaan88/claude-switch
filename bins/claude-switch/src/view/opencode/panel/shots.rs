@@ -346,6 +346,38 @@ fn sample_pane(magic_unavailable: bool) -> OpenCodePane {
     OpenCodePane::new(port, PathBuf::from(r"C:\work\claude-switch"), String::new())
 }
 
+#[test]
+fn chat_motion_panel_overlays_stop_working_frames() {
+    let area = Rect::new(0., 0., 900., 640.);
+    let mut bmp = Bitmap::new(900, 640);
+    let mut gfx = Gfx::new();
+    let start = Instant::now();
+    for diff in [true, false] {
+        let mut pane = sample_pane(false);
+        pane.status.run = RunState::Running;
+        let mut host = mdshared_ui::anim::Animator::new();
+        for covered in [false, true] {
+            let mut now = start;
+            if covered {
+                now += std::time::Duration::from_millis(20);
+                if diff {
+                    pane.open_diff_overlay(0);
+                } else {
+                    pane.open_magic_popup();
+                }
+            }
+            host.begin_frame(now);
+            crate::view::ui::motion::chat_frame(&mut host, true, true, |motion| {
+                pane.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.), &DARK, area, now, motion, true);
+                (pane.next_deadline(), pane.animating().then_some(area))
+            });
+            assert_eq!(pane.panel_overlay_open(), covered);
+            assert_eq!(host.end_frame().is_some(), !covered);
+            assert_eq!(pane.working_deadline.is_some(), !covered);
+        }
+    }
+}
+
 fn render_pane(pane: &mut OpenCodePane, dark: bool) -> Bitmap {
     let pal = if dark { &DARK } else { &LIGHT };
     let mut gfx = Gfx::new();

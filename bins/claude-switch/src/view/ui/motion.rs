@@ -28,7 +28,7 @@ pub(crate) fn draw_chat_frame(
 
 /// The host takes damage from Cx::animating but its next frame from
 /// Animator::end_frame. Keep one cycle alive only while this chat needs it.
-fn chat_frame(
+pub(in crate::view) fn chat_frame(
     anim: &mut anim::Animator,
     focused: bool,
     visible: bool,

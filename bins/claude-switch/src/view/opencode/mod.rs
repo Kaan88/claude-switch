@@ -886,7 +886,9 @@ impl OpenCodePane {
         // Paint page background so gaps between conversation, outgoing band, asks and composer match.
         p.fill(area, pal.page);
 
-        let bg_mouse = if self.popup_open() { (-1.0, -1.0) } else { self.mouse };
+        let popup = self.popup_open();
+        self.ui.working_covered = popup || self.revert.is_open();
+        let bg_mouse = if popup { (-1.0, -1.0) } else { self.mouse };
 
         let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
         self.ui.motion.begin(now, motion, &self.model, outgoing_rows.len(), card);
@@ -901,6 +903,10 @@ impl OpenCodePane {
             self.ui.draw(p, pal, conv_rect, &mut self.model, bg_mouse, now, motion);
             self.flush_earlier();
             self.draw_find_bar(p, pal, conv_rect, focused);
+        }
+
+        if !self.ui.working_visible {
+            self.working_deadline = None;
         }
 
         // 2. Outgoing messages directly under the conversation.

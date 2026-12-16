@@ -299,6 +299,7 @@ impl AppState {
         let asking = chat.question.visible() && !chat.question.only_denials();
         let waiting = pane.ui.working().is_some_and(|w| super::question::waits_for_user(&w.label));
         pane.ui.hide_working(asking && waiting);
+        pane.ui.working_covered = !details_active || suggestions.is_some() || popup.is_some();
         // Stop is the composer's: beside Send while a turn runs, dimmed while its checks fail.
         let info = &pane.model.chat;
         let running = chat.last_gate == Some(super::Gate::Running) || pane.ui.working().is_some() && !waiting;

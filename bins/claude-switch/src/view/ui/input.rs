@@ -9,7 +9,12 @@ use super::*;
 
 impl Ui {
     fn hit(&self, x: f32, y: f32) -> Option<Action> {
-        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, a)| a.clone())
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, a)| a.clone())
+            .or_else(|| self.jump_action(x, y))
     }
 
     fn text_at(&self, x: f32, y: f32) -> Option<(&Row, usize, Option<&str>)> {
