@@ -261,6 +261,16 @@ impl Ui {
         })
     }
 
+    /// A release belongs to the transcript only while a press is still in progress.
+    /// Hover routing also covers empty space and open overlays.
+    pub(in crate::view) fn has_press(&self) -> bool {
+        self.dragging
+            || self.scroll_dragging()
+            || self.panel.split.dragging()
+            || self.pressed.is_some()
+            || self.start.is_some()
+    }
+
     pub fn owns_pointer(&self, x: f32, y: f32) -> bool {
         self.dragging
             || self.scroll_dragging()

@@ -13,14 +13,49 @@ use mdshared_ui::splitter::Axis;
 use crate::actions;
 use crate::dialogs::{self, Dialog};
 use crate::state::{AppState, Focus, MenuKind, Msg, POLL, Target};
+use crate::tabs::fixed;
 use crate::termkeys;
 use crate::topbar::{self, Bar};
 use crate::{list, winfile};
+use mdshared_ui::host::Event;
+use std::time::Instant;
 
 mod events;
 #[cfg(test)]
 pub(crate) use events::ExitStop;
 mod pointer;
+
+// A release follows the original press, even if a popup closed or the pointer moved.
+pub(crate) enum PressOwner {
+    Window,
+    Chat(Option<u64>),
+    Palette,
+    Accounts,
+    Menu(MenuKind),
+    Settings,
+    OpenCode(Option<u64>),
+    Terminal(Option<u64>),
+    Session(Option<u64>),
+}
+
+#[derive(Clone, Copy)]
+struct Mouse {
+    size: (f32, f32),
+    scale: f32,
+    now: Instant,
+    mods: Mods,
+}
+
+// Only operations that require a native host leave the offscreen event path.
+enum MouseAction {
+    Ignore,
+    Done,
+    Title(u32),
+    Activate(Target, f32),
+    Session(f32, f32),
+    Redraw,
+    Menu(MenuKind, u32),
+}
 
 impl AppState {
     fn resume_polling(&mut self, now: std::time::Instant) {
@@ -44,8 +79,7 @@ impl AppState {
     }
 
     /// The panes' area below the title row and the info bar, as the last frame laid it out.
-    fn main_area(&self, cx: &Cx<'_, Msg>) -> Rect {
-        let (w, h) = cx.size();
+    fn main_area(&self, (w, h): (f32, f32)) -> Rect {
         let top = self.main_top.max(TITLE_H);
         Rect::new(0.0, top, w, h - top)
     }
@@ -283,11 +317,11 @@ impl AppState {
         self.reveal_selected();
     }
 
-    fn palette_outcome(&mut self, cx: &mut Cx<'_, Msg>, o: PalOutcome) {
+    fn palette_outcome(&mut self, now: Instant, o: PalOutcome) {
         match o {
             PalOutcome::Chosen(id) => {
                 self.palette = None;
-                self.command(cx.now(), id, None);
+                self.command(now, id, None);
             }
             PalOutcome::Closed => self.palette = None,
             _ => {}
@@ -306,7 +340,15 @@ impl AppState {
         }
     }
 
-    fn menu_chosen(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn host_menu(&mut self, cx: &mut Cx<'_, Msg>, kind: MenuKind, id: u32) {
+        match kind {
+            MenuKind::Chat(tab, mode) => self.chat_menu_chosen(cx, tab, mode, id),
+            MenuKind::Conversation(tab) => self.conversation_menu_chosen(cx, tab, id),
+            _ => unreachable!(),
+        }
+    }
+
+    fn menu_chosen(&mut self, now: Instant) -> MouseAction {
         if let Some((kind, menu)) = self.menu.take()
             && let Some(id) = menu.chosen()
         {
@@ -316,15 +358,27 @@ impl AppState {
                 MenuKind::Row => {
                     Some(self.row_anchor.take().unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0)))
                 }
-                MenuKind::Tab(tab) => return self.tab_menu_chosen(cx.now(), tab, id),
-                MenuKind::TabHandoverPoint(tab) => return self.tab_handover_point_chosen(cx.now(), tab, id),
-                MenuKind::Chat(tab, mode) => return self.chat_menu_chosen(cx, tab, mode, id),
-                MenuKind::Field(field) => return self.field_menu_chosen(field, id),
-                MenuKind::Conversation(tab) => return self.conversation_menu_chosen(cx, tab, id),
-                MenuKind::HandoverMore => return dialogs::click(self, cx.now(), id, 0.0),
+                MenuKind::Tab(tab) => {
+                    self.tab_menu_chosen(now, tab, id);
+                    return MouseAction::Done;
+                }
+                MenuKind::TabHandoverPoint(tab) => {
+                    self.tab_handover_point_chosen(now, tab, id);
+                    return MouseAction::Done;
+                }
+                MenuKind::Chat(..) | MenuKind::Conversation(_) => return MouseAction::Menu(kind, id),
+                MenuKind::Field(field) => {
+                    self.field_menu_chosen(field, id);
+                    return MouseAction::Done;
+                }
+                MenuKind::HandoverMore => {
+                    dialogs::click(self, now, id, 0.0);
+                    return MouseAction::Done;
+                }
             };
-            self.command(cx.now(), id, anchor);
+            self.command(now, id, anchor);
         }
+        MouseAction::Done
     }
 
     fn key(&mut self, cx: &mut Cx<'_, Msg>, k: KeyPress) {
@@ -350,7 +404,7 @@ impl AppState {
         let (mods, text) = (k.mods, k.text.as_deref());
         if let Some(p) = self.palette.as_mut().filter(|p| p.edit_menu_open()) {
             let o = crate::fieldmouse::with_gfx(|gfx| p.key_with_menu(&name, mods, text, gfx));
-            self.palette_outcome(cx, o);
+            self.palette_outcome(cx.now(), o);
             return;
         }
         if self.source.is_demo() && self.usage.demo_echo && name == KeyName::F(8) && mods.none() {
@@ -377,7 +431,7 @@ impl AppState {
         }
         if let Some(p) = &mut self.palette {
             let o = crate::fieldmouse::with_gfx(|gfx| p.key_with_menu(&name, mods, text, gfx));
-            self.palette_outcome(cx, o);
+            self.palette_outcome(cx.now(), o);
             return;
         }
         if self.accounts_dd.is_open() {
@@ -392,7 +446,11 @@ impl AppState {
             match name {
                 KeyName::Up => menu.step(false),
                 KeyName::Down => menu.step(true),
-                KeyName::Enter | KeyName::Space => self.menu_chosen(cx),
+                KeyName::Enter | KeyName::Space => {
+                    if let MouseAction::Menu(kind, id) = self.menu_chosen(now) {
+                        self.host_menu(cx, kind, id);
+                    }
+                }
                 KeyName::Escape | KeyName::Tab => self.menu = None,
                 _ => {}
             }
@@ -579,45 +637,128 @@ impl AppState {
         Some(crate::fieldmouse::with_gfx(|gfx| p.pointer_press(at, mods, clicks.min(3) as u8, now, gfx)))
     }
 
-    fn press(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, clicks: u32) {
+    fn capture(&mut self, button: Button, owner: PressOwner) {
+        self.mouse_presses.retain(|(b, _)| *b != button);
+        self.mouse_presses.push((button, owner));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offscreen_mouse(&mut self, size: (f32, f32), event: Event) {
+        let input = Mouse { size, scale: 1., mods: Mods::default(), now: Instant::now() };
+        assert!(matches!(self.mouse_event(input, event), MouseAction::Done | MouseAction::Ignore));
+    }
+
+    fn mouse_event(&mut self, cx: Mouse, event: Event) -> MouseAction {
+        match event {
+            Event::Press { x, y, button: Button::Left, clicks } => return self.press(cx, x, y, clicks),
+            Event::Release { x, y, button } => {
+                let Some(index) = self.mouse_presses.iter().position(|(b, _)| *b == button) else {
+                    return MouseAction::Ignore;
+                };
+                let (_, owner) = self.mouse_presses.swap_remove(index);
+                return self.release(cx, x, y, button, owner);
+            }
+            Event::Press { x, y, button: Button::Right, .. } if self.palette.is_some() => {
+                let p = self.palette.as_mut().unwrap();
+                let o = crate::fieldmouse::with_gfx(|gfx| p.secondary_press((x, y), cx.now, gfx));
+                self.palette_outcome(cx.now, o);
+            }
+            Event::Press { x, y, button: Button::Right, .. } if self.field_menu(x, y, cx.now) => {}
+            Event::Press { x, y, button, clicks } => {
+                self.field_mouse.cancel();
+                if !self.nothing_over() || self.picture_overlay() {
+                    return MouseAction::Ignore;
+                }
+                match self.hit(x, y) {
+                    // The find bar is over the conversation: it takes the right press (the field has its own menu).
+                    Some(Target::Find(_)) if button == Button::Right => {}
+                    _ if button == Button::Right && self.conversation_menu(x, y) => {}
+                    Some(Target::Tab(id) | Target::TabClose(id)) if button == Button::Middle && !fixed(id) => {
+                        self.ask_close_tab(id)
+                    }
+                    Some(Target::Tab(id) | Target::TabClose(id)) if button == Button::Right && !fixed(id) => {
+                        self.tab_menu(id, Rect::new(x, y, 0.0, 0.0));
+                    }
+                    _ if self.opencode_chat_active() && self.opencode_chat_area.contains(x, y) => {
+                        self.capture(button, PressOwner::OpenCode(self.tabs.active));
+                        self.opencode_chat_press(cx.now, cx.mods, x, y, button, clicks);
+                    }
+                    Some(Target::Terminal) => {
+                        self.capture(button, PressOwner::Terminal(self.tabs.active));
+                        self.term_press(x, y, button, clicks, cx.mods);
+                    }
+                    Some(Target::Chat(crate::view::chat::Control::Editor)) if button == Button::Right => {
+                        self.chat_editor_menu(x, y);
+                    }
+                    Some(Target::Chat(crate::view::chat::Control::Context)) if button == Button::Right => {
+                        if let Some(id) = self.tabs.active {
+                            let anchor = self
+                                .rect_of(Target::Chat(crate::view::chat::Control::Context))
+                                .unwrap_or(Rect::new(x, y, 0.0, 0.0));
+                            self.tab_handover_point_menu(id, anchor);
+                        }
+                    }
+                    Some(Target::Entry(e) | Target::Pin(e) | Target::ArchivePick(e)) if button == Button::Right => {
+                        self.mouse = (x, y);
+                        self.row_anchor = None;
+                        self.focus = Focus::List;
+                        self.row_menu(e, Rect::new(x, y, 0.0, 0.0));
+                        self.row_menu_shift(cx.mods.shift);
+                    }
+                    _ => return MouseAction::Ignore,
+                }
+            }
+            _ => unreachable!(),
+        }
+        MouseAction::Done
+    }
+
+    fn press(&mut self, cx: Mouse, x: f32, y: f32, clicks: u32) -> MouseAction {
+        self.pressed = None;
+        self.capture(Button::Left, PressOwner::Window);
         if clicks != 2 {
             self.list_press = None;
         }
         let hover = self.hit(x, y);
         self.tip.press(hover);
-        let bar = Bar::layout(cx.size().0);
-        if let Some(o) = self.palette_press((x, y), cx.mods(), clicks, cx.now()) {
-            self.palette_outcome(cx, o);
-            return;
+        let bar = Bar::layout(cx.size.0);
+        if let Some(o) = self.palette_press((x, y), cx.mods, clicks, cx.now) {
+            self.capture(Button::Left, PressOwner::Palette);
+            self.palette_outcome(cx.now, o);
+            return MouseAction::Done;
         }
         if self.accounts_dd.is_open() {
+            self.capture(Button::Left, PressOwner::Accounts);
             let o = self.accounts_dd.press(bar.account, x, y);
-            self.dropdown_outcome(cx.now(), o);
-            return;
+            self.dropdown_outcome(cx.now, o);
+            return MouseAction::Done;
         }
-        if let Some((_, menu)) = &self.menu {
+        if let Some((kind, menu)) = &self.menu {
             if !menu.contains(x, y) {
                 self.menu = None;
+            } else {
+                self.capture(Button::Left, PressOwner::Menu(*kind));
             }
-            return;
+            return MouseAction::Done;
         }
         if matches!(self.dialog, Some(Dialog::Settings(_))) {
-            self.settings_press(x, y, cx.mods(), clicks, cx.now(), cx.scale());
-            return;
+            self.capture(Button::Left, PressOwner::Settings);
+            self.settings_press(x, y, cx.mods, clicks, cx.now, cx.scale);
+            return MouseAction::Done;
         }
         if self.dialog.is_some() {
-            if self.folder_scroll_press(x, y, cx.now()) {
-                return;
+            if self.folder_scroll_press(x, y, cx.now) {
+                return MouseAction::Done;
             }
-            self.pressed = if self.field_press(x, y, cx.mods(), cx.now()) { None } else { hover };
-            return;
+            self.pressed = if self.field_press(x, y, cx.mods, cx.now) { None } else { hover };
+            return MouseAction::Done;
         }
         if matches!(hover, Some(Target::UsageLines | Target::UsageRefresh | Target::UsageOpenAs | Target::UsagePopup)) {
             self.pressed = hover;
-            return;
+            return MouseAction::Done;
         }
-        if self.list_bar_press(x, y, cx.now()) {
-            return;
+        if self.list_bar_press(x, y, cx.now) {
+            return MouseAction::Done;
         }
         self.usage.popup = Default::default();
         if !matches!(hover, Some(Target::Find(_))) {
@@ -625,154 +766,175 @@ impl AppState {
         }
         if let Some(Target::Find(control)) = hover {
             // In the box the toolkit places the caret, selects and drags, as in other fields.
-            if !(control == crate::termfind::FindControl::Text && self.field_press(x, y, cx.mods(), cx.now())) {
+            if !(control == crate::termfind::FindControl::Text && self.field_press(x, y, cx.mods, cx.now)) {
                 self.find_press(control);
             }
-            return;
+            return MouseAction::Done;
         }
         if matches!(hover, Some(Target::PaneDivider(_))) && self.press_divider(x, y) {
-            return;
+            return MouseAction::Done;
         }
         if self.detail_scroll_press(hover, x, y) {
-            return;
+            self.capture(Button::Left, PressOwner::Chat(self.tabs.active));
+            return MouseAction::Done;
         }
         if self.opencode_chat_active() && hover.is_none() && self.opencode_chat_area.contains(x, y) {
-            self.opencode_chat_press(cx, x, y, Button::Left, clicks);
-            return;
+            self.capture(Button::Left, PressOwner::OpenCode(self.tabs.active));
+            self.opencode_chat_press(cx.now, cx.mods, x, y, Button::Left, clicks);
+            return MouseAction::Done;
         }
-        if self.chat_press(cx, hover, x, y, clicks) {
+        if self.chat_press_at(hover, x, y, clicks, cx.mods, cx.now) {
+            self.capture(Button::Left, PressOwner::Chat(self.tabs.active));
             self.clear_session_text_focus();
-            return;
+            return MouseAction::Done;
         }
-        if self.session_press(cx, x, y, clicks) {
-            return;
+        if self.session_press(cx.size.0, cx.mods, x, y, clicks) {
+            let owner = if matches!(self.pressed, Some(Target::Chat(_))) {
+                PressOwner::Chat(self.tabs.active)
+            } else {
+                PressOwner::Session(self.tabs.active)
+            };
+            self.capture(Button::Left, owner);
+            return MouseAction::Done;
         }
         match hover {
             Some(Target::Tab(id)) => {
                 self.show_tab(id);
                 self.begin_tab_drag(id, x, y);
-                return;
+                return MouseAction::Done;
             }
             Some(Target::Terminal) => {
-                self.term_press(x, y, Button::Left, clicks, cx.mods());
-                return;
+                self.capture(Button::Left, PressOwner::Terminal(self.tabs.active));
+                self.term_press(x, y, Button::Left, clicks, cx.mods);
+                return MouseAction::Done;
             }
             Some(Target::Search | Target::Entry(_)) if self.terminal_shown() || self.tabs.workers_shown() => {
                 self.show_sessions()
             }
             _ => {}
         }
-        let area = self.main_area(cx);
+        let area = self.main_area(cx.size);
         if !self.terminal_shown() && self.splitter.press(area, Axis::Horizontal, x, y) {
-            return;
+            return MouseAction::Done;
         }
         self.key_used = false;
         match hover {
-            Some(Target::Title) if clicks == 2 => cx.title_double_click(),
-            Some(Target::Title) => cx.drag_window(),
+            Some(Target::Title) => return MouseAction::Title(clicks),
             Some(Target::Account) => {
                 self.focus = Focus::Account;
+                self.capture(Button::Left, PressOwner::Accounts);
                 let o = self.accounts_dd.press(bar.account, x, y);
-                self.dropdown_outcome(cx.now(), o);
+                self.dropdown_outcome(cx.now, o);
             }
             Some(Target::Search) => {
                 self.focus = Focus::Search;
-                self.field_press(x, y, cx.mods(), cx.now());
+                self.field_press(x, y, cx.mods, cx.now);
             }
             Some(Target::Entry(e)) => {
                 self.focus = Focus::List;
-                if cx.mods().ctrl
+                if cx.mods.ctrl
                     && let Some(i) = self.session_at(e)
                     && self.toggle_archive_pick(i)
                 {
-                    return;
+                    return MouseAction::Done;
                 }
-                if let Some(action) = list::press_entry(self, e, clicks, cx.mods().shift) {
-                    self.command(cx.now(), action, None);
+                if let Some(action) = list::press_entry(self, e, clicks, cx.mods.shift) {
+                    self.command(cx.now, action, None);
                 }
             }
             Some(t) => self.pressed = Some(t),
             None => {}
         }
+        MouseAction::Done
     }
 
-    fn release(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) {
-        if let Some(p) = &mut self.palette {
-            let o = crate::fieldmouse::with_gfx(|gfx| p.pointer_release((x, y), cx.now(), gfx));
-            self.palette_outcome(cx, o);
-            return;
-        }
-        if self.field_release(x, y, cx.now()) || self.folder_scroll_release(x, y) || self.list_bar_release(x, y) {
-            return;
-        }
-        if self.chat_end_drag(Some((x, y))) {
-            return;
-        }
-        if let Some(t @ Target::Chat(_)) = self.pressed {
-            self.pressed = None;
-            if self.nothing_over() && self.hit(x, y) == Some(t) && self.same_chat_press(t) {
-                self.activate(cx, t, x);
+    fn release(&mut self, cx: Mouse, x: f32, y: f32, button: Button, owner: PressOwner) -> MouseAction {
+        match owner {
+            PressOwner::Palette => {
+                if let Some(p) = &mut self.palette {
+                    let o = crate::fieldmouse::with_gfx(|gfx| p.pointer_release((x, y), cx.now, gfx));
+                    self.palette_outcome(cx.now, o);
+                }
             }
-            return;
-        }
-        if self.tabs.drag.take().is_some() {
-            return;
-        }
-        if matches!(
-            self.pressed,
-            Some(Target::UsageLines | Target::UsageRefresh | Target::UsageOpenAs | Target::UsagePopup)
-        ) {
-            if let Some(t) = self.pressed.take().filter(|t| self.hit(x, y) == Some(*t)) {
-                self.activate(cx, t, x);
+            PressOwner::Accounts => {
+                let o = self.accounts_dd.release(Bar::layout(cx.size.0).account, x, y);
+                self.dropdown_outcome(cx.now, o);
             }
-            return;
-        }
-        if self.pressed.is_none() && self.opencode_chat_active() && self.opencode_chat_release(cx, x, y, Button::Left) {
-            return;
-        }
-        if self.term_release(x, y, Button::Left, cx.mods()) {
-            return;
-        }
-        if self.session_release(cx, x, y) {
-            return;
-        }
-        if self.release_divider() {
-            cx.request_redraw_all();
-            return;
-        }
-        if self.splitter.release() {
-            self.save_window();
-            return;
-        }
-        if self.accounts_dd.is_open() || self.accounts_dd.pressed() {
-            let bar = Bar::layout(cx.size().0);
-            let o = self.accounts_dd.release(bar.account, x, y);
-            self.dropdown_outcome(cx.now(), o);
-            return;
-        }
-        if let Some((_, menu)) = &mut self.menu {
-            if menu.contains(x, y) {
-                menu.pointer(x, y);
-                self.menu_chosen(cx);
+            PressOwner::Menu(pressed) => {
+                if let Some((kind, menu)) = &mut self.menu
+                    && *kind == pressed
+                    && menu.contains(x, y)
+                {
+                    menu.pointer(x, y);
+                    return self.menu_chosen(cx.now);
+                }
             }
-            return;
+            PressOwner::Settings => {
+                if !self.field_release(x, y, cx.now)
+                    && let Some(Dialog::Settings(form)) = &mut self.dialog
+                {
+                    let o = form.release(x, y);
+                    dialogs::settings_event(self, o);
+                }
+            }
+            PressOwner::OpenCode(tab) => {
+                if tab == self.tabs.active && self.opencode_chat_active() {
+                    self.opencode_chat_release(cx.now, cx.mods, x, y, button);
+                }
+            }
+            PressOwner::Terminal(tab) => {
+                if tab == self.tabs.active {
+                    self.term_release(x, y, button, cx.mods);
+                }
+            }
+            PressOwner::Session(tab) => {
+                if tab == self.tabs.active {
+                    return MouseAction::Session(x, y);
+                }
+            }
+            PressOwner::Chat(tab) => {
+                let pressed = self.pressed.take();
+                if self.tabs.active == tab
+                    && !self.field_release(x, y, cx.now)
+                    && !self.chat_end_drag(Some((x, y)))
+                    && let Some(t) = pressed
+                    && self.nothing_over()
+                    && self.hit(x, y) == Some(t)
+                    && self.same_chat_press(t)
+                {
+                    return MouseAction::Activate(t, x);
+                }
+            }
+            PressOwner::Window => {
+                if self.field_release(x, y, cx.now)
+                    || self.folder_scroll_release(x, y)
+                    || self.list_bar_release(x, y)
+                    || self.tabs.drag.take().is_some()
+                {
+                    return MouseAction::Done;
+                }
+                if self.release_divider() {
+                    return MouseAction::Redraw;
+                }
+                if self.splitter.release() {
+                    self.save_window();
+                    return MouseAction::Done;
+                }
+                if let Some(t) = self.pressed.take()
+                    && self.hit(x, y) == Some(t)
+                {
+                    return MouseAction::Activate(t, x);
+                }
+            }
         }
-        if let Some(Dialog::Settings(form)) = &mut self.dialog {
-            let o = form.release(x, y);
-            dialogs::settings_event(self, o);
-            return;
-        }
-        if let Some(t) = self.pressed.take()
-            && self.hit(x, y) == Some(t)
-        {
-            self.activate(cx, t, x);
-        }
+        MouseAction::Done
     }
 
     /// The window lost the keyboard. A button held through Alt+Tab or a dialog never sends its
     /// release (winit reports none when the capture goes), so every drag and press ends here as
     /// if it were let go off every control: what a drag reached stays, nothing is clicked.
     pub(crate) fn pointer_lost(&mut self) {
+        self.mouse_presses.clear();
         self.list_press = None;
         self.pressed = None;
         self.field_mouse.cancel();

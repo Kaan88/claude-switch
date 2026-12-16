@@ -944,10 +944,6 @@ impl AppState {
         pressed
     }
 
-    pub fn chat_press(&mut self, cx: &Cx<'_, Msg>, target: Option<Target>, x: f32, y: f32, clicks: u32) -> bool {
-        self.chat_press_at(target, x, y, clicks, cx.mods(), cx.now())
-    }
-
     pub(crate) fn chat_press_at(
         &mut self,
         target: Option<Target>,

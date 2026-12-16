@@ -1,6 +1,5 @@
 use super::*;
 use crate::dialogs::PeekInput;
-use crate::tabs::fixed;
 use crate::windowlook;
 use mdshared_ui::gfx::Painter;
 use mdshared_ui::host::{App, Event};
@@ -175,61 +174,19 @@ impl AppState {
                 self.refresh_pointer(cx);
                 cx.request_redraw_all();
             }
-            Event::Press { x, y, button: Button::Left, clicks } => self.press(cx, x, y, clicks),
-            Event::Release { x, y, button: Button::Left } => self.release(cx, x, y),
-            Event::Press { x, y, button: Button::Right, .. } if self.palette.is_some() => {
-                let p = self.palette.as_mut().unwrap();
-                let o = crate::fieldmouse::with_gfx(|gfx| p.secondary_press((x, y), cx.now(), gfx));
-                self.palette_outcome(cx, o);
-            }
-            Event::Press { x, y, button: Button::Right, .. } if self.field_menu(x, y, cx.now()) => {}
-            Event::Press { x, y, button, clicks } => {
-                self.field_mouse.cancel();
-                if !self.nothing_over() || self.picture_overlay() {
-                    return;
-                }
-                match self.hit(x, y) {
-                    // The find bar is over the conversation: it takes the right press (the field has its own menu).
-                    Some(Target::Find(_)) if button == Button::Right => {}
-                    _ if button == Button::Right && self.conversation_menu(x, y) => {}
-                    Some(Target::Tab(id) | Target::TabClose(id)) if button == Button::Middle && !fixed(id) => {
-                        self.ask_close_tab(id)
+            Event::Press { .. } | Event::Release { .. } => {
+                let input = Mouse { size: cx.size(), scale: cx.scale(), now: cx.now(), mods: cx.mods() };
+                match self.mouse_event(input, event) {
+                    MouseAction::Ignore => return,
+                    MouseAction::Done => {}
+                    MouseAction::Title(2) => cx.title_double_click(),
+                    MouseAction::Title(_) => cx.drag_window(),
+                    MouseAction::Activate(t, x) => self.activate(cx, t, x),
+                    MouseAction::Session(x, y) => {
+                        self.session_release(cx, x, y);
                     }
-                    Some(Target::Tab(id) | Target::TabClose(id)) if button == Button::Right && !fixed(id) => {
-                        self.tab_menu(id, Rect::new(x, y, 0.0, 0.0));
-                    }
-                    _ if self.opencode_chat_active() && self.opencode_chat_area.contains(x, y) => {
-                        self.opencode_chat_press(cx, x, y, button, clicks);
-                    }
-                    Some(Target::Terminal) => self.term_press(x, y, button, clicks, cx.mods()),
-                    Some(Target::Chat(crate::view::chat::Control::Editor)) if button == Button::Right => {
-                        self.chat_editor_menu(x, y);
-                    }
-                    Some(Target::Chat(crate::view::chat::Control::Context)) if button == Button::Right => {
-                        if let Some(id) = self.tabs.active {
-                            let anchor = self
-                                .rect_of(Target::Chat(crate::view::chat::Control::Context))
-                                .unwrap_or(Rect::new(x, y, 0.0, 0.0));
-                            self.tab_handover_point_menu(id, anchor);
-                        }
-                    }
-                    Some(Target::Entry(e) | Target::Pin(e) | Target::ArchivePick(e)) if button == Button::Right => {
-                        self.mouse = (x, y);
-                        self.row_anchor = None;
-                        self.focus = Focus::List;
-                        self.row_menu(e, Rect::new(x, y, 0.0, 0.0));
-                        self.row_menu_shift(cx.mods().shift);
-                    }
-                    _ => return,
-                }
-            }
-            Event::Release { x, y, button } => {
-                if self.opencode_chat_active() {
-                    if !self.opencode_chat_release(cx, x, y, button) {
-                        return;
-                    }
-                } else if self.picture_overlay() || !self.term_release(x, y, button, cx.mods()) {
-                    return;
+                    MouseAction::Redraw => cx.request_redraw_all(),
+                    MouseAction::Menu(kind, id) => self.host_menu(cx, kind, id),
                 }
             }
             Event::Wheel { dx, dy, .. } if self.nothing_over() && self.terminal_shown() && !self.usage.popup.open => {
@@ -287,7 +244,7 @@ impl AppState {
                 if let Some(p) = &mut self.palette {
                     let shift = Mods { shift: true, ..Mods::default() };
                     let o = crate::fieldmouse::with_gfx(|gfx| p.key_with_menu(&KeyName::F(10), shift, None, gfx));
-                    self.palette_outcome(cx, o);
+                    self.palette_outcome(cx.now(), o);
                 } else if !self.context_key() {
                     return;
                 }

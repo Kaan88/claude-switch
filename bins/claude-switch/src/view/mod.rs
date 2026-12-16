@@ -880,8 +880,7 @@ impl AppState {
         }
     }
 
-    pub fn session_press(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, clicks: u32) -> bool {
-        let mods = cx.mods();
+    pub fn session_press(&mut self, width: f32, mods: mdshared_ui::keys::Mods, x: f32, y: f32, clicks: u32) -> bool {
         if let Some(reader) = self.shown_reader() {
             if reader.press(x, y, clicks, mods) {
                 self.pressed = None;
@@ -890,7 +889,6 @@ impl AppState {
             }
             return false;
         }
-        let width = cx.size().0;
         let overlay = self.picture_overlay();
         if !overlay
             && !self.chat_active()
@@ -925,7 +923,7 @@ impl AppState {
             self.clear_session_text_focus();
         }
         if over && let Some(pane) = self.shown_pane(width) {
-            if pane.ui.press(x, y, clicks, cx.mods(), &mut pane.model) {
+            if pane.ui.press(x, y, clicks, mods, &mut pane.model) {
                 let cwd = pane.cwd.clone();
                 self.attach_picker(Some(&cwd), false);
             }
