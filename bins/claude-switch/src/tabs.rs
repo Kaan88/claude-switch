@@ -203,15 +203,6 @@ impl Tab {
         self.opencode_chat.as_ref()?.attach().session.filter(|s| crate::opencode_chat_tab::valid_id(s))
     }
 
-    /// During a flip the old terminal stays alive behind the picker or
-    /// attaching chat. Its launch hint cannot identify the visible client.
-    pub(crate) fn visible_opencode_terminal_session(&self) -> Option<&str> {
-        if self.is_opencode_chat() {
-            return None;
-        }
-        self.opencode_companion.as_deref()
-    }
-
     pub(crate) fn owns_opencode_chat(&self, sid: &str) -> bool {
         self.opencode_chat.as_ref().is_some_and(|pane| {
             let attach = pane.attach();
