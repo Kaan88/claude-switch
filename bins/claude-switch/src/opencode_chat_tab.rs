@@ -55,6 +55,7 @@ pub struct DrawCtx {
 /// Actions a [`ChatPane`] can ask the window host to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
+    ReviewWork,
     /// Open another native chat in the source folder. None requests a fresh tab.
     OpenSession(Option<crate::opencode_chat::types::SessionTarget>),
     /// Open this session in an OpenCode terminal tab beside the chat tab.
@@ -107,6 +108,9 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    fn session_missing(&self) -> bool {
+        false
+    }
     fn attached(&self) -> bool {
         true
     }
@@ -593,6 +597,7 @@ impl AppState {
             return;
         }
         let draft = pane.draft();
+        let session = session.filter(|_| !pane.session_missing());
         let start = session.clone().map_or(crate::opencode_tab::Start::Fresh, crate::opencode_tab::Start::Session);
         match self.opencode_term(&attach.folder, &start) {
             Ok(term) => {
@@ -867,7 +872,17 @@ impl AppState {
             self.error("Could not open OpenCode in terminal", "The session id is not valid.".into());
             return;
         }
-        match self.open_opencode_tab(folder, crate::opencode_tab::Start::Session(session.to_owned())) {
+        let missing = self
+            .tabs
+            .get(chat_tab)
+            .and_then(|tab| tab.opencode_chat.as_ref())
+            .is_some_and(|pane| pane.session_missing());
+        let start = if missing {
+            crate::opencode_tab::Start::Fresh
+        } else {
+            crate::opencode_tab::Start::Session(session.to_owned())
+        };
+        match self.open_opencode_tab(folder, start) {
             Ok(new_id) => {
                 self.tabs.place_after(new_id, chat_tab);
             }
@@ -1170,6 +1185,13 @@ impl AppState {
                         if source.pending_opencode.take().is_some() {
                             self.autosave_soon(now);
                         }
+                    }
+                }
+                HostAction::ReviewWork => {
+                    if self.tabs.get(tab_id).is_some_and(|tab| tab.can_review_work()) {
+                        self.review_opencode_work(tab_id);
+                    } else {
+                        self.toast("There is no unfinished work in this tab.".into(), now);
                     }
                 }
                 HostAction::OpenTerminal => self.ask_open_opencode_terminal(tab_id),

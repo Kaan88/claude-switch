@@ -68,6 +68,7 @@ impl Harness {
                 Effect::Update(Update::PutBack { text, .. }) => {
                     self.put_backs.push(text.clone());
                 }
+                Effect::CancelWake => self.wakes.clear(),
                 Effect::WakeAt(at) => {
                     self.wakes.push(*at);
                 }
@@ -3377,4 +3378,51 @@ fn lost_reason_then_empty_reject_with_event_first_has_no_reason_receipt() {
     assert!(h.status.answers.succeeded.is_empty());
     h.reply(ticket, Ok(Value::Null));
     assert!(h.status.answers.succeeded.is_empty());
+}
+
+#[test]
+fn history_deleted_session_cancels_pending_wakes() {
+    for metadata in [false, true] {
+        let mut h = Harness::new(attach_session("ses_deleted"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        let (session, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
+        let (messages, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+        let (transient, gone) = if metadata { (messages, session) } else { (session, messages) };
+        h.reply(transient, Err(RequestError::Lost));
+        assert!(h.chat.next_wake().is_some());
+        h.reply(gone, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "gone".into() }));
+        let count = h.all_calls.len();
+        h.reply_all_sync_empty("ses_deleted");
+        h.advance(Duration::from_secs(60));
+        h.feed(Input::Tick);
+        h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+        assert_eq!(h.all_calls.len(), count);
+        assert!(h.wakes.is_empty() && h.chat.next_wake().is_none() && h.chat.scheduled_wake.is_none());
+        assert!(h.status.session_missing && h.status.session_sync_pending);
+    }
+}
+
+#[test]
+fn history_queue_rejections_back_off_and_never_unlock_writes() {
+    let mut h = Harness::new(attach_session("ses_history"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let history = |r: &Request| matches!(r, Request::Messages { cursor: None, .. });
+    for delay in [500, 1000, 2000] {
+        let (ticket, _) = h.take_call(history).unwrap();
+        h.reply_all_sync_empty("ses_history");
+        h.reply(ticket, Err(RequestError::NotSent));
+        assert!(h.status.session_sync_pending && !h.status.loaded);
+        h.advance(Duration::from_millis(delay - 1));
+        h.feed(Input::Tick);
+        assert!(h.take_call(history).is_none());
+        h.advance(Duration::from_millis(1));
+        h.feed(Input::Tick);
+    }
+    h.feed(Input::Command(send_cmd("still typing")));
+    assert_eq!(h.put_backs, ["still typing"]);
+    assert_eq!(h.prompt_count(), 0);
+    let (ticket, _) = h.take_call(history).unwrap();
+    h.reply(ticket, Ok(json!({"data":[]})));
+    assert!(h.status.loaded && !h.status.session_sync_pending);
+    assert_eq!(h.prompt_count(), 0);
 }

@@ -56,6 +56,9 @@ const MENU_PASTE_PLAIN: u32 = 4;
 const ACT_START_SERVER: u32 = 1;
 const ACT_OPEN_TERMINAL: u32 = 2;
 const ACT_REDO: u32 = 3;
+pub(super) const ACT_RETRY_HISTORY: u32 = 4;
+pub(super) const ACT_REVIEW_WORK: u32 = 5;
+const ACT_NEW_CHAT: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolbarHit {
@@ -107,6 +110,8 @@ pub(super) enum ComposerAction {
     Redo,
     Stop,
     StartServer,
+    RetryHistory,
+    ReviewWork,
     OpenTerminal,
     ListSessions(u64),
     NewSession,
@@ -1109,6 +1114,9 @@ impl Composer {
         if let Some(pressed) = self.notice_pressed.take() {
             if self.hit_notice(x, y) == Some(pressed) {
                 return match pressed {
+                    InfoHit::Action(ACT_RETRY_HISTORY) => ComposerAction::RetryHistory,
+                    InfoHit::Action(ACT_REVIEW_WORK) => ComposerAction::ReviewWork,
+                    InfoHit::Action(ACT_NEW_CHAT) => ComposerAction::NewSession,
                     InfoHit::Action(ACT_START_SERVER) => ComposerAction::StartServer,
                     InfoHit::Action(ACT_OPEN_TERMINAL) => ComposerAction::OpenTerminal,
                     InfoHit::Action(ACT_REDO) => ComposerAction::Redo,
@@ -1649,6 +1657,24 @@ pub(super) fn state_infobar(status: &Status) -> Option<InfoBar> {
             ))
         }
         LinkState::Ready { .. } => {
+            if status.session_missing {
+                return Some(InfoBar::new(Severity::Warning, "", "This session no longer exists on this server. You can close this tab or open a fresh terminal.")
+                    .closable(false)
+                    .action(ACT_RETRY_HISTORY, "Retry")
+                    .action(ACT_REVIEW_WORK, "Review unfinished work")
+                    .action(ACT_NEW_CHAT, "New chat"));
+            }
+            if status.history_failed && !status.wrong_location {
+                return Some(
+                    InfoBar::new(Severity::Error, "", "Could not load conversation history. Sending is paused.")
+                        .closable(false)
+                        .side_actions(true)
+                        .action_with(ACT_RETRY_HISTORY, "Retry", ActionKind::Secondary),
+                );
+            }
+            if status.session.is_some() && !status.loaded && !status.wrong_location {
+                return Some(InfoBar::new(Severity::Info, "", "Loading conversation history…").closable(false));
+            }
             if let Some(busy) = &status.revert_busy {
                 let text = match busy {
                     RevertBusy::Interrupting { .. } => "Stopping current turn before undo…",

@@ -75,7 +75,8 @@ impl Default for HubConfig {
             urgent_workers: 2,
             max_updates_per_chat: 256,
             max_sse_queue: 256,
-            max_pending_normal: 64,
+            // Ten restored sessions can enqueue 11 reads each before any worker finishes.
+            max_pending_normal: 128,
             max_pending_urgent: 32,
             magic_context: magic_context::Storage::System,
         }
@@ -1064,6 +1065,11 @@ impl Coordinator {
                         chat.wake_at = Some(chat.wake_at.map_or(when, |old| old.min(when)));
                     }
                 }
+                Effect::CancelWake => {
+                    if let Some(chat) = self.chats.get_mut(&chat_id) {
+                        chat.wake_at = None;
+                    }
+                }
                 Effect::StartServer => {
                     self.request_start_server(now);
                 }
@@ -1265,7 +1271,8 @@ impl Coordinator {
         let inbox = Arc::clone(&self.inbox);
         let location = request.revert_precondition().and_then(|_| chat.machine.write_location());
         let pool = if urgent { &self.urgent_pool } else { &self.normal_pool };
-        if !pool.try_submit(move || {
+        let history = matches!(request, Request::Messages { cursor: None, .. });
+        if !pool.try_submit_with_priority(history, move || {
             let result = client.call_in_location(
                 &request,
                 &cancel,

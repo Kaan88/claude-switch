@@ -66,6 +66,7 @@ const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
 /// What `OpenCodePane` asks its host (tab/window) to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
+    ReviewWork,
     NewSession,
     OpenTerminal,
     Copy(String),
@@ -232,8 +233,13 @@ impl OpenCodePane {
                 state: if u.cancelling { SendState::Cancelling } else { SendState::Uncertain },
             })
             .collect();
-        let status =
-            Status { session: attach.session, project: attach.project, outgoing: seeded_outgoing, ..Status::default() };
+        let status = Status {
+            session_sync_pending: attach.session.is_some(),
+            session: attach.session,
+            project: attach.project,
+            outgoing: seeded_outgoing,
+            ..Status::default()
+        };
         let mut pane = Self {
             port,
             folder: attach.folder,
@@ -993,7 +999,8 @@ impl OpenCodePane {
     }
 
     fn is_welcome(&self) -> bool {
-        self.model.items.is_empty()
+        self.status.session.is_none()
+            && self.model.items.is_empty()
             && self.status.outgoing.is_empty()
             && self.staged_sends.is_empty()
             && self.status.asks.is_empty()
@@ -1009,6 +1016,7 @@ impl OpenCodePane {
         match self.status.link {
             LinkState::Connecting => Some("Connecting to OpenCode…"),
             LinkState::Starting => Some("Starting OpenCode…"),
+            _ if self.status.session.is_some() => None,
             _ if !self.status.loaded => Some("Reading the conversation…"),
             _ => None,
         }
@@ -1442,6 +1450,11 @@ impl OpenCodePane {
                     | ComposerAction::Redo
             )
         {
+            // The history banner updates itself on recovery. A composer notice
+            // would linger after the draft becomes sendable.
+            if self.status.history_failed || (self.status.session.is_some() && !self.status.loaded) {
+                return Some(PaneEvent::Redraw);
+            }
             self.composer.set_notice(
                 self.status
                     .notice
@@ -1513,6 +1526,13 @@ impl OpenCodePane {
             ComposerAction::Stop => {
                 if !self.port.send(Command::Stop) {
                     self.composer.set_notice("Could not send Stop right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::ReviewWork => Some(PaneEvent::ReviewWork),
+            ComposerAction::RetryHistory => {
+                if !self.port.send(Command::RetryHistory) {
+                    self.composer.set_notice("OpenCode is busy. Try again.");
                 }
                 Some(PaneEvent::Redraw)
             }
@@ -2512,6 +2532,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
     if let Some(ev) = ev {
         match ev {
             PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
+            PaneEvent::ReviewWork => out.actions.push(HostAction::ReviewWork),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
@@ -2523,6 +2544,9 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    fn session_missing(&self) -> bool {
+        self.status.session_missing
+    }
     fn attached(&self) -> bool {
         matches!(self.status.link, LinkState::Ready { .. })
             && !self.status.wrong_location

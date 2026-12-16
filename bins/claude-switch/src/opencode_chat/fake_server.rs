@@ -260,6 +260,30 @@ impl FakeServer {
         self.on_empty_array(format!("/api/session?parentID={session}"));
     }
 
+    pub fn history_hub(&self, root: &Path, capacity: Option<usize>) -> super::hub::Hub {
+        let registration = root.join("service.json");
+        self.write_registration(&registration);
+        self.stub_chat_catalogs();
+        let mut config = super::hub::HubConfig::default();
+        config.link.registration_path = Some(registration);
+        config.link.start_server = Arc::new(|| Err("test server only".into()));
+        config.magic_context = super::magic_context::Storage::Disabled;
+        if let Some(limit) = capacity {
+            config.normal_workers = 1;
+            config.max_pending_normal = limit;
+        }
+        super::hub::Hub::with_config(config)
+    }
+
+    pub fn stub_history(&self, folder: &Path, session: &str) {
+        let data = json!({"id":session,"location":{"directory":folder}});
+        self.on("GET", format!("/api/session/{session}"), move |_| ResponseAction::Json {
+            status: 200,
+            body: json!({"data":data}),
+        });
+        self.stub_empty_session_reads(session);
+    }
+
     fn on_empty_array(&self, target: String) {
         self.on("GET", target, |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
     }

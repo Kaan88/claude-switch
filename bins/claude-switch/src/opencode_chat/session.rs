@@ -52,6 +52,7 @@ const MAX_SEEN_EVENT_IDS: usize = 8192;
 const MAX_BUFFERED_EVENTS: usize = 4096;
 const GAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SESSION_METADATA_RETRY: &str = "Could not verify OpenCode session and undo state. Retrying before sending.";
+const HISTORY_ATTEMPTS: u32 = 3;
 const SESSION_METADATA_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
@@ -104,7 +105,8 @@ impl PendingCall {
 struct SyncState {
     generation: u64,
     pending_session: bool,
-    pending_messages: bool,
+    history_failures: u32,
+    history_retry_at: Option<Instant>,
     pending_inbox: bool,
     pending_active: bool,
     pending_permissions: bool,
@@ -126,7 +128,8 @@ impl SyncState {
         Self {
             generation,
             pending_session: preloaded_session.is_none(),
-            pending_messages: true,
+            history_failures: 0,
+            history_retry_at: None,
             pending_inbox: true,
             pending_active: true,
             pending_permissions: true,
@@ -146,7 +149,7 @@ impl SyncState {
 
     fn all_settled(&self) -> bool {
         !self.pending_session
-            && !self.pending_messages
+            && self.messages_body.is_some()
             && !self.pending_inbox
             && !self.pending_active
             && !self.pending_permissions
@@ -160,6 +163,7 @@ pub struct Chat {
     checking: Option<u64>,
     session_check: Option<super::types::SessionCheck>,
     wrong_location: bool,
+    session_missing: bool,
     folder: PathBuf,
     session: Option<String>,
     /// Client-chosen session ID for a not-yet-created chat. Used by `CreateSession` and probed
@@ -240,6 +244,7 @@ impl Chat {
             checking: None,
             session_check: None,
             wrong_location: false,
+            session_missing: false,
             folder: attach.folder,
             session,
             planned_session,
@@ -310,7 +315,8 @@ impl Chat {
     }
 
     fn session_sync_pending(&self) -> bool {
-        self.sync.is_some()
+        (self.session.is_some() && !self.loaded)
+            || self.sync.is_some()
             || self.replaying_sync
             || self.session_metadata_unknown
             || (self.planned_session.is_some() && !self.planned_session_absent)
@@ -403,6 +409,9 @@ impl Chat {
         if !matches!(self.link, LinkState::Unsupported { .. }) {
             self.link = LinkState::Ready { version };
         }
+        if self.session_missing {
+            return;
+        }
         self.agents_retries = 0;
         self.models_retries = 0;
         self.agents_retry_at = None;
@@ -461,6 +470,27 @@ impl Chat {
         );
     }
 
+    // Discard replies from the previous attempt even when Retry uses the same connection.
+    fn abandon_snapshot(&mut self) {
+        self.sync = None;
+        self.clear_metadata_notice();
+        self.session_metadata_unknown = true;
+        self.pending_calls.retain(|_, call| {
+            !matches!(
+                call,
+                PendingCall::SyncSession { .. }
+                    | PendingCall::SyncMessages { .. }
+                    | PendingCall::SyncInbox { .. }
+                    | PendingCall::SyncActive { .. }
+                    | PendingCall::SyncPermissions { .. }
+                    | PendingCall::SyncForms { .. }
+                    | PendingCall::Children { .. }
+                    | PendingCall::RefreshSession { .. }
+                    | PendingCall::RefreshMessages { .. }
+            )
+        });
+    }
+
     fn start_session_sync(
         &mut self,
         generation: u64,
@@ -479,11 +509,7 @@ impl Chat {
         if need_session_call {
             self.call(effects, Request::Session { session: session.clone() }, PendingCall::SyncSession { generation });
         }
-        self.call(
-            effects,
-            Request::Messages { session: session.clone(), cursor: None },
-            PendingCall::SyncMessages { generation },
-        );
+        self.request_history(effects);
         let sequence = self.outbox.next_inbox_sequence();
         let sync_inbox_ticket = self.call(
             effects,
@@ -555,7 +581,7 @@ impl Chat {
     }
 
     fn handle_event(&mut self, now: Instant, generation: u64, event: Value, effects: &mut Vec<Effect>) {
-        if !self.connected || generation != self.generation {
+        if self.session_missing || !self.connected || generation != self.generation {
             return;
         }
         // Record the change on arrival even when the event itself has to wait for sync.
@@ -1066,6 +1092,23 @@ impl Chat {
         effects: &mut Vec<Effect>,
     ) {
         let Some(call) = self.pending_calls.remove(&ticket) else { return };
+        // A planned ID is a creation probe. Only an established session can be gone.
+        if let PendingCall::SyncSession { generation }
+        | PendingCall::SyncMessages { generation }
+        | PendingCall::RefreshSession { generation, .. }
+        | PendingCall::RefreshMessages { generation, .. } = &call
+            && *generation == self.generation
+            && self.connected
+            && self.session.is_some()
+            && matches!(result, Err(RequestError::Refused { status: 404, .. }))
+        {
+            self.abandon_snapshot();
+            self.session_missing = true;
+            self.loaded = false;
+            self.scheduled_wake = None;
+            effects.push(Effect::CancelWake);
+            return;
+        }
         // A list or a previous connection can be stale. Until the current snapshot
         // proves ownership, no buffered content or pending write may become live.
         if let PendingCall::ProbePlannedSession { generation, .. }
@@ -1108,6 +1151,7 @@ impl Chat {
                         self.clear_metadata_notice();
                         self.planned_probe_retry_at = None;
                         self.session = Some(session.clone());
+                        self.loaded = false;
                         self.planned_session = None;
                         self.planned_session_absent = false;
                         self.apply_session_info(&body);
@@ -1157,21 +1201,22 @@ impl Chat {
                 if let Some(sync) = self.sync.as_mut()
                     && sync.generation == generation
                 {
-                    sync.pending_messages = false;
                     match result {
-                        Ok(body) => sync.messages_body = Some(body),
-                        Err(RequestError::Refused { status: 404, .. }) => {
-                            self.notice = Some("That session was not found on the OpenCode server.".to_owned());
+                        Ok(body) if reducer::valid_history(&body) => {
+                            sync.messages_body = Some(body);
+                            self.maybe_finish_sync(now, effects);
                         }
-                        Err(RequestError::Refused { status, tag, message }) => {
-                            self.notice = Some(format_refusal(status, &tag, &message));
+                        failure => {
+                            sync.history_failures += 1;
+                            // NotSent includes queue saturation. Keep retrying automatically
+                            // even when the user can already choose Retry.
+                            if sync.history_failures < HISTORY_ATTEMPTS || matches!(failure, Err(RequestError::NotSent))
+                            {
+                                let delay = Duration::from_millis(500) * (1 << (sync.history_failures - 1));
+                                sync.history_retry_at = Some(now + delay);
+                            }
                         }
-                        Err(RequestError::Unreadable(why)) => {
-                            self.notice = Some(format!("Could not read conversation history: {why}"));
-                        }
-                        Err(_) => {}
                     }
-                    self.maybe_finish_sync(now, effects);
                 }
             }
             PendingCall::SyncInbox { generation, sequence } => {
@@ -1961,6 +2006,22 @@ impl Chat {
         }
     }
 
+    fn request_history(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(session) = self.session.clone()
+            && let Some(sync) = &mut self.sync
+        {
+            sync.history_retry_at = None;
+            if sync.history_failures >= HISTORY_ATTEMPTS {
+                sync.history_failures = 0;
+            }
+            self.call(
+                effects,
+                Request::Messages { session, cursor: None },
+                PendingCall::SyncMessages { generation: self.generation },
+            );
+        }
+    }
+
     fn retry_session_metadata(&mut self, now: Instant) {
         self.notice = Some(SESSION_METADATA_RETRY.to_owned());
         self.session_metadata_retry_at = Some(now + SESSION_METADATA_RETRY_DELAY);
@@ -2042,6 +2103,17 @@ impl Chat {
         }
         let handover = matches!(command, Command::Handover { .. });
         match command {
+            Command::RetryHistory => {
+                if self.connected
+                    && (self.session_missing
+                        || self.sync.as_ref().is_some_and(|sync| sync.history_failures >= HISTORY_ATTEMPTS))
+                    && let Some(session) = self.session.clone()
+                {
+                    self.abandon_snapshot();
+                    self.session_missing = false;
+                    self.start_session_sync(self.generation, session, None, effects);
+                }
+            }
             Command::CheckSession { request, session } => self.check_session(request, session, effects),
             Command::ListSessions { request } => self.list_sessions(request, effects),
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
@@ -2439,7 +2511,7 @@ impl Chat {
 
     fn handle_tick(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.scheduled_wake = None;
-        if !self.connected {
+        if self.session_missing || !self.connected {
             return;
         }
         let generation = self.generation;
@@ -2519,6 +2591,10 @@ impl Chat {
                     self.refresh_session(effects);
                 }
             }
+        }
+
+        if self.sync.as_ref().and_then(|sync| sync.history_retry_at).is_some_and(|at| now >= at) {
+            self.request_history(effects);
         }
 
         // 5. Retry `NotSent` prompts or `CreateSession`.
@@ -2839,6 +2915,7 @@ impl Chat {
             sessions: self.sessions.clone(),
             session_check: self.session_check.clone(),
             wrong_location: self.wrong_location,
+            session_missing: self.session_missing,
             compaction: self.actions.compaction.clone(),
             revert,
             revert_busy: self.actions.revert_busy.clone(),
@@ -2874,6 +2951,7 @@ impl Chat {
             asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
             has_earlier: self.conversation.has_earlier(),
             loaded: self.loaded,
+            history_failed: self.sync.as_ref().is_some_and(|sync| sync.history_failures >= HISTORY_ATTEMPTS),
             session_sync_pending: self.session_sync_pending(),
             notice: if self.wrong_location { Some(listing::WRONG_LOCATION.into()) } else { self.notice.clone() },
             acknowledged_operation: self.acknowledged_operation,
@@ -2882,7 +2960,7 @@ impl Chat {
     }
 
     fn next_wake(&self) -> Option<Instant> {
-        if !self.connected {
+        if self.session_missing || !self.connected {
             return None;
         }
         [
@@ -2891,6 +2969,7 @@ impl Chat {
             self.models_retry_at,
             self.planned_probe_retry_at,
             self.session_metadata_retry_at,
+            self.sync.as_ref().and_then(|sync| sync.history_retry_at),
             self.asks.next_deadline(),
             self.outbox.next_deadline(),
             self.panels.next_deadline(),

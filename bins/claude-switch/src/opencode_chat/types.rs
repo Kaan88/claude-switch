@@ -396,6 +396,8 @@ pub struct Status {
     pub loaded: bool,
     /// Session and revert state are still being synchronized.
     pub session_sync_pending: bool,
+    pub history_failed: bool,
+    pub session_missing: bool,
     /// One line for the user: what went wrong, or why something is off.
     pub notice: Option<String>,
     /// Last recovery operation processed on this port. Commands are consumed in port order.
@@ -423,6 +425,7 @@ pub enum Update {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    RetryHistory,
     CheckSession {
         request: u64,
         session: String,
@@ -780,6 +783,7 @@ pub enum Effect {
     MagicContext { seq: u64, request: crate::opencode_chat::panels::MagicContextRequest },
     Update(Update),
     WakeAt(Instant),
+    CancelWake,
     StartServer,
 }
 
