@@ -412,15 +412,12 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             let later = shots::show(&mut st, id, shots::IDLE, now);
             use super::question::{Hit, press};
             let tab = shots::tab(&mut st, id);
-            press(tab, later, Hit::Option(1));
-            press(tab, later, Hit::Page(1));
-            press(tab, later, Hit::Option(0));
-            press(tab, later, Hit::Option(2));
-            tab.pane.as_mut().unwrap().chat.question.field.set_text("alerts");
+            press(tab, later, Hit::FormOption(0, 1));
+            press(tab, later, Hit::FormOption(1, 0));
+            press(tab, later, Hit::FormOption(1, 2));
+            tab.pane.as_mut().unwrap().chat.question.form.fields[1].set_text("alerts");
             if state == "form-submit" {
-                press(tab, later, Hit::Page(2));
-                press(tab, later, Hit::Option(0));
-                press(tab, later, Hit::Page(3));
+                press(tab, later, Hit::FormOption(2, 0));
             }
             (demo, st, later)
         }

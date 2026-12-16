@@ -208,7 +208,7 @@ impl Draw<'_> {
             .collect();
         let before = hits.len();
         let list_y = y;
-        y += self.choices(p, hits, inner.x, y, inner.w, &rows, true, cards::Density::Plain) + 10.0;
+        y += self.choices(p, hits, inner.x, y, inner.w, &rows, true, cards::Density::Plain, cards::ChoiceKind::Plain, false) + 10.0;
         let top = list_y + shown.highlight as f32 * cards::CHOICE_ROW;
         p.rbox(Rect::new(inner.x + 3.0, top + 7.0, 3.0, cards::CHOICE_ROW - 14.0), 1.5, pal.accent);
         let highlighted = Target::Chat(Control::Question(Hit::Option(shown.highlight)));

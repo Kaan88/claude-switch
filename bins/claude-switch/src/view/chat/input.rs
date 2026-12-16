@@ -789,12 +789,13 @@ impl AppState {
         if !self.chat_takes_input() {
             return false;
         }
-        let chat = &mut self.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat;
+        let pane = self.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+        let chat = &mut pane.chat;
         if chat.hold_shell_key() {
             return true;
         }
         chat.typed_at = Some(cx.now());
-        if super::question::text(chat, text) {
+        if super::question::text(chat, &pane.model, text) {
             return true;
         }
         if chat.question.docked() {
@@ -816,15 +817,35 @@ impl AppState {
         true
     }
 
-    /// Whether `target` is the answer field of the question or permission card.
+    /// Maps a card text-field target to its [`FieldId`], if `target` is one.
+    pub(crate) fn question_field_id(target: Target) -> Option<crate::fieldmouse::FieldId> {
+        match target {
+            Target::Chat(Control::Question(super::question::Hit::Field)) => Some(crate::fieldmouse::FieldId::Question),
+            Target::Chat(Control::Question(super::question::Hit::FormField(qi))) => {
+                Some(crate::fieldmouse::FieldId::QuestionForm(qi))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `target` is an answer field of the question or permission card.
     pub(crate) fn is_question_field(target: Target) -> bool {
-        target == Target::Chat(Control::Question(super::question::Hit::Field))
+        Self::question_field_id(target).is_some()
     }
 
     /// The card's answer field and where it was last drawn, while the card is shown.
     pub(crate) fn question_field_parts(&mut self) -> Option<(&mut TextField, Option<FieldHit>)> {
         let chat = &mut self.tabs.shown_mut()?.pane.as_mut()?.chat;
         (chat.enabled && chat.question.visible()).then(|| chat.question.field_parts()).filter(|(_, hit)| hit.is_some())
+    }
+
+    /// Question `qi`'s "Other" text field and where it was last drawn, while the form card is shown.
+    pub(crate) fn question_form_field_parts(&mut self, qi: usize) -> Option<(&mut TextField, Option<FieldHit>)> {
+        let chat = &mut self.tabs.shown_mut()?.pane.as_mut()?.chat;
+        (chat.enabled && chat.question.visible())
+            .then(|| chat.question.form_field_parts(qi))
+            .flatten()
+            .filter(|(_, hit)| hit.is_some())
     }
 
     /// The answer field of the shown card has the keyboard.
@@ -839,10 +860,31 @@ impl AppState {
             && pane.chat.question.focus
     }
 
+    /// Which card text field currently has the keyboard.
+    pub(crate) fn focused_question_field(&self) -> Option<crate::fieldmouse::FieldId> {
+        let pane = self.tabs.shown()?.pane.as_ref()?;
+        if !pane.chat.question.focus {
+            return None;
+        }
+        Some(match pane.chat.question.form.active_field {
+            Some(qi) => crate::fieldmouse::FieldId::QuestionForm(qi),
+            None => crate::fieldmouse::FieldId::Question,
+        })
+    }
+
     /// Gives the answer field the keyboard, as a click on it does.
     pub(crate) fn focus_question_field(&mut self) {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
             pane.chat.question.focus = true;
+            pane.chat.question.form.active_field = None;
+        }
+    }
+
+    /// Gives question `qi`'s "Other" field the keyboard, as a click on it does.
+    pub(crate) fn focus_question_form_field(&mut self, qi: usize) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+            pane.chat.question.focus = true;
+            pane.chat.question.form.active_field = Some(qi);
         }
     }
 
@@ -850,6 +892,13 @@ impl AppState {
     pub(crate) fn question_field_edited(&mut self) {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
             pane.chat.question.field_edited();
+        }
+    }
+
+    /// Question `qi`'s "Other" field changed through its menu.
+    pub(crate) fn question_form_field_edited(&mut self, qi: usize) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+            pane.chat.question.form_field_edited(qi, &pane.model);
         }
     }
 
@@ -924,6 +973,9 @@ impl AppState {
         }
         chat.drawer_focus = target == Some(Target::Terminal);
         chat.question.focus &= matches!(target, Some(Target::Chat(Control::Question(_))));
+        if !chat.question.focus {
+            chat.question.form.active_field = None;
+        }
         match target {
             Some(Target::Chat(Control::Grip)) => {
                 chat.resizing = Some((y, chat.layout.drawer.h));

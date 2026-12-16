@@ -338,7 +338,11 @@ fn subagent_may_prompt(model: &Model) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Option(usize),
+    /// Option `1` of question `0` in an all-on-one-card multi-question or multi-select form.
+    FormOption(usize, usize),
     Field,
+    /// The "Other" free-text field of question `0` in an all-on-one-card form.
+    FormField(usize),
     /// Answer a question with the field's text ("Type something").
     Answer,
     ChatAbout,
@@ -355,11 +359,6 @@ pub enum Hit {
     Escape,
     /// Click the explicitly labelled button that applies the marks in Recently blocked.
     ApplyBlocked,
-    /// A form's previous and next question in the card (nothing is sent).
-    Back,
-    Next,
-    /// A form's tab: its question, or the Submit step after the last (nothing is sent).
-    Page(usize),
     /// Send the form's answers.
     Submit,
     /// Confirm or cancel the displayed terminal review, not the transcript form's local review.
@@ -656,7 +655,7 @@ pub(super) struct Card {
     /// The notice a click got because other keys were on their way: it goes when they have.
     busy: Option<&'static str>,
     /// What the user picked in a form's card.
-    form: Picks,
+    pub(super) form: Picks,
     /// The form's question the terminal shows (the number of questions for its review), read as
     /// before every key; `None` when the screen shows none of them.
     pub(super) form_shown: Option<usize>,
@@ -665,6 +664,10 @@ pub(super) struct Card {
     pub(super) no_chat_about: bool,
     /// The previews of the question's options, as the card shows them.
     pub(in crate::view::chat) previews: preview::State,
+    /// Which question in a form owns `previews` (0 for a single question).
+    pub(super) preview_question: Option<usize>,
+    /// Last painted body viewport height, for scrolling an unanswered form question into view.
+    pub(super) body_h: f32,
     /// The card stands in the composer's place: it waits for an answer, and nothing is sent
     /// past it. (The denied permissions and the background agents sit over the composer.)
     docked: bool,
@@ -674,27 +677,62 @@ pub(super) struct Card {
     pub(super) colours: Option<crate::view::look::Diff>,
 }
 
-/// A form's answers as picked in the card, per question. Nothing reaches the terminal before
-/// Submit. The field holds the text of the question on `page`; `texts` keeps the others'.
-#[derive(Clone, Debug, Default)]
+/// A form's answers as picked in the card, per question. All questions appear on one card and
+/// each owns its own "Other" free-text field; nothing reaches the terminal before Submit.
+#[derive(Default)]
 pub(super) struct Picks {
-    page: usize,
-    chosen: Vec<Vec<bool>>,
-    texts: Vec<String>,
+    pub(super) chosen: Vec<Vec<bool>>,
+    pub(super) fields: Vec<TextField>,
+    pub(super) hits: Vec<Option<FieldHit>>,
+    pub(super) missing: Vec<bool>,
+    /// Which question's "Other" field currently has keyboard focus when `Card::focus` is true.
+    pub(super) active_field: Option<usize>,
+    /// Top and bottom y offset (relative to body start) of each question block, as last painted.
+    pub(super) spans: Vec<(f32, f32)>,
 }
 
 impl Picks {
     /// Starts over unless the picks are for these questions.
-    fn fit(&mut self, questions: &[Question], field: &TextField) {
+    fn fit(&mut self, questions: &[Question]) {
         let same = self.chosen.len() == questions.len()
+            && self.fields.len() == questions.len()
             && self.chosen.iter().zip(questions).all(|(chosen, q)| chosen.len() == q.options.len());
         if !same {
-            let mut texts = vec![String::new(); questions.len()];
-            if let Some(first) = texts.first_mut() {
-                *first = field.text().to_owned();
-            }
-            *self = Picks { page: 0, chosen: questions.iter().map(|q| vec![false; q.options.len()]).collect(), texts };
+            let fields = (0..questions.len())
+                .map(|_| {
+                    let mut f = TextField::new();
+                    f.set_undo(true);
+                    f
+                })
+                .collect();
+            *self = Picks {
+                chosen: questions.iter().map(|q| vec![false; q.options.len()]).collect(),
+                fields,
+                hits: vec![None; questions.len()],
+                missing: vec![false; questions.len()],
+                active_field: None,
+                spans: vec![(0.0, 0.0); questions.len()],
+            };
         }
+    }
+
+    /// First non-empty text across the form's fields (preferring the active field).
+    pub(super) fn any_text(&self) -> String {
+        if let Some(i) = self.active_field
+            && let Some(f) = self.fields.get(i)
+        {
+            let t = collapse(f.text());
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        for f in &self.fields {
+            let t = collapse(f.text());
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        String::new()
     }
 }
 
@@ -821,15 +859,62 @@ impl Card {
         self.asks(model) || rewind_shown(self, model)
     }
 
+    /// Whether any text field on the card currently holds text.
+    pub(super) fn has_text(&self) -> bool {
+        !self.field.text().is_empty() || self.form.fields.iter().any(|f| !f.text().is_empty())
+    }
+
     /// The answer field and where it was last drawn, for the pointer.
     pub(super) fn field_parts(&mut self) -> (&mut TextField, Option<FieldHit>) {
         self.field.set_undo(true);
         (&mut self.field, self.hit)
     }
 
+    /// Question `qi`'s "Other" field and where it was last drawn, for the pointer.
+    pub(super) fn form_field_parts(&mut self, qi: usize) -> Option<(&mut TextField, Option<FieldHit>)> {
+        let field = self.form.fields.get_mut(qi)?;
+        field.set_undo(true);
+        let hit = self.form.hits.get(qi).copied().flatten();
+        Some((field, hit))
+    }
+
     /// The answer field's text changed through its menu: what an edit by a key does next.
     pub(super) fn field_edited(&mut self) {
         self.error = None;
+    }
+
+    /// Question `qi`'s "Other" field changed: clear error, missing flag, and (for single-choice)
+    /// any selected radio option once custom text is typed.
+    pub(super) fn form_field_edited(&mut self, qi: usize, model: &Model) {
+        self.error = None;
+        if let Some(m) = self.form.missing.get_mut(qi) {
+            *m = false;
+        }
+        let non_empty = self.form.fields.get(qi).is_some_and(|f| !f.text().trim().is_empty());
+        if non_empty
+            && let Some(Kind::Question(Some(questions))) = card_call(self, model).map(|p| p.kind)
+            && questions.get(qi).is_some_and(|q| !q.multi_select)
+            && let Some(row) = self.form.chosen.get_mut(qi)
+        {
+            row.fill(false);
+        }
+    }
+
+    /// Scrolls the form card so question `qi` is inside the visible viewport.
+    pub(super) fn scroll_question_into_view(&mut self, qi: usize) {
+        let Some(&(top, bottom)) = self.form.spans.get(qi) else { return };
+        if bottom <= top || self.body_h <= 0.0 {
+            return;
+        }
+        let over = (self.natural - self.rect.h).max(0.0).floor();
+        if over <= 0.5 {
+            return;
+        }
+        if top < self.scroll {
+            self.scroll = top.clamp(0.0, over);
+        } else if bottom > self.scroll + self.body_h {
+            self.scroll = (bottom - self.body_h).clamp(0.0, over);
+        }
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -1070,43 +1155,15 @@ fn typed_shows(multi: bool, row: &str, text: &str) -> bool {
     }
 }
 
-/// What the card holds for each question of a form, as the review writes it (the chosen labels
-/// in order, then the text); empty where it holds nothing. Not checked: Submit checks.
-pub(super) fn form_summary(questions: &[Question], picks: &Picks, field: &TextField) -> Vec<String> {
-    questions
-        .iter()
-        .enumerate()
-        .map(|(k, q)| {
-            let raw = if k == picks.page { field.text() } else { picks.texts.get(k).map_or("", String::as_str) };
-            let chosen = picks.chosen.get(k).map_or(&[][..], Vec::as_slice);
-            let mut parts: Vec<String> =
-                q.options.iter().zip(chosen).filter(|(_, on)| **on).map(|(o, _)| collapse(&o.label)).collect();
-            parts.extend(Some(collapse(raw)).filter(|t| !t.is_empty()));
-            parts.join(", ")
-        })
-        .collect()
-}
-
-/// A question's answer as the review writes it: the chosen labels in order, then the text.
-fn answer_line(question: &Question, answer: &Answer) -> String {
-    let mut parts: Vec<String> = answer.picks.iter().map(|&i| collapse(&question.options[i].label)).collect();
-    parts.extend(answer.text.clone());
-    parts.join(", ")
-}
-
 /// The answers the card holds, checked: every question answered, a single choice by one choice
 /// or a text, texts short, without control characters and not starting with a digit. `Err`
-/// names the question to show and why.
-fn form_answers(
-    questions: &[Question],
-    picks: &Picks,
-    field: &TextField,
-) -> Result<Vec<Answer>, (usize, &'static str)> {
+/// names the first offending question and why.
+fn form_answers(questions: &[Question], picks: &Picks) -> Result<Vec<Answer>, (usize, &'static str)> {
     questions
         .iter()
         .enumerate()
         .map(|(k, question)| {
-            let raw = if k == picks.page { field.text() } else { picks.texts.get(k).map_or("", String::as_str) };
+            let raw = picks.fields.get(k).map_or("", TextField::text);
             let text = collapse(raw);
             let text = match text {
                 _ if text.is_empty() => None,
@@ -1126,6 +1183,24 @@ fn form_answers(
             }
         })
         .collect()
+}
+
+/// Marks every unanswered question (plus `bad_qi`) in `picks.missing` so validation highlights all
+/// incomplete questions at once.
+fn mark_form_missing(questions: &[Question], picks: &mut Picks, bad_qi: usize) {
+    picks.missing.resize(questions.len(), false);
+    for (k, q) in questions.iter().enumerate() {
+        let has_pick = picks.chosen.get(k).is_some_and(|r| r.iter().any(|&on| on));
+        let has_text = picks.fields.get(k).is_some_and(|f| !collapse(f.text()).is_empty());
+        picks.missing[k] = k == bad_qi || (!has_pick && !has_text) || (!q.multi_select && has_pick && has_text);
+    }
+}
+
+/// A question's answer as the review writes it: the chosen labels in order, then the text.
+fn answer_line(question: &Question, answer: &Answer) -> String {
+    let mut parts: Vec<String> = answer.picks.iter().map(|&i| collapse(&question.options[i].label)).collect();
+    parts.extend(answer.text.clone());
+    parts.join(", ")
 }
 
 /// The next key of a form, from a screen that must show what the last key should have led to:
@@ -1406,6 +1481,11 @@ impl Chat {
         }
         if collapse(self.question.field.text()) == *text {
             self.question.field.clear();
+        }
+        for field in &mut self.question.form.fields {
+            if collapse(field.text()) == *text {
+                field.clear();
+            }
         }
         self.hold_text(text.clone());
     }
@@ -1697,6 +1777,7 @@ pub(super) fn note_user_answer(chat: &mut Chat, hit: Hit) {
     if matches!(
         hit,
         Hit::Option(_)
+            | Hit::FormOption(_, _)
             | Hit::Answer
             | Hit::ChatAbout
             | Hit::Deny
@@ -1754,7 +1835,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         && chat
             .question
             .painted_revision
-            .is_some_and(|stamp| stamp != (chat.question.revision, chat.question.form.page))
+            .is_some_and(|stamp| stamp != (chat.question.revision, 0))
     {
         if chat.question.blocked.is_some() {
             chat.question.error = Some(blocked::LIST_CHANGED);
@@ -1778,6 +1859,12 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     match hit {
         Hit::Field => {
             chat.question.focus = true;
+            chat.question.form.active_field = None;
+            return true;
+        }
+        Hit::FormField(qi) => {
+            chat.question.focus = true;
+            chat.question.form.active_field = Some(qi);
             return true;
         }
         Hit::Open => {
@@ -1810,14 +1897,11 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         _ => None,
     });
     if let Some((item, questions)) = form.clone()
-        && matches!(hit, Hit::Option(_) | Hit::Back | Hit::Next | Hit::Answer | Hit::Submit | Hit::Page(_))
+        && matches!(hit, Hit::FormOption(_, _) | Hit::Option(_) | Hit::Answer | Hit::Submit)
     {
-        // Enter in the field (`Answer`) turns the page, and on the last question submits.
         let card = &mut pane.chat.question;
-        card.form.fit(&questions, &card.field);
-        // Enter on the Submit step submits, as its button does; elsewhere it turns the page.
-        let review = card.form.page >= questions.len();
-        if hit != Hit::Submit && !(hit == Hit::Answer && review) {
+        card.form.fit(&questions);
+        if hit != Hit::Submit && hit != Hit::Answer {
             return press_form(card, hit, &questions);
         }
         if busy(&mut pane.chat) {
@@ -1882,7 +1966,12 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let shown = chat.question.shown.clone().unwrap_or_default();
-    let text = collapse(chat.question.field.text());
+    let text = if matches!(subject, Subject::FormQuestion { .. }) {
+        let form_text = chat.question.form.any_text();
+        if form_text.is_empty() { collapse(chat.question.field.text()) } else { form_text }
+    } else {
+        collapse(chat.question.field.text())
+    };
     let (target, then) = match (&subject, hit) {
         (Subject::Question(q), Hit::Option(i)) if i < q.options.len() => (Some(i), Then::Choose),
         (Subject::Tool { choices, .. } | Subject::Plan { choices }, Hit::Option(i)) if i < choices.len() => {
@@ -1947,50 +2036,29 @@ fn busy(chat: &mut Chat) -> bool {
     true
 }
 
-impl Card {
-    /// Shows question `to` of the form, keeping the field's text for the one it leaves.
-    fn turn(&mut self, to: usize) {
-        if let Some(text) = self.form.texts.get_mut(self.form.page) {
-            *text = self.field.text().to_owned();
-        }
-        self.form.page = to;
-        let text = self.form.texts.get(to).cloned().unwrap_or_default();
-        self.field.set_text(&text);
-        self.error = None;
-        // The Submit step has no field: the keys go back to the card.
-        if to >= self.form.texts.len() {
-            self.focus = false;
-        }
-    }
-}
-
-/// A pick or a page turn in a form's card: nothing goes to the terminal.
+/// A pick in an all-on-one-card form: nothing goes to the terminal before Submit.
 fn press_form(card: &mut Card, hit: Hit, questions: &[Question]) -> bool {
-    card.form.fit(questions, &card.field);
-    let page = card.form.page.min(questions.len());
-    match hit {
-        Hit::Option(i) => {
-            let Some(row) = card.form.chosen.get_mut(page).filter(|row| i < row.len()) else { return false };
-            if questions[page].multi_select {
-                row[i] = !row[i];
-            } else {
-                let on = !row[i];
-                row.fill(false);
-                row[i] = on;
-            }
-            card.error = None;
-        }
-        Hit::Back => match page.checked_sub(1) {
-            Some(to) => card.turn(to),
-            None => return false,
-        },
-        // Enter in the field turns the page too; after the last question comes the Submit step
-        // (where Enter submits, see `press`).
-        Hit::Next | Hit::Answer if page < questions.len() => card.turn(page + 1),
-        Hit::Page(to) if to <= questions.len() && to != page => card.turn(to),
-        Hit::Page(_) => {}
+    card.form.fit(questions);
+    let (qi, oi) = match hit {
+        Hit::FormOption(qi, oi) => (qi, oi),
+        Hit::Option(oi) => (0, oi),
         _ => return false,
+    };
+    let Some(row) = card.form.chosen.get_mut(qi).filter(|row| oi < row.len()) else { return false };
+    if questions[qi].multi_select {
+        row[oi] = !row[oi];
+    } else {
+        let on = !row[oi];
+        row.fill(false);
+        row[oi] = on;
+        if on && let Some(field) = card.form.fields.get_mut(qi) {
+            field.clear();
+        }
     }
+    if let Some(m) = card.form.missing.get_mut(qi) {
+        *m = false;
+    }
+    card.error = None;
     true
 }
 
@@ -1998,14 +2066,13 @@ fn press_form(card: &mut Card, hit: Hit, questions: &[Question]) -> bool {
 /// the form's first question; `advance` sends the rest one checked key at a time.
 fn submit_form(tab: &mut Tab, now: Instant, item: ItemId, questions: Vec<Question>) -> bool {
     let card = &mut tab.pane.as_mut().unwrap().chat.question;
-    card.form.fit(&questions, &card.field);
-    let answers = match form_answers(&questions, &card.form, &card.field) {
+    card.form.fit(&questions);
+    let answers = match form_answers(&questions, &card.form) {
         Ok(answers) => answers,
-        Err((page, error)) => {
-            if page != card.form.page {
-                card.turn(page);
-            }
+        Err((bad_qi, error)) => {
+            mark_form_missing(&questions, &mut card.form, bad_qi);
             card.error = Some(error);
+            card.scroll_question_into_view(bad_qi);
             return true;
         }
     };
@@ -2371,9 +2438,11 @@ fn look(screen: &Screen, step: &Step, now: Instant, may_act: bool) -> Action {
 
 /// A key while the card's field has the keyboard. Enter answers, Escape leaves the field.
 pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text: Option<&str>) -> bool {
-    let chat = &mut tab.pane.as_mut().expect("Chat pane").chat;
+    let pane = tab.pane.as_mut().expect("Chat pane");
+    let chat = &mut pane.chat;
     if !chat.question.visible() {
         chat.question.focus = false;
+        chat.question.form.active_field = None;
     }
     // ↑ and ↓ show the previous or next option's preview, whether or not the field has the keys.
     if mods.none()
@@ -2383,24 +2452,57 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
     {
         return true;
     }
-    // On a form's Submit step (no field) Enter is Submit answers, with the button's checks.
-    let form = &chat.question.form;
+    // Ctrl+Enter submits an all-on-one-card form from anywhere inside it.
+    let is_form_card = matches!(
+        card_call(&chat.question, &pane.model).map(|p| p.kind),
+        Some(Kind::Question(Some(questions))) if form(questions)
+    );
+    if mods.ctrl && !mods.alt && *name == KeyName::Enter && chat.question.visible() && is_form_card {
+        press(tab, now, Hit::Submit);
+        return true;
+    }
+    // On a screen-only form's review (no field) Enter is Submit answers, with the button's checks.
     let screen_review = chat
         .question
         .painted_form
         .as_ref()
         .and_then(|menu| menu.form.as_ref())
         .is_some_and(|form| !form.answers.is_empty());
-    if mods.none()
-        && *name == KeyName::Enter
-        && chat.question.visible()
-        && (screen_review || !form.texts.is_empty() && form.page >= form.texts.len())
-    {
-        press(tab, now, if screen_review { Hit::ScreenSubmit } else { Hit::Submit });
+    if mods.none() && *name == KeyName::Enter && chat.question.visible() && screen_review {
+        press(tab, now, Hit::ScreenSubmit);
         return true;
     }
     if !chat.question.focus {
         return false;
+    }
+    if let Some(qi) = chat.question.form.active_field {
+        match name {
+            KeyName::Enter if mods.none() => {
+                let count = chat.question.form.fields.len();
+                if count <= 1 {
+                    press(tab, now, Hit::Submit);
+                } else if qi + 1 < count {
+                    chat.question.form.active_field = Some(qi + 1);
+                } else {
+                    chat.question.focus = false;
+                    chat.question.form.active_field = None;
+                }
+            }
+            KeyName::Escape => {
+                note_user_answer(chat, Hit::Escape);
+                chat.question.focus = false;
+                chat.question.form.active_field = None;
+            }
+            _ => {
+                if let Some(field) = chat.question.form.fields.get_mut(qi) {
+                    field.set_undo(true);
+                    if field.handle_key(name, mods, text, true).is_some() {
+                        chat.question.form_field_edited(qi, &pane.model);
+                    }
+                }
+            }
+        }
+        return true;
     }
     match name {
         KeyName::Enter if mods.none() => {
@@ -2421,12 +2523,21 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
     true
 }
 
-pub(super) fn text(chat: &mut Chat, text: &str) -> bool {
+pub(super) fn text(chat: &mut Chat, model: &Model, text: &str) -> bool {
     if !chat.question.visible() {
         chat.question.focus = false;
+        chat.question.form.active_field = None;
     }
     if !chat.question.focus {
         return false;
+    }
+    if let Some(qi) = chat.question.form.active_field {
+        if let Some(field) = chat.question.form.fields.get_mut(qi) {
+            field.set_undo(true);
+            field.insert(text);
+            chat.question.form_field_edited(qi, model);
+        }
+        return true;
     }
     chat.question.field.set_undo(true);
     chat.question.field.insert(text);
@@ -2526,6 +2637,8 @@ fn kept_height(kept: &mut Option<(KeptKey, f32)>, key: Option<KeptKey>, natural:
 
 pub(super) fn place(chat: &mut Chat, model: &Model) {
     chat.question.hit = None; // Only a field painted in this frame may take a drag.
+    chat.question.form.hits.fill(None);
+    chat.question.preview_question = None;
     let frame = chat.layout.box_frame;
     let inner_w = (frame.w - 2.0 * cards::INSET).max(1.0);
     if let Some(Kind::Question(Some(questions))) = card_call(&chat.question, model).map(|p| p.kind)
@@ -2533,7 +2646,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     {
         // Owned: a call built from the request lives in the card itself.
         let questions = questions.to_vec();
-        chat.question.form.fit(&questions, &chat.question.field);
+        chat.question.form.fit(&questions);
     }
     let rewind = rewind_shown(&chat.question, model);
     // A permission prompt read from the screen is shown whole: it may take more of the window
@@ -2548,13 +2661,16 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         cards::no_terminal(parts);
     }
     if let Some(parts) = &mut parts {
-        let options = match card_call(&chat.question, model).map(|p| p.kind) {
+        let (preview_q, options) = match card_call(&chat.question, model).map(|p| p.kind) {
             Some(Kind::Question(Some(questions))) if !questions.is_empty() => {
-                let page = if form(questions) { chat.question.form.page } else { 0 };
-                questions.get(page).map_or_else(Vec::new, |q| q.options.clone())
+                match questions.iter().enumerate().find(|(_, q)| q.options.iter().any(|o| !o.preview.is_empty())) {
+                    Some((qi, q)) => (Some(qi), q.options.clone()),
+                    None => (None, Vec::new()),
+                }
             }
-            _ => Vec::new(),
+            _ => (None, Vec::new()),
         };
+        chat.question.preview_question = preview_q;
         let scale = chat.question.scale();
         preview::lay(&mut chat.question, parts, inner_w, scale, &options);
         cards::wrap_notes(parts, inner_w, scale);
@@ -2681,7 +2797,7 @@ impl Draw<'_> {
     /// Called by the Chat painter.
     pub(super) fn card(&self, p: &mut Painter, chat: &mut Chat, model: &Model, hits: &mut Vec<(Rect, Target)>) {
         chat.question.painted_form = None;
-        chat.question.painted_revision = Some((chat.question.revision, chat.question.form.page));
+        chat.question.painted_revision = Some((chat.question.revision, 0));
         chat.question.painted_tasks = chat.question.agents.iter().map(|a| a.task.clone()).collect();
         chat.question.well_rect = None;
         chat.question.well_over = 0.0;

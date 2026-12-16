@@ -532,7 +532,7 @@ impl Draw<'_> {
                 if !actions.body.is_empty() {
                     y += CHOICES_GAP;
                 }
-                y += self.choices(p, hits, inner.x, y, inner.w, &rows, true, cards::Density::Plain) + 10.0;
+                y += self.choices(p, hits, inner.x, y, inner.w, &rows, true, cards::Density::Plain, cards::ChoiceKind::Plain, false) + 10.0;
             }
         }
         if let Some(note) = rewind.note {

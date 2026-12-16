@@ -1475,17 +1475,16 @@ fn a_form_is_answered_question_by_question_and_submitted_only_once_the_review_ma
     assert_eq!(f.chat().question.answerable, Some(AT), "a form is answered from the card");
 
     // Picks stay in the card: nothing is written before Submit.
-    assert!(press(f.tab(), now, Hit::Option(1)));
-    assert!(press(f.tab(), now, Hit::Option(2)));
-    f.chat().question.field.set_text("Kiwi");
+    assert!(press(f.tab(), now, Hit::FormOption(0, 1)));
+    assert!(press(f.tab(), now, Hit::FormOption(0, 2)));
+    f.chat().question.form.fields[0].set_text("Kiwi");
     assert!(press(f.tab(), now, Hit::Submit));
     assert_eq!(f.chat().question.error, Some(UNANSWERED), "the size is not answered yet");
-    assert_eq!(f.chat().question.form.page, 1, "the card shows that question");
-    assert!(f.chat().question.field.text().is_empty());
-    assert!(press(f.tab(), now, Hit::Option(1)));
-    assert!(press(f.tab(), now, Hit::Back));
-    assert_eq!(f.chat().question.field.text(), "Kiwi", "each question keeps its text");
-    assert!(press(f.tab(), now, Hit::Next));
+    assert_eq!(f.chat().question.form.missing, [false, true], "the unanswered question is marked");
+    assert!(f.chat().question.form.fields[1].text().is_empty());
+    assert!(press(f.tab(), now, Hit::FormOption(1, 1)));
+    assert_eq!(f.chat().question.form.fields[0].text(), "Kiwi", "each question keeps its text");
+    assert_eq!(f.chat().question.form.missing, [false, false]);
     assert!(f.writes().is_empty());
 
     assert!(press(f.tab(), now, Hit::Submit));
@@ -1518,9 +1517,8 @@ fn a_review_that_differs_from_the_cards_answers_is_never_submitted() {
     let mut f = Fixture::new(qs.to_vec());
     let now = Instant::now();
     f.screen(&form_screen(&qs, 0, 0, &[], None), now);
-    press(f.tab(), now, Hit::Option(1));
-    press(f.tab(), now, Hit::Next);
-    press(f.tab(), now, Hit::Option(0));
+    press(f.tab(), now, Hit::FormOption(0, 1));
+    press(f.tab(), now, Hit::FormOption(1, 0));
     press(f.tab(), now, Hit::Submit);
     assert_eq!(f.writes(), [down(1)]);
     assert_eq!(f.step(&form_screen(&qs, 0, 1, &[], None), now), [b"\r".to_vec()]);
@@ -1535,9 +1533,8 @@ fn a_review_that_differs_from_the_cards_answers_is_never_submitted() {
     // The highlight on Cancel is moved up first, and Enter follows only once it shows there.
     let mut f = Fixture::new(qs.to_vec());
     f.screen(&form_screen(&qs, 0, 1, &[], None), now);
-    press(f.tab(), now, Hit::Option(1));
-    press(f.tab(), now, Hit::Next);
-    press(f.tab(), now, Hit::Option(0));
+    press(f.tab(), now, Hit::FormOption(0, 1));
+    press(f.tab(), now, Hit::FormOption(1, 0));
     press(f.tab(), now, Hit::Submit);
     assert_eq!(f.writes(), [b"\r".to_vec()]);
     assert_eq!(f.step(&form_screen(&qs, 1, 0, &[], None), now), [b"\r".to_vec()]);
@@ -1551,9 +1548,8 @@ fn a_form_stops_when_the_terminal_does_not_follow() {
     let qs = [fruits(), size()];
     let now = Instant::now();
     let answered = |f: &mut Fixture| {
-        press(f.tab(), now, Hit::Option(0));
-        press(f.tab(), now, Hit::Next);
-        press(f.tab(), now, Hit::Option(0));
+        press(f.tab(), now, Hit::FormOption(0, 0));
+        press(f.tab(), now, Hit::FormOption(1, 0));
     };
 
     // A box that does not tick: no second Enter, then a stop that says why.
@@ -1599,22 +1595,21 @@ fn a_forms_answers_are_checked_in_the_card_before_any_key() {
     let now = Instant::now();
     let mut f = Fixture::new(qs.to_vec());
     f.screen(&form_screen(&qs, 0, 0, &[], None), now);
-    press(f.tab(), now, Hit::Option(0));
-    f.chat().question.field.set_text("Medium");
+    press(f.tab(), now, Hit::FormOption(0, 0));
+    f.chat().question.form.fields[0].set_text("Medium");
     press(f.tab(), now, Hit::Submit);
     assert_eq!(f.chat().question.error, Some(BOTH), "a single choice takes one answer");
-    press(f.tab(), now, Hit::Option(0));
+    assert_eq!(f.chat().question.form.missing, [true, true]);
+    press(f.tab(), now, Hit::FormOption(0, 0));
     assert_eq!(f.chat().question.form.chosen[0], [false, false], "a second click clears the choice");
-    f.chat().question.field.set_text("3 sizes");
-    press(f.tab(), now, Hit::Next);
-    press(f.tab(), now, Hit::Option(1));
-    press(f.tab(), now, Hit::Option(2));
+    f.chat().question.form.fields[0].set_text("3 sizes");
+    press(f.tab(), now, Hit::FormOption(1, 1));
+    press(f.tab(), now, Hit::FormOption(1, 2));
     assert_eq!(f.chat().question.form.chosen[1], [false, true, true], "several boxes");
     press(f.tab(), now, Hit::Submit);
     assert_eq!(f.chat().question.error, Some(DIGIT_FIRST));
-    assert_eq!(f.chat().question.form.page, 0);
+    assert_eq!(f.chat().question.form.missing, [true, false]);
     assert!(f.writes().is_empty());
-    assert!(!press(f.tab(), now, Hit::Back), "no question before the first");
 }
 
 #[test]
@@ -1725,82 +1720,90 @@ fn recorded_form_screens_lead_to_the_expected_keys() {
 }
 
 #[test]
-fn enter_in_a_forms_field_turns_the_page_and_submits_on_the_last_question() {
+fn enter_in_a_forms_field_moves_to_the_next_field_and_ctrl_enter_submits() {
     let qs = [size(), speed()];
     let mut f = Fixture::new(qs.to_vec());
     let now = Instant::now();
     f.screen(&form_screen(&qs, 0, 1, &[], None), now);
-    press(f.tab(), now, Hit::Option(1));
+    press(f.tab(), now, Hit::FormOption(0, 1));
     f.chat().question.rect = Rect::new(0.0, 0.0, 400.0, 300.0);
-    assert!(press(f.tab(), now, Hit::Field));
+    assert!(press(f.tab(), now, Hit::FormField(0)));
+    assert_eq!(f.chat().question.form.active_field, Some(0));
     assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
-    assert_eq!(f.chat().question.form.page, 1, "Enter turns to the next question");
+    assert_eq!(f.chat().question.form.active_field, Some(1), "Enter advances to the next question's field");
     assert!(f.writes().is_empty());
-    // After the last question Enter turns to the Submit step, which has no field.
     assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
-    assert_eq!(f.chat().question.form.page, 2);
-    assert!(!f.chat().question.focus && f.writes().is_empty());
-    // Enter there is Submit, which checks first: the second question has no answer, and is shown.
-    assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
+    assert!(!f.chat().question.focus && f.chat().question.form.active_field.is_none() && f.writes().is_empty());
+    // Ctrl+Enter submits, checking first: the second question has no answer yet.
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    assert!(key(f.tab(), now, &KeyName::Enter, ctrl, None));
     assert_eq!(f.chat().question.error, Some(UNANSWERED));
-    assert_eq!(f.chat().question.form.page, 1);
+    assert_eq!(f.chat().question.form.missing, [false, true]);
     assert!(f.writes().is_empty());
-    press(f.tab(), now, Hit::Option(0));
-    assert!(press(f.tab(), now, Hit::Page(2)));
-    assert_eq!(f.chat().question.form.page, 2);
-    assert!(key(f.tab(), now, &KeyName::Enter, Mods::default(), None));
+    press(f.tab(), now, Hit::FormOption(1, 0));
+    assert!(key(f.tab(), now, &KeyName::Enter, ctrl, None));
     assert_eq!(f.writes(), [b"\r".to_vec()], "Large is highlighted: chosen");
     assert!(f.chat().question.step.is_some());
 }
 
 #[test]
-fn a_forms_tabs_name_its_questions_and_submit_and_mark_what_the_terminal_shows() {
-    let qs = [size(), speed()];
+fn all_questions_of_a_form_appear_on_one_card_with_radios_checkboxes_other_fields_and_submit() {
+    let qs = [fruits(), size()];
     let mut f = Fixture::new(qs.to_vec());
     let now = Instant::now();
-    f.screen(&form_screen(&qs, 0, 0, &[], None), now);
+    f.screen(&form_screen(&qs, 0, 0, &[false; 3], None), now);
     let tab = f.tab();
     let pane = tab.pane.as_mut().unwrap();
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
-    assert_eq!(f.chat().question.form_shown, Some(0), "the terminal shows the first question");
-    press(f.tab(), now, Hit::Option(1));
-    let tabs = |f: &mut Fixture| {
-        let pane = f.tab().pane.as_mut().unwrap();
-        let parts = cards::parts(&pane.chat, &pane.model, 600.0).expect("the form's card");
-        parts
-            .into_iter()
-            .find_map(|p| match p {
-                cards::Part::Tabs(tabs) => Some(tabs),
-                _ => None,
-            })
-            .expect("its tabs")
-    };
-    let row = tabs(&mut f);
-    let names: Vec<(&str, bool, bool, bool)> =
-        row.iter().map(|t| (t.label.as_str(), t.answered, t.current, t.terminal)).collect();
-    assert_eq!(
-        names,
-        [
-            (qs[0].header.as_str(), true, true, true),
-            (qs[1].header.as_str(), false, false, false),
-            ("Submit", false, false, false)
-        ]
-    );
-    // A tab turns the card's page, and nothing is written.
-    assert!(press(f.tab(), now, Hit::Page(2)));
-    assert!(f.writes().is_empty());
+    let parts = cards::parts(&pane.chat, &pane.model, 600.0).expect("the all-on-one-card form");
+
+    // Both questions appear on the same card with their headers and choice controls.
+    let heads: Vec<(&str, bool)> = parts
+        .iter()
+        .filter_map(|p| match p {
+            cards::Part::QuestionHead { header, multi_select, .. } => Some((header.as_str(), *multi_select)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heads, [("Fruits", true), ("Size", false)]);
+
+    let kinds: Vec<cards::ChoiceKind> = parts
+        .iter()
+        .filter_map(|p| match p {
+            cards::Part::Choices { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [cards::ChoiceKind::Check, cards::ChoiceKind::Radio]);
+
+    let fields: Vec<usize> = parts
+        .iter()
+        .filter_map(|p| match p {
+            cards::Part::FormField { question, .. } => Some(*question),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fields, [0, 1], "each question has its own Other free-text field");
+    assert!(parts.iter().any(|p| matches!(p, cards::Part::FormFoot { submit: true, .. })));
+
+    // Single-choice typing clears radio selection; radio click clears typed text.
+    assert!(press(f.tab(), now, Hit::FormOption(1, 0)));
+    assert_eq!(f.chat().question.form.chosen[1], [true, false]);
     let pane = f.tab().pane.as_mut().unwrap();
-    let parts = cards::parts(&pane.chat, &pane.model, 600.0).unwrap();
-    let answers = parts.iter().find_map(|p| match p {
-        cards::Part::Answers(rows) => Some(rows.clone()),
-        _ => None,
-    });
-    let answers = answers.expect("the Submit step lists the answers");
-    assert_eq!(answers[0], (collapse(&qs[0].question), collapse(&qs[0].options[1].label), true));
-    assert!(!answers[1].2, "the second has none yet");
-    assert!(parts.iter().any(
-        |p| matches!(p, cards::Part::Buttons(b) if b.iter().any(|(_, h, primary)| *h == Hit::Submit && *primary))
-    ));
+    pane.chat.question.form.fields[1].set_text("Custom");
+    pane.chat.question.form_field_edited(1, &pane.model);
+    assert_eq!(pane.chat.question.form.chosen[1], [false, false], "typing clears single-choice radio");
+    assert!(press(f.tab(), now, Hit::FormOption(1, 1)));
+    assert_eq!(f.chat().question.form.chosen[1], [false, true]);
+    assert!(f.chat().question.form.fields[1].text().is_empty(), "radio click clears custom text");
+
+    // Multi-select allows multiple ticks plus custom text at the same time.
+    assert!(press(f.tab(), now, Hit::FormOption(0, 0)));
+    assert!(press(f.tab(), now, Hit::FormOption(0, 2)));
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.chat.question.form.fields[0].set_text("Mango");
+    pane.chat.question.form_field_edited(0, &pane.model);
+    assert_eq!(pane.chat.question.form.chosen[0], [true, false, true], "multi-select keeps ticks with text");
 }
 
 #[test]
@@ -3457,20 +3460,18 @@ fn a_forms_card_keeps_its_tallest_height_while_its_questions_are_answered() {
         super::place(&mut pane.chat, &pane.model);
         (pane.chat.question.rect, cards::height(pane.chat.question.laid.as_ref().unwrap(), pane.chat.question.density))
     };
-    let (first, fruits_h) = place(&mut f);
+    let (first, base_h) = place(&mut f);
     assert!(first.h > 0.0);
-    assert!(press(f.tab(), now, Hit::Next));
-    assert_eq!(f.chat().question.form.page, 1);
-    let (second, size_h) = place(&mut f);
-    assert!(size_h < fruits_h, "the second question alone is shorter");
-    assert_eq!(second, first, "the card keeps its place and size");
-    assert!(press(f.tab(), now, Hit::Back));
-    assert_eq!(place(&mut f).0, first);
-    // The shorter page fits its kept box: the wheel is not taken from the conversation.
-    assert!(press(f.tab(), now, Hit::Next));
-    let (card, _) = place(&mut f);
-    assert!(f.chat().question.natural < card.h, "natural stays the content's height");
-    assert!(!f.chat().question.wheel_card(card.cx(), card.cy(), -1.0));
+    // Validation notice grows the card; clearing it keeps the taller height so nothing jumps.
+    assert!(press(f.tab(), now, Hit::Submit));
+    let (with_err, err_h) = place(&mut f);
+    assert!(err_h > base_h, "status row adds height");
+    assert!(press(f.tab(), now, Hit::FormOption(0, 0)));
+    let (cleared, cleared_h) = place(&mut f);
+    assert!(cleared_h < err_h, "content height shrinks once status clears");
+    assert_eq!(cleared, with_err, "the card keeps its place and tallest height");
+    assert!(f.chat().question.natural < cleared.h, "natural stays the content's height");
+    assert!(!f.chat().question.wheel_card(cleared.cx(), cleared.cy(), -1.0));
     // Another width measures again.
     let pane = f.tab().pane.as_mut().unwrap();
     pane.chat.layout.box_frame = Rect::new(0.0, 910.0, 500.0, 90.0);

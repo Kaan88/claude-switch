@@ -13,7 +13,8 @@
 
 use super::prompt::Prompt;
 use super::{
-    Card, Hit, Kind, Shown, answer_line, form, form_answers, is_plan, pending, press_form, running_call, tool_title,
+    Card, Hit, Kind, Shown, answer_line, form, form_answers, is_plan, mark_form_missing, pending, press_form,
+    running_call, tool_title,
 };
 use crate::tabs::Tab;
 use crate::view::chat::Chat;
@@ -411,6 +412,7 @@ fn changed(card: &mut Card) {
     card.well_expanded = false;
     card.well_rect = None;
     card.well_over = 0.0;
+    card.form = Default::default();
 }
 
 /// The input a question's answer sends: the request's own input plus `answers`, keyed by the
@@ -437,6 +439,12 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
     match hit {
         Hit::Field => {
             card.focus = true;
+            card.form.active_field = None;
+            return true;
+        }
+        Hit::FormField(qi) => {
+            card.focus = true;
+            card.form.active_field = Some(qi);
             return true;
         }
         Hit::Open => {
@@ -512,7 +520,12 @@ fn press_main(
 ) -> Option<bool> {
     let id = ask.request_id.clone();
     let typed = card.field.text().trim().to_owned();
-    if stale && matches!(hit, Hit::Option(_) | Hit::Deny | Hit::Answer | Hit::Submit | Hit::Escape | Hit::Close) {
+    if stale
+        && matches!(
+            hit,
+            Hit::Option(_) | Hit::FormOption(_, _) | Hit::Deny | Hit::Answer | Hit::Submit | Hit::Escape | Hit::Close
+        )
+    {
         return None;
     }
     let sent = if ask.tool == QUESTION_TOOL {
@@ -522,27 +535,25 @@ fn press_main(
         let questions = questions.to_vec();
         let first = questions.first()?.clone();
         if form(&questions) {
-            // Several questions, or several choices: the picks stay in the card until Submit,
-            // then go as one answer per question.
+            // Several questions, or several choices: all questions are shown on one card and
+            // picks stay in the card until Submit, then go as one answer per question.
             return match hit {
-                Hit::Option(_) | Hit::Back | Hit::Next | Hit::Answer | Hit::Submit | Hit::Page(_) => {
-                    card.form.fit(&questions, &card.field);
-                    let review = card.form.page >= questions.len();
-                    if hit != Hit::Submit && !(hit == Hit::Answer && review) {
+                Hit::FormOption(_, _) | Hit::Option(_) | Hit::Answer | Hit::Submit => {
+                    card.form.fit(&questions);
+                    if hit != Hit::Submit && hit != Hit::Answer {
                         press_form(card, hit, &questions);
                         return None;
                     }
-                    match form_answers(&questions, &card.form, &card.field) {
+                    match form_answers(&questions, &card.form) {
                         Ok(answers) => {
                             let lines =
                                 questions.iter().zip(&answers).map(|(q, a)| (q.question.clone(), answer_line(q, a)));
                             Some(answered_all(ask, lines).is_some_and(|input| st.session.allow_with(&id, input)))
                         }
-                        Err((page, error)) => {
-                            if page != card.form.page {
-                                card.turn(page);
-                            }
+                        Err((bad_qi, error)) => {
+                            mark_form_missing(&questions, &mut card.form, bad_qi);
                             card.error = Some(error);
+                            card.scroll_question_into_view(bad_qi);
                             None
                         }
                     }
@@ -742,7 +753,7 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"f1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","multiSelect":true},{"question":"One more?"}]}}}"#;
         feed(&mut app, tab, &fake, ask);
         assert!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question.answerable.is_some());
-        for hit in [Hit::Option(0), Hit::Option(1), Hit::Next, Hit::Option(2), Hit::Next] {
+        for hit in [Hit::FormOption(0, 0), Hit::FormOption(0, 1), Hit::FormOption(1, 2)] {
             assert!(press_on(&mut app, tab, hit));
             assert!(allowed(&fake).is_none(), "nothing is sent before Submit");
         }
@@ -754,16 +765,16 @@ mod tests {
     }
 
     #[test]
-    fn a_form_submitted_with_a_question_unanswered_sends_nothing_and_turns_to_it() {
+    fn a_form_submitted_with_a_question_unanswered_sends_nothing_and_marks_it_missing() {
         let (mut app, tab, fake) = app(vec![q("Fruits?", true), q("One more?", false)]);
         feed(&mut app, tab, &fake, READY);
         let ask = r#"{"type":"control_request","request_id":"f1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}}"#;
         feed(&mut app, tab, &fake, ask);
-        press_on(&mut app, tab, Hit::Option(0));
+        press_on(&mut app, tab, Hit::FormOption(0, 0));
         press_on(&mut app, tab, Hit::Submit);
         assert!(allowed(&fake).is_none());
         let card = &app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question;
-        assert_eq!(card.form.page, 1, "the unanswered question is shown");
+        assert_eq!(card.form.missing, [false, true], "the unanswered question is marked missing");
         assert!(card.error.is_some());
     }
 
@@ -833,8 +844,11 @@ mod tests {
         let card = card(app, tab);
         let mut hits: Vec<Hit> = Vec::new();
         for part in card.laid.iter().flatten() {
-            if let super::super::cards::Part::Foot { right, .. } = part {
-                hits.extend(right.iter().map(|(_, h)| *h));
+            match part {
+                super::super::cards::Part::Foot { right, .. } | super::super::cards::Part::FormFoot { right, .. } => {
+                    hits.extend(right.iter().map(|(_, h)| *h));
+                }
+                _ => {}
             }
         }
         hits
@@ -867,14 +881,16 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"f2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","header":"Fruit","options":[{"label":"Apple","description":""},{"label":"Plum","description":""}],"multiSelect":true},{"question":"Why?","header":"Why","options":[{"label":"Taste","description":""},{"label":"Price","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_f"}}"#;
         feed(&mut app, tab, &fake, ask);
         assert!(card(&app, tab).prompt.is_none() && card(&app, tab).answerable.is_some());
-        for hit in [Hit::Option(0), Hit::Option(1), Hit::Next, Hit::Option(1), Hit::Next] {
+        for hit in [Hit::FormOption(0, 0), Hit::FormOption(0, 1)] {
             assert!(press_on(&mut app, tab, hit));
             assert!(allowed(&fake).is_none(), "nothing is sent before Submit");
         }
+        // Per-question "Other" text on question 1 (single-choice) works alongside checkboxes on question 0.
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question.form.fields[1].set_text("Freshness");
         assert!(press_on(&mut app, tab, Hit::Submit));
         let (id, input) = allowed(&fake).expect("the answers");
         assert_eq!(id, "f2");
-        assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Apple, Plum", "Why?": "Price"}));
+        assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Apple, Plum", "Why?": "Freshness"}));
     }
 
     #[test]
@@ -1136,7 +1152,7 @@ mod tests {
     /// What the painter notes of the card as it draws it.
     fn paint(app: &mut AppState, tab: u64) {
         let card = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question;
-        card.painted_revision = Some((card.revision, card.form.page));
+        card.painted_revision = Some((card.revision, 0));
         card.painted_tasks = card.agents.iter().map(|a| a.task.clone()).collect();
     }
 

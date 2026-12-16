@@ -34,8 +34,13 @@ pub(super) const TIGHT_ROW: f32 = 30.0;
 const LIST_GAP: f32 = 10.0;
 const FIELD_ROW: f32 = 40.0;
 const FIELD_GAP: f32 = 12.0;
-/// The foot: plain buttons and what Esc does.
+/// Gap above a subsequent question inside an all-on-one-card multi-question form.
+const QUESTION_DIV_GAP: f32 = 14.0;
+const QUESTION_META_H: f32 = 20.0;
+const QUESTION_ASK_GAP: f32 = 8.0;
+/// The foot: plain buttons and what Esc does; taller when a form's Submit pill sits in it.
 pub(super) const FOOT: f32 = 24.0;
+pub(super) const FORM_FOOT: f32 = 34.0;
 const STATUS_ROW: f32 = 22.0;
 /// A row copied from the CLI as text.
 const TEXT_ROW: f32 = 20.0;
@@ -93,6 +98,15 @@ pub(super) struct Tab {
     /// The terminal's form shows it now (read from the screen as before every key).
     pub terminal: bool,
     pub hit: Option<Hit>,
+}
+
+/// Visual control indicator for a list of choices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ChoiceKind {
+    #[default]
+    Plain,
+    Radio,
+    Check,
 }
 
 /// A choice of a card's list.
@@ -231,6 +245,35 @@ pub(super) fn draw_subagent_badge(p: &mut Painter, pal: &Palette, r: Rect, subag
     p.text(Face::Semibold, 11.5, pill.x + 22.0, pill.cy(), &label, pal.text, (pw - 30.0).max(0.0));
 }
 
+fn selected_fill(pal: &Palette) -> mdshared_ui::gfx::Rgb {
+    mix(pal.page, pal.accent, if pal.dark { 0.16 } else { 0.09 })
+}
+
+fn control_border(pal: &Palette) -> mdshared_ui::gfx::Rgb {
+    mix(look::edge(pal), pal.muted, if pal.dark { 0.45 } else { 0.55 })
+}
+
+fn draw_radio(p: &mut Painter, pal: &Palette, cx: f32, cy: f32, on: bool, enabled: bool) {
+    let outer = Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0);
+    let edge = if on && enabled { pal.accent } else { control_border(pal) };
+    p.frame(outer, 8.0, pal.page, edge);
+    if on {
+        let dot = Rect::new(cx - 4.0, cy - 4.0, 8.0, 8.0);
+        p.rbox(dot, 4.0, if enabled { pal.accent } else { pal.muted });
+    }
+}
+
+fn draw_checkbox(p: &mut Painter, pal: &Palette, x: f32, y: f32, on: bool, enabled: bool) {
+    let r = Rect::new(x, y, 16.0, 16.0);
+    if on {
+        let fill = if enabled { pal.accent } else { pal.muted };
+        p.rbox(r, 4.0, fill);
+        p.icon(glyph::CHECK, 11.0, r.cx(), r.cy(), pal.on_accent);
+    } else {
+        p.frame(r, 4.0, pal.page, control_border(pal));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Part {
     /// What asks: a small chip (a question's own header) or an icon and a title (a prompt's own
@@ -254,6 +297,18 @@ pub(super) enum Part {
         total: usize,
         lines: usize,
     },
+    /// Heading for one question inside an all-on-one-card multi-question form.
+    QuestionHead {
+        index: usize,
+        header: String,
+        text: String,
+        size: f32,
+        line: f32,
+        total: usize,
+        lines: usize,
+        multi_select: bool,
+        missing: bool,
+    },
     /// Rows of the CLI as text, one line each.
     Rows(Vec<String>),
     /// Rows of a warning of the CLI's (where a file tool really writes), in the warning colour.
@@ -276,6 +331,8 @@ pub(super) enum Part {
         enabled: bool,
         /// The preview of the option under the pointer or the keyboard, beside the list.
         side: Option<preview::Size>,
+        kind: ChoiceKind,
+        missing: bool,
     },
     /// A form's tabs: its questions, then Submit.
     Tabs(Vec<Tab>),
@@ -290,12 +347,25 @@ pub(super) enum Part {
         placeholder: &'static str,
         send: Send,
     },
+    /// Per-question "Other" free-text field inside an all-on-one-card form.
+    FormField {
+        question: usize,
+        placeholder: &'static str,
+        missing: bool,
+    },
     /// A notice: a refusal in the warning colour, or what the card is waiting for.
     Status {
         text: &'static str,
         warn: bool,
     },
     Foot {
+        left: Vec<(&'static str, Hit)>,
+        text: &'static str,
+        right: Vec<(&'static str, Hit)>,
+    },
+    /// Pinned footer for an all-on-one-card form: utility actions plus the primary Submit button.
+    FormFoot {
+        submit: bool,
         left: Vec<(&'static str, Hit)>,
         text: &'static str,
         right: Vec<(&'static str, Hit)>,
@@ -310,6 +380,12 @@ impl Part {
             Part::Ask { line, total, lines, .. } => {
                 let cut = if lines < total { CUT_ROW } else { 0.0 };
                 (*lines as f32 * line).ceil() + 1.0 + cut + ASK_GAP
+            }
+            Part::QuestionHead { index, header, line, total, lines, multi_select, missing, .. } => {
+                let div = if *index > 0 { QUESTION_DIV_GAP } else { 0.0 };
+                let meta = if !header.is_empty() || *multi_select || *missing { QUESTION_META_H + 4.0 } else { 0.0 };
+                let cut = if lines < total { CUT_ROW } else { 0.0 };
+                div + meta + (*lines as f32 * line).ceil() + 1.0 + cut + QUESTION_ASK_GAP
             }
             Part::Rows(rows) | Part::Warning(rows) => rows.len() as f32 * TEXT_ROW + 6.0,
             Part::Well { viewport_h, overflow, .. } => {
@@ -327,8 +403,10 @@ impl Part {
             }
             Part::Buttons(_) => FIELD_ROW + FIELD_GAP,
             Part::Field { .. } => FIELD_ROW + FIELD_GAP,
+            Part::FormField { .. } => FIELD_ROW + 8.0,
             Part::Status { .. } => STATUS_ROW,
             Part::Foot { .. } => FOOT,
+            Part::FormFoot { .. } => FORM_FOOT,
         }
     }
 }
@@ -432,8 +510,17 @@ fn note_height(text: &str, scale: f32, width: f32) -> f32 {
 }
 
 /// Where a choice's text starts in its row.
-fn text_x(choice: &Choice) -> f32 {
-    if choice.number.is_some() { 44.0 } else { 14.0 }
+fn text_x(choice: &Choice, kind: ChoiceKind) -> f32 {
+    match kind {
+        ChoiceKind::Radio | ChoiceKind::Check => 40.0,
+        ChoiceKind::Plain => {
+            if choice.number.is_some() {
+                44.0
+            } else {
+                14.0
+            }
+        }
+    }
 }
 
 /// Measures each choice's description wrapped to the width its list has (beside a preview or
@@ -441,10 +528,10 @@ fn text_x(choice: &Choice) -> f32 {
 /// showed the rest).
 pub(super) fn wrap_notes(parts: &mut [Part], width: f32, scale: f32) {
     for part in parts {
-        if let Part::Choices { rows, side, .. } = part {
+        if let Part::Choices { rows, side, kind, .. } = part {
             let list_w = side.map_or(width, |size| (width - size.w - preview::GAP).max(1.0));
             for choice in rows.iter_mut().filter(|c| !c.note.is_empty()) {
-                let w = (list_w - text_x(choice) - MARK).max(1.0);
+                let w = (list_w - text_x(choice, *kind) - MARK).max(1.0);
                 choice.note_h = Some(note_height(&choice.note, scale, w));
             }
         }
@@ -497,10 +584,11 @@ pub(super) fn fit(parts: &mut [Part], room: f32, well_expanded: bool) -> Density
             rows.drain(..rows.len() - keep);
         }
     };
-    let ask: Step = |part, keep| {
-        if let Part::Ask { lines, .. } = part {
+    let ask: Step = |part, keep| match part {
+        Part::Ask { lines, .. } | Part::QuestionHead { lines, .. } => {
             *lines = (*lines).min(keep);
         }
+        _ => {}
     };
     let preview: Step = |part, keep| {
         if let Part::Preview(size) | Part::Choices { side: Some(size), .. } = part {
@@ -599,13 +687,18 @@ pub(super) fn parts(chat: &Chat, model: &Model, width: f32) -> Option<Vec<Part>>
 /// A JSON tab has no terminal behind it: no card there offers to open one.
 pub(super) fn no_terminal(parts: &mut [Part]) {
     for part in parts {
-        if let Part::Foot { right, .. } = part {
-            right.retain(|(_, hit)| *hit != Hit::Open);
+        match part {
+            Part::Foot { right, .. } | Part::FormFoot { right, .. } => {
+                right.retain(|(_, hit)| *hit != Hit::Open);
+            }
+            _ => {}
         }
     }
 }
 
-/// Claude's question, from the transcript: one question, or a form's question on its page.
+/// Claude's question, from the transcript: one single-choice question, or every question of an
+/// `AskUserQuestion` form on one card with radio buttons for single-choice and tick boxes for
+/// multi-select, plus per-question "Other" fields and a pinned Submit footer.
 fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32) -> Vec<Part> {
     let card = &chat.question;
     let open = ("Open terminal", Hit::Open);
@@ -626,143 +719,119 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
     let is_form = form(questions);
     // Esc declines what the card shows, under the same checks as a choice.
     let close = card.answerable.is_some() && card.step.is_none();
-    if is_form && card.form.page >= questions.len() {
-        return review(chat, questions, can_answer, close, width, scale);
-    }
-    let page = if is_form { card.form.page.min(questions.len() - 1) } else { 0 };
-    let question = &questions[page];
-    let chosen = if is_form { card.form.chosen.get(page).cloned().unwrap_or_default() } else { Vec::new() };
-    let more = questions.len() - 1;
-    let mut note = match more {
-        _ if is_form => String::new(),
-        0 => String::new(),
-        n => format!("{n} more in the terminal"),
-    };
-    if question.multi_select {
-        note = if note.is_empty() { "Several answers".into() } else { format!("{note} · Several answers") };
-    }
-    let chip = if question.header.is_empty() { "Claude asks" } else { question.header.as_str() };
-    let mut parts = vec![Part::Head { chip: chip.into(), title: String::new(), icon: "", note, close }];
-    if is_form {
-        parts.push(tabs(chat, questions, page));
-    }
-    parts.push(ask(&question.question, width, 15.5, scale));
-    let rows = question
-        .options
-        .iter()
-        .enumerate()
-        .map(|(i, option)| Choice {
-            number: Some(i + 1),
-            label: option.label.clone(),
-            wrapped: None,
-            note_h: None,
-            note: collapse(&option.description),
-            hit: Hit::Option(i),
-            on: chosen.get(i).copied().unwrap_or(false),
-        })
-        .collect();
-    parts.push(Part::Choices { rows, enabled: can_answer, side: None });
-    let previews = question.options.iter().any(|o| !o.preview.is_empty());
-    if previews {
-        // Sized and placed (beside the list or under it) by `preview::lay`.
-        parts.push(Part::Preview(preview::Size { w: width, rows: 0, cell: 0.0 }));
-    }
-    if can_answer && previews {
-        // Claude Code offers no "Type something" with previews (2.1.332): no field, and a
-        // form's page turns with buttons of their own.
-        if is_form {
-            let mut buttons = Vec::new();
-            if page > 0 {
-                buttons.push(("Back", Hit::Back, false));
-            }
-            buttons.push(("Next", Hit::Next, false));
-            parts.push(Part::Buttons(buttons));
-        }
-    } else if can_answer {
-        let send = if is_form {
-            let mut buttons = Vec::new();
-            if page > 0 {
-                buttons.push(("Back", Hit::Back));
-            }
-            // The last question leads to the Submit step, as the terminal's form does.
-            buttons.push(("Next", Hit::Next));
-            Send::Buttons(buttons)
-        } else {
-            Send::Arrow(Hit::Answer)
-        };
-        parts.push(Part::Field { placeholder: "Something else…", send });
-    }
-    parts.extend(status(chat));
+    let chat_about = !card.no_chat_about && !card.menu.as_ref().is_some_and(super::MenuShown::without_chat_about);
     let mut right = vec![open];
     if close {
         right.push(("Esc to skip", Hit::Escape));
     }
-    parts.push(if can_answer {
-        // Only while the terminal offers it: Claude Code 2.1.340 has no "Chat about this".
-        let chat_about = !card.no_chat_about && !card.menu.as_ref().is_some_and(super::MenuShown::without_chat_about);
-        let left = if chat_about { vec![("Chat about this", Hit::ChatAbout)] } else { Vec::new() };
-        Part::Foot { left, text: "", right }
+    let left = if can_answer && chat_about { vec![("Chat about this", Hit::ChatAbout)] } else { Vec::new() };
+
+    if !is_form {
+        let question = &questions[0];
+        let more = questions.len() - 1;
+        let note = match more {
+            0 => String::new(),
+            n => format!("{n} more in the terminal"),
+        };
+        let chip = if question.header.is_empty() { "Claude asks" } else { question.header.as_str() };
+        let mut parts = vec![
+            Part::Head { chip: chip.into(), title: String::new(), icon: "", note, close },
+            ask(&question.question, width, 15.5, scale),
+        ];
+        let rows = question
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, option)| Choice {
+                number: Some(i + 1),
+                label: option.label.clone(),
+                wrapped: None,
+                note_h: None,
+                note: collapse(&option.description),
+                hit: Hit::Option(i),
+                on: false,
+            })
+            .collect();
+        parts.push(Part::Choices { rows, enabled: can_answer, side: None, kind: ChoiceKind::Radio, missing: false });
+        let previews = question.options.iter().any(|o| !o.preview.is_empty());
+        if previews {
+            // Sized and placed (beside the list or under it) by `preview::lay`.
+            parts.push(Part::Preview(preview::Size { w: width, rows: 0, cell: 0.0 }));
+        } else if can_answer {
+            parts.push(Part::Field { placeholder: "Something else…", send: Send::Arrow(Hit::Answer) });
+        }
+        parts.extend(status(chat));
+        parts.push(if can_answer {
+            Part::Foot { left, text: "", right }
+        } else {
+            Part::Foot { left: Vec::new(), text: TERMINAL_ONLY, right }
+        });
+        return parts;
+    }
+
+    // All questions of one AskUserQuestion form on a single card.
+    let multi_q = questions.len() > 1;
+    let (chip, note) = if multi_q {
+        ("Claude asks", format!("{} questions", questions.len()))
     } else {
-        Part::Foot { left: Vec::new(), text: TERMINAL_ONLY, right }
-    });
-    parts
-}
-
-/// A form's tabs: one per question (its header, or its number without one), then Submit. The
-/// current one is filled, an answered one ticked, and the one the terminal shows marked.
-fn tabs(chat: &Chat, questions: &[Question], page: usize) -> Part {
-    let card = &chat.question;
-    let summary = form_summary(questions, &card.form, &card.field);
-    let mut tabs: Vec<Tab> = questions
-        .iter()
-        .enumerate()
-        .map(|(i, q)| Tab {
-            label: if q.header.is_empty() { format!("Question {}", i + 1) } else { q.header.clone() },
-            answered: !summary[i].is_empty(),
-            current: i == page,
-            terminal: card.form_shown == Some(i),
-            hit: Some(Hit::Page(i)),
-        })
-        .collect();
-    tabs.push(Tab {
-        label: "Submit".into(),
-        answered: false,
-        current: page >= questions.len(),
-        terminal: card.form_shown == Some(questions.len()),
-        hit: Some(Hit::Page(questions.len())),
-    });
-    Part::Tabs(tabs)
-}
-
-/// The form's Submit step: every question with the answer the card holds, then Submit answers.
-/// Nothing went to the terminal yet.
-fn review(chat: &Chat, questions: &[Question], can_answer: bool, close: bool, width: f32, scale: f32) -> Vec<Part> {
-    let card = &chat.question;
-    let summary = form_summary(questions, &card.form, &card.field);
-    let mut parts = vec![
-        Part::Head { chip: "Submit".into(), title: String::new(), icon: "", note: String::new(), close },
-        tabs(chat, questions, questions.len()),
-        ask("Review your answers", width, 15.5, scale),
-    ];
-    let rows = questions
-        .iter()
-        .zip(summary)
-        .map(|(q, answer)| {
-            let missing = answer.is_empty();
-            (collapse(&q.question), if missing { "Not answered yet".to_owned() } else { answer }, !missing)
-        })
-        .collect();
-    parts.push(Part::Answers(rows));
+        let q = &questions[0];
+        let chip = if q.header.is_empty() { "Claude asks" } else { q.header.as_str() };
+        (chip, if q.multi_select { "Select one or more".into() } else { String::new() })
+    };
+    let mut parts = vec![Part::Head { chip: chip.into(), title: String::new(), icon: "", note, close }];
+    let preview_q = questions.iter().position(|q| q.options.iter().any(|o| !o.preview.is_empty()));
+    for (qi, q) in questions.iter().enumerate() {
+        let missing = card.form.missing.get(qi).copied().unwrap_or(false);
+        if multi_q {
+            let (height, line) = measure(&q.question, width, 14.5, scale);
+            let total = ((height / line).round() as usize).max(1);
+            parts.push(Part::QuestionHead {
+                index: qi,
+                header: q.header.clone(),
+                text: q.question.clone(),
+                size: 14.5,
+                line,
+                total,
+                lines: total.min(ASK_LINES),
+                multi_select: q.multi_select,
+                missing,
+            });
+        } else {
+            parts.push(ask(&q.question, width, 15.5, scale));
+        }
+        let chosen = card.form.chosen.get(qi).map(Vec::as_slice).unwrap_or(&[]);
+        let rows = q
+            .options
+            .iter()
+            .enumerate()
+            .map(|(oi, option)| Choice {
+                number: None,
+                label: option.label.clone(),
+                wrapped: None,
+                note_h: None,
+                note: collapse(&option.description),
+                hit: Hit::FormOption(qi, oi),
+                on: chosen.get(oi).copied().unwrap_or(false),
+            })
+            .collect();
+        let kind = if q.multi_select { ChoiceKind::Check } else { ChoiceKind::Radio };
+        parts.push(Part::Choices { rows, enabled: can_answer, side: None, kind, missing });
+        let q_has_preview = q.options.iter().any(|o| !o.preview.is_empty());
+        if preview_q == Some(qi) {
+            parts.push(Part::Preview(preview::Size { w: width, rows: 0, cell: 0.0 }));
+        }
+        if can_answer && !q_has_preview {
+            let placeholder = if q.multi_select { "Add your own answer…" } else { "Or type your own answer…" };
+            parts.push(Part::FormField { question: qi, placeholder, missing });
+        }
+    }
     parts.extend(status(chat));
-    if can_answer {
-        parts.push(Part::Buttons(vec![("Back", Hit::Back, false), ("Submit answers", Hit::Submit, true)]));
-    }
-    let mut right = vec![("Open terminal", Hit::Open)];
-    if close {
-        right.push(("Esc to skip", Hit::Escape));
-    }
-    let text = if can_answer { "" } else { TERMINAL_ONLY };
-    parts.push(Part::Foot { left: Vec::new(), text, right });
+    parts.push(Part::FormFoot {
+        submit: can_answer,
+        left: if can_answer { left } else { Vec::new() },
+        text: if can_answer { "" } else { TERMINAL_ONLY },
+        right,
+    });
     parts
 }
 
@@ -819,7 +888,7 @@ fn permission(chat: &Chat, kind: &ItemKind, width: f32, scale: f32) -> Vec<Part>
     parts.push(ask(&shown.question, width, 14.0, scale));
     let rows =
         shown.choices.iter().enumerate().map(|(i, choice)| Choice::permission(i, choice, width, scale)).collect();
-    parts.push(Part::Choices { rows, enabled: can_answer, side: None });
+    parts.push(Part::Choices { rows, enabled: can_answer, side: None, kind: ChoiceKind::Plain, missing: false });
     if can_answer && shown.deny.is_some() {
         parts
             .push(Part::Field {
@@ -930,7 +999,10 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
             }
         })
         .collect();
-    parts.push(Part::Choices { rows, enabled: true, side: None });
+    let has_boxes = menu.choices.iter().any(|c| screens::checkbox(c).is_some())
+        || menu.other.is_some_and(|(_, boxed)| boxed);
+    let choice_kind = if has_boxes { ChoiceKind::Check } else if menu.question { ChoiceKind::Radio } else { ChoiceKind::Plain };
+    parts.push(Part::Choices { rows, enabled: true, side: None, kind: choice_kind, missing: false });
     if let Some((_, boxed)) = menu.other {
         // A multi-select question adds the text to its answers; any other answers with it.
         let send = if boxed { Send::Buttons(vec![("Add answer", Hit::Answer)]) } else { Send::Arrow(Hit::Answer) };
@@ -1029,8 +1101,8 @@ impl Draw<'_> {
         }
     }
 
-    /// The choices as one list with hairlines between them: a key cap with the choice's number,
-    /// its label, and its description when there is room for one. Returns the list's height.
+    /// The choices as one list with hairlines between them: optional radio/checkbox indicator,
+    /// label, and description when there is room for one. Returns the list's height.
     #[allow(clippy::too_many_arguments)] // drawing call: a place plus what to draw there
     pub(super) fn choices(
         &self,
@@ -1042,14 +1114,17 @@ impl Draw<'_> {
         rows: &[Choice],
         enabled: bool,
         density: Density,
+        kind: ChoiceKind,
+        missing: bool,
     ) -> f32 {
         let pal = self.pal;
         let edge = look::edge(pal);
+        let border = if missing { pal.warn } else { edge };
         let total: f32 = rows.iter().map(|row| choice_height(row, density)).sum();
         if rows.is_empty() {
             return 0.0;
         }
-        p.frame(Rect::new(x, y, w, total), 10.0, pal.page, edge);
+        p.frame(Rect::new(x, y, w, total), 10.0, pal.page, border);
         let mut top = y;
         for (i, choice) in rows.iter().enumerate() {
             let h = choice_height(choice, density);
@@ -1059,22 +1134,36 @@ impl Draw<'_> {
             // form's own picks are.
             let hot = enabled && self.hover == Some(target);
             if hot || choice.on {
-                p.rbox(row.inset(2.0), 8.0, if hot { pal.hover } else { pal.selection });
+                p.rbox(row.inset(2.0), 8.0, if hot { pal.hover } else { selected_fill(pal) });
             }
             if i > 0 {
                 p.fill(Rect::new(x + 1.0, top, w - 2.0, p.px()), edge);
             }
             let noted = density == Density::Roomy && !choice.note.is_empty();
-            let note_w = (row.right() - x - text_x(choice) - MARK).max(1.0);
+            let note_w = (row.right() - x - text_x(choice, kind) - MARK).max(1.0);
             let cy = if noted { top + 18.0 } else { row.cy() };
-            let mut tx = x + 14.0;
-            if let Some(number) = choice.number {
-                let cap = Rect::new(x + 12.0, cy - 10.0, 20.0, 20.0);
-                p.frame(cap, 6.0, look::raised(pal), edge);
-                p.text_center(Face::Ui, 11.5, cap, &number.to_string(), pal.muted);
-                tx = x + 44.0;
-            }
-            let mark = if choice.on { 30.0 } else { 14.0 };
+            let tx = match kind {
+                ChoiceKind::Radio => {
+                    draw_radio(p, pal, x + 20.0, cy, choice.on, enabled);
+                    x + 40.0
+                }
+                ChoiceKind::Check => {
+                    draw_checkbox(p, pal, x + 12.0, cy - 8.0, choice.on, enabled);
+                    x + 40.0
+                }
+                ChoiceKind::Plain => {
+                    if let Some(number) = choice.number {
+                        let cap = Rect::new(x + 12.0, cy - 10.0, 20.0, 20.0);
+                        p.frame(cap, 6.0, look::raised(pal), edge);
+                        p.text_center(Face::Ui, 11.5, cap, &number.to_string(), pal.muted);
+                        x + 44.0
+                    } else {
+                        x + 14.0
+                    }
+                }
+            };
+            let show_trailing_tick = choice.on && kind == ChoiceKind::Plain;
+            let mark = if show_trailing_tick { 30.0 } else { 14.0 };
             let ink = if enabled { pal.text } else { pal.muted };
             let label_w = (row.right() - tx - mark).max(0.0);
             if let Some(height) = choice.wrapped {
@@ -1099,7 +1188,7 @@ impl Draw<'_> {
                     p.text(Face::Ui, NOTE_SIZE, tx, top + 38.0, &choice.note, pal.muted, note_w);
                 }
             }
-            if choice.on {
+            if show_trailing_tick {
                 p.icon(glyph::CHECK, 13.0, row.right() - 18.0, cy, pal.accent);
             }
             if enabled {
@@ -1213,6 +1302,88 @@ impl Draw<'_> {
         chat.question.field.draw(p, text, Face::Ui, 13.5, &colors, placeholder, focus, focus);
         chat.question.hit = crate::fieldmouse::hit(p, text, 13.5);
         hits.push((Rect::new(r.x, r.y, (right - r.x).max(0.0), r.h), Self::target(Hit::Field)));
+    }
+
+    /// One question's "Other" free-text box inside an all-on-one-card form.
+    #[allow(clippy::too_many_arguments)]
+    fn form_field(
+        &self,
+        p: &mut Painter,
+        chat: &mut Chat,
+        hits: &mut Vec<(Rect, Target)>,
+        r: Rect,
+        qi: usize,
+        placeholder: &str,
+        missing: bool,
+    ) {
+        let pal = self.pal;
+        let edge = look::edge(pal);
+        let focus = chat.question.focus && chat.question.form.active_field == Some(qi) && self.focused;
+        let border = if focus {
+            mix(edge, pal.text, 0.45)
+        } else if missing {
+            pal.warn
+        } else {
+            edge
+        };
+        p.frame(r, 10.0, pal.page, border);
+        let text = Rect::new(r.x + 14.0, r.y + 8.0, (r.w - 28.0).max(0.0), r.h - 16.0);
+        let colors = FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text };
+        if let Some(field) = chat.question.form.fields.get_mut(qi) {
+            field.draw(p, text, Face::Ui, 13.5, &colors, placeholder, focus, focus);
+            let hit = crate::fieldmouse::hit(p, text, 13.5);
+            if let Some(slot) = chat.question.form.hits.get_mut(qi) {
+                *slot = hit;
+            }
+        }
+        hits.push((r, Self::target(Hit::FormField(qi))));
+    }
+
+    /// Pinned footer for an all-on-one-card form: utility actions + primary "Submit answers" pill.
+    #[allow(clippy::too_many_arguments)]
+    fn form_foot(
+        &self,
+        p: &mut Painter,
+        hits: &mut Vec<(Rect, Target)>,
+        r: Rect,
+        submit: bool,
+        left: &[(&str, Hit)],
+        text: &str,
+        right: &[(&str, Hit)],
+    ) {
+        let pal = self.pal;
+        let cy = r.cy();
+        let mut end = r.right();
+        if submit {
+            let label = "Submit answers";
+            let bw = p.measure(Face::Semibold, 12.5, label) + 28.0;
+            let b = Rect::new(end - bw, cy - 15.0, bw, 30.0);
+            let target = Self::target(Hit::Submit);
+            let hot = self.hover == Some(target);
+            let fill = if hot { mix(pal.accent, pal.text, 0.12) } else { pal.accent };
+            p.rbox(b, 15.0, fill);
+            p.text_center(Face::Semibold, 12.5, b, label, pal.on_accent);
+            hits.push((b, target));
+            end = b.x - 8.0;
+        } else {
+            end += 8.0;
+        }
+        for (label, hit) in right.iter().rev() {
+            end -= self.plain(p, hits, end, cy, label, *hit, false) + 2.0;
+        }
+        let mut x = r.x - 8.0;
+        for (label, hit) in left {
+            let w = p.measure(Face::Semibold, 12.5, label) + 16.0;
+            if x + w > end {
+                break;
+            }
+            self.plain(p, hits, x + w, cy, label, *hit, true);
+            x += w + 2.0;
+        }
+        if !text.is_empty() {
+            let x = x + 8.0;
+            p.text(Face::Ui, 12.0, x, cy, text, pal.muted, (end - x - 8.0).max(0.0));
+        }
     }
 
     /// The foot: plain buttons at the left, a word of the card's own, and "Open terminal" and
@@ -1355,8 +1526,16 @@ impl Draw<'_> {
         let pal = self.pal;
         let density = chat.question.density;
         // The preview follows the pointer over the options (and stays when it leaves them).
-        if let Some(Target::Chat(Control::Question(Hit::Option(at)))) = self.hover {
-            chat.question.previews.hover(at);
+        match self.hover {
+            Some(Target::Chat(Control::Question(Hit::Option(at)))) => {
+                chat.question.previews.hover(at);
+            }
+            Some(Target::Chat(Control::Question(Hit::FormOption(qi, at))))
+                if chat.question.preview_question == Some(qi) =>
+            {
+                chat.question.previews.hover(at);
+            }
+            _ => {}
         }
         let colours = chat.question.colours.unwrap_or_else(|| look::Diff::fallback(pal));
         let (x, w) = (r.x + INSET, (r.w - 2.0 * INSET).max(1.0));
@@ -1364,16 +1543,38 @@ impl Draw<'_> {
         let scroll = chat.question.scroll_parts(over);
         // A card kept as tall as its tallest part (`place`) keeps its foot at the bottom too.
         let spare = r.h - height(parts, density) > 0.5;
-        let pinned = (over > 0.0 || spare) && matches!(parts.last(), Some(Part::Foot { .. }));
-        let foot_y = r.bottom() - (INSET - 6.0) - FOOT;
+        let last_foot_h = match parts.last() {
+            Some(Part::Foot { .. }) => Some(FOOT),
+            Some(Part::FormFoot { .. }) => Some(FORM_FOOT),
+            _ => None,
+        };
+        let pinned = (over > 0.0 || spare) && last_foot_h.is_some();
+        let foot_h = last_foot_h.unwrap_or(FOOT);
+        let foot_y = r.bottom() - (INSET - 6.0) - foot_h;
         let body = if pinned { Rect::new(r.x, r.y, r.w, (foot_y - 6.0 - r.y).max(0.0)) } else { r };
+        chat.question.body_h = body.h;
+        chat.question.form.spans.fill((0.0, 0.0));
         let clip = p.clip(body);
         let first = hits.len();
-        let mut y = r.y + INSET - scroll;
+        let body_start = r.y + INSET;
+        let mut y = body_start - scroll;
         let shown = if pinned { &parts[..parts.len() - 1] } else { parts };
         let mut below = false;
+        let mut active_q: Option<usize> = None;
         for part in shown {
             let h = part.height(density);
+            if let Part::QuestionHead { index, .. } = part {
+                active_q = Some(*index);
+                if let Some(span) = chat.question.form.spans.get_mut(*index) {
+                    let top = y - body_start + scroll;
+                    *span = (top, top + h);
+                }
+            } else if let Some(qi) = active_q
+                && matches!(part, Part::Choices { .. } | Part::Preview(_) | Part::FormField { .. })
+                && let Some(span) = chat.question.form.spans.get_mut(qi)
+            {
+                span.1 = y + h - body_start + scroll;
+            }
             if matches!(part, Part::Choices { .. }) && y + h > body.bottom() + 0.5 {
                 below = true;
             }
@@ -1396,11 +1597,20 @@ impl Draw<'_> {
                 p.rbox(Rect::new(track.x, thumb_y, track.w, thumb_h), 1.5, pal.thumb);
             }
             if let Some(part) = parts.last() {
-                let foot = Rect::new(x, foot_y, w, FOOT);
+                let foot = Rect::new(x, foot_y, w, foot_h);
                 let hint;
                 let part = match part {
                     Part::Foot { left, text, right } if below && text.is_empty() => {
                         hint = Part::Foot { left: left.clone(), text: SCROLL_HINT, right: right.clone() };
+                        &hint
+                    }
+                    Part::FormFoot { submit, left, text, right } if below && text.is_empty() => {
+                        hint = Part::FormFoot {
+                            submit: *submit,
+                            left: left.clone(),
+                            text: SCROLL_HINT,
+                            right: right.clone(),
+                        };
                         &hint
                     }
                     part => part,
@@ -1445,6 +1655,47 @@ impl Draw<'_> {
                     p.text(Face::Ui, 12.0, x, y + shown + CUT_ROW / 2.0, CUT_NOTE, pal.muted, w);
                 }
             }
+            Part::QuestionHead { index, header, text, size, line, total, lines, multi_select, missing } => {
+                let mut top = y;
+                if *index > 0 {
+                    p.fill(Rect::new(x, top + 4.0, w, p.px()), look::edge(pal));
+                    top += QUESTION_DIV_GAP;
+                }
+                if !header.is_empty() || *multi_select || *missing {
+                    let mut mx = x;
+                    let cy = top + QUESTION_META_H / 2.0;
+                    if !header.is_empty() {
+                        let ground = look::raised(pal);
+                        let tint = mix(ground, pal.text, 0.09);
+                        let cw = (p.measure(Face::Semibold, 11.0, header) + 14.0).min(w);
+                        let pill = Rect::new(mx, top + 1.0, cw, QUESTION_META_H - 2.0);
+                        p.rbox(pill, pill.h / 2.0, tint);
+                        p.text(Face::Semibold, 11.0, pill.x + 7.0, pill.cy(), header, pal.muted, (cw - 12.0).max(0.0));
+                        mx += cw + 8.0;
+                    }
+                    if *multi_select {
+                        let note = "Select one or more";
+                        let nw = p.measure(Face::Ui, 11.5, note);
+                        p.text(Face::Ui, 11.5, mx, cy, note, pal.muted, (x + w - mx).max(0.0));
+                        mx += nw + 8.0;
+                    }
+                    if *missing {
+                        let req = "Required";
+                        let rw = p.measure(Face::Semibold, 11.0, req);
+                        if x + w - rw >= mx {
+                            p.text(Face::Semibold, 11.0, x + w - rw, cy, req, pal.warn, rw + 2.0);
+                        }
+                    }
+                    top += QUESTION_META_H + 4.0;
+                }
+                let shown = (*lines as f32 * line).ceil() + 1.0;
+                let clip = p.clip(Rect::new(x, top, w, shown));
+                ask_layout(text, pal, p.scale, w, *size).draw(p, x, top, None, pal);
+                p.restore(clip);
+                if lines < total {
+                    p.text(Face::Ui, 12.0, x, top + shown + CUT_ROW / 2.0, CUT_NOTE, pal.muted, w);
+                }
+            }
             Part::Rows(rows) => {
                 for (i, row) in rows.iter().enumerate() {
                     let cy = y + TEXT_ROW * (i as f32 + 0.5);
@@ -1483,12 +1734,12 @@ impl Draw<'_> {
                     p.text(Face::Ui, 11.0, x, cy, &format!("{more} more rows in the terminal"), pal.muted, w);
                 }
             }
-            Part::Choices { rows, enabled, side: None } => {
-                self.choices(p, hits, x, y, w, rows, *enabled, density);
+            Part::Choices { rows, enabled, side: None, kind, missing } => {
+                self.choices(p, hits, x, y, w, rows, *enabled, density, *kind, *missing);
             }
-            Part::Choices { rows, enabled, side: Some(size) } => {
+            Part::Choices { rows, enabled, side: Some(size), kind, missing } => {
                 let list_w = (w - size.w - preview::GAP).max(1.0);
-                self.choices(p, hits, x, y, list_w, rows, *enabled, density);
+                self.choices(p, hits, x, y, list_w, rows, *enabled, density, *kind, *missing);
                 self.preview(p, chat, hits, Rect::new(x + list_w + preview::GAP, y, size.w, size.h()), size);
             }
             Part::Preview(size) => self.preview(p, chat, hits, Rect::new(x, y, w, size.h()), size),
@@ -1528,11 +1779,17 @@ impl Draw<'_> {
             Part::Field { placeholder, send } => {
                 self.field(p, chat, hits, Rect::new(x, y, w, FIELD_ROW), placeholder, send);
             }
+            Part::FormField { question, placeholder, missing } => {
+                self.form_field(p, chat, hits, Rect::new(x, y, w, FIELD_ROW), *question, placeholder, *missing);
+            }
             Part::Status { text, warn } => {
                 let ink = if *warn { pal.warn } else { pal.muted };
                 p.text(Face::Ui, 12.0, x, y + STATUS_ROW / 2.0 - 2.0, text, ink, w);
             }
             Part::Foot { left, text, right } => self.foot(p, hits, Rect::new(x, y, w, FOOT), left, text, right),
+            Part::FormFoot { submit, left, text, right } => {
+                self.form_foot(p, hits, Rect::new(x, y, w, FORM_FOOT), *submit, left, text, right);
+            }
         }
     }
 }
@@ -1793,7 +2050,13 @@ mod tests {
         let parts = vec![
             Part::Head { chip: "Size".into(), title: String::new(), icon: "", note: String::new(), close: true },
             ask("Which size?", 600.0, 15.5, 1.0),
-            Part::Choices { rows: (1..=4).map(choice).collect(), enabled: true, side: None },
+            Part::Choices {
+                rows: (1..=4).map(choice).collect(),
+                enabled: true,
+                side: None,
+                kind: ChoiceKind::Plain,
+                missing: false,
+            },
             Part::Foot { left: Vec::new(), text: "", right: vec![("Open terminal", Hit::Open)] },
         ];
         let roomy = height(&parts, Density::Roomy);
@@ -1822,7 +2085,13 @@ mod tests {
             on: false,
         };
         let long = "Merge into 4 sections: Appearance · Uninstall & leftovers · Accounts · About, each with                     its own heading and the rows it holds today, in the order they are used.";
-        let mut parts = vec![Part::Choices { rows: vec![choice("Short."), choice(long)], enabled: true, side: None }];
+        let mut parts = vec![Part::Choices {
+            rows: vec![choice("Short."), choice(long)],
+            enabled: true,
+            side: None,
+            kind: ChoiceKind::Plain,
+            missing: false,
+        }];
         wrap_notes(&mut parts, 420.0, 1.0);
         let Part::Choices { rows, .. } = &parts[0] else { unreachable!() };
         let (short, long_h) = (rows[0].note_h.unwrap(), rows[1].note_h.unwrap());
@@ -1835,7 +2104,13 @@ mod tests {
         assert_eq!(choice_height(&rows[1], Density::Plain), CHOICE_ROW, "a short window still drops it");
         // Beside a preview the list is narrower: more lines.
         let side = preview::Size { w: 200.0, rows: 3, cell: 16.0 };
-        let mut parts = vec![Part::Choices { rows: vec![choice(long)], enabled: true, side: Some(side) }];
+        let mut parts = vec![Part::Choices {
+            rows: vec![choice(long)],
+            enabled: true,
+            side: Some(side),
+            kind: ChoiceKind::Plain,
+            missing: false,
+        }];
         wrap_notes(&mut parts, 420.0, 1.0);
         let Part::Choices { rows, .. } = &parts[0] else { unreachable!() };
         assert!(rows[0].note_h.unwrap() > long_h);
@@ -2086,6 +2361,8 @@ mod tests {
                 }],
                 enabled: true,
                 side: None,
+                kind: ChoiceKind::Plain,
+                missing: false,
             },
             Part::Foot { left: Vec::new(), text: "", right: vec![("Open terminal", Hit::Open)] },
         ];
@@ -2154,5 +2431,51 @@ mod tests {
             .unwrap();
         let shown: Vec<_> = rows.iter().take(3).map(|c| (c.label.as_str(), c.on, c.note.as_str())).collect();
         assert_eq!(shown, [("Apple", true, ""), ("Pear", false, ""), ("Plum", false, "")]);
+    }
+
+    #[test]
+    fn a_multi_question_form_paints_every_question_on_one_card_with_working_other_fields() {
+        let input = serde_json::json!({
+            "questions": [
+                {
+                    "header": "Extras",
+                    "question": "Which extras should the cache keep?",
+                    "multiSelect": true,
+                    "options": [
+                        {"label": "Logs", "description": "Who fetched it."},
+                        {"label": "Metrics", "description": "Hit rate."}
+                    ]
+                },
+                {
+                    "header": "Names",
+                    "question": "How should tile files be named?",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "Short", "description": "z/x/y.png"},
+                        {"label": "Long", "description": "kind_z_x_y.png"}
+                    ]
+                }
+            ]
+        });
+        let demo = Transcript::new_asking("Configure cache.", "Two choices first.", input).unwrap();
+        let (mut st, id) = shots::chat_window(true, &demo);
+        shots::running(&mut st, id, "Waiting for your answer");
+        let now = shots::show(&mut st, id, shots::IDLE, Instant::now() + Duration::from_secs(1));
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, now, WINDOW);
+        let hits = card_hits(&st);
+        assert!(hits.iter().any(|(_, h)| *h == Hit::FormOption(0, 0)), "question 0 option painted");
+        assert!(hits.iter().any(|(_, h)| *h == Hit::FormOption(1, 0)), "question 1 option painted");
+        assert!(hits.iter().any(|(_, h)| *h == Hit::FormField(0)), "question 0 Other field painted");
+        let field1 = hits.iter().find(|(_, h)| *h == Hit::FormField(1)).expect("question 1 Other field painted").0;
+        assert!(hits.iter().any(|(_, h)| *h == Hit::Submit), "Submit button painted");
+        // Per-question Other field supports full pointer selection and edit menu through FieldMouse.
+        chat(&mut st, id).question.form.fields[1].set_text("custom name");
+        shots::frame_at(&mut st, &mut anim, now, WINDOW);
+        assert!(st.field_press(field1.x + 1.0, field1.cy(), Default::default(), now));
+        assert_eq!(st.field_drag(field1.right() - 1.0, field1.cy(), now), Some(true));
+        assert_eq!(chat(&mut st, id).question.form.fields[1].selected_text(), "custom name");
+        assert!(st.field_menu(field1.cx(), field1.cy(), now));
+        assert!(st.menu.is_some());
     }
 }
