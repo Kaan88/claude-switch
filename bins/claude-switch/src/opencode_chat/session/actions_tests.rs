@@ -80,7 +80,7 @@ impl Harness {
                 }
                 Effect::Update(Update::Status(st)) => self.status = *st,
                 Effect::Update(Update::PutBack { text, .. }) => self.put_backs.push(text),
-                Effect::WakeAt(_) | Effect::StartServer | Effect::MagicContext { .. } => {}
+                Effect::WakeAt(_) | Effect::CancelWake | Effect::StartServer | Effect::MagicContext { .. } => {}
             }
         }
     }

@@ -2054,7 +2054,11 @@ mod history {
         let hub = server.history_hub(&dir, None);
         server.stub_history(&dir, "ses_retry");
         for status in [503, 200, 503] {
-            server.on_next("GET", "/api/session/ses_retry/message", ResponseAction::Json { status, body: json!({}) });
+            server.on_next(
+                "GET",
+                "/api/session/ses_retry/message",
+                ResponseAction::Json { status, body: json!({"data":[{}]}) },
+            );
         }
         let mut pane = open(&hub, &dir, "ses_retry");
         let deadline = Instant::now() + TEST_TIMEOUT;
@@ -2075,6 +2079,92 @@ mod history {
         assert_eq!(server.requests().iter().filter(|r| r.path.ends_with("/message")).count(), 4);
         pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
         assert!(pane.draft().is_empty());
+    }
+
+    fn deleted_session(suffix: &str) {
+        let dir = Scratch::created("history-deleted");
+        let server = FakeServer::start("deleted", "2.5.1");
+        let hub = server.history_hub(&dir, None);
+        server.stub_history(&dir, "ses_deleted");
+        let path = "/api/session/ses_deleted";
+        let messages = format!("{path}/message");
+        server.on_next(
+            "GET",
+            format!("{path}{suffix}"),
+            ResponseAction::Json { status: 404, body: json!({"_tag":"NotFound","message":"gone"}) },
+        );
+        let attach = Attach {
+            folder: dir.to_path_buf(),
+            session: Some("ses_deleted".into()),
+            unsent: vec![Unsent::new("msg_saved", "unconfirmed")],
+            ..Default::default()
+        };
+        let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
+        let mut pane = OpenCodePane::with_attach(port, attach.clone(), "keep this draft".into());
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !pane.status.session_missing {
+            pane.drain();
+            assert!(Instant::now() < deadline, "{:?}", pane.status);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        check_blocked(&mut pane);
+        assert_eq!(pane.attach().unsent, attach.unsent);
+        let bar = super::super::composer::state_infobar(&pane.status).unwrap();
+        assert!(bar.message().contains("no longer exists on this server"));
+        let reads = |requests: &[crate::opencode_chat::fake_server::RecordedRequest]| {
+            requests.iter().filter(|r| r.path == path || r.path == messages).count()
+        };
+        assert!(server.wait_for_requests(TEST_TIMEOUT, |req| reads(req) == 2));
+        assert!(!server.wait_for_requests(Duration::from_millis(2200), |req| reads(req) > 2));
+        pane.drain();
+        check_blocked(&mut pane);
+        let now = Instant::now();
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(900, 700);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.draw(&mut p, &dark_pal(), Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
+        let review = pane.composer.notice_action_rect(&mut p, super::super::composer::ACT_REVIEW_WORK).unwrap();
+        assert_eq!(click(&mut pane, review, now), Some(PaneEvent::ReviewWork));
+        let retry = pane.composer.notice_action_rect(&mut p, super::super::composer::ACT_RETRY_HISTORY).unwrap();
+        click(&mut pane, retry, now);
+        wait_ready(&mut pane);
+        for target in [path, messages.as_str()] {
+            assert_eq!(server.requests().iter().filter(|r| r.path == target).count(), 2);
+        }
+    }
+
+    #[test]
+    fn deleted_metadata_keeps_work_until_retry() {
+        deleted_session("");
+    }
+
+    #[test]
+    fn deleted_messages_keep_work_until_retry() {
+        deleted_session("/message");
+    }
+
+    #[test]
+    fn planned_session_404_still_allows_creation() {
+        let dir = Scratch::created("history-planned");
+        let server = FakeServer::start("planned", "2.5.1");
+        let hub = server.history_hub(&dir, None);
+        server.on_next("GET", "/api/session/ses_planned", ResponseAction::Empty { status: 404 });
+        let attach = Attach {
+            folder: dir.to_path_buf(),
+            planned_session: Some("ses_planned".into()),
+            unsent: vec![Unsent::new("msg_saved", "unconfirmed")],
+            ..Default::default()
+        };
+        let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
+        let mut pane = OpenCodePane::with_attach(port, attach, "keep this draft".into());
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !pane.status.loaded || pane.status.session_sync_pending {
+            pane.drain();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pane.status.session_missing && pane.status.session.is_none());
+        assert_eq!(pane.status.outgoing[0].state, SendState::Uncertain);
     }
 
     fn restore(capacity: Option<usize>) {

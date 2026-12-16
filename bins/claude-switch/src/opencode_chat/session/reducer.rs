@@ -1391,6 +1391,12 @@ struct ParsedWireMessage {
     body: ParsedWireBody,
 }
 
+pub(super) fn valid_history(body: &Value) -> bool {
+    body.get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| rows.is_empty() || rows.iter().any(|row| parse_wire_message(row).is_some()))
+}
+
 fn parse_wire_message(value: &Value) -> Option<ParsedWireMessage> {
     let obj = value.as_object()?;
     let id = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();

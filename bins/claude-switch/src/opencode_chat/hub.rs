@@ -1065,6 +1065,11 @@ impl Coordinator {
                         chat.wake_at = Some(chat.wake_at.map_or(when, |old| old.min(when)));
                     }
                 }
+                Effect::CancelWake => {
+                    if let Some(chat) = self.chats.get_mut(&chat_id) {
+                        chat.wake_at = None;
+                    }
+                }
                 Effect::StartServer => {
                     self.request_start_server(now);
                 }

@@ -163,6 +163,7 @@ pub struct Chat {
     checking: Option<u64>,
     session_check: Option<super::types::SessionCheck>,
     wrong_location: bool,
+    session_missing: bool,
     folder: PathBuf,
     session: Option<String>,
     /// Client-chosen session ID for a not-yet-created chat. Used by `CreateSession` and probed
@@ -243,6 +244,7 @@ impl Chat {
             checking: None,
             session_check: None,
             wrong_location: false,
+            session_missing: false,
             folder: attach.folder,
             session,
             planned_session,
@@ -407,6 +409,9 @@ impl Chat {
         if !matches!(self.link, LinkState::Unsupported { .. }) {
             self.link = LinkState::Ready { version };
         }
+        if self.session_missing {
+            return;
+        }
         self.agents_retries = 0;
         self.models_retries = 0;
         self.agents_retry_at = None;
@@ -463,6 +468,27 @@ impl Chat {
             Request::Session { session: session.clone() },
             PendingCall::ProbePlannedSession { generation, session },
         );
+    }
+
+    // Discard replies from the previous attempt even when Retry uses the same connection.
+    fn abandon_snapshot(&mut self) {
+        self.sync = None;
+        self.clear_metadata_notice();
+        self.session_metadata_unknown = true;
+        self.pending_calls.retain(|_, call| {
+            !matches!(
+                call,
+                PendingCall::SyncSession { .. }
+                    | PendingCall::SyncMessages { .. }
+                    | PendingCall::SyncInbox { .. }
+                    | PendingCall::SyncActive { .. }
+                    | PendingCall::SyncPermissions { .. }
+                    | PendingCall::SyncForms { .. }
+                    | PendingCall::Children { .. }
+                    | PendingCall::RefreshSession { .. }
+                    | PendingCall::RefreshMessages { .. }
+            )
+        });
     }
 
     fn start_session_sync(
@@ -555,7 +581,7 @@ impl Chat {
     }
 
     fn handle_event(&mut self, now: Instant, generation: u64, event: Value, effects: &mut Vec<Effect>) {
-        if !self.connected || generation != self.generation {
+        if self.session_missing || !self.connected || generation != self.generation {
             return;
         }
         // Record the change on arrival even when the event itself has to wait for sync.
@@ -1066,6 +1092,23 @@ impl Chat {
         effects: &mut Vec<Effect>,
     ) {
         let Some(call) = self.pending_calls.remove(&ticket) else { return };
+        // A planned ID is a creation probe. Only an established session can be gone.
+        if let PendingCall::SyncSession { generation }
+        | PendingCall::SyncMessages { generation }
+        | PendingCall::RefreshSession { generation, .. }
+        | PendingCall::RefreshMessages { generation, .. } = &call
+            && *generation == self.generation
+            && self.connected
+            && self.session.is_some()
+            && matches!(result, Err(RequestError::Refused { status: 404, .. }))
+        {
+            self.abandon_snapshot();
+            self.session_missing = true;
+            self.loaded = false;
+            self.scheduled_wake = None;
+            effects.push(Effect::CancelWake);
+            return;
+        }
         // A list or a previous connection can be stale. Until the current snapshot
         // proves ownership, no buffered content or pending write may become live.
         if let PendingCall::ProbePlannedSession { generation, .. }
@@ -1159,7 +1202,7 @@ impl Chat {
                     && sync.generation == generation
                 {
                     match result {
-                        Ok(body) if body.get("data").is_some_and(Value::is_array) => {
+                        Ok(body) if reducer::valid_history(&body) => {
                             sync.messages_body = Some(body);
                             self.maybe_finish_sync(now, effects);
                         }
@@ -2061,10 +2104,14 @@ impl Chat {
         let handover = matches!(command, Command::Handover { .. });
         match command {
             Command::RetryHistory => {
-                if let Some(sync) = &mut self.sync
-                    && sync.history_failures >= HISTORY_ATTEMPTS
+                if self.connected
+                    && (self.session_missing
+                        || self.sync.as_ref().is_some_and(|sync| sync.history_failures >= HISTORY_ATTEMPTS))
+                    && let Some(session) = self.session.clone()
                 {
-                    self.request_history(effects);
+                    self.abandon_snapshot();
+                    self.session_missing = false;
+                    self.start_session_sync(self.generation, session, None, effects);
                 }
             }
             Command::CheckSession { request, session } => self.check_session(request, session, effects),
@@ -2464,7 +2511,7 @@ impl Chat {
 
     fn handle_tick(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.scheduled_wake = None;
-        if !self.connected {
+        if self.session_missing || !self.connected {
             return;
         }
         let generation = self.generation;
@@ -2868,6 +2915,7 @@ impl Chat {
             sessions: self.sessions.clone(),
             session_check: self.session_check.clone(),
             wrong_location: self.wrong_location,
+            session_missing: self.session_missing,
             compaction: self.actions.compaction.clone(),
             revert,
             revert_busy: self.actions.revert_busy.clone(),
@@ -2912,7 +2960,7 @@ impl Chat {
     }
 
     fn next_wake(&self) -> Option<Instant> {
-        if !self.connected {
+        if self.session_missing || !self.connected {
             return None;
         }
         [

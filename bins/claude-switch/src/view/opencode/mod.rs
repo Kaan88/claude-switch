@@ -66,6 +66,7 @@ const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
 /// What `OpenCodePane` asks its host (tab/window) to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
+    ReviewWork,
     NewSession,
     OpenTerminal,
     Copy(String),
@@ -1528,6 +1529,7 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::ReviewWork => Some(PaneEvent::ReviewWork),
             ComposerAction::RetryHistory => {
                 if !self.port.send(Command::RetryHistory) {
                     self.composer.set_notice("OpenCode is busy. Try again.");
@@ -2530,6 +2532,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
     if let Some(ev) = ev {
         match ev {
             PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
+            PaneEvent::ReviewWork => out.actions.push(HostAction::ReviewWork),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
@@ -2541,6 +2544,9 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    fn session_missing(&self) -> bool {
+        self.status.session_missing
+    }
     fn attached(&self) -> bool {
         matches!(self.status.link, LinkState::Ready { .. })
             && !self.status.wrong_location

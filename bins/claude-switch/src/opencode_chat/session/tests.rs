@@ -68,6 +68,7 @@ impl Harness {
                 Effect::Update(Update::PutBack { text, .. }) => {
                     self.put_backs.push(text.clone());
                 }
+                Effect::CancelWake => self.wakes.clear(),
                 Effect::WakeAt(at) => {
                     self.wakes.push(*at);
                 }
@@ -3377,6 +3378,28 @@ fn lost_reason_then_empty_reject_with_event_first_has_no_reason_receipt() {
     assert!(h.status.answers.succeeded.is_empty());
     h.reply(ticket, Ok(Value::Null));
     assert!(h.status.answers.succeeded.is_empty());
+}
+
+#[test]
+fn history_deleted_session_cancels_pending_wakes() {
+    for metadata in [false, true] {
+        let mut h = Harness::new(attach_session("ses_deleted"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        let (session, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
+        let (messages, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+        let (transient, gone) = if metadata { (messages, session) } else { (session, messages) };
+        h.reply(transient, Err(RequestError::Lost));
+        assert!(h.chat.next_wake().is_some());
+        h.reply(gone, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "gone".into() }));
+        let count = h.all_calls.len();
+        h.reply_all_sync_empty("ses_deleted");
+        h.advance(Duration::from_secs(60));
+        h.feed(Input::Tick);
+        h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+        assert_eq!(h.all_calls.len(), count);
+        assert!(h.wakes.is_empty() && h.chat.next_wake().is_none() && h.chat.scheduled_wake.is_none());
+        assert!(h.status.session_missing && h.status.session_sync_pending);
+    }
 }
 
 #[test]
