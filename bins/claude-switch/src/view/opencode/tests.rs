@@ -2002,3 +2002,142 @@ fn chat_motion_scroll_wakes_are_consumed_without_a_redraw() {
     assert!(pane.next_deadline().is_none());
     assert!(!pane.tick(end));
 }
+
+mod history {
+    use super::*;
+    use crate::opencode_chat::{
+        fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT},
+        hub::Hub,
+        session::Chat,
+        types::Attach,
+    };
+    use crate::testing::Scratch;
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    fn open(hub: &Hub, folder: &Scratch, session: &str) -> OpenCodePane {
+        let attach = Attach { folder: folder.to_path_buf(), session: Some(session.into()), ..Default::default() };
+        let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
+        let mut pane = OpenCodePane::with_attach(port, attach, String::new());
+        assert!(!pane.is_welcome());
+        pane.text("keep this draft", Instant::now());
+        pane
+    }
+
+    fn check_blocked(pane: &mut OpenCodePane) {
+        assert!(!pane.is_welcome());
+        assert!(pane.status.session_sync_pending && !pane.status.loaded);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
+        assert_eq!(pane.draft(), "keep this draft");
+        assert!(pane.staged_sends.is_empty() && pane.pending_ops.is_empty());
+    }
+
+    fn wait_ready(pane: &mut OpenCodePane) {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            pane.drain();
+            assert!(!pane.is_welcome());
+            if pane.status.loaded {
+                assert!(!pane.status.session_sync_pending);
+                assert_eq!(pane.draft(), "keep this draft");
+                return;
+            }
+            assert!(Instant::now() < deadline, "{:?}", pane.status);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn rejected_history_retries_then_offers_retry_without_losing_draft() {
+        let dir = Scratch::created("history-retry");
+        let server = FakeServer::start("retry", "2.5.1");
+        let hub = server.history_hub(&dir, None);
+        server.stub_history(&dir, "ses_retry");
+        for status in [503, 200, 503] {
+            server.on_next("GET", "/api/session/ses_retry/message", ResponseAction::Json { status, body: json!({}) });
+        }
+        let mut pane = open(&hub, &dir, "ses_retry");
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !pane.status.history_failed {
+            pane.drain();
+            check_blocked(&mut pane);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let now = Instant::now();
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(900, 700);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.draw(&mut p, &dark_pal(), Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
+        let retry = pane.composer.notice_action_rect(&mut p, super::super::composer::ACT_RETRY_HISTORY).unwrap();
+        click(&mut pane, retry, now);
+        wait_ready(&mut pane);
+        assert_eq!(server.requests().iter().filter(|r| r.path.ends_with("/message")).count(), 4);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
+        assert!(pane.draft().is_empty());
+    }
+
+    fn restore(capacity: Option<usize>) {
+        let dir = Scratch::created("history-restore");
+        let server = FakeServer::start("restore", "2.5.1");
+        let hub = server.history_hub(&dir, capacity);
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        server.on_next(
+            "GET",
+            "/api/session/ses_0/message",
+            ResponseAction::Gate {
+                entered,
+                release: Arc::new(Mutex::new(gate)),
+                inner: Box::new(ResponseAction::Json {
+                    status: 200,
+                    body: json!({"data":[{"id":"m1","type":"user","text":"saved"}]}),
+                }),
+            },
+        );
+        let mut panes = Vec::new();
+        for i in 0..10 {
+            let session = format!("ses_{i}");
+            server.stub_history(&dir, &session);
+            panes.push(open(&hub, &dir, &session));
+            if i == 0 {
+                started.recv_timeout(TEST_TIMEOUT).unwrap();
+            }
+        }
+        // A single gated worker leaves room for fewer than two startup batches.
+        // With the normal pool, the nine other sessions can finish independently.
+        if capacity.is_none() {
+            for pane in &mut panes[1..] {
+                wait_ready(pane);
+            }
+        } else {
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            for pane in &mut panes {
+                while !matches!(pane.status.link, LinkState::Ready { .. }) {
+                    pane.drain();
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                check_blocked(pane);
+            }
+        }
+        panes[0].drain();
+        check_blocked(&mut panes[0]);
+        release.send(()).unwrap();
+        for pane in &mut panes {
+            wait_ready(pane);
+        }
+        assert!(!panes[0].model.items.is_empty());
+        assert!(server.requests().iter().all(|r| r.method == "GET"));
+    }
+
+    #[test]
+    fn slow_history_blocks_only_its_own_restored_tab() {
+        restore(None);
+    }
+
+    #[test]
+    fn ten_tabs_recover_from_history_queue_overflow() {
+        restore(Some(16));
+    }
+}

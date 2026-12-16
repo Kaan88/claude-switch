@@ -3378,3 +3378,28 @@ fn lost_reason_then_empty_reject_with_event_first_has_no_reason_receipt() {
     h.reply(ticket, Ok(Value::Null));
     assert!(h.status.answers.succeeded.is_empty());
 }
+
+#[test]
+fn history_queue_rejections_back_off_and_never_unlock_writes() {
+    let mut h = Harness::new(attach_session("ses_history"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let history = |r: &Request| matches!(r, Request::Messages { cursor: None, .. });
+    for delay in [500, 1000, 2000] {
+        let (ticket, _) = h.take_call(history).unwrap();
+        h.reply_all_sync_empty("ses_history");
+        h.reply(ticket, Err(RequestError::NotSent));
+        assert!(h.status.session_sync_pending && !h.status.loaded);
+        h.advance(Duration::from_millis(delay - 1));
+        h.feed(Input::Tick);
+        assert!(h.take_call(history).is_none());
+        h.advance(Duration::from_millis(1));
+        h.feed(Input::Tick);
+    }
+    h.feed(Input::Command(send_cmd("still typing")));
+    assert_eq!(h.put_backs, ["still typing"]);
+    assert_eq!(h.prompt_count(), 0);
+    let (ticket, _) = h.take_call(history).unwrap();
+    h.reply(ticket, Ok(json!({"data":[]})));
+    assert!(h.status.loaded && !h.status.session_sync_pending);
+    assert_eq!(h.prompt_count(), 0);
+}

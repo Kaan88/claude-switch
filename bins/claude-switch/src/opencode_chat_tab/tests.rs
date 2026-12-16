@@ -1031,3 +1031,62 @@ fn new_session_never_reuses_the_parked_creation_id() {
         assert_eq!(app.tabs.list.iter().filter(|t| t.owns_opencode_chat(planned)).count(), usize::from(already_open));
     }
 }
+
+#[test]
+fn terminal_waits_for_history_retry_before_attaching() {
+    use crate::opencode_chat::{
+        fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT},
+        session::Chat,
+    };
+    use crate::view::opencode::OpenCodePane;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let dir = crate::testing::Scratch::created("terminal-history");
+    let server = FakeServer::start("flip", "2.5.1");
+    let hub = server.history_hub(&dir, None);
+    server.stub_history(&folder, "ses_other");
+    let path = "/api/session/ses_other/message";
+    server.on_next("GET", path, ResponseAction::Empty { status: 503 });
+    let (entered, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    server.on_next(
+        "GET",
+        path,
+        ResponseAction::Gate {
+            entered,
+            release: Arc::new(Mutex::new(gate)),
+            inner: Box::new(ResponseAction::Json { status: 200, body: serde_json::json!({"data":[]}) }),
+        },
+    );
+    let id = st.open_opencode_tab(&folder, crate::opencode_tab::Start::Session("ses_start".into())).unwrap();
+    st.opencode_pane_factory = Some(Box::new(move |a, d, _| {
+        let port = hub.open(a.clone(), Box::new(Chat::new(a.clone())), || {});
+        Box::new(OpenCodePane::with_attach(port, a, d.unwrap_or_default()))
+    }));
+    st.flip_opencode(id);
+    st.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+            id: "ses_other".into(),
+            project: None,
+        }))],
+    );
+    started.recv_timeout(TEST_TIMEOUT).unwrap();
+    st.drain_opencode_chats(Instant::now());
+    let tab = st.tabs.shown().unwrap();
+    assert_eq!(tab.opencode_companion.as_deref(), Some("ses_start"));
+    assert!(tab.flipping == Some(Transition::Attaching));
+    release.send(()).unwrap();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while st.tabs.shown().unwrap().flipping.is_some() {
+        st.drain_opencode_chats(Instant::now());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let tab = st.tabs.shown().unwrap();
+    assert!(tab.opencode_companion.is_none());
+    assert_eq!(tab.opencode_chat_session().as_deref(), Some("ses_other"));
+}

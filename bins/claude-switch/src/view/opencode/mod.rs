@@ -232,8 +232,13 @@ impl OpenCodePane {
                 state: if u.cancelling { SendState::Cancelling } else { SendState::Uncertain },
             })
             .collect();
-        let status =
-            Status { session: attach.session, project: attach.project, outgoing: seeded_outgoing, ..Status::default() };
+        let status = Status {
+            session_sync_pending: attach.session.is_some(),
+            session: attach.session,
+            project: attach.project,
+            outgoing: seeded_outgoing,
+            ..Status::default()
+        };
         let mut pane = Self {
             port,
             folder: attach.folder,
@@ -993,7 +998,8 @@ impl OpenCodePane {
     }
 
     fn is_welcome(&self) -> bool {
-        self.model.items.is_empty()
+        self.status.session.is_none()
+            && self.model.items.is_empty()
             && self.status.outgoing.is_empty()
             && self.staged_sends.is_empty()
             && self.status.asks.is_empty()
@@ -1009,6 +1015,7 @@ impl OpenCodePane {
         match self.status.link {
             LinkState::Connecting => Some("Connecting to OpenCode…"),
             LinkState::Starting => Some("Starting OpenCode…"),
+            _ if self.status.session.is_some() => None,
             _ if !self.status.loaded => Some("Reading the conversation…"),
             _ => None,
         }
@@ -1442,6 +1449,11 @@ impl OpenCodePane {
                     | ComposerAction::Redo
             )
         {
+            // The history banner updates itself on recovery. A composer notice
+            // would linger after the draft becomes sendable.
+            if self.status.history_failed || (self.status.session.is_some() && !self.status.loaded) {
+                return Some(PaneEvent::Redraw);
+            }
             self.composer.set_notice(
                 self.status
                     .notice
@@ -1513,6 +1525,12 @@ impl OpenCodePane {
             ComposerAction::Stop => {
                 if !self.port.send(Command::Stop) {
                     self.composer.set_notice("Could not send Stop right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::RetryHistory => {
+                if !self.port.send(Command::RetryHistory) {
+                    self.composer.set_notice("OpenCode is busy. Try again.");
                 }
                 Some(PaneEvent::Redraw)
             }

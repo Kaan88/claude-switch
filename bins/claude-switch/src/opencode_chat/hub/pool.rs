@@ -12,6 +12,7 @@ type Task = Box<dyn FnOnce() + Send + 'static>;
 
 struct Queue {
     tasks: VecDeque<Task>,
+    priority_len: usize,
     closed: bool,
 }
 
@@ -24,7 +25,8 @@ pub(crate) struct WorkerPool {
 impl WorkerPool {
     pub(crate) fn new(name_prefix: &str, count: usize, max_queued: usize) -> Self {
         let count = count.max(1);
-        let shared = Arc::new((Mutex::new(Queue { tasks: VecDeque::new(), closed: false }), Condvar::new()));
+        let shared =
+            Arc::new((Mutex::new(Queue { tasks: VecDeque::new(), priority_len: 0, closed: false }), Condvar::new()));
         let mut workers = Vec::with_capacity(count);
         for i in 0..count {
             let shared = Arc::clone(&shared);
@@ -40,12 +42,19 @@ impl WorkerPool {
 
     /// Enqueues `task` without blocking. Returns `false` if the bounded queue is full or closed.
     pub(crate) fn try_submit(&self, task: impl FnOnce() + Send + 'static) -> bool {
+        self.try_submit_with_priority(false, task)
+    }
+
+    /// Keep history reads ahead of catalog and panel work, FIFO within each group.
+    pub(crate) fn try_submit_with_priority(&self, priority: bool, task: impl FnOnce() + Send + 'static) -> bool {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.closed || guard.tasks.len() >= self.max_queued {
             return false;
         }
-        guard.tasks.push_back(Box::new(task));
+        let index = if priority { guard.priority_len } else { guard.tasks.len() };
+        guard.tasks.insert(index, Box::new(task));
+        guard.priority_len += usize::from(priority);
         cv.notify_one();
         true
     }
@@ -77,6 +86,7 @@ fn worker_loop(shared: Arc<(Mutex<Queue>, Condvar)>) {
             if guard.closed {
                 return;
             }
+            guard.priority_len = guard.priority_len.saturating_sub(1);
             guard.tasks.pop_front()
         };
         if let Some(task) = task {
