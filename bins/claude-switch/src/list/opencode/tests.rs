@@ -13,6 +13,15 @@ use mdshared_ui::{
 use serde_json::json;
 use std::time::Instant;
 
+impl AppState {
+    // Background discovery is disabled in test builds. Inject the private listing and
+    // retain the same registration for the production verification job on Enter.
+    pub(crate) fn private_history(&mut self, config: link::LinkConfig) {
+        self.oc_history.registration = Some(config.registration_path.clone().unwrap());
+        self.replace_history(link::list_all(config, BUDGET).unwrap());
+    }
+}
+
 fn seed(st: &mut AppState) {
     let now = super::super::now_ms();
     st.oc_history.rows =

@@ -260,6 +260,10 @@ impl WindowChat {
 /// Seed a session directly on the isolated server when a scenario needs custom permissions or
 /// pre-existing history (e.g. scenarios 5 and 10). Never used for the chat's own interaction.
 fn seed_session_with_permissions(reg_path: &Path, folder: &Path, permissions: Value) -> String {
+    seed_named(reg_path, folder, permissions, None)
+}
+
+fn seed_named(reg_path: &Path, folder: &Path, permissions: Value, title: Option<&str>) -> String {
     let reg = read_temp_registration(reg_path);
     let url = reg.url.endpoint("/api/session");
     let auth = reg.password.basic_auth_header().unwrap();
@@ -270,10 +274,13 @@ fn seed_session_with_permissions(reg_path: &Path, folder: &Path, permissions: Va
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
         .into();
-    let body = json!({
+    let mut body = json!({
         "location": { "directory": folder.to_str().unwrap() },
         "permissions": permissions,
     });
+    if let Some(title) = title {
+        body["title"] = json!(title);
+    }
     let mut resp = agent
         .post(&url)
         .header("Authorization", auth)
@@ -1637,10 +1644,7 @@ fn live_20_magic_context_plugin_sidebar_and_detail_reach_switch() {
 
     win.send(Command::RefreshMagicContext);
     win.wait_until(TIMEOUT, "real Magic Context sidebar snapshot", |w| {
-        matches!(
-            &w.status.panels.magic_sidebar,
-            super::panels::MagicContextSidebarState::Ready(_)
-        )
+        matches!(&w.status.panels.magic_sidebar, super::panels::MagicContextSidebarState::Ready(_))
     });
     let sidebar = match &win.status.panels.magic_sidebar {
         super::panels::MagicContextSidebarState::Ready(snapshot) => snapshot,
@@ -1650,10 +1654,7 @@ fn live_20_magic_context_plugin_sidebar_and_detail_reach_switch() {
 
     win.send(Command::OpenMagicContextDetail);
     win.wait_until(TIMEOUT, "real Magic Context status detail", |w| {
-        matches!(
-            &w.status.panels.magic_detail,
-            super::panels::MagicContextDetailState::Ready(_)
-        )
+        matches!(&w.status.panels.magic_detail, super::panels::MagicContextDetailState::Ready(_))
     });
     match &win.status.panels.magic_detail {
         super::panels::MagicContextDetailState::Ready(detail) => {
@@ -1663,4 +1664,34 @@ fn live_20_magic_context_plugin_sidebar_and_detail_reach_switch() {
         }
         other => panic!("expected live plugin detail data, got {other:?}"),
     }
+}
+
+mod ui;
+
+#[test]
+#[ignore = "run through tools/opencode-record/live.py"]
+fn live_21_tui() {
+    ui::round_trip(false);
+}
+
+#[test]
+#[ignore = "run through tools/opencode-record/live.py"]
+fn live_22_menus_and_picker() {
+    ui::menus();
+}
+
+#[test]
+#[ignore = "run through tools/opencode-record/live.py"]
+fn live_23_history() {
+    ui::history();
+}
+
+#[test]
+#[ignore = "paid opt-in via live.py --private-model only"]
+fn live_provider() {
+    assert!(std::env::var_os("OPENCODE_LIVE_SHOTS").is_none());
+    let model = std::env::var("OPENCODE_LIVE_MODEL").unwrap();
+    ui::provider(&model);
+    ui::round_trip(true);
+    eprintln!("measure done");
 }

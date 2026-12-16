@@ -34,6 +34,10 @@ from typing import Any
 LISTEN_RE = re.compile(r"server listening on (http://127\.0\.0\.1:(\d+))")
 
 SENSITIVE_ENV_PREFIXES = (
+    "MAGIC_CONTEXT_",
+    "CLAUDE_SWITCH_",
+    "BUN_",
+    "NPM_",
     "OPENCODE_",
     "OPENAI_",
     "ANTHROPIC_",
@@ -95,13 +99,15 @@ class IsolatedRoot:
 
     @classmethod
     def create(
-        cls, stub_base_url: str, *, live: bool = False, magic_context_plugin: str | None = None
+        cls, stub_base_url: str, *, live: bool = False, magic_context_plugin: str | None = None,
+        private_model: bool = False,
     ) -> "IsolatedRoot":
         # OpenCode adds two 40-character hashes under its snapshot directory.
         # Git for Windows rejects a long GIT_DIR even with core.longpaths enabled.
         # Keep live roots short while preserving the recorder's sanitization prefix.
         short = live and os.name == "nt"
-        root = Path(tempfile.mkdtemp(prefix="oc-" if short else "opencode-record-")).resolve()
+        prefix = "oc-model-" if private_model else ("oc-" if short else "opencode-record-")
+        root = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
         xdg_state = root / "xdg_state"
         xdg_data = root / ("d" if short else "xdg_data")
         xdg_config = root / "xdg_config"
@@ -277,6 +283,9 @@ class IsolatedRoot:
                 "LOCALAPPDATA": str(self.localappdata),
                 "TEMP": str(self.tmp_dir),
                 "TMP": str(self.tmp_dir),
+                "TMPDIR": str(self.tmp_dir),
+                "BUN_INSTALL_CACHE_DIR": str(self.root / "bun-cache"),
+                "NPM_CONFIG_CACHE": str(self.root / "npm-cache"),
             }
         )
         if extra_flags is not None:
@@ -307,11 +316,13 @@ class IsolatedServer:
     stdout_lines: list[str] = field(default_factory=list)
     stderr_lines: list[str] = field(default_factory=list)
 
-    def start(self, timeout_s: float = 30.0, wait_for_models: bool = True) -> IsolationProof:
+    def start(self, timeout_s: float = 30.0, wait_for_models: bool = True, *, quiet: bool = False) -> IsolationProof:
         if not self.binary.is_file():
             raise FileNotFoundError(f"OpenCode binary not found: {self.binary}")
 
         cmd = [str(self.binary), "serve", "--hostname", "127.0.0.1", "--port", "0"]
+        if quiet:
+            cmd.extend(["--log-level", "none"])
         env = self.isolated.build_env(extra_flags=self.extra_flags)
 
         self.stdout_lines = []
@@ -336,7 +347,8 @@ class IsolatedServer:
             assert self.proc and self.proc.stdout
             for line in self.proc.stdout:
                 stripped = line.rstrip("\r\n")
-                self.stdout_lines.append(stripped)
+                if not quiet:
+                    self.stdout_lines.append(stripped)
                 m = LISTEN_RE.search(stripped)
                 if m and not found_url:
                     found_url.append((m.group(1), int(m.group(2))))
@@ -345,7 +357,8 @@ class IsolatedServer:
         def _read_stderr() -> None:
             assert self.proc and self.proc.stderr
             for line in self.proc.stderr:
-                self.stderr_lines.append(line.rstrip("\r\n"))
+                if not quiet:
+                    self.stderr_lines.append(line.rstrip("\r\n"))
 
         threading.Thread(target=_read_stdout, daemon=True).start()
         threading.Thread(target=_read_stderr, daemon=True).start()
@@ -353,9 +366,10 @@ class IsolatedServer:
         deadline = time.monotonic() + timeout_s
         while not url_event.is_set():
             if self.proc.poll() is not None:
+                code = self.proc.returncode
                 self.stop()
                 raise RuntimeError(
-                    f"opencode serve exited early (code={self.proc.returncode}).\n"
+                    f"opencode serve exited early (code={code}).\n"
                     f"stdout: {self.stdout_lines[-10:]}\nstderr: {self.stderr_lines[-10:]}"
                 )
             if time.monotonic() > deadline:

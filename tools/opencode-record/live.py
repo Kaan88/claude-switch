@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 import urllib.request
@@ -165,6 +168,93 @@ class LiveControlServer:
         return Handler
 
 
+def build_tests() -> Path:
+    # Build before changing HOME. Run only the test executable with isolated Switch state.
+    output = subprocess.check_output([
+        "cargo", "test", "-p", "claude-switch", "--locked", "--no-run",
+        "--message-format=json-render-diagnostics",
+    ], text=True, encoding="utf-8")
+    exe, = (row["executable"] for row in map(json.loads, output.splitlines())
+            if row.get("executable") and row["target"]["name"] == "claude-switch")
+    return Path(exe)
+
+
+def test_env(root: IsolatedRoot, binary: Path) -> dict[str, str]:
+    env = root.build_env()
+    # The path guard must encompass the sibling crash and alternate roots too.
+    env["TMP"] = env["TEMP"] = env["TMPDIR"] = tempfile.gettempdir()
+    env["OPENCODE_LIVE_BINARY"] = str(binary)
+    return env
+
+
+def private_model(binary: Path, model: str) -> int:
+    """Explicit Windows-only run. Keep the provider file out of the TUI's config too."""
+    import msvcrt
+
+    temp = Path(tempfile.gettempdir()).resolve()
+    with (temp / "switch-private-model.lock").open("a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        for marker in temp.glob("oc-model-*/.switch-model"):
+            config = marker.parent / "config" / "opencode.json"
+            if config.resolve() != config or marker.is_symlink():
+                raise RuntimeError("Unexpected model cleanup path")
+            config.unlink(missing_ok=True)
+            marker.unlink()
+        exe = build_tests()
+        root = IsolatedRoot.create("", live=True, private_model=True)
+        server = IsolatedServer(binary, root, extra_flags="-full_codemode")
+        path = root.config_dir / "opencode.json"
+        try:
+            (root.root / ".switch-model").touch()
+            source = Path.home() / ".config" / "opencode" / "opencode.json"
+            provider, name = model.split("/", 1)
+            entry = json.loads(source.read_text(encoding="utf-8"))["providers"][provider]
+            entry["models"] = {name: entry["models"][name]}
+            settings = entry["settings"]
+            url = urllib.parse.urlsplit(settings["baseURL"])
+            if not settings["apiKey"] or not (url.scheme == "https" or
+                    (url.scheme == "http" and ipaddress.ip_address(url.hostname).is_private)):
+                raise ValueError("Expected keyed provider on HTTPS or a private network")
+            data = {"update": "disable", "model": model, "providers": {provider: entry}}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            server.start(wait_for_models=False, quiet=True)
+            reg = root.root / "service.json"
+            _write_service_json(reg, server, root)
+            env = test_env(root, binary)
+            client = root.root / "client"
+            client.mkdir()
+            env.update(OPENCODE_CONFIG_DIR=str(client), OPENCODE_LIVE_SERVICE_JSON=str(reg),
+                       OPENCODE_LIVE_WORKSPACE=str(root.workspace), OPENCODE_LIVE_MODEL=model)
+            # No test stdout, errors, prompts or model text in the report. Only numeric counters
+            # and fixed stage identifiers from this one exact test.
+            result = subprocess.run([exe, "--exact", "opencode_chat::live_tests::live_provider",
+                                     "--ignored", "--nocapture"], env=env, timeout=360,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            metrics = {}
+            for line in result.stderr.replace(settings["apiKey"].encode(), b"[redacted]").splitlines():
+                if re.fullmatch(rb"measure (ready|normal|card|tool|compact|done)( [0-9]+)*", line):
+                    print(line.decode("ascii"))
+                    _, stage, *values = line.split()
+                    metrics[stage] = list(map(int, values))
+            passed = (metrics.get(b"normal", [])[:1] == [1] and metrics.get(b"card") == [1]
+                      and metrics.get(b"tool", [])[:1] == [1]
+                      and b"compact" in metrics and b"done" in metrics)
+            return result.returncode or int(not passed)
+        except Exception as error:
+            print("Private model run failed:", type(error).__name__)
+            return 1
+        finally:
+            try:
+                server.stop()
+            finally:
+                path.unlink(missing_ok=True)
+                root.cleanup()
+                if path.exists():
+                    raise RuntimeError("Private model config cleanup failed")
+                print("Private model config deleted and checked")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run ignored Rust live tests against an isolated OpenCode server.")
     parser.add_argument("--binary", type=Path, required=True, help="Path to opencode executable")
@@ -179,13 +269,24 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         help="Load this plugin only in the isolated main server and expose its isolated storage to live_20",
     )
+    parser.add_argument("--shots", type=Path, help="Directory for offscreen live test PNGs")
+    parser.add_argument("--private-model", help="Windows only, one paid provider/model check without screenshots")
     args = parser.parse_args(argv)
+    if "live_20" in args.filter and not args.magic_context_plugin:
+        parser.error("live_20 requires --magic-context-plugin")
+    if not args.filter.startswith("opencode_chat::live_tests"):
+        parser.error("only OpenCode live tests are supported")
 
     binary = args.binary.resolve()
     if not binary.is_file():
         print(f"[live] binary not found: {binary}", file=sys.stderr)
         return 2
 
+    if args.private_model:
+        if args.shots or args.magic_context_plugin or args.filter != "opencode_chat::live_tests":
+            parser.error("private model runs separately without plugins, filters or shots")
+        return private_model(binary, args.private_model)
+    exe = build_tests()
     stub = StubLLMServer()
     stub.start()
     print(f"[live] stub listening on {stub.base_url}", flush=True)
@@ -238,7 +339,10 @@ def main(argv: list[str] | None = None) -> int:
         ctrl = LiveControlServer(binary, stub.base_url, crash_root, crash_srv, crash_reg)
         ctrl.start()
 
-        env = os.environ.copy()
+        env = test_env(main_root, binary)
+        if args.shots:
+            args.shots.mkdir(parents=True, exist_ok=True)
+            env["OPENCODE_LIVE_SHOTS"] = str(args.shots.resolve())
         env["OPENCODE_LIVE_SERVICE_JSON"] = str(main_reg)
         env["OPENCODE_LIVE_WORKSPACE"] = str(main_root.workspace)
         env["OPENCODE_LIVE_MAIN_CODEMODE"] = "1" if main_fc else "0"
@@ -251,17 +355,15 @@ def main(argv: list[str] | None = None) -> int:
             env["OPENCODE_LIVE_MAGIC_STORAGE"] = str(main_root.magic_storage)
 
         cmd = [
-            "cargo",
-            "test",
-            "-p",
-            "claude-switch",
-            "--locked",
+            str(exe),
             args.filter,
-            "--",
             "--ignored",
             "--test-threads=1",
             "--nocapture",
+            "--skip", "live_provider",
         ]
+        if not args.magic_context_plugin:
+            cmd.extend(["--skip", "live_20"])
         print(f"[live] running: {' '.join(cmd)}", flush=True)
         result = subprocess.run(cmd, env=env)
         print(f"[live] stub handled {len(stub.requests)} model requests", flush=True)
