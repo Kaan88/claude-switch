@@ -34,6 +34,7 @@ jobs:
         env:
           REF: ${{ inputs.ref }}
         run: |
+          set -euo pipefail
           [[ "$REF" =~ ^[0-9A-Za-z._/-]{0,200}$ ]] || exit 1
           tag="$(curl -fsSL --max-time 30 https://api.github.com/repos/anomalyco/opencode/releases/latest | jq -r .tag_name)"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || exit 1
@@ -89,9 +90,19 @@ jobs:
           $code = $LASTEXITCODE
           $report = Join-Path $out 'report.md'
           if (Test-Path $report) {
-            Get-Content $report >> $env:GITHUB_STEP_SUMMARY
-            if ((Get-Content $report -Tail 1).Trim() -in 'PASS', 'MISMATCH') {
-              "$env:RUNNER_OS=checked" >> $env:GITHUB_OUTPUT
+            $lines = @(Get-Content $report)
+            $lines >> $env:GITHUB_STEP_SUMMARY
+            $result = $lines[-1].Trim()
+            if ($result -eq 'PASS' -and $code -eq 0) {
+              "$env:RUNNER_OS=pass" >> $env:GITHUB_OUTPUT
+            } elseif ($result -eq 'MISMATCH') {
+              "$env:RUNNER_OS=mismatch" >> $env:GITHUB_OUTPUT
+            } else {
+              $kinds = foreach ($line in $lines) {
+                if ($line -match '^    FAIL (asset|checksum|download|build|live|recorder)\b') { $Matches[1] }
+              }
+              if (!$kinds) { $kinds = 'incomplete' }
+              "$env:RUNNER_OS=$($kinds -join ' ')" >> $env:GITHUB_OUTPUT
             }
           }
           exit $code
@@ -110,14 +121,39 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WINDOWS: ${{ needs.check.outputs.Windows || 'setup' }}
+          LINUX: ${{ needs.check.outputs.Linux || 'setup' }}
         run: |
+          set -euo pipefail
           title="Chat: compatibility check failed for OpenCode $VERSION"
-          body="The check found that Chat no longer reads some answers from OpenCode $VERSION as expected, or the check could not finish.
-          See the Windows and Linux reports in $RUN_URL.
-          What to do: tools/opencode-record/README.md, “After an OpenCode update”."
-          number=$(gh issue list --state all --search "\"$title\" in:title" --json number,title |
-            jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty')
-          if [ -n "$number" ]; then
+          issue=$(gh issue list --state all --search "\"$title\" in:title" --json number,title,state,body |
+            jq -c --arg title "$title" 'map(select(.title == $title))[0] // {}')
+          number=$(jq -r '.number // empty' <<< "$issue")
+          history=$(jq -r '.body // ""' <<< "$issue")
+          closed=''
+          if [[ -n "$number" ]]; then
+            comments=$(gh api --paginate "repos/$GH_REPO/issues/$number/comments" --jq '.[].body')
+            history+=$'\n'"$comments"
+            if [[ $(jq -r .state <<< "$issue") == CLOSED ]]; then
+              closed="<!-- opencode-closed-$VERSION -->"
+              if [[ "$history" == *"$closed"* ]]; then exit 0; fi
+            fi
+          fi
+          # Remember each failure kind independently, including when the platforms disagree.
+          markers=''
+          for kind in asset checksum download build live recorder incomplete setup mismatch; do
+            marker="<!-- opencode-$VERSION-$kind -->"
+            if [[ " $WINDOWS $LINUX " == *" $kind "* && "$history" != *"$marker"* ]]; then
+              markers+="$marker"
+            fi
+          done
+          if [[ -z "$markers" ]]; then exit 0; fi
+          body="Chat's compatibility check failed for OpenCode $VERSION.
+          Windows reported $WINDOWS. Linux reported $LINUX.
+          See the reports in $RUN_URL.
+          What to do: tools/opencode-record/README.md, “After an OpenCode update”.
+          $markers$closed"
+          if [[ -n "$number" ]]; then
             gh issue comment "$number" --body "$body"
           else
             gh issue create --title "$title" --body "$body"
@@ -127,7 +163,8 @@ jobs:
     needs: [version, check, issue]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' && inputs.ref == '' && inputs.only == '' &&
-      needs.check.outputs.Windows == 'checked' && needs.check.outputs.Linux == 'checked' &&
+      (needs.check.outputs.Windows == 'pass' || needs.check.outputs.Windows == 'mismatch') &&
+      (needs.check.outputs.Linux == 'pass' || needs.check.outputs.Linux == 'mismatch') &&
       (needs.check.result == 'success' || needs.issue.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 5

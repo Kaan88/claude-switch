@@ -3,9 +3,12 @@
 param(
     [string] $Version = 'latest',
     [string] $Only = '',
-    [string] $Out = ''
+    [string] $Out = '',
+    [switch] $Keep
 )
 $ErrorActionPreference = 'Stop'
 $python = if ($IsWindows) { 'python' } else { 'python3' }
-& $python -B -u "$PSScriptRoot/opencode-record/compat.py" "--version=$Version" "--only=$Only" "--out=$Out"
+$options = @()
+if ($Keep) { $options += '--keep' }
+& $python -B -u "$PSScriptRoot/opencode-record/compat.py" "--version=$Version" "--only=$Only" "--out=$Out" @options
 exit $LASTEXITCODE

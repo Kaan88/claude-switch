@@ -12,7 +12,7 @@ From the workspace, with PowerShell 7, Python 3.11+, Git and the usual Switch bu
 ```powershell
 pwsh -NoProfile -File tools/opencode-compat.ps1
 pwsh -NoProfile -File tools/opencode-compat.ps1 -Version installed
-pwsh -NoProfile -File tools/opencode-compat.ps1 -Version 2.5.1 -Only 'live,01,03'
+pwsh -NoProfile -File tools/opencode-compat.ps1 -Version 2.5.1 -Only 'live,01,03' -Keep
 ```
 
 The default is `latest`. For `installed`, only `--version` runs on the executable on PATH,
@@ -25,9 +25,12 @@ if the digest is missing or wrong. Nothing is installed. The cache is
 The full check runs `live.py` (including the offscreen tests, skipping the optional plugin),
 then `record.py` and its leak check. Switch's session tests replay each new file through Chat
 and check the snapshots and scenario assertions. Scenario 03 produces two files.
-Each run has its own folder under `runs/` with the recordings under the version number and
-a short `report.md`. The path is printed at startup. Use `-Out <directory>` to put the report
-elsewhere. The checked-in recordings stay untouched. A failure exits nonzero.
+The cache retains the three most recently used release versions and five newest completed
+runs under `runs/`. Each run writes a short `report.md` at the path printed at startup.
+Scratch files are removed on exit. Pass `-Keep` to retain leak-checked recordings beside
+the report under `recordings-<run>/<version>/`. A custom `-Out <directory>` saves both the
+report and leak-checked recordings there, outside automatic retention. The checked-in
+recordings stay untouched. A failure exits nonzero.
 To investigate, rerun the same version with `-Only` and a comma-separated selection of
 `live` (the live suite), `fixtures` (all recordings) or recorder numbers `01` through `12`.
 Compare the failing recording with the checked-in version and the assertions in
@@ -36,7 +39,9 @@ Compare the failing recording with the checked-in version and the assertions in
 **OpenCode compatibility** checks the latest release daily on Windows and Linux against
 the workflow commit. The local stub needs no provider credentials or paid requests.
 Both jobs put their reports in the run summary. A full failure opens one issue per OpenCode
-version or comments on the existing issue, even if closed. A completed full check on main
+version. Incomplete checks retry daily. Each failure kind is reported once per version
+across both platforms. A closed issue stays closed and gets at most one further comment.
+A completed full check on main
 is cached after both platforms finish and any failure is reported. A manual run bypasses
 that cache. Set `ref` to check a different Switch branch, tag or commit without marking
 the version, or `only` to select scenarios without marking it or opening an issue.

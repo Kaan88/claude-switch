@@ -49,10 +49,12 @@ def download(want, run):
     system = platform.system().lower()
     suffix = "tar.gz" if system == "linux" else "zip"
     name = f"opencode-{system}-{arch}.{suffix}"
-    asset, = (a for a in release["assets"] if a["name"] == name)
+    asset = next((a for a in release["assets"] if a["name"] == name), None)
+    if not asset:
+        raise FileNotFoundError(f"No release asset for {name}")
     digest = asset.get("digest") or ""
     if not re.fullmatch("sha256:[0-9a-f]{64}", digest):
-        raise ValueError(f"No published SHA-256 for {name}")
+        raise ChecksumError(f"No published SHA-256 for {name}")
     archive = CACHE / version / name
     archive.parent.mkdir(parents=True, exist_ok=True)
 
@@ -67,9 +69,10 @@ def download(want, run):
             with urllib.request.urlopen(asset["browser_download_url"], timeout=120) as response, part.open("wb") as f:
                 shutil.copyfileobj(response, f)
             if not verified(part):
-                raise ValueError(f"SHA-256 mismatch for {name}")
+                raise ChecksumError(f"SHA-256 mismatch for {name}")
             part.replace(archive)
     print(f"Verified {name} {digest}")
+    os.utime(archive.parent)
     binary = run / ("opencode.exe" if os.name == "nt" else "opencode")
     with binary.open("xb") as dest:
         if suffix == "zip":
@@ -84,8 +87,22 @@ def download(want, run):
     return version, binary
 
 
-def check(args, run, report):
-    version, binary = download(args.version, run)
+class ChecksumError(ValueError):
+    pass
+
+
+def check(args, run, out, report):
+    try:
+        version, binary = download(args.version, run)
+    except FileNotFoundError:
+        report("FAIL asset")
+        raise
+    except ChecksumError:
+        report("FAIL checksum")
+        raise
+    except Exception:
+        report("FAIL download")
+        raise
     report(f"OpenCode {version} on {platform.system()}")
     selected = {s.strip() for s in args.only.split(",")} if args.only else {"live", "fixtures"}
     codes = {f"{n:02}" for n in range(1, 13)}
@@ -93,6 +110,11 @@ def check(args, run, report):
         raise ValueError("Use live, fixtures or scenario numbers 01 through 12")
     failed = False
     complete = True
+    try:
+        exe = build_tests()
+    except Exception:
+        report("FAIL build")
+        raise
     if "live" in selected:
         cmd = [sys.executable, "-B", "-u", HERE / "live.py", "--binary", binary]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace") as proc:
@@ -118,8 +140,11 @@ def check(args, run, report):
         report("PASS recorder and leak check" if recorded else "FAIL recorder or leak check")
         failed |= not recorded
         complete &= recorded
-        exe = build_tests()
         folder = run / version
+        if recorded and (args.keep or args.out):
+            target = out / f"recordings-{run.name}" / version
+            shutil.copytree(folder, target)
+            report(f"Recordings in {target}")
         for code in sorted(wanted):
             files = sorted(folder.glob(code + "*.jsonl"))
             if len(files) != (2 if code == "03" else 1):
@@ -139,16 +164,25 @@ def check(args, run, report):
     return int(failed)
 
 
+def prune_cache():
+    # Only our version folders and completed mkdtemp runs. Never prune custom output.
+    for parent, pattern, limit in ((CACHE, VERSION, 3), (CACHE / "runs", r"tmp[a-z0-9_]{8}", 5)):
+        folders = [p for p in parent.iterdir() if re.fullmatch(pattern, p.name) and p.is_dir()
+                   and p.resolve() == p.absolute() and not (p / ".running").exists()]
+        for old in sorted(folders, key=lambda p: p.stat().st_mtime, reverse=True)[limit:]:
+            shutil.rmtree(old)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default="latest")
     parser.add_argument("--only", default="")
     parser.add_argument("--out", default="")
+    parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
     runs = CACHE / "runs"
     runs.mkdir(parents=True, exist_ok=True)
-    run = Path(tempfile.mkdtemp(dir=runs))
-    out = Path(args.out).resolve() if args.out else run
+    out = Path(args.out).resolve() if args.out else Path(tempfile.mkdtemp(dir=runs))
     out.mkdir(parents=True, exist_ok=True)
     os.chdir(REPO)
     print(f"Report: {out / 'report.md'}")
@@ -158,12 +192,17 @@ def main():
             print("    " + line, file=f, flush=True)
 
         try:
-            return check(args, run, report)
+            if not args.out:
+                (out / ".running").touch()
+            with tempfile.TemporaryDirectory(dir=CACHE) as scratch:
+                return check(args, Path(scratch), out, report)
         except Exception as exc:
             report(f"ERROR {exc}")
             raise
         finally:
-            (run / ("opencode.exe" if os.name == "nt" else "opencode")).unlink(missing_ok=True)
+            if not args.out:
+                (out / ".running").unlink(missing_ok=True)
+            prune_cache()
 
 
 if __name__ == "__main__":
