@@ -817,7 +817,7 @@ impl OpenCodePane {
         }
 
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
-        self.asks.draw(p, asks_rect, pal);
+        self.asks.draw(p, asks_rect, pal, focused && !self.popup_open());
 
         // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu.
         if let Some(menu) = &mut self.conv_menu {

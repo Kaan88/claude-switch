@@ -22,7 +22,7 @@ use super::layout::{
 use super::{AskDraftKey, Asks, FieldDraft, FocusTarget, Hit, PaintedLayout, draft_key};
 
 impl Asks {
-    pub(super) fn draw_inner(&mut self, p: &mut Painter, area: Rect, pal: &Palette) {
+    pub(super) fn draw_inner(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool) {
         let Some(front) = self.asks.first().cloned() else {
             self.painted = PaintedLayout::default();
             return;
@@ -68,6 +68,7 @@ impl Asks {
                     enabled,
                     status.as_ref(),
                     &mut painted,
+                    uncovered,
                 );
             }
         }
@@ -92,9 +93,15 @@ impl Asks {
             }
         }
 
+        painted.card_scroll = self.card_scroll;
+        painted.well_scroll = self.well_scroll;
         self.painted = painted;
-        if self.focus.is_some_and(|target| !self.field_focus_reachable(target)) {
+        if self.focus.is_some_and(|target| !self.focus_reachable(target)) {
             self.clear_focus();
+            // Scrolling a focused permission action out of view must keep Enter in the card.
+            if matches!(front, Ask::Permission(_)) && self.focus_reachable(FocusTarget::Body) {
+                self.focus = Some(FocusTarget::Body);
+            }
         }
     }
 
@@ -157,7 +164,8 @@ impl Asks {
         let body_origin_y = area.y + TOP_PAD;
         let mut y = body_origin_y - self.card_scroll;
 
-        // Head row (icon + title, queue badge, close button).
+        // The operation kind and any message are part of the scope shown for both approvals.
+        let scope_top = y;
         self.draw_head(p, pal, Rect::new(x, y, w, HEAD_H), "", (&heading, icon), total_asks, enabled, painted);
         y += HEAD_H + HEAD_GAP;
 
@@ -172,7 +180,10 @@ impl Asks {
             y += msg_layout.height().ceil() + 8.0;
         }
 
+        let mut scope_visible = contains_rect(body_clip_rect, Rect::new(x, scope_top, w, y - scope_top));
         if let Some(well) = well.as_ref() {
+            let resources = Rect::new(x, y, w, well.content_h);
+            scope_visible &= contains_rect(body_clip_rect, resources) && well.content_h <= well.viewport_h;
             let well_over = (well.content_h - well.viewport_h).max(0.0).floor();
             self.well_scroll = self.well_scroll.clamp(0.0, well_over);
             painted.well_over = well_over;
@@ -208,7 +219,12 @@ impl Asks {
                 (1, true) => (Hit::AlwaysAllow, FocusTarget::AlwaysAllow),
                 _ => (Hit::Reject, FocusTarget::Reject),
             };
-            let row_enabled = enabled && (painted.permission_scope_complete || hit == Hit::Reject);
+            let label_fits = layout::text_layout(label, pal, pal.text, scale, choice_w, CHOICE_SIZE, true).width()
+                <= (w - 28.0).max(0.0);
+            let row_enabled = enabled
+                && contains_rect(body_clip_rect, row)
+                && label_fits
+                && ((painted.permission_scope_complete && scope_visible) || hit == Hit::Reject);
             let focused = row_enabled && self.focus == Some(focus_id);
             let hot = row_enabled && self.hover == Some(hit);
             if hot {
@@ -268,7 +284,12 @@ impl Asks {
         }
 
         // Quiet footer hint ("Esc to reject").
-        let hint = "Esc to reject";
+        let has_approval = painted.hits.iter().any(|(_, hit)| matches!(hit, Hit::AllowOnce | Hit::AlwaysAllow));
+        let hint = if has_approval {
+            "Esc to reject"
+        } else {
+            "Show the full scope to approve, or review it in OpenCode's terminal"
+        };
         let hw = p.measure(Face::Ui, 12.0, hint);
         p.text(Face::Ui, 12.0, (x + w - hw).max(x), y + FOOT_H / 2.0, hint, pal.muted, w);
     }
@@ -335,7 +356,8 @@ impl Asks {
             } else {
                 format!("Expand ({} lines)", well.lines.len())
             };
-            let btn_w = (p.measure(Face::Semibold, 11.5, &toggle_label) + 14.0).min(bar.w);
+            let label_w = p.measure(Face::Semibold, 11.5, &toggle_label);
+            let btn_w = (label_w + 14.0).min(bar.w);
             let btn = Rect::new(bar.right() - btn_w, bar.y + 3.0, btn_w, WELL_BAR_H - 6.0);
             let hot = self.hover == Some(Hit::ToggleExpand);
             let focused = self.focus == Some(FocusTarget::ToggleExpand);
@@ -346,7 +368,9 @@ impl Asks {
             if focused {
                 draw_ring(p, pal, btn, 5.0);
             }
-            painted.hits.push((btn, Hit::ToggleExpand));
+            if label_w + 8.0 <= btn.w {
+                painted.hits.push((btn, Hit::ToggleExpand));
+            }
             painted.focus_spans.push((
                 FocusTarget::ToggleExpand,
                 btn.y - body_origin_y + self.card_scroll,
@@ -378,6 +402,7 @@ impl Asks {
         enabled: bool,
         status: Option<&(String, bool)>,
         painted: &mut PaintedLayout,
+        uncovered: bool,
     ) {
         let scale = p.scale;
         let edge = look::edge(pal);
@@ -476,6 +501,10 @@ impl Asks {
             if let Some(thumb) = layout::thumb_rect(track, body_rect.h, over, self.card_scroll) {
                 p.rbox(thumb, 1.5, pal.thumb);
             }
+        }
+
+        if uncovered {
+            self.record_form_review(painted, body_w, scale);
         }
 
         // Pinned footer (status notice + Dismiss + Send answer / Open in terminal).
@@ -661,6 +690,11 @@ impl Asks {
             }
         }
 
+        // Keep the heading, description and controls in one span. The validation hint is
+        // outside it because its appearance does not change what the user needs to review.
+        let offset = self.card_scroll - body_origin_y;
+        painted.field_spans.push((start_y + offset, y + offset));
+
         if missing {
             y += 4.0;
             layout::text_layout("This field is required.", pal, pal.warn, scale, w, NOTE_SIZE, false)
@@ -745,7 +779,14 @@ impl Asks {
                     ry + m.row_h - body_origin_y + self.card_scroll,
                 ));
                 if enabled {
-                    painted.hits.push((row, hit));
+                    // With a long option description, the label and its control still have a
+                    // row of their own. The form review covers the rest of the description.
+                    let hit_row = if row.h > body_clip.h && !opt.description.is_empty() {
+                        Rect::new(row.x, row.y, row.w, m.label_h + 2.0 * CHOICE_PAD_Y)
+                    } else {
+                        row
+                    };
+                    painted.hits.push((hit_row, hit));
                 }
                 ry += m.row_h;
             }
@@ -833,6 +874,7 @@ impl Asks {
     ) {
         let edge = look::edge(pal);
         let focus_id = FocusTarget::RejectField;
+        let enabled = enabled && contains_rect(body_clip, rect);
         let focused = enabled && self.focus == Some(focus_id);
         let border = if focused { mix(edge, pal.text, 0.45) } else { edge };
         p.frame(rect, 10.0, pal.page, border);
@@ -948,8 +990,9 @@ impl Asks {
         focus_id: FocusTarget,
         painted: &mut PaintedLayout,
     ) {
+        let enabled = enabled && p.measure(Face::Semibold, 12.5, label) <= rect.w - 12.0;
         let hot = enabled && self.hover == Some(hit);
-        let focused = self.focus == Some(focus_id);
+        let focused = enabled && self.focus == Some(focus_id);
         let (fill, ink) = match (enabled, primary, hot) {
             (false, _, _) => (look::quiet_fill(pal, pal.page), pal.muted),
             (true, true, false) => (pal.accent, pal.on_accent),
@@ -990,7 +1033,7 @@ fn paint_text_entry(
     };
     let caret =
         entry.field.draw_with_caret(p, text_rect, Face::Ui, CHOICE_SIZE, &colors, placeholder, focused, focused);
-    let visible = outer_rect.bottom() > body_clip.y && outer_rect.y < body_clip.bottom();
+    let visible = contains_rect(body_clip, outer_rect);
     let hit = FieldHit { area: text_rect, face: Face::Ui, size: CHOICE_SIZE, scale: p.scale };
     entry.area = visible.then(|| FieldArea::new(intersect(field_frame, body_clip), hit));
     entry.caret = (focused && visible).then_some(caret);
@@ -1061,15 +1104,20 @@ fn intersect(a: Rect, b: Rect) -> Rect {
     if x1 > x0 && y1 > y0 { Rect::new(x0, y0, x1 - x0, y1 - y0) } else { Rect::default() }
 }
 
+fn contains_rect(bounds: Rect, rect: Rect) -> bool {
+    rect.w > 0.0
+        && rect.h > 0.0
+        && rect.x >= bounds.x
+        && rect.y >= bounds.y
+        && rect.right() <= bounds.right()
+        && rect.bottom() <= bounds.bottom()
+}
+
 fn clip_hits(hits: &mut Vec<(Rect, Hit)>, first: usize, bounds: Rect) {
-    let mut i = first;
-    while i < hits.len() {
-        let clipped = intersect(hits[i].0, bounds);
-        if clipped.w > 0.0 && clipped.h > 0.0 {
-            hits[i].0 = clipped;
-            i += 1;
-        } else {
-            hits.remove(i);
-        }
-    }
+    let mut index = 0;
+    hits.retain(|&(rect, _)| {
+        let keep = index < first || contains_rect(bounds, rect);
+        index += 1;
+        keep
+    });
 }

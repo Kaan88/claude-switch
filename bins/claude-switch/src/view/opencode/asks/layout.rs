@@ -5,11 +5,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::theme::Palette;
-use regex_automata::meta::Regex;
 
 use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk, PermissionAsk};
 use crate::view::look;
@@ -58,32 +56,31 @@ pub(super) const TERMINAL_ONLY_TEXT: &str = "This question can only be answered 
 /// Warning shown on a permission card when its scope was truncated or had unreadable entries.
 pub(super) const INCOMPLETE_SCOPE_TEXT: &str = "The full permission scope could not be shown here. Approval is disabled; reject it or review in OpenCode's terminal.";
 
-/// Escape invisible Unicode as well as backslashes so the user can distinguish the exact scope.
+/// Encode exact scope text without invisible characters or Unicode lookalikes.
 pub(super) fn escape_visible(text: &str) -> String {
     use std::fmt::Write as _;
 
-    static INVISIBLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"[\\\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}[\p{Z}--[ ]]\u{2800}]")
-            .expect("permission scope character class")
-    });
     let mut out = String::with_capacity(text.len());
-    let mut end = 0;
-    for found in INVISIBLE.find_iter(text) {
-        out.push_str(&text[end..found.start()]);
-        match &text[found.range()] {
-            "\\" => out.push_str("\\\\"),
-            "\n" => out.push_str("\\n"),
-            "\r" => out.push_str("\\r"),
-            "\t" => out.push_str("\\t"),
-            escaped => {
-                let ch = escaped.chars().next().unwrap();
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            ' ' => out.push_str("\\x20"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '!'..='~' => out.push(ch),
+            _ => {
                 let _ = write!(out, "\\u{{{:04X}}}", ch as u32);
             }
         }
-        end = found.end();
     }
-    out.push_str(&text[end..]);
     out
+}
+
+/// Delimit every resource and pattern, including empty values.
+pub(super) fn scope_literal(text: &str) -> String {
+    format!("\"{}\"", escape_visible(text))
 }
 
 /// A cached wrapped text block; ink is part of the key because parley bakes brush colour in.
@@ -158,7 +155,7 @@ pub(super) fn save_scope_text(save: &[String]) -> String {
     for pattern in save {
         out.push('\n');
         out.push_str("• ");
-        out.push_str(&escape_visible(pattern));
+        out.push_str(&scope_literal(pattern));
     }
     out
 }
@@ -176,25 +173,17 @@ pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) 
     let mut lines = Vec::new();
     let mut complete = width > 0.0;
     for (index, resource) in resources.iter().enumerate() {
-        let mut item_start = index != 0;
-        // A real line break has a visible escape in addition to the visual break.
-        for original in resource.split_inclusive('\n').chain(resource.is_empty().then_some("")) {
-            let escaped = escape_visible(original);
-            if escaped.is_empty() {
-                lines.push(WellLine { text: String::new(), item_start });
-                continue;
-            }
-            let mut next = 0;
-            for line in p.paragraph_lines_wrapped(Face::Mono, MONO_SIZE, width, &escaped, [0; 3], Wrap::Anywhere) {
-                complete &= line.range.start == next;
-                next = line.range.end;
-                let text = &escaped[line.range];
-                complete &= p.measure(Face::Mono, MONO_SIZE, text) <= width;
-                lines.push(WellLine { text: text.to_owned(), item_start });
-                item_start = false;
-            }
-            complete &= next == escaped.len();
+        let escaped = scope_literal(resource);
+        let mut next = 0;
+        for line in p.paragraph_lines_wrapped(Face::Mono, MONO_SIZE, width, &escaped, [0; 3], Wrap::Anywhere) {
+            let item_start = index != 0 && next == 0;
+            complete &= line.range.start == next;
+            next = line.range.end;
+            let text = &escaped[line.range];
+            complete &= p.measure(Face::Mono, MONO_SIZE, text) <= width;
+            lines.push(WellLine { text: text.to_owned(), item_start });
         }
+        complete &= next == escaped.len();
     }
     (lines, complete)
 }

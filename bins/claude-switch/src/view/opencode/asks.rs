@@ -16,7 +16,7 @@
 //! impl Asks {
 //!     pub fn set(&mut self, asks: &[Ask]);
 //!     pub fn height(&self, width: f32, p: &mut Painter) -> f32;
-//!     pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette);
+//!     pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool);
 //!     pub fn key(&mut self, k: &KeyPress, now: Instant) -> Option<AskEvent>;
 //!     pub fn text(&mut self, text: &str, now: Instant) -> Option<AskEvent>;
 //!     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<AskEvent>;
@@ -85,6 +85,7 @@ pub(super) enum Hit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FocusTarget {
+    Body,
     ToggleExpand,
     AllowOnce,
     AlwaysAllow,
@@ -96,6 +97,32 @@ pub(super) enum FocusTarget {
     Dismiss,
     SendAnswer,
     OpenTerminal,
+}
+
+impl FocusTarget {
+    fn hit(self) -> Option<Hit> {
+        Some(match self {
+            Self::Body => return None,
+            Self::ToggleExpand => Hit::ToggleExpand,
+            Self::AllowOnce => Hit::AllowOnce,
+            Self::AlwaysAllow => Hit::AlwaysAllow,
+            Self::Reject => Hit::Reject,
+            Self::RejectField => Hit::RejectField,
+            Self::FieldOption(field, choice) => Hit::FieldOption(field, choice),
+            Self::FieldText(field) => Hit::FieldText(field),
+            Self::FieldYesNo(field, yes) => Hit::FieldYesNo(field, yes),
+            Self::Dismiss => Hit::Dismiss,
+            Self::SendAnswer => Hit::SendAnswer,
+            Self::OpenTerminal => Hit::OpenTerminal,
+        })
+    }
+
+    fn field(self) -> Option<usize> {
+        match self {
+            Self::FieldOption(field, _) | Self::FieldText(field) | Self::FieldYesNo(field, _) => Some(field),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,10 +367,13 @@ pub(super) struct PaintedLayout {
     pub(super) body_rect: Rect,
     pub(super) well_rect: Option<Rect>,
     pub(super) card_over: f32,
+    pub(super) card_scroll: f32,
+    pub(super) well_scroll: f32,
     pub(super) permission_scope_complete: bool,
     pub(super) well_over: f32,
     pub(super) hits: Vec<(Rect, Hit)>,
     pub(super) focus_spans: Vec<(FocusTarget, f32, f32)>,
+    pub(super) field_spans: Vec<(f32, f32)>,
     pub(super) ime_rect: Option<Rect>,
 }
 
@@ -365,6 +395,8 @@ pub struct Asks {
     pub(super) well_expanded: bool,
     pub(super) notice: Option<(String, bool)>,
     pub(super) painted: PaintedLayout,
+    review_geometry: Option<(f32, f32)>,
+    reviewed_through: Vec<f32>,
     #[cfg(test)]
     test_clock: Option<Instant>,
 }
@@ -415,6 +447,7 @@ impl Asks {
         }
 
         if prev_front_key != next_front_key {
+            self.reviewed_through.clear();
             self.card_gen = self.card_gen.wrapping_add(1);
             self.cancel_all_fields();
             self.clear_all_preedits();
@@ -482,7 +515,7 @@ impl Asks {
             self.clear_all_preedits();
             self.focus = Some(target);
             self.notice = None;
-            self.scroll_focus_into_view(target);
+            self.scroll_focus_into_view(target, true);
             return true;
         }
         false
@@ -504,7 +537,7 @@ impl Asks {
     }
 
     /// Paints the oldest pending ask inside `area`, plus any open text-field edit menu on top.
-    pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette) {
+    pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool) {
         if self.asks.is_empty() || area.w <= 0.0 || area.h <= 0.0 {
             self.painted = PaintedLayout::default();
             self.painted_gen = None;
@@ -524,7 +557,7 @@ impl Asks {
         self.painted_gen = Some(self.card_gen);
         self.last_area = Some(area);
 
-        self.draw_inner(p, area, pal);
+        self.draw_inner(p, area, pal, uncovered);
     }
 
     /// Next wake-up needed for safe-input arming, pending-reply timeout, or text-field edge scroll / menu.
@@ -762,14 +795,17 @@ impl Asks {
             let next = (self.well_scroll + delta).clamp(0.0, self.painted.well_over);
             if (next - self.well_scroll).abs() > 0.25 {
                 self.well_scroll = next;
+                self.pressed = None;
                 return Some(AskEvent::Redraw);
             }
         }
 
         if self.painted.card_over > 0.5 {
+            let delta = self.body_scroll_step(delta);
             let next = (self.card_scroll + delta).clamp(0.0, self.painted.card_over);
             if (next - self.card_scroll).abs() > 0.25 {
                 self.card_scroll = next;
+                self.pressed = None;
                 return Some(AskEvent::Redraw);
             }
         }
@@ -813,7 +849,9 @@ impl Asks {
         }
 
         // Focused text field gets editing keys, shortcuts, Shift+F10 and printable text first.
-        if let Some(slot) = self.focused_field_slot() {
+        if let Some(slot) = self.focused_field_slot()
+            && slot.focus_target().hit().is_some_and(|hit| self.visible_hit(hit))
+        {
             if let Some(name) = &k.name {
                 let outcome = self.route_field_key(slot, name, k.mods, k.text.as_deref());
                 if outcome.taken() {
@@ -850,7 +888,14 @@ impl Asks {
                 if k.repeat {
                     return Some(AskEvent::Redraw);
                 }
-                self.activate_hit(painted_key, Hit::Close, now)
+                let hit = if self.visible_hit(Hit::Close) {
+                    Hit::Close
+                } else if matches!(self.asks.first(), Some(Ask::Permission(_))) {
+                    Hit::Reject
+                } else {
+                    Hit::Dismiss
+                };
+                self.activate_hit(painted_key, hit, now)
             }
             KeyName::Tab if !k.mods.ctrl && !k.mods.alt => {
                 self.step_focus(!k.mods.shift, true);
@@ -875,13 +920,16 @@ impl Asks {
                     let next = (self.well_scroll + step).clamp(0.0, self.painted.well_over);
                     if (next - self.well_scroll).abs() > 0.25 {
                         self.well_scroll = next;
+                        self.pressed = None;
                         return Some(AskEvent::Redraw);
                     }
                 }
                 if self.painted.card_over > 0.5 {
+                    let step = self.body_scroll_step(step);
                     let next = (self.card_scroll + step).clamp(0.0, self.painted.card_over);
                     if (next - self.card_scroll).abs() > 0.25 {
                         self.card_scroll = next;
+                        self.pressed = None;
                         return Some(AskEvent::Redraw);
                     }
                 }
@@ -954,6 +1002,9 @@ impl Asks {
             return None;
         }
         let slot = self.focused_field_slot()?;
+        if !slot.focus_target().hit().is_some_and(|hit| self.visible_hit(hit)) {
+            return None;
+        }
         let entry = self.entry_mut(slot)?;
         let had_preedit = entry.field.preedit().is_some();
         let inserted = entry.field.commit_ime(text);
@@ -1099,7 +1150,7 @@ impl Asks {
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
-        self.painted.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+        self.painted.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h).filter(|&h| self.visible_hit(h))
     }
 
     fn open_menu_field(&self) -> Option<FieldSlot> {
@@ -1222,6 +1273,9 @@ impl Asks {
         let mut stops = Vec::new();
         match front {
             Ask::Permission(perm) => {
+                if self.painted.card_over > 0.0 || self.painted.well_over > 0.0 {
+                    stops.push(FocusTarget::Body);
+                }
                 if self.painted.hits.iter().any(|(_, h)| *h == Hit::ToggleExpand) {
                     stops.push(FocusTarget::ToggleExpand);
                 }
@@ -1262,13 +1316,17 @@ impl Asks {
                 }
             },
         }
-        stops.retain(|target| self.field_focus_reachable(*target));
+        stops.retain(|target| self.focus_reachable(*target));
         stops
     }
 
-    fn field_focus_reachable(&self, target: FocusTarget) -> bool {
-        if !matches!(target, FocusTarget::FieldText(_) | FocusTarget::FieldOption(..) | FocusTarget::FieldYesNo(..)) {
-            return true;
+    fn focus_reachable(&self, target: FocusTarget) -> bool {
+        if target.field().is_none() {
+            return if let Some(hit) = target.hit() {
+                self.visible_hit(hit)
+            } else {
+                self.painted.body_rect.h > 0.0 && (self.painted.card_over > 0.0 || self.painted.well_over > 0.0)
+            };
         }
         self.painted.key.as_ref() == self.front_key()
             && self.painted.body_rect.h > 0.0
@@ -1298,18 +1356,69 @@ impl Asks {
         self.focus = next;
         self.notice = None;
         if let Some(target) = next {
-            self.scroll_focus_into_view(target);
+            self.scroll_focus_into_view(target, prev.and_then(FocusTarget::field) != target.field());
         }
     }
 
-    fn scroll_focus_into_view(&mut self, target: FocusTarget) {
-        if self.painted.card_over <= 0.5 || self.painted.body_rect.h <= 0.0 {
+    fn visible_hit(&self, hit: Hit) -> bool {
+        self.painted.key.as_ref() == self.front_key()
+            && (matches!(hit, Hit::Dismiss | Hit::OpenTerminal | Hit::SendAnswer)
+                || (self.card_scroll == self.painted.card_scroll && self.well_scroll == self.painted.well_scroll))
+            && self.painted.hits.iter().any(|(_, visible)| *visible == hit)
+    }
+
+    fn body_scroll_step(&self, delta: f32) -> f32 {
+        let height = self.painted.body_rect.h;
+        delta.clamp(-height, height)
+    }
+
+    fn record_form_review(&mut self, painted: &PaintedLayout, width: f32, scale: f32) {
+        if self.review_geometry != Some((width, scale)) {
+            self.review_geometry = Some((width, scale));
+            self.reviewed_through.clear();
+        }
+        self.reviewed_through.resize(painted.field_spans.len(), 0.0);
+        if painted.body_rect.h <= 0.0 {
             return;
         }
-        let Some(&(_, top, bottom)) = self.painted.focus_spans.iter().find(|(t, _, _)| *t == target) else {
+        // Count contiguous coverage from the heading through the controls. A jump to the
+        // last part of a field does not count the unpainted space in between.
+        for (&(top, bottom), through) in painted.field_spans.iter().zip(&mut self.reviewed_through) {
+            if self.card_scroll <= top + *through + 0.25 {
+                let visible_through = (self.card_scroll + painted.body_rect.h).min(bottom) - top;
+                *through = through.max(visible_through);
+            }
+        }
+    }
+
+    fn field_reviewed(&self, field: usize) -> bool {
+        self.painted
+            .field_spans
+            .get(field)
+            .zip(self.reviewed_through.get(field))
+            .is_some_and(|(&(top, bottom), &through)| through + 0.25 >= bottom - top)
+    }
+
+    fn scroll_focus_into_view(&mut self, target: FocusTarget, entering_field: bool) {
+        let view_h = self.painted.body_rect.h;
+        if self.painted.card_over <= 0.0 || view_h <= 0.0 {
+            return;
+        }
+        let Some(&(_, mut top, mut bottom)) = self.painted.focus_spans.iter().find(|(t, _, _)| *t == target) else {
             return;
         };
-        let view_h = self.painted.body_rect.h;
+        if let Some(field) = target.field()
+            && let Some(&(heading, end)) = self.painted.field_spans.get(field)
+        {
+            if end - heading <= view_h {
+                (top, bottom) = (heading, end);
+            } else if entering_field {
+                self.card_scroll = heading.clamp(0.0, self.painted.card_over);
+                return;
+            } else if !self.field_reviewed(field) {
+                return;
+            }
+        }
         let bottom = bottom.min(top + view_h);
         if top < self.card_scroll {
             self.card_scroll = top.clamp(0.0, self.painted.card_over);
@@ -1319,25 +1428,9 @@ impl Asks {
     }
 
     fn activate_focus(&mut self, key: AskKey, target: FocusTarget, now: Instant) -> Option<AskEvent> {
-        let hit = match target {
-            FocusTarget::ToggleExpand => Hit::ToggleExpand,
-            FocusTarget::AllowOnce => Hit::AllowOnce,
-            FocusTarget::AlwaysAllow => Hit::AlwaysAllow,
-            FocusTarget::Reject => Hit::Reject,
-            FocusTarget::RejectField => Hit::RejectSend,
-            FocusTarget::FieldOption(fi, oi) => Hit::FieldOption(fi, oi),
-            FocusTarget::FieldText(fi) => Hit::FieldText(fi),
-            FocusTarget::FieldYesNo(fi, yes) => Hit::FieldYesNo(fi, yes),
-            FocusTarget::Dismiss => Hit::Dismiss,
-            FocusTarget::SendAnswer => Hit::SendAnswer,
-            FocusTarget::OpenTerminal => Hit::OpenTerminal,
-        };
-        if matches!(
-            hit,
-            Hit::AllowOnce | Hit::AlwaysAllow | Hit::FieldOption(..) | Hit::FieldYesNo(..) | Hit::FieldText(_)
-        ) && !self.painted.hits.iter().any(|(_, visible)| *visible == hit)
-        {
-            self.scroll_focus_into_view(target);
+        let hit = if target == FocusTarget::RejectField { Hit::RejectSend } else { target.hit()? };
+        if !self.visible_hit(hit) {
+            self.scroll_focus_into_view(target, false);
             return Some(AskEvent::Redraw);
         }
         self.activate_hit(key, hit, now)
@@ -1345,7 +1438,7 @@ impl Asks {
 
     fn activate_hit(&mut self, key: AskKey, hit: Hit, now: Instant) -> Option<AskEvent> {
         let front = self.asks.first()?.clone();
-        if front.key() != &key {
+        if front.key() != &key || !self.visible_hit(hit) {
             return Some(AskEvent::Redraw);
         }
         match (front, hit) {
@@ -1418,9 +1511,7 @@ impl Asks {
                 self.notice = None;
                 Some(AskEvent::Redraw)
             }
-            (Ask::Form(form), Hit::SendAnswer) if self.painted.hits.iter().any(|(_, hit)| *hit == Hit::SendAnswer) => {
-                self.submit_form(&form, key, now)
-            }
+            (Ask::Form(form), Hit::SendAnswer) => self.submit_form(&form, key, now),
             _ => None,
         }
     }
@@ -1437,6 +1528,9 @@ impl Asks {
     }
 
     fn submit_reject_reason(&mut self, key: AskKey, now: Instant) -> Option<AskEvent> {
+        if !self.visible_hit(Hit::RejectSend) {
+            return Some(AskEvent::Redraw);
+        }
         let trimmed = self
             .reject_fields
             .get(&(key.session.clone(), key.id.clone()))
@@ -1460,6 +1554,7 @@ impl Asks {
         let fields = form.fields.as_deref()?;
         let mut answer = serde_json::Map::new();
         let mut first_missing: Option<usize> = None;
+        let mut answered_fields = Vec::new();
 
         {
             let draft = self
@@ -1475,6 +1570,7 @@ impl Asks {
                     first_missing.get_or_insert(fi);
                 } else if let Some(v) = value {
                     answer.insert(field.key.clone(), v);
+                    answered_fields.push(fi);
                 }
             }
         }
@@ -1489,10 +1585,15 @@ impl Asks {
                 FieldKind::One { .. } | FieldKind::Many { .. } => FocusTarget::FieldText(fi),
                 FieldKind::YesNo => FocusTarget::FieldYesNo(fi, true),
             };
-            self.focus = self.field_focus_reachable(target).then_some(target);
+            self.focus = self.focus_reachable(target).then_some(target);
             if self.focus.is_some() {
-                self.scroll_focus_into_view(target);
+                self.scroll_focus_into_view(target, true);
             }
+            return Some(AskEvent::Redraw);
+        }
+
+        if answered_fields.into_iter().any(|fi| !self.field_reviewed(fi)) {
+            self.notice = Some(("Scroll through the full question before sending its answer.".into(), true));
             return Some(AskEvent::Redraw);
         }
 

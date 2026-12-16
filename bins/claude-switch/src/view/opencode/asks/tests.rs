@@ -13,13 +13,17 @@ use super::*;
 use crate::opencode_chat::types::{Ask, Choice, Command, Decision, Field, FieldKind, FormAsk, PermissionAsk};
 
 fn paint_asks(asks: &mut Asks, area: Rect, now: Instant) -> Bitmap {
+    paint_asks_with_visibility(asks, area, now, true)
+}
+
+fn paint_asks_with_visibility(asks: &mut Asks, area: Rect, now: Instant, uncovered: bool) -> Bitmap {
     asks.test_clock = Some(now);
     let w = (area.right() + 40.0).ceil().max(400.0) as u32;
     let h = (area.bottom() + 40.0).ceil().max(300.0) as u32;
     let mut bmp = Bitmap::new(w, h);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-    asks.draw(&mut p, area, &DARK);
+    asks.draw(&mut p, area, &DARK, uncovered);
     bmp
 }
 
@@ -172,8 +176,8 @@ fn permission_shows_always_allow_only_when_save_is_non_empty_and_displays_projec
     // With save patterns: Always allow appears and shows exact patterns for this project.
     let perm_with_save = sample_permission("p2", vec!["cargo test *", "git status"]);
     let scope = layout::save_scope_text(&["cargo test *".into(), "git status".into()]);
-    assert!(scope.contains("cargo test *"));
-    assert!(scope.contains("git status"));
+    assert!(scope.contains(r#""cargo\x20test\x20*""#));
+    assert!(scope.contains(r#""git\x20status""#));
     assert!(scope.to_ascii_lowercase().contains("this project"));
 
     asks.set(&[perm_with_save]);
@@ -343,6 +347,8 @@ fn form_validates_required_fields_and_emits_typed_answers() {
     let f1_opt1 = hit_rect(&asks, Hit::FieldOption(1, 1));
     click(&mut asks, f1_opt0, t1);
     click(&mut asks, f1_opt1, t1);
+    asks.wheel(area.cx(), area.cy(), -70.0);
+    paint_asks(&mut asks, area, t1);
     let f1_custom = hit_rect(&asks, Hit::FieldText(1));
     asks.pointer_press(f1_custom.cx(), f1_custom.cy(), Button::Left, Mods::default(), t1);
     asks.pointer_release(f1_custom.cx(), f1_custom.cy(), Button::Left, t1);
@@ -459,6 +465,8 @@ fn draft_text_and_ticks_stay_when_queue_changes_behind_front_ask() {
 
     let opt0 = hit_rect(&asks, Hit::FieldOption(0, 0));
     click(&mut asks, opt0, t1);
+    asks.wheel(area.cx(), area.cy(), -70.0);
+    paint_asks(&mut asks, area, t1);
     let f1_custom = hit_rect(&asks, Hit::FieldText(1));
     asks.pointer_press(f1_custom.cx(), f1_custom.cy(), Button::Left, Mods::default(), t1);
     asks.pointer_release(f1_custom.cx(), f1_custom.cy(), Button::Left, t1);
@@ -740,6 +748,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
     assert!(asks.well_scroll > 0.0);
 
     // Toggle Show all expands the well height.
+    paint_asks(&mut asks, area, t1);
     let toggle = hit_rect(&asks, Hit::ToggleExpand);
     assert_eq!(click(&mut asks, toggle, t1), Some(AskEvent::Redraw));
     assert!(asks.well_expanded);
@@ -767,7 +776,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
     let mut p2 = Painter::new(&mut bmp2, &mut gfx2, 1.0);
     let w2 = layout::measure_well(perm2, 268.0, false, &mut p2);
     let rebuilt: String = w2.lines.iter().map(|l| l.text.as_str()).collect();
-    assert_eq!(rebuilt, long_cmd, "every character of the long command is preserved");
+    assert_eq!(rebuilt, layout::scope_literal(&long_cmd), "every character of the long command is preserved");
 }
 
 #[test]
@@ -808,7 +817,7 @@ fn narrow_width_with_long_options_renders_cleanly_in_light_and_dark() {
         let mut bmp = Bitmap::new(320, (h + 24.0) as u32);
         let mut gfx = Gfx::new();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        asks.draw(&mut p, area, pal);
+        asks.draw(&mut p, area, pal, true);
         // Every painted hit rectangle stays inside the card bounds.
         for (r, _) in &asks.painted.hits {
             assert!(r.x >= area.x - 0.5 && r.right() <= area.right() + 0.5, "hit {r:?} outside {area:?}");
@@ -1109,9 +1118,9 @@ fn permission_resources_show_carriage_returns_even_at_line_ends() {
     let mut shown = |resource: &str| {
         layout::wrap_resources(&[resource.into()], 600.0, &mut p).0.into_iter().map(|row| row.text).collect::<Vec<_>>()
     };
-    assert_eq!(shown("first\r\nsecond\r"), [r"first\r\n", r"second\r"]);
-    assert_eq!(shown("first\nsecond"), [r"first\n", "second"]);
-    assert_eq!(shown(r"first\r"), [r"first\\r"]);
+    assert_eq!(shown("first\r\nsecond\r"), [r#""first\r\nsecond\r""#]);
+    assert_eq!(shown("first\nsecond"), [r#""first\nsecond""#]);
+    assert_eq!(shown(r"first\r"), [r#""first\\r""#]);
 }
 
 #[test]
@@ -1126,12 +1135,13 @@ fn permission_scope_preserves_hard_breaks_and_fits_the_actual_glyph_width() {
     let (hard, hard_complete) = layout::wrap_resources(&[format!("{prefix}\npwd")], width, &mut p);
     assert!(soft_complete && hard_complete);
     assert_ne!(soft, hard);
-    assert_eq!(hard.iter().map(|row| row.text.as_str()).collect::<String>(), format!(r"{prefix}\npwd"));
+    assert_eq!(hard.iter().map(|row| row.text.as_str()).collect::<String>(), format!(r#""{prefix}\npwd""#));
 
     let path = "資料目錄".repeat(40);
     let (wide, complete) = layout::wrap_resources(std::slice::from_ref(&path), width, &mut p);
     assert!(complete);
-    assert_eq!(wide.iter().map(|row| row.text.as_str()).collect::<String>(), path);
+    let encoded_path = r"\u{8CC7}\u{6599}\u{76EE}\u{9304}".repeat(40);
+    assert_eq!(wide.iter().map(|row| row.text.as_str()).collect::<String>(), format!("\"{encoded_path}\""));
     assert!(wide.iter().all(|row| p.measure(Face::Mono, layout::MONO_SIZE, &row.text) <= width));
 
     let mut asks = Asks::default();
@@ -1223,11 +1233,211 @@ fn invisible_characters_are_distinct_in_resources_and_save_patterns() {
         let escaped = format!("report\\u{{{:04X}}}.txt", ch as u32);
         let (lines, complete) = layout::wrap_resources(&[target.clone(), plain.into()], 250.0, &mut p);
         assert!(complete);
-        assert_eq!(lines[0].text, escaped);
-        assert_eq!(lines[1].text, plain);
+        assert_eq!(lines[0].text, format!("\"{escaped}\""));
+        assert_eq!(lines[1].text, format!("\"{plain}\""));
         let scope = layout::save_scope_text(&[target, plain.into()]);
-        assert_eq!(scope.lines().nth(1).unwrap(), format!("• {escaped}"));
-        assert_eq!(scope.lines().nth(2).unwrap(), "• report.txt");
+        assert_eq!(scope.lines().nth(1).unwrap(), format!("• \"{escaped}\""));
+        assert_eq!(scope.lines().nth(2).unwrap(), "• \"report.txt\"");
         assert_ne!(layout::escape_visible(&escaped), escaped, "a literal escape is distinguishable");
     }
+}
+
+#[test]
+fn clipped_permission_actions_are_inert_for_mouse_and_keyboard() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    let mut request = sample_permission("clipped", vec!["project/*"]);
+    if let Ask::Permission(perm) = &mut request {
+        perm.resources = (0..8).map(|i| format!("project/file{i}.txt")).collect();
+    }
+    asks.set(&[request]);
+    let area = Rect::new(10.0, 10.0, 640.0, 480.0);
+    paint_asks(&mut asks, area, now);
+    let always = hit_rect(&asks, Hit::AlwaysAllow);
+    let footer = layout::BOTTOM_PAD + layout::FOOT_H + 6.0;
+    let short = Rect::new(area.x, area.y, area.w, always.y - area.y + footer + 3.0);
+    paint_asks(&mut asks, short, now);
+    let ready = now + ARM_DELAY;
+    assert_eq!(asks.painted.body_rect.bottom(), always.y + 3.0);
+    assert!(!asks.focus_stops().contains(&FocusTarget::AlwaysAllow));
+    let point = Rect::new(always.x, always.y, always.w, 3.0);
+    assert!(!matches!(click(&mut asks, point, ready), Some(AskEvent::Command(_))));
+    asks.focus = Some(FocusTarget::AlwaysAllow);
+    assert!(!matches!(asks.key(&key(KeyName::Enter), ready), Some(AskEvent::Command(_))));
+    assert!(asks.pending.is_none());
+
+    // Keep the same viewport while the action is clipped by just two pixels, then reveal it.
+    let almost = Rect::new(area.x, area.y, area.w, always.bottom() - area.y + footer - 2.0);
+    paint_asks(&mut asks, almost, ready);
+    assert_eq!(asks.focus, Some(FocusTarget::Body));
+    assert!(!asks.focus_stops().contains(&FocusTarget::AlwaysAllow));
+    asks.wheel(almost.cx(), almost.bottom() - 20.0, -4.0);
+    paint_asks(&mut asks, almost, ready);
+    assert!(asks.focus_stops().contains(&FocusTarget::AlwaysAllow));
+    let button = hit_rect(&asks, Hit::AlwaysAllow);
+    assert_eq!(
+        click(&mut asks, button, ready + ARM_DELAY),
+        Some(AskEvent::Command(Command::Permission {
+            key: ask_key("clipped"),
+            decision: Decision::Always,
+            message: None,
+        }))
+    );
+}
+
+#[test]
+fn visible_permission_row_cannot_approve_an_offscreen_resource() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    asks.set(&[sample_permission("scope-visible", vec!["project/*"])]);
+    let area = Rect::new(0.0, 0.0, 640.0, 190.0);
+    paint_asks(&mut asks, area, now);
+    asks.card_scroll = asks.painted.card_over;
+    paint_asks(&mut asks, area, now);
+    assert!(asks.painted.well_rect.unwrap().y < asks.painted.body_rect.y);
+    assert!(!asks.focus_stops().contains(&FocusTarget::AllowOnce));
+    assert!(!asks.focus_stops().contains(&FocusTarget::AlwaysAllow));
+    assert!(asks.focus_stops().contains(&FocusTarget::Reject));
+}
+
+#[test]
+fn a_tall_form_field_starts_at_its_heading_and_requires_contiguous_review() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    asks.set(&[Ask::Form(FormAsk {
+        key: ask_key("tall"),
+        subagent: None,
+        title: "Review changes".into(),
+        fields: Some(vec![Field {
+            key: "apply".into(),
+            title: "Apply to these files?".into(),
+            description: (0..35).map(|n| format!("Affected file {n}\n")).collect(),
+            required: true,
+            kind: FieldKind::YesNo,
+        }]),
+    })]);
+    let area = Rect::new(10.0, 118.0, 640.0, 245.0);
+    paint_asks(&mut asks, area, now);
+    let ready = now + ARM_DELAY;
+    let shift_tab = key_mods(KeyName::Tab, Mods { shift: true, ..Mods::default() });
+    let submit = key_mods(KeyName::Enter, Mods { ctrl: true, ..Mods::default() });
+
+    // From the footer, keyboard focus goes to the heading, even when it targets the last button.
+    assert!(asks.enter_focus(false));
+    asks.key(&shift_tab, ready);
+    asks.key(&shift_tab, ready);
+    assert_eq!(asks.focus, Some(FocusTarget::FieldYesNo(0, false)));
+    assert_eq!(asks.card_scroll, asks.painted.field_spans[0].0);
+    let reviewed = asks.reviewed_through[0];
+    paint_asks_with_visibility(&mut asks, area, ready, false);
+    assert_eq!(asks.reviewed_through[0], reviewed, "an obscured card cannot count as reviewed");
+    paint_asks(&mut asks, area, ready);
+    assert!(asks.reviewed_through[0] > reviewed);
+    assert!(!asks.field_reviewed(0));
+    assert!(!asks.visible_hit(Hit::FieldYesNo(0, false)));
+    asks.key(&key(KeyName::Space), ready);
+
+    // Jumping directly to the answer controls cannot count the skipped description.
+    asks.card_scroll = asks.painted.card_over;
+    paint_asks(&mut asks, area, ready);
+    assert!(asks.visible_hit(Hit::FieldYesNo(0, false)));
+    asks.key(&key(KeyName::Space), ready);
+    assert!(!asks.field_reviewed(0));
+    assert!(matches!(asks.drafts[&draft_key(&asks.asks[0])].fields[0], FieldDraft::YesNo(Some(false))));
+    assert!(!matches!(asks.key(&submit, ready), Some(AskEvent::Command(_))));
+
+    asks.card_scroll = asks.painted.field_spans[0].0;
+    paint_asks(&mut asks, area, ready);
+    for _ in 0..30 {
+        if asks.field_reviewed(0) {
+            break;
+        }
+        asks.wheel(area.cx(), area.cy(), -60.0);
+        paint_asks(&mut asks, area, ready);
+    }
+    assert!(asks.field_reviewed(0));
+    assert!(matches!(asks.key(&submit, ready), Some(AskEvent::Command(Command::FormReply { answer, .. }))
+        if answer.get("apply") == Some(&json!(false))));
+}
+
+#[test]
+fn scopes_delimit_empty_values_and_show_every_space_without_collisions() {
+    let raw = [
+        "report.txt",
+        "report.txt ",
+        " report.txt",
+        "report  file",
+        "report file",
+        r"report.txt\x20",
+        r#""report.txt""#,
+        "",
+        " ",
+        "  ",
+        "café",
+        "cafe\u{0301}",
+        "f\u{0430}ke",
+        "fake",
+    ];
+    let rendered: Vec<_> = raw.iter().map(|value| layout::scope_literal(value)).collect();
+    assert_eq!(rendered[1], r#""report.txt\x20""#);
+    assert_eq!(rendered[2], r#""\x20report.txt""#);
+    assert_eq!(rendered[3], r#""report\x20\x20file""#);
+    assert_eq!(rendered[7], r#""""#);
+    assert_eq!(rendered[10], r#""caf\u{00E9}""#);
+    assert_eq!(rendered[11], r#""cafe\u{0301}""#);
+    assert_eq!(rendered[12], r#""f\u{0430}ke""#);
+    assert_eq!(rendered.iter().collect::<std::collections::HashSet<_>>().len(), raw.len());
+    let raw: Vec<_> = raw.into_iter().map(str::to_owned).collect();
+    let mut bmp = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let (lines, complete) = layout::wrap_resources(&raw, 300.0, &mut p);
+    assert!(complete);
+    assert_eq!(lines.into_iter().map(|line| line.text).collect::<Vec<_>>(), rendered);
+    assert_eq!(
+        layout::save_scope_text(&raw).lines().skip(1).map(|line| line.strip_prefix("• ").unwrap()).collect::<Vec<_>>(),
+        rendered
+    );
+}
+
+#[test]
+fn a_choice_with_a_long_description_can_be_selected_and_reviewed() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    asks.set(&[Ask::Form(FormAsk {
+        key: ask_key("long-choice"),
+        subagent: None,
+        title: String::new(),
+        fields: Some(vec![Field {
+            key: "choice".into(),
+            title: "Choose a policy".into(),
+            description: String::new(),
+            required: true,
+            kind: FieldKind::One {
+                options: vec![Choice {
+                    value: "details".into(),
+                    label: "Detailed policy".into(),
+                    description: (0..25).map(|i| format!("Policy condition {i}\n")).collect(),
+                }],
+                custom: false,
+            },
+        }]),
+    })]);
+    let area = Rect::new(0.0, 0.0, 650.0, 250.0);
+    paint_asks(&mut asks, area, now);
+    let ready = now + ARM_DELAY;
+    let row = hit_rect(&asks, Hit::FieldOption(0, 0));
+    click(&mut asks, row, ready);
+    let submit = key_mods(KeyName::Enter, Mods { ctrl: true, ..Mods::default() });
+    assert!(!matches!(asks.key(&submit, ready), Some(AskEvent::Command(_))));
+    for _ in 0..24 {
+        if asks.field_reviewed(0) {
+            break;
+        }
+        asks.wheel(area.cx(), area.cy(), -55.0);
+        paint_asks(&mut asks, area, ready);
+    }
+    assert!(asks.field_reviewed(0));
+    assert!(matches!(asks.key(&submit, ready), Some(AskEvent::Command(Command::FormReply { answer, .. }))
+        if answer.get("choice") == Some(&json!("details"))));
 }

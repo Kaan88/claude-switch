@@ -114,7 +114,7 @@ fn render_asks_card(asks: &mut Asks, pal: &Palette, card_w: f32) -> (Bitmap, f32
     {
         let mut p = Painter::new(&mut bmp, &mut gfx, SCALE);
         p.fill(Rect::new(0.0, 0.0, bw, bh), pal.page);
-        asks.draw(&mut p, Rect::new(margin, margin, card_w, h), pal);
+        asks.draw(&mut p, Rect::new(margin, margin, card_w, h), pal, true);
     }
     (bmp, bw, bh)
 }
