@@ -198,42 +198,44 @@ impl Asks {
         let first_body_hit = painted.hits.len();
 
         let body_origin_y = area.y + TOP_PAD;
-        let mut y = body_origin_y - self.card_scroll;
+        // Measure from the unscrolled card top. Translate only for paint:
+        // subtracting and adding fractional offsets loses precision.
+        let origin = area.y - self.card_scroll;
+        let mut scope_end = TOP_PAD + HEAD_H + HEAD_GAP;
 
         // The operation kind and any message are part of the scope shown for both approvals.
-        let scope_top = y;
-        self.draw_head(p, pal, Rect::new(x, y, w, HEAD_H), "", (&heading, icon), total_asks, enabled, painted);
-        y += HEAD_H + HEAD_GAP;
+        let scope_top = origin + TOP_PAD;
+        self.draw_head(p, pal, Rect::new(x, scope_top, w, HEAD_H), "", (&heading, icon), total_asks, enabled, painted);
 
         if let Some(sub) = perm.subagent.as_deref().filter(|s| !s.is_empty()) {
-            draw_subagent_badge(p, pal, Rect::new(x, y, w, SUBAGENT_H), sub);
-            y += SUBAGENT_H + SUBAGENT_GAP;
+            draw_subagent_badge(p, pal, Rect::new(x, origin + scope_end, w, SUBAGENT_H), sub);
+            scope_end += SUBAGENT_H + SUBAGENT_GAP;
         }
 
         if let Some(msg) = perm.message.as_deref().filter(|m| !m.trim().is_empty()) {
             let msg_layout = layout::text_layout(msg, pal, look::soft(pal), scale, w, BODY_SIZE, false);
-            msg_layout.draw(p, x, y, None, pal);
-            y += msg_layout.height().ceil() + 8.0;
+            msg_layout.draw(p, x, origin + scope_end, None, pal);
+            scope_end += msg_layout.height().ceil() + 8.0;
         }
 
-        let mut scope_visible = contains_rect(body_clip_rect, Rect::new(x, scope_top, w, y - scope_top));
+        let mut scope_visible = contains_rect(body_clip_rect, Rect::new(x, scope_top, w, scope_end - TOP_PAD));
         if let Some(well) = well.as_ref() {
-            let resources = Rect::new(x, y, w, well.content_h);
+            let resources = Rect::new(x, origin + scope_end, w, well.content_h);
             scope_visible &= contains_rect(body_clip_rect, resources) && well.content_h <= well.viewport_h;
             let well_over = (well.content_h - well.viewport_h).max(0.0).floor();
             self.well_scroll = self.well_scroll.clamp(0.0, well_over);
             painted.well_over = well_over;
-            let well_rect = Rect::new(x, y, w, well.total_h);
+            let well_rect = Rect::new(x, origin + scope_end, w, well.total_h);
             painted.well_rect = Some(well_rect);
             self.draw_well(p, pal, well_rect, well, well_over, body_origin_y, painted);
-            y += well.total_h + WELL_GAP;
+            scope_end += well.total_h + WELL_GAP;
         }
 
-        let scope_end = y - area.y + self.card_scroll;
-        let geometry = (w, scale, scope_end);
-        if self.permission_geometry != Some(geometry) {
+        // set() invalidates review on key, revision or content changes.
+        // Only rewrapping can invalidate it during layout.
+        if self.permission_wrap != Some((w, scale)) {
             self.permission_through = 0.0;
-            self.permission_geometry = Some(geometry);
+            self.permission_wrap = Some((w, scale));
         }
         if uncovered
             && !self.menu_open()
@@ -243,26 +245,27 @@ impl Asks {
         {
             self.permission_through = self.permission_through.max(self.card_scroll + body_clip_rect.h);
         }
+        let mut row_top = scope_end;
         if !painted.permission_scope_complete {
             let warn_layout = layout::text_layout(INCOMPLETE_SCOPE_TEXT, pal, pal.warn, scale, w, NOTE_SIZE, false);
-            warn_layout.draw(p, x, y, None, pal);
-            y += warn_layout.height().ceil() + 8.0;
+            warn_layout.draw(p, x, origin + row_top, None, pal);
+            row_top += warn_layout.height().ceil() + 8.0;
         }
 
         let prompt_layout =
             layout::text_layout("Do you want to allow this?", pal, pal.text, scale, w, CHOICE_SIZE, true);
-        prompt_layout.draw(p, x, y, None, pal);
-        y += prompt_layout.height().ceil() + 8.0;
+        prompt_layout.draw(p, x, origin + row_top, None, pal);
+        row_top += prompt_layout.height().ceil() + 8.0;
 
         // Permission choices list.
         let list_h: f32 = choices.rows.iter().map(|(_, _, m)| m.row_h).sum();
-        let list_rect = Rect::new(x, y, w, list_h);
+        let list_rect = Rect::new(x, origin + row_top, w, list_h);
         let edge = look::edge(pal);
         p.frame(list_rect, 10.0, pal.page, edge);
 
-        let mut row_y = y;
         let has_always = !perm.save.is_empty();
         for (i, (label, desc, m)) in choices.rows.iter().enumerate() {
+            let row_y = origin + row_top;
             let row = Rect::new(x, row_y, w, m.row_h);
             let (hit, focus_id) = match (i, has_always) {
                 (0, _) => (Hit::AllowOnce, FocusTarget::AllowOnce),
@@ -273,8 +276,11 @@ impl Asks {
                 <= (w - 28.0).max(0.0);
             // Prefer simultaneous visibility. Only use sequential review when
             // the scope and this entire action cannot fit together.
-            let fits = row.bottom() - scope_top <= body_clip_rect.h;
-            if hit != Hit::Reject && fits && row.bottom() + self.card_scroll > body_clip_rect.bottom() {
+            let fits = row_top + m.row_h - TOP_PAD <= body_clip_rect.h;
+            if hit != Hit::Reject && !fits && m.row_h <= body_clip_rect.h {
+                painted.approval_pages.push(row_top - (body_clip_rect.h - m.row_h) / 2.0);
+            }
+            if hit != Hit::Reject && fits && row_top + m.row_h > body_clip_rect.h {
                 painted.approval_at_top = true;
             }
             let reviewed = !fits && self.permission_through >= scope_end && uncovered;
@@ -304,16 +310,12 @@ impl Asks {
                 draw_ring(p, pal, row.inset(2.0), 8.0);
             }
             if row_enabled {
-                painted.focus_spans.push((
-                    focus_id,
-                    row_y - body_origin_y + self.card_scroll,
-                    row_y + m.row_h - body_origin_y + self.card_scroll,
-                ));
+                painted.focus_spans.push((focus_id, row_top - TOP_PAD, row_top + m.row_h - TOP_PAD));
                 painted.hits.push((row, hit));
             }
-            row_y += m.row_h;
+            row_top += m.row_h;
         }
-        y = row_y + 10.0;
+        let mut y = origin + row_top + 10.0;
 
         let reject_rect = Rect::new(x, y, w, FIELD_H);
         let perm_dkey = (perm.key.session.clone(), perm.key.id.clone());
