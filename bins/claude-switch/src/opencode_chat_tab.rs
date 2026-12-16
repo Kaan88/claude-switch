@@ -54,6 +54,8 @@ pub struct DrawCtx {
 /// Actions a [`ChatPane`] can ask the window host to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
+    /// Open another native chat in the source folder. None requests a fresh tab.
+    OpenSession(Option<String>),
     /// Open this session in an OpenCode terminal tab beside the chat tab.
     OpenTerminal,
     /// Put text on the system clipboard.
@@ -107,6 +109,9 @@ pub trait ChatPane {
     /// Draws the pane in `area` (including any pane-local context menu drawn last).
     /// Returns true while animating (requests another frame).
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool;
+
+    /// A folder-only terminal cannot identify its current session. Let the user choose it.
+    fn browse_sessions_when_ready(&mut self) {}
 
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome;
     fn text(&mut self, _now: Instant, _text: &str) -> InputOutcome {
@@ -403,6 +408,25 @@ impl AppState {
     /// Opens an OpenCode chat tab for `attach` (with optional restored `draft`) and shows it.
     /// Uses an empty terminal (no subprocess); demo mode starts nothing.
     pub fn open_opencode_chat_tab(&mut self, mut attach: Attach, draft: Option<String>) -> Result<u64, String> {
+        // A planned id can already have appeared in the server's list while the first
+        // send is still being acknowledged. Treat it as the same tab, case sensitively.
+        if let Some(sid) = attach.session.as_ref().or(attach.planned_session.as_ref())
+            && let Some(tab) = self.tabs.list.iter_mut().find(|t| {
+                t.opencode_chat.as_ref().is_some_and(|pane| {
+                    let a = pane.attach();
+                    a.session.as_ref().or(a.planned_session.as_ref()) == Some(sid)
+                })
+            })
+        {
+            if let Some(pane) = tab.opencode_chat.as_mut()
+                && (draft.is_some() || !attach.unsent.is_empty())
+            {
+                pane.merge_saved(draft.as_deref(), &attach.unsent);
+            }
+            let id = tab.id;
+            self.show_tab(id);
+            return Ok(id);
+        }
         if !self.source.is_demo() && !attach.folder.is_dir() {
             return Err(format!("{} is not an available folder.", attach.folder.display()));
         }
@@ -431,6 +455,25 @@ impl AppState {
         self.report_switch(before);
         self.see_shown();
         Ok(id)
+    }
+
+    /// Terminal tabs may know only their folder. In that case ask which session to
+    /// attach, since the last session in the folder may belong to a different tab.
+    pub(crate) fn open_project_chat(&mut self, folder: PathBuf, session: Option<String>) -> Result<u64, String> {
+        let browse = session.is_none();
+        let id = self.open_opencode_chat_tab(Attach { folder, session, ..Attach::default() }, None)?;
+        if browse && let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+            pane.browse_sessions_when_ready();
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn open_terminal_in_chat(&mut self, id: u64) {
+        let Some(tab) = self.tabs.get(id).filter(|t| !t.is_opencode_chat()) else { return };
+        let Some(folder) = tab.opencode.clone() else { return };
+        if let Err(e) = self.open_project_chat(folder, tab.opencode_companion.clone()) {
+            self.error("Could not open OpenCode chat", e);
+        }
     }
 
     /// "Open in terminal" for an OpenCode chat tab: off without a session, asks once before the
@@ -470,9 +513,6 @@ impl AppState {
         }
         match self.open_opencode_tab(folder, crate::opencode_tab::Start::Session(session.to_owned())) {
             Ok(new_id) => {
-                if let Some(tab) = self.tabs.get_mut(new_id) {
-                    tab.opencode_companion = Some(session.to_owned());
-                }
                 self.tabs.place_after(new_id, chat_tab);
             }
             Err(e) => self.error("Could not open OpenCode in terminal", e),
@@ -726,6 +766,13 @@ impl AppState {
     ) {
         for action in actions {
             match action {
+                HostAction::OpenSession(session) => {
+                    let Some(folder) = self.tabs.get(tab_id).and_then(|t| t.opencode.clone()) else { continue };
+                    if let Err(e) = self.open_opencode_chat_tab(Attach { folder, session, ..Default::default() }, None)
+                    {
+                        self.error("Could not open OpenCode chat", e);
+                    }
+                }
                 HostAction::OpenTerminal => self.ask_open_opencode_terminal(tab_id),
                 HostAction::Copy(text) => {
                     if !copy(&text) {

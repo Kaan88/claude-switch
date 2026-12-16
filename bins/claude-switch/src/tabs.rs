@@ -130,6 +130,17 @@ impl Tab {
         self.opencode_chat.is_some()
     }
 
+    /// Only a terminal started with --session has an exact identity.
+    pub fn opencode_chat_action(&self) -> Option<&'static str> {
+        self.opencode.as_ref().filter(|_| !self.is_opencode_chat()).map(|_| {
+            if self.opencode_companion.is_some() {
+                crate::actions::OPEN_CHAT_LABEL
+            } else {
+                "Browse sessions in Switch's chat…"
+            }
+        })
+    }
+
     /// The OpenCode session id attached to this chat tab, if known and valid.
     pub fn opencode_chat_session(&self) -> Option<String> {
         self.opencode_chat.as_ref()?.attach().session.filter(|s| crate::opencode_chat_tab::valid_id(s))

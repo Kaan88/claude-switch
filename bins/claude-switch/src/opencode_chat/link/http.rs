@@ -556,6 +556,18 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
             let s = encode_segment(session)?;
             Ok(EncodedRequest { method: HttpMethod::Get, path_and_query: format!("/api/session/{s}/diff"), body: None })
         }
+        Request::Sessions { folder, cursor } => {
+            // OpenCode's opaque next cursor carries the filters from the first page.
+            let query = match cursor {
+                Some(cursor) => format!("cursor={}", percent_encode(cursor)),
+                None => format!("location%5Bdirectory%5D={}", percent_encode(path_utf8(folder)?)),
+            };
+            Ok(EncodedRequest {
+                method: HttpMethod::Get,
+                path_and_query: format!("/api/session?{query}&limit=100"),
+                body: None,
+            })
+        }
         Request::Commands { folder } => {
             let dir = path_utf8(folder)?;
             Ok(EncodedRequest {

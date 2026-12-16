@@ -625,7 +625,7 @@ fn opencode(st: &AppState) -> Vec<Row> {
         check("claude-workers", h.workers_check.as_ref(), st.helper_testing(crate::helpers_offer::Piece::Workers));
     [
         Row::toggle(SET_OPENCODE_CHAT, "Use Switch's own chat for new OpenCode tabs", st.config.opencode_chat)
-            .help("Off: opens OpenCode in a terminal tab. Handovers stay in the terminal."),
+            .help("Applies to Reopen too. Handovers stay in the terminal."),
         Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: no Workers page. Tested when on."),
         Row::action(TEST_WORKERS, workers_check, "Test again"),
         Row::action(TEST_OPENCODE, opencode_check, "Test again"),

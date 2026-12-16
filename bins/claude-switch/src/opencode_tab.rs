@@ -99,6 +99,9 @@ impl AppState {
         };
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.opencode = Some(folder.to_owned());
+            if let Start::Session(session) = start {
+                tab.opencode_companion = Some(session);
+            }
         }
         Ok(id)
     }

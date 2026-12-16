@@ -138,6 +138,8 @@ const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
 pub const NEW_OPENCODE: u32 = 242;
 pub const OPEN_OPENCODE_TERMINAL: u32 = 255;
+pub const OPEN_OPENCODE_CHAT: u32 = 256;
+pub const OPEN_CHAT_LABEL: &str = "Open in Switch's chat";
 pub const NEW_CODEX: u32 = 252;
 pub const FIND_TERMINAL: u32 = 243;
 pub const SPLIT_RIGHT: u32 = 244;
@@ -345,6 +347,11 @@ impl AppState {
             PASTE => self.paste(),
             NEW_SHELL => self.new_shell(now),
             NEW_OPENCODE => self.ask_new_opencode_tab(),
+            OPEN_OPENCODE_CHAT => {
+                if let Some(id) = self.tabs.active {
+                    self.open_terminal_in_chat(id);
+                }
+            }
             OPEN_OPENCODE_TERMINAL => {
                 if let Some(id) = self.tabs.active {
                     self.ask_open_opencode_terminal(id);
@@ -1836,6 +1843,7 @@ impl AppState {
         let k = |id| self.keymap.hint(id);
         let items = vec![
             Item::new(SWITCHER, "Quick switcher").hint(if self.terminal_shown() { "Ctrl+Shift+P" } else { "Ctrl+P" }),
+            Item::new(NEW_OPENCODE, "New OpenCode tab…"),
             Item::new(ACCOUNTS, "Accounts…"),
             Item::new(SETTINGS, "Settings…"),
             Item::new(crate::import_dialog::COMMAND, crate::import_dialog::LABEL),
@@ -1865,6 +1873,9 @@ impl AppState {
             entries.push(Entry::new(PASTE, "Paste").group(0));
             if !self.opencode_chat_active() {
                 entries.push(Entry::new(FIND_TERMINAL, "Find in terminal").hint("Ctrl+Shift+F").group(0));
+            }
+            if let Some(label) = self.tabs.shown().and_then(crate::tabs::Tab::opencode_chat_action) {
+                entries.push(Entry::new(OPEN_OPENCODE_CHAT, label).group(0));
             }
             if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat()) {
                 entries.push(

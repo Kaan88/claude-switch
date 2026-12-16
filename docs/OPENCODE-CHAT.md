@@ -8,9 +8,29 @@ this file wins.
 
 A plain chat view over OpenCode's own server API, in our GUI: new chats and the tab's own session
 again after a restart, live answers and reasoning, tool cards, message box and Stop, permissions,
-questions, model and agent choice, and the same session in OpenCode's terminal as the fallback.
-Not included: goals, handovers, side panels, undo, usage, accounts, a session browser. No web view,
-and no OpenCode crates as dependencies (small MIT pieces may be copied with credit).
+questions, model and agent choice, project session search, and the same session in OpenCode's terminal
+as the fallback. There is no web view or OpenCode crate dependency.
+
+## Opening a session
+
+- Choose **New OpenCode tab…** in the top bar’s **⋯** menu or the command palette (Ctrl+K).
+  Pick a folder. **Settings → OpenCode → Use Switch's own chat for new OpenCode tabs** selects
+  native chat when on and a terminal when off. Handovers still start a terminal with the first prompt.
+- In a native chat, type **/sessions** and press Enter, or use the **/ …** button. Search by title
+  and use the arrow keys and Enter, or click a row. The picker shows root sessions in this folder
+  by most recent update, with times in local time. The check mark identifies the current session.
+  **New session** opens another blank chat. Choosing a conversation opens its own tab or focuses
+  its existing tab. Drafts and unsent messages stay with their original tabs.
+- For a terminal launched with an exact session ID, choose **Open in Switch's chat** in its tab
+  menu or the command palette. A terminal started with only a folder offers **Browse sessions in
+  Switch's chat…** instead. Switch opens a blank chat with the picker and leaves the terminal alone.
+- The manual reopen banner offers both modes, with the configured mode highlighted. The choice
+  applies to the eligible OpenCode tabs in that batch. A saved draft, unconfirmed session or
+  unsent message always returns to native chat. Automatic restore keeps the saved mode and defers
+  exact terminal launches for a click. Folder-only terminals still use the CLI’s `--continue`
+  rule when restored as terminals.
+- The Sessions list and the session rows in the command palette come from Claude’s transcripts.
+  OpenCode history is fetched on demand and stays out of that index.
 
 ## Decisions
 

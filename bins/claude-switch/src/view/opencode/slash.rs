@@ -22,6 +22,7 @@ pub(super) enum ClientAction {
     Redo,
     Model,
     Agent,
+    Sessions,
     Terminal,
 }
 
@@ -46,6 +47,7 @@ pub(super) enum SlashDispatch {
     Redo,
     OpenModelPicker,
     OpenAgentPicker,
+    OpenSessions,
     OpenTerminal,
     ServerCommand { name: String, text: String, raw: String },
 }
@@ -66,6 +68,7 @@ const BUILTIN_CLIENT_COMMANDS: &[(&str, &str, ClientAction)] = &[
     ("redo", "Redo last undone message", ClientAction::Redo),
     ("model", "Choose model", ClientAction::Model),
     ("agent", "Choose agent", ClientAction::Agent),
+    ("sessions", "Find or start a project session", ClientAction::Sessions),
     ("terminal", "Open session in terminal", ClientAction::Terminal),
 ];
 
@@ -524,6 +527,7 @@ fn client_dispatch(action: ClientAction) -> SlashDispatch {
         ClientAction::Redo => SlashDispatch::Redo,
         ClientAction::Model => SlashDispatch::OpenModelPicker,
         ClientAction::Agent => SlashDispatch::OpenAgentPicker,
+        ClientAction::Sessions => SlashDispatch::OpenSessions,
         ClientAction::Terminal => SlashDispatch::OpenTerminal,
     }
 }

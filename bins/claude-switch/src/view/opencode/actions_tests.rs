@@ -182,6 +182,96 @@ fn slash_menu_opens_filters_fills_and_dispatches_server_and_unknown_commands() {
 }
 
 #[test]
+fn sessions_picker_from_a_folder_only_terminal_waits_for_the_link_and_preserves_typing() {
+    use crate::opencode_chat_tab::ChatPane;
+    for draft in ["", "already typing"] {
+        let port = TestPort::default();
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+        pane.browse_sessions_when_ready();
+        paint(&mut pane);
+        assert!(port.take_commands().is_empty());
+        pane.text(draft, Instant::now());
+        port.push(Update::Status(Box::new(Status {
+            link: LinkState::Ready { version: "2.5.1".into() },
+            ..Default::default()
+        })));
+        pane.drain();
+        paint(&mut pane);
+        paint(&mut pane);
+        assert_eq!(pane.draft(), draft);
+        assert_eq!(port.take_commands().len(), usize::from(draft.is_empty()));
+    }
+}
+
+#[test]
+fn sessions_picker_keeps_early_search_and_handles_mouse_keyboard_and_late_results() {
+    use crate::opencode_chat::types::{SessionList, SessionSummary};
+    let port = TestPort::default();
+    let mut status = ready_status_with_commands();
+    port.push(Update::Status(Box::new(status.clone())));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    let now = Instant::now();
+    let enter = |pane: &mut OpenCodePane| pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    paint(&mut pane);
+    pane.text("/sessions", now);
+    enter(&mut pane);
+    assert_eq!(port.take_commands(), [Command::ListSessions { request: 1 }]);
+    paint(&mut pane);
+    assert_eq!(pane.composer.picker_row(1).1, "Loading sessions…");
+    pane.paste("tilE", None, now);
+    assert_eq!(pane.draft(), "");
+    let rows = vec![SessionSummary { id: "ses_tiles".into(), title: "Tile cache".into(), updated: 1797374517721 }];
+    status.sessions = Some(SessionList { request: 1, rows: Ok(rows.into()) });
+    port.push(Update::Status(Box::new(status.clone())));
+    pane.drain();
+    paint(&mut pane);
+    assert_eq!(pane.composer.picker_query(), "tilE");
+    assert_eq!(pane.composer.picker_visible_count(), 1);
+    assert_eq!(enter(&mut pane), Some(PaneEvent::OpenSession(Some("ses_tiles".into()))));
+    assert_eq!(pane.status().session.as_deref(), Some("ses_01"));
+    assert!(pane.draft().is_empty());
+
+    // Invoke from the toolbar without replacing an ordinary draft.
+    pane.text("keep this draft", now);
+    let click = |pane: &mut OpenCodePane, r: Rect| {
+        let press = pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), now);
+        let release = pane.pointer_release(r.cx(), r.cy(), Button::Left, Mods::default(), now);
+        press.or(release)
+    };
+    let commands = pane.composer.hit_rect(ToolbarHit::Commands).unwrap();
+    click(&mut pane, commands);
+    paint(&mut pane);
+    let index = super::slash::catalog(&status).iter().position(|e| e.name == "sessions").unwrap();
+    let row = pane.composer.slash_row_rect(index).unwrap();
+    click(&mut pane, row);
+    assert_eq!(port.take_commands(), [Command::ListSessions { request: 2 }]);
+    port.push(Update::Status(Box::new(status.clone())));
+    pane.drain();
+    assert_eq!(pane.composer.picker_row(1).1, "Loading sessions…");
+    status.sessions.as_mut().unwrap().request = 2;
+    port.push(Update::Status(Box::new(status.clone())));
+    pane.drain();
+    paint(&mut pane);
+    let session = pane.composer.picker_row(1).0;
+    assert_eq!(click(&mut pane, session), Some(PaneEvent::OpenSession(Some("ses_tiles".into()))));
+    assert_eq!(pane.draft(), "keep this draft");
+
+    for (request, rows, label) in
+        [(3, Ok(Vec::new().into()), "No sessions in this project"), (4, Err("Offline"), "Offline")]
+    {
+        pane.composer.clear_draft();
+        pane.text("/sessions", now);
+        enter(&mut pane);
+        status.sessions = Some(SessionList { request, rows });
+        port.push(Update::Status(Box::new(status.clone())));
+        pane.drain();
+        paint(&mut pane);
+        assert_eq!(pane.composer.picker_row(1).1, label);
+        assert_eq!(enter(&mut pane), Some(PaneEvent::OpenSession(None)));
+    }
+}
+
+#[test]
 fn slash_compact_and_toolbar_compact_chip_send_compact_command() {
     let port = TestPort::default();
     port.push(Update::Status(Box::new(ready_status_with_commands())));

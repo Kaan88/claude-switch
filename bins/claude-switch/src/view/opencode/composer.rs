@@ -21,7 +21,9 @@ use mdshared_ui::textfield::{EditLabels, FieldInput, FieldOutcome};
 use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
-use crate::opencode_chat::types::{CompactionState, LinkState, ModelRef, RevertBusy, RunState, SendState, Status};
+use crate::opencode_chat::types::{
+    CompactionState, LinkState, ModelRef, RevertBusy, RunState, SendState, SessionList, Status,
+};
 use crate::view::look;
 
 use super::slash::{SlashDispatch, SlashMenu, SlashOutcome};
@@ -68,12 +70,14 @@ pub(super) enum ToolbarHit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PickerKind {
+    Sessions,
     Model,
     Agent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PickerChoice {
+    Session(Option<String>),
     Model(ModelRef),
     Agent(String),
     Empty,
@@ -81,6 +85,7 @@ enum PickerChoice {
 
 struct PickerMenu {
     kind: PickerKind,
+    waiting: Option<u64>,
     cascade: Cascade<PickerChoice>,
     filter_input: FieldInput,
     clear_held: bool,
@@ -101,6 +106,8 @@ pub(super) enum ComposerAction {
     Stop,
     StartServer,
     OpenTerminal,
+    ListSessions(u64),
+    OpenSession(Option<String>),
     PickModel(ModelRef),
     PickAgent(String),
     Copy(String),
@@ -147,6 +154,7 @@ pub(super) struct Composer {
     notice_hover: Option<InfoHit>,
     notice_pressed: Option<InfoHit>,
     picker: Option<PickerMenu>,
+    session_request: u64,
     slash: SlashMenu,
     limit_notice: Option<String>,
     caret: Option<Rect>,
@@ -194,6 +202,7 @@ impl Composer {
             notice_hover: None,
             notice_pressed: None,
             picker: None,
+            session_request: 0,
             slash: SlashMenu::default(),
             limit_notice: None,
             caret: None,
@@ -516,6 +525,16 @@ impl Composer {
         }
         if let Some(picker) = &mut self.picker {
             picker.cascade.draw_in(p, pal, window);
+            if picker.kind == PickerKind::Sessions
+                && let Some(root) = picker.cascade.menu(0)
+                && !root.query().is_empty()
+                && picker.cascade.matches(0) == 0
+            {
+                let message =
+                    root.items.iter().find(|row| !row.enabled).map_or("No matching sessions", |row| row.label.as_str());
+                mdshared_ui::overlay::Bubble::tip(p, message, root.rect(), window.right(), window.bottom())
+                    .draw(p, pal);
+            }
             if picker.filter_input.menu_open() {
                 picker.filter_input.draw_menu(p, pal, window);
             }
@@ -556,7 +575,8 @@ impl Composer {
         let cmds_w = pill_width(p, "/ …");
         if x + cmds_w <= left_limit + 1.0 {
             let chip = Rect::new(x, top, cmds_w, CHIP_H);
-            self.draw_state_chip(p, pal, chip, "/ …", ToolbarHit::Commands, self.slash.is_open());
+            let picked = self.slash.is_open() || self.picker_kind() == Some(PickerKind::Sessions);
+            self.draw_state_chip(p, pal, chip, "/ …", ToolbarHit::Commands, picked);
             x += cmds_w + 4.0;
         }
         let compact_w = pill_width(p, "/compact");
@@ -664,8 +684,35 @@ impl Composer {
         }
     }
 
+    pub fn browse_sessions(&mut self, status: &Status) -> ComposerAction {
+        self.session_request = self.session_request.wrapping_add(1);
+        self.open_picker(PickerKind::Sessions, status);
+        ComposerAction::ListSessions(self.session_request)
+    }
+
+    /// Replace just the rows. Keep the search text, selection, IME and edit menu if
+    /// the user started typing while OpenCode was still returning pages.
+    pub fn session_results(&mut self, status: &Status, list: &SessionList) {
+        let Some(picker) = &mut self.picker else { return };
+        if picker.waiting != Some(list.request) {
+            return;
+        }
+        picker.waiting = None;
+        let anchor =
+            self.hits.iter().find(|(_, h)| *h == ToolbarHit::Commands).map_or(self.layout.toolbar, |(r, _)| *r);
+        let mut cascade = build_sessions_cascade(anchor, status, Some(list));
+        cascade.set_high_contrast(self.high_contrast);
+        if let Some(old) = picker.cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
+            && let Some(new) = cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
+        {
+            std::mem::swap(old, new);
+        }
+        picker.cascade = cascade;
+    }
+
     pub fn open_picker(&mut self, kind: PickerKind, status: &Status) -> bool {
         let hit = match kind {
+            PickerKind::Sessions => ToolbarHit::Commands,
             PickerKind::Model => ToolbarHit::Model,
             PickerKind::Agent => ToolbarHit::Agent,
         };
@@ -683,12 +730,14 @@ impl Composer {
         self.slash.close();
         self.editor.close_menu();
         let mut cascade = match kind {
+            PickerKind::Sessions => build_sessions_cascade(anchor, status, None),
             PickerKind::Model => build_model_cascade(status, anchor),
             PickerKind::Agent => build_agent_cascade(status, anchor),
         };
         cascade.set_high_contrast(self.high_contrast);
         let filter_input = FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true);
-        self.picker = Some(PickerMenu { kind, cascade, filter_input, clear_held: false, has_preedit: false });
+        let waiting = (kind == PickerKind::Sessions).then_some(self.session_request);
+        self.picker = Some(PickerMenu { kind, waiting, cascade, filter_input, clear_held: false, has_preedit: false });
         self.hover = None;
         self.notice_hover = None;
     }
@@ -1171,6 +1220,7 @@ impl Composer {
             CascadeOutcome::Chosen(choice) => {
                 self.picker = None;
                 match choice {
+                    PickerChoice::Session(session) => ComposerAction::OpenSession(session),
                     PickerChoice::Model(model) => ComposerAction::PickModel(model),
                     PickerChoice::Agent(agent) => ComposerAction::PickAgent(agent),
                     PickerChoice::Empty => ComposerAction::Redraw,
@@ -1349,6 +1399,10 @@ impl Composer {
                 self.open_picker(PickerKind::Agent, status);
                 ComposerAction::Redraw
             }
+            SlashDispatch::OpenSessions => {
+                self.clear_if_slash_token();
+                self.browse_sessions(status)
+            }
             SlashDispatch::OpenTerminal => {
                 self.clear_if_slash_token();
                 ComposerAction::OpenTerminal
@@ -1368,7 +1422,10 @@ impl Composer {
         if let Some(dispatch) = super::slash::resolve_line(&text, status) {
             if matches!(
                 dispatch,
-                SlashDispatch::OpenModelPicker | SlashDispatch::OpenAgentPicker | SlashDispatch::OpenTerminal
+                SlashDispatch::OpenModelPicker
+                    | SlashDispatch::OpenAgentPicker
+                    | SlashDispatch::OpenSessions
+                    | SlashDispatch::OpenTerminal
             ) || matches!(status.link, LinkState::Ready { .. })
             {
                 return self.apply_slash_dispatch(dispatch, status);
@@ -1411,6 +1468,12 @@ impl Composer {
     #[cfg(test)]
     pub(super) fn has_model_filter(&self) -> bool {
         self.picker.as_ref().and_then(|p| p.cascade.menu(0)).is_some_and(mdshared_ui::menu::Menu::has_filter)
+    }
+
+    #[cfg(test)]
+    pub(super) fn picker_row(&self, index: usize) -> (Rect, &str) {
+        let menu = self.picker.as_ref().unwrap().cascade.menu(0).unwrap();
+        (menu.row_rect(index), &menu.items[index].label)
     }
 
     #[cfg(test)]
@@ -1610,6 +1673,42 @@ pub(super) fn agent_chip_label(status: &Status) -> String {
         .map(|a| if a.name.is_empty() { a.id.as_str() } else { a.name.as_str() })
         .unwrap_or(cur);
     format!("{name} ▾")
+}
+
+fn build_sessions_cascade(anchor: Rect, status: &Status, list: Option<&SessionList>) -> Cascade<PickerChoice> {
+    let mut nodes = vec![MarkedNode::new(Item::new(PickerChoice::Session(None), "New session"))];
+    let message = match list.map(|list| &list.rows) {
+        None => Some("Loading sessions…"),
+        Some(Err(message)) => Some(*message),
+        Some(Ok(rows)) if rows.is_empty() => Some("No sessions in this project"),
+        Some(Ok(rows)) => {
+            let offset = claude_switch_core::clock::local_offset_minutes();
+            for (i, row) in rows.iter().enumerate() {
+                let time = if row.updated == 0 {
+                    "Time unknown".to_owned()
+                } else {
+                    crate::details::local_date_time(row.updated, offset)
+                };
+                let mut item = Item::new(PickerChoice::Session(Some(row.id.clone())), row.title.clone())
+                    .checked(status.session.as_ref() == Some(&row.id))
+                    .hint(time);
+                item.separator_before = i == 0;
+                nodes.push(MarkedNode::new(item));
+            }
+            None
+        }
+    };
+    if let Some(message) = message {
+        nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, message).enabled(false).sep()));
+    }
+    let mut cascade = Cascade::new_marked(nodes, anchor)
+        .min_width(410.0)
+        .keys_cancel_wait(true)
+        .root_filter("Search project sessions…");
+    if let Some(root) = cascade.menu_mut(0) {
+        root.set_filter_undo(true);
+    }
+    cascade
 }
 
 fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {

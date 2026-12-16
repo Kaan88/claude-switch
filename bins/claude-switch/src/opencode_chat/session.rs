@@ -3,6 +3,7 @@
 
 pub(crate) mod actions;
 mod asks;
+mod listing;
 pub(crate) mod reducer;
 mod send;
 pub(crate) mod tools;
@@ -55,6 +56,7 @@ const SESSION_METADATA_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 enum PendingCall {
+    Sessions { request: u64 },
     CreateSession { id: String },
     ProbePlannedSession { generation: u64, session: String },
     SyncSession { generation: u64 },
@@ -145,6 +147,8 @@ impl SyncState {
 }
 
 pub struct Chat {
+    listing: Option<listing::Listing>,
+    sessions: Option<super::types::SessionList>,
     folder: PathBuf,
     session: Option<String>,
     /// Client-chosen session ID for a not-yet-created chat. Used by `CreateSession` and probed
@@ -217,6 +221,8 @@ impl Chat {
         let outbox = Outbox::from_unsent(attach.unsent, may_have_session);
         let panels = PanelTracker::new(&attach.folder);
         Self {
+            listing: None,
+            sessions: None,
             folder: attach.folder,
             session,
             planned_session,
@@ -367,6 +373,7 @@ impl Chat {
         if generation < self.generation {
             return;
         }
+        self.end_listing_on_disconnect();
         self.generation = generation;
         self.connected = true;
         self.session_metadata_retry_at = None;
@@ -490,6 +497,7 @@ impl Chat {
     fn handle_link(&mut self, link: LinkState, effects: &mut Vec<Effect>) {
         self.connected = matches!(link, LinkState::Ready { .. });
         if !self.connected {
+            self.end_listing_on_disconnect();
             self.sync = None;
             self.session_metadata_unknown = self.session.is_some();
             self.session_metadata_retry_at = None;
@@ -1022,6 +1030,7 @@ impl Chat {
     ) {
         let Some(call) = self.pending_calls.remove(&ticket) else { return };
         match call {
+            PendingCall::Sessions { request } => self.session_page(request, result, effects),
             PendingCall::CreateSession { id } => {
                 self.handle_create_session_reply(now, id, ticket, result, effects);
             }
@@ -1943,6 +1952,7 @@ impl Chat {
 
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
         match command {
+            Command::ListSessions { request } => self.list_sessions(request, effects),
             Command::Send { operation, id, text } => {
                 self.acknowledged_operation = operation;
                 if id.is_empty() || text.trim().is_empty() {
@@ -2706,6 +2716,7 @@ impl Chat {
             agents: self.agents.clone(),
             models: self.models.clone(),
             commands: self.actions.commands.clone(),
+            sessions: self.sessions.clone(),
             compaction: self.actions.compaction.clone(),
             revert,
             revert_busy: self.actions.revert_busy.clone(),

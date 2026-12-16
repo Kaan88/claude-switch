@@ -142,6 +142,12 @@ fn all_request_encodings_match_recorded_contract_including_windows_paths() {
     let win_dir = PathBuf::from(r"C:\work\my repo & tests");
     let expected_dir_q = "location%5Bdirectory%5D=C%3A%5Cwork%5Cmy%20repo%20%26%20tests";
 
+    let sessions = encode_request(&Request::Sessions { folder: win_dir.clone(), cursor: None }).unwrap();
+    assert_eq!(sessions.method, HttpMethod::Get);
+    assert_eq!(sessions.path_and_query, format!("/api/session?{expected_dir_q}&limit=100"));
+    let next = encode_request(&Request::Sessions { folder: win_dir.clone(), cursor: Some("cur+1/2=".into()) }).unwrap();
+    assert_eq!(next.path_and_query, "/api/session?cursor=cur%2B1%2F2%3D&limit=100");
+
     let agents = encode_request(&Request::Agents { folder: win_dir.clone() }).unwrap();
     assert_eq!(agents.method, HttpMethod::Get);
     assert_eq!(agents.path_and_query, format!("/api/agent?{expected_dir_q}"));

@@ -65,6 +65,7 @@ const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
 /// What `OpenCodePane` asks its host (tab/window) to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
+    OpenSession(Option<String>),
     OpenTerminal,
     Copy(String),
     Cut(String),
@@ -170,6 +171,7 @@ pub struct OpenCodePane {
     /// True while inside `ChatPane::{key, pointer_release}` so Send/TakeBack stage for host checkpointing.
     defer_checkpoint: bool,
     composer: Composer,
+    browse_on_ready: bool,
     asks: Asks,
     panel: SidePanel,
     revert: RevertCard,
@@ -241,6 +243,7 @@ impl OpenCodePane {
             unadopted_unsent: Vec::new(),
             defer_checkpoint: false,
             composer: Composer::new(draft),
+            browse_on_ready: false,
             asks: Asks::default(),
             panel: SidePanel::default(),
             revert: RevertCard::default(),
@@ -333,6 +336,9 @@ impl OpenCodePane {
                         self.composer.set_notice(REVERT_CHANGED);
                     } else if st.session_sync_pending || !matches!(st.link, LinkState::Ready { .. }) {
                         self.revert.close();
+                    }
+                    if let Some(list) = &st.sessions {
+                        self.composer.session_results(&st, list);
                     }
                     self.status = *st;
                     changed = true;
@@ -904,6 +910,16 @@ impl OpenCodePane {
             &mut self.anim,
             self.blink,
         );
+
+        // A terminal without an id opens a new chat with the picker. Wait for both
+        // a live link and the toolbar anchor, and never interrupt a draft begun meanwhile.
+        if self.browse_on_ready && matches!(self.status.link, LinkState::Ready { .. }) {
+            self.browse_on_ready = false;
+            if self.draft().is_empty() && !self.popup_open() && self.status.session.is_none() {
+                let action = self.composer.browse_sessions(&self.status);
+                self.handle_composer_action(action, now);
+            }
+        }
 
         // 4. Quiet one-line `Status.notice` (or composer limit refusal) under the box.
         if let Some(notice) = notice_text
@@ -1479,6 +1495,17 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::ListSessions(request) => {
+                if !self.port.send(Command::ListSessions { request }) {
+                    let list = crate::opencode_chat::types::SessionList {
+                        request,
+                        rows: Err("OpenCode is busy. Try /sessions again."),
+                    };
+                    self.composer.session_results(&self.status, &list);
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::OpenSession(session) => Some(PaneEvent::OpenSession(session)),
             ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
             ComposerAction::PickModel(model) => {
                 if !self.port.send(Command::Model(model)) {
@@ -2290,6 +2317,10 @@ impl OpenCodePane {
             let ev = self.asks.paste(text, now);
             return self.handle_ask_event(ev);
         }
+        if self.composer.picker_has_filter() {
+            let act = self.composer.text_input(text);
+            return self.handle_composer_action(act, now);
+        }
         self.composer.paste_text(text.to_owned(), html.map(str::to_owned), false).then_some(PaneEvent::Redraw)
     }
 
@@ -2429,6 +2460,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
         InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, checkpoint_send, actions: Vec::new() };
     if let Some(ev) = ev {
         match ev {
+            PaneEvent::OpenSession(session) => out.actions.push(HostAction::OpenSession(session)),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
@@ -2440,6 +2472,10 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    fn browse_sessions_when_ready(&mut self) {
+        self.browse_on_ready = true;
+    }
+
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool {
         self.mouse = ctx.mouse;
         self.set_blink(ctx.blink);

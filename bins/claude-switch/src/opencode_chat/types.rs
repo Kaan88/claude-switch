@@ -294,6 +294,21 @@ impl Ask {
     }
 }
 
+/// One root session in the current project, with the server's millisecond timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub updated: u64,
+}
+
+/// Only the latest picker request is kept. Status updates during streaming share its rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionList {
+    pub request: u64,
+    pub rows: Result<std::sync::Arc<[SessionSummary]>, &'static str>,
+}
+
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
@@ -307,6 +322,7 @@ pub struct Status {
     pub agents: Vec<AgentInfo>,
     pub models: Vec<ModelInfo>,
     pub commands: Vec<CommandInfo>,
+    pub sessions: Option<SessionList>,
     pub compaction: CompactionState,
     pub revert: Option<RevertInfo>,
     pub revert_busy: Option<RevertBusy>,
@@ -346,6 +362,9 @@ pub enum Update {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    ListSessions {
+        request: u64,
+    },
     /// Sends a user message under the window-generated `id`. A `Send` with an `id` already known
     /// does nothing.
     Send {
@@ -449,6 +468,10 @@ pub trait Port: Send {
 /// subagent's permission is answered on the subagent's session.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
+    Sessions {
+        folder: PathBuf,
+        cursor: Option<String>,
+    },
     CreateSession {
         id: String,
         folder: PathBuf,

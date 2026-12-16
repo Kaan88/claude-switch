@@ -202,6 +202,82 @@ fn make_chat_tab(
 }
 
 #[test]
+fn main_menu_opens_the_folder_picker_in_both_modes() {
+    for chat in [false, true] {
+        let mut st = demo();
+        st.config.opencode_chat = chat;
+        st.main_menu(Rect::default());
+        let (MenuKind::Main, menu) = st.menu.take().unwrap() else { panic!("main menu") };
+        let item = menu.items.iter().find(|item| item.label == "New OpenCode tab…").unwrap();
+        let folder = st.sessions[0].cwd.clone();
+        let now = Instant::now();
+        st.command(now, item.id, None);
+        dialogs::text_input(&mut st, &folder.to_string_lossy());
+        dialogs::click(&mut st, now, dialogs::OK, 0.0);
+        let tab = st.tabs.shown().unwrap();
+        assert_eq!(tab.opencode.as_ref(), Some(&folder));
+        assert_eq!(tab.is_opencode_chat(), chat);
+    }
+}
+
+#[test]
+fn terminal_menu_palette_and_picker_focus_exact_chats_and_leave_their_state_alone() {
+    use crate::opencode_tab::Start;
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let now = Instant::now();
+    let unsent = vec![Unsent::new("msg_wait", "only in source")];
+    let source = st
+        .open_opencode_chat_tab(
+            Attach {
+                folder: folder.clone(),
+                session: Some("ses_a".into()),
+                unsent: unsent.clone(),
+                ..Default::default()
+            },
+            Some("draft".into()),
+        )
+        .unwrap();
+    let terminal = st.open_opencode_tab(&folder, Start::Session("ses_A".into())).unwrap();
+    st.tab_menu(terminal, Rect::default());
+    let (_, menu) = st.menu.take().unwrap();
+    let item = menu.items.iter().find(|item| item.label == "Open in Switch's chat").unwrap();
+    st.tab_menu_chosen(now, terminal, item.id);
+    let opened = st.tabs.active.unwrap();
+    assert_ne!(opened, source);
+    assert_eq!(st.tabs.shown().unwrap().opencode_chat_session().as_deref(), Some("ses_A"));
+    st.show_tab(terminal);
+    st.open_palette();
+    let palette = st.palette.take().unwrap();
+    assert_eq!(palette.label_of(crate::actions::OPEN_OPENCODE_CHAT), Some("Open in Switch's chat"));
+    st.command(now, crate::actions::OPEN_OPENCODE_CHAT, None);
+    assert_eq!(st.tabs.active, Some(opened));
+    st.apply_opencode_actions(opened, now, vec![HostAction::OpenSession(Some("ses_a".into()))]);
+    assert_eq!(st.tabs.active, Some(source));
+    assert_eq!(st.tabs.list.len(), 3);
+    st.apply_opencode_actions(source, now, vec![HostAction::OpenSession(None)]);
+    let fresh = st.tabs.shown().unwrap().opencode_chat.as_ref().unwrap().attach();
+    assert!(fresh.session.is_none() && fresh.unsent.is_empty());
+    assert_eq!(fresh.folder, folder);
+    let planned = fresh.planned_session.unwrap();
+    let blank = st.tabs.active;
+    st.apply_opencode_actions(source, now, vec![HostAction::OpenSession(Some(planned))]);
+    assert_eq!(st.tabs.active, blank);
+    assert_eq!(st.tabs.list.len(), 4);
+    let original = st.tabs.get(source).unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(original.draft().as_deref(), Some("draft"));
+    assert_eq!(original.attach().unsent, unsent);
+
+    let unknown = st.open_opencode_tab(&folder, Start::Continue).unwrap();
+    st.tab_menu(unknown, Rect::default());
+    let (_, menu) = st.menu.take().unwrap();
+    let browse = menu.items.iter().find(|item| item.label == "Browse sessions in Switch's chat…").unwrap();
+    st.tab_menu_chosen(now, unknown, browse.id);
+    let tab = st.tabs.shown().unwrap();
+    assert!(tab.is_opencode_chat() && tab.opencode_chat_session().is_none());
+}
+
+#[test]
 fn new_opencode_tab_follows_setting_and_handover_stays_in_terminal() {
     let mut st = demo();
     let folder = st.sessions[0].cwd.clone();

@@ -614,6 +614,80 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
 }
 
 #[test]
+fn sessions_picker_follows_recorded_cursors_filters_and_opens_without_posting() {
+    use crate::opencode_chat::fake_server::Fixture;
+    use crate::opencode_chat::link::http::percent_encode;
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("project & tools");
+    std::fs::create_dir_all(&folder).unwrap();
+    let service = tmp.path().join("service.json");
+    let server = FakeServer::start("private", "2.5.1");
+    server.write_registration(&service);
+    wire_standard_routes(&server, Arc::new(Mutex::new(Vec::new())));
+    let hub = Arc::new(Hub::with_config(fast_hub_config(service)));
+    let mut st = demo();
+    let factory_hub = Arc::clone(&hub);
+    st.opencode_pane_factory = Some(Box::new(move |attach, draft, wake| {
+        let port = factory_hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), move || wake());
+        Box::new(OpenCodePane::with_attach(port, attach, draft.unwrap_or_default()))
+    }));
+    let attach = Attach { folder: folder.clone(), ..Attach::default() };
+    let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
+    let mut pane = OpenCodePane::with_attach(port, attach.clone(), String::new());
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| matches!(p.status().link, LinkState::Ready { .. }));
+    let source = st.open_opencode_chat_tab(attach, Some("unsent draft".into())).unwrap();
+
+    let fixture = Fixture::load("2.5.1", "12-subagent.jsonl");
+    let mut page =
+        fixture.entries.iter().find(|e| e["path"] == "/api/session?parentID=ses_001").unwrap()["res"].clone();
+    let cursor = page["cursor"]["next"].as_str().unwrap().to_owned();
+    page["data"][0]["location"]["directory"] = json!(folder);
+    let mut root = page["data"][0].clone();
+    root.as_object_mut().unwrap().remove("parentID");
+    root["id"] = json!("ses_1");
+    root["title"] = json!("Earlier");
+    page["data"].as_array_mut().unwrap().push(root.clone());
+    let mut foreign = root.clone();
+    foreign["location"]["directory"] = json!(tmp.path());
+    foreign["id"] = json!("ses_foreign");
+    page["data"].as_array_mut().unwrap().push(foreign);
+    let older = root.clone();
+    root["id"] = json!("ses_saved");
+    root["title"] = json!("Selected session");
+    root["time"]["updated"] = json!(1797374519999u64);
+    let first = format!("/api/session?location%5Bdirectory%5D={}&limit=100", percent_encode(folder.to_str().unwrap()));
+    server.on_next("GET", first, ResponseAction::Json { status: 200, body: page });
+    server.on_next(
+        "GET",
+        format!("/api/session?cursor={cursor}&limit=100"),
+        ResponseAction::Json { status: 200, body: json!({"data":[root, older], "cursor":{"next":"end"}}) },
+    );
+    server.on_next(
+        "GET",
+        "/api/session?cursor=end&limit=100",
+        ResponseAction::Json { status: 200, body: json!({"data":[]}) },
+    );
+
+    let now = Instant::now();
+    pane.text("/sessions", now);
+    ChatPane::key(&mut pane, now, &key(KeyName::Enter));
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().sessions.is_some());
+    let rows = pane.status().sessions.as_ref().unwrap().rows.as_ref().unwrap();
+    assert_eq!(rows.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["ses_saved", "ses_1"]);
+    pane.text("selected", now);
+    let out = ChatPane::key(&mut pane, now, &key(KeyName::Enter));
+    assert_eq!(out.actions, [HostAction::OpenSession(Some("ses_saved".into()))]);
+    st.finish_opencode_input(source, now, out);
+    let selected = st.tabs.active.unwrap();
+    assert_ne!(source, selected);
+    drain_tab_until(&mut st, selected, TEST_TIMEOUT, |p| p.title() == Some("Native Chat"));
+    let source_pane = st.tabs.get(source).unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(source_pane.draft().as_deref(), Some("unsent draft"));
+    assert!(source_pane.attach().session.is_none());
+    assert!(!server.requests().iter().any(|r| r.method == "POST"));
+}
+
+#[test]
 fn composer_cut_waits_for_successful_clipboard_write() {
     use crate::opencode_chat::types::{Command, Port, Update};
     struct QuietPort;

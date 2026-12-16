@@ -190,6 +190,33 @@ fn two_turn_messages() -> Value {
 // ---- Slash command tests --------------------------------------------------------------------
 
 #[test]
+fn sessions_picker_ignores_superseded_pages_and_stops_on_disconnect_or_cursor_cycles() {
+    let mut h = Harness::new_chat();
+    let next = |h: &mut Harness| h.take_call(|r| matches!(r, Request::Sessions { .. })).unwrap().0;
+    h.connect();
+    h.feed(Input::Command(Command::ListSessions { request: 1 }));
+    let old = next(&mut h);
+    h.feed(Input::Command(Command::ListSessions { request: 2 }));
+    h.reply(old, Ok(json!({"data":[]})));
+    assert!(h.status.sessions.is_none());
+    let page = json!({"data":[{"id":"ses_x"}], "cursor":{"next":"loop"}});
+    for _ in 0..2 {
+        let ticket = next(&mut h);
+        h.reply(ticket, Ok(page.clone()));
+    }
+    assert!(h.status.sessions.as_ref().unwrap().rows.is_err());
+    assert!(!h.calls.iter().any(|(_, r)| matches!(r, Request::Sessions { .. })));
+    h.feed(Input::Command(Command::ListSessions { request: 3 }));
+    let ticket = next(&mut h);
+    h.feed(Input::Link(LinkState::Lost));
+    h.connect();
+    h.reply(ticket, Ok(json!({"data":[]})));
+    let result = h.status.sessions.as_ref().unwrap();
+    assert_eq!(result.request, 3);
+    assert!(result.rows.is_err());
+}
+
+#[test]
 fn command_catalog_loads_refreshes_on_event_and_dispatches_without_losing_draft() {
     let mut h = Harness::attached("ses_1");
     h.connect();
