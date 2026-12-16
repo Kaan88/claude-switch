@@ -339,12 +339,22 @@ pub struct AnswerProgress {
     pub in_flight: Vec<(AskKind, String, String)>,
 }
 
+/// Only Answered is evidence that OpenCode accepted an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestOutcome {
+    Answered,
+    Cancelled,
+    Rejected,
+    Expired,
+    Closed,
+}
+
 /// A successful request list can retire drafts only for its own session and kind.
 /// The sequence distinguishes a new empty list from an unrelated status update.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RequestLists {
     /// Recent explicit settlements, even when no subsequent list arrives.
-    pub settled: std::collections::HashSet<(AskKind, String, String)>,
+    pub settled: std::collections::HashMap<(AskKind, String, String), RequestOutcome>,
     pub forms: std::collections::HashMap<String, RequestList>,
     pub permissions: std::collections::HashMap<String, RequestList>,
 }
@@ -353,6 +363,7 @@ pub struct RequestLists {
 pub struct RequestList {
     pub sequence: u64,
     pub ids: std::collections::HashSet<String>,
+    pub outcomes: std::collections::HashMap<String, RequestOutcome>,
 }
 
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.

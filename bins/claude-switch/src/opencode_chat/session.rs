@@ -36,7 +36,8 @@ use crate::opencode_chat::panels::{
 };
 use crate::opencode_chat::types::{
     AnswerProgress, AskKind, Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef,
-    REVERT_CHANGED, Request, RequestError, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status, Update,
+    REVERT_CHANGED, Request, RequestError, RequestOutcome, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status,
+    Update,
 };
 
 pub fn new_message_id() -> String {
@@ -82,7 +83,7 @@ enum PendingCall {
     Interrupt,
     SetAgent { agent: String },
     SetModel { model: ModelRef },
-    Answer { seq: u64, kind: AskKind, session: String, id: String, decision: Option<Decision> },
+    Answer { seq: u64, kind: AskKind, session: String, id: String, decision: Option<Decision>, success: RequestOutcome },
     Mcp { generation: u64 },
     SessionDiff { generation: u64 },
     RunCommand { id: String, name: String, raw: String },
@@ -1014,22 +1015,39 @@ impl Chat {
             "permission.asked" => {
                 self.asks.upsert_permission_value(self.session.as_deref(), data);
             }
-            "permission.replied" | "permission.rejected" | "permission.cancelled" => {
-                let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
-                let req_id = data.get("requestID").or_else(|| data.get("id")).and_then(Value::as_str).unwrap_or("");
-                if !sid.is_empty() && !req_id.is_empty() && self.asks.is_owned_session(self.session.as_deref(), sid) {
-                    self.asks.mark_settled(AskKind::Permission, sid, req_id);
-                }
-            }
             "form.created" => {
                 let form = data.get("form").unwrap_or(data);
                 self.asks.upsert_form_value(self.session.as_deref(), form);
             }
-            "form.replied" | "form.rejected" | "form.cancelled" => {
+            "permission.replied"
+            | "permission.rejected"
+            | "permission.cancelled"
+            | "permission.expired"
+            | "form.replied"
+            | "form.rejected"
+            | "form.cancelled"
+            | "form.expired" => {
                 let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
-                let form_id = data.get("id").and_then(Value::as_str).unwrap_or("");
-                if !sid.is_empty() && !form_id.is_empty() && self.asks.is_owned_session(self.session.as_deref(), sid) {
-                    self.asks.mark_settled(AskKind::Form, sid, form_id);
+                let (kind, id) = if ev_type.starts_with("permission.") {
+                    (AskKind::Permission, data.get("requestID").or_else(|| data.get("id")))
+                } else {
+                    (AskKind::Form, data.get("id"))
+                };
+                let outcome = match ev_type {
+                    // Granting permission cannot confirm a previously typed rejection reason.
+                    "permission.replied" if matches!(data["reply"].as_str(), Some("once" | "always")) => {
+                        RequestOutcome::Closed
+                    }
+                    "form.replied" | "permission.replied" => RequestOutcome::Answered,
+                    "form.rejected" | "permission.rejected" => RequestOutcome::Rejected,
+                    "form.expired" | "permission.expired" => RequestOutcome::Expired,
+                    _ => RequestOutcome::Cancelled,
+                };
+                if let Some(id) = id.and_then(Value::as_str).filter(|id| !id.is_empty())
+                    && !sid.is_empty()
+                    && self.asks.is_owned_session(self.session.as_deref(), sid)
+                {
+                    self.asks.mark_settled(kind, sid, id, outcome);
                 }
             }
             // Unknown or non-conversation events (instructions, shell.created,
@@ -1504,16 +1522,18 @@ impl Chat {
                     }
                 }
             }
-            PendingCall::Answer { seq, kind, session, id, decision } => {
+            PendingCall::Answer { seq, kind, session, id, decision, success } => {
                 // Dispatch alone proves nothing. Keep positive evidence across
                 // coalesced statuses, including timeouts and unreadable replies.
-                if matches!(result, Ok(_) | Err(RequestError::Lost | RequestError::Unreadable(_))) {
+                if success == RequestOutcome::Answered
+                    && matches!(result, Ok(_) | Err(RequestError::Lost | RequestError::Unreadable(_)))
+                {
                     self.possible_answers.push_back(seq);
                     if self.possible_answers.len() > 128 {
                         self.possible_answers.pop_front();
                     }
                 }
-                self.handle_ask_reply(now, kind, &session, &id, decision, result, effects);
+                self.handle_ask_reply(now, kind, &session, &id, decision, success, result, effects);
             }
             PendingCall::Mcp { generation } => {
                 if generation == self.generation {
@@ -1781,13 +1801,14 @@ impl Chat {
         session: &str,
         id: &str,
         decision: Option<Decision>,
+        success: RequestOutcome,
         result: Result<Value, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
         match result {
             Ok(_) => {
                 // Wait for the settlement event, or ask again after `ASK_CONFIRM_DELAY`.
-                self.asks.answer_accepted(kind, session, id, now);
+                self.asks.write_succeeded(kind, session, id, success, now);
                 // `Always` or `Reject` can settle sibling permissions on the server.
                 if matches!(decision, Some(Decision::Always | Decision::Reject)) && self.connected {
                     let generation = self.generation;
@@ -1801,7 +1822,7 @@ impl Chat {
             }
             Err(RequestError::Refused { status: 404 | 409, .. }) => {
                 // 404 / 409 means it was already settled elsewhere.
-                self.asks.mark_settled(kind, session, id);
+                self.asks.mark_settled(kind, session, id, RequestOutcome::Closed);
                 self.notice = Some("That request was already settled elsewhere.".to_owned());
             }
             Err(RequestError::Refused { status, tag, message }) => {
@@ -2207,6 +2228,7 @@ impl Chat {
                             .filter(|_| decision == Decision::Reject)
                             .map(|m| m.trim().to_owned())
                             .filter(|m| !m.is_empty());
+                        let success = if message.is_some() { RequestOutcome::Answered } else { RequestOutcome::Closed };
                         self.call(
                             effects,
                             Request::PermissionReply {
@@ -2221,6 +2243,7 @@ impl Chat {
                                 session: key.session,
                                 id: key.id,
                                 decision: Some(decision),
+                                success,
                             },
                         );
                     }
@@ -2242,6 +2265,7 @@ impl Chat {
                                 kind: AskKind::Form,
                                 session: key.session,
                                 id: key.id,
+                                success: RequestOutcome::Answered,
                                 decision: None,
                             },
                         );
@@ -2264,6 +2288,7 @@ impl Chat {
                                 kind: AskKind::Form,
                                 session: key.session,
                                 id: key.id,
+                                success: RequestOutcome::Cancelled,
                                 decision: None,
                             },
                         );

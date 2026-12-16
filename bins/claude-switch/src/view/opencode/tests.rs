@@ -1945,7 +1945,10 @@ fn current_request_error_and_retained_answer_have_separate_lines() {
     port.push_status(st.clone());
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     pane.asks.reject_fields.values_mut().next().unwrap().field.set_text("unsent");
-    Arc::make_mut(&mut st.request_lists).settled.insert((AskKind::Permission, "ses_01".into(), "old".into()));
+    Arc::make_mut(&mut st.request_lists).settled.insert(
+        (AskKind::Permission, "ses_01".into(), "old".into()),
+        crate::opencode_chat::types::RequestOutcome::Closed,
+    );
     st.asks = vec![permission("new")];
     port.push_status(st.clone());
     pane.drain();

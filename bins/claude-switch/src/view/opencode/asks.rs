@@ -54,7 +54,7 @@ use serde_json::Value;
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
-    AnswerProgress, Ask, AskKey, AskKind, Command, Decision, Field, FieldKind, FormAsk, RequestLists,
+    AnswerProgress, Ask, AskKey, AskKind, Command, Decision, Field, FieldKind, FormAsk, RequestLists, RequestOutcome,
 };
 
 /// How long a newly appeared or moved card ignores clicks and keys, matching Claude's cards.
@@ -474,20 +474,31 @@ struct AnswerHistory {
     submitted: HashMap<RequestKey, Submissions>,
     pending: HashMap<RequestKey, Attempt>,
     retained: Vec<String>,
-    earlier_sent: bool,
+    retained_outcome: Option<RequestOutcome>,
 }
 
 impl AnswerHistory {
-    fn settle(&mut self, key: RequestKey, current: Version) {
-        if let Some(attempt) = self.pending.get_mut(&key) {
+    fn settle(&mut self, key: RequestKey, current: Version, outcome: RequestOutcome) {
+        // Only acceptance can retire submitted work. A timeout establishes
+        // possible delivery, never acceptance by itself.
+        if outcome == RequestOutcome::Answered
+            && let Some(attempt) = self.pending.get_mut(&key)
+        {
             attempt.settled = Some(current);
             return;
         }
+        self.pending.remove(&key);
         let sent = self.submitted.remove(&key).unwrap_or_default();
-        if current.is_empty() || (!sent.edited && sent.possible.contains(&current)) {
+        if current.is_empty()
+            || (outcome == RequestOutcome::Answered && !sent.edited && sent.possible.contains(&current))
+        {
             return;
         }
-        self.earlier_sent |= !sent.possible.is_empty();
+        self.retained_outcome = Some(if outcome == RequestOutcome::Answered && sent.possible.is_empty() {
+            RequestOutcome::Closed
+        } else {
+            outcome
+        });
         self.retained.extend(current.iter().map(AnswerField::review));
     }
 
@@ -508,7 +519,7 @@ impl AnswerHistory {
                 sent.edited = false;
             }
             if let Some(current) = attempt.settled {
-                self.settle(key, current);
+                self.settle(key, current, RequestOutcome::Answered);
             }
         }
     }
@@ -599,7 +610,7 @@ impl Asks {
         old.history.pending.clear();
         self.history.submitted.extend(old.history.submitted.drain());
         self.history.retained.append(&mut old.history.retained);
-        self.history.earlier_sent |= std::mem::take(&mut old.history.earlier_sent);
+        self.history.retained_outcome = old.history.retained_outcome.take().or(self.history.retained_outcome);
         self.drafts.extend(old.drafts.drain());
         self.reject_fields.extend(old.reject_fields.drain());
         // The replacement port may already have produced its first snapshot.
@@ -634,19 +645,28 @@ impl Asks {
                     AskKind::Form => (&self.lists.forms, &lists.forms),
                     AskKind::Permission => (&self.lists.permissions, &lists.permissions),
                 };
-                let omitted = new.get(session).is_some_and(|list| {
-                    old.get(session).is_none_or(|previous| previous.sequence < list.sequence) && !list.ids.contains(id)
-                });
-                (omitted || lists.settled.contains(&key) && !self.lists.settled.contains(&key)).then_some(key)
+                if let Some(&outcome) = lists.settled.get(&key)
+                    && !self.lists.settled.contains_key(&key)
+                {
+                    return Some((key, outcome));
+                }
+                let list = new.get(session)?;
+                if old.get(session).is_some_and(|previous| previous.sequence >= list.sequence) {
+                    return None;
+                }
+                if let Some(&outcome) = list.outcomes.get(id) {
+                    return Some((key, outcome));
+                }
+                (!list.ids.contains(id)).then_some((key, RequestOutcome::Closed))
             };
             self.drafts.retain(|(session, id), draft| {
-                let Some(key) = resolved(AskKind::Form, session, id) else { return true };
-                self.history.settle(key, draft.version());
+                let Some((key, outcome)) = resolved(AskKind::Form, session, id) else { return true };
+                self.history.settle(key, draft.version(), outcome);
                 false
             });
             self.reject_fields.retain(|(session, id), entry| {
-                let Some(key) = resolved(AskKind::Permission, session, id) else { return true };
-                self.history.settle(key, reason_version(entry));
+                let Some((key, outcome)) = resolved(AskKind::Permission, session, id) else { return true };
+                self.history.settle(key, reason_version(entry), outcome);
                 false
             });
             self.lists = lists.clone();
@@ -657,10 +677,14 @@ impl Asks {
     pub(super) fn retained_notice(&self) -> Option<&'static str> {
         if self.history.awaiting_result().next().is_some() {
             Some("Request closed. Waiting for the reply result.")
-        } else if self.history.earlier_sent {
-            Some("An earlier version was sent. Your edits are unsent.")
         } else if !self.history.retained.is_empty() {
-            Some("Request closed. Your answers are unsent.")
+            Some(match self.history.retained_outcome.unwrap_or(RequestOutcome::Closed) {
+                RequestOutcome::Answered => "An earlier version was sent. Your edits are unsent.",
+                RequestOutcome::Cancelled => "Request cancelled. Your answer is available for review.",
+                RequestOutcome::Rejected => "Request rejected. Your answer is available for review.",
+                RequestOutcome::Expired => "Request expired. Your answer is available for review.",
+                RequestOutcome::Closed => "Request closed. Review your unsent work.",
+            })
         } else {
             None
         }

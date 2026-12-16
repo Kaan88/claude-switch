@@ -31,11 +31,13 @@ as the fallback. There is no web view or OpenCode crate dependency.
   through a switch. **Review unfinished work…** shows them while requests load.
   While a reply is in flight, the card stays locked. After eight seconds it says
   **Still sending…**. A failed or timed-out submission leaves the text available to edit.
-  When a reply succeeds, a settlement event arrives, or a complete list for that session
-  and request type shows the request is gone, Switch checks every version that could
-  have reached OpenCode. It clears an answer only when the exact text and choices match
-  one of those versions and you haven't edited it since. A refused or unsent retry
-  stays available for review even if the original reply settled first.
+  Switch clears an answer or rejection reason only when OpenCode accepts a reply,
+  reports a replied event, or explicitly lists the request as answered. The exact text
+  and choices must match a version that could have reached OpenCode, with no later edits.
+  A refused or unsent retry stays available for review even if the original reply settled first.
+  If a request is cancelled, rejected, expires, or disappears from the list without
+  confirmation, the card explains what happened and keeps the text for review.
+  Dismissing a form or granting permission also keeps any unsubmitted answer or reason.
   While a later request is open, its error and the reminder about earlier edits appear
   on separate lines below the message box. A request closed elsewhere also
   leaves any local-only answer available for review. A parent session’s list cannot clear

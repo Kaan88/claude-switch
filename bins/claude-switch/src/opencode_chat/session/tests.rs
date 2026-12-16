@@ -3088,7 +3088,7 @@ fn history_success_does_not_confirm_failed_or_unreadable_request_lists() {
 #[test]
 fn answer_settlement_reaches_the_pane_without_a_followup_list() {
     for kind in [AskKind::Form, AskKind::Permission] {
-        for outcome in ["replied", "rejected", "cancelled", "success", "failed", "refused"] {
+        for outcome in ["replied", "rejected", "cancelled", "expired", "success", "failed", "refused"] {
             let failed = matches!(outcome, "failed" | "refused");
             let mut h = Harness::new(attach_session("ses_001"));
             h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
@@ -3166,7 +3166,14 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
             let after = &h.status.request_lists;
             assert_eq!(before.forms, after.forms);
             assert_eq!(before.permissions, after.permissions);
-            assert_eq!(after.settled.contains(&(kind, "ses_001".into(), "req".into())), !failed);
+            let expected = match outcome {
+                "replied" | "success" => Some(RequestOutcome::Answered),
+                "rejected" => Some(RequestOutcome::Rejected),
+                "cancelled" => Some(RequestOutcome::Cancelled),
+                "expired" => Some(RequestOutcome::Expired),
+                _ => None,
+            };
+            assert_eq!(after.settled.get(&(kind, "ses_001".into(), "req".into())).copied(), expected);
         }
     }
 }
@@ -3231,6 +3238,113 @@ fn refused_or_unsent_retry_never_replaces_a_timed_out_answer() {
                 assert!(h.status.answers.in_flight.is_empty() && h.status.asks.is_empty());
                 assert_eq!(h.status.answers.possible, [1]);
             }
+        }
+    }
+}
+
+fn reconnect_after_lost_answer(kind: AskKind) -> Harness {
+    let mut h = Harness::new(attach_session("ses_001"));
+    let row = match kind {
+        AskKind::Form => {
+            json!({"id":"req","sessionID":"ses_001","title":"Answer","fields":[{"key":"text","type":"string"}]})
+        }
+        AskKind::Permission => json!({"id":"req","sessionID":"ses_001","action":"shell","resources":["ls"],"save":[]}),
+    };
+    let list = |r: &Request| {
+        matches!((kind, r), (AskKind::Form, Request::Forms { .. }) | (AskKind::Permission, Request::Permissions { .. }))
+    };
+    for generation in [1, 2] {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (ticket, _) = h.take_call(list).unwrap();
+        h.reply(ticket, Ok(json!({"data":[row]})));
+        h.reply_all_sync_empty("ses_001");
+        let key = h.ask_key("req");
+        if generation == 1 {
+            h.feed(Input::Command(match kind {
+                AskKind::Form => {
+                    Command::FormReply { key, answer: [("text".into(), json!("my answer"))].into_iter().collect() }
+                }
+                AskKind::Permission => {
+                    Command::Permission { key, decision: Decision::Reject, message: Some("my reason".into()) }
+                }
+            }));
+            let (ticket, _) =
+                h.take_call(|r| matches!(r, Request::FormReply { .. } | Request::PermissionReply { .. })).unwrap();
+            h.reply(ticket, Err(RequestError::Lost));
+            h.take_call(list).unwrap();
+            h.feed(Input::Link(LinkState::Lost));
+        }
+    }
+    assert_eq!(h.status.answers.possible, [1]);
+    h
+}
+
+#[test]
+fn cancellation_after_reconnect_does_not_accept_a_lost_form_or_permission_reply() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        let mut h = reconnect_after_lost_answer(kind);
+        let event = if kind == AskKind::Form { "form.cancelled" } else { "permission.cancelled" };
+        h.feed(Input::Event {
+            generation: 2,
+            event: json!({"type":event,"id":"cancel","data":{"id":"req","requestID":"req","sessionID":"ses_001"}}),
+        });
+        assert!(h.status.asks.is_empty());
+        assert_eq!(h.status.request_lists.settled[&(kind, "ses_001".into(), "req".into())], RequestOutcome::Cancelled);
+    }
+}
+
+#[test]
+fn dismissal_other_grants_and_conflicts_are_not_successful_answers() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for status in [200, 404, 409] {
+            let mut h = reconnect_after_lost_answer(kind);
+            let key = h.ask_key("req");
+            h.feed(Input::Command(match kind {
+                AskKind::Form => Command::FormCancel { key },
+                AskKind::Permission => Command::Permission { key, decision: Decision::Once, message: None },
+            }));
+            let (ticket, _) =
+                h.take_call(|r| matches!(r, Request::FormCancel { .. } | Request::PermissionReply { .. })).unwrap();
+            let expected = if status == 200 {
+                h.reply(ticket, Ok(Value::Null));
+                if kind == AskKind::Form { RequestOutcome::Cancelled } else { RequestOutcome::Closed }
+            } else {
+                h.reply(ticket, Err(RequestError::Refused { status, tag: "closed".into(), message: "gone".into() }));
+                RequestOutcome::Closed
+            };
+            assert!(h.status.asks.is_empty());
+            assert_eq!(h.status.request_lists.settled[&(kind, "ses_001".into(), "req".into())], expected);
+            assert_eq!(h.status.answers.possible, [1]);
+        }
+    }
+}
+
+#[test]
+fn request_lists_distinguish_explicit_answers_from_other_terminal_states() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for (status, expected) in [
+            ("answered", RequestOutcome::Answered),
+            ("cancelled", RequestOutcome::Cancelled),
+            ("rejected", RequestOutcome::Rejected),
+            ("expired", RequestOutcome::Expired),
+            ("unknown", RequestOutcome::Closed),
+        ] {
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+            let (ticket, _) = h
+                .take_call(|r| {
+                    matches!(
+                        (kind, r),
+                        (AskKind::Form, Request::Forms { .. }) | (AskKind::Permission, Request::Permissions { .. })
+                    )
+                })
+                .unwrap();
+            h.reply(ticket,Ok(json!({"data":[{"id":"req","sessionID":"ses_001","state":{"status":status},"action":"shell","resources":["ls"],"save":[]}]})));
+            h.reply_all_sync_empty("ses_001");
+            let lists = &h.status.request_lists;
+            let map = if kind == AskKind::Form { &lists.forms } else { &lists.permissions };
+            assert_eq!(map["ses_001"].outcomes["req"], expected);
+            assert!(h.status.asks.is_empty());
         }
     }
 }
