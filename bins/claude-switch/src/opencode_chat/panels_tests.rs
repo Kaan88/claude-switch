@@ -55,8 +55,8 @@ impl PanelHarness {
                     self.pending.push((*ticket, request.clone()));
                     self.all_calls.push(request.clone());
                 }
-                Effect::MagicContext { ticket, request } => {
-                    self.magic_calls.push((*ticket, request.clone()));
+                Effect::MagicContext { seq, request } => {
+                    self.magic_calls.push((*seq, request.clone()));
                 }
                 Effect::Update(Update::Status(st)) => {
                     self.status = (**st).clone();
@@ -692,6 +692,7 @@ struct FakeMagicRpc {
     token: String,
     instance_id: String,
     malformed: Arc<AtomicBool>,
+    health_hits: Arc<AtomicUsize>,
     detail_hits: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -705,10 +706,12 @@ impl FakeMagicRpc {
         let tok = token.to_owned();
         let inst = instance_id.to_owned();
         let malformed = Arc::new(AtomicBool::new(false));
+        let health_hits = Arc::new(AtomicUsize::new(0));
         let detail_hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let m_flag = Arc::clone(&malformed);
+        let h_hits = Arc::clone(&health_hits);
         let d_hits = Arc::clone(&detail_hits);
         let s_flag = Arc::clone(&stop);
         let pid = std::process::id();
@@ -746,7 +749,8 @@ impl FakeMagicRpc {
                             let _ = reader.read_exact(&mut body);
                         }
                         let (status, body) = if path == "/health" {
-                            (200, json!({"ok": true, "pid": pid, "instanceId": inst, "version": "0.49.143"}))
+                            h_hits.fetch_add(1, Ordering::Relaxed);
+                            (200, json!({"ok": true, "pid": pid, "instance_id": inst, "version": "0.49.143"}))
                         } else if auth != format!("Bearer {tok}") {
                             (401, json!({"error": "unauthorized"}))
                         } else if path == "/rpc/sidebar-snapshot" {
@@ -840,6 +844,7 @@ impl FakeMagicRpc {
             token: token.to_owned(),
             instance_id: instance_id.to_owned(),
             malformed,
+            health_hits,
             detail_hits,
             stop,
             handle: Some(handle),
@@ -856,8 +861,8 @@ impl FakeMagicRpc {
             "port": self.port,
             "token": self.token,
             "pid": pid,
-            "instanceId": self.instance_id,
-            "startedAt": 1734000000000i64
+            "instance_id": self.instance_id,
+            "started_at": 1734000000000i64
         });
         std::fs::write(file, body.to_string()).unwrap();
     }
@@ -1045,6 +1050,11 @@ fn hub_fake_server_and_magic_context_end_to_end() {
         matches!(&latest.panels.magic_detail, MagicContextDetailState::Ready(d) if d.sidebar.input_tokens == 82_400)
     );
     assert_eq!(magic.detail_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        magic.health_hits.load(Ordering::Relaxed),
+        1,
+        "Hub must reuse cached Magic Context endpoint without re-verifying /health"
+    );
 
     // Flip Magic Context server to malformed payload -> surfaces Unavailable (never zeros, never leaks token).
     magic.malformed.store(true, Ordering::Relaxed);
@@ -1071,4 +1081,243 @@ fn hub_fake_server_and_magic_context_end_to_end() {
     }
     // Sanity: SecretToken Debug is always redacted.
     let _ = magic_context::Storage::Disabled;
+}
+
+#[test]
+fn stalled_magic_context_never_blocks_prompt_sending_on_normal_workers() {
+    use std::sync::mpsc;
+
+    let scratch = Scratch::created("oc-magic-worker-isolation");
+    let reg_path = scratch.join("service.json");
+    let project_dir = scratch.join("workspace");
+    let magic_storage = scratch.join("magic-storage");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    // Start a stalled loopback TCP listener that accepts Magic Context connections and never writes
+    // a response until dropped, simulating a hung/slow Magic Context plugin endpoint.
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled loopback listener");
+    let stalled_port = stalled_listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let stop_stalled = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_stalled);
+    let stalled_thread = std::thread::spawn(move || {
+        let mut held_sockets = Vec::new();
+        let _ = stalled_listener.set_nonblocking(true);
+        while !stop_flag.load(Ordering::Relaxed) {
+            match stalled_listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = accepted_tx.send(());
+                    held_sockets.push(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held_sockets);
+    });
+
+    // Write a port file with our live PID pointing at the stalled loopback listener.
+    let hash = project_hash(&project_dir);
+    let rpc_dir = magic_storage.join("rpc").join(hash);
+    std::fs::create_dir_all(&rpc_dir).unwrap();
+    let live_pid = std::process::id();
+    std::fs::write(
+        rpc_dir.join(format!("port-{live_pid}-stalled.json")),
+        json!({
+            "port": stalled_port,
+            "pid": live_pid,
+            "instance_id": "stalled",
+            "started_at": 1734000000000i64
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = FakeServer::start("secret-pw", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/agent", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": [{"id": "build", "name": "Build", "mode": "primary", "hidden": false}]}),
+    });
+    server.on("GET", "/api/model", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    server.on("GET", "/api/mcp", |_| ResponseAction::Json { status: 200, body: json!({"data": {}}) });
+    server.on("GET", "/api/session/ses_iso", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": {"id": "ses_iso", "projectID": "proj_iso"}}),
+    });
+    server
+        .on("GET", "/api/session/ses_iso/message", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    server.on("GET", "/api/session/ses_iso/inbox", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    server.on("GET", "/api/session", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    server.on("GET", "/api/session/ses_iso/diff", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    server.on("GET", "/api/permission", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    server.on("GET", "/api/form", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    server.on("POST", "/api/session/ses_iso/prompt", |_| ResponseAction::Empty { status: 204 });
+
+    // Configure ONLY 1 normal worker so if Magic Context shared `normal_pool`, the stalled
+    // Magic Context lookup would block prompt sending completely!
+    let cfg = HubConfig {
+        link: LinkConfig {
+            registration_path: Some(reg_path),
+            connect_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
+            sse_connect_timeout: Duration::from_secs(5),
+            sse_silence_timeout: Duration::from_secs(5),
+            registration_retry_attempts: 5,
+            registration_retry_delay: Duration::from_millis(15),
+            start_server: Arc::new(|| Err("disabled".into())),
+            ..LinkConfig::default()
+        },
+        backoff_min: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(120),
+        reg_check_interval: Duration::from_millis(30),
+        start_grace: Duration::from_millis(500),
+        wake_interval: Duration::from_millis(25),
+        normal_workers: 1,
+        urgent_workers: 1,
+        max_updates_per_chat: 64,
+        max_sse_queue: 128,
+        max_pending_normal: 32,
+        max_pending_urgent: 16,
+        magic_context: Storage::Dir(magic_storage),
+    };
+    let hub = Hub::with_config(cfg);
+    let attach = Attach {
+        folder: project_dir,
+        session: Some("ses_iso".into()),
+        project: Some("proj_iso".into()),
+        ..Attach::default()
+    };
+    let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), || {});
+
+    // Wait until Magic Context worker has actively dialed and is stalled on the hung socket.
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Magic Context worker should connect to the stalled loopback endpoint");
+
+    // While the single Magic Context worker is stalled, send a prompt and verify it hits
+    // FakeServer immediately on `normal_pool` without waiting for Magic Context's timeout!
+    let send_started = Instant::now();
+    assert!(port.send(Command::Send { id: "msg_fast_1".into(), text: "must not wait on magic".into() }));
+    let reached = server.wait_for_requests(Duration::from_millis(400), |reqs| {
+        reqs.iter().any(|r| r.method == "POST" && r.path == "/api/session/ses_iso/prompt")
+    });
+    assert!(
+        reached,
+        "Prompt must not stall behind Magic Context lookup on normal_pool (elapsed {:?})",
+        send_started.elapsed()
+    );
+
+    // Dropping Hub must cancel the Magic Context worker cleanly and return promptly.
+    let drop_started = Instant::now();
+    drop(port);
+    drop(hub);
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(2),
+        "Hub drop must not hang on stalled Magic Context worker (took {:?})",
+        drop_started.elapsed()
+    );
+
+    stop_stalled.store(true, Ordering::Relaxed);
+    let _ = stalled_thread.join();
+}
+
+#[test]
+fn stale_magic_context_replies_never_overwrite_newer_ones() {
+    use crate::opencode_chat::magic_context::{DetailOutcome, SidebarOutcome, SidebarSnapshot, StatusDetail};
+    use crate::opencode_chat::panels::{MagicContextReply, MagicContextRequest};
+
+    let mut h = PanelHarness::new(attach_session("ses_seq"));
+    h.sync_existing(
+        "ses_seq",
+        json!({"data": []}),
+        json!({"data": []}),
+        json!({"data": {}}),
+        json!({"data": []}),
+        json!({"data": []}),
+        None,
+    );
+
+    // Sync emits Sidebar request #1.
+    let (s1, req1) = h.magic_calls.remove(0);
+    assert!(matches!(req1, MagicContextRequest::Sidebar { .. }));
+
+    // User triggers an explicit refresh -> emits Sidebar request #2 with strictly larger seq.
+    h.feed(Input::Command(Command::RefreshMagicContext));
+    let (s2, req2) = h.magic_calls.remove(0);
+    assert!(matches!(req2, MagicContextRequest::Sidebar { .. }));
+    assert!(s2 > s1, "expected monotonic sidebar seq: s1={s1}, s2={s2}");
+
+    // Newer sidebar reply (s2) arrives FIRST.
+    let newer_snap = SidebarSnapshot { input_tokens: 90_000, context_limit: 200_000, ..SidebarSnapshot::default() };
+    h.feed(Input::MagicContextReply {
+        seq: s2,
+        reply: MagicContextReply::Sidebar(SidebarOutcome::Ready(Box::new(newer_snap))),
+    });
+    assert!(matches!(&h.status.panels.magic_sidebar, MagicContextSidebarState::Ready(s) if s.input_tokens == 90_000));
+
+    // Older sidebar reply (s1) arrives LATE (both Ready with stale data and NotPresent) -> MUST be dropped!
+    let stale_snap = SidebarSnapshot { input_tokens: 12_000, context_limit: 200_000, ..SidebarSnapshot::default() };
+    h.feed(Input::MagicContextReply {
+        seq: s1,
+        reply: MagicContextReply::Sidebar(SidebarOutcome::Ready(Box::new(stale_snap))),
+    });
+    assert!(
+        matches!(&h.status.panels.magic_sidebar, MagicContextSidebarState::Ready(s) if s.input_tokens == 90_000),
+        "stale Ready sidebar reply must not overwrite newer snapshot"
+    );
+    h.feed(Input::MagicContextReply { seq: s1, reply: MagicContextReply::Sidebar(SidebarOutcome::NotPresent) });
+    assert!(
+        matches!(&h.status.panels.magic_sidebar, MagicContextSidebarState::Ready(s) if s.input_tokens == 90_000),
+        "stale NotPresent sidebar reply must not hide newer snapshot"
+    );
+
+    // StatusDetail stream also sequences independently and drops stale replies.
+    h.feed(Input::Command(Command::OpenMagicContextDetail));
+    let (d1, dreq1) = h.magic_calls.remove(0);
+    assert!(matches!(dreq1, MagicContextRequest::StatusDetail { .. }));
+
+    h.feed(Input::Command(Command::OpenMagicContextDetail));
+    let (d2, dreq2) = h.magic_calls.remove(0);
+    assert!(matches!(dreq2, MagicContextRequest::StatusDetail { .. }));
+    assert!(d2 > d1, "expected monotonic detail seq: d1={d1}, d2={d2}");
+
+    let make_detail = |active_tags: u64, ver: &str| StatusDetail {
+        plugin_version: Some(ver.to_owned()),
+        sidebar: SidebarSnapshot { input_tokens: 90_000, context_limit: 200_000, ..SidebarSnapshot::default() },
+        active_tags,
+        total_tags: active_tags,
+        cache_ttl: "5m".into(),
+        ..StatusDetail::default()
+    };
+
+    // Newer detail reply (d2) arrives FIRST.
+    h.feed(Input::MagicContextReply {
+        seq: d2,
+        reply: MagicContextReply::StatusDetail(DetailOutcome::Ready(Box::new(make_detail(99, "0.50.0")))),
+    });
+    assert!(matches!(&h.status.panels.magic_detail, MagicContextDetailState::Ready(d) if d.active_tags == 99));
+
+    // Older detail reply (d1) arrives LATE -> MUST be dropped!
+    h.feed(Input::MagicContextReply {
+        seq: d1,
+        reply: MagicContextReply::StatusDetail(DetailOutcome::Ready(Box::new(make_detail(1, "0.49.0")))),
+    });
+    assert!(
+        matches!(&h.status.panels.magic_detail, MagicContextDetailState::Ready(d) if d.active_tags == 99),
+        "stale detail reply must not overwrite newer detail snapshot"
+    );
+
+    // And a fresh sidebar reply after detail (s3 > s2) still applies cleanly without cross-interference.
+    h.feed(Input::Command(Command::RefreshMagicContext));
+    let (s3, _) = h.magic_calls.remove(0);
+    assert!(s3 > d2);
+    let newest_snap = SidebarSnapshot { input_tokens: 111_000, context_limit: 200_000, ..SidebarSnapshot::default() };
+    h.feed(Input::MagicContextReply {
+        seq: s3,
+        reply: MagicContextReply::Sidebar(SidebarOutcome::Ready(Box::new(newest_snap))),
+    });
+    assert!(matches!(&h.status.panels.magic_sidebar, MagicContextSidebarState::Ready(s) if s.input_tokens == 111_000));
 }

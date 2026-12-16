@@ -11,11 +11,12 @@
 //!   explicit [`UnavailableReason`] instead of fabricating zeros when a response is malformed,
 //!   disabled, paused, or errored.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use claude_switch_core::running::pid_alive;
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use ureq::Agent;
@@ -24,14 +25,17 @@ use ureq::unversioned::resolver::DefaultResolver;
 use crate::opencode_chat::link::http::{CancelHandle, LoopbackConnector, SendState, sanitize_bounded};
 
 const USER_AGENT: &str = concat!("claude-switch/", env!("CARGO_PKG_VERSION"));
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
+const RPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const RPC_REQUEST_TIMEOUT: Duration = Duration::from_millis(1200);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 const MAX_PORT_FILE_BYTES: u64 = 16 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ERROR_BYTES: u64 = 16 * 1024;
 const MAX_SCAN_DIRS: usize = 64;
 const MAX_PORT_FILES_PER_DIR: usize = 32;
+const MAX_CACHED_ENDPOINTS: usize = 64;
 
 /// Configures where Magic Context discovery reads port files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,6 +115,57 @@ pub struct Endpoint {
     pub pid: u64,
     pub token: Option<SecretToken>,
     pub instance_id: Option<String>,
+}
+
+/// Caches verified Magic Context endpoints per `(canonical_dir, session_scope)` so repeated
+/// refreshes skip port-file scans and `/health` probes until a request fails or the PID exits.
+///
+/// Direct directory-hash endpoints are stored under `session_scope = ""` (reused across all
+/// sessions in the same folder); `/rpc/session-owner` fallback endpoints are scoped to the
+/// owning `session_id`.
+#[derive(Clone, Debug, Default)]
+pub struct EndpointCache {
+    entries: HashMap<(String, String), Endpoint>,
+}
+
+impl EndpointCache {
+    pub fn lookup(&mut self, dir_key: &str, session_id: &str) -> Option<Endpoint> {
+        let session_key = (dir_key.to_owned(), session_id.to_owned());
+        if let Some(ep) = self.entries.get(&session_key).cloned() {
+            if is_pid_alive(ep.pid) {
+                return Some(ep);
+            }
+            self.entries.remove(&session_key);
+        }
+        let dir_scope_key = (dir_key.to_owned(), String::new());
+        if let Some(ep) = self.entries.get(&dir_scope_key).cloned() {
+            if is_pid_alive(ep.pid) {
+                return Some(ep);
+            }
+            self.entries.remove(&dir_scope_key);
+        }
+        None
+    }
+
+    pub fn insert(&mut self, dir_key: String, session_scope: String, endpoint: Endpoint) {
+        if self.entries.len() >= MAX_CACHED_ENDPOINTS {
+            self.entries.clear();
+        }
+        self.entries.insert((dir_key, session_scope), endpoint);
+    }
+
+    pub fn evict(&mut self, dir_key: &str, session_id: &str) {
+        self.entries.remove(&(dir_key.to_owned(), session_id.to_owned()));
+        self.entries.remove(&(dir_key.to_owned(), String::new()));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn is_pid_alive(pid: u64) -> bool {
+    u32::try_from(pid).ok().is_some_and(pid_alive)
 }
 
 // ---- canonical directory hashing (matches src/shared/project-directory-key.ts & rpc-utils.ts) ----
@@ -393,7 +448,7 @@ pub struct PendingOp {
 }
 
 /// Validated status detail from `POST /rpc/status-detail`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusDetail {
     pub plugin_version: Option<String>,
     pub sidebar: SidebarSnapshot,
@@ -477,15 +532,16 @@ fn build_agent(connect_timeout: Duration, request_timeout: Duration, cancel: &Ca
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)
         .build();
-    let connector = LoopbackConnector::new(connect_timeout, None, CANCEL_POLL, send_state.clone(), cancel.clone());
+    let connector =
+        LoopbackConnector::new(connect_timeout, Some(request_timeout), CANCEL_POLL, send_state.clone(), cancel.clone());
     (Agent::with_parts(config, connector, DefaultResolver::default()), send_state)
 }
 
 fn check_health(record: &PortRecord, cancel: &CancelHandle) -> bool {
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || !is_pid_alive(record.pid) {
         return false;
     }
-    let (agent, _) = build_agent(CONNECT_TIMEOUT, REQUEST_TIMEOUT, cancel);
+    let (agent, _) = build_agent(HEALTH_CONNECT_TIMEOUT, HEALTH_REQUEST_TIMEOUT, cancel);
     let url = format!("http://127.0.0.1:{}/health", record.port);
     let Ok(mut resp) = agent.get(&url).call() else { return false };
     if resp.status().as_u16() != 200 {
@@ -512,12 +568,14 @@ fn rpc_post(
     endpoint: &Endpoint,
     method: &str,
     params: &Value,
+    connect_timeout: Duration,
+    request_timeout: Duration,
     cancel: &CancelHandle,
 ) -> Result<Value, UnavailableReason> {
     if cancel.is_cancelled() {
         return Err(UnavailableReason::RpcError("Cancelled".to_owned()));
     }
-    let (agent, _) = build_agent(CONNECT_TIMEOUT, REQUEST_TIMEOUT, cancel);
+    let (agent, _) = build_agent(connect_timeout, request_timeout, cancel);
     let url = format!("http://127.0.0.1:{}/rpc/{method}", endpoint.port);
     let body_bytes =
         serde_json::to_vec(params).map_err(|_| UnavailableReason::RpcError("Failed to encode RPC request".into()))?;
@@ -565,12 +623,13 @@ fn scrub_error_body(bytes: &[u8], token: Option<&SecretToken>) -> String {
 
 /// Discovers a verified live Magic Context RPC server for `directory` (falling back to
 /// `POST /rpc/session-owner` across sibling dirs when `session_id` is provided).
-pub fn discover_endpoint(
+/// Skips any port file whose `pid` is no longer alive before making any network call.
+fn discover_endpoint_with_scope(
     storage: &Storage,
     directory: &Path,
     session_id: Option<&str>,
     cancel: &CancelHandle,
-) -> Option<Endpoint> {
+) -> Option<(Endpoint, String)> {
     let storage_dir = storage.resolve()?;
     let lookup_dirs = rpc_port_dirs_for_lookup(&storage_dir, directory);
 
@@ -582,8 +641,14 @@ pub fn discover_endpoint(
             if cancel.is_cancelled() {
                 return None;
             }
+            if !is_pid_alive(rec.pid) {
+                continue;
+            }
             if check_health(&rec, cancel) {
-                return Some(Endpoint { port: rec.port, pid: rec.pid, token: rec.token, instance_id: rec.instance_id });
+                return Some((
+                    Endpoint { port: rec.port, pid: rec.pid, token: rec.token, instance_id: rec.instance_id },
+                    String::new(),
+                ));
             }
         }
     }
@@ -601,53 +666,113 @@ pub fn discover_endpoint(
             continue;
         }
         for rec in read_port_records_in_dir(&dir) {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if !is_pid_alive(rec.pid) {
+                continue;
+            }
             if !check_health(&rec, cancel) {
                 continue;
             }
             let candidate = Endpoint { port: rec.port, pid: rec.pid, token: rec.token, instance_id: rec.instance_id };
-            if let Ok(reply) = rpc_post(&candidate, "session-owner", &json!({ "sessionId": sid }), cancel)
-                && reply.get("owner").and_then(Value::as_bool) == Some(true)
+            if let Ok(reply) = rpc_post(
+                &candidate,
+                "session-owner",
+                &json!({ "sessionId": sid }),
+                HEALTH_CONNECT_TIMEOUT,
+                HEALTH_REQUEST_TIMEOUT,
+                cancel,
+            ) && reply.get("owner").and_then(Value::as_bool) == Some(true)
             {
-                return Some(candidate);
+                return Some((candidate, sid.to_owned()));
             }
         }
     }
     None
 }
 
-/// Discovers Magic Context and fetches a validated sidebar snapshot.
-pub fn fetch_sidebar(storage: &Storage, directory: &Path, session_id: &str, cancel: &CancelHandle) -> SidebarOutcome {
-    if session_id.is_empty() {
-        return SidebarOutcome::NotPresent;
+enum CachedRpcResult {
+    NotPresent,
+    Ok(Value),
+    Err(UnavailableReason),
+}
+
+fn rpc_post_cached(
+    storage: &Storage,
+    cache: &mut EndpointCache,
+    directory: &Path,
+    session_id: &str,
+    method: &str,
+    params: &Value,
+    cancel: &CancelHandle,
+) -> CachedRpcResult {
+    if session_id.is_empty() || matches!(storage, Storage::Disabled) {
+        return CachedRpcResult::NotPresent;
     }
-    let Some(endpoint) = discover_endpoint(storage, directory, Some(session_id), cancel) else {
-        return SidebarOutcome::NotPresent;
+    let dir_key = canonical_project_directory(directory);
+
+    // Fast path: reuse an already-verified live endpoint without disk reads or `/health`.
+    if let Some(ep) = cache.lookup(&dir_key, session_id) {
+        if let Ok(raw) = rpc_post(&ep, method, params, RPC_CONNECT_TIMEOUT, RPC_REQUEST_TIMEOUT, cancel) {
+            return CachedRpcResult::Ok(raw);
+        }
+        // Any transport/HTTP/decode failure invalidates the cached endpoint so we re-verify.
+        cache.evict(&dir_key, session_id);
+        if cancel.is_cancelled() {
+            return CachedRpcResult::Err(UnavailableReason::RpcError("Cancelled".to_owned()));
+        }
+    }
+
+    let Some((ep, scope)) = discover_endpoint_with_scope(storage, directory, Some(session_id), cancel) else {
+        return CachedRpcResult::NotPresent;
     };
-    let dir_str = directory.to_string_lossy();
-    let params = json!({ "sessionId": session_id, "directory": dir_str });
-    match rpc_post(&endpoint, "sidebar-snapshot", &params, cancel) {
-        Ok(raw) => match validate_sidebar_snapshot(&raw) {
-            Ok(snap) => SidebarOutcome::Ready(Box::new(snap)),
-            Err(reason) => SidebarOutcome::Unavailable(reason),
-        },
-        Err(reason) => SidebarOutcome::Unavailable(reason),
+    match rpc_post(&ep, method, params, RPC_CONNECT_TIMEOUT, RPC_REQUEST_TIMEOUT, cancel) {
+        Ok(raw) => {
+            cache.insert(dir_key, scope, ep);
+            CachedRpcResult::Ok(raw)
+        }
+        Err(reason) => CachedRpcResult::Err(reason),
     }
 }
 
-/// Discovers Magic Context and fetches a validated status detail payload for the popup.
-pub fn fetch_status_detail(
+/// Discovers Magic Context (reusing a cached verified endpoint when available) and fetches a
+/// validated sidebar snapshot.
+pub fn fetch_sidebar_cached(
     storage: &Storage,
+    cache: &mut EndpointCache,
+    directory: &Path,
+    session_id: &str,
+    cancel: &CancelHandle,
+) -> SidebarOutcome {
+    let dir_str = directory.to_string_lossy();
+    let params = json!({ "sessionId": session_id, "directory": dir_str });
+    match rpc_post_cached(storage, cache, directory, session_id, "sidebar-snapshot", &params, cancel) {
+        CachedRpcResult::NotPresent => SidebarOutcome::NotPresent,
+        CachedRpcResult::Ok(raw) => match validate_sidebar_snapshot(&raw) {
+            Ok(snap) => SidebarOutcome::Ready(Box::new(snap)),
+            Err(reason) => SidebarOutcome::Unavailable(reason),
+        },
+        CachedRpcResult::Err(reason) => SidebarOutcome::Unavailable(reason),
+    }
+}
+
+/// Discovers Magic Context and fetches a validated sidebar snapshot without retaining cache state.
+#[cfg(test)]
+pub fn fetch_sidebar(storage: &Storage, directory: &Path, session_id: &str, cancel: &CancelHandle) -> SidebarOutcome {
+    fetch_sidebar_cached(storage, &mut EndpointCache::default(), directory, session_id, cancel)
+}
+
+/// Discovers Magic Context (reusing a cached verified endpoint when available) and fetches a
+/// validated status detail payload for the popup.
+pub fn fetch_status_detail_cached(
+    storage: &Storage,
+    cache: &mut EndpointCache,
     directory: &Path,
     session_id: &str,
     model_key: Option<&str>,
     cancel: &CancelHandle,
 ) -> DetailOutcome {
-    if session_id.is_empty() {
-        return DetailOutcome::NotPresent;
-    }
-    let Some(endpoint) = discover_endpoint(storage, directory, Some(session_id), cancel) else {
-        return DetailOutcome::NotPresent;
-    };
     let dir_str = directory.to_string_lossy();
     let mut params = serde_json::Map::new();
     params.insert("sessionId".into(), Value::String(session_id.to_owned()));
@@ -655,10 +780,23 @@ pub fn fetch_status_detail(
     if let Some(mk) = model_key.filter(|s| !s.is_empty()) {
         params.insert("modelKey".into(), Value::String(mk.to_owned()));
     }
-    match rpc_post(&endpoint, "status-detail", &Value::Object(params), cancel) {
-        Ok(raw) => validate_status_detail(&raw),
-        Err(reason) => DetailOutcome::Unavailable { reason, server_version: None },
+    match rpc_post_cached(storage, cache, directory, session_id, "status-detail", &Value::Object(params), cancel) {
+        CachedRpcResult::NotPresent => DetailOutcome::NotPresent,
+        CachedRpcResult::Ok(raw) => validate_status_detail(&raw),
+        CachedRpcResult::Err(reason) => DetailOutcome::Unavailable { reason, server_version: None },
     }
+}
+
+/// Discovers Magic Context and fetches a validated status detail payload without retaining cache state.
+#[cfg(test)]
+pub fn fetch_status_detail(
+    storage: &Storage,
+    directory: &Path,
+    session_id: &str,
+    model_key: Option<&str>,
+    cancel: &CancelHandle,
+) -> DetailOutcome {
+    fetch_status_detail_cached(storage, &mut EndpointCache::default(), directory, session_id, model_key, cancel)
 }
 
 // ---- response validation (mirrors src/shared/status-view-check.ts) --------------------------
@@ -1137,7 +1275,7 @@ fn parse_compaction_marker(val: &Value) -> Option<CompactionMarker> {
 mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
@@ -1153,6 +1291,8 @@ mod tests {
         token: Option<String>,
         routes: MockRoutes,
         seen_auth: Arc<Mutex<Vec<Option<String>>>>,
+        health_hits: Arc<AtomicUsize>,
+        connections: Arc<AtomicUsize>,
         shutdown: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
@@ -1163,10 +1303,14 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let routes: MockRoutes = Arc::new(Mutex::new(Vec::new()));
             let seen_auth: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+            let health_hits = Arc::new(AtomicUsize::new(0));
+            let connections = Arc::new(AtomicUsize::new(0));
             let shutdown = Arc::new(AtomicBool::new(false));
 
             let t_routes = Arc::clone(&routes);
             let t_auth = Arc::clone(&seen_auth);
+            let t_health = Arc::clone(&health_hits);
+            let t_conns = Arc::clone(&connections);
             let t_stop = Arc::clone(&shutdown);
             let expected_tok = token.map(str::to_owned);
             let health_inst = instance_id.map(str::to_owned);
@@ -1180,6 +1324,7 @@ mod tests {
                     if t_stop.load(Ordering::SeqCst) {
                         break;
                     }
+                    t_conns.fetch_add(1, Ordering::SeqCst);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                     let Ok(mut reader) = stream.try_clone().map(BufReader::new) else { continue };
                     let mut req_line = String::new();
@@ -1213,6 +1358,7 @@ mod tests {
                         let _ = reader.read_exact(&mut body);
                     }
                     if path == "/health" && method == "GET" {
+                        t_health.fetch_add(1, Ordering::SeqCst);
                         let mut res = serde_json::Map::new();
                         res.insert("ok".into(), Value::Bool(true));
                         res.insert("pid".into(), Value::from(pid));
@@ -1251,6 +1397,8 @@ mod tests {
                 token: token.map(str::to_owned),
                 routes,
                 seen_auth,
+                health_hits,
+                connections,
                 shutdown,
                 thread: Some(thread),
             }
@@ -1443,7 +1591,8 @@ mod tests {
         std::fs::create_dir_all(&proj).unwrap();
         let storage = tmp.path().join("mc-storage");
 
-        let srv = FakeMagicServer::start(4242, Some("inst-a"), Some("tok-secret-123"));
+        let live_pid = u64::from(std::process::id());
+        let srv = FakeMagicServer::start(live_pid, Some("inst-a"), Some("tok-secret-123"));
         srv.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
         srv.route("POST", "/rpc/status-detail", 200, captured_status_detail_json());
         srv.write_port_file(&storage, &proj, 1_700_000_000_000);
@@ -1484,19 +1633,21 @@ mod tests {
         std::fs::create_dir_all(&proj).unwrap();
         let storage = tmp.path().join("mc-storage");
 
-        // Server reports pid=5555, instance="real", but port file claims instance="wrong".
-        let srv = FakeMagicServer::start(5555, Some("real"), None);
+        // Server reports live pid, instance="real", but port file claims instance="wrong".
+        let live_pid = u64::from(std::process::id());
+        let srv = FakeMagicServer::start(live_pid, Some("real"), None);
         let dir = storage.join("rpc").join(project_hash(&proj));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join("port-5555-wrong.json"),
-            json!({ "port": srv.port, "pid": 5555, "started_at": 100, "instance_id": "wrong" }).to_string(),
+            dir.join(format!("port-{live_pid}-wrong.json")),
+            json!({ "port": srv.port, "pid": live_pid, "started_at": 100, "instance_id": "wrong" }).to_string(),
         )
         .unwrap();
 
         let store = Storage::Dir(storage);
         let cancel = CancelHandle::new();
         assert_eq!(fetch_sidebar(&store, &proj, "ses_1", &cancel), SidebarOutcome::NotPresent);
+        assert_eq!(srv.health_hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1508,7 +1659,8 @@ mod tests {
         std::fs::create_dir_all(&proj_b).unwrap();
         let storage = tmp.path().join("mc-storage");
 
-        let srv = FakeMagicServer::start(7777, Some("i1"), Some("tok-fb"));
+        let live_pid = u64::from(std::process::id());
+        let srv = FakeMagicServer::start(live_pid, Some("i1"), Some("tok-fb"));
         srv.route("POST", "/rpc/session-owner", 200, json!({ "owner": true }));
         srv.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
         // Write port file under proj_b, then query for proj_a with matching sessionId.
@@ -1518,6 +1670,84 @@ mod tests {
         let cancel = CancelHandle::new();
         let out = fetch_sidebar(&store, &proj_a, "ses_mc_001", &cancel);
         assert!(matches!(out, SidebarOutcome::Ready(_)));
+    }
+
+    #[test]
+    fn skips_dead_pid_port_files_before_any_network_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("project");
+        std::fs::create_dir_all(&proj).unwrap();
+        let storage = tmp.path().join("mc-storage");
+
+        // Find a guaranteed-dead PID (u32::MAX - 3 is never a live process ID).
+        let dead_pid = (u32::MAX - 3) as u64;
+        assert!(!is_pid_alive(dead_pid), "test dead_pid must not be alive");
+
+        // Listen on a real port so any stray TCP connect would increment `connections` / `health_hits`.
+        let dead_srv = FakeMagicServer::start(dead_pid, Some("dead-inst"), None);
+        dead_srv.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
+        dead_srv.write_port_file(&storage, &proj, 9_999_999_999_999);
+
+        let store = Storage::Dir(storage.clone());
+        let cancel = CancelHandle::new();
+        assert_eq!(fetch_sidebar(&store, &proj, "ses_1", &cancel), SidebarOutcome::NotPresent);
+        assert_eq!(dead_srv.connections.load(Ordering::SeqCst), 0, "dead-PID port file must never be dialed");
+        assert_eq!(dead_srv.health_hits.load(Ordering::SeqCst), 0);
+
+        // Even with a newer started_at on the dead port file, discovery skips it and finds the live server.
+        let live_pid = u64::from(std::process::id());
+        let live_srv = FakeMagicServer::start(live_pid, Some("live-inst"), None);
+        live_srv.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
+        live_srv.write_port_file(&storage, &proj, 1_000);
+
+        let out = fetch_sidebar(&store, &proj, "ses_1", &cancel);
+        assert!(matches!(out, SidebarOutcome::Ready(_)));
+        assert_eq!(dead_srv.connections.load(Ordering::SeqCst), 0, "dead-PID port file still never dialed");
+        assert_eq!(live_srv.health_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn caches_verified_endpoint_and_reverifies_only_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("project");
+        std::fs::create_dir_all(&proj).unwrap();
+        let storage = tmp.path().join("mc-storage");
+
+        let live_pid = u64::from(std::process::id());
+        let srv1 = FakeMagicServer::start(live_pid, Some("inst-1"), Some("tok-1"));
+        srv1.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
+        srv1.route("POST", "/rpc/status-detail", 200, captured_status_detail_json());
+        srv1.write_port_file(&storage, &proj, 1_000);
+
+        let store = Storage::Dir(storage.clone());
+        let mut cache = EndpointCache::default();
+        let cancel = CancelHandle::new();
+
+        // First call discovers and verifies /health once.
+        assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
+        assert_eq!(srv1.health_hits.load(Ordering::SeqCst), 1);
+
+        // Subsequent detail and sidebar calls reuse the cached endpoint with ZERO /health calls.
+        assert!(matches!(
+            fetch_status_detail_cached(&store, &mut cache, &proj, "ses_1", None, &cancel),
+            DetailOutcome::Ready(_)
+        ));
+        assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
+        assert_eq!(srv1.health_hits.load(Ordering::SeqCst), 1, "cached endpoint must not re-verify /health");
+
+        // Simulate plugin restart on a new port: stop srv1, start srv2 with a newer port file.
+        drop(srv1);
+        let srv2 = FakeMagicServer::start(live_pid, Some("inst-2"), Some("tok-2"));
+        srv2.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
+        srv2.write_port_file(&storage, &proj, 2_000);
+
+        // Next call fails against stopped srv1, invalidates cache, re-verifies srv2, and succeeds.
+        assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
+        assert_eq!(srv2.health_hits.load(Ordering::SeqCst), 1);
+
+        // Next call after re-verification uses cached srv2 with zero extra /health hits.
+        assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
+        assert_eq!(srv2.health_hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

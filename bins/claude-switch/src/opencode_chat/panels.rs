@@ -242,6 +242,11 @@ pub enum MagicContextRequest {
 pub enum MagicContextReply {
     Sidebar(SidebarOutcome),
     StatusDetail(DetailOutcome),
+    /// Bounded Magic Context worker queue was full; clears in-flight state without clobbering
+    /// existing sidebar data.
+    Dropped {
+        detail: bool,
+    },
 }
 
 // ---- parsers --------------------------------------------------------------------------------
@@ -450,8 +455,8 @@ pub(crate) struct PanelActions {
     pub fetch_mcp: bool,
     pub fetch_diff: bool,
     pub fetch_children: Vec<(String, Option<String>)>,
-    pub fetch_magic_sidebar: bool,
-    pub fetch_magic_detail: bool,
+    pub fetch_magic_sidebar: Option<u64>,
+    pub fetch_magic_detail: Option<u64>,
 }
 
 #[derive(Default)]
@@ -476,11 +481,32 @@ pub(crate) struct PanelTracker {
     magic_refresh_at: Option<Instant>,
     magic_sidebar_in_flight: bool,
     magic_detail_in_flight: bool,
+    magic_next_seq: u64,
+    magic_sidebar_latest_seq: u64,
+    magic_sidebar_applied_seq: u64,
+    magic_detail_latest_seq: u64,
+    magic_detail_applied_seq: u64,
 }
 
 impl PanelTracker {
     pub fn new(folder: &Path) -> Self {
         Self { folder_key: project_directory_key(&folder.to_string_lossy()), ..Self::default() }
+    }
+
+    fn alloc_magic_sidebar_seq(&mut self) -> u64 {
+        self.magic_next_seq = self.magic_next_seq.saturating_add(1).max(1);
+        let seq = self.magic_next_seq;
+        self.magic_sidebar_latest_seq = seq;
+        self.magic_sidebar_in_flight = true;
+        seq
+    }
+
+    fn alloc_magic_detail_seq(&mut self) -> u64 {
+        self.magic_next_seq = self.magic_next_seq.saturating_add(1).max(1);
+        let seq = self.magic_next_seq;
+        self.magic_detail_latest_seq = seq;
+        self.magic_detail_in_flight = true;
+        seq
     }
 
     pub fn on_connected(&mut self) -> PanelActions {
@@ -497,11 +523,8 @@ impl PanelTracker {
         if matches!(self.diff, DiffLoadState::Idle) {
             self.diff = DiffLoadState::Loading;
         }
-        let fetch_magic = !self.magic_sidebar_in_flight;
-        if fetch_magic {
-            self.magic_sidebar_in_flight = true;
-        }
-        PanelActions { fetch_diff: true, fetch_magic_sidebar: fetch_magic, ..PanelActions::default() }
+        let fetch_magic_sidebar = (!self.magic_sidebar_in_flight).then(|| self.alloc_magic_sidebar_seq());
+        PanelActions { fetch_diff: true, fetch_magic_sidebar, ..PanelActions::default() }
     }
 
     pub fn on_disconnected(&mut self) {
@@ -514,8 +537,8 @@ impl PanelTracker {
 
     pub fn on_session_created(&mut self) -> PanelActions {
         self.diff = DiffLoadState::Idle;
-        self.magic_sidebar_in_flight = true;
-        PanelActions { fetch_magic_sidebar: true, ..PanelActions::default() }
+        let seq = self.alloc_magic_sidebar_seq();
+        PanelActions { fetch_magic_sidebar: Some(seq), ..PanelActions::default() }
     }
 
     pub fn apply_models_body(&mut self, body: &Value, conv: &Conversation, current_model: Option<&ModelRef>) {
@@ -598,10 +621,16 @@ impl PanelTracker {
         }
     }
 
-    pub fn apply_magic_reply(&mut self, reply: MagicContextReply) {
+    pub fn apply_magic_reply(&mut self, seq: u64, reply: MagicContextReply) {
         match reply {
             MagicContextReply::Sidebar(outcome) => {
-                self.magic_sidebar_in_flight = false;
+                if seq >= self.magic_sidebar_latest_seq {
+                    self.magic_sidebar_in_flight = false;
+                }
+                if seq == 0 || seq <= self.magic_sidebar_applied_seq {
+                    return;
+                }
+                self.magic_sidebar_applied_seq = seq;
                 self.magic_sidebar = match outcome {
                     SidebarOutcome::NotPresent => MagicContextSidebarState::Hidden,
                     SidebarOutcome::Unavailable(reason) => MagicContextSidebarState::Unavailable(reason),
@@ -609,7 +638,13 @@ impl PanelTracker {
                 };
             }
             MagicContextReply::StatusDetail(outcome) => {
-                self.magic_detail_in_flight = false;
+                if seq >= self.magic_detail_latest_seq {
+                    self.magic_detail_in_flight = false;
+                }
+                if seq == 0 || seq <= self.magic_detail_applied_seq {
+                    return;
+                }
+                self.magic_detail_applied_seq = seq;
                 self.magic_detail = match outcome {
                     DetailOutcome::NotPresent => MagicContextDetailState::Unavailable {
                         reason: UnavailableReason::RpcError(
@@ -622,6 +657,22 @@ impl PanelTracker {
                     }
                     DetailOutcome::Ready(detail) => MagicContextDetailState::Ready(detail),
                 };
+            }
+            MagicContextReply::Dropped { detail: false } => {
+                if seq >= self.magic_sidebar_latest_seq {
+                    self.magic_sidebar_in_flight = false;
+                }
+            }
+            MagicContextReply::Dropped { detail: true } => {
+                if seq >= self.magic_detail_latest_seq {
+                    self.magic_detail_in_flight = false;
+                    if self.magic_detail == MagicContextDetailState::Loading {
+                        self.magic_detail = MagicContextDetailState::Unavailable {
+                            reason: UnavailableReason::RpcError("Magic Context worker busy — try Refresh.".into()),
+                            server_version: None,
+                        };
+                    }
+                }
             }
         }
     }
@@ -711,21 +762,13 @@ impl PanelTracker {
         }
     }
 
-    pub fn request_magic_detail(&mut self) -> bool {
+    pub fn request_magic_detail(&mut self) -> u64 {
         self.magic_detail = MagicContextDetailState::Loading;
-        if self.magic_detail_in_flight {
-            return false;
-        }
-        self.magic_detail_in_flight = true;
-        true
+        self.alloc_magic_detail_seq()
     }
 
-    pub fn request_magic_sidebar(&mut self) -> bool {
-        if self.magic_sidebar_in_flight {
-            return false;
-        }
-        self.magic_sidebar_in_flight = true;
-        true
+    pub fn request_magic_sidebar(&mut self) -> u64 {
+        self.alloc_magic_sidebar_seq()
     }
 
     pub fn on_tick(&mut self, now: Instant, has_session: bool) -> PanelActions {
@@ -743,8 +786,7 @@ impl PanelTracker {
         if self.magic_refresh_at.is_some_and(|at| now >= at) {
             self.magic_refresh_at = None;
             if has_session && !self.magic_sidebar_in_flight {
-                self.magic_sidebar_in_flight = true;
-                actions.fetch_magic_sidebar = true;
+                actions.fetch_magic_sidebar = Some(self.alloc_magic_sidebar_seq());
             }
         }
         actions

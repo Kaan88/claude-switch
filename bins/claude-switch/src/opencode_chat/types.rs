@@ -432,9 +432,9 @@ pub enum Input {
     /// Previous updates were dropped (e.g. UI queue overflow): re-emit the full transcript
     /// (`reset: true`) and full [`Status`].
     Resync,
-    /// Reply from the standalone Magic Context RPC adapter.
+    /// Reply from the standalone Magic Context RPC adapter, tagged with its request sequence.
     MagicContextReply {
-        ticket: u64,
+        seq: u64,
         reply: crate::opencode_chat::panels::MagicContextReply,
     },
 }
@@ -443,7 +443,7 @@ pub enum Input {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Call { ticket: u64, request: Request },
-    MagicContext { ticket: u64, request: crate::opencode_chat::panels::MagicContextRequest },
+    MagicContext { seq: u64, request: crate::opencode_chat::panels::MagicContextRequest },
     Update(Update),
     WakeAt(Instant),
     StartServer,

@@ -292,24 +292,20 @@ impl Chat {
             };
             self.call(effects, req, PendingCall::Children { generation, parent });
         }
-        if actions.fetch_magic_sidebar
+        if let Some(seq) = actions.fetch_magic_sidebar
             && let Some(session) = self.session.clone()
         {
-            let ticket = self.next_ticket;
-            self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
             effects.push(Effect::MagicContext {
-                ticket,
+                seq,
                 request: MagicContextRequest::Sidebar { folder: self.folder.clone(), session },
             });
         }
-        if actions.fetch_magic_detail
+        if let Some(seq) = actions.fetch_magic_detail
             && let Some(session) = self.session.clone()
         {
-            let ticket = self.next_ticket;
-            self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
             let model_key = self.model.as_ref().map(|m| format!("{}/{}", m.provider, m.id));
             effects.push(Effect::MagicContext {
-                ticket,
+                seq,
                 request: MagicContextRequest::StatusDetail { folder: self.folder.clone(), session, model_key },
             });
         }
@@ -1763,14 +1759,16 @@ impl Chat {
                 }
             }
             Command::RefreshMagicContext => {
-                if self.connected && self.session.is_some() && self.panels.request_magic_sidebar() {
-                    let actions = PanelActions { fetch_magic_sidebar: true, ..PanelActions::default() };
+                if self.connected && self.session.is_some() {
+                    let seq = self.panels.request_magic_sidebar();
+                    let actions = PanelActions { fetch_magic_sidebar: Some(seq), ..PanelActions::default() };
                     self.dispatch_panel_actions(actions, effects);
                 }
             }
             Command::OpenMagicContextDetail => {
-                if self.connected && self.session.is_some() && self.panels.request_magic_detail() {
-                    let actions = PanelActions { fetch_magic_detail: true, ..PanelActions::default() };
+                if self.connected && self.session.is_some() {
+                    let seq = self.panels.request_magic_detail();
+                    let actions = PanelActions { fetch_magic_detail: Some(seq), ..PanelActions::default() };
                     self.dispatch_panel_actions(actions, effects);
                 }
             }
@@ -2076,7 +2074,7 @@ impl Machine for Chat {
             Input::Command(cmd) => self.handle_command(now, cmd, &mut effects),
             Input::Tick => self.handle_tick(now, &mut effects),
             Input::Resync => self.handle_resync(),
-            Input::MagicContextReply { reply, .. } => self.panels.apply_magic_reply(reply),
+            Input::MagicContextReply { seq, reply } => self.panels.apply_magic_reply(seq, reply),
         }
         self.flush_updates(&mut effects);
         effects
