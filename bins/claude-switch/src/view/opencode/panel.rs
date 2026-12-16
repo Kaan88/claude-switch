@@ -381,7 +381,7 @@ impl SidePanel {
         main_area: Rect,
         side_area: Rect,
         composer_frame: Rect,
-        sending: bool,
+        corner_busy: bool,
         panels: &PanelSnapshot,
         diff_colours: look::Diff,
         mouse: (f32, f32),
@@ -409,8 +409,8 @@ impl SidePanel {
                         CHIP_H,
                     )
                 } else if composer_frame.w > 0.0 {
-                    // Leave the floating corner clear while the prompt rises through it.
-                    if sending {
+                    // Keep the chip off rising prompts and queued message controls.
+                    if corner_busy {
                         return;
                     }
                     // Narrower window: sit neatly above the composer's right corner.

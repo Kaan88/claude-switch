@@ -1632,13 +1632,8 @@ fn host_text_commit_updates_the_saved_composer_draft() {
     assert_eq!(crate::opencode_chat_tab::ChatPane::draft(&pane).as_deref(), Some("café"));
 }
 
-#[test]
-fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
-    use super::asks::{FocusTarget, Hit};
+fn tall_form_status() -> Status {
     use crate::opencode_chat::types::{AskKey, Choice, Field, FieldKind};
-    use mdshared_ui::host::KeyPress;
-
-    let port = FakePort::new();
     let mut status = ready_status();
     let mut fields = vec![Field {
         key: "optional".into(),
@@ -1666,6 +1661,84 @@ fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
         description: String::new(),
         fields: Some(fields),
     }));
+    status
+}
+
+#[test]
+fn outgoing_room_rejects_a_partly_clipped_button() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(400, 100);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let clip = Rect::new(0.0, 0.0, 400.0, super::OUTGOING_BTN_H - 0.5);
+    let button = (OutgoingHit::TakeBack("hidden".into()), "Take back", 80.0);
+    pane.draw_outgoing_buttons(&mut p, &dark_pal(), clip, 0.0, &[button], (360.0, 10.0));
+    assert!(pane.hit_outgoing(360.0, 10.0).is_none());
+}
+
+#[test]
+fn outgoing_room_keeps_each_take_back_reachable() {
+    let now = Instant::now();
+    let pal = dark_pal();
+    let shots = std::env::var_os("SWITCH_OUTGOING_SHOTS").map(PathBuf::from);
+    for scale in [1.0, 1.5, 2.0] {
+        for (card, count) in [(true, 1), (true, 3), (false, 6)] {
+            let port = FakePort::new();
+            let mut status = if card { tall_form_status() } else { ready_status() };
+            status.outgoing = (1..=count)
+                .map(|i| Outgoing {
+                    id: i.to_string(),
+                    text: format!("Review follow-up {i}"),
+                    state: SendState::Queued,
+                })
+                .collect();
+            port.push_status(status);
+            let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+            let mut gfx = Gfx::new();
+            let mut bmp = Bitmap::new((760.0 * scale) as u32, (362.0 * scale) as u32);
+            let frame = Rect::new(0.0, 0.0, 760.0, 362.0);
+            for i in 1..=count {
+                let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                pane.draw(&mut p, &pal, frame, now, false, true);
+                let band = pane.layout.outgoing;
+                assert!(pane.panel.toggle_chip_rect().is_none());
+                if card {
+                    assert_eq!(pane.asks.height(pane.layout.asks.w, &mut p), 480.0);
+                    assert!(pane.asks.painted.card_over > 0.0);
+                    assert!(band.bottom() <= pane.layout.asks.y);
+                    assert_eq!(pane.outgoing_hits.len(), 1);
+                    if let Some(dir) = &shots {
+                        bmp.write_png(&dir.join(format!("queue-{count}-row-{i}-{}pct.png", scale * 100.0))).unwrap();
+                    }
+                }
+                for (r, _) in &pane.outgoing_hits {
+                    assert!(r.y >= band.y && r.bottom() <= band.bottom());
+                    assert!(r.x >= band.x && r.right() <= band.right());
+                }
+                let id = i.to_string();
+                let r = pane.outgoing_hit_rect(&OutgoingHit::TakeBack(id.clone())).unwrap();
+                click(&mut pane, r, now);
+                assert_eq!(port.take_commands(), vec![Command::TakeBack { operation: i as _, id }]);
+                if i < count && pane.outgoing_first < pane.outgoing_last_start {
+                    assert!(matches!(pane.wheel(band.cx(), band.cy(), 0.0, -40.0, now), Some(PaneEvent::Redraw)));
+                }
+            }
+            if count > 1 {
+                let band = pane.layout.outgoing;
+                assert!(matches!(pane.wheel(band.cx(), band.cy(), 0.0, 40.0, now), Some(PaneEvent::Redraw)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
+    use super::asks::{FocusTarget, Hit};
+    use mdshared_ui::host::KeyPress;
+
+    let port = FakePort::new();
+    let status = tall_form_status();
     port.push_status(status);
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();

@@ -182,6 +182,8 @@ pub struct OpenCodePane {
     panel: SidePanel,
     revert: RevertCard,
     layout: PaneLayout,
+    outgoing_first: usize,
+    outgoing_last_start: usize,
     outgoing_hits: Vec<(Rect, OutgoingHit)>,
     outgoing_hover: Option<OutgoingHit>,
     outgoing_pressed: Option<OutgoingHit>,
@@ -263,6 +265,8 @@ impl OpenCodePane {
             panel: SidePanel::default(),
             revert: RevertCard::default(),
             layout: PaneLayout::default(),
+            outgoing_first: 0,
+            outgoing_last_start: 0,
             outgoing_hits: Vec::new(),
             outgoing_hover: None,
             outgoing_pressed: None,
@@ -801,11 +805,18 @@ impl OpenCodePane {
         let notices = self.notice_lines();
         let notice_line_h = NOTICE_LINE_H * notices.len() as f32;
 
-        let composer_layout =
-            self.composer.measure(p, main_area, column, &self.status, (main_area.h - notice_line_h).max(0.0));
+        let outgoing_rows = self.measure_outgoing(p, column.1);
+        let raw_outgoing_h: f32 =
+            outgoing_rows.iter().map(|r| r.total_h).sum::<f32>() + if outgoing_rows.is_empty() { 0.0 } else { 8.0 };
+
+        // Snap the queue to whole rows. Budget for the tallest controls, including
+        // stacked buttons in narrow columns, before the scrollable card takes space.
+        let reserve = outgoing_rows.iter().map(|r| r.total_h + 8.0).fold(0.0, f32::max);
+        let remaining = (main_area.h - notice_line_h - reserve).max(0.0);
+        let composer_layout = self.composer.measure(p, main_area, column, &self.status, remaining);
         // The pane starts below the title, tabs and banners. Keep the whole card in the space
         // above the composer so its scroll viewport and input bounds are actually on screen.
-        let available_card_h = (main_area.h - composer_layout.total_h - notice_line_h).max(0.0);
+        let available_card_h = (remaining - composer_layout.total_h).max(0.0);
         let revert_h = if self.revert.is_open() {
             self.revert.height(box_w, p).clamp(0.0, (available_card_h - 6.0).max(0.0))
         } else {
@@ -816,14 +827,10 @@ impl OpenCodePane {
         let asks_h = self.asks.height(box_w, p).clamp(0.0, available_asks_h);
         let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
 
-        let outgoing_rows = self.measure_outgoing(p, column.1);
-        let raw_outgoing_h: f32 =
-            outgoing_rows.iter().map(|r| r.total_h).sum::<f32>() + if outgoing_rows.is_empty() { 0.0 } else { 8.0 };
-
         let empty_welcome = self.is_welcome();
         let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap + revert_h + revert_gap;
         let max_outgoing_h = (main_area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
-        let outgoing_h = raw_outgoing_h.min(max_outgoing_h);
+        let outgoing_h = raw_outgoing_h.min(max_outgoing_h.max(reserve)).min((main_area.h - bottom_fixed).max(0.0));
 
         let (conv_rect, welcome_rect, outgoing_rect, asks_rect, revert_rect, composer_top, notice_line_rect) =
             if empty_welcome {
@@ -978,7 +985,7 @@ impl OpenCodePane {
             main_area,
             side_area,
             composer_box,
-            self.ui.motion.sending(),
+            self.ui.motion.sending() || outgoing_rect.h > 0.0,
             &self.status.panels,
             diff,
             bg_mouse,
@@ -1188,15 +1195,38 @@ impl OpenCodePane {
         mouse: (f32, f32),
     ) {
         self.outgoing_hits.clear();
+        // Stop at the first row of the last page, even after removals or a resize.
+        let mut page_h = 8.0;
+        self.outgoing_last_start = 0;
+        for (i, row) in rows.iter().enumerate().rev() {
+            page_h += row.total_h;
+            if page_h > area.h {
+                self.outgoing_last_start = (i + 1).min(rows.len() - 1);
+                break;
+            }
+        }
+        self.outgoing_first = self.outgoing_first.min(self.outgoing_last_start);
         if rows.is_empty() || area.h <= 0.0 || area.w <= 0.0 {
             return;
         }
         let clip = p.clip(area);
         let edge = look::edge(pal);
+        if self.outgoing_last_start > 0 {
+            // Keep the position indicator in the left gutter, clear of Take back.
+            let gutter = Rect::new(area.x, area.y, 12.0, area.h);
+            if let Some((track, thumb)) = mdshared_ui::scroll::scrollbar(
+                gutter,
+                rows.len() as f32,
+                (rows.len() - self.outgoing_last_start) as f32,
+                self.outgoing_first as f32,
+            ) {
+                mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, false);
+            }
+        }
         let max_bubble_w = (area.w * 0.78).floor().max(80.0).min(area.w);
         let mut y = area.y + 4.0;
-        for (i, row) in rows.iter().enumerate() {
-            if y >= area.bottom() {
+        for (i, row) in rows.iter().enumerate().skip(self.outgoing_first) {
+            if y + OUTGOING_BUBBLE_H > area.bottom() {
                 break;
             }
             let bw = (p.measure(Face::Ui, 13.5, &row.bubble_text) + 32.0).clamp(80.0_f32.min(area.w), max_bubble_w);
@@ -1285,7 +1315,15 @@ impl OpenCodePane {
         for (hit, label, w) in buttons.iter().rev() {
             x -= *w;
             let r = Rect::new(x, y, *w, OUTGOING_BTN_H);
-            let hot = r.contains(mouse.0, mouse.1) && clip_area.contains(mouse.0, mouse.1);
+            if r.x < clip_area.x
+                || r.right() > clip_area.right()
+                || r.y < clip_area.y
+                || r.bottom() > clip_area.bottom()
+            {
+                x -= 6.0;
+                continue;
+            }
+            let hot = r.contains(mouse.0, mouse.1);
             let pressed = hot && self.outgoing_pressed.as_ref() == Some(hit);
             let primary = matches!(hit, OutgoingHit::Resend(_));
             let fill = if pressed {
@@ -1299,9 +1337,7 @@ impl OpenCodePane {
             let ink = if hot || primary { pal.text } else { pal.muted };
             p.frame(r, OUTGOING_BTN_H / 2.0, fill, border);
             p.text_center(Face::Semibold, 11.5, r, label, ink);
-            if r.bottom() <= clip_area.bottom() + 1.0 && r.y >= clip_area.y - 1.0 {
-                self.outgoing_hits.push((r, hit.clone()));
-            }
+            self.outgoing_hits.push((r, hit.clone()));
             x -= 6.0;
         }
     }
@@ -2153,7 +2189,16 @@ impl OpenCodePane {
             let ev = self.asks.wheel(x, y, dy);
             return self.handle_ask_event(ev);
         }
-        if self.layout.conv.contains(x, y) || self.layout.outgoing.contains(x, y) {
+        if self.layout.outgoing.contains(x, y) {
+            let first = self.outgoing_first;
+            if dy < 0.0 {
+                self.outgoing_first = (first + 1).min(self.outgoing_last_start);
+            } else if dy > 0.0 {
+                self.outgoing_first = first.saturating_sub(1);
+            }
+            return (first != self.outgoing_first).then_some(PaneEvent::Redraw);
+        }
+        if self.layout.conv.contains(x, y) {
             return self.ui.wheel(x, y, dy).then_some(PaneEvent::Redraw);
         }
         None
