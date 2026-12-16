@@ -4,9 +4,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## State
 
-- **Last release:** 0.1.24 (tag `v0.1.24`, 2026-12-15). Its release review was the two `gpt-6.3-astra` high reviews
-  of 2026-12-14 (owner, 2026-12-15: they count instead of Fable this time); the fixes they led to (#77 to #81) were
-  **not reviewed again**, only tested (each finding proved by a failing test, CI on Windows and Linux). 0.1.23
+- **Last release:** 0.1.25 (tag `v0.1.25`, 2026-12-17): the OpenCode chat by default, its sessions and the
+  Chat ⇄ Terminal switch, #85 to #98. Its release review was a broad review of v0.1.24..main by `gpt-6.3-astra`
+  (high) and Gemini Neon, both read-only; Astra's two blockers were fixed in #96 and #97, each reviewed again.
+  Published on the owner's word without trying the build first (owner, 2026-12-17). 0.1.24 (tag `v0.1.24`,
+  2026-12-15; its review fixes #77 to #81 were not reviewed again). 0.1.23
   (2026-12-14; #49 and #57 merged after it). 0.1.22 (2026-12-13). 0.1.20 brought Linux (AppImage) and macOS builds and Import
   sessions; 0.1.21 Claude Code 2.1.340's screens, goals that end on MET, your own Claude Code version; 0.1.22 Codex
   app-server logs on the Workers tab. `CHANGELOG.md` has the rest. CI runs on Windows, Ubuntu and macOS.

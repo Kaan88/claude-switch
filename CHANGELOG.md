@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.1.25 (2026-12-17)
+
+- **Switch's own chat for OpenCode tabs, on by default.** New OpenCode tabs open in a chat view that talks to OpenCode's local server, with the look of Chat for Claude tabs: live text, reasoning and tool cards, queued messages with Take back, Stop, the choice of model, agent and variant, permission and question cards, slash commands, `/compact`, undo and redo, and a side rail with context use and cost, MCP status, to-dos, changed files with a diff, and Magic Context's panel when that plugin runs. A message is saved before it is sent, so a quit or crash neither loses nor repeats it, and tabs reopen the exact session with their draft. Settings › OpenCode › "Use Switch's own chat for new OpenCode tabs" turns it off; a choice you saved earlier is kept.
+- **Chat ⇄ Terminal per OpenCode tab**, in place, from the tab strip, the tab menu and Ctrl+K. Drafts and unsent text survive the switch, and a tab reopens in the mode it had. Handovers to OpenCode start in the chat.
+- **OpenCode sessions in the Sessions list and in Ctrl+K**, with an OpenCode badge, behind "Show OpenCode sessions" (on by default). `/sessions` in the chat lists the folder's sessions; "New OpenCode tab…" is in the ⋯ menu; "Open in Switch's chat" opens a terminal tab's session in the chat. Picking a session focuses a chat tab already showing it, or opens a new tab; a terminal is never reused for it, since OpenCode cannot say which session a terminal shows now.
+- **Unfinished work is never dropped.** Drafts, unsent messages and unfinished answers stay with their tab or saved row and show in "Review unfinished work" (Copy, Copy to new chat, a confirmed Discard); closing, quitting and restarting to update check them first.
+- **Small windows stay usable in the OpenCode chat.** Queued messages show in a compact "Queued n of m" strip with Previous, Next and Take back; a question card always keeps an option and its buttons; the message box always keeps a line. A long permission scrolls inside its card, and Allow once and Always allow turn on only once every line they approve has been shown; Esc always rejects.
+- **Clearer permission and question cards in Chat for Claude tabs.** Long commands and file lists scroll in their own box with Show all, a subagent's request names the subagent, all questions of one request are on one card with one Submit, and a new card ignores clicks and keys for its first half second. Every way of focusing a card's answer field, a right-click to paste included, takes the keyboard from the terminal drawer.
+- **Subtle motion in both chats**: a glide while following new text, new text and sent messages fading in, a slow "Working" pulse. Reduced motion makes it instant, and an idle or hidden chat draws nothing.
+- If an OpenCode chat's history fails to load, Switch retries and the chat waits, keeping your draft, instead of looking empty and sending into the old conversation. A session deleted in OpenCode says so and offers Retry, Review unfinished work and New chat.
+- A click on a menu lying over an OpenCode chat (the tab menu, account dropdowns, Settings) works again.
+- A daily compatibility check runs Switch's OpenCode chat tests against each new OpenCode release (`tools/opencode-compat.ps1`, `opencode-compat.yml`).
+
 ## 0.1.24 (2026-12-15)
 
 - **Custom handover size per tab.** Each Claude tab can override Settings › Handovers › "Hand over at" from the tab menu, the palette or a right-click on Chat's Context chip. The override follows the tab across handovers and restarts.

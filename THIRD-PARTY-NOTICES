@@ -51,13 +51,13 @@ cfg-if 1.0.5 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.i
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 17
 
-claude-switch 0.1.24 [MIT] (Claude Switch workspace)
+claude-switch 0.1.25 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 18
 
-claude-switch-core 0.1.24 [MIT] (Claude Switch workspace)
+claude-switch-core 0.1.25 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 18
 
-claude-switch-stream 0.1.24 [MIT] (Claude Switch workspace)
+claude-switch-stream 0.1.25 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 18
 
 crc32fast 1.5.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
@@ -308,7 +308,7 @@ once_cell 1.21.4 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crat
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 3
 
-opencode-cli 0.1.24 [MIT] (Claude Switch workspace)
+opencode-cli 0.1.25 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 18
 
 parking_lot 0.12.5 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
@@ -544,31 +544,40 @@ unicode-normalization 0.1.26 [(MIT OR Apache-2.0) AND Unicode-3.0] (registry+htt
   LICENSE-MIT -> text 57
   LICENSE-UNICODE -> text 121
 
+unicode-script 0.5.9 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
+  LICENSE-APACHE -> text 122
+  LICENSE-MIT -> text 123
+
+unicode-security 0.1.3 [MIT/Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
+  COPYRIGHT -> text 120
+  LICENSE-APACHE -> text 7
+  LICENSE-MIT -> text 57
+
 unicode-segmentation 1.13.3 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   COPYRIGHT -> text 120
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 57
 
 untrusted 0.9.0 [ISC] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE.txt -> text 122
+  LICENSE.txt -> text 124
 
 ureq 3.6.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 95
-  LICENSE-MIT -> text 123
+  LICENSE-MIT -> text 125
 
 ureq-proto 0.7.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE.txt -> text 46
-  LICENSE-MIT.txt -> text 124
+  LICENSE-MIT.txt -> text 126
 
 utf_types 1.0.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  COPYRIGHT -> text 125
-  LICENSE-APACHE -> text 46
-  LICENSE-MIT -> text 126
-
-utf8_iter 1.1.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   COPYRIGHT -> text 127
   LICENSE-APACHE -> text 46
-  LICENSE-MIT -> text 126
+  LICENSE-MIT -> text 128
+
+utf8_iter 1.1.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
+  COPYRIGHT -> text 129
+  LICENSE-APACHE -> text 46
+  LICENSE-MIT -> text 128
 
 utf8-zero 0.8.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 53
@@ -585,7 +594,7 @@ web_atoms 0.3.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crate
 
 weezl 0.1.12 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 128
+  LICENSE-MIT -> text 130
 
 winapi-util 0.1.11 [Unlicense OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   COPYING -> text 4
@@ -593,88 +602,88 @@ winapi-util 0.1.11 [Unlicense OR MIT] (registry+https://github.com/rust-lang/cra
   UNLICENSE -> text 6
 
 windows 0.62.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows_x86_64_msvc 0.52.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-collections 0.3.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-core 0.62.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-future 0.3.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-link 0.101.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-link 0.2.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-numerics 0.3.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-result 0.4.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-strings 0.5.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-sys 0.101.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-sys 0.52.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-sys 0.59.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-sys 0.61.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-targets 0.52.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 windows-threading 0.2.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 129
-  license-mit -> text 130
+  license-apache-2.0 -> text 131
+  license-mit -> text 132
 
 winit 0.30.13 [Apache-2.0] (git+https://github.com/Kaan88/winit?rev=89ace86e65387b44cec55730e5691e894b451722#89ace86e65387b44cec55730e5691e894b451722)
   Repository LICENSE -> text 27
 
 winnow 1.0.5 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-MIT -> text 131
+  LICENSE-MIT -> text 133
 
 writeable 0.6.4 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE -> text 51
 
 xxhash-rust 0.8.21 [BSL-1.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 132
+  LICENSE -> text 134
 
 yaml-rust 0.4.5 [MIT/Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 133
+  LICENSE-MIT -> text 135
 
 yazi 0.2.2 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 134
+  LICENSE-MIT -> text 136
 
 yoke 0.8.4 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE -> text 51
@@ -688,7 +697,7 @@ zerofrom 0.1.8 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-in
 
 zeroize 1.9.2 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 46
-  LICENSE-MIT -> text 135
+  LICENSE-MIT -> text 137
 
 zerotrie 0.2.5 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE -> text 51
@@ -701,13 +710,13 @@ zmij 1.0.23 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
 
 zune-core 0.5.3 [MIT OR Apache-2.0 OR Zlib] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 95
-  LICENSE-MIT -> text 136
-  LICENSE-ZLIB -> text 137
+  LICENSE-MIT -> text 138
+  LICENSE-ZLIB -> text 139
 
 zune-jpeg 0.5.15 [MIT OR Apache-2.0 OR Zlib] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 95
-  LICENSE-MIT -> text 136
-  LICENSE-ZLIB -> text 137
+  LICENSE-MIT -> text 138
+  LICENSE-ZLIB -> text 139
 
 Bundled assets
 ==============
@@ -716,13 +725,13 @@ fonts, not bundled font files. The viewer icon and fixtures are not part of thes
 in Claude Switch. The toolkit highlighter loads the embedded Syntect syntax/theme packs.
 
 Sublime Text Packages default syntax definitions [LicenseRef-Sublime-Text-Packages]
-  https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE -> text 138
+  https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE -> text 140
 
 Sublime Text Packages Rust, C# and YAML syntax notices [MIT]
-  https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122 -> text 139
+  https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122 -> text 141
 
 Syntect default themes (InspiredGitHub, Solarized and Spacegray/Base16) [MIT]
-  Upstream theme notices (sources listed in the text) -> text 140
+  Upstream theme notices (sources listed in the text) -> text 142
 
 Licence and notice texts
 ========================
@@ -7448,6 +7457,238 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ----- text 122 -----
+                              Apache License
+                        Version 2.0, January 2004
+                     http://www.apache.org/licenses/
+
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+1. Definitions.
+
+   "License" shall mean the terms and conditions for use, reproduction,
+   and distribution as defined by Sections 1 through 9 of this document.
+
+   "Licensor" shall mean the copyright owner or entity authorized by
+   the copyright owner that is granting the License.
+
+   "Legal Entity" shall mean the union of the acting entity and all
+   other entities that control, are controlled by, or are under common
+   control with that entity. For the purposes of this definition,
+   "control" means (i) the power, direct or indirect, to cause the
+   direction or management of such entity, whether by contract or
+   otherwise, or (ii) ownership of fifty percent (50%) or more of the
+   outstanding shares, or (iii) beneficial ownership of such entity.
+
+   "You" (or "Your") shall mean an individual or Legal Entity
+   exercising permissions granted by this License.
+
+   "Source" form shall mean the preferred form for making modifications,
+   including but not limited to software source code, documentation
+   source, and configuration files.
+
+   "Object" form shall mean any form resulting from mechanical
+   transformation or translation of a Source form, including but
+   not limited to compiled object code, generated documentation,
+   and conversions to other media types.
+
+   "Work" shall mean the work of authorship, whether in Source or
+   Object form, made available under the License, as indicated by a
+   copyright notice that is included in or attached to the work
+   (an example is provided in the Appendix below).
+
+   "Derivative Works" shall mean any work, whether in Source or Object
+   form, that is based on (or derived from) the Work and for which the
+   editorial revisions, annotations, elaborations, or other modifications
+   represent, as a whole, an original work of authorship. For the purposes
+   of this License, Derivative Works shall not include works that remain
+   separable from, or merely link (or bind by name) to the interfaces of,
+   the Work and Derivative Works thereof.
+
+   "Contribution" shall mean any work of authorship, including
+   the original version of the Work and any modifications or additions
+   to that Work or Derivative Works thereof, that is intentionally
+   submitted to Licensor for inclusion in the Work by the copyright owner
+   or by an individual or Legal Entity authorized to submit on behalf of
+   the copyright owner. For the purposes of this definition, "submitted"
+   means any form of electronic, verbal, or written communication sent
+   to the Licensor or its representatives, including but not limited to
+   communication on electronic mailing lists, source code control systems,
+   and issue tracking systems that are managed by, or on behalf of, the
+   Licensor for the purpose of discussing and improving the Work, but
+   excluding communication that is conspicuously marked or otherwise
+   designated in writing by the copyright owner as "Not a Contribution."
+
+   "Contributor" shall mean Licensor and any individual or Legal Entity
+   on behalf of whom a Contribution has been received by Licensor and
+   subsequently incorporated within the Work.
+
+2. Grant of Copyright License. Subject to the terms and conditions of
+   this License, each Contributor hereby grants to You a perpetual,
+   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+   copyright license to reproduce, prepare Derivative Works of,
+   publicly display, publicly perform, sublicense, and distribute the
+   Work and such Derivative Works in Source or Object form.
+
+3. Grant of Patent License. Subject to the terms and conditions of
+   this License, each Contributor hereby grants to You a perpetual,
+   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+   (except as stated in this section) patent license to make, have made,
+   use, offer to sell, sell, import, and otherwise transfer the Work,
+   where such license applies only to those patent claims licensable
+   by such Contributor that are necessarily infringed by their
+   Contribution(s) alone or by combination of their Contribution(s)
+   with the Work to which such Contribution(s) was submitted. If You
+   institute patent litigation against any entity (including a
+   cross-claim or counterclaim in a lawsuit) alleging that the Work
+   or a Contribution incorporated within the Work constitutes direct
+   or contributory patent infringement, then any patent licenses
+   granted to You under this License for that Work shall terminate
+   as of the date such litigation is filed.
+
+4. Redistribution. You may reproduce and distribute copies of the
+   Work or Derivative Works thereof in any medium, with or without
+   modifications, and in Source or Object form, provided that You
+   meet the following conditions:
+
+   (a) You must give any other recipients of the Work or
+       Derivative Works a copy of this License; and
+
+   (b) You must cause any modified files to carry prominent notices
+       stating that You changed the files; and
+
+   (c) You must retain, in the Source form of any Derivative Works
+       that You distribute, all copyright, patent, trademark, and
+       attribution notices from the Source form of the Work,
+       excluding those notices that do not pertain to any part of
+       the Derivative Works; and
+
+   (d) If the Work includes a "NOTICE" text file as part of its
+       distribution, then any Derivative Works that You distribute must
+       include a readable copy of the attribution notices contained
+       within such NOTICE file, excluding those notices that do not
+       pertain to any part of the Derivative Works, in at least one
+       of the following places: within a NOTICE text file distributed
+       as part of the Derivative Works; within the Source form or
+       documentation, if provided along with the Derivative Works; or,
+       within a display generated by the Derivative Works, if and
+       wherever such third-party notices normally appear. The contents
+       of the NOTICE file are for informational purposes only and
+       do not modify the License. You may add Your own attribution
+       notices within Derivative Works that You distribute, alongside
+       or as an addendum to the NOTICE text from the Work, provided
+       that such additional attribution notices cannot be construed
+       as modifying the License.
+
+   You may add Your own copyright statement to Your modifications and
+   may provide additional or different license terms and conditions
+   for use, reproduction, or distribution of Your modifications, or
+   for any such Derivative Works as a whole, provided Your use,
+   reproduction, and distribution of the Work otherwise complies with
+   the conditions stated in this License.
+
+5. Submission of Contributions. Unless You explicitly state otherwise,
+   any Contribution intentionally submitted for inclusion in the Work
+   by You to the Licensor shall be under the terms and conditions of
+   this License, without any additional terms or conditions.
+   Notwithstanding the above, nothing herein shall supersede or modify
+   the terms of any separate license agreement you may have executed
+   with Licensor regarding such Contributions.
+
+6. Trademarks. This License does not grant permission to use the trade
+   names, trademarks, service marks, or product names of the Licensor,
+   except as required for reasonable and customary use in describing the
+   origin of the Work and reproducing the content of the NOTICE file.
+
+7. Disclaimer of Warranty. Unless required by applicable law or
+   agreed to in writing, Licensor provides the Work (and each
+   Contributor provides its Contributions) on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+   implied, including, without limitation, any warranties or conditions
+   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+   PARTICULAR PURPOSE. You are solely responsible for determining the
+   appropriateness of using or redistributing the Work and assume any
+   risks associated with Your exercise of permissions under this License.
+
+8. Limitation of Liability. In no event and under no legal theory,
+   whether in tort (including negligence), contract, or otherwise,
+   unless required by applicable law (such as deliberate and grossly
+   negligent acts) or agreed to in writing, shall any Contributor be
+   liable to You for damages, including any direct, indirect, special,
+   incidental, or consequential damages of any character arising as a
+   result of this License or out of the use or inability to use the
+   Work (including but not limited to damages for loss of goodwill,
+   work stoppage, computer failure or malfunction, or any and all
+   other commercial damages or losses), even if such Contributor
+   has been advised of the possibility of such damages.
+
+9. Accepting Warranty or Additional Liability. While redistributing
+   the Work or Derivative Works thereof, You may choose to offer,
+   and charge a fee for, acceptance of support, warranty, indemnity,
+   or other liability obligations and/or rights consistent with this
+   License. However, in accepting such obligations, You may act only
+   on Your own behalf and on Your sole responsibility, not on behalf
+   of any other Contributor, and only if You agree to indemnify,
+   defend, and hold each Contributor harmless for any liability
+   incurred by, or claims asserted against, such Contributor by reason
+   of your accepting any such warranty or additional liability.
+
+END OF TERMS AND CONDITIONS
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright 2021 The Unicode-rs Developers
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+----- text 123 -----
+MIT License
+
+Copyright (c) 2019 Manish Goregaokar
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+----- text 124 -----
 // Copyright 2015-2016 Brian Smith.
 //
 // Permission to use, copy, modify, and/or distribute this software for any
@@ -7462,7 +7703,7 @@ authorization of the copyright holder.
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
------ text 123 -----
+----- text 125 -----
 MIT License
 
 Copyright (c) 2019 Martin Algesten
@@ -7485,7 +7726,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 124 -----
+----- text 126 -----
 Copyright 2022 Martin Algesten
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
@@ -7494,7 +7735,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
------ text 125 -----
+----- text 127 -----
 Copyright Mozilla Foundation
 
 Licensed under the Apache License (Version 2.0), or the MIT license,
@@ -7516,7 +7757,7 @@ limitations under the Licenses.
 Test code is dedicated to the Public Domain when so designated (see
 the individual files for PD/CC0-dedicated sections).
 
------ text 126 -----
+----- text 128 -----
 Copyright Mozilla Foundation
 
 Permission is hereby granted, free of charge, to any
@@ -7543,7 +7784,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 127 -----
+----- text 129 -----
 Copyright Mozilla Foundation
 
 Licensed under the Apache License (Version 2.0), or the MIT license,
@@ -7587,7 +7828,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
------ text 128 -----
+----- text 130 -----
 The MIT License (MIT)
 
 Copyright (c) HeroicKatora 2020
@@ -7610,7 +7851,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 129 -----
+----- text 131 -----
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -7813,7 +8054,7 @@ SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
------ text 130 -----
+----- text 132 -----
     MIT License
 
     Copyright (c) Microsoft Corporation.
@@ -7836,7 +8077,7 @@ SOFTWARE.
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
------ text 131 -----
+----- text 133 -----
 Permission is hereby granted, free of charge, to any person obtaining
 a copy of this software and associated documentation files (the
 "Software"), to deal in the Software without restriction, including
@@ -7856,7 +8097,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
------ text 132 -----
+----- text 134 -----
 Boost Software License - Version 1.0 - August 17th, 2003
 
 Permission is hereby granted, free of charge, to any person or organization
@@ -7881,7 +8122,7 @@ FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 133 -----
+----- text 135 -----
 The MIT License (MIT)
 
 Copyright (c) 2015 Chen Yuheng
@@ -7904,7 +8145,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 134 -----
+----- text 136 -----
 Copyright (c) 2020 Chad Brokaw
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -7925,7 +8166,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
------ text 135 -----
+----- text 137 -----
 Copyright (c) 2018-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -7952,7 +8193,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 136 -----
+----- text 138 -----
 MIT License
 
 Copyright (c) zune-image developers
@@ -7975,7 +8216,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 137 -----
+----- text 139 -----
 zlib License
 
 (C) zune-image developers
@@ -7996,7 +8237,7 @@ freely, subject to the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 
------ text 138 -----
+----- text 140 -----
 If not otherwise specified (see below), files in this repository fall under the following license:
 
     Permission to copy, use, modify, sell and distribute this
@@ -8006,7 +8247,7 @@ If not otherwise specified (see below), files in this repository fall under the 
 
 An exception is made for files in readable text which contain their own license information, or files where an accompanying file exists (in the same directory) with a “-license” suffix added to the base-name name of the original file, and an extension of txt, html, or similar. For example “tidy” is accompanied by “tidy-license.txt”.
 
------ text 139 -----
+----- text 141 -----
 Rust/LICENSE.txt:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -8058,7 +8299,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 
------ text 140 -----
+----- text 142 -----
 InspiredGitHub:
 https://github.com/sethlopezme/InspiredGitHub.tmtheme/blob/18ddb271179e118cfc2dd83abf88b915b7328a25/LICENSE
 Copyright (c) 2015 Seth Lopez
