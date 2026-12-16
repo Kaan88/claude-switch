@@ -13,6 +13,10 @@ pub mod hub;
 pub mod link;
 #[cfg(test)]
 mod live_tests;
+pub mod magic_context;
+pub mod panels;
+#[cfg(test)]
+mod panels_tests;
 pub mod session;
 pub mod types;
 

@@ -26,6 +26,8 @@ use crate::opencode_chat::link::{
     CancelHandle, HttpClient, LinkConfig, ProbeOutcome, Registration, RegistrationError, SseError, SseStream,
     probe_server, service,
 };
+use crate::opencode_chat::magic_context;
+use crate::opencode_chat::panels::{MagicContextReply, MagicContextRequest};
 use crate::opencode_chat::types::{
     Attach, Command, Effect, Input, LinkState, Machine, Port, Request, RequestError, Update,
 };
@@ -55,6 +57,7 @@ pub struct HubConfig {
     pub max_sse_queue: usize,
     pub max_pending_normal: usize,
     pub max_pending_urgent: usize,
+    pub magic_context: magic_context::Storage,
 }
 
 impl Default for HubConfig {
@@ -72,6 +75,7 @@ impl Default for HubConfig {
             max_sse_queue: 256,
             max_pending_normal: 64,
             max_pending_urgent: 32,
+            magic_context: magic_context::Storage::System,
         }
     }
 }
@@ -257,6 +261,12 @@ struct CallDone {
     is_ordered_mutation: bool,
 }
 
+struct MagicDone {
+    chat_id: ChatId,
+    ticket: u64,
+    reply: MagicContextReply,
+}
+
 enum ConnSignal {
     NoServer { attempt_id: u64 },
     InvalidRegistration { attempt_id: u64, why: String },
@@ -283,6 +293,7 @@ struct CoordInbox {
     drained: Vec<ChatId>,
     commands: VecDeque<(ChatId, Command)>,
     replies: VecDeque<CallDone>,
+    magic_replies: VecDeque<MagicDone>,
     conn_signals: VecDeque<ConnSignal>,
     sse_events: VecDeque<(u64, Value)>,
     start_signals: VecDeque<StartSignal>,
@@ -297,6 +308,7 @@ impl CoordInbox {
             || !self.drained.is_empty()
             || !self.commands.is_empty()
             || !self.replies.is_empty()
+            || !self.magic_replies.is_empty()
             || !self.conn_signals.is_empty()
             || !self.sse_events.is_empty()
             || !self.start_signals.is_empty()
@@ -433,7 +445,18 @@ impl Coordinator {
 
     fn run(mut self) {
         loop {
-            let (shutdown, attaches, detaches, drained, commands, replies, conn_signals, sse_events, start_signals) = {
+            let (
+                shutdown,
+                attaches,
+                detaches,
+                drained,
+                commands,
+                replies,
+                magic_replies,
+                conn_signals,
+                sse_events,
+                start_signals,
+            ) = {
                 let (lock, cv) = &*self.inbox;
                 let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 while !guard.has_work() {
@@ -457,6 +480,7 @@ impl Coordinator {
                     std::mem::take(&mut guard.drained),
                     std::mem::take(&mut guard.commands),
                     std::mem::take(&mut guard.replies),
+                    std::mem::take(&mut guard.magic_replies),
                     std::mem::take(&mut guard.conn_signals),
                     std::mem::take(&mut guard.sse_events),
                     std::mem::take(&mut guard.start_signals),
@@ -487,6 +511,14 @@ impl Coordinator {
             }
             for reply in replies {
                 self.handle_reply(reply, now);
+            }
+            for done in magic_replies {
+                self.deliver_input(
+                    done.chat_id,
+                    Input::MagicContextReply { ticket: done.ticket, reply: done.reply },
+                    now,
+                );
+                self.drain_local_inputs(now);
             }
             for (chat_id, cmd) in commands {
                 self.deliver_input(chat_id, Input::Command(cmd), now);
@@ -984,6 +1016,9 @@ impl Coordinator {
                 Effect::Call { ticket, request } => {
                     self.dispatch_call(chat_id, ticket, request);
                 }
+                Effect::MagicContext { ticket, request } => {
+                    self.dispatch_magic_context(chat_id, ticket, request);
+                }
             }
         }
     }
@@ -1062,6 +1097,41 @@ impl Coordinator {
                     self.local_inputs.push_back((chat_id, Input::Resync));
                 }
             }
+        }
+    }
+
+    fn dispatch_magic_context(&mut self, chat_id: ChatId, ticket: u64, request: MagicContextRequest) {
+        let storage = self.config.magic_context.clone();
+        let is_detail = matches!(request, MagicContextRequest::StatusDetail { .. });
+        if matches!(storage, magic_context::Storage::Disabled) {
+            let reply = if is_detail {
+                MagicContextReply::StatusDetail(magic_context::DetailOutcome::NotPresent)
+            } else {
+                MagicContextReply::Sidebar(magic_context::SidebarOutcome::NotPresent)
+            };
+            self.local_inputs.push_back((chat_id, Input::MagicContextReply { ticket, reply }));
+            return;
+        }
+        let cancel = self.active_conn.as_ref().map(|c| c.request_cancel.clone()).unwrap_or_default();
+        let inbox = Arc::clone(&self.inbox);
+        let submitted = self.normal_pool.try_submit(move || {
+            let reply = match request {
+                MagicContextRequest::Sidebar { folder, session } => {
+                    MagicContextReply::Sidebar(magic_context::fetch_sidebar(&storage, &folder, &session, &cancel))
+                }
+                MagicContextRequest::StatusDetail { folder, session, model_key } => MagicContextReply::StatusDetail(
+                    magic_context::fetch_status_detail(&storage, &folder, &session, model_key.as_deref(), &cancel),
+                ),
+            };
+            notify_inbox(&inbox, |g| g.magic_replies.push_back(MagicDone { chat_id, ticket, reply }));
+        });
+        if !submitted {
+            let reply = if is_detail {
+                MagicContextReply::StatusDetail(magic_context::DetailOutcome::NotPresent)
+            } else {
+                MagicContextReply::Sidebar(magic_context::SidebarOutcome::NotPresent)
+            };
+            self.local_inputs.push_back((chat_id, Input::MagicContextReply { ticket, reply }));
         }
     }
 

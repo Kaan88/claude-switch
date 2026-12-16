@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
 use serde_json::Value;
 
+use super::asks::parse_model_ref;
 use super::tools::{
     ToolPart, WireToolStatus, extract_content_text, extract_error_text, truncate_bytes, truncate_output,
 };
-use crate::opencode_chat::types::Update;
+use crate::opencode_chat::panels::{TokenBreakdown, parse_cost_nanos, parse_token_breakdown};
+use crate::opencode_chat::types::{ModelRef, Update};
 
 /// Initial offset leaves ~1 billion messages of stride-1024 room in front for `Earlier` pages.
 const INITIAL_OFFSET_BASE: u64 = 1u64 << 40;
@@ -27,14 +29,14 @@ const PART_TRUNCATED_SUFFIX: &str = "\n… (message truncated)";
 const PARTS_TRUNCATED_NOTICE: &str = "Earlier parts of this response were trimmed to stay within the memory limit.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum PartKey {
+pub(crate) enum PartKey {
     Reasoning(usize),
     Text(usize),
     Tool(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct TextStreamPart {
+pub(crate) struct TextStreamPart {
     pub text: String,
     /// Generation in which `.started` was observed; deltas append ONLY when this equals the
     /// current generation and `!gapped && !ended`.
@@ -106,33 +108,36 @@ impl TextStreamPart {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum AssistantPartKind {
+pub(crate) enum AssistantPartKind {
     Reasoning(TextStreamPart),
     Text(TextStreamPart),
     Tool(Box<ToolPart>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct AssistantPart {
+pub(crate) struct AssistantPart {
     pub key: PartKey,
     pub slot: usize,
     pub kind: AssistantPartKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct StepError {
+pub(crate) struct StepError {
     pub aborted: bool,
     pub message: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct AssistantMessage {
+pub(crate) struct AssistantMessage {
     pub parts: Vec<AssistantPart>,
     pub next_slot: usize,
     pub finished: bool,
     pub error: Option<StepError>,
     /// True when parts were trimmed from this message to stay within per-message part or memory limits.
     pub parts_truncated: bool,
+    pub model: Option<ModelRef>,
+    pub tokens: Option<TokenBreakdown>,
+    pub cost_nanos: Option<u64>,
 }
 
 impl AssistantMessage {
@@ -214,7 +219,7 @@ impl AssistantPart {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum MessageBody {
+pub(crate) enum MessageBody {
     User {
         text: String,
     },
@@ -229,6 +234,7 @@ pub(super) enum MessageBody {
     },
     Compaction {
         text: String,
+        completed: bool,
     },
     /// Non-displayed control record (`agent-switched`, `model-switched`, `system` instructions),
     /// retained by ID so pagination and snapshot overlaps keep exact server order.
@@ -236,7 +242,7 @@ pub(super) enum MessageBody {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct StoredMessage {
+pub(crate) struct StoredMessage {
     pub id: String,
     pub offset: u64,
     pub created_ms: Option<i64>,
@@ -251,9 +257,9 @@ impl StoredMessage {
         self.id.len()
             + 48
             + match &self.body {
-                MessageBody::User { text } | MessageBody::Synthetic { text, .. } | MessageBody::Compaction { text } => {
-                    text.len()
-                }
+                MessageBody::User { text }
+                | MessageBody::Synthetic { text, .. }
+                | MessageBody::Compaction { text, .. } => text.len(),
                 MessageBody::Assistant(a) => a.approx_bytes(),
                 MessageBody::Idle { outcome, error } => outcome.len() + error.as_ref().map_or(0, |e| e.message.len()),
                 MessageBody::Control => 0,
@@ -264,7 +270,7 @@ impl StoredMessage {
 /// Conversation reducer holding server-ordered messages and emitting minimal incremental
 /// `Update::Items` diffs.
 #[derive(Default)]
-pub(super) struct Conversation {
+pub(crate) struct Conversation {
     /// Strictly chronological (server order).
     messages: Vec<StoredMessage>,
     /// Wire message ID -> index in `messages`.
@@ -291,6 +297,10 @@ pub(super) struct Conversation {
 }
 
 impl Conversation {
+    pub(crate) fn messages(&self) -> &[StoredMessage] {
+        &self.messages
+    }
+
     pub(super) fn mutation_seq(&self) -> u64 {
         self.mutation_seq
     }
@@ -408,7 +418,7 @@ impl Conversation {
             id,
             offset,
             created_ms,
-            body: MessageBody::Compaction { text },
+            body: MessageBody::Compaction { text, completed: true },
             mutated_at: seq,
         });
     }
@@ -438,7 +448,7 @@ impl Conversation {
 
     // ---- Live SSE step / part events -----------------------------------------------------------
 
-    pub(super) fn on_step_started(&mut self, assistant_id: &str, created_ms: Option<i64>) {
+    pub(super) fn on_step_started(&mut self, assistant_id: &str, model: Option<ModelRef>, created_ms: Option<i64>) {
         let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(assistant_id) {
             let msg = &mut self.messages[idx];
@@ -450,6 +460,9 @@ impl Conversation {
                 // A retried step may reuse its assistantMessageID.
                 a.finished = false;
                 a.error = None;
+                if model.is_some() {
+                    a.model = model;
+                }
                 self.dirty = true;
             }
             return;
@@ -459,12 +472,17 @@ impl Conversation {
             id: assistant_id.to_owned(),
             offset,
             created_ms,
-            body: MessageBody::Assistant(AssistantMessage::default()),
+            body: MessageBody::Assistant(AssistantMessage { model, ..AssistantMessage::default() }),
             mutated_at: seq,
         });
     }
 
-    pub(super) fn on_step_ended(&mut self, assistant_id: &str) {
+    pub(super) fn on_step_ended(
+        &mut self,
+        assistant_id: &str,
+        tokens: Option<TokenBreakdown>,
+        cost_nanos: Option<u64>,
+    ) {
         if self.index.contains_key(assistant_id) {
             let seq = self.bump_seq();
             let idx = self.index[assistant_id];
@@ -472,6 +490,12 @@ impl Conversation {
         }
         if let Some(a) = self.assistant_mut(assistant_id) {
             a.finished = true;
+            if tokens.is_some() {
+                a.tokens = tokens;
+            }
+            if cost_nanos.is_some() {
+                a.cost_nanos = cost_nanos;
+            }
             for part in &mut a.parts {
                 match &mut part.kind {
                     AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => {
@@ -1024,7 +1048,7 @@ impl Conversation {
                         Item { timestamp: ts, kind: ItemKind::Notice { kind: *kind, text: text.clone() } },
                     );
                 }
-                MessageBody::Compaction { text } => {
+                MessageBody::Compaction { text, .. } => {
                     prev_assistant_had_error = false;
                     out.insert(
                         ItemId { offset: msg.offset, block: 0 },
@@ -1296,11 +1320,29 @@ fn assign_between_anchors(anchors: &[Option<u64>], min_bound: Option<u64>) -> Op
 // ---- Wire message parsing & merging ------------------------------------------------------------
 
 enum ParsedWireBody {
-    User { text: String },
-    Synthetic { kind: NoticeKind, text: String },
-    Assistant { parts: Vec<(PartKey, ParsedWirePart)>, finished: bool, error: Option<StepError> },
-    Idle { outcome: String, error: Option<StepError> },
-    Compaction { text: String },
+    User {
+        text: String,
+    },
+    Synthetic {
+        kind: NoticeKind,
+        text: String,
+    },
+    Assistant {
+        parts: Vec<(PartKey, ParsedWirePart)>,
+        finished: bool,
+        error: Option<StepError>,
+        model: Option<ModelRef>,
+        tokens: Option<TokenBreakdown>,
+        cost_nanos: Option<u64>,
+    },
+    Idle {
+        outcome: String,
+        error: Option<StepError>,
+    },
+    Compaction {
+        text: String,
+        completed: bool,
+    },
     Control,
 }
 
@@ -1338,6 +1380,9 @@ fn parse_wire_message(value: &Value) -> Option<ParsedWireMessage> {
             let finished = obj.get("finish").is_some_and(|v| !v.is_null())
                 || obj.get("time").and_then(|t| t.get("completed")).is_some_and(|v| !v.is_null());
             let error = obj.get("error").filter(|v| !v.is_null()).and_then(parse_step_error);
+            let model = obj.get("model").and_then(parse_model_ref);
+            let tokens = obj.get("tokens").and_then(parse_token_breakdown);
+            let cost_nanos = obj.get("cost").and_then(parse_cost_nanos);
             let mut parts = Vec::new();
             let mut reasoning_ord = 0usize;
             let mut text_ord = 0usize;
@@ -1370,7 +1415,7 @@ fn parse_wire_message(value: &Value) -> Option<ParsedWireMessage> {
                     }
                 }
             }
-            ParsedWireBody::Assistant { parts, finished, error }
+            ParsedWireBody::Assistant { parts, finished, error, model, tokens, cost_nanos }
         }
         "idle" => {
             let outcome = obj.get("outcome").and_then(Value::as_str).unwrap_or("succeeded").to_owned();
@@ -1378,13 +1423,17 @@ fn parse_wire_message(value: &Value) -> Option<ParsedWireMessage> {
             ParsedWireBody::Idle { outcome, error }
         }
         "compaction" | "compact" | "summary" => {
-            let text = obj
-                .get("description")
+            let summary_or_text = obj
+                .get("summary")
+                .or_else(|| obj.get("description"))
                 .or_else(|| obj.get("text"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Conversation compacted.");
-            ParsedWireBody::Compaction { text: bound_part_text(text) }
+                .filter(|s| !s.trim().is_empty());
+            let completed = ty != "compaction"
+                || summary_or_text.is_some()
+                || obj.get("time").and_then(|t| t.get("completed")).is_some_and(|v| !v.is_null());
+            let text = summary_or_text.unwrap_or("Conversation compacted.");
+            ParsedWireBody::Compaction { text: bound_part_text(text), completed }
         }
         "system" => {
             let notice = obj.get("metadata").and_then(|m| m.get("notice")).and_then(Value::as_str);
@@ -1394,7 +1443,7 @@ fn parse_wire_message(value: &Value) -> Option<ParsedWireMessage> {
                     .or_else(|| obj.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or("Conversation compacted.");
-                ParsedWireBody::Compaction { text: bound_part_text(text) }
+                ParsedWireBody::Compaction { text: bound_part_text(text), completed: true }
             } else {
                 // Instructions updates and similar system notices stay out of the conversation
                 // so live SSE and snapshots project identically.
@@ -1431,8 +1480,8 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
         ParsedWireBody::Synthetic { kind, text } => {
             stored.body = MessageBody::Synthetic { kind, text };
         }
-        ParsedWireBody::Compaction { text } => {
-            stored.body = MessageBody::Compaction { text };
+        ParsedWireBody::Compaction { text, completed } => {
+            stored.body = MessageBody::Compaction { text, completed };
         }
         ParsedWireBody::Idle { outcome, error } => {
             stored.body = MessageBody::Idle { outcome, error };
@@ -1440,13 +1489,22 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
         ParsedWireBody::Control => {
             stored.body = MessageBody::Control;
         }
-        ParsedWireBody::Assistant { mut parts, finished, error } => {
+        ParsedWireBody::Assistant { mut parts, finished, error, model, tokens, cost_nanos } => {
             if !matches!(stored.body, MessageBody::Assistant(_)) {
                 stored.body = MessageBody::Assistant(AssistantMessage::default());
             }
             let MessageBody::Assistant(a) = &mut stored.body else { unreachable!() };
             a.finished = finished;
             a.error = error;
+            if model.is_some() {
+                a.model = model;
+            }
+            if tokens.is_some() {
+                a.tokens = tokens;
+            }
+            if cost_nanos.is_some() {
+                a.cost_nanos = cost_nanos;
+            }
             if parts.len() > MAX_PARTS_PER_MESSAGE {
                 let drop_count = parts.len() - MAX_PARTS_PER_MESSAGE;
                 parts.drain(0..drop_count);
