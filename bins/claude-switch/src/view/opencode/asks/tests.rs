@@ -1716,3 +1716,38 @@ fn answer_or_rejection_alone_warns_on_close_close_others_and_quit() {
         }
     }
 }
+
+#[test]
+fn update_restart_blocks_live_and_parked_form_work() {
+    for (answer, reason) in [("answer", ""), ("", "reason")] {
+        let mut app = quiet_chat_app();
+        let id = chat_with_answers(&mut app, answer, reason);
+        assert!(app.switch_restart_allowed().unwrap_err().contains("answers or rejection reasons"));
+        app.flip_opencode(id);
+        assert!(app.switch_restart_allowed().unwrap_err().contains("answers or rejection reasons"));
+        app.review_opencode_work(id);
+        assert!(
+            matches!(app.dialog,Some(crate::dialogs::Dialog::Confirm{ref text,..}) if text.contains(answer) && text.contains(reason))
+        );
+    }
+}
+
+#[test]
+fn close_main_pane_names_all_parked_work() {
+    use crate::dialogs::{Dialog, Pending};
+    let mut app = quiet_chat_app();
+    let id = chat_with_answers(&mut app, "unfinished", "because");
+    app.flip_opencode(id);
+    let tab = app.tabs.get_mut(id).unwrap();
+    let (attach, draft) = tab.parked_chat.as_mut().unwrap();
+    *draft = Some("taken back".into());
+    attach.unsent.push(crate::opencode_chat::types::Unsent::new("msg", "uncertain"));
+    tab.panes.split(crate::panes::Axis::Right, crate::term::Term::empty(app.grid)).unwrap();
+    tab.panes.focus = crate::panes::MAIN;
+    app.ask_close_pane(id);
+    assert!(
+        matches!(app.dialog,Some(Dialog::Confirm{then:Pending::CloseTab(t),ref text,..}) if t==id && text.contains("unsent draft") && text.contains("answers or rejection reasons") && text.contains("may not have reached"))
+    );
+    crate::dialogs::click(&mut app, std::time::Instant::now(), crate::dialogs::CANCEL, 0.0);
+    assert!(app.tabs.get(id).unwrap().panes.is_split());
+}

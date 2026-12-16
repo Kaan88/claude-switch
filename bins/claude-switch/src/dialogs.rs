@@ -44,6 +44,8 @@ pub(crate) const KEEP_SEPARATE: u32 = 8;
 pub(crate) const OPEN_AS_FALLBACK: u32 = 10;
 /// "Open as…" when a session's owner matches no current account ([`Pending::UnknownOwner`]).
 pub(crate) const OPEN_AS_OTHER: u32 = 11;
+pub(crate) const NEW_CHAT_DRAFT: u32 = 12;
+pub(crate) const CLOSE_REVIEW_TAB: u32 = 13;
 pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
@@ -67,6 +69,7 @@ const ACT_SEPARATE: u32 = 8;
 /// What a confirmation leads to.
 #[derive(Clone, Debug)]
 pub enum Pending {
+    ReviewOpenCode(u64),
     Open {
         id: String,
         account: String,
@@ -535,7 +538,7 @@ pub fn draw_with(
     match &mut dialog {
         Dialog::Confirm { title, text, ok, then } => {
             let stop = matches!(then, Pending::SwitchTerminal { turn: Some(_), .. });
-            let width: f32 = if matches!(then, Pending::UnknownOwner { .. }) {
+            let width: f32 = if matches!(then, Pending::UnknownOwner { .. } | Pending::ReviewOpenCode(_)) {
                 580.0
             } else if stop {
                 520.0
@@ -642,6 +645,10 @@ pub fn draw_with(
 pub(crate) fn confirm_buttons<'a>(ok: &'a str, then: &'a Pending) -> Vec<(&'a str, bool, u32)> {
     let primary = then.ok_is_primary();
     let mut buttons = vec![(ok, primary, OK)];
+    if matches!(then, Pending::ReviewOpenCode(_)) {
+        buttons.push(("Copy to new chat", false, NEW_CHAT_DRAFT));
+        buttons.push(("Close tab…", false, CLOSE_REVIEW_TAB));
+    }
     if matches!(then, Pending::SwitchTerminal { turn: Some(_), .. }) {
         buttons.push(("Stop the turn and switch", false, STOP_AND_SWITCH));
     }
@@ -880,6 +887,15 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
     let Some(dialog) = st.dialog.take() else { return };
     match dialog {
         Dialog::Confirm { then, title, text, ok } => match (id, then) {
+            (OK, Pending::ReviewOpenCode(_)) => {
+                if mdshared_ui::platform::set_clipboard_text(&text) {
+                    st.toast("Copied unfinished work.".into(), now);
+                } else {
+                    st.toast("Could not copy. Your unfinished work is still available.".into(), now);
+                }
+            }
+            (NEW_CHAT_DRAFT, Pending::ReviewOpenCode(tab)) => st.copy_work_to_new_chat(tab, text),
+            (CLOSE_REVIEW_TAB, Pending::ReviewOpenCode(tab)) => st.ask_close_tab(tab),
             (OK, then @ Pending::Open { .. }) => st.run_folder_pending(now, then),
             (OK, Pending::OpenFallback { id, account, app, folder, owner, login }) => {
                 st.open_fallback(now, &id, &account, app, folder, (owner, login))

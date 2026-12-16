@@ -461,6 +461,12 @@ impl SwitchUpdate {
 /// (`goal::unrest_for_memory`, not strict: a draft is saved). Any other tab whose program runs
 /// (a shell, OpenCode, split panes) holds it as well: Switch cannot tell its prompt from work.
 fn tab_working(tab: &crate::tabs::Tab, now: std::time::Instant) -> Option<String> {
+    if tab.opencode_work().any() {
+        return Some(format!(
+            "Tab \"{}\" has unfinished OpenCode work. Review drafts, messages, answers or rejection reasons before restarting.",
+            tab.title()
+        ));
+    }
     if !tab.any_running() {
         return None;
     }

@@ -32,6 +32,7 @@ const OPEN_IN_TERMINAL: u32 = 100_022;
 const OPEN_IN_CHAT: u32 = 100_023;
 const RETRY_OPENCODE: u32 = 100_024;
 const FLIP_OPENCODE: u32 = 100_025;
+pub(crate) const REVIEW_OPENCODE: u32 = 100_026;
 
 #[derive(Clone, Copy)]
 pub struct Drag {
@@ -99,7 +100,7 @@ impl AppState {
         if tab.is_opencode_chat() {
             let folder = self.tab_folder(id).is_some();
             let has_session = tab.opencode_chat_session().is_some();
-            let items = vec![
+            let mut items = vec![
                 Item::new(FLIP_OPENCODE, tab.flip_label()),
                 Item::new(OPEN_IN_TERMINAL, "Open in terminal").enabled(has_session),
                 Item::new(OPEN_FOLDER, "Open working folder").enabled(folder),
@@ -107,6 +108,9 @@ impl AppState {
                 Item::new(CLOSE, "Close").hint("session stays running"),
                 Item::new(CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
             ];
+            if tab.can_review_work() {
+                items.insert(0, Item::new(REVIEW_OPENCODE, "Review unfinished work…"));
+            }
             self.menu = Some((MenuKind::Tab(id), Menu::new(items, 0.0, 0.0, false).around(anchor)));
             return;
         }
@@ -125,10 +129,15 @@ impl AppState {
             items.insert(0, Item::new(OPEN_IN_CHAT, label));
             items.insert(0, Item::new(FLIP_OPENCODE, tab.flip_label()));
         }
-        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Confirm)) {
+        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Chat)) {
+            items.insert(0, Item::new(RETRY_OPENCODE, "Retry opening chat"));
+        } else if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Confirm)) {
             items.insert(0, Item::new(RETRY_OPENCODE, "Reopen session in OpenCode"));
         } else if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Retry)) {
             items.insert(0, Item::new(RETRY_OPENCODE, "Retry session lookup"));
+        }
+        if tab.can_review_work() {
+            items.insert(0, Item::new(REVIEW_OPENCODE, "Review unfinished work…"));
         }
         // A goal is a Claude session's: a shell or OpenCode tab has no such entries.
         let mut goal = if tab.pane.is_some() { self.goal_tab_items(id, GOAL) } else { Vec::new() };
@@ -182,6 +191,7 @@ impl AppState {
                     });
                 self.dialog = Some(dialogs::name_dialog("Rename tab", title, NameFor::Tab(id)));
             }
+            REVIEW_OPENCODE => self.review_opencode_work(id),
             FLIP_OPENCODE => self.flip_opencode(id),
             RETRY_OPENCODE => self.retry_opencode_lookup(id),
             OPEN_IN_CHAT => self.open_terminal_in_chat(id),
@@ -220,43 +230,14 @@ impl AppState {
             }
             CLOSE_OTHERS => {
                 let running = self.tabs.list.iter().any(|tab| tab.id != id && tab.any_running());
-                let unsent: usize = self
-                    .tabs
-                    .list
-                    .iter()
-                    .filter(|tab| tab.id != id)
-                    .map(crate::tabs::Tab::opencode_chat_unsent_count)
-                    .sum();
-                let drafts: usize =
-                    self.tabs.list.iter().filter(|tab| tab.id != id && tab.opencode_chat_has_draft()).count();
-                let answers = self.tabs.list.iter().any(|tab| tab.id != id && tab.has_answer_drafts());
-                if running || unsent > 0 || drafts > 0 || answers {
+                let work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.id != id));
+                if running || work.any() {
                     let mut parts = Vec::new();
                     if running {
                         parts.push("Their running programs will end.".to_owned());
                     }
-                    match unsent {
-                        0 => {}
-                        1 => parts.push(
-                            "This message may not have reached OpenCode. Closing its tab discards it.".to_owned(),
-                        ),
-                        n => parts.push(format!(
-                            "These {n} messages may not have reached OpenCode. Closing their tabs discards them."
-                        )),
-                    }
-                    if answers {
-                        parts.push(
-                            "Closing these tabs discards unfinished OpenCode answers or rejection reasons.".into(),
-                        );
-                    }
-                    match drafts {
-                        0 => {}
-                        1 => parts.push(
-                            "An OpenCode chat tab holds an unsent draft. Closing its tab discards it.".to_owned(),
-                        ),
-                        n => parts.push(format!(
-                            "{n} OpenCode chat tabs hold unsent drafts. Closing their tabs discards them."
-                        )),
+                    if work.any() {
+                        parts.push(work.close_warning());
                     }
                     self.dialog = Some(Dialog::Confirm {
                         title: "Close the other tabs?".into(),

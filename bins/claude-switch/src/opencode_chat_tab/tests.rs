@@ -892,3 +892,104 @@ fn changing_session_during_attachment_keeps_previous_work() {
     assert_eq!(old.attach(), attach);
     assert_eq!(old.draft().as_deref(), Some("original draft"));
 }
+
+#[test]
+fn missing_session_work_can_be_reviewed_and_copied_without_attaching() {
+    let mut app = demo();
+    let folder = app.sessions[0].cwd.clone();
+    app.opencode_terminal_warned = true;
+    let id = app
+        .open_opencode_chat_tab(
+            Attach {
+                folder,
+                session: Some("ses_deleted".into()),
+                unsent: vec![Unsent::new("msg_old", "uncertain")],
+                ..Default::default()
+            },
+            Some("taken back".into()),
+        )
+        .unwrap();
+    app.flip_opencode(id);
+    app.flip_opencode(id);
+    // Only another session is still listed in this project.
+    let now = Instant::now();
+    app.apply_opencode_actions(
+        id,
+        now,
+        vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+            id: "ses_other".into(),
+            project: None,
+        }))],
+    );
+    let other = app.tabs.active.unwrap();
+    assert_ne!(other, id);
+    app.tab_menu_chosen(now, id, crate::tabcontrols::REVIEW_OPENCODE);
+    let Some(Dialog::Confirm { then: Pending::ReviewOpenCode(tab), text, .. }) = app.dialog.as_ref() else { panic!() };
+    assert_eq!(*tab, id);
+    assert!(text.contains("taken back") && text.contains("uncertain"));
+    let expected = text.clone();
+    dialogs::click(&mut app, now, dialogs::NEW_CHAT_DRAFT, 0.0);
+    let new = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(new.draft(), Some(expected));
+    assert!(new.attach().session.is_none() && new.attach().unsent.is_empty());
+    assert!(app.tabs.get(other).unwrap().opencode_chat.as_ref().unwrap().draft().is_none());
+    assert!(app.tabs.get(id).unwrap().opencode_work().parked);
+    app.review_opencode_work(id);
+    dialogs::click(&mut app, now, dialogs::CLOSE_REVIEW_TAB, 0.0);
+    assert!(matches!(app.dialog, Some(Dialog::Confirm{then:Pending::CloseTab(t),..}) if t==id));
+    dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+    assert!(app.tabs.get(id).unwrap().opencode_work().parked);
+}
+
+#[test]
+fn picker_focuses_first_send_owner_before_session_acknowledgement() {
+    let mut app = demo();
+    let folder = app.sessions[0].cwd.clone();
+    let owner = app
+        .open_opencode_chat_tab(
+            Attach {
+                folder: folder.clone(),
+                planned_session: Some("ses_planned".into()),
+                unsent: vec![Unsent::new("msg_first", "first")],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let id = app.open_opencode_tab(&folder, crate::opencode_tab::Start::Fresh).unwrap();
+    app.flip_opencode(id);
+    app.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+            id: "ses_planned".into(),
+            project: None,
+        }))],
+    );
+    assert_eq!(app.tabs.active, Some(owner));
+    assert_eq!(app.tabs.list.iter().filter(|t| t.owns_opencode_chat("ses_planned")).count(), 1);
+    assert_eq!(app.tabs.shown().unwrap().opencode_work().unsent, 1);
+    assert!(app.tabs.get(id).unwrap().flipping == Some(Transition::Picking));
+}
+
+#[test]
+fn update_restart_blocks_parked_drafts_and_unconfirmed_messages() {
+    for draft in [true, false] {
+        let mut app = demo();
+        let folder = app.sessions[0].cwd.clone();
+        let id = app
+            .open_opencode_chat_tab(
+                Attach {
+                    folder,
+                    unsent: if draft { vec![] } else { vec![Unsent::new("msg", "unsent")] },
+                    ..Default::default()
+                },
+                draft.then(|| "draft".into()),
+            )
+            .unwrap();
+        app.flip_opencode(id);
+        assert!(app.switch_restart_allowed().unwrap_err().contains("unfinished OpenCode work"));
+        app.close_tab_now(id);
+        assert!(app.switch_restart_allowed().is_ok());
+    }
+}

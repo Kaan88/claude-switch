@@ -86,6 +86,9 @@ impl AppState {
             term.feed(format!("Demo OpenCode tab ({what}); no program started\r\n").as_bytes());
             return Ok(term);
         }
+        if matches!(start, Start::Session(_)) && !self.opencode_terminal_warned {
+            return Err("Confirm the OpenCode server replacement warning before opening a session.".into());
+        }
         let l = launch(&program()?, folder, start);
         let spawn = || {
             let (l, ..) = self.tab_launch(&l, None, None, false)?;

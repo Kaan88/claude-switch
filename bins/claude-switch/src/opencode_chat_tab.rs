@@ -117,8 +117,8 @@ pub trait ChatPane {
         false
     }
 
-    fn has_answer_drafts(&self) -> bool {
-        false
+    fn answers(&self) -> Option<&crate::view::opencode::Asks> {
+        None
     }
 
     fn asks_mut(&mut self) -> Option<&mut crate::view::opencode::Asks> {
@@ -408,14 +408,30 @@ impl crate::tabs::Tab {
         }
     }
 
-    pub(crate) fn has_answer_drafts(&self) -> bool {
-        self.parked_answers.as_ref().is_some_and(|a| a.has_drafts())
-            || self.opencode_chat.as_ref().is_some_and(|p| p.has_answer_drafts())
+    pub(crate) fn can_review_work(&self) -> bool {
+        let work = self.opencode_work();
+        work.parked || (work.any() && self.opencode_chat.as_ref().is_some_and(|pane| !pane.attached()))
     }
 
-    pub(crate) fn has_parked_work(&self) -> bool {
-        self.parked_chat.as_ref().is_some_and(|(a, d)| d.is_some() || !a.unsent.is_empty())
-            || self.parked_answers.as_ref().is_some_and(|a| a.has_drafts())
+    fn review_text(&self) -> String {
+        let mut parts = Vec::new();
+        let work = self.parked_work().or_else(|| {
+            let pane = self.opencode_chat.as_ref()?;
+            Some((pane.attach(), pane.draft()))
+        });
+        if let Some((attach, draft)) = work {
+            if let Some(draft) = draft {
+                parts.push(draft);
+            }
+            for message in attach.unsent {
+                let status = if message.cancelling { "Take Back pending" } else { "Delivery unconfirmed" };
+                parts.push(format!("{status}\n{}", message.text));
+            }
+        }
+        if let Some(answers) = self.parked_answers.as_deref().or_else(|| self.opencode_chat.as_ref()?.answers()) {
+            parts.extend(answers.review_drafts());
+        }
+        parts.join("\n\n")
     }
 
     fn park_answers(&mut self) {
@@ -428,9 +444,57 @@ impl crate::tabs::Tab {
 }
 
 impl AppState {
+    pub(crate) fn review_opencode_work(&mut self, id: u64) {
+        let Some(tab) = self.tabs.get(id).filter(|tab| tab.can_review_work()) else { return };
+        self.confirm_scroll = 0.0;
+        self.dialog = Some(Dialog::Confirm {
+            title: "Unfinished OpenCode work".into(),
+            text: tab.review_text(),
+            ok: "Copy".into(),
+            then: Pending::ReviewOpenCode(id),
+        });
+    }
+
+    pub(crate) fn copy_work_to_new_chat(&mut self, id: u64, text: String) {
+        let Some(folder) = self.tabs.get(id).and_then(|tab| tab.opencode.clone()) else { return };
+        // A new draft only. Never transfer message IDs, replies or send intent.
+        if let Err(e) = self.open_opencode_chat_tab(Attach { folder, ..Default::default() }, Some(text)) {
+            self.error("Could not open a new chat. Your original work is still available", e);
+        }
+    }
+
     pub(crate) fn flip_opencode(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
         let Some(folder) = tab.opencode.clone() else { return };
+        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Chat)) {
+            if !self.source.is_demo() && !folder.is_dir() {
+                self.review_opencode_work(id);
+                return;
+            }
+            if tab.pending_opencode.is_none() {
+                // Native chat restored while its directory was unavailable.
+                let Some((attach, draft)) = tab.parked_work() else { return };
+                if let Some(sid) = attach.session.as_ref().or(attach.planned_session.as_ref())
+                    && let Some(owner) = self.tabs.list.iter().find(|t| t.owns_opencode_chat(sid))
+                {
+                    self.show_tab(owner.id);
+                    self.toast(
+                        "Session already open. Your saved work stays in the original tab.".into(),
+                        Instant::now(),
+                    );
+                    return;
+                }
+                let mut pane = self.new_chat_pane(attach, draft);
+                pane.focus(Instant::now(), self.window_focused && self.tabs.active == Some(id));
+                let tab = self.tabs.get_mut(id).unwrap();
+                tab.opencode_lookup = None;
+                tab.parked_chat = None;
+                tab.opencode_chat = Some(pane);
+                tab.term = Term::empty(self.grid);
+                self.autosave_soon(Instant::now());
+                return;
+            }
+        }
         if let Some(pane) = &tab.opencode_chat {
             if pane.switching_blocked() {
                 self.toast(
@@ -470,6 +534,9 @@ impl AppState {
         tab.focused_term_mut().stop_pointer();
         tab.opencode_chat = Some(pane);
         tab.flipping = Some(Transition::Picking);
+        if tab.opencode_work().parked {
+            self.toast("Session missing? Choose Review unfinished work from the tab menu.".into(), Instant::now());
+        }
     }
 
     fn new_chat_pane(&mut self, mut attach: Attach, draft: Option<String>) -> Box<dyn ChatPane> {
@@ -514,10 +581,11 @@ impl AppState {
             self.toast("Finish or clear the message before choosing a session.".into(), Instant::now());
             return;
         }
-        if attach.session.is_some()
-            && self.tabs.list.iter().any(|t| t.id != id && t.opencode_chat_session() == attach.session)
+        if let Some(sid) = &attach.session
+            && let Some(owner) = self.tabs.list.iter().find(|t| t.id != id && t.owns_opencode_chat(sid))
         {
-            self.toast("This session is already open in another chat tab.".into(), Instant::now());
+            self.show_tab(owner.id);
+            self.toast("This session is already open. Your original tab is unchanged.".into(), Instant::now());
             return;
         }
         let saved = tab.parked_work();
@@ -527,7 +595,7 @@ impl AppState {
                 attach.unsent = saved.unsent;
                 attach.planned_session = saved.planned_session;
                 draft = text;
-            } else if text.is_some() || !saved.unsent.is_empty() || tab.has_answer_drafts() {
+            } else if tab.opencode_work().any() {
                 match self.open_opencode_chat_tab(attach, None) {
                     Ok(_) => self.toast(
                         "Opened separately to keep your unfinished work in the original tab.".into(),
@@ -614,14 +682,9 @@ impl AppState {
         // A planned id can already have appeared in the server's list while the first
         // send is still being acknowledged. Treat it as the same tab, case sensitively.
         if let Some(sid) = attach.session.as_ref().or(attach.planned_session.as_ref())
-            && let Some(tab) = self.tabs.list.iter_mut().find(|t| {
-                t.opencode_chat.as_ref().is_some_and(|pane| {
-                    let a = pane.attach();
-                    a.session.as_ref().or(a.planned_session.as_ref()) == Some(sid)
-                })
-            })
+            && let Some(tab) = self.tabs.list.iter().find(|t| t.owns_opencode_chat(sid))
         {
-            let pane = tab.opencode_chat.as_mut().unwrap();
+            let pane = tab.opencode_chat.as_ref().unwrap();
             let old = pane.attach();
             let different_folder = !crate::opencode_chat::session::listing::same_folder(&old.folder, &attach.folder);
             let different_project = old.project.as_ref().zip(attach.project.as_ref()).is_some_and(|(a, b)| a != b);
@@ -993,7 +1056,7 @@ impl AppState {
             && tab.flipping == Some(Transition::Picking)
             && (out.checkpoint_send || tab.opencode_chat.as_ref().is_some_and(|p| p.draft().is_some()))
         {
-            if tab.has_parked_work() {
+            if tab.opencode_work().parked {
                 // Move the edited pane itself, including any staged send. Neither
                 // preserving it nor retaining the old work needs folder access.
                 let tab = self.tabs.get_mut(tab_id).unwrap();

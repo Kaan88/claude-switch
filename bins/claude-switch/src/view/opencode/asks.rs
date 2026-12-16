@@ -420,6 +420,39 @@ impl Asks {
             })
     }
 
+    /// Read-only recovery does not need the original server cards to be available.
+    pub(crate) fn review_drafts(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for form in self.drafts.values() {
+            for (field, schema) in form.fields.iter().zip(&form.schemas) {
+                let mut values = Vec::new();
+                match (field, &schema.kind) {
+                    (FieldDraft::One { selected: Some(i), .. }, FieldSchemaKind::One { options, .. }) => {
+                        if let Some(choice) = options.get(*i) {
+                            values.push(choice.label.as_str());
+                        }
+                    }
+                    (FieldDraft::Many { checked, .. }, FieldSchemaKind::Many { options, .. }) => {
+                        values.extend(options.iter().zip(checked).filter_map(|(c, on)| on.then_some(c.label.as_str())));
+                    }
+                    (FieldDraft::YesNo(Some(yes)), _) => values.push(if *yes { "Yes" } else { "No" }),
+                    _ => {}
+                }
+                if let Some(entry) = field.text_entry().filter(|entry| !entry.field.text().is_empty()) {
+                    values.push(entry.field.text());
+                }
+                if !values.is_empty() {
+                    notes.push(format!("{}\n{}", schema.title, values.join("\n")));
+                }
+            }
+        }
+        for entry in self.reject_fields.values().filter(|e| !e.field.text().is_empty()) {
+            notes.push(format!("Rejection reason\n{}", entry.field.text()));
+        }
+        notes.sort();
+        notes
+    }
+
     /// Carry only editable answers. Cards, authorization and pointer state must
     /// come from the newly verified session.
     pub(crate) fn inherit_drafts(&mut self, old: &mut Self) {

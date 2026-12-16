@@ -134,6 +134,50 @@ pub struct Tab {
     pub(crate) connectors_warned: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct OpenCodeWork {
+    pub unsent: usize,
+    pub drafts: usize,
+    pub answers: bool,
+    pub parked: bool,
+}
+
+impl OpenCodeWork {
+    pub fn any(&self) -> bool {
+        self.unsent > 0 || self.drafts > 0 || self.answers
+    }
+
+    pub fn total<'a>(tabs: impl Iterator<Item = &'a Tab>) -> Self {
+        tabs.fold(Self::default(), |mut total, tab| {
+            let work = tab.opencode_work();
+            total.unsent += work.unsent;
+            total.drafts += work.drafts;
+            total.answers |= work.answers;
+            total.parked |= work.parked;
+            total
+        })
+    }
+
+    pub fn close_warning(&self) -> String {
+        let mut parts = Vec::new();
+        match self.unsent {
+            0 => {}
+            1 => parts.push("This message may not have reached OpenCode. Closing its tab discards it.".to_string()),
+            n => parts
+                .push(format!("These {n} messages may not have reached OpenCode. Closing their tabs discards them.")),
+        }
+        if self.answers {
+            parts.push("Closing discards unfinished OpenCode answers or rejection reasons.".into());
+        }
+        match self.drafts {
+            0 => {}
+            1 => parts.push("An OpenCode tab holds an unsent draft. Closing its tab discards it.".into()),
+            n => parts.push(format!("{n} OpenCode tabs hold unsent drafts. Closing their tabs discards them.")),
+        }
+        parts.join(" ")
+    }
+}
+
 impl Tab {
     pub fn flip_label(&self) -> &'static str {
         if self.is_opencode_chat() { "Switch to terminal" } else { "Switch to chat" }
@@ -159,14 +203,26 @@ impl Tab {
         self.opencode_chat.as_ref()?.attach().session.filter(|s| crate::opencode_chat_tab::valid_id(s))
     }
 
-    pub fn opencode_chat_unsent_count(&self) -> usize {
-        self.opencode_chat.as_ref().map_or(0, |p| p.unsent_count())
-            + self.parked_chat.as_ref().map_or(0, |(a, _)| a.unsent.len())
+    pub(crate) fn owns_opencode_chat(&self, sid: &str) -> bool {
+        self.opencode_chat.as_ref().is_some_and(|pane| {
+            let attach = pane.attach();
+            attach.session.as_deref() == Some(sid) || attach.planned_session.as_deref() == Some(sid)
+        })
     }
 
-    pub fn opencode_chat_has_draft(&self) -> bool {
-        self.opencode_chat.as_ref().and_then(|p| p.draft()).is_some_and(|d| !d.trim().is_empty())
-            || self.parked_chat.as_ref().is_some_and(|(_, d)| d.is_some())
+    /// All exit paths use the same inventory, even during a picker or a pending lookup.
+    pub(crate) fn opencode_work(&self) -> OpenCodeWork {
+        let live = self.opencode_chat.as_ref();
+        let parked = self.parked_chat.as_ref();
+        let parked_unsent = parked.map_or(0, |(a, _)| a.unsent.len());
+        let parked_draft = parked.is_some_and(|(_, d)| d.is_some());
+        let parked_answers = self.parked_answers.as_ref().is_some_and(|a| a.has_drafts());
+        OpenCodeWork {
+            unsent: live.map_or(0, |p| p.unsent_count()) + parked_unsent,
+            drafts: usize::from(parked_draft || live.and_then(|p| p.draft()).is_some_and(|d| !d.trim().is_empty())),
+            answers: parked_answers || live.and_then(|p| p.answers()).is_some_and(|a| a.has_drafts()),
+            parked: parked_unsent > 0 || parked_draft || parked_answers,
+        }
     }
 
     pub(crate) fn waiting_to_resume(&self) -> bool {

@@ -2536,8 +2536,8 @@ impl ChatPane for OpenCodePane {
         self.has_untagged_staged_ops()
     }
 
-    fn has_answer_drafts(&self) -> bool {
-        self.asks.has_drafts()
+    fn answers(&self) -> Option<&Asks> {
+        Some(&self.asks)
     }
 
     fn asks_mut(&mut self) -> Option<&mut Asks> {

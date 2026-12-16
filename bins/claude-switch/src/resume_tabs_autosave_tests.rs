@@ -3345,19 +3345,80 @@ fn missing_folder_picker_paste_survives_flip_back_and_restart() {
     let out = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().paste(now, "new message", None);
     app.finish_opencode_input(id, now, out);
     assert_ne!(app.tabs.active, Some(id));
-    assert!(matches!(app.tabs.get(id).unwrap().opencode_lookup, Some(super::super::TerminalLookup::Retry)));
-    app.source = Source::Demo;
+    assert!(matches!(app.tabs.get(id).unwrap().opencode_lookup, Some(super::super::TerminalLookup::Chat)));
     app.show_tab(id);
-    app.flip_opencode(id);
-    app.flip_opencode(id);
+    app.retry_opencode_lookup(id);
+    assert!(
+        matches!(app.dialog.take(),Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains("parked draft"))
+    );
     let saved = decode(&encode(rows(&app.tabs, true)));
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0].parked(), row.parked());
     let mut restarted = AppState::new(Source::Demo, None, Default::default());
-    for entry in saved {
+    restarted.source = app_source(&file);
+    restarted.opencode_pane_factory = Some(Box::new(|_, _, _| panic!("missing folder must reject attachment")));
+    assert!(saved[0].reopens_in_chat(None));
+    for entry in saved.clone() {
         restarted.restore_opencode(entry);
     }
-    let pane = restarted.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
-    assert_eq!(pane.draft().as_deref(), Some("new message"));
-    assert_eq!(restarted.tabs.list[0].parked_work(), row.parked());
+    assert_eq!(
+        rows(&restarted.tabs, true),
+        saved.into_iter().enumerate().map(|(i, row)| Entry { active: i == 1, ..row }).collect::<Vec<_>>()
+    );
+    for (i, expected) in ["parked draft", "new message"].iter().enumerate() {
+        let tab = &restarted.tabs.list[i];
+        assert!(matches!(tab.opencode_lookup, Some(super::super::TerminalLookup::Chat)));
+        restarted.retry_opencode_lookup(tab.id);
+        assert!(
+            matches!(restarted.dialog.take(),Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains(expected))
+        );
+    }
+    std::fs::create_dir(&row.cwd).unwrap();
+    restarted.opencode_pane_factory =
+        Some(Box::new(|a, d, _| Box::new(crate::opencode_chat_tab::StubPane::new(a, d, true))));
+    let native = restarted.tabs.list[1].id;
+    restarted.retry_opencode_lookup(native);
+    assert_eq!(
+        restarted.tabs.get(native).unwrap().opencode_chat.as_ref().unwrap().draft().as_deref(),
+        Some("new message")
+    );
+}
+
+#[test]
+fn retry_after_typing_in_restored_picker_stays_in_chat_and_terminal_requires_confirmation() {
+    use super::super::TerminalLookup;
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    app.restore.opencode_choice = Some(true);
+    app.restore_opencode(row.clone());
+    let id = app.tabs.active.unwrap();
+    let now = Instant::now();
+    let out = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().paste(now, "new", None);
+    app.finish_opencode_input(id, now, out);
+    app.show_tab(id);
+    app.retry_opencode_lookup(id);
+    assert!(app.tabs.shown().unwrap().is_opencode_chat());
+    assert!(!app.opencode_terminal_warned);
+    app.flip_opencode(id);
+    app.drain_opencode_lookups(now);
+    let tab = app.tabs.shown().unwrap();
+    assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
+    assert!(tab.opencode_companion.is_none());
+    assert!(!app.opencode_terminal_warned);
+    app.retry_opencode_lookup(id);
+    assert!(app.opencode_terminal_warned);
+    assert_eq!(app.tabs.shown().unwrap().opencode_companion, row.opencode_companion);
+}
+
+#[test]
+fn generic_lookup_retry_does_not_confirm_session_launch() {
+    use super::super::TerminalLookup;
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.restore_opencode(parked_terminal());
+    let id = app.tabs.active.unwrap();
+    app.tabs.get_mut(id).unwrap().opencode_lookup = Some(TerminalLookup::Retry);
+    app.retry_opencode_lookup(id);
+    assert!(matches!(app.tabs.shown().unwrap().opencode_lookup, Some(TerminalLookup::Confirm)));
+    assert!(!app.opencode_terminal_warned);
+    assert!(app.tabs.shown().unwrap().opencode_companion.is_none());
 }

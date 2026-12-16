@@ -441,9 +441,15 @@ impl AppState {
             let others = tab.panes.count() - 1;
             let panes = if others == 1 { "the other pane".to_string() } else { format!("the {others} other panes") };
             let why = if tab.pane.is_some() { "Chat and the session view need this pane, so " } else { "" };
+            let mut text = format!("{why}closing it closes the tab with {panes}. Their programs end.");
+            let work = tab.opencode_work();
+            if work.any() {
+                text.push(' ');
+                text.push_str(&work.close_warning());
+            }
             self.dialog = Some(Dialog::Confirm {
                 title: "Close the whole tab?".into(),
-                text: format!("{why}closing it closes the tab with {panes}. Their programs end."),
+                text,
                 ok: "Close tab".into(),
                 then: Pending::CloseTab(id),
             });
