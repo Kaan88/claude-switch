@@ -1341,7 +1341,7 @@ fn fractional_permission_scroll_keeps_review_at_odd_offsets() {
         assert!(!asks.visible_hit(Hit::AllowOnce));
         for i in 0..24 {
             let before = asks.card_scroll;
-            let through = asks.permission_through;
+            let through = asks.permission_review.resources.0.clone();
             let delta = [4.8, 0.37, 13.1][i % 3];
             asks.wheel(area.cx(), area.cy(), -delta);
             assert!((asks.card_scroll - before - delta).abs() < 0.001);
@@ -1349,7 +1349,15 @@ fn fractional_permission_scroll_keeps_review_at_odd_offsets() {
                 area.y += 17.0;
             }
             paint(&mut asks, area);
-            assert!(asks.permission_through >= through, "{scale}x step {i}");
+            assert!(
+                through.iter().all(|span| asks
+                    .permission_review
+                    .resources
+                    .0
+                    .iter()
+                    .any(|seen| seen.start <= span.start && seen.end >= span.end)),
+                "{scale}x step {i}"
+            );
         }
         assert!(asks.visible_hit(Hit::AllowOnce));
         let action = hit_rect(&asks, Hit::AllowOnce);

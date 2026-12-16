@@ -1724,6 +1724,118 @@ fn scope_status(kind: &str) -> Status {
 }
 
 #[test]
+fn outgoing_room_permission_review_survives_layout_changes_without_crediting_hidden_files() {
+    use super::asks::Hit;
+    let mut gfx = Gfx::new();
+    let pal = dark_pal();
+    let shots = std::env::var_os("SWITCH_OUTGOING_SHOTS").map(PathBuf::from);
+    for scale in [1.0, 1.5, 2.0] {
+        for mode in ["take-back", "grow", "shrink"] {
+            let mut status = scope_status("six");
+            let Ask::Permission(request) = &mut status.asks[0] else { unreachable!() };
+            request.resources = (1..=24).map(|i| format!("src/module_{i}.rs")).collect();
+            let (mut pane, port) = small_queue(status, 1);
+            let mut frame = |pane: &mut OpenCodePane, h: f32, stage: &str| {
+                let mut bmp = Bitmap::new((760.0 * scale) as u32, (h * scale) as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                pane.draw(&mut p, &pal, Rect::new(0.0, 0.0, 760.0, h), Instant::now(), false, true);
+                if !stage.is_empty()
+                    && let Some(dir) = &shots
+                {
+                    bmp.write_png(&dir.join(format!("review-{mode}-{stage}-{}pct.png", scale * 100.0))).unwrap();
+                }
+            };
+            let no_approval = |pane: &OpenCodePane| {
+                assert!(
+                    !pane.asks.painted.hits.iter().any(|(_, h)| matches!(h, Hit::AllowOnce | Hit::AlwaysAllow)),
+                    "{mode} {scale}"
+                );
+            };
+            let shrink = mode == "shrink";
+            frame(&mut pane, if shrink { 480.0 } else { 440.0 }, "before");
+            assert_eq!(pane.asks.painted.well_over > 0.0, shrink);
+            no_approval(&pane);
+            if mode == "take-back" {
+                let r = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).unwrap();
+                click(&mut pane, r, Instant::now() + Duration::from_secs(1));
+                assert!(matches!(&port.take_commands()[..], [Command::TakeBack { .. }]));
+                port.push(Update::PutBack { id: "1".into(), text: "Review follow-up".into() });
+                pane.drain();
+            }
+            let height = if mode == "grow" { 480.0 } else { 440.0 };
+            frame(&mut pane, height, "after");
+            assert_eq!(pane.asks.painted.well_over > 0.0, !shrink);
+            no_approval(&pane);
+            // Expose both action rows without reading the remaining resources.
+            if !shrink {
+                let card = pane.layout.asks;
+                pane.wheel(card.cx(), card.bottom() - 8.0, 0.0, -90.0, Instant::now());
+                frame(&mut pane, height, "blocked");
+                no_approval(&pane);
+                pane.wheel(card.cx(), card.bottom() - 8.0, 0.0, 90.0, Instant::now());
+                frame(&mut pane, height, "");
+            }
+            let mut once = false;
+            for _ in 0..18 {
+                let body = pane.asks.painted.body_rect;
+                let well = pane.asks.painted.well_rect.unwrap();
+                let y = if !shrink && pane.asks.painted.well_scroll < pane.asks.painted.well_over {
+                    well.cy()
+                } else {
+                    body.cy()
+                };
+                pane.wheel(body.cx(), y, 0.0, -48.0, Instant::now());
+                frame(&mut pane, height, "");
+                once |= pane.asks.painted.hits.iter().any(|(_, h)| *h == Hit::AllowOnce);
+                if let Some(&(r, _)) = pane.asks.painted.hits.iter().find(|(_, h)| *h == Hit::AlwaysAllow) {
+                    frame(&mut pane, height, "reviewed");
+                    click(&mut pane, r, Instant::now() + Duration::from_secs(1));
+                    break;
+                }
+            }
+            assert!(once, "{mode} {scale}");
+            assert!(
+                matches!(&port.take_commands()[..], [Command::Permission { decision: Decision::Always, .. }]),
+                "{mode} {scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn outgoing_room_saved_patterns_require_their_own_review() {
+    use super::asks::Hit;
+    for scale in [1.0, 1.5, 2.0] {
+        let mut status = scope_status("six");
+        let Ask::Permission(request) = &mut status.asks[0] else { unreachable!() };
+        request.save = vec!["src/**".into(), "tests/**".into(), "other-project/**".into()];
+        let (mut pane, port) = small_queue(status, 1);
+        let now = Instant::now() + Duration::from_secs(2);
+        let mut once_only = false;
+        for _ in 0..16 {
+            queue_frame(&mut pane, scale, now, "");
+            let action = |hit| pane.asks.painted.hits.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r);
+            if let Some(r) = action(Hit::AlwaysAllow) {
+                assert!(once_only);
+                queue_frame(&mut pane, scale, now, "review-all-patterns");
+                click(&mut pane, r, now + Duration::from_secs(1));
+                break;
+            }
+            if action(Hit::AllowOnce).is_some() && !once_only {
+                once_only = true;
+                queue_frame(&mut pane, scale, now, "review-once-only");
+            }
+            let body = pane.asks.painted.body_rect;
+            pane.wheel(body.cx(), body.cy(), 0.0, -32.0, now);
+        }
+        assert!(
+            matches!(&port.take_commands()[..], [Command::Permission { decision: Decision::Always, .. }]),
+            "{scale}"
+        );
+    }
+}
+
+#[test]
 fn outgoing_room_review_long_permissions_and_edit_draft() {
     use super::asks::Hit;
     let mut gfx = Gfx::new();

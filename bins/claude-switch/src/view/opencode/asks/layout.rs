@@ -262,6 +262,9 @@ pub(super) fn save_scope_text(save: &[String], width: f32, scale: f32) -> (Strin
 /// One wrapped line inside the monospace resource/command well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WellLine {
+    /// Position in the concatenated quoted literals. A wrap-edge space marker
+    /// replaces one character, so character offsets survive rewrapping.
+    pub content: Range<usize>,
     pub text: String,
     /// True when this line begins a new resource after the first, for a subtle row separator.
     pub item_start: bool,
@@ -272,6 +275,7 @@ pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) 
     let mut lines = Vec::new();
     let mut complete = width > 0.0;
     let marker_w = p.measure(Face::Mono, MONO_SIZE, "␠");
+    let mut offset = 0;
     for (index, resource) in resources.iter().enumerate() {
         let escaped = scope_literal(resource);
         let (wrapped, fitted) = scope_lines(&escaped, width, marker_w, |wrap_w| {
@@ -283,7 +287,9 @@ pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) 
         complete &= fitted;
         for (i, text) in wrapped.into_iter().enumerate() {
             complete &= p.measure(Face::Mono, MONO_SIZE, &text) <= width;
-            lines.push(WellLine { text, item_start: index != 0 && i == 0 });
+            let end = offset + text.chars().count();
+            lines.push(WellLine { content: offset..end, text, item_start: index != 0 && i == 0 });
+            offset = end;
         }
     }
     (lines, complete)

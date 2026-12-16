@@ -161,7 +161,7 @@ impl Asks {
         }
         let mut well = (!perm.resources.is_empty()).then(|| layout::measure_well(perm, w, self.well_expanded, p));
         // In a short card use a single scroll coordinate for heading, resources
-        // and choices. A nested viewport would allow skipping resource lines.
+        // and choices so the resource list can use the full body height.
         if minimum > area.h
             && let Some(well) = &mut well
         {
@@ -175,7 +175,6 @@ impl Asks {
         let scope_fits = choices.scope_complete && (perm.save.is_empty() || choice_w <= w - 14.0);
         let title_w = head_title_width(p, Rect::new(x, area.y, w, HEAD_H), total_asks) - 34.0;
         painted.permission_scope_complete = !perm.incomplete
-            && scope_fits
             && w <= area.w - INSET
             && p.measure(Face::Semibold, TITLE_SIZE, &heading) <= title_w
             && foot_top - 6.0 - area.y >= WELL_LINE
@@ -205,46 +204,49 @@ impl Asks {
 
         // The operation kind and any message are part of the scope shown for both approvals.
         let scope_top = origin + TOP_PAD;
+        let record = uncovered && !self.menu_open() && painted.permission_scope_complete;
+        let viewport =
+            intersect(body_clip_rect, Rect::new(0.0, 0.0, p.bmp.width as f32 / scale, p.bmp.height as f32 / scale));
         self.draw_head(p, pal, Rect::new(x, scope_top, w, HEAD_H), "", (&heading, icon), total_asks, enabled, painted);
 
+        self.permission_review.heading |= record && contains_rect(viewport, Rect::new(x, scope_top, w, HEAD_H));
+        let mut reviewed = record && self.permission_review.heading;
         if let Some(sub) = perm.subagent.as_deref().filter(|s| !s.is_empty()) {
-            draw_subagent_badge(p, pal, Rect::new(x, origin + scope_end, w, SUBAGENT_H), sub);
+            let badge = Rect::new(x, origin + scope_end, w, SUBAGENT_H);
+            draw_subagent_badge(p, pal, badge, sub);
+            self.permission_review.subagent |= record
+                && contains_rect(viewport, badge)
+                && p.measure(Face::Semibold, CHIP_SIZE, &format!("Subagent: {sub}")) + 30.0 <= w;
+            reviewed &= self.permission_review.subagent;
             scope_end += SUBAGENT_H + SUBAGENT_GAP;
         }
 
         if let Some(msg) = perm.message.as_deref().filter(|m| !m.trim().is_empty()) {
             let msg_layout = layout::text_layout(msg, pal, look::soft(pal), scale, w, BODY_SIZE, false);
-            msg_layout.draw(p, x, origin + scope_end, None, pal);
+            let top = origin + scope_end;
+            msg_layout.draw(p, x, top, None, pal);
+            if record && msg_layout.width() <= w {
+                for (range, y0, y1) in msg_layout.line_spans() {
+                    if contains_rect(viewport, Rect::new(x, top + y0, w, y1 - y0)) {
+                        self.permission_review.message.record(range);
+                    }
+                }
+            }
+            reviewed &= self.permission_review.message.covers(msg.len());
             scope_end += msg_layout.height().ceil() + 8.0;
         }
 
-        let mut scope_visible = contains_rect(body_clip_rect, Rect::new(x, scope_top, w, scope_end - TOP_PAD));
         if let Some(well) = well.as_ref() {
-            let resources = Rect::new(x, origin + scope_end, w, well.content_h);
-            scope_visible &= contains_rect(body_clip_rect, resources) && well.content_h <= well.viewport_h;
             let well_over = (well.content_h - well.viewport_h).max(0.0).floor();
             self.well_scroll = self.well_scroll.clamp(0.0, well_over);
             painted.well_over = well_over;
             let well_rect = Rect::new(x, origin + scope_end, w, well.total_h);
             painted.well_rect = Some(well_rect);
-            self.draw_well(p, pal, well_rect, well, well_over, body_origin_y, painted);
+            self.draw_well(p, pal, well_rect, well, well_over, body_origin_y, painted, record.then_some(viewport));
+            reviewed &= well.lines.last().is_some_and(|last| self.permission_review.resources.covers(last.content.end));
             scope_end += well.total_h + WELL_GAP;
         }
 
-        // set() invalidates review on key, revision or content changes.
-        // Only rewrapping can invalidate it during layout.
-        if self.permission_wrap != Some((w, scale)) {
-            self.permission_through = 0.0;
-            self.permission_wrap = Some((w, scale));
-        }
-        if uncovered
-            && !self.menu_open()
-            && painted.permission_scope_complete
-            && well.as_ref().is_none_or(|well| well.content_h <= well.viewport_h)
-            && self.card_scroll <= self.permission_through
-        {
-            self.permission_through = self.permission_through.max(self.card_scroll + body_clip_rect.h);
-        }
         let mut row_top = scope_end;
         if !painted.permission_scope_complete {
             let warn_layout = layout::text_layout(INCOMPLETE_SCOPE_TEXT, pal, pal.warn, scale, w, NOTE_SIZE, false);
@@ -274,8 +276,8 @@ impl Asks {
             };
             let label_fits = layout::text_layout(label, pal, pal.text, scale, choice_w, CHOICE_SIZE, true).width()
                 <= (w - 28.0).max(0.0);
-            // Prefer simultaneous visibility. Only use sequential review when
-            // the scope and this entire action cannot fit together.
+            // When the action and scope cannot fit together, give the
+            // action its own page stop.
             let fits = row_top + m.row_h - TOP_PAD <= body_clip_rect.h;
             if hit != Hit::Reject && !fits && m.row_h <= body_clip_rect.h {
                 painted.approval_pages.push(row_top - (body_clip_rect.h - m.row_h) / 2.0);
@@ -283,11 +285,12 @@ impl Asks {
             if hit != Hit::Reject && fits && row_top + m.row_h > body_clip_rect.h {
                 painted.approval_at_top = true;
             }
-            let reviewed = !fits && self.permission_through >= scope_end && uncovered;
-            let row_enabled = enabled
-                && contains_rect(body_clip_rect, row)
-                && label_fits
-                && ((painted.permission_scope_complete && (scope_visible || reviewed)) || hit == Hit::Reject);
+            // The saved patterns are painted inside Always allow. Requiring
+            // the complete row keeps every pattern visible together with its
+            // action. They do not extend the scope of Allow once.
+            let scope_ready = reviewed && (hit != Hit::AlwaysAllow || scope_fits);
+            let row_enabled =
+                enabled && contains_rect(viewport, row) && label_fits && (scope_ready || hit == Hit::Reject);
             let focused = row_enabled && self.focus == Some(focus_id);
             let hot = row_enabled && self.hover == Some(hit);
             if hot {
@@ -346,8 +349,10 @@ impl Asks {
         let has_approval = painted.hits.iter().any(|(_, hit)| matches!(hit, Hit::AllowOnce | Hit::AlwaysAllow));
         let hint = if has_approval {
             "Esc to reject"
-        } else if painted.permission_scope_complete && painted.well_over == 0.0 {
-            if self.card_scroll > self.permission_through {
+        } else if painted.permission_scope_complete {
+            if !reviewed && painted.well_over > 0.0 {
+                "Scroll through the resource list to review the full scope"
+            } else if !reviewed && self.card_scroll > 0.0 {
                 "Scroll back to review the skipped scope"
             } else {
                 "Scroll to review the full scope and choose an action"
@@ -361,7 +366,7 @@ impl Asks {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_well(
-        &self,
+        &mut self,
         p: &mut Painter,
         pal: &Palette,
         rect: Rect,
@@ -369,6 +374,7 @@ impl Asks {
         well_over: f32,
         body_origin_y: f32,
         painted: &mut PaintedLayout,
+        review_view: Option<Rect>,
     ) {
         let ground = if pal.dark { pal.field } else { pal.bar };
         let edge = look::edge(pal);
@@ -386,6 +392,7 @@ impl Asks {
 
         // Paint only the lines intersecting the visible viewport (fast even for 200+ resources).
         let visible = intersect(text_view, painted.body_rect);
+        let review_clip = review_view.map(|outer| intersect(text_view, outer));
         let first_line = ((self.well_scroll + (visible.y - text_view.y)) / WELL_LINE).floor().max(0.0) as usize;
         let visible_lines = (visible.h / WELL_LINE).ceil() as usize + 2;
         let end_line = (first_line + visible_lines).min(well.lines.len());
@@ -399,6 +406,9 @@ impl Asks {
             }
             let cy = top + WELL_LINE / 2.0;
             p.text(Face::Mono, MONO_SIZE, text_x, cy, &line.text, pal.text, text_w);
+            if review_clip.is_some_and(|clip| contains_rect(clip, Rect::new(text_x, top, text_w, WELL_LINE))) {
+                self.permission_review.resources.record(line.content.clone());
+            }
         }
         p.restore(clip);
 

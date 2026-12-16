@@ -41,6 +41,7 @@ mod shots;
 mod tests;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -494,6 +495,40 @@ impl AnswerHistory {
     }
 }
 
+/// Disjoint content ranges seen in full lines. Keep gaps until actually
+/// painted, even when scrolling backwards or rewrapping a long command.
+#[derive(Default)]
+struct SeenRanges(Vec<Range<usize>>);
+
+impl SeenRanges {
+    fn record(&mut self, mut span: Range<usize>) {
+        if span.is_empty() {
+            return;
+        }
+        let start = self.0.partition_point(|r| r.end < span.start);
+        let end = self.0.partition_point(|r| r.start <= span.end);
+        if start < end {
+            span.start = span.start.min(self.0[start].start);
+            span.end = span.end.max(self.0[end - 1].end);
+        }
+        self.0.splice(start..end, [span]);
+    }
+
+    fn covers(&self, len: usize) -> bool {
+        len == 0 || self.0.first().is_some_and(|r| r.start == 0 && r.end >= len)
+    }
+}
+
+/// Owned by the front permission. set() clears it on any key, revision
+/// or content change. No viewport or scroll coordinates are retained.
+#[derive(Default)]
+struct PermissionReview {
+    heading: bool,
+    subagent: bool,
+    message: SeenRanges,
+    resources: SeenRanges,
+}
+
 #[derive(Default)]
 pub struct Asks {
     history: AnswerHistory,
@@ -518,9 +553,7 @@ pub struct Asks {
     review_geometry: Option<(f32, f32)>,
     reviewed_through: Vec<f32>,
     reviewed_intro: f32,
-    // Contiguous uncovered permission content, in logical pixels from the top.
-    permission_through: f32,
-    permission_wrap: Option<(f32, f32)>,
+    permission_review: PermissionReview,
     #[cfg(test)]
     test_clock: Option<Instant>,
 }
@@ -696,8 +729,7 @@ impl Asks {
         }
 
         if prev_front_key != next_front_key || changed_scope {
-            self.permission_through = 0.0;
-            self.permission_wrap = None;
+            self.permission_review = PermissionReview::default();
             self.reviewed_through.clear();
             self.reviewed_intro = 0.0;
             self.card_gen = self.card_gen.wrapping_add(1);
@@ -1052,7 +1084,8 @@ impl Asks {
             && well.contains(x, y)
             && self.painted.well_over > 0.5
         {
-            let next = (self.well_scroll + delta).clamp(0.0, self.painted.well_over);
+            let limit = (well.h - layout::WELL_BAR_H - 2.0 * layout::WELL_PAD_Y - layout::WELL_LINE).max(1.0);
+            let next = (self.well_scroll + delta.clamp(-limit, limit)).clamp(0.0, self.painted.well_over);
             if next != self.well_scroll {
                 self.well_scroll = next;
                 self.pressed = None;
@@ -1175,7 +1208,7 @@ impl Asks {
             }
             KeyName::PageDown | KeyName::PageUp if k.mods.none() => {
                 let sign = if *name == KeyName::PageDown { 1.0 } else { -1.0 };
-                let step = sign * (layout::WELL_COLLAPSED_H * 0.8);
+                let step = sign * (layout::WELL_COLLAPSED_H - 2.0 * layout::WELL_PAD_Y - layout::WELL_LINE);
                 if self.painted.well_over > 0.5 {
                     let next = (self.well_scroll + step).clamp(0.0, self.painted.well_over);
                     if next != self.well_scroll {

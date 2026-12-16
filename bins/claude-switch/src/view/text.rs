@@ -139,6 +139,14 @@ impl TextLayout {
         self.layout.lines().map(|line| line.text_range())
     }
 
+    /// Source bytes and logical vertical bounds of each shaped line.
+    pub(crate) fn line_spans(&self) -> impl Iterator<Item = (Range<usize>, f32, f32)> + '_ {
+        self.layout.lines().map(|line| {
+            let m = line.metrics();
+            (line.text_range(), m.block_min_coord / self.scale, m.block_max_coord / self.scale)
+        })
+    }
+
     pub fn width(&self) -> f32 {
         self.layout.width() / self.scale
     }
