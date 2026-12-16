@@ -100,35 +100,6 @@ fn decode_oc_unsent(v: &Value) -> Vec<crate::opencode_chat::types::Unsent> {
     out
 }
 
-fn merge_opencode_chat(kept: &mut OpenCodeChatRow, extra: OpenCodeChatRow) {
-    if kept.session.is_none() && kept.planned_session.is_none() {
-        kept.planned_session = extra.planned_session;
-    }
-    if kept.project.is_none() {
-        kept.project = extra.project;
-    }
-    if let Some(d) = extra.draft.filter(|s| !s.is_empty()) {
-        match &mut kept.draft {
-            None => kept.draft = Some(d),
-            Some(cur) if cur.trim() != d.trim() => {
-                cur.push_str("\n\n");
-                cur.push_str(&d);
-            }
-            Some(_) => {}
-        }
-    }
-    for u in extra.unsent {
-        if !crate::opencode_chat_tab::valid_id(&u.id) || u.text.is_empty() {
-            continue;
-        }
-        if let Some(existing) = kept.unsent.iter_mut().find(|k| k.id == u.id) {
-            existing.cancelling |= u.cancelling;
-        } else {
-            kept.unsent.push(u);
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     /// The session to resume. Empty for an OpenCode tab, and for a new conversation that had
@@ -137,6 +108,7 @@ struct Entry {
     account: String,
     cwd: PathBuf,
     active: bool,
+    /// Saved chat view. For a parked OpenCode terminal, retry in the project picker.
     chat: Option<bool>,
     /// An OpenCode tab in `cwd` (`id` and `account` are empty).
     opencode: bool,
@@ -145,6 +117,7 @@ struct Entry {
     /// When `Some`, this OpenCode terminal row was opened as a companion for that exact session
     /// (`"mode": "terminal"`, `"sessionID": ...`); offered on restart instead of auto-launched.
     opencode_companion: Option<String>,
+    parked_chat: Option<OpenCodeChatRow>,
     /// The tab's panes when it was split (`panes::saved`).
     panes: Option<Value>,
     /// What the user typed into Chat's message box and did not send, with the files attached
@@ -317,13 +290,8 @@ pub(crate) enum TerminalLookup {
     Ready(LookupResult),
     Confirm,
     Retry,
-}
-
-fn owns_chat(tab: &crate::tabs::Tab, sid: &str) -> bool {
-    tab.opencode_chat.as_ref().is_some_and(|pane| {
-        let a = pane.attach();
-        a.session.or(a.planned_session).as_deref() == Some(sid)
-    })
+    /// A chat retry never authorizes a terminal launch.
+    Chat,
 }
 
 enum RestorePause {
@@ -517,6 +485,7 @@ impl Entry {
             chat: None,
             opencode: true,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: None,
             draft: None,
@@ -536,6 +505,27 @@ impl Entry {
         Self { opencode_chat: Some(chat), offered, ..Self::opencode(cwd, active) }
     }
 
+    fn parked(&self) -> Option<(crate::opencode_chat::types::Attach, Option<String>)> {
+        self.parked_chat.as_ref().map(|oc| self.chat_work(oc))
+    }
+
+    fn saved_chat(&self) -> Option<(crate::opencode_chat::types::Attach, Option<String>)> {
+        self.opencode_chat.as_ref().map(|oc| self.chat_work(oc))
+    }
+
+    fn chat_work(&self, oc: &OpenCodeChatRow) -> (crate::opencode_chat::types::Attach, Option<String>) {
+        (
+            crate::opencode_chat::types::Attach {
+                folder: self.cwd.clone(),
+                session: oc.session.clone(),
+                planned_session: oc.planned_session.clone(),
+                project: oc.project.clone(),
+                unsent: oc.unsent.clone(),
+            },
+            oc.draft.clone(),
+        )
+    }
+
     fn saved_opencode_id(&self) -> Option<&str> {
         self.opencode_chat
             .as_ref()
@@ -543,11 +533,11 @@ impl Entry {
             .or(self.opencode_companion.as_deref())
     }
 
-    fn reopens_in_chat(&self, choice: Option<bool>, default_chat: bool) -> bool {
+    fn reopens_in_chat(&self, choice: Option<bool>) -> bool {
         if self.opencode_chat.is_some() {
             choice != Some(false) || !self.can_choose_opencode_mode()
         } else {
-            self.opencode && choice.unwrap_or(self.opencode_companion.is_some() && default_chat)
+            self.opencode && choice.or(self.chat).unwrap_or(false)
         }
     }
 
@@ -558,7 +548,7 @@ impl Entry {
 
     fn has_saved_draft(&self) -> bool {
         self.draft.is_some()
-            || self.opencode_chat.as_ref().is_some_and(|oc| oc.draft.is_some() || !oc.unsent.is_empty())
+            || self.opencode_chat.iter().chain(&self.parked_chat).any(|oc| oc.draft.is_some() || !oc.unsent.is_empty())
     }
 }
 
@@ -583,10 +573,99 @@ fn folder_default_of(row: &Value) -> Option<(PathBuf, App, bool)> {
     folder.is_absolute().then_some((folder, app, value["byOwner"].as_bool()?))
 }
 
+impl crate::tabs::Tab {
+    // A pending lookup holds launch metadata only. The same parked work is
+    // visible to close prompts, switching and persistence throughout restore.
+    fn reserve_terminal(&mut self, mut row: Entry, candidate: Option<SessionTarget>) {
+        self.parked_chat = row.parked();
+        row.parked_chat = None;
+        self.pending_opencode = Some(Box::new(PendingTerminal { row, candidate }));
+    }
+
+    /// An earlier verified row keeps its place while it waits for confirmation.
+    fn reserves_session(&self, sid: &str, other: &Self) -> bool {
+        if self.is_opencode_chat() || self.opencode_batch != other.opencode_batch {
+            return false;
+        }
+        match self.opencode_lookup {
+            None => self.visible_opencode_terminal_session() == Some(sid),
+            Some(TerminalLookup::Confirm) if self.id < other.id => {
+                self.pending_opencode.as_ref().and_then(|p| p.candidate.as_ref()).is_some_and(|c| c.id == sid)
+            }
+            _ => false,
+        }
+    }
+
+    fn pending_terminal_row(&self) -> Option<Entry> {
+        let mut row = self.pending_opencode.as_ref()?.row.clone();
+        row.parked_chat = self.parked_work().map(parked_row);
+        if row.parked_chat.is_some() {
+            row.chat =
+                (matches!(self.opencode_lookup, Some(TerminalLookup::Chat)) || self.flipping.is_some()).then_some(true);
+        }
+        if row.parked_chat.is_some()
+            && let Some(chat) = row.opencode_chat.take()
+        {
+            row.opencode_companion = chat.session;
+        }
+        Some(row)
+    }
+}
+
+fn parked_row((a, draft): (crate::opencode_chat::types::Attach, Option<String>)) -> OpenCodeChatRow {
+    OpenCodeChatRow {
+        session: a.session,
+        planned_session: a.planned_session,
+        project: a.project,
+        draft,
+        unsent: a.unsent,
+    }
+}
+
+fn read_chat(row: &Value) -> OpenCodeChatRow {
+    let session = row["sessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
+    let planned_session = if session.is_some() {
+        None
+    } else {
+        row["plannedSessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned)
+    };
+    let project = row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
+    let draft = row["draft"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let unsent = decode_oc_unsent(&row["unsent"]);
+    OpenCodeChatRow { session, planned_session, project, draft, unsent }
+}
+fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
+    if let Some(sid) = oc.session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
+        obj["sessionID"] = json!(sid);
+    } else if let Some(psid) = oc.planned_session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
+        obj["plannedSessionID"] = json!(psid);
+    }
+    if let Some(pid) = oc.project.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
+        obj["projectID"] = json!(pid);
+    }
+    if let Some(text) = oc.draft.as_deref().filter(|s| !s.is_empty()) {
+        obj["draft"] = json!(text);
+    }
+    let unsent = clean_oc_unsent(&oc.unsent);
+    if !unsent.is_empty() {
+        obj["unsent"] = Value::Array(
+            unsent
+                .into_iter()
+                .map(|u| {
+                    let mut item = json!({"id": u.id, "text": u.text});
+                    if u.cancelling {
+                        item["cancelling"] = json!(true);
+                    }
+                    item
+                })
+                .collect(),
+        );
+    }
+}
 fn decode(text: &str) -> VecDeque<Entry> {
     let Ok(Value::Array(rows)) = serde_json::from_str(text) else { return VecDeque::new() };
     let mut ids = HashSet::new();
-    let mut oc_sessions: HashMap<String, usize> = HashMap::new();
+    let mut oc_sessions = HashSet::new();
     let mut out: VecDeque<Entry> = VecDeque::new();
     for row in rows {
         if row["kind"] == "opencode" && row["mode"] == "chat" {
@@ -594,29 +673,11 @@ fn decode(text: &str) -> VecDeque<Entry> {
                 continue;
             };
             let Some(active) = row["active"].as_bool() else { continue };
-            let session =
-                row["sessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
-            let planned_session = if session.is_some() {
-                None
-            } else {
-                row["plannedSessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned)
-            };
-            let project =
-                row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
-            let draft = row["draft"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-            let unsent = decode_oc_unsent(&row["unsent"]);
-            let oc = OpenCodeChatRow { session, planned_session, project, draft, unsent };
-            let dedup_id = oc.session.as_ref().or(oc.planned_session.as_ref()).cloned();
-            if let Some(sid) = dedup_id {
-                if let Some(&idx) = oc_sessions.get(&sid) {
-                    if let Some(kept) = out[idx].opencode_chat.as_mut() {
-                        merge_opencode_chat(kept, oc);
-                    }
-                    continue;
-                }
-                oc_sessions.insert(sid, out.len());
+            let oc = read_chat(&row);
+            let entry = Entry::opencode_chat(cwd, active, oc, offered_of(&row));
+            if entry.saved_opencode_id().is_none() || oc_sessions.insert(offer::key(&entry)) {
+                out.push_back(entry);
             }
-            out.push_back(Entry::opencode_chat(cwd, active, oc, offered_of(&row)));
             continue;
         }
         let entry = (|| -> Option<Entry> {
@@ -633,6 +694,8 @@ fn decode(text: &str) -> VecDeque<Entry> {
                 };
                 return Some(Entry {
                     opencode_companion,
+                    chat: (row["parkedChat"].is_object() && row["chatPicker"] == true).then_some(true),
+                    parked_chat: row["parkedChat"].is_object().then(|| read_chat(&row["parkedChat"])),
                     panes: panes_of(&row),
                     offered: offered_of(&row),
                     ..Entry::opencode(cwd, active)
@@ -671,6 +734,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     chat: row["chat"].as_bool(),
                     opencode: false,
                     opencode_chat: None,
+                    parked_chat: None,
                     opencode_companion: None,
                     panes: panes_of(&row),
                     draft: draft_of(&row),
@@ -713,34 +777,7 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                         "folder": row.cwd.to_str()?,
                         "active": row.active,
                     });
-                    if let Some(sid) = oc.session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
-                        obj["sessionID"] = json!(sid);
-                    } else if let Some(psid) =
-                        oc.planned_session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s))
-                    {
-                        obj["plannedSessionID"] = json!(psid);
-                    }
-                    if let Some(pid) = oc.project.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
-                        obj["projectID"] = json!(pid);
-                    }
-                    if let Some(text) = oc.draft.as_deref().filter(|s| !s.is_empty()) {
-                        obj["draft"] = json!(text);
-                    }
-                    let unsent = clean_oc_unsent(&oc.unsent);
-                    if !unsent.is_empty() {
-                        obj["unsent"] = Value::Array(
-                            unsent
-                                .into_iter()
-                                .map(|u| {
-                                    let mut item = json!({"id": u.id, "text": u.text});
-                                    if u.cancelling {
-                                        item["cancelling"] = json!(true);
-                                    }
-                                    item
-                                })
-                                .collect(),
-                        );
-                    }
+                    write_chat(&mut obj, oc);
                     obj
                 } else if row.opencode {
                     if let Some(sid) =
@@ -765,6 +802,14 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                     json!({"id": row.id, "account": row.account, "folder": row.cwd.to_str()?, "active": row.active,
                     "chat":row.chat})
                 };
+                if let Some(parked) = &row.parked_chat {
+                    v["mode"] = json!("terminal");
+                    if row.chat == Some(true) {
+                        v["chatPicker"] = json!(true);
+                    }
+                    v["parkedChat"] = json!({});
+                    write_chat(&mut v["parkedChat"], parked);
+                }
                 if let Some(panes) = row.panes {
                     v["panes"] = panes;
                 }
@@ -834,6 +879,8 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
         !launched
             || t.term.ended.is_none()
             || t.lost.is_some()
+            || t.parked_chat.is_some()
+            || t.flipping.is_some()
             || t.term.ended_at.is_none_or(|at| at.elapsed() <= ENDED_KEPT)
             || draft_of_tab(t).is_some()
     };
@@ -851,6 +898,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             chat: t.pane.as_ref().map(|p| p.chat.enabled),
             opencode: false,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: crate::panes::saved::save(&t.panes),
             draft: draft_of_tab(t),
@@ -923,12 +971,24 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
         .iter()
         .filter(|t| kept(t))
         .filter_map(|t| {
-            if let Some(saved) = &t.pending_opencode
-                && t.opencode_lookup.is_some()
-            {
-                return Some(Entry { active: tabs.active == Some(t.id), ..saved.row.clone() });
+            if matches!(t.opencode_lookup, Some(TerminalLookup::Chat)) && t.pending_opencode.is_none() {
+                let work = t.parked_work()?;
+                return Some(Entry::opencode_chat(
+                    work.0.folder.clone(),
+                    tabs.active == Some(t.id),
+                    parked_row(work),
+                    0,
+                ));
             }
-            if let Some(pane) = &t.opencode_chat {
+            if (t.opencode_lookup.is_some() || t.flipping.is_some())
+                && let Some(mut row) = t.pending_terminal_row()
+            {
+                row.active = tabs.active == Some(t.id);
+                return Some(row);
+            }
+            if let Some(pane) = &t.opencode_chat
+                && t.flipping.is_none()
+            {
                 let attach = pane.attach();
                 let session = attach.session.filter(|s| crate::opencode_chat_tab::valid_id(s));
                 let planned_session = if session.is_some() {
@@ -939,26 +999,26 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                 let project = attach.project.filter(|s| crate::opencode_chat_tab::valid_id(s));
                 let draft = pane.draft().filter(|s| !s.is_empty());
                 let unsent = clean_oc_unsent(&attach.unsent);
-                if let Some(saved) = &t.pending_opencode
+                if let Some(saved) = t.pending_terminal_row()
                     && session.is_none()
                     && draft.is_none()
                     && unsent.is_empty()
                 {
-                    return Some(Entry { active: tabs.active == Some(t.id), ..saved.row.clone() });
+                    return Some(Entry { active: tabs.active == Some(t.id), ..saved });
                 }
-                return Some(Entry::opencode_chat(
-                    attach.folder,
-                    tabs.active == Some(t.id),
-                    OpenCodeChatRow { session, planned_session, project, draft, unsent },
-                    0,
-                ));
+                let chat = OpenCodeChatRow { session, planned_session, project, draft, unsent };
+                return Some(Entry::opencode_chat(attach.folder, tabs.active == Some(t.id), chat, 0));
             }
             match &t.opencode {
-                Some(folder) if launched || t.term.ended.is_none() => {
+                Some(folder)
+                    if launched || t.term.ended.is_none() || t.parked_chat.is_some() || t.flipping.is_some() =>
+                {
                     // A companion terminal opened from a chat tab is restored only if its chat
                     // tab is no longer open; keep its exact session id so restore never falls back
                     // to `--continue` or launches without a click.
                     if !t.panes.is_split()
+                        && t.parked_chat.is_none()
+                        && t.flipping.is_none()
                         && t.opencode_companion.as_deref().is_some_and(|sid| chat_sessions.contains(sid))
                     {
                         return None;
@@ -967,6 +1027,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                         t.opencode_companion.clone().filter(|s| crate::opencode_chat_tab::valid_id(s));
                     Some(Entry {
                         opencode_companion,
+                        parked_chat: t.parked_work().map(parked_row),
                         panes: crate::panes::saved::save(&t.panes),
                         ..Entry::opencode(folder.clone(), tabs.active == Some(t.id))
                     })
@@ -1478,6 +1539,7 @@ impl AppState {
                     chat: None,
                     opencode: false,
                     opencode_chat: None,
+                    parked_chat: None,
                     opencode_companion: None,
                     panes: None,
                     draft: None,
@@ -2249,7 +2311,7 @@ impl AppState {
     }
 
     fn restore_opencode(&mut self, item: Entry) {
-        if !item.reopens_in_chat(self.restore.opencode_choice, self.config.opencode_chat) {
+        if !item.reopens_in_chat(self.restore.opencode_choice) {
             let folder = item.cwd.clone();
             let id =
                 self.open_started(crate::opencode_tab::label(&folder), self.pal().muted, Term::empty(self.grid), true);
@@ -2264,7 +2326,7 @@ impl AppState {
             if item.active {
                 self.restore.active = Some(id);
             }
-            tab.pending_opencode = Some(Box::new(PendingTerminal { row: item, candidate }));
+            tab.reserve_terminal(item, candidate);
             self.start_opencode_lookup(id, self.restore.automatic);
             return;
         }
@@ -2278,6 +2340,28 @@ impl AppState {
                     self.restore.active = Some(id);
                 }
             }
+            Err(e) if item.has_saved_draft() && !item.cwd.is_dir() && !self.source.is_demo() => {
+                // Keep the saved text accessible locally even if its folder never returns.
+                let id = self.open_started(
+                    crate::opencode_tab::label(&item.cwd),
+                    self.pal().muted,
+                    Term::empty(self.grid),
+                    true,
+                );
+                let tab = self.tabs.get_mut(id).unwrap();
+                tab.folder = Some(item.cwd.clone());
+                tab.opencode = Some(item.cwd.clone());
+                if item.active {
+                    self.restore.active = Some(id);
+                }
+                if item.opencode_chat.is_some() {
+                    tab.parked_chat = item.saved_chat();
+                } else {
+                    tab.reserve_terminal(item, None);
+                }
+                self.wait_for_chat(id);
+                self.toast(e, Instant::now());
+            }
             Err(e) => {
                 self.defer_failed_tab(&item);
                 let label = crate::opencode_tab::label(&item.cwd);
@@ -2286,14 +2370,73 @@ impl AppState {
         }
     }
 
+    /// The reserved terminal has no process yet. Drop its lookup before opening
+    /// the picker so a late result cannot start a terminal behind the chat.
+    pub(crate) fn pick_instead_of_lookup(&mut self, id: u64) -> Option<String> {
+        let tab = self.tabs.get_mut(id)?;
+        let saved = &tab.pending_opencode.as_ref()?.row;
+        let hint = saved.saved_opencode_id().map(str::to_owned);
+        let panes = saved.panes.clone();
+        tab.opencode_lookup = None;
+        if let Some(panes) = panes {
+            let before = self.tabs.active;
+            self.restore_opencode_shells(&panes);
+            if let Some(active) = before {
+                self.show_tab(active);
+            }
+        }
+        hint
+    }
+
+    pub(crate) fn resume_from_picker(&mut self, id: u64) {
+        self.leave_pending_picker(id);
+        self.start_opencode_lookup(id, true);
+    }
+
+    // The user is now writing in a separate chat. Keep the old terminal
+    // available without starting a lookup or launching anything behind it.
+    pub(crate) fn park_lookup_after_picker(&mut self, id: u64) {
+        self.leave_pending_picker(id);
+        self.wait_for_chat(id);
+    }
+
+    fn wait_for_chat(&mut self, id: u64) {
+        let tab = self.tabs.get_mut(id).unwrap();
+        tab.opencode_lookup = Some(TerminalLookup::Chat);
+        tab.term = Term::empty(self.grid);
+        tab.term.feed(
+            b"Press Enter to retry chat. Use Review unfinished work in the tab menu to read or copy it offline.\r\n",
+        );
+    }
+
+    fn leave_pending_picker(&mut self, id: u64) {
+        let tab = self.tabs.get_mut(id).unwrap();
+        let pending = tab.pending_opencode.as_mut().unwrap();
+        pending.candidate = pending.row.saved_opencode_id().map(|sid| SessionTarget { id: sid.into(), project: None });
+        pending.row.panes = None; // Already reopened as separate shells.
+        tab.opencode_chat = None;
+        tab.flipping = None;
+        tab.opencode_batch = Some(self.restore.opencode_batch);
+    }
+
     pub(crate) fn retry_opencode_lookup(&mut self, id: u64) {
-        if self
-            .tabs
-            .get(id)
-            .is_some_and(|t| matches!(t.opencode_lookup, Some(TerminalLookup::Retry | TerminalLookup::Confirm)))
-        {
-            self.start_opencode_lookup(id, false);
-            self.drain_opencode_lookups(Instant::now());
+        match self.tabs.get(id).and_then(|t| t.opencode_lookup.as_ref()) {
+            Some(TerminalLookup::Chat) => return self.flip_opencode(id),
+            Some(TerminalLookup::Confirm) if !self.opencode_terminal_warned => {
+                self.warn_opencode_launch(id, crate::dialogs::Pending::ReopenOpencodeTerminal(id));
+                return;
+            }
+            Some(TerminalLookup::Confirm | TerminalLookup::Retry) => {}
+            _ => return,
+        }
+        self.start_opencode_lookup(id, false);
+        self.drain_opencode_lookups(Instant::now());
+    }
+
+    pub(crate) fn confirm_reopen_opencode_terminal(&mut self, id: u64) {
+        if self.tabs.get(id).is_some_and(|t| matches!(t.opencode_lookup, Some(TerminalLookup::Confirm))) {
+            self.opencode_terminal_warned = true;
+            self.retry_opencode_lookup(id);
         }
     }
 
@@ -2367,7 +2510,7 @@ impl AppState {
                     }
                 }
                 TerminalLookup::Ready(result) => result.clone(),
-                TerminalLookup::Confirm | TerminalLookup::Retry => continue,
+                TerminalLookup::Confirm | TerminalLookup::Retry | TerminalLookup::Chat => continue,
             };
             changed = true;
             let now = now.max(Instant::now());
@@ -2380,21 +2523,18 @@ impl AppState {
                     self.start_opencode_lookup(id, verified.automatic);
                     continue;
                 }
-                if verified.automatic && verified.session.is_some() {
-                    tab.opencode_lookup = Some(TerminalLookup::Confirm);
-                    tab.term = Term::empty(self.grid);
-                    tab.term.feed(b"Press Enter to reopen this session in OpenCode.\r\nThis can replace a running OpenCode server of another version.\r\n");
-                    continue;
-                }
             }
             if let Err(reason) = result
                 .map_err(str::to_owned)
-                .and_then(|v| self.start_resolved_terminal(id, v.session.map(|target| target.id), now))
+                .and_then(|v| self.start_resolved_terminal(id, v.session.map(|target| target.id), v.automatic, now))
             {
                 let tab = self.tabs.get_mut(id).unwrap();
                 tab.opencode_lookup = Some(TerminalLookup::Retry);
                 tab.term = Term::empty(self.grid);
                 tab.term.feed(b"Could not open the session. Press Enter to retry.\r\n");
+                if tab.opencode_work().parked {
+                    tab.term.feed(b"Use Review unfinished work in the tab menu to read or copy it offline.\r\n");
+                }
                 let message = format!("{}: {reason}", tab.label);
                 self.toast(message, now);
             }
@@ -2405,22 +2545,29 @@ impl AppState {
         changed
     }
 
-    fn start_resolved_terminal(&mut self, id: u64, session: Option<String>, now: Instant) -> Result<(), String> {
+    fn start_resolved_terminal(
+        &mut self,
+        id: u64,
+        session: Option<String>,
+        automatic: bool,
+        now: Instant,
+    ) -> Result<(), String> {
         use crate::opencode_tab::Start;
         let tab = self.tabs.get(id).unwrap();
         let item = &tab.pending_opencode.as_ref().unwrap().row;
         if let Some(sid) = &session
-            && let Some(other) = self.tabs.list.iter().find(|t| {
-                t.id != id
-                    && ((t.opencode_batch == tab.opencode_batch
-                        && t.opencode_lookup.is_none()
-                        && t.opencode_companion.as_ref() == Some(sid))
-                        || owns_chat(t, sid))
-            })
+            && let Some(other) = self
+                .tabs
+                .list
+                .iter()
+                .find(|t| t.id != id && (t.reserves_session(sid, tab) || t.owns_opencode_chat(sid)))
         {
             let other = other.id;
             let panes = item.panes.clone();
-            let message = format!("{} (duplicate session already open)", tab.label);
+            if tab.opencode_work().any() {
+                return Err("Session already open. Your unfinished work stays here. Close the other session tab before retrying.".into());
+            }
+            let message = format!("{} (duplicate session already open)", self.tabs.get(id).unwrap().label);
             if self.tabs.active == Some(id) {
                 self.show_tab(other);
             }
@@ -2429,6 +2576,13 @@ impl AppState {
                 self.restore_opencode_shells(&panes);
             }
             self.toast(message, now);
+            return Ok(());
+        }
+        if session.is_some() && (automatic || !self.opencode_terminal_warned) {
+            let tab = self.tabs.get_mut(id).unwrap();
+            tab.opencode_lookup = Some(TerminalLookup::Confirm);
+            tab.term = Term::empty(self.grid);
+            tab.term.feed(b"Press Enter to reopen this session in OpenCode.\r\nThis can replace a running OpenCode server of another version.\r\n");
             return Ok(());
         }
         let start = session.clone().map_or(Start::Fresh, Start::Session);
@@ -2459,31 +2613,30 @@ impl AppState {
     }
 
     fn reopen_opencode_chat(&mut self, item: &Entry) -> Result<u64, String> {
-        use crate::opencode_chat::types::Attach;
         // A terminal launch hint is never the identity of its pending picker.
         if item.opencode_chat.is_some()
             && let Some(sid) = item.saved_opencode_id()
-            && let Some(tab) = self.tabs.list.iter().find(|t| owns_chat(t, sid))
+            && let Some(tab) = self.tabs.list.iter().find(|t| t.owns_opencode_chat(sid))
         {
+            if item.has_saved_draft() {
+                return Err("Session already open. Your saved work is kept separately for retry.".into());
+            }
             let label = crate::opencode_tab::label(&item.cwd);
             self.restore.failures.push(format!("{label} (duplicate session already open)"));
-            if !item.has_saved_draft() {
-                return Ok(tab.id);
-            }
+            return Ok(tab.id);
         }
-        if let Some(oc) = &item.opencode_chat {
-            let attach = Attach {
-                folder: item.cwd.clone(),
-                session: oc.session.clone(),
-                planned_session: oc.planned_session.clone(),
-                project: oc.project.clone(),
-                unsent: oc.unsent.clone(),
-            };
-            return self.open_opencode_chat_tab(attach, oc.draft.clone());
+        if let Some((attach, draft)) = item.saved_chat() {
+            return self.open_opencode_chat_tab(attach, draft);
         }
         let id = self.browse_project_chat(item.cwd.clone(), item.opencode_companion.clone())?;
-        self.tabs.get_mut(id).unwrap().pending_opencode =
-            Some(Box::new(PendingTerminal { row: item.clone(), candidate: None }));
+        if item.parked_chat.is_some() {
+            let tab = self.tabs.get_mut(id).unwrap();
+            tab.flipping = Some(crate::opencode_chat_tab::Transition::Picking);
+            if item.has_saved_draft() {
+                self.toast("Session missing? Choose Review unfinished work from the tab menu.".into(), Instant::now());
+            }
+        }
+        self.tabs.get_mut(id).unwrap().reserve_terminal(item.clone(), None);
         Ok(id)
     }
 
@@ -2663,6 +2816,7 @@ mod tests {
             active: true,
             chat: None,
             opencode: false,
+            parked_chat: None,
             opencode_companion: None,
             opencode_chat: None,
             panes: Some(layout.clone()),
@@ -2715,6 +2869,7 @@ mod tests {
             chat: None,
             opencode: false,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: None,
             draft: None,
@@ -2778,6 +2933,7 @@ mod tests {
             chat: None,
             opencode: false,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: None,
             draft: None,
@@ -2819,6 +2975,7 @@ mod tests {
             chat: Some(true),
             opencode: false,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: None,
             draft: None,
@@ -2858,6 +3015,7 @@ mod tests {
             chat: None,
             opencode: false,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: None,
             draft: None,
@@ -3033,6 +3191,7 @@ mod tests {
             chat: None,
             opencode: false,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: None,
             draft: None,
@@ -3092,6 +3251,7 @@ mod tests {
             chat: None,
             opencode: false,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: None,
             draft: None,
@@ -3217,6 +3377,7 @@ mod tests {
             chat: Some(true),
             opencode: false,
             opencode_chat: None,
+            parked_chat: None,
             opencode_companion: None,
             panes: None,
             draft: None,
@@ -3633,14 +3794,14 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_opencode_chat_rows_merge_drafts_and_unsent_in_decode_union_and_restore() {
+    fn duplicate_chat_work_stays_separate_through_decode_union_and_restore() {
         use crate::opencode_chat::types::{Attach, Unsent};
 
         let mut app = AppState::new(Source::Demo, None, Default::default());
         app.apply_scan(crate::demo::scan(&app.config));
         let folder = app.sessions[0].cwd.clone();
 
-        // 1. decode merges two rows of the same session: both drafts and both unsent lists survive.
+        // 1. Keep each draft with its own unsent list.
         let raw = json!([
             {
                 "kind": "opencode",
@@ -3664,13 +3825,16 @@ mod tests {
         ])
         .to_string();
         let decoded = decode(&raw);
-        assert_eq!(decoded.len(), 1);
-        let oc = decoded[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(oc.project.as_deref(), Some("proj_dup"));
-        assert_eq!(oc.draft.as_deref(), Some("first draft\n\nsecond draft"));
-        assert_eq!(oc.unsent, [Unsent::new("m1", "unsent one"), Unsent::new("m2", "unsent two")]);
+        assert_eq!(decoded.len(), 2);
+        let first = decoded[0].opencode_chat.as_ref().unwrap();
+        assert_eq!(first.draft.as_deref(), Some("first draft"));
+        assert_eq!(first.unsent, [Unsent::new("m1", "unsent one")]);
+        let second = decoded[1].opencode_chat.as_ref().unwrap();
+        assert_eq!(second.project.as_deref(), Some("proj_dup"));
+        assert_eq!(second.draft.as_deref(), Some("second draft"));
+        assert_eq!(second.unsent, [Unsent::new("m1", "unsent one"), Unsent::new("m2", "unsent two")]);
 
-        // 2. union merges a second row's differing draft and unsent messages into the kept row.
+        // 2. Autosave may discard only identical copies of work.
         let kept = Entry::opencode_chat(
             folder.clone(),
             true,
@@ -3695,14 +3859,10 @@ mod tests {
             },
             0,
         );
-        let merged = autosave::union(vec![kept], [extra]);
-        assert_eq!(merged.len(), 1);
-        let oc_u = merged[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(oc_u.project.as_deref(), Some("proj_u"));
-        assert_eq!(oc_u.draft.as_deref(), Some("open draft\n\nother window draft"));
-        assert_eq!(oc_u.unsent, [Unsent::new("u1", "first unsent"), Unsent::new("u2", "second unsent")]);
+        let combined = autosave::union(vec![kept.clone()], [kept.clone(), extra.clone()]);
+        assert_eq!(combined, [kept, extra]);
 
-        // 3. restore_opencode on an already-open session merges draft and unsent into the open tab.
+        // 3. The second row stays available for retry without touching the live chat.
         let tab_id = app
             .open_opencode_chat_tab(
                 Attach {
@@ -3727,15 +3887,16 @@ mod tests {
             },
             0,
         );
-        app.restore_opencode(saved);
+        app.restore_opencode(saved.clone());
+        assert_eq!(app.restore.kept[0].opencode_chat, saved.opencode_chat);
         assert_eq!(app.tabs.list.len(), 1, "still only one tab for ses_open");
         let pane = app.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap();
-        assert_eq!(pane.draft().as_deref(), Some("live draft\n\nrestored draft"));
-        assert_eq!(pane.attach().unsent, [Unsent::new("k1", "already here"), Unsent::new("k2", "from disk")]);
+        assert_eq!(pane.draft().as_deref(), Some("live draft"));
+        assert_eq!(pane.attach().unsent, [Unsent::new("k1", "already here")]);
     }
 
     #[test]
-    fn opencode_chat_merge_and_decode_never_clip_or_drop_past_limits() {
+    fn opencode_chat_union_and_decode_never_clip_or_drop_past_limits() {
         use crate::opencode_chat::types::Unsent;
 
         let folder = std::env::temp_dir().join("cs-oc-merge-full");
@@ -3768,20 +3929,9 @@ mod tests {
             },
             0,
         );
-        let merged = autosave::union(vec![kept], [extra]);
-        assert_eq!(merged.len(), 1);
-        let oc = merged[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(
-            oc.draft.as_deref().map(str::len),
-            Some(part_a.len() + 2 + part_b.len()),
-            "merged draft > 1 MiB must be preserved whole without clipping"
-        );
-        assert_eq!(oc.unsent.len(), 40, "merged unsent messages past 32 must all be preserved");
-
-        let decoded = decode(&encode(merged));
-        let oc2 = decoded[0].opencode_chat.as_ref().unwrap();
-        assert_eq!(oc2.draft.as_deref().map(str::len), Some(part_a.len() + 2 + part_b.len()));
-        assert_eq!(oc2.unsent.len(), 40);
+        let combined = autosave::union(vec![kept.clone()], [extra.clone()]);
+        assert_eq!(combined, [kept, extra]);
+        assert_eq!(decode(&encode(combined.clone())), combined);
     }
 
     #[test]
@@ -3795,6 +3945,14 @@ mod tests {
         app.restore_with_opencode(Instant::now(), true);
         assert_eq!(app.tabs.shown().unwrap().resume_id.as_ref(), Some(&claude));
         assert!(app.tabs.list[1].is_opencode_chat());
+    }
+
+    fn accept_launch_warning(app: &mut AppState) {
+        assert!(matches!(
+            app.dialog,
+            Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::ReopenOpencodeTerminal(_), .. })
+        ));
+        crate::dialogs::click(app, Instant::now(), crate::dialogs::OK, 0.0);
     }
 
     #[test]
@@ -3818,9 +3976,12 @@ mod tests {
         ]
         .into();
         app.restore_with_opencode(Instant::now(), false);
+        assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Confirm)));
+        app.retry_opencode_lookup(app.tabs.list[0].id);
+        accept_launch_warning(&mut app);
         assert_eq!(app.tabs.list[0].opencode_companion.as_deref(), Some("ses_clean"));
         assert_eq!(app.tabs.list[1].opencode_chat.as_ref().unwrap().draft().as_deref(), Some("keep draft"));
-        assert_eq!(app.tabs.list[2].opencode_chat_unsent_count(), 1);
+        assert_eq!(app.tabs.list[2].opencode_work().unsent, 1);
 
         app.restore.pending.push_back(Entry::opencode(folder, true));
         app.restore_with_opencode(Instant::now(), true);
@@ -4209,6 +4370,7 @@ mod tests {
                 let tab = app.tabs.shown().unwrap();
                 assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
                 app.retry_opencode_lookup(tab.id);
+                accept_launch_warning(&mut app);
                 wait_for_lookups(&mut app);
             } else {
                 app.restore_opencode(row);
@@ -4228,11 +4390,8 @@ mod tests {
             expire_held_lookup(&mut app);
             assert_eq!(server.requests().iter().filter(|r| r.path == "/api/session").count(), 2);
             let tab = &app.tabs.list[0];
-            if automatic {
-                assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
-            } else {
-                assert_eq!(tab.opencode_companion.as_deref(), Some("ses_latest"));
-            }
+            assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
+            assert!(tab.opencode_companion.is_none());
         }
     }
 
@@ -4247,6 +4406,7 @@ mod tests {
         assert!(tab.opencode_companion.is_none());
         assert_eq!(tab.opencode_chat_action(), Some("Browse sessions in Switch's chat…"));
         app.retry_opencode_lookup(tab.id);
+        accept_launch_warning(&mut app);
         wait_for_lookups(&mut app);
         let tab = app.tabs.shown().unwrap();
         assert_eq!(tab.opencode_companion.as_deref(), Some("ses_latest"));
@@ -4272,6 +4432,7 @@ mod tests {
                 repeat: false,
             },
         );
+        accept_launch_warning(&mut app);
         wait_for_lookups(&mut app);
         assert!(app.tabs.shown().unwrap().term.screen.row_text(0).contains("--session ses_latest"));
         assert_eq!(server.requests().iter().filter(|r| r.path == "/api/session/ses_latest").count(), 2);
@@ -4308,6 +4469,18 @@ mod tests {
     }
 
     #[test]
+    fn restore_does_not_reserve_a_hidden_terminal_session() {
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        let first = app
+            .open_opencode_tab(std::path::Path::new("atlas"), crate::opencode_tab::Start::Session("ses_a".into()))
+            .unwrap();
+        let other = app.open_opencode_tab(std::path::Path::new("atlas"), crate::opencode_tab::Start::Fresh).unwrap();
+        assert!(app.tabs.get(first).unwrap().reserves_session("ses_a", app.tabs.get(other).unwrap()));
+        app.flip_opencode(first);
+        assert!(!app.tabs.get(first).unwrap().reserves_session("ses_a", app.tabs.get(other).unwrap()));
+    }
+
+    #[test]
     fn earlier_split_terminal_wins_duplicate_in_both_lookup_orders() {
         use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
         use std::sync::{Arc, Mutex, mpsc};
@@ -4336,11 +4509,14 @@ mod tests {
             // The list is gated, so the first metadata request must be the exact row's.
             let (list, release_list) = gate("/api/session", json!({"data":[row]}));
             let (exact, release_exact) = gate("/api/session/ses_latest", json!({"data":row}));
-            server.on_next(
-                "GET",
-                "/api/session/ses_latest",
-                ResponseAction::Json { status: 200, body: json!({"data":row}) },
-            );
+            // The folder lookup verifies the session, then confirmation verifies it again.
+            for _ in 0..2 {
+                server.on_next(
+                    "GET",
+                    "/api/session/ses_latest",
+                    ResponseAction::Json { status: 200, body: json!({"data":row}) },
+                );
+            }
             let mut app = AppState::new(Source::Demo, None, Default::default());
             app.apply_scan(crate::demo::scan(&app.config));
             let claude = app.sessions[2].id.clone();
@@ -4367,11 +4543,16 @@ mod tests {
             app.continue_paused_restore(Instant::now());
             assert_eq!(app.tabs.shown().unwrap().resume_id.as_ref(), Some(&claude));
             assert!(app.tabs.list[2].opencode_lookup.is_some());
-            assert_eq!(app.tabs.list[0].opencode_lookup.is_some(), exact_first);
+            assert!(app.tabs.list[0].opencode_lookup.is_some());
             late.send(()).unwrap();
             wait_for_lookups(&mut app);
             assert_eq!(app.tabs.list.len(), 2);
             assert_eq!(app.tabs.list[0].id, first);
+            assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Confirm)));
+            app.retry_opencode_lookup(first);
+            assert_eq!(app.tabs.active, Some(first));
+            accept_launch_warning(&mut app);
+            wait_for_lookups(&mut app);
             assert!(app.tabs.list[0].panes.is_split());
             assert_eq!(app.tabs.list[0].opencode_companion.as_deref(), Some("ses_latest"));
             assert_eq!(app.tabs.list[1].resume_id.as_ref(), Some(&claude));
@@ -4426,6 +4607,11 @@ mod tests {
                 if draft.is_some() {
                     assert_eq!(tab.opencode_chat.as_ref().unwrap().draft(), draft);
                 } else {
+                    assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
+                    app.retry_opencode_lookup(tab.id);
+                    accept_launch_warning(&mut app);
+                    wait_for_lookups(&mut app);
+                    let tab = app.tabs.shown().unwrap();
                     assert_eq!(tab.opencode_companion.as_deref(), Some("ses_latest"));
                     assert!(tab.term.screen.row_text(0).contains("--session ses_latest"));
                 }
@@ -4470,7 +4656,7 @@ mod tests {
             assert_eq!(app.tabs.list.len(), 4);
             assert!(app.tabs.shown().unwrap().pending_opencode.is_some());
             assert!(app.tabs.shown().unwrap().opencode_chat_session().is_none());
-            assert_eq!(app.tabs.list.iter().filter(|t| owns_chat(t, "ses_split")).count(), 1);
+            assert_eq!(app.tabs.list.iter().filter(|t| t.owns_opencode_chat("ses_split")).count(), 1);
             assert!(app.tabs.shown().unwrap().is_opencode_chat());
             let shells: Vec<_> = app
                 .tabs
@@ -4484,7 +4670,7 @@ mod tests {
     }
 
     #[test]
-    fn companion_reopen_offers_chat_and_terminal_and_defaults_to_the_setting() {
+    fn companion_reopen_keeps_terminal_unless_chat_is_chosen() {
         use crate::state::Target;
         use mdshared_text::Bitmap;
         use mdshared_ui::gfx::{Gfx, Painter};
@@ -4512,11 +4698,15 @@ mod tests {
                     app.begin_tab_restore(Instant::now());
                 }
                 let tab = app.tabs.shown().unwrap();
-                assert_eq!(tab.is_opencode_chat(), choice.unwrap_or(setting));
+                assert_eq!(tab.is_opencode_chat(), choice.unwrap_or(false));
                 if tab.is_opencode_chat() {
                     assert!(tab.opencode_chat_session().is_none(), "confirm the terminal's launch ID in the picker");
                 } else {
-                    assert_eq!(tab.opencode_companion.as_deref(), Some("ses_known"));
+                    assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
+                    let id = tab.id;
+                    app.retry_opencode_lookup(id);
+                    accept_launch_warning(&mut app);
+                    assert_eq!(app.tabs.get(id).unwrap().opencode_companion.as_deref(), Some("ses_known"));
                 }
                 assert!(app.restore.opencode_choice.is_none());
             }
@@ -4573,6 +4763,9 @@ mod tests {
         // Clicking Reopen opens the exact saved session (not `--continue`).
         next.begin_tab_restore(Instant::now());
         assert_eq!(next.tabs.list.len(), 1);
+        assert!(matches!(next.tabs.list[0].opencode_lookup, Some(TerminalLookup::Confirm)));
+        next.retry_opencode_lookup(next.tabs.list[0].id);
+        accept_launch_warning(&mut next);
         let tab = &next.tabs.list[0];
         assert_eq!(tab.opencode_companion.as_deref(), Some("ses_comp_99"));
         assert!(tab.term.screen.row_text(0).contains("--session ses_comp_99"));
@@ -4836,4 +5029,49 @@ mod tests {
         next.dismiss_tab_restore();
         assert!(decode(&std::fs::read_to_string(file).unwrap()).is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn flip_preserves_slot_shell_draft_and_unsent_across_restore() {
+    use crate::opencode_chat::types::{Attach, SessionTarget, Unsent};
+    use crate::opencode_chat_tab::HostAction;
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.apply_scan(crate::demo::scan(&app.config));
+    let folder = app.sessions[0].cwd.clone();
+    let attach = Attach {
+        folder: folder.clone(),
+        session: Some("ses_flip".into()),
+        unsent: vec![Unsent::new("msg_first", "unsent")],
+        ..Default::default()
+    };
+    let id = app.open_opencode_chat_tab(attach.clone(), Some("taken back".into())).unwrap();
+    app.flip_opencode(id);
+    assert!(app.tabs.shown().unwrap().is_opencode_chat());
+    crate::dialogs::click(&mut app, Instant::now(), crate::dialogs::OK, 0.0);
+    assert_eq!(app.tabs.active, Some(id));
+    let rows = decode(&encode(snapshot(&app.tabs)));
+    let row = &rows[0];
+    assert!(!row.reopens_in_chat(None));
+    assert_eq!(row.parked(), Some((attach, Some("taken back".into()))));
+    let tab = app.tabs.get_mut(id).unwrap();
+    let pid = tab.panes.split(crate::panes::Axis::Right, Term::empty(app.grid)).unwrap();
+    tab.panes.folders.push((pid, folder.clone()));
+    app.flip_opencode(id);
+    let tab = app.tabs.shown().unwrap();
+    assert!(tab.opencode_chat_session().is_none());
+    assert!(tab.panes.is_split());
+    assert_eq!(tab.opencode_companion.as_deref(), Some("ses_flip"));
+    app.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![HostAction::OpenSession(Some(SessionTarget { id: "ses_flip".into(), project: None }))],
+    );
+    assert_eq!(app.tabs.active, Some(id));
+    assert_eq!(app.tabs.list[0].id, id);
+    assert_eq!(app.tabs.list[1].folder.as_ref(), Some(&folder));
+    let chat = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(chat.draft().as_deref(), Some("taken back"));
+    assert_eq!(chat.attach().unsent[0].text, "unsent");
+    assert!(decode(&encode(snapshot(&app.tabs)))[0].reopens_in_chat(None));
 }

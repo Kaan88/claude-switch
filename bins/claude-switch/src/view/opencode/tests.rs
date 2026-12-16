@@ -590,10 +590,10 @@ fn outgoing_messages_expose_expected_buttons_and_send_commands() {
             port.take_commands(),
             vec![
                 Command::TakeBack { operation: 1, id: "q1".into() },
-                Command::Resend("u1".into()),
-                Command::TakeBack { operation: 2, id: "u1".into() },
-                Command::Resend("f1".into()),
-                Command::TakeBack { operation: 3, id: "f1".into() },
+                Command::Resend { operation: 2, id: "u1".into() },
+                Command::TakeBack { operation: 3, id: "u1".into() },
+                Command::Resend { operation: 4, id: "f1".into() },
+                Command::TakeBack { operation: 5, id: "f1".into() },
             ]
         );
         click(&mut pane, u_resend, now);
@@ -1375,7 +1375,7 @@ fn seeded_attach_staged_send_and_port_send_failure_keep_draft_and_show_notice() 
 }
 
 #[test]
-fn merge_saved_dispatches_command_adopt_and_waits_for_core_reconciliation() {
+fn submit_adoptions_dispatches_command_adopt_and_waits_for_core_reconciliation() {
     let port = FakePort::new();
     port.push_status(ready_status());
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), "live draft".into());
@@ -1383,7 +1383,7 @@ fn merge_saved_dispatches_command_adopt_and_waits_for_core_reconciliation() {
     let pal = light_pal();
 
     let saved = vec![Unsent::new("msg_dup_1", "maybe already delivered")];
-    pane.merge_saved(Some("second draft"), &saved);
+    assert!(pane.submit_adoptions(saved.clone()).is_empty());
 
     // Must dispatch Command::Adopt (never Command::Send) and NOT expose Resend/Take Back yet.
     assert_eq!(port.take_commands(), vec![Command::Adopt { operation: 1, unsent: saved.clone() }]);
@@ -1407,7 +1407,7 @@ fn merge_saved_dispatches_command_adopt_and_waits_for_core_reconciliation() {
     let resend_r = pane.outgoing_hit_rect(&OutgoingHit::Resend("msg_dup_1".into())).expect("Resend offered");
     pane.pointer_press(resend_r.cx(), resend_r.cy(), Button::Left, 1, Mods::default(), now);
     pane.pointer_release(resend_r.cx(), resend_r.cy(), Button::Left, Mods::default(), now);
-    assert_eq!(port.take_commands(), vec![Command::Resend("msg_dup_1".into())]);
+    assert_eq!(port.take_commands(), vec![Command::Resend { operation: 2, id: "msg_dup_1".into() }]);
 }
 
 #[test]
@@ -1494,7 +1494,7 @@ fn adopted_unsent_survives_stale_status_until_operation_ack() {
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
 
     let saved = vec![Unsent::new("msg_adopt_keep", "still pending"), Unsent::new("msg_adopt_done", "already there")];
-    pane.merge_saved(None, &saved);
+    assert!(pane.submit_adoptions(saved.clone()).is_empty());
     assert_eq!(port.take_commands(), vec![Command::Adopt { operation: 1, unsent: saved.clone() }]);
 
     // A stale Status queued BEFORE Adopt was processed must NOT wipe adopting_unsent.
@@ -1547,7 +1547,7 @@ fn old_adoption_status_cannot_retire_a_later_cancellation_for_that_id() {
     let port = FakePort::new();
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let mut saved = Unsent::new("msg_same", "keep the intent");
-    pane.merge_saved(None, std::slice::from_ref(&saved));
+    pane.unadopted_unsent = pane.submit_adoptions(vec![saved.clone()]);
     let old_status = Status {
         outgoing: vec![Outgoing { id: saved.id.clone(), text: saved.text.clone(), state: SendState::Queued }],
         acknowledged_operation: 1,
@@ -1556,7 +1556,7 @@ fn old_adoption_status_cannot_retire_a_later_cancellation_for_that_id() {
     // This duplicate row has a newer intent, but the first attempt to hand it to the port fails.
     saved.cancelling = true;
     port.set_reject_sends(true);
-    pane.merge_saved(None, std::slice::from_ref(&saved));
+    pane.unadopted_unsent = pane.submit_adoptions(vec![saved.clone()]);
     port.set_reject_sends(false);
     port.push_status(old_status.clone());
     assert!(pane.drain());
@@ -1847,4 +1847,121 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
     pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
     assert!(!pane.panel_overlay_open());
+}
+
+#[test]
+fn handover_checkpoints_once_and_recovers_refusal() {
+    use crate::opencode_chat_tab::ChatPane;
+    for reject in [false, true] {
+        let port = FakePort::new();
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/demo"), "Continue here".into());
+        pane.arm_handover();
+        let now = Instant::now();
+        let mut status = ready_status();
+        status.session = None;
+        status.session_sync_pending = true;
+        port.push_status(status.clone());
+        pane.drain();
+        assert!(!pane.stage_handover(now));
+        status.session_sync_pending = false;
+        port.push_status(status);
+        pane.drain();
+        assert!(pane.stage_handover(now));
+        assert!(pane.switching_blocked());
+        assert_eq!(pane.attach().unsent[0].text, "Continue here");
+        assert!(port.take_commands().is_empty());
+        pane.tag_staged_ops(7);
+        port.set_reject_sends(reject);
+        pane.dispatch_staged_ops(7);
+        assert!(!pane.stage_handover(now));
+        pane.dispatch_staged_ops(8);
+        assert_eq!(port.take_commands().len(), usize::from(!reject));
+        assert_eq!(pane.draft(), if reject { "Continue here" } else { "" });
+    }
+}
+#[test]
+fn switching_waits_for_send_and_take_back_confirmation() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/demo"), String::new());
+    for state in [
+        SendState::Sending,
+        SendState::Uncertain,
+        SendState::Cancelling,
+        SendState::CancelUnconfirmed,
+        SendState::Failed("offline".into()),
+    ] {
+        let mut status = ready_status();
+        status.outgoing.push(Outgoing { id: "msg_1".into(), text: "keep".into(), state: state.clone() });
+        port.push_status(status);
+        pane.drain();
+        assert_eq!(pane.switching_blocked(), !matches!(state, SendState::Failed(_)));
+    }
+}
+
+#[test]
+fn resend_blocks_switch_until_worker_acknowledges() {
+    use crate::opencode_chat_tab::ChatPane;
+    let now = Instant::now();
+    let port = FakePort::new();
+    let mut status = ready_status();
+    status.outgoing =
+        vec![Outgoing { id: "failed".into(), text: "send again".into(), state: SendState::Failed("refused".into()) }];
+    port.push_status(status.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    draw_frame(&mut pane, &dark_pal(), 900., 640., 1., now);
+    let rect = pane.outgoing_hit_rect(&OutgoingHit::Resend("failed".into())).unwrap();
+    assert!(!pane.switching_blocked());
+    click(&mut pane, rect, now);
+    assert!(pane.switching_blocked());
+    click(&mut pane, rect, now);
+    assert_eq!(port.take_commands(), vec![Command::Resend { operation: 1, id: "failed".into() }]);
+    port.push_status(status.clone());
+    pane.drain();
+    assert!(pane.switching_blocked());
+    status.acknowledged_operation = 1;
+    port.push_status(status);
+    pane.drain();
+    assert!(!pane.switching_blocked());
+}
+
+#[test]
+fn current_request_error_and_retained_answer_have_separate_lines() {
+    use crate::opencode_chat::types::{AskKey, AskKind};
+    let port = FakePort::new();
+    let mut st = ready_status();
+    let permission = |id: &str| {
+        Ask::Permission(PermissionAsk {
+            key: AskKey { session: "ses_01".into(), id: id.into(), revision: 1 },
+            subagent: None,
+            action: "edit".into(),
+            resources: vec!["src/main.rs".into()],
+            save: vec![],
+            message: None,
+            incomplete: false,
+        })
+    };
+    st.asks = vec![permission("old")];
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.asks.reject_fields.values_mut().next().unwrap().field.set_text("unsent");
+    Arc::make_mut(&mut st.request_lists).settled.insert(
+        (AskKind::Permission, "ses_01".into(), "old".into()),
+        crate::opencode_chat::types::RequestOutcome::Closed,
+    );
+    st.asks = vec![permission("new")];
+    port.push_status(st.clone());
+    pane.drain();
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900., 760., 1., now);
+    let y = pane.layout.asks.y;
+    st.notice = Some("OpenCode refused the new reply.".into());
+    port.push_status(st);
+    pane.drain();
+    let lines = pane.notice_lines();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].0, "OpenCode refused the new reply.");
+    assert!(lines[1].0.contains("Review unfinished work"));
+    draw_frame(&mut pane, &dark_pal(), 900., 760., 1., now);
+    assert_eq!(pane.layout.asks.y, y - super::NOTICE_LINE_H);
 }

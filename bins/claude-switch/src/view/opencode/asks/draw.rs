@@ -25,15 +25,30 @@ impl Asks {
     pub(super) fn draw_inner(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool) {
         let Some(front) = self.asks.first().cloned() else {
             self.painted = PaintedLayout::default();
+            if let Some(notice) = self.retained_notice() {
+                let clip = p.clip(area);
+                look::raised_box(p, pal, area, false);
+                let w = (area.w - 2.0 * INSET).max(0.0);
+                p.text(Face::Ui, BODY_SIZE, area.x + INSET, area.cy() - 10.0, notice, pal.text, w);
+                p.text(
+                    Face::Ui,
+                    NOTE_SIZE,
+                    area.x + INSET,
+                    area.cy() + 10.0,
+                    "Tab menu > Review unfinished work",
+                    pal.muted,
+                    w,
+                );
+                p.restore(clip);
+            }
             return;
         };
         let ask_key = front.key().clone();
         let dkey = draft_key(&front);
         let mut painted = PaintedLayout { area, key: Some(ask_key.clone()), ..PaintedLayout::default() };
         let total_asks = self.asks.len();
-        let enabled = !self.is_disabled_for_paint(&ask_key);
-        let status =
-            layout::status_line(self.pending.as_ref(), &ask_key, self.notice.as_ref().map(|(s, w)| (s.as_str(), *w)));
+        let enabled = !self.is_pending();
+        let status = self.status_line();
         let strong = self.focus.is_some();
         look::raised_box(p, pal, area, strong);
 

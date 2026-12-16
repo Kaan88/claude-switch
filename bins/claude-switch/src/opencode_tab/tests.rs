@@ -64,6 +64,7 @@ fn new_opencode_tab_asks_for_a_folder_only_and_opens_a_tab_that_is_no_claude_ses
 #[test]
 fn continue_in_opencode_opens_beside_the_source_tab_and_records_nothing() {
     let mut st = demo();
+    st.config.opencode_chat = false;
     let session = st.sessions[3].clone();
     let marks = format!("{:?}", st.marks);
     let claude = st.tabs.open(
@@ -82,6 +83,7 @@ fn continue_in_opencode_opens_beside_the_source_tab_and_records_nothing() {
     let tab = st.continue_in_opencode(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap();
     let ids: Vec<_> = st.tabs.list.iter().map(|t| t.id).collect();
     let at = ids.iter().position(|&id| id == claude).unwrap();
+    assert!(!st.tabs.get(tab).unwrap().is_opencode_chat());
     assert_eq!(ids[at + 1], tab, "next to the source session's tab");
     assert_eq!(st.tabs.get(tab).unwrap().opencode.as_deref(), Some(session.cwd.as_path()));
     assert_eq!(format!("{:?}", st.marks), marks, "no Claude provenance for an OpenCode tab");

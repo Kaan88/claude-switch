@@ -15,11 +15,11 @@ use unicode_normalization::{char::is_combining_mark, is_nfc, is_nfkc};
 use unicode_security::skeleton;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk, PermissionAsk};
+use crate::opencode_chat::types::{Ask, Field, FieldKind, FormAsk, PermissionAsk};
 use crate::view::look;
 use crate::view::text::TextLayout;
 
-use super::{FormDraft, PendingReply};
+use super::FormDraft;
 
 pub(super) const INSET: f32 = look::INSET;
 pub(super) const TOP_PAD: f32 = 14.0;
@@ -425,18 +425,6 @@ pub(super) fn action_buttons_height(primary: &str, secondary: &str, inner_w: f32
     let pw = p.measure(Face::Semibold, 12.5, primary) + 28.0;
     let sw = p.measure(Face::Semibold, 12.5, secondary) + 28.0;
     if pw + sw + BUTTON_GAP <= inner_w { BUTTON_H } else { BUTTON_H * 2.0 + BUTTON_GAP }
-}
-
-/// Status line text (warning or muted) if anything should be shown in the card's footer.
-pub(super) fn status_line(
-    pending: Option<&PendingReply>,
-    ask_key: &AskKey,
-    notice: Option<(&str, bool)>,
-) -> Option<(String, bool)> {
-    if pending.is_some_and(|p| &p.key == ask_key) {
-        return Some(("Sending…".into(), false));
-    }
-    notice.map(|(text, warn)| (text.to_owned(), warn))
 }
 
 /// Computes the natural (uncapped) height and the capped height for `ask`.

@@ -57,7 +57,11 @@ impl Restore {
 
 /// What makes two rows the same tab.
 pub(super) fn key(row: &Entry) -> String {
-    if let Some(oc) = &row.opencode_chat {
+    if row.opencode && row.has_saved_draft() {
+        // A session can have independent drafts in different windows.
+        // Only an identical copy (apart from focus and offer age) can replace it.
+        row.answer_key()
+    } else if let Some(oc) = &row.opencode_chat {
         match (&oc.session, &oc.planned_session) {
             (Some(sid), _) => format!("opencode-chat\nsession\n{sid}"),
             (None, Some(psid)) => format!("opencode-chat\nplanned\n{psid}"),
@@ -108,12 +112,7 @@ pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDe
 impl AppState {
     pub(super) fn update_retry_rows(&self) -> Vec<Entry> {
         // Both an unresolved terminal and an unconfirmed picker still own the offer.
-        let pending = self
-            .tabs
-            .list
-            .iter()
-            .filter_map(|tab| tab.pending_opencode.as_ref().map(|saved| saved.row.clone()))
-            .collect();
+        let pending = self.tabs.list.iter().filter_map(|tab| tab.pending_terminal_row()).collect();
         self.rows_to_save(pending).into_iter().filter(|row| row.offered == UPDATE_RETRY).collect()
     }
 

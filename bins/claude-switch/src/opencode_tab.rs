@@ -86,6 +86,9 @@ impl AppState {
             term.feed(format!("Demo OpenCode tab ({what}); no program started\r\n").as_bytes());
             return Ok(term);
         }
+        if matches!(start, Start::Session(_)) && !self.opencode_terminal_warned {
+            return Err("Confirm the OpenCode server replacement warning before opening a session.".into());
+        }
         let l = launch(&program()?, folder, start);
         let spawn = || {
             let (l, ..) = self.tab_launch(&l, None, None, false)?;
@@ -118,8 +121,18 @@ impl AppState {
         if !self.source.is_demo() && !session.cwd.is_dir() {
             return Err("The original session folder is not available.".into());
         }
-        let prompt = first_prompt(text, saved)?;
-        let tab = self.open_opencode_tab(&session.cwd, Start::Prompt(prompt))?;
+        let tab = if self.config.opencode_chat {
+            crate::compact_open::validate_prompt(text)?;
+            let id = self.open_opencode_chat_tab(
+                crate::opencode_chat::types::Attach { folder: session.cwd.clone(), ..Default::default() },
+                Some(text.into()),
+            )?;
+            self.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().arm_handover();
+            self.autosave_soon(std::time::Instant::now());
+            id
+        } else {
+            self.open_opencode_tab(&session.cwd, Start::Prompt(first_prompt(text, saved)?))?
+        };
         if let Some(source) = self.tabs.by_session(&session.id, |t| t.id != tab).map(|t| t.id) {
             self.tabs.place_after(tab, source);
         }

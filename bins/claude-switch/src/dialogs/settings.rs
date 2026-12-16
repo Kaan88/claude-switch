@@ -626,7 +626,7 @@ fn opencode(st: &AppState) -> Vec<Row> {
         check("claude-workers", h.workers_check.as_ref(), st.helper_testing(crate::helpers_offer::Piece::Workers));
     [
         Row::toggle(SET_OPENCODE_CHAT, "Use Switch's own chat for new OpenCode tabs", st.config.opencode_chat)
-            .help("Applies to Reopen too. Handovers stay in the terminal."),
+            .help("Also use chat for handovers to OpenCode. Switch views from the tab strip."),
         Row::toggle(SET_OC_SESSIONS, crate::list::opencode::LABEL, st.config.show_opencode_sessions)
             .help("In Sessions and the command palette."),
         Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: no Workers page. Tested when on."),
@@ -1566,11 +1566,14 @@ mod tests {
         use mdshared_ui::gfx::Gfx;
 
         let mut st = AppState::new(Source::Demo, Some(true), WindowFile::default());
-        assert!(!st.config.opencode_chat, "off by default");
+        assert!(st.config.opencode_chat);
         let Dialog::Settings(mut page) = settings_page(&mut st, Some(OPENCODE)) else {
             panic!("Settings must be open")
         };
         assert_eq!(page.category(), OPENCODE);
+        assert!(page.form.rows().iter().any(|row| matches!(row,
+            Row::Toggle { id: SET_OC_SESSIONS, label, value: true, .. } if label == crate::list::opencode::LABEL
+        )));
         let help = page
             .form
             .rows()
@@ -1579,7 +1582,7 @@ mod tests {
                 Row::Toggle { id, label, value, help }
                     if *id == SET_OPENCODE_CHAT && label == "Use Switch's own chat for new OpenCode tabs" =>
                 {
-                    assert!(!value);
+                    assert!(*value);
                     Some(help.clone())
                 }
                 _ => None,
@@ -1613,8 +1616,8 @@ mod tests {
         }
         st.dialog = Some(Dialog::Settings(page));
 
-        settings_outcome(&mut st, Outcome::Changed { id: SET_OPENCODE_CHAT, value: Value::Bool(true) });
-        assert!(st.config.opencode_chat);
+        settings_outcome(&mut st, Outcome::Changed { id: SET_OPENCODE_CHAT, value: Value::Bool(false) });
+        assert!(!st.config.opencode_chat && st.config.show_opencode_sessions);
         settings_outcome(&mut st, Outcome::Changed { id: SET_OC_SESSIONS, value: Value::Bool(false) });
         assert!(!st.config.show_opencode_sessions);
         assert!(st.scan_job.is_none());

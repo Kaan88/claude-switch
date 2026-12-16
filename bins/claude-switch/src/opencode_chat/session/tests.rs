@@ -768,8 +768,9 @@ fn property_answer_before_and_after_event() {
         });
         if reply_first {
             h.reply(ticket, Ok(Value::Null));
-            // Still waits for event (or confirm timer) before vanishing.
-            assert_eq!(h.status.asks.len(), 1);
+            // The worker still awaits confirmation, but the card is no longer editable.
+            assert!(h.status.asks.is_empty());
+            assert!(h.chat.asks.next_deadline().is_some());
             h.feed(Input::Event { generation: 1, event: replied_ev });
         } else {
             h.feed(Input::Event { generation: 1, event: replied_ev });
@@ -914,7 +915,7 @@ fn not_sent_retries_once_connected_but_lost_never_auto_resends() {
     assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
 
     // Explicit user Resend sends the exact same ID again.
-    h.feed(Input::Command(Command::Resend(id1.clone())));
+    h.feed(Input::Command(Command::Resend { operation: 0, id: id1.clone() }));
     let (rt, rreq) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("explicit resend");
     assert!(matches!(rreq, Request::Prompt { id, text, .. } if id == id1 && text == "Ambiguous"));
     assert_eq!(h.prompt_count(), 2);
@@ -1198,6 +1199,9 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
         h.reply(ticket, res);
     }
 
+    assert!(h.status.request_lists.forms.contains_key("ses_001"));
+    assert!(!h.status.request_lists.forms.contains_key("ses_child"));
+    assert!(!h.status.request_lists.permissions.contains_key("ses_child"));
     // Machine asks child's permissions and forms.
     let (cp, _) =
         h.take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child")).expect("child perms");
@@ -1209,6 +1213,8 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
     );
     h.reply(cf, Ok(json!({"data": []})));
 
+    assert!(h.status.request_lists.permissions["ses_child"].ids.contains("per_child"));
+    assert!(h.status.request_lists.forms["ses_child"].ids.is_empty());
     // Oldest first: parent then child, child carries subagent label.
     assert_eq!(h.status.asks.len(), 2);
     assert_eq!(h.status.asks[0].id(), "per_parent");
@@ -1249,7 +1255,7 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
     h.feed(Input::Command(Command::Permission { key: child_key2, decision: Decision::Once, message: None }));
     let (rt3, _) = h.take_call(|r| matches!(r, Request::PermissionReply { id, .. } if id == "per_child")).unwrap();
     h.reply(rt3, Ok(Value::Null));
-    assert!(h.status.asks.iter().any(|a| a.id() == "per_child"), "waits for event or poll");
+    assert!(h.status.asks.is_empty(), "accepted answer disappears before the poll");
     h.advance(Duration::from_secs(3));
     h.feed(Input::Tick);
     let (poll_t, _) =
@@ -1860,7 +1866,8 @@ fn create_session_repeated_not_sent_ends_in_failed_and_can_be_resent() {
     assert_eq!(h.prompt_count(), 0);
 
     // User can Resend the failed message, which reuses the SAME session ID and then sends Prompt.
-    h.feed(Input::Command(Command::Resend(msg_id.clone())));
+    h.feed(Input::Command(Command::Resend { operation: 17, id: msg_id.clone() }));
+    assert_eq!(h.status.acknowledged_operation, 17);
     assert_eq!(h.status.outgoing[0].state, SendState::Sending);
     let (ct, creq) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("fresh CreateSession");
     let ses_id = match creq {
@@ -1894,7 +1901,7 @@ fn resend_during_lost_check_waits_for_result_for_delivered_queued_and_absent() {
         assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
         let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
         // Click Resend BEFORE check answers: must NOT send a Prompt yet, nor duplicate check calls!
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         assert_eq!(h.prompt_count(), 1, "Resend during LostNeedCheck must wait for check");
         assert!(h.take_call(|r| matches!(r, Request::Message { .. } | Request::Inbox { .. })).is_none());
         (h, id, it)
@@ -1959,7 +1966,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     // Way 1: Resend then TakeBack -> TakeBack wins (absent -> PutBack, 0 further Prompts).
     {
         let (mut h, id, it) = start_check();
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         h.feed(Input::Command(Command::TakeBack { operation: 2, id }));
         h.reply(it, Ok(json!({"data": []})));
         let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
@@ -1973,7 +1980,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     {
         let (mut h, id, it) = start_check();
         h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         h.reply(it, Ok(json!({"data": []})));
         let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
         h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
@@ -1986,7 +1993,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     {
         let (mut h, id, it) = start_check();
         h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         h.reply(
             it,
             Ok(json!({"data": [{"id": id, "type": "user", "payload": {"text": "Flip flop"}, "delivery": "steer"}]})),
@@ -2019,7 +2026,7 @@ fn lost_check_whose_own_answer_is_lost_does_not_hang_and_can_retry_check() {
         assert_eq!(h.prompt_count(), 1);
 
         // User clicks Resend: must ask for the missing Message check (not hang and not send yet!).
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         assert_eq!(h.prompt_count(), 1);
         let (mt2, _) = h
             .take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id))
@@ -2043,7 +2050,7 @@ fn lost_check_whose_own_answer_is_lost_does_not_hang_and_can_retry_check() {
         };
         h.reply(pt, Err(RequestError::Lost));
         let (it1, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
 
         h.reply(it1, Err(RequestError::Lost));
         assert_eq!(h.prompt_count(), 1, "lost check must never trigger Prompt");
@@ -2051,7 +2058,7 @@ fn lost_check_whose_own_answer_is_lost_does_not_hang_and_can_retry_check() {
         assert!(h.status.notice.as_deref().unwrap_or("").contains("Could not check"));
 
         // Clicking Resend again re-issues Inbox first, then Message, then sends!
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         let (it2, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("fresh Inbox check");
         assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
         h.reply(it2, Ok(json!({"data": []})));
@@ -2103,7 +2110,7 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
     });
     // Clicking Resend before probe answers must NOT create a session or send!
     h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
-    h2.feed(Input::Command(Command::Resend("msg_first".into())));
+    h2.feed(Input::Command(Command::Resend { operation: 0, id: "msg_first".into() }));
     assert!(h2.take_call(|r| matches!(r, Request::CreateSession { .. })).is_none(), "must probe before CreateSession");
     assert_eq!(h2.prompt_count(), 0);
     let (probe_t, _) = h2
@@ -2153,7 +2160,7 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
     assert_eq!(h3.status.outgoing[0].state, SendState::Uncertain);
     assert_eq!(h3.prompt_count(), 0);
 
-    h3.feed(Input::Command(Command::Resend("msg_retry".into())));
+    h3.feed(Input::Command(Command::Resend { operation: 0, id: "msg_retry".into() }));
     let (ct, creq) = h3.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("creates planned_session");
     assert!(matches!(creq, Request::CreateSession { id, .. } if id == planned2));
     h3.reply(ct, Ok(json!({"data": {"id": planned2}})));
@@ -3045,4 +3052,329 @@ fn rejected_attachment_hides_and_blocks_child_permissions_and_forms() {
         r,
         Request::PermissionReply { .. } | Request::FormReply { .. } | Request::FormCancel { .. }
     )));
+}
+
+#[test]
+fn history_success_does_not_confirm_failed_or_unreadable_request_lists() {
+    for forms_failed in [true, false] {
+        for result in [
+            Err(RequestError::Refused { status: 500, tag: "error".into(), message: "failed".into() }),
+            Err(RequestError::Unreadable("broken json".into())),
+            Ok(json!({"data":null})),
+            Ok(json!({"data":[{}]})),
+            Ok(json!({"data":[],"more":true})),
+        ] {
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+            let (ticket, _) = h
+                .take_call(|r| {
+                    if forms_failed {
+                        matches!(r, Request::Forms { .. })
+                    } else {
+                        matches!(r, Request::Permissions { .. })
+                    }
+                })
+                .unwrap();
+            h.reply(ticket, result);
+            h.reply_all_sync_empty("ses_001");
+            assert!(h.status.loaded && !h.status.session_sync_pending);
+            let lists = &h.status.request_lists;
+            assert_eq!(lists.forms.contains_key("ses_001"), !forms_failed);
+            assert_eq!(lists.permissions.contains_key("ses_001"), forms_failed);
+        }
+    }
+}
+
+#[test]
+fn answer_settlement_reaches_the_pane_without_a_followup_list() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for outcome in ["replied", "rejected", "cancelled", "expired", "success", "failed", "refused"] {
+            let failed = matches!(outcome, "failed" | "refused");
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+            h.reply_all_sync_empty("ses_001");
+            let (prefix, created) = match kind {
+                AskKind::Form => (
+                    "form",
+                    json!({"type":"form.created","data":{"form":{"id":"req","sessionID":"ses_001","title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}}}),
+                ),
+                AskKind::Permission => (
+                    "permission",
+                    json!({"type":"permission.asked","data":{"id":"req","sessionID":"ses_001","action":"shell","resources":["ls"],"save":[]}}),
+                ),
+            };
+            let mut event = created;
+            event["id"] = json!("evt_create");
+            h.feed(Input::Event { generation: 1, event });
+            let key = h.ask_key("req");
+            let command = match kind {
+                AskKind::Form => {
+                    Command::FormReply { key, answer: [("confirm".into(), json!(true))].into_iter().collect() }
+                }
+                AskKind::Permission => {
+                    Command::Permission { key, decision: Decision::Reject, message: Some("reason".into()) }
+                }
+            };
+            h.feed(Input::Command(command));
+            let (ticket, _) =
+                h.take_call(|r| matches!(r, Request::FormReply { .. } | Request::PermissionReply { .. })).unwrap();
+            h.advance(Duration::from_secs(20));
+            h.feed(Input::Tick);
+            assert_eq!(h.status.answers.processed, 1);
+            assert!(h.status.answers.succeeded.is_empty());
+            assert_eq!(h.status.answers.in_flight, [(kind, "ses_001".into(), "req".into())]);
+            let before = h.status.request_lists.clone();
+            assert!(before.settled.is_empty());
+            match outcome {
+                "success" => {
+                    h.reply(ticket, Ok(Value::Null));
+                }
+                "failed" => {
+                    h.reply(ticket, Err(RequestError::Lost));
+                    // Retrying before reconciliation is locally rejected. That edit
+                    // never became the version eligible for settlement.
+                    let key = h.ask_key("req");
+                    h.feed(Input::Command(match kind {
+                        AskKind::Form => Command::FormReply { key, answer: Default::default() },
+                        AskKind::Permission => {
+                            Command::Permission { key, decision: Decision::Reject, message: Some("edit".into()) }
+                        }
+                    }));
+                    assert_eq!(h.status.answers.processed, 2);
+                    assert!(h.status.answers.succeeded.is_empty());
+                }
+                "refused" => {
+                    h.reply(
+                        ticket,
+                        Err(RequestError::Refused { status: 400, tag: "invalid".into(), message: "Try again".into() }),
+                    );
+                }
+                _ => {
+                    let mut data = json!({"sessionID":"ses_001"});
+                    data[if kind == AskKind::Form { "id" } else { "requestID" }] = json!("req");
+                    h.feed(Input::Event {
+                        generation: 1,
+                        event: json!({"id":"evt_done","type":format!("{prefix}.{outcome}"),"data":data}),
+                    });
+                    assert!(h.status.asks.is_empty());
+                }
+            }
+            assert_eq!(h.status.answers.succeeded.contains(&1), outcome == "success");
+            if outcome == "success" || failed {
+                assert!(h.status.answers.in_flight.is_empty());
+            }
+            assert_eq!(h.status.asks.is_empty(), !failed);
+            let after = &h.status.request_lists;
+            assert_eq!(before.forms, after.forms);
+            assert_eq!(before.permissions, after.permissions);
+            let expected = match outcome {
+                "replied" | "success" => Some(RequestOutcome::Answered),
+                "rejected" => Some(RequestOutcome::Rejected),
+                "cancelled" => Some(RequestOutcome::Cancelled),
+                "expired" => Some(RequestOutcome::Expired),
+                _ => None,
+            };
+            assert_eq!(after.settled.get(&(kind, "ses_001".into(), "req".into())).copied(), expected);
+        }
+    }
+}
+
+#[test]
+fn refused_or_unsent_retry_never_replaces_a_timed_out_answer() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for refusal in [
+            RequestError::NotSent,
+            RequestError::Refused { status: 409, tag: "settled".into(), message: "already settled".into() },
+            RequestError::Refused { status: 400, tag: "invalid".into(), message: "invalid answer".into() },
+        ] {
+            for event_first in [true, false] {
+                let mut h = Harness::new(attach_session("ses_001"));
+                h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+                h.reply_all_sync_empty("ses_001");
+                let (created, settled, request) = match kind {
+                    AskKind::Form => (
+                        "form.created",
+                        "form.replied",
+                        json!({"id":"req","sessionID":"ses_001","title":"Answer","fields":[{"key":"text","type":"string"}]}),
+                    ),
+                    AskKind::Permission => (
+                        "permission.asked",
+                        "permission.replied",
+                        json!({"id":"req","sessionID":"ses_001","action":"shell","resources":["ls"],"save":[]}),
+                    ),
+                };
+                h.feed(Input::Event { generation: 1, event: json!({"id":"new","type":created,"data":request}) });
+                let submit = |h: &mut Harness, text: &str| {
+                    let key = h.ask_key("req");
+                    h.feed(Input::Command(match kind {
+                        AskKind::Form => {
+                            Command::FormReply { key, answer: [("text".into(), json!(text))].into_iter().collect() }
+                        }
+                        AskKind::Permission => {
+                            Command::Permission { key, decision: Decision::Reject, message: Some(text.into()) }
+                        }
+                    }));
+                    h.take_call(|r| matches!(r, Request::FormReply { .. } | Request::PermissionReply { .. })).unwrap().0
+                };
+                let first = submit(&mut h, "A");
+                h.reply(first, Err(RequestError::Lost));
+                let (refresh, _) =
+                    h.take_call(|r| matches!(r, Request::Forms { .. } | Request::Permissions { .. })).unwrap();
+                h.reply(refresh, Ok(json!({"data":[request]})));
+                let retry = submit(&mut h, "B");
+                assert!(h.status.answers.succeeded.is_empty());
+                let event = Input::Event {
+                    generation: 1,
+                    event: json!({"id":"settled","type":settled,"data":{"sessionID":"ses_001","requestID":"req","id":"req"}}),
+                };
+                if event_first {
+                    h.feed(event);
+                    assert!(!h.status.answers.in_flight.is_empty());
+                    h.reply(retry, Err(refusal.clone()));
+                } else {
+                    h.reply(retry, Err(refusal.clone()));
+                    h.feed(event);
+                }
+                assert_eq!(h.status.answers.processed, 2);
+                assert!(h.status.answers.in_flight.is_empty() && h.status.asks.is_empty());
+                assert!(h.status.answers.succeeded.is_empty());
+            }
+        }
+    }
+}
+
+fn reconnect_after_lost_answer(kind: AskKind) -> Harness {
+    let mut h = Harness::new(attach_session("ses_001"));
+    let row = match kind {
+        AskKind::Form => {
+            json!({"id":"req","sessionID":"ses_001","title":"Answer","fields":[{"key":"text","type":"string"}]})
+        }
+        AskKind::Permission => json!({"id":"req","sessionID":"ses_001","action":"shell","resources":["ls"],"save":[]}),
+    };
+    let list = |r: &Request| {
+        matches!((kind, r), (AskKind::Form, Request::Forms { .. }) | (AskKind::Permission, Request::Permissions { .. }))
+    };
+    for generation in [1, 2] {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (ticket, _) = h.take_call(list).unwrap();
+        h.reply(ticket, Ok(json!({"data":[row]})));
+        h.reply_all_sync_empty("ses_001");
+        let key = h.ask_key("req");
+        if generation == 1 {
+            h.feed(Input::Command(match kind {
+                AskKind::Form => {
+                    Command::FormReply { key, answer: [("text".into(), json!("my answer"))].into_iter().collect() }
+                }
+                AskKind::Permission => {
+                    Command::Permission { key, decision: Decision::Reject, message: Some("my reason".into()) }
+                }
+            }));
+            let (ticket, _) =
+                h.take_call(|r| matches!(r, Request::FormReply { .. } | Request::PermissionReply { .. })).unwrap();
+            h.reply(ticket, Err(RequestError::Lost));
+            h.take_call(list).unwrap();
+            h.feed(Input::Link(LinkState::Lost));
+        }
+    }
+    assert!(h.status.answers.succeeded.is_empty());
+    h
+}
+
+#[test]
+fn cancellation_after_reconnect_does_not_accept_a_lost_form_or_permission_reply() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        let mut h = reconnect_after_lost_answer(kind);
+        let event = if kind == AskKind::Form { "form.cancelled" } else { "permission.cancelled" };
+        h.feed(Input::Event {
+            generation: 2,
+            event: json!({"type":event,"id":"cancel","data":{"id":"req","requestID":"req","sessionID":"ses_001"}}),
+        });
+        assert!(h.status.asks.is_empty());
+        assert_eq!(h.status.request_lists.settled[&(kind, "ses_001".into(), "req".into())], RequestOutcome::Cancelled);
+    }
+}
+
+#[test]
+fn dismissal_other_grants_and_conflicts_are_not_successful_answers() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for status in [200, 404, 409] {
+            let mut h = reconnect_after_lost_answer(kind);
+            let key = h.ask_key("req");
+            h.feed(Input::Command(match kind {
+                AskKind::Form => Command::FormCancel { key },
+                AskKind::Permission => Command::Permission { key, decision: Decision::Once, message: None },
+            }));
+            let (ticket, _) =
+                h.take_call(|r| matches!(r, Request::FormCancel { .. } | Request::PermissionReply { .. })).unwrap();
+            let expected = if status == 200 {
+                h.reply(ticket, Ok(Value::Null));
+                if kind == AskKind::Form { RequestOutcome::Cancelled } else { RequestOutcome::Closed }
+            } else {
+                h.reply(ticket, Err(RequestError::Refused { status, tag: "closed".into(), message: "gone".into() }));
+                RequestOutcome::Closed
+            };
+            assert!(h.status.asks.is_empty());
+            assert_eq!(h.status.request_lists.settled[&(kind, "ses_001".into(), "req".into())], expected);
+            assert!(h.status.answers.succeeded.is_empty());
+        }
+    }
+}
+
+#[test]
+fn request_lists_distinguish_explicit_answers_from_other_terminal_states() {
+    for kind in [AskKind::Form, AskKind::Permission] {
+        for (status, expected) in [
+            ("answered", RequestOutcome::Answered),
+            ("cancelled", RequestOutcome::Cancelled),
+            ("rejected", RequestOutcome::Rejected),
+            ("expired", RequestOutcome::Expired),
+            ("unknown", RequestOutcome::Closed),
+        ] {
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+            let (ticket, _) = h
+                .take_call(|r| {
+                    matches!(
+                        (kind, r),
+                        (AskKind::Form, Request::Forms { .. }) | (AskKind::Permission, Request::Permissions { .. })
+                    )
+                })
+                .unwrap();
+            h.reply(ticket,Ok(json!({"data":[{"id":"req","sessionID":"ses_001","state":{"status":status},"action":"shell","resources":["ls"],"save":[]}]})));
+            h.reply_all_sync_empty("ses_001");
+            let lists = &h.status.request_lists;
+            let map = if kind == AskKind::Form { &lists.forms } else { &lists.permissions };
+            assert_eq!(map["ses_001"].outcomes["req"], expected);
+            assert!(h.status.asks.is_empty());
+        }
+    }
+}
+
+#[test]
+fn lost_form_then_another_clients_reply_is_not_our_http_success() {
+    let mut h = reconnect_after_lost_answer(AskKind::Form);
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"type":"form.replied","id":"other",
+        "data":{"id":"req","sessionID":"ses_001","answer":{"text":"B"}}}),
+    });
+    assert!(h.status.asks.is_empty());
+    assert!(h.status.answers.succeeded.is_empty());
+}
+
+#[test]
+fn lost_reason_then_empty_reject_with_event_first_has_no_reason_receipt() {
+    let mut h = reconnect_after_lost_answer(AskKind::Permission);
+    let key = h.ask_key("req");
+    h.feed(Input::Command(Command::Permission { key, decision: Decision::Reject, message: None }));
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::PermissionReply { .. })).unwrap();
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"type":"permission.replied","id":"empty",
+        "data":{"requestID":"req","sessionID":"ses_001","reply":"reject"}}),
+    });
+    assert!(h.status.asks.is_empty());
+    assert!(h.status.answers.succeeded.is_empty());
+    h.reply(ticket, Ok(Value::Null));
+    assert!(h.status.answers.succeeded.is_empty());
 }

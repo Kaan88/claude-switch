@@ -110,6 +110,7 @@ enum ImeSurface {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StagedOpKind {
     Send(Unsent),
+    Handover(Unsent),
     SendCommitRevert { record: Unsent, expected: RevertInfo },
     Slash { record: Unsent, name: String, text: String },
     Compact { record: Unsent, restore_draft: bool },
@@ -135,7 +136,7 @@ struct StagedOp {
 impl StagedOp {
     fn unsent(&self) -> &Unsent {
         match &self.kind {
-            StagedOpKind::Send(u) | StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::Send(u) | StagedOpKind::Handover(u) | StagedOpKind::TakeBack(u) => u,
             StagedOpKind::SendCommitRevert { record, .. }
             | StagedOpKind::Slash { record, .. }
             | StagedOpKind::Compact { record, .. } => record,
@@ -172,6 +173,7 @@ pub struct OpenCodePane {
     /// True while inside `ChatPane::{key, pointer_release}` so Send/TakeBack stage for host checkpointing.
     defer_checkpoint: bool,
     composer: Composer,
+    handover: Option<String>,
     browse_on_ready: bool,
     terminal_picker: bool,
     started_with: Option<String>,
@@ -246,6 +248,7 @@ impl OpenCodePane {
             unadopted_unsent: Vec::new(),
             defer_checkpoint: false,
             composer: Composer::new(draft),
+            handover: None,
             browse_on_ready: false,
             terminal_picker: false,
             started_with: None,
@@ -335,10 +338,11 @@ impl OpenCodePane {
                     self.staged_sends.retain(|s| s.operation > ack);
                     self.adopting_unsent.retain(|s| s.operation > ack);
                     self.staged_take_backs.retain(|s| s.operation > ack);
+                    self.asks.sync_answers(&st.answers);
                     if st.wrong_location || st.session_sync_pending {
                         self.asks.suspend();
                     } else {
-                        self.asks.set(&st.asks);
+                        self.asks.update_requests(&st.asks, &st.request_lists);
                     }
                     if self.revert.boundary_changed(st.revert.as_ref()) {
                         self.revert.close();
@@ -443,48 +447,6 @@ impl OpenCodePane {
         }
     }
 
-    /// Merges a saved draft and unsent messages from a duplicate tab row for the same session
-    /// without sending anything by itself. Unsent messages are handed to the core via
-    /// [`Command::Adopt`] so Resend / Take Back only appear after server reconciliation.
-    pub fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
-        if let Some(d) = draft.filter(|s| !s.trim().is_empty())
-            && self.composer.text().trim() != d.trim()
-        {
-            self.composer.put_back(d);
-        }
-        let mut to_adopt = Vec::new();
-        for u in unsent {
-            if u.id.is_empty() || u.text.is_empty() {
-                continue;
-            }
-            if (!u.cancelling && self.status.outgoing.iter().any(|o| o.id == u.id))
-                || self.status.outgoing.iter().any(|o| o.id == u.id && o.state.is_cancelling())
-                || self.staged_sends.iter().any(|o| o.record.id == u.id && (!u.cancelling || o.record.cancelling))
-                || self.pending_ops.iter().any(|op| op.unsent().id == u.id && (!u.cancelling || op.unsent().cancelling))
-                || self.staged_take_backs.iter().any(|o| o.record.id == u.id)
-                || self.adopting_unsent.iter().any(|o| o.record.id == u.id && (!u.cancelling || o.record.cancelling))
-                || self.unadopted_unsent.iter().any(|o| o.id == u.id && (!u.cancelling || o.cancelling))
-                || to_adopt.iter().any(|o: &Unsent| o.id == u.id)
-            {
-                continue;
-            }
-            to_adopt.push(u.clone());
-        }
-        if !to_adopt.is_empty() {
-            let refused = self.submit_adoptions(to_adopt);
-            if !refused.is_empty() {
-                self.composer.set_notice("Could not reconcile restored messages right now — will retry.");
-            }
-            for u in refused {
-                if let Some(existing) = self.unadopted_unsent.iter_mut().find(|a| a.id == u.id) {
-                    existing.cancelling |= u.cancelling;
-                } else {
-                    self.unadopted_unsent.push(u);
-                }
-            }
-        }
-    }
-
     fn operation_token(&mut self) -> u64 {
         let token = self.next_operation;
         self.next_operation += 1;
@@ -538,6 +500,7 @@ impl OpenCodePane {
             let take_back = matches!(op.kind, StagedOpKind::TakeBack(_));
             let restore_draft = op.kind.restore_draft();
             let command = match op.kind {
+                StagedOpKind::Handover(_) => Command::Handover { operation, id, text: record.text.clone() },
                 StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
                     Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
@@ -790,6 +753,23 @@ impl OpenCodePane {
         true
     }
 
+    fn notice_lines(&self) -> Vec<(String, bool)> {
+        let mut lines = Vec::new();
+        if let Some(message) = self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push((message.to_owned(), false));
+        }
+        if let Some(message) = self.composer.limit_notice() {
+            lines.push((message.to_owned(), true));
+        }
+        // Without a live request the recovery notice has its own card.
+        if !self.asks.is_empty()
+            && let Some(note) = self.asks.retained_notice()
+        {
+            lines.push((format!("{note} Review unfinished work in the tab menu."), true));
+        }
+        lines
+    }
+
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, now: Instant, motion: bool, focused: bool) {
         self.scale = p.scale;
         self.window_focused = focused;
@@ -811,12 +791,8 @@ impl OpenCodePane {
         let column = self.ui.column_for(main_area.x, main_area.w);
         let (_, box_w) = Composer::column_box(main_area, column);
 
-        let (notice_text, notice_warn) = if let Some(msg) = self.composer.limit_notice() {
-            (Some(msg.to_owned()), true)
-        } else {
-            (self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), false)
-        };
-        let notice_line_h = if notice_text.is_some() { NOTICE_LINE_H } else { 0.0 };
+        let notices = self.notice_lines();
+        let notice_line_h = NOTICE_LINE_H * notices.len() as f32;
 
         let composer_layout =
             self.composer.measure(p, main_area, column, &self.status, (main_area.h - notice_line_h).max(0.0));
@@ -954,13 +930,13 @@ impl OpenCodePane {
             }
         }
 
-        // 4. Quiet one-line `Status.notice` (or composer limit refusal) under the box.
-        if let Some(notice) = notice_text
-            && notice_line_rect.h > 0.0
-            && notice_line_rect.w > 8.0
-        {
-            let ink = if notice_warn { pal.warn } else { pal.muted };
-            p.text(Face::Ui, 11.5, notice_line_rect.x, notice_line_rect.cy(), &notice, ink, notice_line_rect.w);
+        // 4. Each notice has its own line under the composer.
+        if notice_line_rect.w > 8.0 {
+            for (i, (notice, warning)) in notices.iter().enumerate() {
+                let ink = if *warning { pal.warn } else { pal.muted };
+                let y = notice_line_rect.y + (i as f32 + 0.5) * NOTICE_LINE_H;
+                p.text(Face::Ui, 11.5, notice_line_rect.x, y, notice, ink, notice_line_rect.w);
+            }
         }
 
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
@@ -1107,8 +1083,13 @@ impl OpenCodePane {
         let mut out = Vec::with_capacity(self.status.outgoing.len() + staged_items.len());
         for item in self.status.outgoing.iter().chain(&staged_items) {
             let bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
-            let effective_state =
-                if self.has_pending_or_staged_take_back(&item.id) { &SendState::Cancelling } else { &item.state };
+            let effective_state = if self.has_pending_or_staged_take_back(&item.id) {
+                &SendState::Cancelling
+            } else if self.staged_sends.iter().any(|s| s.record.id == item.id) {
+                &SendState::Sending
+            } else {
+                &item.state
+            };
             let (note, warn, buttons) = match effective_state {
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
                 SendState::Queued => (
@@ -1466,11 +1447,7 @@ impl OpenCodePane {
                     self.revert.open_commit_send(text, &rev, now);
                     return Some(PaneEvent::Redraw);
                 }
-                if self.status.session.is_none() && self.planned_session.is_none() {
-                    self.planned_session = Some(crate::opencode_chat::new_session_id());
-                }
-                let id = crate::opencode_chat::new_message_id();
-                self.stage_send(StagedOpKind::Send(Unsent::new(id, text)));
+                self.stage_prompt(text, false);
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::RunSlash { name, text, raw } => {
@@ -1562,6 +1539,14 @@ impl OpenCodePane {
             ComposerAction::Copy(text) => Some(PaneEvent::Copy(text)),
             ComposerAction::Cut(text) => Some(PaneEvent::Cut(text)),
         }
+    }
+
+    fn stage_prompt(&mut self, text: String, handover: bool) {
+        if self.status.session.is_none() && self.planned_session.is_none() {
+            self.planned_session = Some(crate::opencode_chat::new_session_id());
+        }
+        let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
+        self.stage_send(if handover { StagedOpKind::Handover(record) } else { StagedOpKind::Send(record) });
     }
 
     fn stage_send(&mut self, kind: StagedOpKind) {
@@ -2035,14 +2020,19 @@ impl OpenCodePane {
                 match hit {
                     OutgoingHit::Resend(id) => {
                         if !self.has_pending_or_staged_take_back(&id)
-                            && self
-                                .status
-                                .outgoing
-                                .iter()
-                                .any(|o| o.id == id && matches!(o.state, SendState::Uncertain | SendState::Failed(_)))
-                            && !self.port.send(Command::Resend(id))
+                            && !self.staged_sends.iter().any(|s| s.record.id == id)
+                            && let Some(item) =
+                                self.status.outgoing.iter().find(|o| {
+                                    o.id == id && matches!(o.state, SendState::Uncertain | SendState::Failed(_))
+                                })
                         {
-                            self.composer.set_notice("Could not resend right now — try again.");
+                            let record = Unsent::new(id.clone(), item.text.clone());
+                            let operation = self.operation_token();
+                            if self.port.send(Command::Resend { operation, id }) {
+                                self.staged_sends.push(Submitted { operation, record });
+                            } else {
+                                self.composer.set_notice("Could not resend right now — try again.");
+                            }
                         }
                     }
                     OutgoingHit::TakeBack(id) => {
@@ -2512,6 +2502,58 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    fn attached(&self) -> bool {
+        matches!(self.status.link, LinkState::Ready { .. })
+            && !self.status.wrong_location
+            && !self.status.session_sync_pending
+            && (self.status.session.is_none() || self.status.loaded)
+    }
+
+    fn switching_blocked(&self) -> bool {
+        !self.pending_ops.is_empty()
+            || !self.staged_sends.is_empty()
+            || !self.staged_take_backs.is_empty()
+            || self.status.outgoing.iter().any(|o| {
+                matches!(
+                    o.state,
+                    SendState::Sending | SendState::Cancelling | SendState::CancelUnconfirmed | SendState::Uncertain
+                )
+            })
+    }
+
+    fn arm_handover(&mut self) {
+        self.handover = Some(self.draft().to_owned());
+    }
+
+    fn stage_handover(&mut self, _now: Instant) -> bool {
+        let Some(text) = self.handover.as_ref() else { return false };
+        if text != self.draft() || self.status.session.is_some() || self.switching_blocked() {
+            self.handover = None;
+            return false;
+        }
+        if matches!(self.status.link, LinkState::Connecting | LinkState::Starting)
+            || (matches!(self.status.link, LinkState::Ready { .. }) && self.status.session_sync_pending)
+        {
+            return false;
+        }
+        self.handover = None;
+        if !self.attached() {
+            self.composer.set_notice("Handover not sent. Check the connection and send it from the box.");
+            return false;
+        }
+        let ComposerAction::Send(text) = self.composer.try_send(&self.status, self.outgoing_count()) else {
+            return false;
+        };
+        self.defer_checkpoint = true;
+        self.stage_prompt(text, true);
+        self.defer_checkpoint = false;
+        self.has_untagged_staged_ops()
+    }
+
+    fn answers(&self) -> Option<&Asks> {
+        Some(&self.asks)
+    }
+
     fn asks_mut(&mut self) -> Option<&mut Asks> {
         Some(&mut self.asks)
     }
@@ -2662,10 +2704,6 @@ impl ChatPane for OpenCodePane {
 
     fn running(&self) -> bool {
         matches!(self.status.run, RunState::Running | RunState::Stopping)
-    }
-
-    fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
-        OpenCodePane::merge_saved(self, draft, unsent);
     }
 
     fn awaiting_checkpoint(&self) -> bool {

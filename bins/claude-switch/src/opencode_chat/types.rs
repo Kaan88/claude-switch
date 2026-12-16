@@ -322,6 +322,50 @@ pub struct SessionList {
     pub rows: Result<std::sync::Arc<[SessionSummary]>, &'static str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AskKind {
+    Permission,
+    Form,
+}
+
+/// Per-port progress for form and permission commands. Status updates can
+/// be coalesced, including the start and end of a fast reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnswerProgress {
+    pub processed: u64,
+    /// Sequence numbers of Switch's successful HTTP replies with an answer or reason.
+    /// Missing evidence always leaves the corresponding draft recoverable.
+    pub succeeded: std::collections::VecDeque<u64>,
+    pub in_flight: Vec<(AskKind, String, String)>,
+}
+
+/// How a request ended, independent of who answered it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestOutcome {
+    Answered,
+    Cancelled,
+    Rejected,
+    Expired,
+    Closed,
+}
+
+/// A successful request list can retire drafts only for its own session and kind.
+/// The sequence distinguishes a new empty list from an unrelated status update.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct RequestLists {
+    /// Recent explicit settlements, even when no subsequent list arrives.
+    pub settled: std::collections::HashMap<(AskKind, String, String), RequestOutcome>,
+    pub forms: std::collections::HashMap<String, RequestList>,
+    pub permissions: std::collections::HashMap<String, RequestList>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestList {
+    pub sequence: u64,
+    pub ids: std::collections::HashSet<String>,
+    pub outcomes: std::collections::HashMap<String, RequestOutcome>,
+}
+
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
@@ -344,6 +388,8 @@ pub struct Status {
     pub outgoing: Vec<Outgoing>,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
+    pub answers: AnswerProgress,
+    pub request_lists: std::sync::Arc<RequestLists>,
     /// Older messages can be loaded ([`Command::Earlier`]).
     pub has_earlier: bool,
     /// The conversation was read at least once (it may be empty).
@@ -391,6 +437,12 @@ pub enum Command {
         id: String,
         text: String,
     },
+    /// Same send path, but a definite refusal returns the handover to the box.
+    Handover {
+        operation: u64,
+        id: String,
+        text: String,
+    },
     /// Sends a user's explicit new prompt after confirming it will commit a staged undo/revert.
     /// Never automatically retried if it fails before reaching the server.
     SendCommitRevert {
@@ -407,7 +459,10 @@ pub enum Command {
         unsent: Vec<Unsent>,
     },
     /// The user's own click on an uncertain or failed message: the same id and text once more.
-    Resend(String),
+    Resend {
+        operation: u64,
+        id: String,
+    },
     /// Takes a message back: an unsent one is dropped, a queued one cancelled on the server. Its
     /// text returns with [`Update::PutBack`].
     TakeBack {

@@ -1168,7 +1168,7 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
 
         // Wait briefly for inbox/message reconciliation if the session already existed.
         if win2.status.session.is_none() || win2.status.outgoing.iter().any(|o| o.state == SendState::Uncertain) {
-            win2.send(Command::Resend(msg_id.clone()));
+            win2.send(Command::Resend { operation: 0, id: msg_id.clone() });
         }
 
         win2.wait_until(TIMEOUT, "recovered first prompt completed once", |w| {
@@ -1539,9 +1539,67 @@ fn live_17_sessions_lists_project_and_opens_exact_history_in_another_chat() {
     assert!(source.status.session.is_none() && source.items.is_empty());
 }
 
+/// Exercise the app's tab lifecycle with a private hub. The demo terminal records
+/// the launch without starting a CLI that could discover the desktop service.
+#[test]
+#[ignore = "run through tools/opencode-record/live.py"]
+fn live_18_handover_and_flip_both_ways() {
+    use crate::{opencode_chat_tab::HostAction, source::Source, state::AppState, view::opencode::OpenCodePane};
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let hub = Arc::new(Hub::with_config(live_hub_config(reg)));
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.apply_scan(crate::demo::scan(&app.config));
+    let client = hub.clone();
+    app.opencode_pane_factory = Some(Box::new(move |attach, draft, wake| {
+        let port = client.open(attach.clone(), Box::new(Chat::new(attach.clone())), move || wake());
+        Box::new(OpenCodePane::with_attach(port, attach, draft.unwrap_or_default()))
+    }));
+    app.config.opencode_chat = true;
+    let mut source = app.sessions[0].clone();
+    source.cwd = folder.clone();
+    let text = "[SCENARIO:reasoning-and-text] Continue private handover.";
+    let id = app.continue_in_opencode(&source, text, &folder.join("handover.md")).unwrap();
+    let wait = |app: &mut AppState| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            app.drain_opencode_chats(Instant::now());
+            let tab = app.tabs.get(id).unwrap();
+            let pane = tab.opencode_chat.as_ref().unwrap();
+            if tab.flipping.is_none() && pane.attached() && !pane.switching_blocked() && pane.attach().session.is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "attach timed out {:?} {:?}", pane.attach(), pane.draft());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    wait(&mut app);
+    let sid = app.tabs.shown().unwrap().opencode_chat_session().unwrap();
+    app.opencode_terminal_warned = true;
+    app.flip_opencode(id);
+    assert_eq!(app.tabs.shown().unwrap().opencode_companion.as_ref(), Some(&sid));
+    let mut other = WindowChat::open(&hub, Attach { folder, session: Some(sid.clone()), ..Default::default() });
+    other.wait_until(TIMEOUT, "private conversation", |w| {
+        w.count_prompt("Continue private handover.") == 1 && !w.assistant_texts().is_empty()
+    });
+    app.flip_opencode(id);
+    assert!(app.tabs.shown().unwrap().opencode_chat_session().is_none());
+    app.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![HostAction::OpenSession(Some(super::types::SessionTarget { id: sid.clone(), project: None }))],
+    );
+    wait(&mut app);
+    assert_eq!(app.tabs.active, Some(id));
+    assert_eq!(app.tabs.shown().unwrap().opencode_chat_session(), Some(sid));
+    other.drain();
+    assert_eq!(other.count_prompt("Continue private handover."), 1);
+}
+
 #[test]
 #[ignore = "live test: run via tools/opencode-record/live.py"]
-fn live_18_sessions_all_folders_and_verified_open() {
+fn live_19_sessions_all_folders_and_verified_open() {
     let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
     let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
     let other = folder.join("other-folder");

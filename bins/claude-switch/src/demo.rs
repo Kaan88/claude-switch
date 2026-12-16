@@ -137,7 +137,7 @@ pub fn config() -> Config {
         compact: Default::default(),
         meaning: Default::default(),
         helpers: Default::default(),
-        opencode_chat: false,
+        opencode_chat: true,
         show_opencode_sessions: true,
         updates: Default::default(),
         welcome_seen: true,

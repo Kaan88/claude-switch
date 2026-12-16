@@ -41,6 +41,7 @@ mod shots;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mdshared_ui::cursor::Cursor;
@@ -52,12 +53,14 @@ use mdshared_ui::theme::Palette;
 use serde_json::Value;
 
 use crate::fieldmouse::with_gfx;
-use crate::opencode_chat::types::{Ask, AskKey, Command, Decision, Field, FieldKind, FormAsk};
+use crate::opencode_chat::types::{
+    AnswerProgress, Ask, AskKey, AskKind, Command, Decision, Field, FieldKind, FormAsk, RequestLists, RequestOutcome,
+};
 
 /// How long a newly appeared or moved card ignores clicks and keys, matching Claude's cards.
 const ARM_DELAY: Duration = Duration::from_millis(500);
-/// How long buttons stay disabled after an answer before coming back if the ask never left.
-const PENDING_TIMEOUT: Duration = Duration::from_secs(8);
+/// Only changes the caption. The worker owns the lifetime of the lock.
+const SLOW_REPLY_DELAY: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AskEvent {
@@ -358,11 +361,6 @@ pub(super) fn draft_key(ask: &Ask) -> AskDraftKey {
     (ask.session().to_owned(), ask.id().to_owned())
 }
 
-pub(super) struct PendingReply {
-    pub(super) key: AskKey,
-    pub(super) until: Instant,
-}
-
 #[derive(Default)]
 pub(super) struct PaintedLayout {
     pub(super) area: Rect,
@@ -381,8 +379,123 @@ pub(super) struct PaintedLayout {
     pub(super) ime_rect: Option<Rect>,
 }
 
+// Keep the exact editable values, including whitespace and choice identities.
+// The wire representation trims text and cannot distinguish every local edit.
+#[derive(PartialEq, Eq)]
+struct AnswerField {
+    key: String,
+    title: String,
+    choices: Vec<ChoiceKey>,
+    text: String,
+    yes_no: Option<bool>,
+}
+
+impl AnswerField {
+    fn review(&self) -> String {
+        let mut values: Vec<_> = self.choices.iter().map(|c| c.label.as_str()).collect();
+        if let Some(yes) = self.yes_no {
+            values.push(if yes { "Yes" } else { "No" });
+        }
+        if !self.text.is_empty() {
+            values.push(&self.text);
+        }
+        format!("{}\n{}", self.title, values.join("\n"))
+    }
+}
+
+impl FormDraft {
+    fn version(&self) -> Vec<AnswerField> {
+        self.fields
+            .iter()
+            .zip(&self.schemas)
+            .filter_map(|(field, schema)| {
+                let mut choices = Vec::new();
+                let mut yes_no = None;
+                match (field, &schema.kind) {
+                    (FieldDraft::One { selected: Some(i), .. }, FieldSchemaKind::One { options, .. }) => {
+                        choices.extend(options.get(*i).cloned());
+                    }
+                    (FieldDraft::Many { checked, .. }, FieldSchemaKind::Many { options, .. }) => {
+                        choices.extend(options.iter().zip(checked).filter_map(|(c, on)| on.then_some(c.clone())));
+                    }
+                    (FieldDraft::YesNo(value), _) => yes_no = *value,
+                    _ => {}
+                }
+                let text = field.text_entry().map_or("", |entry| entry.field.text());
+                if text.is_empty() && choices.is_empty() && yes_no.is_none() {
+                    return None;
+                }
+                Some(AnswerField {
+                    key: schema.key.clone(),
+                    title: schema.title.clone(),
+                    choices,
+                    text: text.to_owned(),
+                    yes_no,
+                })
+            })
+            .collect()
+    }
+}
+
+fn reason_version(entry: &TextEntry) -> Vec<AnswerField> {
+    let text = entry.field.text();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![AnswerField {
+        key: String::new(),
+        title: "Rejection reason".into(),
+        choices: Vec::new(),
+        text: text.to_owned(),
+        yes_no: None,
+    }]
+}
+
+type RequestKey = (AskKind, String, String);
+
+type Version = Vec<AnswerField>;
+
+struct Attempt {
+    seq: u64,
+    version: Version,
+    // A settlement event or list can beat the HTTP result. Keep the
+    // current answer available for review until we know that result.
+    settled: Option<(RequestOutcome, Version)>,
+}
+
+#[derive(Default)]
+struct AnswerHistory {
+    pending: HashMap<RequestKey, Attempt>,
+    retained: Vec<String>,
+    retained_outcome: Option<RequestOutcome>,
+}
+
+impl AnswerHistory {
+    fn settle(&mut self, key: RequestKey, current: Version, outcome: RequestOutcome) {
+        if let Some(attempt) = self.pending.get_mut(&key) {
+            attempt.settled = Some((outcome, current));
+        } else {
+            self.retain(current, Some(outcome));
+        }
+    }
+
+    // None means our HTTP reply succeeded, but the draft has changed.
+    fn retain(&mut self, current: Version, outcome: Option<RequestOutcome>) {
+        if !current.is_empty() {
+            self.retained_outcome = outcome;
+            self.retained.extend(current.iter().map(AnswerField::review));
+        }
+    }
+
+    fn awaiting_result(&self) -> impl Iterator<Item = &AnswerField> {
+        self.pending.values().filter_map(|a| a.settled.as_ref().map(|(_, version)| version)).flatten()
+    }
+}
+
 #[derive(Default)]
 pub struct Asks {
+    history: AnswerHistory,
+    lists: Arc<RequestLists>,
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
     pub(super) reject_fields: HashMap<AskDraftKey, TextEntry>,
@@ -390,7 +503,8 @@ pub struct Asks {
     painted_gen: Option<u64>,
     last_area: Option<Rect>,
     armed_at: Option<Instant>,
-    pub(super) pending: Option<PendingReply>,
+    answers: AnswerProgress,
+    slow_at: Option<Instant>,
     pub(super) focus: Option<FocusTarget>,
     pub(super) hover: Option<Hit>,
     pressed: Option<(u64, AskKey, Hit)>,
@@ -407,21 +521,140 @@ pub struct Asks {
 }
 
 impl Asks {
+    pub(crate) fn has_drafts(&self) -> bool {
+        !self.history.retained.is_empty()
+            || self.history.awaiting_result().next().is_some()
+            || self.reject_fields.values().any(|entry| !entry.field.text().is_empty())
+            || self.drafts.values().flat_map(|form| &form.fields).any(|field| {
+                field.text_entry().is_some_and(|entry| !entry.field.text().is_empty())
+                    || match field {
+                        FieldDraft::One { selected, .. } => selected.is_some(),
+                        FieldDraft::Many { checked, .. } => checked.contains(&true),
+                        FieldDraft::YesNo(value) => value.is_some(),
+                        FieldDraft::Text(_) => false,
+                    }
+            })
+    }
+
+    /// Read-only recovery does not need the original server cards to be available.
+    pub(crate) fn review_drafts(&self) -> Vec<String> {
+        let mut notes = self.history.retained.clone();
+        notes.extend(self.history.awaiting_result().map(AnswerField::review));
+        for field in self
+            .drafts
+            .values()
+            .flat_map(FormDraft::version)
+            .chain(self.reject_fields.values().flat_map(reason_version))
+        {
+            notes.push(field.review());
+        }
+        notes.sort();
+        notes
+    }
+
+    /// A local discard leaves the requests and any in-flight reply alone.
+    pub(crate) fn discard_drafts(&mut self) {
+        self.clear_focus();
+        self.pressed = None;
+        self.history = AnswerHistory::default();
+        self.drafts.clear();
+        self.reject_fields.clear();
+        self.set(&self.asks.clone());
+    }
+
     /// Carry only editable answers. Cards, authorization and pointer state must
     /// come from the newly verified session.
     pub(crate) fn inherit_drafts(&mut self, old: &mut Self) {
         old.cancel_all_fields();
         old.clear_all_preedits();
+        // Reply sequence numbers belong to the old worker. Without its final
+        // result, keep any answer whose card already disappeared.
+        if !old.history.retained.is_empty() {
+            self.history.retained.append(&mut old.history.retained);
+            self.history.retained_outcome = old.history.retained_outcome.take();
+        }
+        for (_, attempt) in old.history.pending.drain() {
+            if let Some((outcome, current)) = attempt.settled {
+                self.history.retain(current, Some(outcome));
+            }
+        }
         self.drafts.extend(old.drafts.drain());
         self.reject_fields.extend(old.reject_fields.drain());
         // The replacement port may already have produced its first snapshot.
-        self.set(&self.asks.clone());
+        let lists = std::mem::take(&mut self.lists);
+        self.update_requests(&self.asks.clone(), &lists);
     }
 
     pub(super) fn suspend(&mut self) {
         if !self.asks.is_empty() {
-            let mut old = std::mem::take(self);
-            self.inherit_drafts(&mut old);
+            // Keep the last consumed sequences. A failed refresh must not
+            // turn an older successful list into new evidence of absence.
+            self.cancel_all_fields();
+            self.clear_all_preedits();
+            *self = Self {
+                history: std::mem::take(&mut self.history),
+                drafts: std::mem::take(&mut self.drafts),
+                reject_fields: std::mem::take(&mut self.reject_fields),
+                lists: self.lists.clone(),
+                answers: std::mem::take(&mut self.answers),
+                ..Self::default()
+            };
+        }
+    }
+
+    /// A list proves absence only for its own session and kind. Neither
+    /// events nor lists prove that our answer reached OpenCode.
+    pub(super) fn update_requests(&mut self, asks: &[Ask], lists: &Arc<RequestLists>) {
+        if !Arc::ptr_eq(&self.lists, lists) {
+            let resolved = |kind, session: &String, id: &String| {
+                let key = (kind, session.clone(), id.clone());
+                let (old, new) = match kind {
+                    AskKind::Form => (&self.lists.forms, &lists.forms),
+                    AskKind::Permission => (&self.lists.permissions, &lists.permissions),
+                };
+                if let Some(&outcome) = lists.settled.get(&key)
+                    && !self.lists.settled.contains_key(&key)
+                {
+                    return Some((key, outcome));
+                }
+                let list = new.get(session)?;
+                if old.get(session).is_some_and(|previous| previous.sequence >= list.sequence) {
+                    return None;
+                }
+                if let Some(&outcome) = list.outcomes.get(id) {
+                    return Some((key, outcome));
+                }
+                (!list.ids.contains(id)).then_some((key, RequestOutcome::Closed))
+            };
+            self.drafts.retain(|(session, id), draft| {
+                let Some((key, outcome)) = resolved(AskKind::Form, session, id) else { return true };
+                self.history.settle(key, draft.version(), outcome);
+                false
+            });
+            self.reject_fields.retain(|(session, id), entry| {
+                let Some((key, outcome)) = resolved(AskKind::Permission, session, id) else { return true };
+                self.history.settle(key, reason_version(entry), outcome);
+                false
+            });
+            self.lists = lists.clone();
+        }
+        self.set(asks);
+    }
+
+    pub(super) fn retained_notice(&self) -> Option<&'static str> {
+        if self.history.awaiting_result().next().is_some() {
+            Some("Request closed. Waiting for the reply result.")
+        } else if !self.history.retained.is_empty() {
+            Some(match self.history.retained_outcome {
+                Some(RequestOutcome::Answered) => "Request answered elsewhere. Your answer is available for review.",
+                None => "An earlier version was sent. Your edits are unsent.",
+                Some(RequestOutcome::Cancelled) => "Request cancelled. Your answer is available for review.",
+                Some(RequestOutcome::Rejected) => "Request rejected. Your answer is available for review.",
+                Some(RequestOutcome::Expired) => "Request expired. Your answer is available for review.",
+                Some(RequestOutcome::Closed) => "Request closed. Review your unsent work.",
+            })
+        } else {
+            None
         }
     }
 
@@ -434,20 +667,6 @@ impl Asks {
         let prev_front_dkey = self.asks.first().map(draft_key);
         let next_front_dkey = asks.first().map(draft_key);
 
-        // Drop departed cards, but keep inherited drafts until their matching
-        // cards arrive. Subagent requests may load after the root snapshot.
-        for old in &self.asks {
-            let dk = draft_key(old);
-            match old {
-                Ask::Form(_) if !asks.iter().any(|a| matches!(a, Ask::Form(f) if f.key.session == dk.0 && f.key.id == dk.1 && f.fields.is_some())) => {
-                    self.drafts.remove(&dk);
-                }
-                Ask::Permission(_) if !asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.session == dk.0 && p.key.id == dk.1)) => {
-                    self.reject_fields.remove(&dk);
-                }
-                _ => {}
-            }
-        }
         self.asks = asks.to_vec();
         for ask in &self.asks {
             match ask {
@@ -466,11 +685,8 @@ impl Asks {
             }
         }
 
-        // Clear pending lock as soon as the answered request (at that exact key/revision) leaves the list.
-        if let Some(pending) = &self.pending
-            && !self.asks.iter().any(|a| a.key() == &pending.key)
-        {
-            self.pending = None;
+        if !self.is_pending() {
+            self.slow_at = None;
         }
 
         if prev_front_key != next_front_key {
@@ -502,7 +718,12 @@ impl Asks {
     /// Called when the port rejected an ask command (queue full or shut down) so the card unlocks
     /// and tells the user instead of staying stuck in "Sending…".
     pub fn send_failed(&mut self) {
-        self.pending = None;
+        // Port rejection is synchronous. The worker never saw this command.
+        if let Some(key) = self.answers.in_flight.pop() {
+            self.history.pending.remove(&key);
+        }
+        self.answers.processed -= 1;
+        self.slow_at = None;
         self.notice = Some(("Could not send reply right now — try again.".into(), true));
     }
 
@@ -549,16 +770,12 @@ impl Asks {
         false
     }
 
-    /// The card's wanted height for `width` (0 when nothing is asked).
+    /// The card's wanted height, including a read-only recovery notice.
     pub fn height(&self, width: f32, p: &mut Painter) -> f32 {
         let Some(front) = self.asks.first() else {
-            return 0.0;
+            return if self.retained_notice().is_some() { 56.0 } else { 0.0 };
         };
-        let status = layout::status_line(
-            self.pending.as_ref(),
-            front.key(),
-            self.notice.as_ref().map(|(s, w)| (s.as_str(), *w)),
-        );
+        let status = self.status_line();
         let draft = self.drafts.get(&draft_key(front));
         let (_, capped) = layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
         capped
@@ -566,7 +783,7 @@ impl Asks {
 
     /// Paints the oldest pending ask inside `area`, plus any open text-field edit menu on top.
     pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool) {
-        if self.asks.is_empty() || area.w <= 0.0 || area.h <= 0.0 {
+        if area.w <= 0.0 || area.h <= 0.0 || (self.asks.is_empty() && self.retained_notice().is_none()) {
             self.painted = PaintedLayout::default();
             self.painted_gen = None;
             self.pressed = None;
@@ -588,12 +805,9 @@ impl Asks {
         self.draw_inner(p, area, pal, uncovered);
     }
 
-    /// Next wake-up needed for safe-input arming, pending-reply timeout, or text-field edge scroll / menu.
+    /// Next wake-up needed for safe-input arming, slow-reply caption, or text-field edge scroll / menu.
     pub fn deadline(&self) -> Option<Instant> {
-        let mut earliest = self.armed_at;
-        if let Some(p) = &self.pending {
-            earliest = min_instant(earliest, Some(p.until));
-        }
+        let mut earliest = min_instant(self.armed_at, self.slow_at);
         if let Some(entry) = self.front_reject_entry() {
             earliest = min_instant(earliest, entry.input.deadline());
         }
@@ -607,7 +821,7 @@ impl Asks {
         earliest
     }
 
-    /// Advances timers due at `now` (cooldown, pending reply recovery, and field edge-scroll).
+    /// Advances timers due at `now` (cooldown, slow-reply caption, and field edge-scroll).
     pub fn tick(&mut self, now: Instant) -> Option<AskEvent> {
         let mut changed = self.expire_timers(now);
         for slot in self.front_field_slots() {
@@ -684,7 +898,7 @@ impl Asks {
             self.hover = None;
             let outcome = self.route_field_press(slot, (x, y), button, mods, now);
             if outcome == FieldOutcome::Edited {
-                self.on_field_edited(slot);
+                self.prepare_field(slot);
             }
             return Some(AskEvent::Redraw);
         }
@@ -728,7 +942,7 @@ impl Asks {
         let hit = self.hit_at(x, y);
 
         // While waiting for a reply, only the read-only resource expand toggle remains active.
-        if self.is_pending(now) {
+        if self.is_pending() {
             self.pressed = (button == Button::Left && hit == Some(Hit::ToggleExpand)).then_some((
                 self.card_gen,
                 painted_key,
@@ -787,7 +1001,7 @@ impl Asks {
         {
             return Some(AskEvent::Redraw);
         }
-        if self.is_pending(now) && target != Hit::ToggleExpand {
+        if self.is_pending() && target != Hit::ToggleExpand {
             return Some(AskEvent::Redraw);
         }
         if self.hit_at(x, y) != Some(target) {
@@ -852,7 +1066,7 @@ impl Asks {
             if let Some(name) = &k.name {
                 let outcome = self.route_field_key(slot, name, k.mods, k.text.as_deref());
                 if outcome == FieldOutcome::Edited {
-                    self.on_field_edited(slot);
+                    self.prepare_field(slot);
                 }
             }
             return Some(AskEvent::Redraw);
@@ -872,7 +1086,7 @@ impl Asks {
         let painted_key = self.painted.key.clone()?;
 
         // Pending reply: disable all action keys.
-        if self.is_pending(now) {
+        if self.is_pending() {
             return None;
         }
 
@@ -888,7 +1102,7 @@ impl Asks {
                         self.clear_all_preedits();
                     }
                     if outcome == FieldOutcome::Edited {
-                        self.on_field_edited(slot);
+                        self.prepare_field(slot);
                     }
                     return Some(AskEvent::Redraw);
                 }
@@ -902,7 +1116,7 @@ impl Asks {
                 if entry.input.is_dragging() {
                     entry.input.cancel();
                 }
-                self.on_field_edited(slot);
+                self.prepare_field(slot);
                 return Some(AskEvent::Redraw);
             }
         }
@@ -1025,7 +1239,7 @@ impl Asks {
         if self.painted_gen != Some(self.card_gen)
             || self.painted.key.as_ref() != self.front_key()
             || self.is_cooling(now)
-            || self.is_pending(now)
+            || self.is_pending()
         {
             return None;
         }
@@ -1040,7 +1254,7 @@ impl Asks {
             if entry.input.is_dragging() {
                 entry.input.cancel();
             }
-            self.on_field_edited(slot);
+            self.prepare_field(slot);
             Some(AskEvent::Redraw)
         } else {
             had_preedit.then_some(AskEvent::Redraw)
@@ -1057,7 +1271,7 @@ impl Asks {
         if self.asks.is_empty() {
             return None;
         }
-        if self.open_menu_field().is_some() {
+        if self.is_pending() || self.open_menu_field().is_some() {
             return self.clear_all_preedits().then_some(AskEvent::Redraw);
         }
         let Some(slot) = self.focused_field_slot() else {
@@ -1151,13 +1365,62 @@ impl Asks {
         self.armed_at.is_some_and(|at| now < at)
     }
 
-    fn is_pending(&self, now: Instant) -> bool {
-        let Some(key) = self.front_key() else { return false };
-        self.pending.as_ref().is_some_and(|p| &p.key == key && now < p.until)
+    pub(super) fn sync_answers(&mut self, progress: &AnswerProgress) {
+        // A status queued before our latest click cannot unlock it. Once
+        // caught up, the worker's outstanding HTTP requests are authoritative.
+        if progress.processed >= self.answers.processed {
+            let done: Vec<_> = self
+                .history
+                .pending
+                .iter()
+                .filter(|(key, attempt)| attempt.seq <= progress.processed && !progress.in_flight.contains(key))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in done {
+                let attempt = self.history.pending.remove(&key).unwrap();
+                if progress.succeeded.contains(&attempt.seq) {
+                    // An event can move the draft off the card before HTTP finishes.
+                    let current = attempt.settled.map(|(_, version)| version).or_else(|| {
+                        let (kind, session, id) = key;
+                        match kind {
+                            AskKind::Form => self.drafts.remove(&(session, id)).map(|draft| draft.version()),
+                            AskKind::Permission => {
+                                self.reject_fields.remove(&(session, id)).map(|entry| reason_version(&entry))
+                            }
+                        }
+                    });
+                    if let Some(current) = current
+                        && current != attempt.version
+                    {
+                        self.history.retain(current, None);
+                    }
+                } else if let Some((outcome, current)) = attempt.settled {
+                    self.history.retain(current, Some(outcome));
+                }
+            }
+            self.answers.clone_from(progress);
+            if !self.is_pending() {
+                self.slow_at = None;
+            }
+        }
     }
 
-    pub(super) fn is_disabled_for_paint(&self, ask_key: &AskKey) -> bool {
-        self.pending.as_ref().is_some_and(|p| &p.key == ask_key)
+    fn is_pending(&self) -> bool {
+        let Some(front) = self.asks.first() else { return false };
+        self.answers.in_flight.iter().any(|(kind, session, id)| {
+            session == front.session()
+                && id == front.id()
+                && matches!((kind, front), (AskKind::Permission, Ask::Permission(_)) | (AskKind::Form, Ask::Form(_)))
+        })
+    }
+
+    fn status_line(&self) -> Option<(String, bool)> {
+        if self.is_pending() {
+            let text = if self.slow_at.is_some() { "Sending…" } else { "Still sending…" };
+            Some((text.into(), false))
+        } else {
+            self.notice.clone()
+        }
     }
 
     fn expire_timers(&mut self, now: Instant) -> bool {
@@ -1169,9 +1432,8 @@ impl Asks {
             }
             changed = true;
         }
-        if self.pending.as_ref().is_some_and(|p| now >= p.until) {
-            self.pending = None;
-            self.notice = Some(("No confirmation yet — you can try again.".into(), false));
+        if self.slow_at.is_some_and(|at| now >= at) {
+            self.slow_at = None;
             changed = true;
         }
         changed
@@ -1273,13 +1535,13 @@ impl Asks {
             self.hover = None;
             self.clear_all_preedits();
         }
-        if outcome == FieldOutcome::Edited || outcome == FieldOutcome::Focus {
-            self.on_field_edited(slot);
+        if matches!(outcome, FieldOutcome::Edited | FieldOutcome::Focus) {
+            self.prepare_field(slot);
         }
         Some(AskEvent::Redraw)
     }
 
-    fn on_field_edited(&mut self, slot: FieldSlot) {
+    fn prepare_field(&mut self, slot: FieldSlot) {
         self.notice = None;
         let FieldSlot::Form(fi) = slot else { return };
         let Some(draft) = self.front_draft_mut() else { return };
@@ -1561,6 +1823,9 @@ impl Asks {
         now: Instant,
     ) -> Option<AskEvent> {
         self.mark_pending(key.clone(), now);
+        if message.is_some() {
+            self.queue_version(AskKind::Permission, &key);
+        }
         Some(AskEvent::Command(Command::Permission { key, decision, message }))
     }
 
@@ -1579,12 +1844,32 @@ impl Asks {
         self.send_permission(key, Decision::Reject, Some(trimmed), now)
     }
 
+    fn queue_version(&mut self, kind: AskKind, key: &AskKey) {
+        let draft = (key.session.clone(), key.id.clone());
+        let version = match kind {
+            AskKind::Form => self.drafts.get(&draft).map(FormDraft::version),
+            AskKind::Permission => self.reject_fields.get(&draft).map(reason_version),
+        };
+        if let Some(version) = version {
+            self.history
+                .pending
+                .insert((kind, draft.0, draft.1), Attempt { seq: self.answers.processed, version, settled: None });
+        }
+    }
+
     fn mark_pending(&mut self, key: AskKey, now: Instant) {
         self.cancel_all_fields();
         self.clear_all_preedits();
         self.pressed = None;
         self.notice = None;
-        self.pending = Some(PendingReply { key, until: now + PENDING_TIMEOUT });
+        let kind = match self.asks.first() {
+            Some(Ask::Form(_)) => AskKind::Form,
+            Some(Ask::Permission(_)) => AskKind::Permission,
+            None => unreachable!("only a visible card submits an answer"),
+        };
+        self.answers.processed += 1;
+        self.answers.in_flight.push((kind, key.session, key.id));
+        self.slow_at = Some(now + SLOW_REPLY_DELAY);
     }
 
     fn submit_form(&mut self, form: &FormAsk, key: AskKey, now: Instant) -> Option<AskEvent> {
@@ -1637,6 +1922,7 @@ impl Asks {
         }
 
         self.mark_pending(key.clone(), now);
+        self.queue_version(AskKind::Form, &key);
         Some(AskEvent::Command(Command::FormReply { key, answer }))
     }
 }

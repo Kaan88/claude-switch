@@ -394,25 +394,18 @@ impl AppState {
     /// them, and the question says so rather than losing them unseen (review 2, 2026-12-03).
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
-        if tab.is_opencode_chat() {
-            // Closing an OpenCode chat leaves its session running on the server; ask when
-            // messages may not have reached OpenCode yet or the message box holds a draft.
-            let unsent = tab.opencode_chat_unsent_count();
-            let has_draft = tab.opencode_chat_has_draft();
-            if unsent > 0 || has_draft {
+        let work = tab.opencode_work();
+        if tab.is_opencode_chat() || work.any() {
+            if work.any() || tab.any_running() {
                 let mut parts = Vec::new();
-                match unsent {
-                    0 => {}
-                    1 => parts
-                        .push("This message may not have reached OpenCode. Closing the tab discards it.".to_owned()),
-                    n => parts.push(format!(
-                        "These {n} messages may not have reached OpenCode. Closing the tab discards them."
-                    )),
+                if work.any() {
+                    parts.push(work.close_warning());
                 }
-                if has_draft {
-                    parts.push("The message box holds an unsent draft. Closing the tab discards it.".to_owned());
+                if tab.any_running() {
+                    parts.push("The terminal and its split shells will close.".into());
+                } else {
+                    parts.push("The session keeps running in OpenCode.".to_owned());
                 }
-                parts.push("The session keeps running in OpenCode.".to_owned());
                 self.dialog = Some(Dialog::Confirm {
                     title: "Close this tab?".into(),
                     text: parts.join(" "),
@@ -501,12 +494,13 @@ impl AppState {
             return false;
         }
         let n = self.tabs.running();
-        let unsent: usize = self.tabs.list.iter().map(crate::tabs::Tab::opencode_chat_unsent_count).sum();
+        let mut work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter());
         let saved = self.win_file.restore_tabs != crate::winfile::RestoreTabs::Never;
-        let lost_drafts: usize =
-            if saved { 0 } else { self.tabs.list.iter().filter(|tab| tab.opencode_chat_has_draft()).count() };
+        if saved {
+            work.drafts = 0;
+        }
         let handovers = self.handover_close_note();
-        if n == 0 && unsent == 0 && lost_drafts == 0 && handovers.is_none() {
+        if n == 0 && !work.any() && handovers.is_none() {
             return true;
         }
         // The confirmation replaces the dialog: an open review waits in the strip if you stay.
@@ -517,7 +511,7 @@ impl AppState {
             1 => parts.push("A terminal tab is still running. Its program ends.".to_string()),
             n => parts.push(format!("{n} terminal tabs are still running. Their programs end.")),
         }
-        match (unsent, saved) {
+        match (work.unsent, saved) {
             (0, _) => {}
             (1, true) => parts.push("This message may not have reached OpenCode. It is kept in the saved tab.".into()),
             (1, false) => parts.push("This message may not have reached OpenCode.".into()),
@@ -526,7 +520,10 @@ impl AppState {
             }
             (m, false) => parts.push(format!("{m} messages may not have reached OpenCode.")),
         }
-        match lost_drafts {
+        if work.answers {
+            parts.push("Closing the window discards unfinished OpenCode answers or rejection reasons.".into());
+        }
+        match work.drafts {
             0 => {}
             1 => parts.push("An OpenCode chat tab holds an unsent draft. Closing the window discards it.".into()),
             m => parts.push(format!("{m} OpenCode chat tabs hold unsent drafts. Closing the window discards them.")),
@@ -635,7 +632,11 @@ impl AppState {
         let term = tab.focused_term();
         if matches!(
             tab.opencode_lookup,
-            Some(crate::resume_tabs::TerminalLookup::Retry | crate::resume_tabs::TerminalLookup::Confirm)
+            Some(
+                crate::resume_tabs::TerminalLookup::Retry
+                    | crate::resume_tabs::TerminalLookup::Confirm
+                    | crate::resume_tabs::TerminalLookup::Chat
+            )
         ) && k.name == Some(KeyName::Enter)
         {
             if !k.repeat && k.mods == Default::default() {

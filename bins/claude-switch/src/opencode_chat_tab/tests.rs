@@ -18,6 +18,7 @@ use crate::winfile::WindowFile;
 
 #[derive(Default)]
 struct SpyLog {
+    connecting: bool,
     draws: usize,
     keys: Vec<Option<KeyName>>,
     pastes: Vec<String>,
@@ -61,6 +62,9 @@ impl SpyPane {
 }
 
 impl ChatPane for SpyPane {
+    fn attached(&self) -> bool {
+        !self.log.borrow().connecting
+    }
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, _ctx: DrawCtx) -> bool {
         self.log.borrow_mut().draws += 1;
         p.fill(area, pal.page);
@@ -241,6 +245,7 @@ fn terminal_menu_palette_and_picker_focus_exact_chats_and_leave_their_state_alon
     let terminal = st.open_opencode_tab(&folder, Start::Session("ses_A".into())).unwrap();
     st.tab_menu(terminal, Rect::default());
     let (_, menu) = st.menu.take().unwrap();
+    assert_eq!(menu.items[0].label, "Switch to chat");
     let item = menu.items.iter().find(|item| item.label == "Open in Switch's chat").unwrap();
     st.tab_menu_chosen(now, terminal, item.id);
     let opened = st.tabs.active.unwrap();
@@ -290,12 +295,12 @@ fn terminal_menu_palette_and_picker_focus_exact_chats_and_leave_their_state_alon
 }
 
 #[test]
-fn new_opencode_tab_follows_setting_and_handover_stays_in_terminal() {
+fn new_opencode_tab_follows_setting_and_handover_follows_setting() {
     let mut st = demo();
     let folder = st.sessions[0].cwd.clone();
 
     // Setting off: opens legacy terminal OpenCode tab.
-    assert!(!st.config.opencode_chat);
+    st.config.opencode_chat = false;
     st.command(Instant::now(), crate::actions::NEW_OPENCODE, None);
     dialogs::text_input(&mut st, &folder.to_string_lossy());
     dialogs::click(&mut st, Instant::now(), dialogs::OK, 0.0);
@@ -317,11 +322,12 @@ fn new_opencode_tab_follows_setting_and_handover_stays_in_terminal() {
     assert_eq!(chat.label, crate::opencode_tab::label(&folder));
     assert_eq!(chat.title(), crate::opencode_tab::label(&folder));
 
-    // Handover into OpenCode (Start::Prompt) stays in the terminal even with setting on.
+    // Handover into OpenCode (Start::Prompt) starts in chat with the setting on.
     let session = st.sessions[3].clone();
     let handover_id = st.continue_in_opencode(&session, "## Goal\nCarry on", Path::new("h.md")).unwrap();
     let handover = st.tabs.get(handover_id).unwrap();
-    assert!(!handover.is_opencode_chat(), "handovers stay in the terminal");
+    assert!(handover.is_opencode_chat());
+    assert_eq!(handover.opencode_chat.as_ref().unwrap().draft().unwrap(), "## Goal\nCarry on");
     assert_eq!(handover.opencode.as_deref(), Some(session.cwd.as_path()));
 }
 
@@ -365,6 +371,7 @@ fn chat_tab_hides_inappropriate_commands_and_exposes_open_in_terminal() {
     st.open_palette();
     {
         let p = st.palette.as_mut().unwrap();
+        assert_eq!(p.label_of(crate::actions::FLIP_OPENCODE), Some("Switch to terminal"));
         assert_eq!(p.label_of(crate::actions::FIND_TERMINAL), None);
         assert_eq!(p.label_of(crate::actions::SPLIT_RIGHT), None);
         assert_eq!(p.label_of(crate::actions::SESSION_VIEW), None);
@@ -800,4 +807,227 @@ fn verify_move(planned: bool) {
     assert_eq!(attach.unsent, unsent);
     assert!(st.tabs.get(source).unwrap().opencode_chat_session().is_none());
     assert!(!st.toasts.is_empty());
+}
+
+#[test]
+fn switching_an_unknown_terminal_can_be_cancelled_or_choose_a_new_chat() {
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let id = st.open_opencode_tab(&folder, crate::opencode_tab::Start::Fresh).unwrap();
+    let now = Instant::now();
+    st.tab_menu(id, Rect::default());
+    let item = st.menu.take().unwrap().1.items[0].id;
+    st.tab_menu_chosen(now, id, item);
+    assert!(st.tabs.shown().unwrap().opencode_chat_session().is_none());
+    st.command(now, crate::actions::FLIP_OPENCODE, None);
+    assert!(!st.tabs.shown().unwrap().is_opencode_chat());
+    st.flip_opencode(id);
+    st.apply_opencode_actions(id, now, vec![HostAction::OpenSession(None)]);
+    assert_eq!(st.tabs.active, Some(id));
+    assert_eq!(st.tabs.list.len(), 1);
+    let tab = st.tabs.shown().unwrap();
+    assert!(tab.is_opencode_chat() && tab.flipping.is_none());
+}
+
+#[test]
+fn flip_keeps_terminal_until_selected_chat_has_attached() {
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let id = st.open_opencode_tab(&folder, crate::opencode_tab::Start::Session("ses_start".into())).unwrap();
+    let log = Rc::new(RefCell::new(SpyLog { connecting: true, ..Default::default() }));
+    let spy = log.clone();
+    st.opencode_pane_factory = Some(Box::new(move |a, d, _| Box::new(SpyPane::new(a, d, spy.clone()))));
+    let now = Instant::now();
+    st.flip_opencode(id);
+    st.apply_opencode_actions(
+        id,
+        now,
+        vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+            id: "ses_other".into(),
+            project: None,
+        }))],
+    );
+    st.drain_opencode_chats(now);
+    let tab = st.tabs.shown().unwrap();
+    assert_eq!(tab.opencode_companion.as_deref(), Some("ses_start"));
+    assert_eq!(tab.visible_opencode_terminal_session(), None);
+    assert!(tab.owns_opencode_chat("ses_other") && !tab.owns_opencode_chat("ses_start"));
+    assert_eq!(tab.opencode_chat_session().as_deref(), Some("ses_other"));
+    assert!(tab.flipping == Some(Transition::Attaching));
+    log.borrow_mut().connecting = false;
+    st.drain_opencode_chats(now);
+    let tab = st.tabs.shown().unwrap();
+    assert!(tab.opencode_companion.is_none() && tab.flipping.is_none());
+    assert_eq!(tab.id, id);
+}
+
+#[test]
+fn changing_session_during_attachment_keeps_previous_work() {
+    let mut app = demo();
+    app.opencode_terminal_warned = true;
+    let folder = app.sessions[0].cwd.clone();
+    let spy = Rc::new(RefCell::new(SpyLog { connecting: true, ..Default::default() }));
+    app.opencode_pane_factory = Some(Box::new(move |a, d, _| Box::new(SpyPane::new(a, d, spy.clone()))));
+    let attach = Attach {
+        folder,
+        session: Some("ses_old".into()),
+        unsent: vec![Unsent::new("msg_old", "unsent")],
+        ..Default::default()
+    };
+    let id = app.open_opencode_chat_tab(attach.clone(), Some("original draft".into())).unwrap();
+    app.flip_opencode(id);
+    app.flip_opencode(id);
+    for sid in ["ses_old", "ses_new"] {
+        app.apply_opencode_actions(
+            id,
+            Instant::now(),
+            vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+                id: sid.into(),
+                project: None,
+            }))],
+        );
+        assert!(app.tabs.get(id).unwrap().flipping == Some(Transition::Attaching));
+    }
+    assert_ne!(app.tabs.active, Some(id));
+    assert_eq!(app.tabs.shown().unwrap().opencode_chat_session().as_deref(), Some("ses_new"));
+    let old = app.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(old.attach(), attach);
+    assert_eq!(old.draft().as_deref(), Some("original draft"));
+}
+
+#[test]
+fn missing_session_work_can_be_reviewed_and_copied_without_attaching() {
+    let mut app = demo();
+    let folder = app.sessions[0].cwd.clone();
+    app.opencode_terminal_warned = true;
+    let id = app
+        .open_opencode_chat_tab(
+            Attach {
+                folder,
+                session: Some("ses_deleted".into()),
+                unsent: vec![Unsent::new("msg_old", "uncertain")],
+                ..Default::default()
+            },
+            Some("taken back".into()),
+        )
+        .unwrap();
+    app.flip_opencode(id);
+    app.flip_opencode(id);
+    // Only another session is still listed in this project.
+    let now = Instant::now();
+    app.apply_opencode_actions(
+        id,
+        now,
+        vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+            id: "ses_other".into(),
+            project: None,
+        }))],
+    );
+    let other = app.tabs.active.unwrap();
+    assert_ne!(other, id);
+    app.tab_menu_chosen(now, id, crate::tabcontrols::REVIEW_OPENCODE);
+    let Some(Dialog::Confirm { then: Pending::ReviewOpenCode { tab, .. }, text, .. }) = app.dialog.as_ref() else {
+        panic!()
+    };
+    assert_eq!(*tab, id);
+    assert!(text.contains("taken back") && text.contains("uncertain"));
+    let expected = text.clone();
+    dialogs::click(&mut app, now, dialogs::NEW_CHAT_DRAFT, 0.0);
+    let new = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(new.draft(), Some(expected));
+    assert!(new.attach().session.is_none() && new.attach().unsent.is_empty());
+    assert!(app.tabs.get(other).unwrap().opencode_chat.as_ref().unwrap().draft().is_none());
+    assert!(app.tabs.get(id).unwrap().opencode_work().parked);
+    app.review_opencode_work(id);
+    dialogs::click(&mut app, now, dialogs::CLOSE_REVIEW_TAB, 0.0);
+    assert!(matches!(app.dialog, Some(Dialog::Confirm{then:Pending::CloseTab(t),..}) if t==id));
+    dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+    assert!(app.tabs.get(id).unwrap().opencode_work().parked);
+}
+
+#[test]
+fn picker_focuses_first_send_owner_before_session_acknowledgement() {
+    let mut app = demo();
+    let folder = app.sessions[0].cwd.clone();
+    let owner = app
+        .open_opencode_chat_tab(
+            Attach {
+                folder: folder.clone(),
+                planned_session: Some("ses_planned".into()),
+                unsent: vec![Unsent::new("msg_first", "first")],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let id = app.open_opencode_tab(&folder, crate::opencode_tab::Start::Fresh).unwrap();
+    app.flip_opencode(id);
+    app.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+            id: "ses_planned".into(),
+            project: None,
+        }))],
+    );
+    assert_eq!(app.tabs.active, Some(owner));
+    assert_eq!(app.tabs.list.iter().filter(|t| t.owns_opencode_chat("ses_planned")).count(), 1);
+    assert_eq!(app.tabs.shown().unwrap().opencode_work().unsent, 1);
+    assert!(app.tabs.get(id).unwrap().flipping == Some(Transition::Picking));
+}
+
+#[test]
+fn update_restart_blocks_parked_drafts_and_unconfirmed_messages() {
+    for draft in [true, false] {
+        let mut app = demo();
+        let folder = app.sessions[0].cwd.clone();
+        let id = app
+            .open_opencode_chat_tab(
+                Attach {
+                    folder,
+                    unsent: if draft { vec![] } else { vec![Unsent::new("msg", "unsent")] },
+                    ..Default::default()
+                },
+                draft.then(|| "draft".into()),
+            )
+            .unwrap();
+        app.flip_opencode(id);
+        assert!(app.switch_restart_allowed().unwrap_err().contains("unfinished OpenCode work"));
+        app.close_tab_now(id);
+        assert!(app.switch_restart_allowed().is_ok());
+    }
+}
+
+#[test]
+fn new_session_never_reuses_the_parked_creation_id() {
+    for already_open in [false, true] {
+        let mut app = demo();
+        let folder = app.sessions[0].cwd.clone();
+        let planned = "ses_lost";
+        let id = app
+            .open_opencode_chat_tab(
+                Attach { folder: folder.clone(), planned_session: Some(planned.into()), ..Default::default() },
+                Some("keep this draft".into()),
+            )
+            .unwrap();
+        app.flip_opencode(id);
+        if already_open {
+            app.open_opencode_chat_tab(
+                Attach { folder, session: Some(planned.into()), ..Default::default() },
+                Some("other chat".into()),
+            )
+            .unwrap();
+            app.show_tab(id);
+        }
+        app.flip_opencode(id);
+        app.apply_opencode_actions(id, Instant::now(), vec![HostAction::OpenSession(None)]);
+        let pane = app.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+        assert_eq!(app.tabs.active, Some(id));
+        assert_eq!(pane.draft().as_deref(), Some("keep this draft"));
+        let attach = pane.attach();
+        assert!(attach.session.is_none());
+        assert_ne!(attach.planned_session.as_deref().unwrap(), planned);
+        assert!(attach.unsent.is_empty());
+        assert_eq!(app.tabs.list.iter().filter(|t| t.owns_opencode_chat(planned)).count(), usize::from(already_open));
+    }
 }

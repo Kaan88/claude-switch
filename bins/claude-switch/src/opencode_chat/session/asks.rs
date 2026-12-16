@@ -2,12 +2,14 @@
 //! model catalog filtering and selection tracking.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::opencode_chat::types::{
-    AgentInfo, Ask, AskKey, Choice, Decision, Field, FieldKind, FormAsk, ModelInfo, ModelRef, PermissionAsk,
+    AgentInfo, Ask, AskKey, AskKind, Choice, Decision, Field, FieldKind, FormAsk, ModelInfo, ModelRef, PermissionAsk,
+    RequestList, RequestLists, RequestOutcome,
 };
 
 const MAX_CHILDREN: usize = 64;
@@ -20,12 +22,6 @@ const MAX_FIELDS: usize = 64;
 const MAX_OPTIONS: usize = 128;
 pub(super) const MAX_CATALOG_RETRIES: u8 = 5;
 pub(super) const ASK_CONFIRM_DELAY: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum AskKind {
-    Permission,
-    Form,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StartAnswerError {
@@ -51,6 +47,12 @@ struct PendingAsk {
     confirm_at: Option<Instant>,
 }
 
+impl PendingAsk {
+    fn settled_in(&self, lists: &RequestLists) -> bool {
+        lists.settled.contains_key(&(self.kind, self.key.session.clone(), self.key.id.clone()))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AsksState {
     /// Confirmed descendant sessions: `child_session_id -> display_label`.
@@ -59,10 +61,10 @@ pub(super) struct AsksState {
     entries: Vec<PendingAsk>,
     /// Bounded recent settled `(kind, session, id)` so late child snapshots cannot resurrect
     /// an ask already settled by an event in this generation.
-    settled: HashSet<(AskKind, String, String)>,
     settled_order: VecDeque<(AskKind, String, String)>,
     next_revision: u64,
     refresh_seq: u64,
+    pub(super) lists: Arc<RequestLists>,
 }
 
 impl AsksState {
@@ -81,7 +83,8 @@ impl AsksState {
     /// timers, marks any previously in-flight answers as needing fresh confirmation, and bumps
     /// every pending ask's revision so stale UI clicks from the previous connection cannot fire.
     pub(super) fn on_connected(&mut self) {
-        self.settled.clear();
+        self.entries.retain(|entry| !entry.settled_in(&self.lists));
+        self.lists = Arc::default();
         self.settled_order.clear();
         let seq = self.refresh_seq;
         for idx in 0..self.entries.len() {
@@ -206,7 +209,7 @@ impl AsksState {
     pub(super) fn upsert_permission_value(&mut self, root: Option<&str>, value: &Value) -> bool {
         let Some(perm) = parse_permission(root, self, value) else { return false };
         let key = (AskKind::Permission, perm.key.session.clone(), perm.key.id.clone());
-        if self.settled.contains(&key) {
+        if self.lists.settled.contains_key(&key) {
             return false;
         }
         let session = perm.key.session.clone();
@@ -223,7 +226,7 @@ impl AsksState {
         }
         let Some(form) = parse_form(root, self, value) else { return false };
         let key = (AskKind::Form, form.key.session.clone(), form.key.id.clone());
-        if self.settled.contains(&key) {
+        if self.lists.settled.contains_key(&key) {
             return false;
         }
         let session = form.key.session.clone();
@@ -277,6 +280,36 @@ impl AsksState {
         true
     }
 
+    /// Record absence only for complete, readable lists. The card queue can be
+    /// capped or changed by a subsequent event, so it cannot prove absence.
+    fn record_list(&mut self, kind: AskKind, session: &str, rows: &[Value], sequence: u64) {
+        if rows.len() > MAX_ASKS {
+            return;
+        }
+        let mut ids = HashSet::new();
+        let mut outcomes = HashMap::new();
+        for row in rows {
+            let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else { return };
+            if row["sessionID"].as_str() != Some(session) {
+                return;
+            }
+            if !ids.insert(id.to_owned()) {
+                return;
+            }
+            if let Some(outcome) = request_outcome(row) {
+                outcomes.insert(id.to_owned(), outcome);
+            }
+        }
+        let lists = Arc::make_mut(&mut self.lists);
+        let by_session = match kind {
+            AskKind::Form => &mut lists.forms,
+            AskKind::Permission => &mut lists.permissions,
+        };
+        if by_session.get(session).is_none_or(|old| old.sequence < sequence) {
+            by_session.insert(session.to_owned(), RequestList { sequence, ids, outcomes });
+        }
+    }
+
     /// Replaces all pending permissions for `session` with the server snapshot (keeping any that
     /// were not settled and preserving oldest-first order for already-known entries).
     pub(super) fn apply_permissions_snapshot(
@@ -287,14 +320,20 @@ impl AsksState {
         snapshot_seq: u64,
     ) {
         let Some(arr) = extract_data_array(body) else { return };
+        if self.is_owned_session(root, session) && body["more"] != true {
+            self.record_list(AskKind::Permission, session, arr, snapshot_seq);
+        }
         let mut live_ids: HashSet<String> = HashSet::new();
         for item in arr.iter().take(MAX_ASKS) {
+            if request_outcome(item).is_some() {
+                continue;
+            }
             if let Some(perm) = parse_permission(root, self, item) {
                 if perm.key.session != session {
                     continue;
                 }
                 let key = (AskKind::Permission, perm.key.session.clone(), perm.key.id.clone());
-                if self.settled.contains(&key) {
+                if self.lists.settled.contains_key(&key) {
                     continue;
                 }
                 let sid = perm.key.session.clone();
@@ -310,11 +349,12 @@ impl AsksState {
     /// Replaces all pending forms for `session` with the server snapshot.
     pub(super) fn apply_forms_snapshot(&mut self, root: Option<&str>, session: &str, body: &Value, snapshot_seq: u64) {
         let Some(arr) = extract_data_array(body) else { return };
+        if self.is_owned_session(root, session) && body["more"] != true {
+            self.record_list(AskKind::Form, session, arr, snapshot_seq);
+        }
         let mut live_ids: HashSet<String> = HashSet::new();
         for item in arr.iter().take(MAX_ASKS) {
-            if let Some(status) = item.get("state").and_then(|s| s.get("status")).and_then(Value::as_str)
-                && status != "pending"
-            {
+            if request_outcome(item).is_some() {
                 continue;
             }
             if let Some(form) = parse_form(root, self, item) {
@@ -322,7 +362,7 @@ impl AsksState {
                     continue;
                 }
                 let key = (AskKind::Form, form.key.session.clone(), form.key.id.clone());
-                if self.settled.contains(&key) {
+                if self.lists.settled.contains_key(&key) {
                     continue;
                 }
                 let sid = form.key.session.clone();
@@ -335,16 +375,23 @@ impl AsksState {
             .retain(|e| !(e.kind == AskKind::Form && e.key.session == session && !live_ids.contains(&e.key.id)));
     }
 
-    pub(super) fn mark_settled(&mut self, kind: AskKind, session: &str, id: &str) -> bool {
+    fn remember_settlement(&mut self, kind: AskKind, session: &str, id: &str, outcome: RequestOutcome) {
         let key = (kind, session.to_owned(), id.to_owned());
-        if self.settled.insert(key.clone()) {
+        let settled = &mut Arc::make_mut(&mut self.lists).settled;
+        // A late 404/409 cannot replace a more specific event.
+        if let std::collections::hash_map::Entry::Vacant(slot) = settled.entry(key.clone()) {
+            slot.insert(outcome);
             self.settled_order.push_back(key);
             if self.settled_order.len() > MAX_SETTLED_REMEMBERED
                 && let Some(old) = self.settled_order.pop_front()
             {
-                self.settled.remove(&old);
+                settled.remove(&old);
             }
         }
+    }
+
+    pub(super) fn mark_settled(&mut self, kind: AskKind, session: &str, id: &str, outcome: RequestOutcome) -> bool {
+        self.remember_settlement(kind, session, id, outcome);
         let before = self.entries.len();
         self.entries.retain(|e| !(e.kind == kind && e.key.session == session && e.key.id == id));
         self.entries.len() != before
@@ -381,7 +428,17 @@ impl AsksState {
 
     /// Called when an answer HTTP request returned 204/200: if the ask is still present (the
     /// settlement event hasn't arrived yet), schedule a confirmation poll at `now + ASK_CONFIRM_DELAY`.
-    pub(super) fn answer_accepted(&mut self, kind: AskKind, session: &str, id: &str, now: Instant) -> Option<Instant> {
+    pub(super) fn write_succeeded(
+        &mut self,
+        kind: AskKind,
+        session: &str,
+        id: &str,
+        outcome: RequestOutcome,
+        now: Instant,
+    ) -> Option<Instant> {
+        // Hide the card immediately. The pane checks the outcome before clearing text. The worker still
+        // tracks it until its event or confirmation poll as before.
+        self.remember_settlement(kind, session, id, outcome);
         let entry = self.entries.iter_mut().find(|e| e.kind == kind && e.key.session == session && e.key.id == id)?;
         let at = now + ASK_CONFIRM_DELAY;
         entry.confirm_at = Some(at);
@@ -433,7 +490,18 @@ impl AsksState {
     }
 
     pub(super) fn snapshot(&self) -> Vec<Ask> {
-        self.entries.iter().map(|e| e.ask.clone()).collect()
+        self.entries.iter().filter(|e| !e.settled_in(&self.lists)).map(|e| e.ask.clone()).collect()
+    }
+}
+
+fn request_outcome(row: &Value) -> Option<RequestOutcome> {
+    match row.get("state")?.get("status")?.as_str()? {
+        "pending" => None,
+        "answered" => Some(RequestOutcome::Answered),
+        "cancelled" | "canceled" => Some(RequestOutcome::Cancelled),
+        "rejected" => Some(RequestOutcome::Rejected),
+        "expired" => Some(RequestOutcome::Expired),
+        _ => Some(RequestOutcome::Closed),
     }
 }
 

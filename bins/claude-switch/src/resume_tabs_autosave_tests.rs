@@ -57,6 +57,7 @@ fn row(id: &str) -> Entry {
         chat: None,
         opencode: false,
         opencode_chat: None,
+        parked_chat: None,
         opencode_companion: None,
         panes: None,
         draft: None,
@@ -3216,4 +3217,239 @@ fn queued_take_back(try_move: bool) {
         vec![Unsent { id: "msg_q1".into(), text: "queued follow-up".into(), cancelling: true }],
         "stale Queued status must not drop staged Take Back intent before ack"
     );
+}
+
+fn parked_terminal() -> Entry {
+    let mut row = Entry::opencode(std::env::temp_dir(), true);
+    row.opencode_companion = Some("ses_parked".into());
+    row.parked_chat = Some(super::super::OpenCodeChatRow {
+        session: row.opencode_companion.clone(),
+        planned_session: None,
+        project: None,
+        draft: Some("parked draft".into()),
+        unsent: vec![crate::opencode_chat::types::Unsent::new("msg_keep", "keep this")],
+    });
+    row
+}
+
+#[test]
+fn parked_work_survives_private_close_and_offer_expiry() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-parked-private");
+    let mut row = parked_terminal();
+    app.source = Source::Demo;
+    app.restore_opencode(row.clone());
+    app.source = app_source(&file);
+    app.restore.second_window = true;
+    app.flush_private_tabs().unwrap();
+    let side = file.with_file_name(&side_files(&file)[0]);
+    assert_eq!(decode(&std::fs::read_to_string(side).unwrap())[0].parked(), row.parked());
+    row.offered = 3;
+    row.parked_chat.as_mut().unwrap().draft = None;
+    let mut deferred = VecDeque::new();
+    assert!(super::super::offer::partition(vec![row.clone()], &mut deferred).is_empty());
+    assert_eq!(deferred[0].parked(), row.parked());
+}
+
+#[test]
+fn unanswered_parked_offer_survives_matching_terminal() {
+    for known in [false, true] {
+        let mut offered = parked_terminal();
+        if !known {
+            offered.opencode_companion = None;
+        }
+        let mut open = offered.clone();
+        open.parked_chat = None;
+        let rows = union(vec![open], [offered.clone()]);
+        let again = union(rows, [offered.clone()]);
+        assert_eq!(again.len(), 2);
+        assert_eq!(decode(&encode(again))[1].parked(), offered.parked());
+    }
+}
+
+#[test]
+fn unresolved_terminal_warns_before_discarding_parked_messages() {
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    app.restore_opencode(row.clone());
+    let id = app.tabs.active.unwrap();
+    assert!(app.tabs.shown().unwrap().opencode_lookup.is_some());
+    assert_eq!(rows(&app.tabs, true)[0].parked(), row.parked());
+    app.ask_close_tab(id);
+    assert!(
+        matches!(app.dialog,Some(crate::dialogs::Dialog::Confirm {ref text,..}) if text.contains("draft") && text.contains("may not have reached"))
+    );
+    assert!(app.tabs.get(id).is_some());
+}
+
+#[test]
+fn duplicate_restore_keeps_claude_focus() {
+    use crate::opencode_chat::types::Attach;
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    let chat = app
+        .open_opencode_chat_tab(
+            Attach { folder: row.cwd.clone(), session: row.opencode_companion.clone(), ..Default::default() },
+            None,
+        )
+        .unwrap();
+    app.restore_opencode(row.clone());
+    let pending = app.tabs.active.unwrap();
+    let claude = open_tab(&mut app, A);
+    app.drain_opencode_lookups(Instant::now());
+    assert_eq!(app.tabs.get(pending).unwrap().parked_work(), row.parked());
+    assert_eq!(app.tabs.active, Some(claude));
+    assert_eq!(app.tabs.get(chat).unwrap().opencode_chat.as_ref().unwrap().draft(), None);
+}
+
+#[test]
+fn late_duplicate_restore_never_appends_to_a_live_prompt() {
+    use crate::opencode_chat::types::Attach;
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    let chat = app
+        .open_opencode_chat_tab(
+            Attach { folder: row.cwd.clone(), session: row.opencode_companion.clone(), ..Default::default() },
+            None,
+        )
+        .unwrap();
+    app.restore_opencode(row.clone());
+    let pending = app.tabs.active.unwrap();
+    app.show_tab(chat);
+    let now = Instant::now();
+    let out = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().paste(now, "typing", None);
+    app.finish_opencode_input(chat, now, out);
+    app.drain_opencode_lookups(now);
+    let pane = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(pane.draft().as_deref(), Some("typing"));
+    assert!(pane.attach().unsent.is_empty());
+    assert!(matches!(app.tabs.get(pending).unwrap().opencode_lookup, Some(super::super::TerminalLookup::Retry)));
+    let saved = decode(&encode(rows(&app.tabs, true)));
+    assert_eq!(saved[0].opencode_chat.as_ref().unwrap().draft.as_deref(), Some("typing"));
+    assert_eq!(saved[1].parked(), row.parked());
+}
+
+#[test]
+fn missing_folder_picker_paste_survives_flip_back_and_restart() {
+    let Fixture { _scratch: scratch, mut app, file } = fixture("missing-picker-folder");
+    app.source = Source::Demo;
+    let mut row = parked_terminal();
+    row.cwd = scratch.join("unavailable");
+    app.restore_opencode(row.clone());
+    let id = app.tabs.active.unwrap();
+    app.tabs.get_mut(id).unwrap().opencode_lookup = Some(super::super::TerminalLookup::Retry);
+    app.flip_opencode(id);
+    app.source = app_source(&file);
+    app.opencode_pane_factory = Some(Box::new(|a, d, _| Box::new(crate::opencode_chat_tab::StubPane::new(a, d, true))));
+    assert!(!row.cwd.is_dir());
+    let now = Instant::now();
+    let out = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().paste(now, "new message", None);
+    app.finish_opencode_input(id, now, out);
+    assert_ne!(app.tabs.active, Some(id));
+    assert!(matches!(app.tabs.get(id).unwrap().opencode_lookup, Some(super::super::TerminalLookup::Chat)));
+    app.show_tab(id);
+    app.retry_opencode_lookup(id);
+    assert!(
+        matches!(app.dialog.take(),Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains("parked draft"))
+    );
+    let saved = decode(&encode(rows(&app.tabs, true)));
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].parked(), row.parked());
+    let mut restarted = AppState::new(Source::Demo, None, Default::default());
+    restarted.source = app_source(&file);
+    restarted.opencode_pane_factory = Some(Box::new(|_, _, _| panic!("missing folder must reject attachment")));
+    assert!(saved[0].reopens_in_chat(None));
+    for entry in saved.clone() {
+        restarted.restore_opencode(entry);
+    }
+    assert_eq!(
+        rows(&restarted.tabs, true),
+        saved.into_iter().enumerate().map(|(i, row)| Entry { active: i == 1, ..row }).collect::<Vec<_>>()
+    );
+    for (i, expected) in ["parked draft", "new message"].iter().enumerate() {
+        let tab = &restarted.tabs.list[i];
+        assert!(matches!(tab.opencode_lookup, Some(super::super::TerminalLookup::Chat)));
+        restarted.retry_opencode_lookup(tab.id);
+        assert!(
+            matches!(restarted.dialog.take(),Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains(expected))
+        );
+    }
+    std::fs::create_dir(&row.cwd).unwrap();
+    restarted.opencode_pane_factory =
+        Some(Box::new(|a, d, _| Box::new(crate::opencode_chat_tab::StubPane::new(a, d, true))));
+    let native = restarted.tabs.list[1].id;
+    restarted.retry_opencode_lookup(native);
+    assert_eq!(
+        restarted.tabs.get(native).unwrap().opencode_chat.as_ref().unwrap().draft().as_deref(),
+        Some("new message")
+    );
+}
+
+#[test]
+fn retry_after_typing_in_restored_picker_stays_in_chat_and_terminal_requires_confirmation() {
+    use super::super::TerminalLookup;
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    app.restore.opencode_choice = Some(true);
+    app.restore_opencode(row.clone());
+    let id = app.tabs.active.unwrap();
+    let now = Instant::now();
+    let out = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().paste(now, "new", None);
+    app.finish_opencode_input(id, now, out);
+    app.show_tab(id);
+    app.retry_opencode_lookup(id);
+    assert!(app.tabs.shown().unwrap().is_opencode_chat());
+    assert!(!app.opencode_terminal_warned);
+    app.flip_opencode(id);
+    app.drain_opencode_lookups(now);
+    let tab = app.tabs.shown().unwrap();
+    assert!(matches!(tab.opencode_lookup, Some(TerminalLookup::Confirm)));
+    assert!(tab.opencode_companion.is_none());
+    assert!(!app.opencode_terminal_warned);
+    app.retry_opencode_lookup(id);
+    assert!(!app.opencode_terminal_warned);
+    crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
+    assert!(app.opencode_terminal_warned);
+    assert_eq!(app.tabs.shown().unwrap().opencode_companion, row.opencode_companion);
+}
+
+#[test]
+fn generic_lookup_retry_does_not_confirm_session_launch() {
+    use super::super::TerminalLookup;
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.restore_opencode(parked_terminal());
+    let id = app.tabs.active.unwrap();
+    app.tabs.get_mut(id).unwrap().opencode_lookup = Some(TerminalLookup::Retry);
+    app.retry_opencode_lookup(id);
+    assert!(matches!(app.tabs.shown().unwrap().opencode_lookup, Some(TerminalLookup::Confirm)));
+    assert!(!app.opencode_terminal_warned);
+    assert!(app.tabs.shown().unwrap().opencode_companion.is_none());
+}
+
+#[test]
+fn inactive_terminal_menu_requires_visible_warning_and_explicit_acceptance() {
+    use crate::dialogs::{self, Dialog, Pending};
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    let now = Instant::now();
+    app.restore_opencode(row.clone());
+    app.drain_opencode_lookups(now);
+    let id = app.tabs.active.unwrap();
+    let other = open_tab(&mut app, A);
+    for choice in [dialogs::CANCEL, dialogs::OK] {
+        app.show_tab(other);
+        app.tab_menu(id, mdshared_ui::gfx::Rect::default());
+        let menu = app.menu.take().unwrap().1;
+        let item = menu.items.iter().find(|item| item.label == "Reopen session in OpenCode").unwrap();
+        assert_eq!(app.tabs.active, Some(other));
+        app.tab_menu_chosen(now, id, item.id);
+        assert_eq!(app.tabs.active, Some(id));
+        assert!(matches!(&app.dialog,Some(Dialog::Confirm{then:Pending::ReopenOpencodeTerminal(t),text,..})
+            if *t==id && text==crate::opencode_chat_tab::TERMINAL_WARNING));
+        assert!(!app.opencode_terminal_warned);
+        assert!(app.tabs.shown().unwrap().opencode_companion.is_none());
+        dialogs::click(&mut app, now, choice, 0.0);
+        assert_eq!(app.opencode_terminal_warned, choice == dialogs::OK);
+        assert_eq!(app.tabs.shown().unwrap().opencode_companion.is_some(), choice == dialogs::OK);
+    }
+    assert_eq!(app.tabs.shown().unwrap().opencode_companion, row.opencode_companion);
 }

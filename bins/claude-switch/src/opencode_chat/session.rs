@@ -24,8 +24,7 @@ use self::actions::{
     parse_commands, parse_revert, session_revert,
 };
 use self::asks::{
-    AskKind, AsksState, MAX_CATALOG_RETRIES, StartAnswerError, catalog_retry_delay, parse_agents, parse_model_ref,
-    parse_models,
+    AsksState, MAX_CATALOG_RETRIES, StartAnswerError, catalog_retry_delay, parse_agents, parse_model_ref, parse_models,
 };
 use self::reducer::Conversation;
 use self::send::{
@@ -36,8 +35,9 @@ use crate::opencode_chat::panels::{
     MagicContextRequest, PanelActions, PanelTracker, parse_cost_nanos, parse_token_breakdown,
 };
 use crate::opencode_chat::types::{
-    Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef, REVERT_CHANGED, Request,
-    RequestError, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status, Update,
+    AnswerProgress, AskKind, Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef,
+    REVERT_CHANGED, Request, RequestError, RequestOutcome, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status,
+    Update,
 };
 
 pub fn new_message_id() -> String {
@@ -83,15 +83,22 @@ enum PendingCall {
     Interrupt,
     SetAgent { agent: String },
     SetModel { model: ModelRef },
-    PermissionReply { session: String, id: String, decision: Decision },
-    FormReply { session: String, id: String },
-    FormCancel { session: String, id: String },
+    Answer { seq: u64, kind: AskKind, session: String, id: String, decision: Option<Decision>, success: RequestOutcome },
     Mcp { generation: u64 },
     SessionDiff { generation: u64 },
     RunCommand { id: String, name: String, raw: String },
     Compact { id: String, raw: Option<String> },
     RevertStage { message_id: String, restore_text: Option<String> },
     RevertClear,
+}
+
+impl PendingCall {
+    fn answer(&self) -> Option<(AskKind, &str, &str)> {
+        match self {
+            Self::Answer { kind, session, id, .. } => Some((*kind, session, id)),
+            _ => None,
+        }
+    }
 }
 
 struct SyncState {
@@ -211,7 +218,10 @@ pub struct Chat {
     gap_poll_at: Option<Instant>,
     scheduled_wake: Option<Instant>,
     last_status: Option<Status>,
+    answer_commands: u64,
+    successful_answers: VecDeque<u64>,
     acknowledged_operation: u64,
+    handover_id: Option<String>,
 }
 
 impl Chat {
@@ -275,7 +285,10 @@ impl Chat {
             gap_poll_at: None,
             scheduled_wake: None,
             last_status: None,
+            answer_commands: 0,
+            successful_answers: VecDeque::new(),
             acknowledged_operation: 0,
+            handover_id: None,
         }
     }
 
@@ -1002,22 +1015,39 @@ impl Chat {
             "permission.asked" => {
                 self.asks.upsert_permission_value(self.session.as_deref(), data);
             }
-            "permission.replied" => {
-                let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
-                let req_id = data.get("requestID").or_else(|| data.get("id")).and_then(Value::as_str).unwrap_or("");
-                if !sid.is_empty() && !req_id.is_empty() && self.asks.is_owned_session(self.session.as_deref(), sid) {
-                    self.asks.mark_settled(AskKind::Permission, sid, req_id);
-                }
-            }
             "form.created" => {
                 let form = data.get("form").unwrap_or(data);
                 self.asks.upsert_form_value(self.session.as_deref(), form);
             }
-            "form.replied" | "form.cancelled" => {
+            "permission.replied"
+            | "permission.rejected"
+            | "permission.cancelled"
+            | "permission.expired"
+            | "form.replied"
+            | "form.rejected"
+            | "form.cancelled"
+            | "form.expired" => {
                 let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
-                let form_id = data.get("id").and_then(Value::as_str).unwrap_or("");
-                if !sid.is_empty() && !form_id.is_empty() && self.asks.is_owned_session(self.session.as_deref(), sid) {
-                    self.asks.mark_settled(AskKind::Form, sid, form_id);
+                let (kind, id) = if ev_type.starts_with("permission.") {
+                    (AskKind::Permission, data.get("requestID").or_else(|| data.get("id")))
+                } else {
+                    (AskKind::Form, data.get("id"))
+                };
+                let outcome = match ev_type {
+                    // Granting permission cannot confirm a previously typed rejection reason.
+                    "permission.replied" if matches!(data["reply"].as_str(), Some("once" | "always")) => {
+                        RequestOutcome::Closed
+                    }
+                    "form.replied" | "permission.replied" => RequestOutcome::Answered,
+                    "form.rejected" | "permission.rejected" => RequestOutcome::Rejected,
+                    "form.expired" | "permission.expired" => RequestOutcome::Expired,
+                    _ => RequestOutcome::Cancelled,
+                };
+                if let Some(id) = id.and_then(Value::as_str).filter(|id| !id.is_empty())
+                    && !sid.is_empty()
+                    && self.asks.is_owned_session(self.session.as_deref(), sid)
+                {
+                    self.asks.mark_settled(kind, sid, id, outcome);
                 }
             }
             // Unknown or non-conversation events (instructions, shell.created,
@@ -1492,11 +1522,16 @@ impl Chat {
                     }
                 }
             }
-            PendingCall::PermissionReply { session, id, decision } => {
-                self.handle_ask_reply(now, AskKind::Permission, &session, &id, Some(decision), result, effects);
-            }
-            PendingCall::FormReply { session, id } | PendingCall::FormCancel { session, id } => {
-                self.handle_ask_reply(now, AskKind::Form, &session, &id, None, result, effects);
+            PendingCall::Answer { seq, kind, session, id, decision, success } => {
+                // Keep HTTP receipts across coalesced statuses. Events and lists
+                // cannot identify which client (or which version) answered.
+                if success == RequestOutcome::Answered && result.is_ok() {
+                    self.successful_answers.push_back(seq);
+                    if self.successful_answers.len() > 128 {
+                        self.successful_answers.pop_front();
+                    }
+                }
+                self.handle_ask_reply(now, kind, &session, &id, decision, success, result, effects);
             }
             PendingCall::Mcp { generation } => {
                 if generation == self.generation {
@@ -1764,13 +1799,14 @@ impl Chat {
         session: &str,
         id: &str,
         decision: Option<Decision>,
+        success: RequestOutcome,
         result: Result<Value, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
         match result {
             Ok(_) => {
                 // Wait for the settlement event, or ask again after `ASK_CONFIRM_DELAY`.
-                self.asks.answer_accepted(kind, session, id, now);
+                self.asks.write_succeeded(kind, session, id, success, now);
                 // `Always` or `Reject` can settle sibling permissions on the server.
                 if matches!(decision, Some(Decision::Always | Decision::Reject)) && self.connected {
                     let generation = self.generation;
@@ -1784,7 +1820,7 @@ impl Chat {
             }
             Err(RequestError::Refused { status: 404 | 409, .. }) => {
                 // 404 / 409 means it was already settled elsewhere.
-                self.asks.mark_settled(kind, session, id);
+                self.asks.mark_settled(kind, session, id, RequestOutcome::Closed);
                 self.notice = Some("That request was already settled elsewhere.".to_owned());
             }
             Err(RequestError::Refused { status, tag, message }) => {
@@ -1985,16 +2021,30 @@ impl Chat {
 
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
         // Ask replies use the urgent queue and bypass ordered mutation validation.
-        // A child snapshot may arrive before the root's location is verified.
-        if (self.wrong_location || self.session_sync_pending())
-            && matches!(command, Command::Permission { .. } | Command::FormReply { .. } | Command::FormCancel { .. })
-        {
-            return;
+        let answer = match &command {
+            Command::Permission { key, .. } => Some((AskKind::Permission, key)),
+            Command::FormReply { key, .. } | Command::FormCancel { key } => Some((AskKind::Form, key)),
+            _ => None,
+        };
+        if let Some((kind, key)) = answer {
+            // Acknowledge even a command rejected before HTTP dispatch. A reconnect
+            // can change a card's revision while the old write is still outstanding.
+            self.answer_commands += 1;
+            if self.wrong_location
+                || self.session_sync_pending()
+                || self
+                    .pending_calls
+                    .values()
+                    .any(|call| call.answer() == Some((kind, key.session.as_str(), key.id.as_str())))
+            {
+                return;
+            }
         }
+        let handover = matches!(command, Command::Handover { .. });
         match command {
             Command::CheckSession { request, session } => self.check_session(request, session, effects),
             Command::ListSessions { request } => self.list_sessions(request, effects),
-            Command::Send { operation, id, text } => {
+            Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.acknowledged_operation = operation;
                 if id.is_empty() || text.trim().is_empty() {
                     return;
@@ -2014,6 +2064,9 @@ impl Chat {
                     return;
                 }
                 let has_session = self.session.is_some();
+                if handover {
+                    self.handover_id = Some(id.clone());
+                }
                 self.outbox.enqueue_new(id, text, has_session);
                 if has_session {
                     self.dispatch_pending_sends(now, effects);
@@ -2083,7 +2136,8 @@ impl Chat {
                     }
                 }
             }
-            Command::Resend(id) => {
+            Command::Resend { operation, id } => {
+                self.acknowledged_operation = operation;
                 if id.starts_with(crate::opencode_chat::types::ACTION_ID_PREFIX) {
                     self.notice =
                         Some("Check the conversation and take back the command before running it again.".to_owned());
@@ -2172,6 +2226,7 @@ impl Chat {
                             .filter(|_| decision == Decision::Reject)
                             .map(|m| m.trim().to_owned())
                             .filter(|m| !m.is_empty());
+                        let success = if message.is_some() { RequestOutcome::Answered } else { RequestOutcome::Closed };
                         self.call(
                             effects,
                             Request::PermissionReply {
@@ -2180,7 +2235,14 @@ impl Chat {
                                 decision,
                                 message,
                             },
-                            PendingCall::PermissionReply { session: key.session, id: key.id, decision },
+                            PendingCall::Answer {
+                                seq: self.answer_commands,
+                                kind: AskKind::Permission,
+                                session: key.session,
+                                id: key.id,
+                                decision: Some(decision),
+                                success,
+                            },
                         );
                     }
                     Err(err) => self.note_ask_rejected(err),
@@ -2196,7 +2258,14 @@ impl Chat {
                         self.call(
                             effects,
                             Request::FormReply { session: key.session.clone(), id: key.id.clone(), answer },
-                            PendingCall::FormReply { session: key.session, id: key.id },
+                            PendingCall::Answer {
+                                seq: self.answer_commands,
+                                kind: AskKind::Form,
+                                session: key.session,
+                                id: key.id,
+                                success: RequestOutcome::Answered,
+                                decision: None,
+                            },
                         );
                     }
                     Err(err) => self.note_ask_rejected(err),
@@ -2212,7 +2281,14 @@ impl Chat {
                         self.call(
                             effects,
                             Request::FormCancel { session: key.session.clone(), id: key.id.clone() },
-                            PendingCall::FormCancel { session: key.session, id: key.id },
+                            PendingCall::Answer {
+                                seq: self.answer_commands,
+                                kind: AskKind::Form,
+                                session: key.session,
+                                id: key.id,
+                                success: RequestOutcome::Cancelled,
+                                decision: None,
+                            },
                         );
                     }
                     Err(err) => self.note_ask_rejected(err),
@@ -2784,6 +2860,17 @@ impl Chat {
                     _ => None,
                 }))
                 .collect(),
+            answers: AnswerProgress {
+                processed: self.answer_commands,
+                succeeded: self.successful_answers.clone(),
+                in_flight: self
+                    .pending_calls
+                    .values()
+                    .filter_map(PendingCall::answer)
+                    .map(|(kind, session, id)| (kind, session.to_owned(), id.to_owned()))
+                    .collect(),
+            },
+            request_lists: self.asks.lists.clone(),
             asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
             has_earlier: self.conversation.has_earlier(),
             loaded: self.loaded,
@@ -2817,6 +2904,20 @@ impl Chat {
     fn flush_updates(&mut self, effects: &mut Vec<Effect>) {
         if let Some(items_update) = self.conversation.take_update() {
             effects.push(Effect::Update(items_update));
+        }
+        // A first prompt that definitely failed belongs in the composer. A lost
+        // reply is still an outbox operation and must be reconciled under its ID.
+        if let Some(id) = &self.handover_id {
+            if let Some(pos) = self.outbox.entries.iter().position(|e| &e.id == id) {
+                if let send::OutPhase::Failed(reason) = &self.outbox.entries[pos].phase {
+                    self.notice = Some(reason.clone());
+                    let entry = self.outbox.entries.remove(pos);
+                    self.handover_id = None;
+                    self.return_prompt(entry.id, entry.text, effects);
+                }
+            } else {
+                self.handover_id = None;
+            }
         }
         let status = self.current_status();
         if self.last_status.as_ref() != Some(&status) {

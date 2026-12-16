@@ -183,6 +183,7 @@ pub enum Target {
     /// A divider between panes of the tab shown, by its number.
     PaneDivider(usize),
     SessionToggle,
+    FlipOpenCode(u64),
     ChatMode(bool),
     Chat(crate::view::chat::Control),
     RestoreTabs,

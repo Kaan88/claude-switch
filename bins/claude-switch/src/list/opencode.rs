@@ -308,7 +308,7 @@ impl AppState {
             .list
             .iter()
             .find(|t| {
-                t.opencode_companion.as_deref() == Some(id)
+                t.visible_opencode_terminal_session() == Some(id)
                     && t.opencode
                         .as_deref()
                         .is_some_and(|dir| crate::opencode_chat::session::listing::same_folder(dir, folder))
@@ -317,12 +317,7 @@ impl AppState {
             .map(|t| t.id)
     }
     fn has_history_chat(&self, id: &str) -> bool {
-        self.tabs.list.iter().any(|tab| {
-            tab.opencode_chat.as_ref().is_some_and(|pane| {
-                let attached = pane.attach();
-                attached.session.or(attached.planned_session).as_deref() == Some(id)
-            })
-        })
+        self.tabs.list.iter().any(|tab| tab.owns_opencode_chat(id))
     }
 
     pub fn verify_history(&mut self, choice: Choice, chat: bool) {

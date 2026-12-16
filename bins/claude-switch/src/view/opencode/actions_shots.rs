@@ -321,3 +321,43 @@ fn opencode_actions_shots() {
     }
     eprintln!("Wrote OpenCode actions screenshots to: {}", dir.display());
 }
+
+#[test]
+#[ignore = "writes offscreen OpenCode mode switch screenshots"]
+fn opencode_switch_shots() {
+    use crate::view::chat::readme_shots::{Size, frame_at, window};
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = window(true);
+    let folder = PathBuf::from("C:/repo/tiles");
+    let id = app
+        .open_opencode_chat_tab(
+            crate::opencode_chat::types::Attach {
+                folder: folder.clone(),
+                session: Some("ses_tiles".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let port = ShotPort::default();
+    port.push(Update::Status(Box::new(base_status())));
+    seed_conversation(&port, false);
+    let mut pane = OpenCodePane::new(Box::new(port), folder, "Check the results".into());
+    pane.drain();
+    let size = Size { w: 1080., h: 720., scale: 1. };
+    let mut anim = mdshared_ui::anim::Animator::new();
+    for name in ["chat", "terminal"] {
+        let now = Instant::now();
+        let mut bmp = frame_at(&mut app, &mut anim, now, size);
+        assert!(app.rect_of(crate::state::Target::FlipOpenCode(id)).is_some());
+        if name == "chat" {
+            let mut gfx = Gfx::new();
+            let mut p = Painter::new(&mut bmp, &mut gfx, size.scale);
+            pane.draw(&mut p, &DARK, Rect::new(0., app.main_top, size.w, size.h - app.main_top), now, false, true);
+            app.opencode_terminal_warned = true;
+            app.flip_opencode(id);
+        }
+        bmp.write_png(&dir.join(format!("switch-{name}.png"))).unwrap();
+    }
+}

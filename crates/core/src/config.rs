@@ -352,8 +352,8 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         compact,
         meaning,
         helpers,
+        opencode_chat: flag("openCodeChat", true),
         show_opencode_sessions: flag("showOpenCodeSessions", true),
-        opencode_chat: flag("openCodeChat", false),
         updates: UpdatePrefs::read(&file["updates"]),
         welcome_seen: flag("welcomeSeen", damaged || !file.is_null() || app_files_exist(roots)),
         import_folder: str_field(&file, "importFolder").unwrap_or_default().to_owned(),
@@ -1000,12 +1000,14 @@ mod tests {
     }
 
     #[test]
-    fn opencode_chat_setting_defaults_off_round_trips_and_ignores_invalid_values() {
+    fn opencode_chat_setting_defaults_on_round_trips_and_ignores_invalid_values() {
         let t = TempDir::new("cfg-oc-chat");
         let roots = t.roots();
         let file = roots.config_file();
         let mut c = load(&roots);
-        assert!(!c.opencode_chat, "off by default");
+        assert!(c.opencode_chat);
+        put(&file, "{}");
+        assert!(load(&roots).opencode_chat);
         assert!(c.show_opencode_sessions);
         c.show_opencode_sessions = false;
         c.opencode_chat = true;
@@ -1020,6 +1022,6 @@ mod tests {
         assert!(!saved.opencode_chat && !load(&roots).opencode_chat);
         put(&file, r#"{"openCodeChat":"yes"}"#);
         let (fallback, damaged) = load_checked(&roots);
-        assert!(!damaged && !fallback.opencode_chat);
+        assert!(!damaged && fallback.opencode_chat);
     }
 }

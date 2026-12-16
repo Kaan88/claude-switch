@@ -390,6 +390,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     let shift = Mods { shift: true, ..Mods::default() };
     pane.key(Some(&KeyName::Tab), shift, None, false, armed2);
     pane.text("Run only unit tests", armed2);
+    assert!(pane.answers().unwrap().has_drafts());
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2);
     assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| {
@@ -403,6 +404,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "data": {"sessionID": session_id, "requestID": "per_reject", "reply": "reject"}
     }));
     drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
+    assert!(!pane.answers().unwrap().has_drafts());
 
     // 6. Question answered (FormReply).
     server.push_event(&json!({
@@ -429,6 +431,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed3);
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed3);
     pane.text("unit-suite", armed3);
+    assert!(pane.answers().unwrap().has_drafts());
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed3);
     assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| {
@@ -441,6 +444,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "data": {"sessionID": session_id, "id": "frm_1"}
     }));
     drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
+    assert!(!pane.answers().unwrap().has_drafts());
 
     // 7. Connection lost and back in mid-answer: conversation + draft stay, reconnect recovers full text.
     server.push_event(&json!({
@@ -593,24 +597,16 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
         "restored unsent message must NEVER be sent automatically"
     );
 
-    // Merging a duplicate saved row for the same already-open session preserves both drafts and
-    // both unsent messages without sending anything.
-    {
-        let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
-        pane.merge_saved(
-            Some("Second saved draft"),
-            &[
-                Unsent::new("msg_unsent_1", "Did this reach OpenCode?"),
-                Unsent::new("msg_unsent_2", "Another unsent message"),
-            ],
-        );
-        assert_eq!(pane.draft().as_deref(), Some("Unfinished draft\n\nSecond saved draft"));
-        let ids: Vec<String> = pane.attach().unsent.into_iter().map(|u| u.id).collect();
-        assert_eq!(ids, vec!["msg_unsent_1".to_owned(), "msg_unsent_2".to_owned()]);
-    }
+    // A duplicate must never inject text or pending messages into the live pane.
+    let mut duplicate = st.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap().attach();
+    duplicate.unsent.push(Unsent::new("msg_unsent_2", "Another unsent message"));
+    assert!(st.open_opencode_chat_tab(duplicate, Some("Second saved draft".into())).is_err());
+    let pane = st.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(pane.draft().as_deref(), Some("Unfinished draft"));
+    assert_eq!(pane.attach().unsent.len(), 1);
     assert!(
         !server.requests().iter().any(|r| r.method == "POST" && r.path.ends_with("/prompt")),
-        "merging saved rows must NEVER send anything"
+        "a duplicate saved row must NEVER send anything"
     );
 }
 
@@ -754,4 +750,45 @@ fn composer_cut_waits_for_successful_clipboard_write() {
         |_| unreachable!(),
     );
     assert!(st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().draft().is_none());
+}
+
+#[test]
+fn refused_handover_returns_to_box_after_create_or_prompt() {
+    for create in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let folder = tmp.path().to_owned();
+        let service_path = folder.join("service.json");
+        let server = FakeServer::start("test-secret-pw", "2.5.1");
+        server.write_registration(&service_path);
+        let route = if create { "/api/session" } else { "/api/session/*" };
+        server.on("POST", route, |_| ResponseAction::Json {
+            status: 403,
+            body: json!({"_tag":"Forbidden","message":"refused"}),
+        });
+        wire_standard_routes(&server, &folder, Default::default());
+        let hub = Hub::with_config(fast_hub_config(service_path));
+        let mut app = demo();
+        app.opencode_pane_factory = Some(Box::new(move |attach, draft, wake| {
+            let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), move || wake());
+            Box::new(OpenCodePane::with_attach(port, attach, draft.unwrap_or_default()))
+        }));
+        let mut session = app.sessions[0].clone();
+        session.cwd = folder.clone();
+        let id = app.continue_in_opencode(&session, "original text", &folder.join("handover.md")).unwrap();
+        let rejected = |r: &crate::opencode_chat::fake_server::RecordedRequest| {
+            r.method == "POST" && if create { r.path == "/api/session" } else { r.path.ends_with("/prompt") }
+        };
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                app.drain_opencode_chats(Instant::now());
+                let pane = app.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+                server.requests().iter().any(rejected)
+                    && pane.draft().as_deref() == Some("original text")
+                    && pane.attach().unsent.is_empty()
+            }),
+            "server refusal did not return the handover, create={create}"
+        );
+        app.drain_opencode_chats(Instant::now());
+        assert_eq!(server.requests().iter().filter(|r| rejected(r)).count(), 1);
+    }
 }
