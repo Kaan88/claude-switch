@@ -80,6 +80,16 @@ Paths are relative to `bins/claude-switch/src/`. The chat-motion line numbers re
   Enter on the keyboard-focused “Open terminal” button moves focus to the drawer. A repeat can
   answer the highlighted choice if the user holds Enter through the repeat delay.
   (found 2026-12-16 in the PR #85 review)
+- **Medium** — `fieldmouse.rs:377`, `app.rs:421, 624`, `termfind.rs:544`. With Chat search
+  focused, right-click a card field and choose Paste: later typing still edits the search query
+  and Enter moves between matches. Needs search to stay focused and a right-click before any
+  left-click on the field. Predates the card focus fix.
+  (found 2026-12-16 in the card focus re-check)
+- **Medium** — `view/chat/drawer_panes.rs:65–78`, `view/chat/input.rs:694, 794, 967`. If Claude
+  takes over a focused split-shell drawer and the user right-clicks a card field first, the
+  shell's keyboard hold stays on, and typing and Enter are swallowed until a left-click. Needs
+  that takeover followed at once by the context menu. Predates the card focus fix.
+  (found 2026-12-16 in the card focus re-check)
 - **Medium** — `view/ui.rs:818–820`, `app/events.rs:105–114`, `opencode_chat_tab.rs:1050–1058`.
   If a hidden OpenCode tab changes title while the displayed chat glides, a tab-strip-only repaint
   advances the scroll offset and rebuilds hit targets without redrawing the transcript. A click
