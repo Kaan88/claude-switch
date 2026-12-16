@@ -35,7 +35,7 @@ pub(super) struct Shown {
 }
 
 impl Shown {
-    fn marked(&self) -> bool {
+    pub(super) fn marked(&self) -> bool {
         self.pending.is_some()
     }
 
@@ -197,7 +197,6 @@ impl Draw<'_> {
             .iter()
             .enumerate()
             .map(|(i, entry)| cards::Choice {
-                number: Some(i + 1),
                 label: entry.clone(),
                 wrapped: None,
                 note_h: None,
@@ -208,7 +207,20 @@ impl Draw<'_> {
             .collect();
         let before = hits.len();
         let list_y = y;
-        y += self.choices(p, hits, inner.x, y, inner.w, &rows, true, cards::Density::Plain, cards::ChoiceKind::Plain, false) + 10.0;
+        let focus_target = chat.question.focus_target;
+        y += self.choices(
+            p,
+            hits,
+            inner.x,
+            y,
+            inner.w,
+            &rows,
+            true,
+            cards::Density::Plain,
+            cards::ChoiceKind::Plain,
+            false,
+            focus_target,
+        ) + 10.0;
         let top = list_y + shown.highlight as f32 * cards::CHOICE_ROW;
         p.rbox(Rect::new(inner.x + 3.0, top + 7.0, 3.0, cards::CHOICE_ROW - 14.0), 1.5, pal.accent);
         let highlighted = Target::Chat(Control::Question(Hit::Option(shown.highlight)));
@@ -252,7 +264,15 @@ impl Draw<'_> {
             left.extend_from_slice(offers);
             right.push((label.as_str(), if shown.marked() { Hit::ApplyBlocked } else { Hit::Escape }));
         }
-        self.foot(p, hits, Rect::new(inner.x, y, inner.w, cards::FOOT), &left, "", &right);
+        self.foot_focused(p, hits, Rect::new(inner.x, y, inner.w, cards::FOOT), &left, "", &right, focus_target);
+        for (i, _) in shown.entries.iter().enumerate() {
+            if i != shown.highlight {
+                chat.question.push_focus_stop(Hit::Option(i), None);
+            }
+        }
+        for (_, hit) in left.iter().chain(right.iter()) {
+            chat.question.push_focus_stop(*hit, None);
+        }
     }
 }
 

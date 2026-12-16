@@ -6,6 +6,7 @@
 //! list gives the card's height when Chat is laid out and is what the painter draws, so the two
 //! cannot disagree. Nothing here decides what a click does: every target is a [`Hit`] that
 //! `press` checks against the screen as before.
+use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::mix;
 use mdshared_ui::glyph;
 
@@ -112,8 +113,6 @@ pub(super) enum ChoiceKind {
 /// A choice of a card's list.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Choice {
-    /// Its number in the CLI's menu, when the CLI numbers it.
-    pub number: Option<usize>,
     pub label: String,
     /// Permission scopes use all their lines; the layout and painter share this height.
     pub wrapped: Option<f32>,
@@ -422,9 +421,8 @@ pub(super) fn choice_height(choice: &Choice, density: Density) -> f32 {
 
 impl Choice {
     pub(super) fn permission(i: usize, label: &str, width: f32, scale: f32) -> Self {
-        let h = ask_layout(label, &mdshared_ui::theme::DARK, scale, width - 58.0, 13.5).height();
+        let h = ask_layout(label, &mdshared_ui::theme::DARK, scale, width - 28.0, 13.5).height();
         Self {
-            number: Some(i + 1),
             label: label.into(),
             wrapped: Some(h),
             note_h: None,
@@ -510,16 +508,10 @@ fn note_height(text: &str, scale: f32, width: f32) -> f32 {
 }
 
 /// Where a choice's text starts in its row.
-fn text_x(choice: &Choice, kind: ChoiceKind) -> f32 {
+fn text_x(kind: ChoiceKind) -> f32 {
     match kind {
         ChoiceKind::Radio | ChoiceKind::Check => 40.0,
-        ChoiceKind::Plain => {
-            if choice.number.is_some() {
-                44.0
-            } else {
-                14.0
-            }
-        }
+        ChoiceKind::Plain => 14.0,
     }
 }
 
@@ -531,7 +523,7 @@ pub(super) fn wrap_notes(parts: &mut [Part], width: f32, scale: f32) {
         if let Part::Choices { rows, side, kind, .. } = part {
             let list_w = side.map_or(width, |size| (width - size.w - preview::GAP).max(1.0));
             for choice in rows.iter_mut().filter(|c| !c.note.is_empty()) {
-                let w = (list_w - text_x(choice, *kind) - MARK).max(1.0);
+                let w = (list_w - text_x(*kind) - MARK).max(1.0);
                 choice.note_h = Some(note_height(&choice.note, scale, w));
             }
         }
@@ -646,7 +638,11 @@ fn chat_about(label: &str) -> bool {
 }
 
 fn status(chat: &Chat) -> Option<Part> {
-    match (chat.question.error, chat.question_notice().or_else(|| chat.question.typed_hint())) {
+    let quiet = chat
+        .question_notice()
+        .or_else(|| chat.question.guard_notice())
+        .or_else(|| chat.question.typed_hint());
+    match (chat.question.error, quiet) {
         (Some(text), _) => Some(Part::Status { text, warn: true }),
         (None, Some(text)) => Some(Part::Status { text, warn: false }),
         _ => None,
@@ -743,7 +739,6 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
             .iter()
             .enumerate()
             .map(|(i, option)| Choice {
-                number: Some(i + 1),
                 label: option.label.clone(),
                 wrapped: None,
                 note_h: None,
@@ -805,7 +800,6 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
             .iter()
             .enumerate()
             .map(|(oi, option)| Choice {
-                number: None,
                 label: option.label.clone(),
                 wrapped: None,
                 note_h: None,
@@ -985,10 +979,6 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
             let (ticked, label) = tick_box(choice);
             let note = menu.notes.get(i).cloned().unwrap_or_default();
             Choice {
-                // A question's rows are not all numbered on the screen (Next, Submit): only its
-                // options, which come before the row for another answer.
-                // Without that row (previews), the options are the rows before "Chat about this".
-                number: (!menu.question || other.or(about).is_some_and(|at| i < at)).then_some(i + 1),
                 note: if note.trim() == label { String::new() } else { note },
                 label: label.to_owned(),
                 wrapped: None,
@@ -1039,6 +1029,21 @@ impl Draw<'_> {
         hit: Hit,
         strong: bool,
     ) -> f32 {
+        self.plain_focused(p, hits, right, cy, label, hit, strong, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plain_focused(
+        &self,
+        p: &mut Painter,
+        hits: &mut Vec<(Rect, Target)>,
+        right: f32,
+        cy: f32,
+        label: &str,
+        hit: Hit,
+        strong: bool,
+        focus_target: Option<Hit>,
+    ) -> f32 {
         let pal = self.pal;
         let (face, ink) = if strong { (Face::Semibold, pal.text) } else { (Face::Ui, pal.muted) };
         let w = p.measure(face, 12.5, label);
@@ -1048,6 +1053,9 @@ impl Draw<'_> {
             p.rbox(r, 6.0, pal.hover);
         }
         p.text(face, 12.5, r.x + 8.0, cy, label, if self.hover == Some(target) { pal.text } else { ink }, w + 2.0);
+        if focus_target == Some(hit) {
+            draw_ring(p, pal, r, 6.0);
+        }
         hits.push((r, target));
         r.w
     }
@@ -1116,6 +1124,7 @@ impl Draw<'_> {
         density: Density,
         kind: ChoiceKind,
         missing: bool,
+        focus_target: Option<Hit>,
     ) -> f32 {
         let pal = self.pal;
         let edge = look::edge(pal);
@@ -1140,7 +1149,7 @@ impl Draw<'_> {
                 p.fill(Rect::new(x + 1.0, top, w - 2.0, p.px()), edge);
             }
             let noted = density == Density::Roomy && !choice.note.is_empty();
-            let note_w = (row.right() - x - text_x(choice, kind) - MARK).max(1.0);
+            let note_w = (row.right() - x - text_x(kind) - MARK).max(1.0);
             let cy = if noted { top + 18.0 } else { row.cy() };
             let tx = match kind {
                 ChoiceKind::Radio => {
@@ -1151,16 +1160,7 @@ impl Draw<'_> {
                     draw_checkbox(p, pal, x + 12.0, cy - 8.0, choice.on, enabled);
                     x + 40.0
                 }
-                ChoiceKind::Plain => {
-                    if let Some(number) = choice.number {
-                        let cap = Rect::new(x + 12.0, cy - 10.0, 20.0, 20.0);
-                        p.frame(cap, 6.0, look::raised(pal), edge);
-                        p.text_center(Face::Ui, 11.5, cap, &number.to_string(), pal.muted);
-                        x + 44.0
-                    } else {
-                        x + 14.0
-                    }
-                }
+                ChoiceKind::Plain => x + 14.0,
             };
             let show_trailing_tick = choice.on && kind == ChoiceKind::Plain;
             let mark = if show_trailing_tick { 30.0 } else { 14.0 };
@@ -1190,6 +1190,9 @@ impl Draw<'_> {
             }
             if show_trailing_tick {
                 p.icon(glyph::CHECK, 13.0, row.right() - 18.0, cy, pal.accent);
+            }
+            if enabled && focus_target == Some(choice.hit) {
+                draw_ring(p, pal, row.inset(2.0), 8.0);
             }
             if enabled {
                 hits.push((row, target));
@@ -1267,6 +1270,7 @@ impl Draw<'_> {
         let pal = self.pal;
         let edge = look::edge(pal);
         let focus = chat.question.focus && self.focused;
+        let focus_target = chat.question.focus_target;
         p.frame(r, 10.0, pal.page, if focus { mix(edge, pal.text, 0.45) } else { edge });
         let mut right = r.right() - 6.0;
         match send {
@@ -1281,6 +1285,9 @@ impl Draw<'_> {
                     _ => (look::quiet_fill(pal, pal.page), pal.muted),
                 };
                 look::round_icon(p, b, fill, look::ARROW_UP, 14.0, ink);
+                if focus_target == Some(*hit) {
+                    draw_ring(p, pal, b, 14.0);
+                }
                 hits.push((b, target));
                 right = b.x - 6.0;
             }
@@ -1292,6 +1299,9 @@ impl Draw<'_> {
                     let hot = self.hover == Some(target);
                     p.rbox(b, 14.0, if hot { pal.hover } else { look::quiet_fill(pal, pal.page) });
                     p.text_center(Face::Semibold, 12.0, b, label, pal.text);
+                    if focus_target == Some(*hit) {
+                        draw_ring(p, pal, b, 14.0);
+                    }
                     hits.push((b, target));
                     right = b.x - 6.0;
                 }
@@ -1301,6 +1311,9 @@ impl Draw<'_> {
         let colors = FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text };
         chat.question.field.draw(p, text, Face::Ui, 13.5, &colors, placeholder, focus, focus);
         chat.question.hit = crate::fieldmouse::hit(p, text, 13.5);
+        if focus_target == Some(Hit::Field) {
+            draw_ring(p, pal, r, 10.0);
+        }
         hits.push((Rect::new(r.x, r.y, (right - r.x).max(0.0), r.h), Self::target(Hit::Field)));
     }
 
@@ -1336,6 +1349,9 @@ impl Draw<'_> {
                 *slot = hit;
             }
         }
+        if chat.question.focus_target == Some(Hit::FormField(qi)) {
+            draw_ring(p, pal, r, 10.0);
+        }
         hits.push((r, Self::target(Hit::FormField(qi))));
     }
 
@@ -1350,6 +1366,7 @@ impl Draw<'_> {
         left: &[(&str, Hit)],
         text: &str,
         right: &[(&str, Hit)],
+        focus_target: Option<Hit>,
     ) {
         let pal = self.pal;
         let cy = r.cy();
@@ -1363,13 +1380,16 @@ impl Draw<'_> {
             let fill = if hot { mix(pal.accent, pal.text, 0.12) } else { pal.accent };
             p.rbox(b, 15.0, fill);
             p.text_center(Face::Semibold, 12.5, b, label, pal.on_accent);
+            if focus_target == Some(Hit::Submit) {
+                draw_ring(p, pal, b, 15.0);
+            }
             hits.push((b, target));
             end = b.x - 8.0;
         } else {
             end += 8.0;
         }
         for (label, hit) in right.iter().rev() {
-            end -= self.plain(p, hits, end, cy, label, *hit, false) + 2.0;
+            end -= self.plain_focused(p, hits, end, cy, label, *hit, false, focus_target) + 2.0;
         }
         let mut x = r.x - 8.0;
         for (label, hit) in left {
@@ -1377,7 +1397,7 @@ impl Draw<'_> {
             if x + w > end {
                 break;
             }
-            self.plain(p, hits, x + w, cy, label, *hit, true);
+            self.plain_focused(p, hits, x + w, cy, label, *hit, true, focus_target);
             x += w + 2.0;
         }
         if !text.is_empty() {
@@ -1398,10 +1418,24 @@ impl Draw<'_> {
         text: &str,
         right: &[(&str, Hit)],
     ) {
+        self.foot_focused(p, hits, r, left, text, right, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn foot_focused(
+        &self,
+        p: &mut Painter,
+        hits: &mut Vec<(Rect, Target)>,
+        r: Rect,
+        left: &[(&str, Hit)],
+        text: &str,
+        right: &[(&str, Hit)],
+        focus_target: Option<Hit>,
+    ) {
         let cy = r.cy();
         let mut end = r.right() + 8.0;
         for (label, hit) in right.iter().rev() {
-            end -= self.plain(p, hits, end, cy, label, *hit, false) + 2.0;
+            end -= self.plain_focused(p, hits, end, cy, label, *hit, false, focus_target) + 2.0;
         }
         let mut x = r.x - 8.0;
         for (label, hit) in left {
@@ -1409,7 +1443,7 @@ impl Draw<'_> {
             if x + w > end {
                 break;
             }
-            self.plain(p, hits, x + w, cy, label, *hit, true);
+            self.plain_focused(p, hits, x + w, cy, label, *hit, true, focus_target);
             x += w + 2.0;
         }
         if !text.is_empty() {
@@ -1498,6 +1532,9 @@ impl Draw<'_> {
                 p.rbox(btn, 5.0, pal.hover);
             }
             p.text_center(Face::Semibold, 11.5, btn, toggle_label, if hot { pal.text } else { pal.accent });
+            if chat.question.focus_target == Some(Hit::ToggleWell) {
+                draw_ring(p, pal, btn, 5.0);
+            }
             hits.push((btn, target));
 
             let info_w = (btn.x - bar.x - 8.0).max(0.0);
@@ -1563,17 +1600,65 @@ impl Draw<'_> {
         let mut active_q: Option<usize> = None;
         for part in shown {
             let h = part.height(density);
+            let span_top = y - body_start + scroll;
+            match part {
+                Part::Well { overflow: true, .. } => {
+                    chat.question.push_focus_stop(Hit::ToggleWell, Some((span_top, span_top + h)));
+                }
+                Part::Choices { rows, enabled: true, .. } => {
+                    let mut ry = span_top;
+                    for choice in rows {
+                        let ch = choice_height(choice, density);
+                        chat.question.push_focus_stop(choice.hit, Some((ry, ry + ch)));
+                        ry += ch;
+                    }
+                }
+                Part::Field { send, .. } => {
+                    chat.question.push_focus_stop(Hit::Field, Some((span_top, span_top + FIELD_ROW)));
+                    match send {
+                        Send::Arrow(hit) => {
+                            chat.question.push_focus_stop(*hit, Some((span_top, span_top + FIELD_ROW)));
+                        }
+                        Send::Buttons(buttons) => {
+                            for (_, hit) in buttons {
+                                chat.question.push_focus_stop(*hit, Some((span_top, span_top + FIELD_ROW)));
+                            }
+                        }
+                    }
+                }
+                Part::FormField { question, .. } => {
+                    chat.question.push_focus_stop(Hit::FormField(*question), Some((span_top, span_top + FIELD_ROW)));
+                }
+                Part::Buttons(buttons) => {
+                    for (_, hit, _) in buttons {
+                        chat.question.push_focus_stop(*hit, Some((span_top, span_top + FIELD_ROW)));
+                    }
+                }
+                Part::Foot { left, right, .. } => {
+                    for (_, hit) in left.iter().chain(right.iter()) {
+                        chat.question.push_focus_stop(*hit, Some((span_top, span_top + FOOT)));
+                    }
+                }
+                Part::FormFoot { submit, left, right, .. } => {
+                    for (_, hit) in left.iter().chain(right.iter()) {
+                        chat.question.push_focus_stop(*hit, Some((span_top, span_top + FORM_FOOT)));
+                    }
+                    if *submit {
+                        chat.question.push_focus_stop(Hit::Submit, Some((span_top, span_top + FORM_FOOT)));
+                    }
+                }
+                _ => {}
+            }
             if let Part::QuestionHead { index, .. } = part {
                 active_q = Some(*index);
                 if let Some(span) = chat.question.form.spans.get_mut(*index) {
-                    let top = y - body_start + scroll;
-                    *span = (top, top + h);
+                    *span = (span_top, span_top + h);
                 }
             } else if let Some(qi) = active_q
                 && matches!(part, Part::Choices { .. } | Part::Preview(_) | Part::FormField { .. })
                 && let Some(span) = chat.question.form.spans.get_mut(qi)
             {
-                span.1 = y + h - body_start + scroll;
+                span.1 = span_top + h;
             }
             if matches!(part, Part::Choices { .. }) && y + h > body.bottom() + 0.5 {
                 below = true;
@@ -1597,6 +1682,22 @@ impl Draw<'_> {
                 p.rbox(Rect::new(track.x, thumb_y, track.w, thumb_h), 1.5, pal.thumb);
             }
             if let Some(part) = parts.last() {
+                match part {
+                    Part::Foot { left, right, .. } => {
+                        for (_, hit) in left.iter().chain(right.iter()) {
+                            chat.question.push_focus_stop(*hit, None);
+                        }
+                    }
+                    Part::FormFoot { submit, left, right, .. } => {
+                        for (_, hit) in left.iter().chain(right.iter()) {
+                            chat.question.push_focus_stop(*hit, None);
+                        }
+                        if *submit {
+                            chat.question.push_focus_stop(Hit::Submit, None);
+                        }
+                    }
+                    _ => {}
+                }
                 let foot = Rect::new(x, foot_y, w, foot_h);
                 let hint;
                 let part = match part {
@@ -1735,11 +1836,23 @@ impl Draw<'_> {
                 }
             }
             Part::Choices { rows, enabled, side: None, kind, missing } => {
-                self.choices(p, hits, x, y, w, rows, *enabled, density, *kind, *missing);
+                self.choices(p, hits, x, y, w, rows, *enabled, density, *kind, *missing, chat.question.focus_target);
             }
             Part::Choices { rows, enabled, side: Some(size), kind, missing } => {
                 let list_w = (w - size.w - preview::GAP).max(1.0);
-                self.choices(p, hits, x, y, list_w, rows, *enabled, density, *kind, *missing);
+                self.choices(
+                    p,
+                    hits,
+                    x,
+                    y,
+                    list_w,
+                    rows,
+                    *enabled,
+                    density,
+                    *kind,
+                    *missing,
+                    chat.question.focus_target,
+                );
                 self.preview(p, chat, hits, Rect::new(x + list_w + preview::GAP, y, size.w, size.h()), size);
             }
             Part::Preview(size) => self.preview(p, chat, hits, Rect::new(x, y, w, size.h()), size),
@@ -1772,6 +1885,9 @@ impl Draw<'_> {
                     };
                     p.rbox(b, 15.0, fill);
                     p.text_center(Face::Semibold, 12.5, b, label, ink);
+                    if chat.question.focus_target == Some(*hit) {
+                        draw_ring(p, pal, b, 15.0);
+                    }
                     hits.push((b, target));
                     right = b.x - 8.0;
                 }
@@ -1786,9 +1902,20 @@ impl Draw<'_> {
                 let ink = if *warn { pal.warn } else { pal.muted };
                 p.text(Face::Ui, 12.0, x, y + STATUS_ROW / 2.0 - 2.0, text, ink, w);
             }
-            Part::Foot { left, text, right } => self.foot(p, hits, Rect::new(x, y, w, FOOT), left, text, right),
+            Part::Foot { left, text, right } => {
+                self.foot_focused(p, hits, Rect::new(x, y, w, FOOT), left, text, right, chat.question.focus_target);
+            }
             Part::FormFoot { submit, left, text, right } => {
-                self.form_foot(p, hits, Rect::new(x, y, w, FORM_FOOT), *submit, left, text, right);
+                self.form_foot(
+                    p,
+                    hits,
+                    Rect::new(x, y, w, FORM_FOOT),
+                    *submit,
+                    left,
+                    text,
+                    right,
+                    chat.question.focus_target,
+                );
             }
         }
     }
@@ -1854,13 +1981,11 @@ mod tests {
         &mut shots::tab(st, id).pane.as_mut().unwrap().chat
     }
 
-    fn labels(parts: &[Part]) -> Vec<(Option<usize>, String, String)> {
+    fn labels(parts: &[Part]) -> Vec<(String, String)> {
         parts
             .iter()
             .find_map(|part| match part {
-                Part::Choices { rows, .. } => {
-                    Some(rows.iter().map(|c| (c.number, c.label.clone(), c.note.clone())).collect())
-                }
+                Part::Choices { rows, .. } => Some(rows.iter().map(|c| (c.label.clone(), c.note.clone())).collect()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -1897,14 +2022,10 @@ mod tests {
         assert!(matches!(&parts[1], Part::Ask { text, .. } if text == "Where should the elevation tiles be cached?"));
         let choices = labels(&parts);
         assert_eq!(
-            choices.iter().map(|(n, label, _)| (*n, label.as_str())).collect::<Vec<_>>(),
-            [
-                (Some(1), "Beside the map tiles (Recommended)"),
-                (Some(2), "In a folder of their own"),
-                (Some(3), "Only in memory")
-            ]
+            choices.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(),
+            ["Beside the map tiles (Recommended)", "In a folder of their own", "Only in memory"]
         );
-        assert_eq!(choices[0].2, "One cache folder and one size limit for both kinds of tile.");
+        assert_eq!(choices[0].1, "One cache folder and one size limit for both kinds of tile.");
         // "Type something." is the field; "Chat about this" a button that presses its own row.
         assert!(parts.contains(&Part::Field { placeholder: "Something else…", send: Send::Arrow(Hit::Answer) }));
         let foot = parts.last().unwrap();
@@ -1948,12 +2069,12 @@ mod tests {
             .sum::<usize>();
         assert_eq!(command, 1, "the command is shown once");
         assert!(matches!(&parts[3], Part::Ask { text, .. } if text == "Do you want to proceed?"));
-        // The choices in the CLI's exact words, numbered as its menu numbers them.
+        // The choices in the CLI's exact words (without unused 1/2/3 keycaps).
         let choices = labels(&parts);
         assert_eq!(choices.len(), 4);
-        assert_eq!((choices[0].0, choices[0].1.as_str()), (Some(1), "Yes"));
-        assert_eq!((choices[3].0, choices[3].1.as_str()), (Some(4), "No"));
-        assert!(choices[1].1.starts_with("Yes, and don't ask again for cargo bench commands in "));
+        assert_eq!(choices[0].0.as_str(), "Yes");
+        assert_eq!(choices[3].0.as_str(), "No");
+        assert!(choices[1].0.starts_with("Yes, and don't ask again for cargo bench commands in "));
     }
 
     /// A card that waits for an answer stands where the composer is, as wide as its box. The
@@ -2002,9 +2123,9 @@ mod tests {
             let row = |i| st.hits.iter().find(|(_, t)| *t == Draw::target(Hit::Option(i))).unwrap().0;
             let (once, grant) = (row(0), row(1));
             let labels = labels_or_prompt(chat(&mut st, id));
-            let full = ask_layout(&labels[1], &mdshared_ui::theme::DARK, 1.0, grant.w - 58.0, 13.5).height();
+            let full = ask_layout(&labels[1], &mdshared_ui::theme::DARK, 1.0, grant.w - 28.0, 13.5).height();
             assert!(
-                full > ask_layout("Yes", &mdshared_ui::theme::DARK, 1.0, grant.w - 58.0, 13.5).height() * 1.5,
+                full > ask_layout("Yes", &mdshared_ui::theme::DARK, 1.0, grant.w - 28.0, 13.5).height() * 1.5,
                 "fixture should need a second line"
             );
             // Not "taller than Yes": with a compact font two lines can fit the one-line row.
@@ -2039,7 +2160,6 @@ mod tests {
     #[test]
     fn a_short_window_makes_a_card_denser_before_it_cuts_it() {
         let choice = |n: usize| Choice {
-            number: Some(n),
             label: format!("Choice {n}"),
             wrapped: None,
             note_h: None,
@@ -2076,7 +2196,6 @@ mod tests {
     #[test]
     fn a_choices_whole_description_is_shown_wrapped() {
         let choice = |note: &str| Choice {
-            number: Some(1),
             label: "Merge".into(),
             wrapped: None,
             note_h: None,
@@ -2225,16 +2344,17 @@ mod tests {
         assert!(chat(&mut st, id).question_wheel(well_rect.cx(), well_rect.cy(), -1.0));
         assert!(chat(&mut st, id).question.well_scroll > 0.0);
         assert_eq!(chat(&mut st, id).question.scroll, 0.0);
-        // Clicking Show all expands the well to hold all 12 lines.
+        // Clicking Show all expands the well to hold all 12 lines (once the 500 ms cooldown elapses).
+        let armed = later + ARM_DELAY;
         let collapsed_h = well_rect.h;
-        assert!(press(shots::tab(&mut st, id), later, Hit::ToggleWell));
-        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        assert!(press(shots::tab(&mut st, id), armed, Hit::ToggleWell));
+        shots::frame_at(&mut st, &mut anim, armed, WINDOW);
         let expanded_rect = chat(&mut st, id).question.well_rect.expect("expanded well");
         assert!(expanded_rect.h > collapsed_h, "Show all expanded the well: {collapsed_h} -> {}", expanded_rect.h);
         assert_eq!(chat(&mut st, id).question.well_over, 0.0, "all 12 lines fit in expanded well");
         // Clicking Show less collapses it again and resets scroll.
-        assert!(press(shots::tab(&mut st, id), later, Hit::ToggleWell));
-        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        assert!(press(shots::tab(&mut st, id), armed, Hit::ToggleWell));
+        shots::frame_at(&mut st, &mut anim, armed, WINDOW);
         assert_eq!(chat(&mut st, id).question.well_scroll, 0.0);
         assert!(chat(&mut st, id).question.well_over > 0.5);
 
@@ -2351,7 +2471,6 @@ mod tests {
             ask(&long, 420.0, 15.5, 1.0),
             Part::Choices {
                 rows: vec![Choice {
-                    number: Some(1),
                     label: "One".into(),
                     wrapped: None,
                     note_h: None,
@@ -2477,5 +2596,44 @@ mod tests {
         assert_eq!(chat(&mut st, id).question.form.fields[1].selected_text(), "custom name");
         assert!(st.field_menu(field1.cx(), field1.cy(), now));
         assert!(st.menu.is_some());
+    }
+
+    #[test]
+    fn a_new_card_ignores_clicks_and_keys_for_half_a_second_and_enter_requires_focus() {
+        let (_demo, mut st, id, shown_at) = window(BENCH, shots::PERMISSION);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, shown_at, WINDOW);
+        assert!(chat(&mut st, id).question.is_cooling(shown_at));
+        assert_eq!(chat(&mut st, id).question.deadline(), Some(shown_at + ARM_DELAY));
+        assert_eq!(chat(&mut st, id).question.focus_target, None);
+
+        // During the first 500 ms, clicks and keys are ignored and nothing goes to the terminal.
+        let too_soon = shown_at + Duration::from_millis(250);
+        assert!(press(shots::tab(&mut st, id), too_soon, Hit::Option(0)));
+        assert!(chat(&mut st, id).writes.is_empty(), "click during cooldown sends nothing");
+        assert_eq!(chat(&mut st, id).question.guard_notice(), Some(COOLING_NOTICE));
+
+        assert!(key(shots::tab(&mut st, id), too_soon, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(chat(&mut st, id).question.focus_target, None, "Tab ignored during cooldown");
+        assert!(key(shots::tab(&mut st, id), too_soon, &KeyName::Enter, Mods::default(), None));
+        assert!(chat(&mut st, id).writes.is_empty(), "Enter ignored during cooldown");
+
+        // At 500 ms, the cooldown expires, but Enter still does not approve before focusing a control.
+        let armed = shown_at + ARM_DELAY;
+        assert!(chat(&mut st, id).question.expire_cooldown(armed));
+        assert!(!chat(&mut st, id).question.is_cooling(armed));
+        assert!(key(shots::tab(&mut st, id), armed, &KeyName::Enter, Mods::default(), None));
+        assert!(chat(&mut st, id).writes.is_empty(), "Enter without focus never approves");
+        assert_eq!(chat(&mut st, id).question.guard_notice(), Some(ENTER_GUARD_NOTICE));
+
+        // Focusing a button with Tab or Down arrow allows Enter to activate that choice.
+        assert!(key(shots::tab(&mut st, id), armed, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(chat(&mut st, id).question.focus_target, Some(Hit::Option(0)));
+        assert!(key(shots::tab(&mut st, id), armed, &KeyName::Down, Mods::default(), None));
+        assert_eq!(chat(&mut st, id).question.focus_target, Some(Hit::Option(1)));
+        assert!(key(shots::tab(&mut st, id), armed, &KeyName::Up, Mods::default(), None));
+        assert_eq!(chat(&mut st, id).question.focus_target, Some(Hit::Option(0)));
+        assert!(key(shots::tab(&mut st, id), armed, &KeyName::Enter, Mods::default(), None));
+        assert_eq!(chat(&mut st, id).writes, [b"\r".to_vec()], "Enter approves once choice 0 was focused");
     }
 }

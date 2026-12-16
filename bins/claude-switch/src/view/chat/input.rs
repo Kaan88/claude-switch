@@ -795,7 +795,7 @@ impl AppState {
             return true;
         }
         chat.typed_at = Some(cx.now());
-        if super::question::text(chat, &pane.model, text) {
+        if super::question::text(chat, &pane.model, cx.now(), text) {
             return true;
         }
         if chat.question.docked() {
@@ -877,6 +877,7 @@ impl AppState {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
             pane.chat.question.focus = true;
             pane.chat.question.form.active_field = None;
+            pane.chat.question.focus_target = Some(super::question::Hit::Field);
         }
     }
 
@@ -885,6 +886,7 @@ impl AppState {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
             pane.chat.question.focus = true;
             pane.chat.question.form.active_field = Some(qi);
+            pane.chat.question.focus_target = Some(super::question::Hit::FormField(qi));
         }
     }
 
@@ -972,9 +974,14 @@ impl AppState {
             chat.popups.close();
         }
         chat.drawer_focus = target == Some(Target::Terminal);
-        chat.question.focus &= matches!(target, Some(Target::Chat(Control::Question(_))));
+        let on_card = matches!(target, Some(Target::Chat(Control::Question(_))));
+        chat.question.focus &= on_card;
         if !chat.question.focus {
             chat.question.form.active_field = None;
+        }
+        if !on_card {
+            chat.question.focus_target = None;
+            chat.question.focus_notice = false;
         }
         match target {
             Some(Target::Chat(Control::Grip)) => {
@@ -1006,7 +1013,15 @@ impl AppState {
             }
             // The answer field places its caret and selects as the app's other fields do.
             Some(t) if Self::is_question_field(t) => {
-                self.field_press(x, y, cx.mods(), cx.now());
+                let now = cx.now();
+                chat.question.expire_cooldown(now);
+                if chat.question.is_cooling(now) {
+                    chat.question.cooling_notice = true;
+                    chat.question.focus = false;
+                    chat.question.form.active_field = None;
+                    return true;
+                }
+                self.field_press(x, y, cx.mods(), now);
                 true
             }
             Some(Target::Chat(_)) => {

@@ -495,7 +495,12 @@ impl Draw<'_> {
     /// the choices.
     pub(super) fn prompt(&self, p: &mut Painter, chat: &mut Chat, card: Rect, hits: &mut Vec<(Rect, Target)>) {
         let pal = self.pal;
-        let notice = chat.question.error.or_else(|| chat.question_notice()).or_else(|| chat.question.typed_hint());
+        let notice = chat
+            .question
+            .error
+            .or_else(|| chat.question_notice())
+            .or_else(|| chat.question.guard_notice())
+            .or_else(|| chat.question.typed_hint());
         // Esc declines without reading on: the prompt's footer always offers it.
         let close = chat.question.prompt_answers() && chat.question.step.is_none();
         let (x, w) = (card.x + cards::INSET, (card.w - 2.0 * cards::INSET).max(1.0));
@@ -580,8 +585,10 @@ impl Draw<'_> {
         p.text(Face::Semibold, 14.0, x, y + LINE / 2.0, &prompt.question, pal.text, w);
         y += LINE + 10.0;
         // Nothing is pre-selected: the terminal's highlight is not shown as a choice.
+        let focus_target = chat.question.focus_target;
         let density = if view.tight { cards::Density::Tight } else { cards::Density::Plain };
-        y += self.choices(p, hits, x, y, w, &view.choices, can_answer, density, cards::ChoiceKind::Plain, false) + 10.0;
+        y += self.choices(p, hits, x, y, w, &view.choices, can_answer, density, cards::ChoiceKind::Plain, false, focus_target)
+            + 10.0;
         if let Some(status) = status {
             let ink = if chat.question.error.is_some() { pal.warn } else { pal.muted };
             p.text(Face::Ui, 12.0, x, y + STATUS / 2.0 - 2.0, status, ink, w);
@@ -599,7 +606,15 @@ impl Draw<'_> {
         if close {
             right.push(("Esc to cancel", Hit::Escape));
         }
-        self.foot(p, hits, Rect::new(x, y, w, cards::FOOT), &[], "", &right);
+        self.foot_focused(p, hits, Rect::new(x, y, w, cards::FOOT), &[], "", &right, focus_target);
+        if can_answer {
+            for i in 0..prompt.choices.len() {
+                chat.question.push_focus_stop(Hit::Option(i), None);
+            }
+        }
+        for (_, hit) in &right {
+            chat.question.push_focus_stop(*hit, None);
+        }
         if chat.question.prompt_view.whole_card {
             let over = (chat.question.natural - chat.question.rect.h).max(0.0);
             let track = Rect::new(card.right() - 7.0, card.y + 8.0, 3.0, (card.h - 16.0).max(0.0));

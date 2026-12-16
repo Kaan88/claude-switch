@@ -94,6 +94,10 @@ impl State {
         self.at.filter(|&at| at < laid.grids.len()).or_else(|| laid.grids.iter().position(Option::is_some))
     }
 
+    pub(super) fn shown_option(&self) -> Option<usize> {
+        self.shown()
+    }
+
     fn grid(&self) -> Option<&Grid> {
         let at = self.shown()?;
         self.laid.as_ref()?.grids.get(at)?.as_ref()

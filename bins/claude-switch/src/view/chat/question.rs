@@ -74,6 +74,10 @@ pub(super) const WAITING: &str = "Sending your answer to the terminal…";
 const ASKING: &str = "Waiting for your answer";
 /// Said once a key went nowhere while a card stands in the composer's place.
 const TYPED_AWAY: &str = "Typing goes to the card's field once you click it. Your draft waits in the message box.";
+/// How long a newly appeared card ignores clicks and keys so accidental input never approves it.
+pub(super) const ARM_DELAY: Duration = Duration::from_millis(500);
+pub(super) const COOLING_NOTICE: &str = "Just appeared — wait a moment.";
+pub(super) const ENTER_GUARD_NOTICE: &str = "Use Tab or arrow keys to choose an action.";
 const APPROVING: &str = "Waiting for your approval";
 const ESC: &[u8] = b"\x1b";
 const NO_ESC: &str = "This menu does not offer Esc. Use the terminal.";
@@ -549,10 +553,52 @@ pub(super) struct Shown {
     matched: bool,
 }
 
+/// Identifies the subject currently shown on a docked card so [`Card::card_gen`] bumps whenever a
+/// new card appears (triggering the 500 ms input cooldown and clearing keyboard focus), while
+/// staying stable across in-card interactions such as picking options, typing or expanding the well.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum CardKey {
+    #[default]
+    None,
+    Stream(String),
+    Rewind(bool),
+    Prompt {
+        head: String,
+        question: String,
+        choices: Vec<String>,
+    },
+    Blocked,
+    Item {
+        item: ItemId,
+        question: Option<String>,
+        choices: Vec<String>,
+    },
+    Menu {
+        title: String,
+        choices: Vec<String>,
+        panel: bool,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Card {
     revision: u64,
     pub(super) painted_revision: Option<(u64, usize)>,
+    /// Incremented whenever a new card subject replaces the previous one.
+    pub(super) card_gen: u64,
+    /// The `card_gen` last painted on screen (`None` before any frame has painted a docked card).
+    pub(super) painted_gen: Option<u64>,
+    /// Cooldown deadline (`now + ARM_DELAY`) while a newly appeared card ignores clicks and keys.
+    pub(super) armed_at: Option<Instant>,
+    /// Quiet status notice when a click or key arrived during the cooldown.
+    pub(super) cooling_notice: bool,
+    /// Quiet status notice when Enter was pressed before focusing a control with Tab or arrows.
+    pub(super) focus_notice: bool,
+    /// Currently focused control on the card (always `None` on a newly appeared card).
+    pub(super) focus_target: Option<Hit>,
+    /// Ordered focusable controls recorded during the last paint, with optional body-scroll span.
+    pub(super) focus_stops: Vec<(Hit, Option<(f32, f32)>)>,
+    card_key: CardKey,
     pub(super) field: TextField,
     /// The field's text rectangle as last drawn, for the pointer.
     hit: Option<FieldHit>,
@@ -842,6 +888,234 @@ impl Card {
         self.typed_away.then_some(TYPED_AWAY)
     }
 
+    /// Quiet card-level guard notices (cooldown or Enter focus guard), ahead of `TYPED_AWAY`.
+    pub(super) fn guard_notice(&self) -> Option<&'static str> {
+        if self.cooling_notice {
+            Some(COOLING_NOTICE)
+        } else if self.focus_notice {
+            Some(ENTER_GUARD_NOTICE)
+        } else {
+            None
+        }
+    }
+
+    /// Bumps [`Self::card_gen`] and resets cooldown/focus whenever the shown card subject changes.
+    pub(super) fn sync_card_key(&mut self, key: CardKey) {
+        if self.card_key != key {
+            self.card_key = key;
+            self.card_gen = self.card_gen.wrapping_add(1);
+            self.armed_at = None;
+            self.cooling_notice = false;
+            self.focus_notice = false;
+            self.focus_target = None;
+            self.focus_stops.clear();
+        }
+    }
+
+    /// True while a newly painted card is still in its first [`ARM_DELAY`] half-second (or a new
+    /// card replaced a previously painted one and has not been painted yet).
+    pub(super) fn is_cooling(&self, now: Instant) -> bool {
+        self.armed_at.is_some_and(|at| now < at) || self.painted_gen.is_some_and(|g| g != self.card_gen)
+    }
+
+    /// Clears the cooldown once `now` reaches `armed_at`. Returns true when state changed.
+    pub(super) fn expire_cooldown(&mut self, now: Instant) -> bool {
+        if self.armed_at.is_some_and(|at| now >= at) {
+            self.armed_at = None;
+            self.cooling_notice = false;
+            return true;
+        }
+        false
+    }
+
+    /// Records a focusable control in visual paint order (deduplicated by [`Hit`]).
+    pub(super) fn push_focus_stop(&mut self, hit: Hit, span: Option<(f32, f32)>) {
+        if !self.focus_stops.iter().any(|(h, _)| *h == hit) {
+            self.focus_stops.push((hit, span));
+        }
+    }
+
+    /// Ordered focus stops: from the last paint when available, else derived from card state so
+    /// keyboard navigation works identically in headless unit tests.
+    fn focus_stops_for(&self, model: &Model) -> Vec<(Hit, Option<(f32, f32)>)> {
+        if !self.focus_stops.is_empty() {
+            return self.focus_stops.clone();
+        }
+        let mut stops = Vec::new();
+        if let Some(rewind) = &self.rewind
+            && rewind_shown(self, model)
+        {
+            if let Some(actions) = &rewind.actions {
+                for i in 0..actions.choices.len() {
+                    stops.push((Hit::Option(i), None));
+                }
+            }
+            if rewind.choosing() {
+                stops.push((Hit::Escape, None));
+            }
+            return stops;
+        }
+        if let Some(prompt) = &self.prompt {
+            for i in 0..prompt.choices.len() {
+                stops.push((Hit::Option(i), None));
+            }
+            stops.push((Hit::Escape, None));
+            return stops;
+        }
+        if let Some(blocked) = &self.blocked {
+            for i in 0..blocked.entries.len() {
+                stops.push((Hit::Option(i), None));
+            }
+            stops.push((Hit::Approve, None));
+            stops.push((Hit::Retry, None));
+            if blocked.marked() {
+                stops.push((Hit::ApplyBlocked, None));
+            } else {
+                stops.push((Hit::Escape, None));
+            }
+            return stops;
+        }
+        match card_call(self, model).map(|p| p.kind) {
+            Some(Kind::Question(Some(questions))) if !questions.is_empty() => {
+                if form(questions) {
+                    for (qi, q) in questions.iter().enumerate() {
+                        for oi in 0..q.options.len() {
+                            stops.push((Hit::FormOption(qi, oi), None));
+                        }
+                        if !q.options.iter().any(|o| !o.preview.is_empty()) {
+                            stops.push((Hit::FormField(qi), None));
+                        }
+                    }
+                    stops.push((Hit::Submit, None));
+                } else {
+                    let q = &questions[0];
+                    for oi in 0..q.options.len() {
+                        stops.push((Hit::Option(oi), None));
+                    }
+                    if !q.options.iter().any(|o| !o.preview.is_empty()) {
+                        stops.push((Hit::Field, None));
+                        stops.push((Hit::Answer, None));
+                    }
+                }
+                if self.answerable.is_some() && self.step.is_none() {
+                    stops.push((Hit::Escape, None));
+                }
+            }
+            Some(Kind::Tool(_)) if self.shown.is_some() => {
+                if let Some(shown) = &self.shown {
+                    for i in 0..shown.choices.len() {
+                        stops.push((Hit::Option(i), None));
+                    }
+                    if shown.deny.is_some() {
+                        stops.push((Hit::Field, None));
+                        stops.push((Hit::Deny, None));
+                    }
+                    if self.answerable.is_some() && self.step.is_none() {
+                        stops.push((Hit::Escape, None));
+                    }
+                }
+            }
+            _ => {
+                if let Some(menu) = &self.menu {
+                    if menu.form.as_ref().is_some_and(|f| !f.answers.is_empty()) {
+                        stops.push((Hit::ScreenCancel, None));
+                        stops.push((Hit::ScreenSubmit, None));
+                    } else {
+                        for i in 0..menu.choices.len() {
+                            stops.push((Hit::Option(i), None));
+                        }
+                        if menu.other.is_some() {
+                            stops.push((Hit::Field, None));
+                            stops.push((Hit::Answer, None));
+                        }
+                    }
+                    if menu.esc {
+                        stops.push((Hit::Escape, None));
+                    }
+                }
+            }
+        }
+        stops
+    }
+
+    /// Moves keyboard focus across the card's interactive controls (`Tab` / arrows).
+    fn step_focus(&mut self, model: &Model, forward: bool, wrap: bool) -> bool {
+        let stops = self.focus_stops_for(model);
+        if stops.is_empty() {
+            return false;
+        }
+        let next = match self.focus_target.and_then(|cur| stops.iter().position(|(h, _)| *h == cur)) {
+            None => {
+                if forward {
+                    0
+                } else {
+                    stops.len() - 1
+                }
+            }
+            Some(i) if forward => {
+                if i + 1 < stops.len() {
+                    i + 1
+                } else if wrap {
+                    0
+                } else {
+                    i
+                }
+            }
+            Some(i) => {
+                if i > 0 {
+                    i - 1
+                } else if wrap {
+                    stops.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let (hit, span) = stops[next];
+        self.apply_focus_target(hit, span);
+        true
+    }
+
+    /// Applies `hit` as the card's keyboard-focused control, syncing text-field focus, previews
+    /// and scroll position.
+    fn apply_focus_target(&mut self, hit: Hit, span: Option<(f32, f32)>) {
+        self.focus_target = Some(hit);
+        self.focus_notice = false;
+        self.typed_away = false;
+        match hit {
+            Hit::Field => {
+                self.focus = true;
+                self.form.active_field = None;
+            }
+            Hit::FormField(qi) => {
+                self.focus = true;
+                self.form.active_field = Some(qi);
+            }
+            _ => {
+                self.focus = false;
+                self.form.active_field = None;
+            }
+        }
+        match hit {
+            Hit::Option(at) => self.previews.hover(at),
+            Hit::FormOption(qi, at) if self.preview_question == Some(qi) => self.previews.hover(at),
+            _ => {}
+        }
+        if let Some((top, bottom)) = span
+            && bottom > top
+            && self.body_h > 0.0
+        {
+            let over = (self.natural - self.rect.h).max(0.0).floor();
+            if over > 0.5 {
+                if top < self.scroll {
+                    self.scroll = top.clamp(0.0, over);
+                } else if bottom > self.scroll + self.body_h {
+                    self.scroll = (bottom - self.body_h).clamp(0.0, over);
+                }
+            }
+        }
+    }
+
     /// Something wants a card in the composer's place: a CLI menu, a permission prompt read from
     /// the screen or for the pending call, or Claude's pending question. A new session's
     /// greeting then gives way, so the card is laid out at the window's foot.
@@ -918,15 +1192,15 @@ impl Card {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        let background = self.background_step.as_ref().map(|(_, due, _)| *due);
-        let rewind = self.rewind.as_ref().and_then(|r| r.due);
-        self.step
-            .as_ref()
-            .map(|step| step.due)
-            .or(background)
-            .or(self.agent_step.as_ref().map(|step| step.due))
-            .or(self.agent_send.as_ref().map(agent_send::Step::due))
-            .or(rewind)
+        let candidates = [
+            self.armed_at,
+            self.step.as_ref().map(|step| step.due),
+            self.background_step.as_ref().map(|(_, due, _)| *due),
+            self.agent_step.as_ref().map(|step| step.due),
+            self.agent_send.as_ref().map(agent_send::Step::due),
+            self.rewind.as_ref().and_then(|r| r.due),
+        ];
+        candidates.into_iter().flatten().min()
     }
 }
 
@@ -1561,9 +1835,15 @@ impl Chat {
             let rewind = self.question.rewind.take();
             let painted_form = self.question.painted_form.take();
             let error = self.question.error.filter(|_| agent_step.is_some() || step.is_some());
+            let card_gen = self.question.card_gen;
+            let painted_gen = self.question.painted_gen;
+            let card_key = std::mem::take(&mut self.question.card_key);
             self.question = Card {
                 revision: self.question.revision,
                 painted_revision: self.question.painted_revision,
+                card_gen,
+                painted_gen,
+                card_key,
                 item,
                 field,
                 held,
@@ -1698,6 +1978,31 @@ impl Chat {
             self.question.field.clear();
         }
         self.question.shown = shown;
+        let next_key = if rewind_shown(&self.question, model) {
+            CardKey::Rewind(self.question.rewind.as_ref().is_some_and(|r| r.choosing()))
+        } else if let Some(p) = &self.question.prompt {
+            CardKey::Prompt {
+                head: p.rows.first().cloned().unwrap_or_default(),
+                question: p.question.clone(),
+                choices: p.choices.clone(),
+            }
+        } else if self.question.blocked.is_some() {
+            CardKey::Blocked
+        } else if let Some(item) = self.question.item
+            && (self.question.shown.is_some()
+                || matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Question(_))))
+        {
+            CardKey::Item {
+                item,
+                question: self.question.shown.as_ref().map(|s| s.question.clone()),
+                choices: self.question.shown.as_ref().map(|s| s.choices.clone()).unwrap_or_default(),
+            }
+        } else if let Some(menu) = &self.question.menu {
+            CardKey::Menu { title: menu.title.clone(), choices: menu.choices.clone(), panel: menu.panel() }
+        } else {
+            CardKey::None
+        };
+        self.question.sync_card_key(next_key);
         changed |= self.question.sync_denials(denials::current(model));
         changed |= std::mem::replace(&mut self.question.answerable, answerable) != answerable;
         if changed {
@@ -1819,7 +2124,12 @@ fn rewind_shown(card: &Card, model: &Model) -> bool {
 /// A click in the card. Writes nothing unless the screen shows the same prompt.
 pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     if tab.stream.is_some() {
-        let pane = tab.pane.as_ref().expect("Chat pane");
+        let pane = tab.pane.as_mut().expect("Chat pane");
+        pane.chat.question.expire_cooldown(now);
+        if !matches!(hit, Hit::Preview | Hit::CopyPreview | Hit::Denials(_)) && pane.chat.question.is_cooling(now) {
+            pane.chat.question.cooling_notice = true;
+            return true;
+        }
         if matches!(hit, Hit::Option(_) | Hit::Escape | Hit::Close) && rewind_shown(&pane.chat.question, &pane.model) {
             return rewind::press(tab, now, hit);
         }
@@ -1827,6 +2137,17 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         return stream_card::press(tab, now, hit);
     }
     let pane = tab.pane.as_mut().expect("Chat pane");
+    pane.chat.question.expire_cooldown(now);
+    // `More` only scrolls a long screen prompt; `blocked` enforces its own 750 ms `prompt::SEEN`
+    // dwell on every mark/apply action while still letting the user inspect other blocked calls.
+    if !matches!(hit, Hit::Preview | Hit::CopyPreview | Hit::Denials(_) | Hit::More)
+        && pane.chat.question.blocked.is_none()
+        && pane.chat.question.is_cooling(now)
+    {
+        pane.chat.question.cooling_notice = true;
+        return true;
+    }
+    pane.chat.question.focus_notice = false;
     note_user_answer(&mut pane.chat, hit);
     let before = pane.chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
@@ -1860,11 +2181,13 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         Hit::Field => {
             chat.question.focus = true;
             chat.question.form.active_field = None;
+            chat.question.focus_target = Some(Hit::Field);
             return true;
         }
         Hit::FormField(qi) => {
             chat.question.focus = true;
             chat.question.form.active_field = Some(qi);
+            chat.question.focus_target = Some(Hit::FormField(qi));
             return true;
         }
         Hit::Open => {
@@ -2268,7 +2591,9 @@ fn arrived(tab: &mut Tab, step: &mut Step, now: Instant) -> Result<(), &'static 
 /// Moves an answer in flight on; true when the card changed.
 pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let pane = tab.pane.as_mut().expect("Chat pane");
-    let changed = pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen)
+    let cooled = pane.chat.question.expire_cooldown(now);
+    let changed = cooled
+        | pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen)
         | background::advance_background(tab, now)
         | background::advance_agent(tab, now, may_write)
         | agent_send::advance(tab, now, may_write)
@@ -2436,97 +2761,158 @@ fn look(screen: &Screen, step: &Step, now: Instant, may_act: bool) -> Action {
     }
 }
 
-/// A key while the card's field has the keyboard. Enter answers, Escape leaves the field.
+/// A key while a card is shown. A newly appeared card ignores keys for its first [`ARM_DELAY`];
+/// Tab and arrows focus controls; Enter approves or activates only once a control was focused.
 pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text: Option<&str>) -> bool {
     let pane = tab.pane.as_mut().expect("Chat pane");
     let chat = &mut pane.chat;
-    if !chat.question.visible() {
+    chat.question.expire_cooldown(now);
+    let card_active = chat.question.visible()
+        || chat.question.asks(&pane.model)
+        || rewind_shown(&chat.question, &pane.model);
+    if !card_active {
         chat.question.focus = false;
         chat.question.form.active_field = None;
+        chat.question.focus_target = None;
+        return false;
     }
-    // ↑ and ↓ show the previous or next option's preview, whether or not the field has the keys.
-    if mods.none()
-        && matches!(name, KeyName::Up | KeyName::Down)
-        && chat.question.visible()
-        && chat.question.previews.step(*name == KeyName::Down)
-    {
+    // A newly appeared card ignores all keys for its first half second.
+    if chat.question.is_cooling(now) {
+        if matches!(
+            name,
+            KeyName::Enter
+                | KeyName::Space
+                | KeyName::Escape
+                | KeyName::Tab
+                | KeyName::Up
+                | KeyName::Down
+                | KeyName::Left
+                | KeyName::Right
+        ) {
+            chat.question.cooling_notice = true;
+        }
         return true;
     }
-    // Ctrl+Enter submits an all-on-one-card form from anywhere inside it.
+    // Tab / Shift+Tab navigates across all controls on the card (and wraps).
+    if *name == KeyName::Tab && !mods.ctrl && !mods.alt {
+        if chat.question.step_focus(&pane.model, !mods.shift, true) {
+            return true;
+        }
+    }
+    // ↑ and ↓ navigate controls (and step previews when a preview question has no focus yet).
+    if mods.none() && matches!(name, KeyName::Up | KeyName::Down) {
+        let down = *name == KeyName::Down;
+        if chat.question.focus_target.is_none() && chat.question.previews.step(down) {
+            if let Some(at) = chat.question.previews.shown_option() {
+                let hit = match chat.question.preview_question {
+                    Some(qi) if matches!(card_call(&chat.question, &pane.model).map(|p| p.kind), Some(Kind::Question(Some(qs))) if form(qs)) => {
+                        Hit::FormOption(qi, at)
+                    }
+                    _ => Hit::Option(at),
+                };
+                chat.question.apply_focus_target(hit, None);
+            }
+            return true;
+        }
+        if chat.question.step_focus(&pane.model, down, false) {
+            return true;
+        }
+    }
+    // ← and → step focus when not editing text.
+    if mods.none() && !chat.question.focus && matches!(name, KeyName::Left | KeyName::Right) {
+        if chat.question.step_focus(&pane.model, *name == KeyName::Right, false) {
+            return true;
+        }
+    }
+    // Ctrl+Enter submits an all-on-one-card form from anywhere inside it (never approves a permission).
     let is_form_card = matches!(
         card_call(&chat.question, &pane.model).map(|p| p.kind),
         Some(Kind::Question(Some(questions))) if form(questions)
     );
-    if mods.ctrl && !mods.alt && *name == KeyName::Enter && chat.question.visible() && is_form_card {
+    if mods.ctrl && !mods.alt && *name == KeyName::Enter && is_form_card {
         press(tab, now, Hit::Submit);
         return true;
     }
-    // On a screen-only form's review (no field) Enter is Submit answers, with the button's checks.
-    let screen_review = chat
-        .question
-        .painted_form
-        .as_ref()
-        .and_then(|menu| menu.form.as_ref())
-        .is_some_and(|form| !form.answers.is_empty());
-    if mods.none() && *name == KeyName::Enter && chat.question.visible() && screen_review {
-        press(tab, now, Hit::ScreenSubmit);
-        return true;
+    // Space activates a keyboard-focused non-field control.
+    if mods.none() && *name == KeyName::Space && !chat.question.focus {
+        if let Some(hit) = chat.question.focus_target {
+            press(tab, now, hit);
+            return true;
+        }
     }
-    if !chat.question.focus {
-        return false;
-    }
-    if let Some(qi) = chat.question.form.active_field {
-        match name {
-            KeyName::Enter if mods.none() => {
-                let count = chat.question.form.fields.len();
-                if count <= 1 {
-                    press(tab, now, Hit::Submit);
-                } else if qi + 1 < count {
-                    chat.question.form.active_field = Some(qi + 1);
-                } else {
+    // Focused text field editing (Enter, Escape, and text keys).
+    if chat.question.focus {
+        if let Some(qi) = chat.question.form.active_field {
+            match name {
+                KeyName::Enter if mods.none() => {
+                    let count = chat.question.form.fields.len();
+                    if count <= 1 {
+                        press(tab, now, Hit::Submit);
+                    } else if qi + 1 < count {
+                        chat.question.apply_focus_target(Hit::FormField(qi + 1), None);
+                    } else {
+                        chat.question.focus = false;
+                        chat.question.form.active_field = None;
+                        chat.question.focus_target = None;
+                    }
+                }
+                KeyName::Escape => {
+                    note_user_answer(chat, Hit::Escape);
                     chat.question.focus = false;
                     chat.question.form.active_field = None;
+                    chat.question.focus_target = None;
                 }
+                _ => {
+                    if let Some(field) = chat.question.form.fields.get_mut(qi) {
+                        field.set_undo(true);
+                        if field.handle_key(name, mods, text, true).is_some() {
+                            chat.question.form_field_edited(qi, &pane.model);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        match name {
+            KeyName::Enter if mods.none() => {
+                let hit = if chat.question.approval { Hit::Deny } else { Hit::Answer };
+                press(tab, now, hit);
             }
             KeyName::Escape => {
                 note_user_answer(chat, Hit::Escape);
                 chat.question.focus = false;
-                chat.question.form.active_field = None;
+                chat.question.focus_target = None;
             }
             _ => {
-                if let Some(field) = chat.question.form.fields.get_mut(qi) {
-                    field.set_undo(true);
-                    if field.handle_key(name, mods, text, true).is_some() {
-                        chat.question.form_field_edited(qi, &pane.model);
-                    }
+                chat.question.field.set_undo(true);
+                if chat.question.field.handle_key(name, mods, text, true).is_some() {
+                    chat.question.error = None;
                 }
             }
         }
         return true;
     }
-    match name {
-        KeyName::Enter if mods.none() => {
-            let hit = if chat.question.approval { Hit::Deny } else { Hit::Answer };
+    // Enter outside a text field: approves or activates ONLY once a control was focused via Tab/arrows.
+    if mods.none() && *name == KeyName::Enter {
+        if let Some(hit) = chat.question.focus_target {
             press(tab, now, hit);
+        } else {
+            chat.question.focus_notice = true;
         }
-        KeyName::Escape => {
-            note_user_answer(chat, Hit::Escape);
-            chat.question.focus = false;
-        }
-        _ => {
-            chat.question.field.set_undo(true);
-            if chat.question.field.handle_key(name, mods, text, true).is_some() {
-                chat.question.error = None;
-            }
-        }
+        return true;
     }
-    true
+    false
 }
 
-pub(super) fn text(chat: &mut Chat, model: &Model, text: &str) -> bool {
+pub(super) fn text(chat: &mut Chat, model: &Model, now: Instant, text: &str) -> bool {
+    chat.question.expire_cooldown(now);
     if !chat.question.visible() {
         chat.question.focus = false;
         chat.question.form.active_field = None;
+        chat.question.focus_target = None;
+    }
+    if chat.question.docked() && chat.question.is_cooling(now) {
+        return true;
     }
     if !chat.question.focus {
         return false;
@@ -2801,16 +3187,27 @@ impl Draw<'_> {
         chat.question.painted_tasks = chat.question.agents.iter().map(|a| a.task.clone()).collect();
         chat.question.well_rect = None;
         chat.question.well_over = 0.0;
+        chat.question.focus_stops.clear();
+        chat.question.expire_cooldown(self.now);
         let r = chat.question.rect;
         // What was laid out can have nothing left to show by the time it is drawn: "Run in
         // background" went onto the command's own line while the conversation was drawn in this
         // frame. No card is drawn then; before, it fell through to the denials' strip and read
         // "✗ 0 permissions denied" for a frame (owner, 2026-12-03).
         let Some(body) = body(&chat.question, model).filter(|_| r.h > 0.0) else { return };
+        if chat.question.docked && chat.question.painted_gen != Some(chat.question.card_gen) {
+            chat.question.painted_gen = Some(chat.question.card_gen);
+            chat.question.armed_at = Some(self.now + ARM_DELAY);
+            chat.question.focus_target = None;
+            chat.question.cooling_notice = false;
+            chat.question.focus_notice = false;
+        }
         let pal = self.pal;
         if chat.question.docked {
-            // The composer's own box: same width, radius, surface and shadow.
-            crate::view::look::raised_box(p, pal, r, false);
+            // The composer's own box: same width, radius, surface and shadow; accented border
+            // when keyboard-focused, matching OpenCode's cards.
+            let focused_card = self.focused && (chat.question.focus_target.is_some() || chat.question.focus);
+            crate::view::look::raised_box(p, pal, r, focused_card);
         } else {
             p.frame(r, 8.0, pal.popup, pal.popup_line);
         }

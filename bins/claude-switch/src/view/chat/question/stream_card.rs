@@ -267,12 +267,13 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
     {
         return background_changed;
     }
-    card.stream_request = request;
+    card.stream_request = request.clone();
     card.stream_call = call;
     card.answerable = answerable;
     card.approval = approval;
     card.shown = shown;
     card.prompt = prompt;
+    card.sync_card_key(request.map(super::CardKey::Stream).unwrap_or(super::CardKey::None));
     changed(card);
     true
 }
@@ -436,15 +437,23 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
     let Tab { stream, pane, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
     let card = &mut pane.chat.question;
+    card.expire_cooldown(now);
+    if !matches!(hit, Hit::Preview | Hit::CopyPreview | Hit::Denials(_)) && card.is_cooling(now) {
+        card.cooling_notice = true;
+        return true;
+    }
+    card.focus_notice = false;
     match hit {
         Hit::Field => {
             card.focus = true;
             card.form.active_field = None;
+            card.focus_target = Some(Hit::Field);
             return true;
         }
         Hit::FormField(qi) => {
             card.focus = true;
             card.form.active_field = Some(qi);
+            card.focus_target = Some(Hit::FormField(qi));
             return true;
         }
         Hit::Open => {
@@ -1239,5 +1248,34 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"x"}}}"#;
         feed(&mut app, tab, &fake, ask);
         assert!(card(&app, tab).background.is_none(), "the call waits for the answer, it does not run");
+    }
+
+    #[test]
+    fn a_stream_permission_card_cools_down_and_requires_focus_before_enter() {
+        use mdshared_ui::keys::{KeyName, Mods};
+        let (mut app, tab, fake) = app(vec![]);
+        bash_call(&mut app, tab, "toolu_a");
+        feed(&mut app, tab, &fake, READY);
+        feed(&mut app, tab, &fake, &bash_ask("r_cool", "toolu_a"));
+        let now = Instant::now();
+        {
+            let c = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question;
+            c.painted_gen = Some(c.card_gen);
+            c.armed_at = Some(now + super::super::ARM_DELAY);
+        }
+        // Click and Enter during the 500 ms cooldown are ignored.
+        let soon = now + std::time::Duration::from_millis(200);
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), soon, Hit::Option(0)));
+        assert!(allowed(&fake).is_none());
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), soon, &KeyName::Enter, Mods::default(), None));
+        assert!(allowed(&fake).is_none());
+        // Once armed, Enter still does not approve until Tab or arrows focus a choice.
+        let armed = now + super::super::ARM_DELAY;
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed, &KeyName::Enter, Mods::default(), None));
+        assert!(allowed(&fake).is_none());
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(card(&app, tab).focus_target, Some(Hit::Option(0)));
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed, &KeyName::Enter, Mods::default(), None));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("r_cool"));
     }
 }
