@@ -556,6 +556,18 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
             let s = encode_segment(session)?;
             Ok(EncodedRequest { method: HttpMethod::Get, path_and_query: format!("/api/session/{s}/diff"), body: None })
         }
+        Request::Sessions { folder, cursor } => {
+            // OpenCode's opaque next cursor carries the filters from the first page.
+            let query = match cursor {
+                Some(cursor) => format!("cursor={}", percent_encode(cursor)),
+                None => format!("location%5Bdirectory%5D={}", percent_encode(path_utf8(folder)?)),
+            };
+            Ok(EncodedRequest {
+                method: HttpMethod::Get,
+                path_and_query: format!("/api/session?{query}&limit=100"),
+                body: None,
+            })
+        }
         Request::Commands { folder } => {
             let dir = path_utf8(folder)?;
             Ok(EncodedRequest {
@@ -672,6 +684,15 @@ impl HttpClient {
 
     /// Executes one [`types::Request`]. Effectful requests are never retried.
     pub fn call(&self, request: &Request, cancel: &CancelHandle) -> Result<Value, RequestError> {
+        self.call_in_location(request, cancel, None)
+    }
+
+    pub(crate) fn call_in_location(
+        &self,
+        request: &Request,
+        cancel: &CancelHandle,
+        location: Option<(&std::path::Path, Option<&str>)>,
+    ) -> Result<Value, RequestError> {
         let encoded = encode_request(request)?;
         if let Some((session, precondition)) = request.revert_precondition() {
             // Recheck when the worker is ready to write, after any coordinator queue wait.
@@ -683,6 +704,11 @@ impl HttpClient {
             })?;
             let current = crate::opencode_chat::session::actions::session_revert(&body, session)
                 .map_err(|()| RevertWriteBlock::Unverified.error())?;
+            if let Some((folder, project)) = location
+                && !crate::opencode_chat::session::listing::in_folder(&body["data"], folder, project)
+            {
+                return Err(RevertWriteBlock::Unverified.error());
+            }
             precondition.check(current.as_ref())?;
         }
         self.call_encoded(&encoded, cancel)

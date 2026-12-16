@@ -29,6 +29,8 @@ const COPY_PROTOCOL: u32 = 100_020;
 const HANDOVER_POINT: u32 = 100_021;
 /// Open an OpenCode chat tab's session in a companion terminal tab (`opencode --session`).
 const OPEN_IN_TERMINAL: u32 = 100_022;
+const OPEN_IN_CHAT: u32 = 100_023;
+const RETRY_OPENCODE: u32 = 100_024;
 
 #[derive(Clone, Copy)]
 pub struct Drag {
@@ -117,6 +119,14 @@ impl AppState {
             })
             .collect();
         let folder = self.tab_folder(id).is_some();
+        if let Some(label) = tab.opencode_chat_action() {
+            items.insert(0, Item::new(OPEN_IN_CHAT, label));
+        }
+        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Confirm)) {
+            items.insert(0, Item::new(RETRY_OPENCODE, "Reopen session in OpenCode"));
+        } else if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Retry)) {
+            items.insert(0, Item::new(RETRY_OPENCODE, "Retry session lookup"));
+        }
         // A goal is a Claude session's: a shell or OpenCode tab has no such entries.
         let mut goal = if tab.pane.is_some() { self.goal_tab_items(id, GOAL) } else { Vec::new() };
         if let Some(first) = goal.first_mut() {
@@ -169,6 +179,8 @@ impl AppState {
                     });
                 self.dialog = Some(dialogs::name_dialog("Rename tab", title, NameFor::Tab(id)));
             }
+            RETRY_OPENCODE => self.retry_opencode_lookup(id),
+            OPEN_IN_CHAT => self.open_terminal_in_chat(id),
             OPEN_IN_TERMINAL => self.ask_open_opencode_terminal(id),
             CLOSE => self.ask_close_tab(id),
             FIND => {

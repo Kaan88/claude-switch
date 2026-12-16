@@ -1263,9 +1263,14 @@ impl Coordinator {
         tickets.insert(ticket);
         let client = conn.client.clone();
         let inbox = Arc::clone(&self.inbox);
+        let location = request.revert_precondition().and_then(|_| chat.machine.write_location());
         let pool = if urgent { &self.urgent_pool } else { &self.normal_pool };
         if !pool.try_submit(move || {
-            let result = client.call(&request, &cancel);
+            let result = client.call_in_location(
+                &request,
+                &cancel,
+                location.as_ref().map(|(path, project)| (path.as_path(), project.as_deref())),
+            );
             send_call_done(&inbox, CallDone { chat_id, generation, ticket, result });
         }) {
             tickets.remove(&ticket);

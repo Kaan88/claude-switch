@@ -3,6 +3,7 @@
 
 pub(crate) mod actions;
 mod asks;
+pub(crate) mod listing;
 pub(crate) mod reducer;
 mod send;
 pub(crate) mod tools;
@@ -55,6 +56,8 @@ const SESSION_METADATA_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 enum PendingCall {
+    Sessions { request: u64 },
+    CheckSession { request: u64, session: String },
     CreateSession { id: String },
     ProbePlannedSession { generation: u64, session: String },
     SyncSession { generation: u64 },
@@ -145,6 +148,11 @@ impl SyncState {
 }
 
 pub struct Chat {
+    listing: Option<listing::Listing>,
+    sessions: Option<super::types::SessionList>,
+    checking: Option<u64>,
+    session_check: Option<super::types::SessionCheck>,
+    wrong_location: bool,
     folder: PathBuf,
     session: Option<String>,
     /// Client-chosen session ID for a not-yet-created chat. Used by `CreateSession` and probed
@@ -217,6 +225,11 @@ impl Chat {
         let outbox = Outbox::from_unsent(attach.unsent, may_have_session);
         let panels = PanelTracker::new(&attach.folder);
         Self {
+            listing: None,
+            sessions: None,
+            checking: None,
+            session_check: None,
+            wrong_location: false,
             folder: attach.folder,
             session,
             planned_session,
@@ -291,6 +304,9 @@ impl Chat {
     }
 
     fn mutation_blocked_reason(&self) -> Option<String> {
+        if self.wrong_location {
+            return Some(listing::WRONG_LOCATION.into());
+        }
         if let LinkState::Unsupported { why, .. } = &self.link {
             return Some(if why.is_empty() {
                 "Sending is disabled for this OpenCode version.".to_owned()
@@ -367,6 +383,7 @@ impl Chat {
         if generation < self.generation {
             return;
         }
+        self.end_listing_on_disconnect();
         self.generation = generation;
         self.connected = true;
         self.session_metadata_retry_at = None;
@@ -482,14 +499,12 @@ impl Chat {
         // and `SyncInbox` trigger `Request::Message { id }` in phase 2.
         self.outbox.on_connected(generation, true);
         self.outbox.mark_inbox_check_in_flight(sync_inbox_ticket);
-
-        // Agent/model selection can settle while the read snapshots are still loading.
-        self.dispatch_pending_selections(effects);
     }
 
     fn handle_link(&mut self, link: LinkState, effects: &mut Vec<Effect>) {
         self.connected = matches!(link, LinkState::Ready { .. });
         if !self.connected {
+            self.end_listing_on_disconnect();
             self.sync = None;
             self.session_metadata_unknown = self.session.is_some();
             self.session_metadata_retry_at = None;
@@ -1021,7 +1036,32 @@ impl Chat {
         effects: &mut Vec<Effect>,
     ) {
         let Some(call) = self.pending_calls.remove(&ticket) else { return };
+        // A list or a previous connection can be stale. Until the current snapshot
+        // proves ownership, no buffered content or pending write may become live.
+        if let PendingCall::ProbePlannedSession { generation, .. }
+        | PendingCall::SyncSession { generation }
+        | PendingCall::RefreshSession { generation, .. } = &call
+            && *generation == self.generation
+            && self.connected
+            && let Ok(body) = &result
+            && let Some(id) = self.session.as_deref().or(self.planned_session.as_deref())
+            && session_revert(body, id).is_ok()
+        {
+            if !listing::in_folder(body.get("data").unwrap_or(body), &self.folder, self.project.as_deref()) {
+                self.wrong_location = true;
+                self.session_metadata_unknown = true;
+                self.session_metadata_retry_at = None;
+                self.notice = Some(listing::WRONG_LOCATION.into());
+                return;
+            }
+            self.wrong_location = false;
+            if self.notice.as_deref() == Some(listing::WRONG_LOCATION) {
+                self.notice = None;
+            }
+        }
         match call {
+            PendingCall::CheckSession { request, session } => self.session_checked(request, session, result),
+            PendingCall::Sessions { request } => self.session_page(request, result, effects),
             PendingCall::CreateSession { id } => {
                 self.handle_create_session_reply(now, id, ticket, result, effects);
             }
@@ -1183,6 +1223,7 @@ impl Chat {
                     self.apply_session_info(&body);
                     self.session_metadata_unknown = false;
                     self.clear_metadata_notice();
+                    self.dispatch_pending_selections(effects);
                     self.dispatch_pending_sends(now, effects);
                     self.dispatch_pending_actions(effects);
                 } else if self.session_metadata_unknown {
@@ -1848,6 +1889,7 @@ impl Chat {
         if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
             self.ensure_gap_poll_scheduled(now);
         }
+        self.dispatch_pending_selections(effects);
         let sync_panel_actions = self.panels.on_session_sync();
         self.dispatch_panel_actions(sync_panel_actions, effects);
         self.dispatch_pending_sends(now, effects);
@@ -1942,7 +1984,16 @@ impl Chat {
     }
 
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
+        // Ask replies use the urgent queue and bypass ordered mutation validation.
+        // A child snapshot may arrive before the root's location is verified.
+        if (self.wrong_location || self.session_sync_pending())
+            && matches!(command, Command::Permission { .. } | Command::FormReply { .. } | Command::FormCancel { .. })
+        {
+            return;
+        }
         match command {
+            Command::CheckSession { request, session } => self.check_session(request, session, effects),
+            Command::ListSessions { request } => self.list_sessions(request, effects),
             Command::Send { operation, id, text } => {
                 self.acknowledged_operation = operation;
                 if id.is_empty() || text.trim().is_empty() {
@@ -2495,6 +2546,9 @@ impl Chat {
         if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
             return;
         }
+        if self.session_sync_pending() || self.wrong_location {
+            return;
+        }
         if self.in_flight_agent.is_none()
             && let Some(agent) = self.queued_agent.take()
         {
@@ -2706,6 +2760,9 @@ impl Chat {
             agents: self.agents.clone(),
             models: self.models.clone(),
             commands: self.actions.commands.clone(),
+            sessions: self.sessions.clone(),
+            session_check: self.session_check.clone(),
+            wrong_location: self.wrong_location,
             compaction: self.actions.compaction.clone(),
             revert,
             revert_busy: self.actions.revert_busy.clone(),
@@ -2727,11 +2784,11 @@ impl Chat {
                     _ => None,
                 }))
                 .collect(),
-            asks: self.asks.snapshot(),
+            asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
             has_earlier: self.conversation.has_earlier(),
             loaded: self.loaded,
             session_sync_pending: self.session_sync_pending(),
-            notice: self.notice.clone(),
+            notice: if self.wrong_location { Some(listing::WRONG_LOCATION.into()) } else { self.notice.clone() },
             acknowledged_operation: self.acknowledged_operation,
             panels: self.panels.snapshot(),
         }
@@ -2776,11 +2833,19 @@ impl Chat {
 }
 
 impl Machine for Chat {
+    fn write_location(&self) -> Option<(PathBuf, Option<String>)> {
+        Some((self.folder.clone(), self.project.clone()))
+    }
+
     fn validate_dispatch(&self, request: &Request) -> Result<(), RequestError> {
+        if self.wrong_location {
+            return Err(RevertWriteBlock::Unverified.error());
+        }
         let Some((session, precondition)) = request.revert_precondition() else { return Ok(()) };
         if self.session_sync_pending()
             || self.session.as_deref() != Some(session)
-            || (self.actions.has_in_flight_revert() && !matches!(request, Request::RevertClear { .. }))
+            || (self.actions.has_in_flight_revert()
+                && !matches!(request, Request::RevertClear { .. } | Request::RevertStage { .. }))
         {
             return Err(RevertWriteBlock::Unverified.error());
         }

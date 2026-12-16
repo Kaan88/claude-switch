@@ -1501,3 +1501,40 @@ fn live_16_slash_command_catalog_and_dispatch() {
             && w.assistant_texts().iter().any(|t| t.contains("Plain reply from stub-alpha."))
     });
 }
+
+#[test]
+#[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
+fn live_17_sessions_lists_project_and_opens_exact_history_in_another_chat() {
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let hub = Hub::with_config(live_hub_config(reg));
+    let attach = Attach { folder, ..Attach::default() };
+    let mut seed = WindowChat::open(&hub, attach.clone());
+    seed.wait_ready();
+    let prompt = "Check the sessions picker transcript";
+    seed.send_text(prompt);
+    seed.wait_until(TIMEOUT, "saved session", |w| {
+        w.status.session.is_some() && w.status.run == RunState::Idle && !w.assistant_texts().is_empty()
+    });
+    let saved = seed.status.session.clone().unwrap();
+    drop(seed);
+
+    let mut source = WindowChat::open(&hub, attach.clone());
+    source.wait_ready();
+    source.send(Command::ListSessions { request: 1 });
+    source.wait_until(TIMEOUT, "project listing", |w| w.status.sessions.is_some());
+    let rows = source.status.sessions.as_ref().unwrap().rows.as_ref().unwrap();
+    assert!(rows.windows(2).all(|pair| pair[0].updated >= pair[1].updated));
+    let selected = rows.iter().find(|r| r.id == saved).expect("saved root listed");
+    assert!(selected.updated > 0 && !selected.title.is_empty());
+    source.send(Command::CheckSession { request: 2, session: selected.id.clone() });
+    source.wait_until(TIMEOUT, "verify session folder", |w| w.status.session_check.is_some());
+    let target = source.status.session_check.as_ref().unwrap().target.as_ref().unwrap();
+    assert_eq!(target.id, saved);
+    let mut reopened =
+        WindowChat::open(&hub, Attach { session: Some(target.id.clone()), project: target.project.clone(), ..attach });
+    reopened.wait_until(TIMEOUT, "selected history", |w| w.count_prompt(prompt) == 1);
+    assert_eq!(reopened.status.session.as_ref(), Some(&saved));
+    source.drain();
+    assert!(source.status.session.is_none() && source.items.is_empty());
+}

@@ -126,7 +126,7 @@ impl AppState {
     /// What a Claude tab's launch `l` runs as, its pane, whether automatic handover watches it and
     /// whether it has the rollover hooks (`rollover_hook`): the launch as [`open_tab`](Self::open_tab)
     /// and [`relaunch_terminal_tab`](Self::relaunch_terminal_tab) start it.
-    fn tab_launch(
+    pub(crate) fn tab_launch(
         &self,
         l: &Launch,
         session: Option<&str>,
@@ -340,7 +340,7 @@ impl AppState {
                 pane.chat.end_drag(None);
             }
             if let Some(chat) = &mut tab.opencode_chat {
-                chat.press_lost();
+                chat.leave_tab();
             }
         }
         // A hidden OpenCode chat suppresses paint timers while away; catch up overdue ones when shown.
@@ -632,6 +632,16 @@ impl AppState {
         let id = tab.id;
         let pane = tab.focused_pane();
         let term = tab.focused_term();
+        if matches!(
+            tab.opencode_lookup,
+            Some(crate::resume_tabs::TerminalLookup::Retry | crate::resume_tabs::TerminalLookup::Confirm)
+        ) && k.name == Some(KeyName::Enter)
+        {
+            if !k.repeat && k.mods == Default::default() {
+                self.retry_opencode_lookup(id);
+            }
+            return;
+        }
         let ended = term.ended.is_some();
         if ended && k.name == Some(KeyName::Enter) {
             if pane == crate::panes::MAIN {

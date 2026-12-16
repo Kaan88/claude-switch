@@ -25,8 +25,8 @@ fn the_launch_is_the_owners_normal_opencode_with_options_before_the_folder() {
         !fresh.env.keys().any(|k| k.starts_with("OPENCODE_")),
         "no isolated job config: the owner's own config and plugins apply"
     );
-    let again = launch(program, &folder, &Start::Continue);
-    assert_eq!(again.args[0], "--continue");
+    let again = launch(program, &folder, &Start::Session("ses_known".into()));
+    assert_eq!(again.args[..2], ["--session", "ses_known"]);
     let text = "## Goal\nFix \"push\" & keep going\n";
     let handover = launch(program, &folder, &Start::Prompt(text.into()));
     assert_eq!(handover.args, ["--prompt".to_string(), text.into(), folder.to_string_lossy().into_owned()]);

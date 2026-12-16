@@ -588,9 +588,10 @@ fn staged_revert_vetoes_each_already_queued_turn_write_without_stalling_the_queu
     let server = FakeServer::start("pw-revert", "2.5.1");
     server.write_registration(&reg_path);
     // Leave server preflight metadata unstaged so only the coordinator's known event can veto.
-    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+    let folder = dir.to_path_buf();
+    server.on("GET", "/api/session/ses_1", move |_| ResponseAction::Json {
         status: 200,
-        body: json!({"data": {"id": "ses_1", "agent": "build"}}),
+        body: json!({"data": {"id": "ses_1", "location":{"directory":folder}, "agent": "build"}}),
     });
     server.stub_chat_catalogs();
     server.stub_empty_session_reads("ses_1");
@@ -1053,9 +1054,10 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
     let reg_path = dir.join("service.json");
     let server = FakeServer::start("pw-resync", "2.5.1");
     server.write_registration(&reg_path);
-    server.on("GET", "/api/session/ses_r", |_| ResponseAction::Json {
+    let folder = dir.to_path_buf();
+    server.on("GET", "/api/session/ses_r", move |_| ResponseAction::Json {
         status: 200,
-        body: json!({ "data": { "id": "ses_r", "title": "Resync chat" } }),
+        body: json!({ "data": { "id": "ses_r", "location":{"directory":folder}, "title": "Resync chat" } }),
     });
     server.on("GET", "/api/session/ses_r/message", |_| ResponseAction::Json {
         status: 200,
@@ -1204,9 +1206,10 @@ fn second_overflow_real_chat_recovers_after_drain() {
     let reg_path = dir.join("service.json");
     let server = FakeServer::start("pw-ov2", "2.5.1");
     server.write_registration(&reg_path);
-    server.on("GET", "/api/session/ses_ov2", |_| ResponseAction::Json {
+    let folder = dir.to_path_buf();
+    server.on("GET", "/api/session/ses_ov2", move |_| ResponseAction::Json {
         status: 200,
-        body: json!({ "data": { "id": "ses_ov2", "title": "Overflow twice" } }),
+        body: json!({ "data": { "id": "ses_ov2", "location":{"directory":folder}, "title": "Overflow twice" } }),
     });
     server.on("GET", "/api/session/ses_ov2/message", |_| ResponseAction::Json {
         status: 200,

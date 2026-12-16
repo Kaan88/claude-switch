@@ -29,8 +29,35 @@ impl AppState {
         p.fill(r, pal.bar);
         p.fill(Rect::new(r.x, r.bottom() - p.px(), r.w, p.px()), pal.line);
         let mut x = r.right() - 12.0;
-        for (label, target, primary) in [("Dismiss", Target::DismissTabs, false), ("Reopen", Target::RestoreTabs, true)]
-        {
+        // Inspect exactly the rows begin_tab_restore will take, including manual retries.
+        let choices = self
+            .restore
+            .pending
+            .iter()
+            .chain(&self.restore.deferred)
+            .chain(&self.restore.kept)
+            .take(n)
+            .filter(|row| row.can_choose_opencode_mode())
+            .count();
+        let mut buttons = vec![("Dismiss", Target::DismissTabs, false)];
+        if choices == 0 {
+            buttons.push(("Reopen", Target::RestoreTabs, true));
+        } else {
+            let (chat_label, terminal_label) = if choices == n {
+                (crate::actions::OPEN_CHAT_LABEL, "Open in terminal")
+            } else {
+                ("Reopen · OpenCode in chat", "Reopen · OpenCode in terminal")
+            };
+            for primary in [false, true] {
+                let chat = self.config.opencode_chat == primary;
+                buttons.push((
+                    if chat { chat_label } else { terminal_label },
+                    Target::RestoreOpenCode { chat },
+                    primary,
+                ));
+            }
+        }
+        for (label, target, primary) in buttons {
             x -= bar_button_w(p, label);
             let rect = bar_button(
                 p,
@@ -55,6 +82,48 @@ impl AppState {
             (x - 14.0).max(0.0),
         );
         r.bottom()
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "writes demo window screenshots of OpenCode entry points"]
+fn opencode_actions_shots_entries() {
+    use crate::view::chat::readme_shots::{self as shots, Size};
+    use mdshared_ui::gfx::Gfx;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    let dir = std::env::var_os("OC_ACTIONS_SHOTS")
+        .map(|dir| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(dir))
+        .unwrap_or_else(|| std::env::temp_dir().join("claude-switch-opencode-actions-shots"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let size = Size { w: 1024.0, h: 680.0, scale: 1.25 };
+    for (theme, dark) in [("light", false), ("dark", true)] {
+        let mut st = shots::window(dark);
+        let folder = st.sessions[0].cwd.clone();
+        let id = st.open_opencode_tab(&folder, crate::opencode_tab::Start::Session("ses_tiles".into())).unwrap();
+        st.show_tab(crate::tabs::SESSIONS);
+        let now = Instant::now();
+        for name in ["new-tab", "terminal-menu", "reopen"] {
+            if name == "reopen" {
+                st.config.opencode_chat = !dark;
+                let mut row = super::Entry::opencode(folder.clone(), true);
+                row.opencode_companion = Some("ses_prev".into());
+                st.restore.pending.push_back(row);
+            }
+            let mut bmp = shots::settled_at(&mut st, now, size);
+            match name {
+                "new-tab" => st.main_menu(st.rect_of(Target::MenuButton).unwrap()),
+                "terminal-menu" => st.tab_menu(id, st.rect_of(Target::Tab(id)).unwrap()),
+                _ => {}
+            }
+            if let Some((_, mut menu)) = st.menu.take() {
+                let mut gfx = Gfx::new();
+                menu.draw(&mut Painter::new(&mut bmp, &mut gfx, size.scale), st.pal(), size.w, size.h);
+            }
+            bmp.write_png(&dir.join(format!("opencode-{name}-{theme}.png"))).unwrap();
+        }
     }
 }
 

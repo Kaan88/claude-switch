@@ -31,6 +31,14 @@ python tools/opencode-record/sanitize.py --check crates/opencode/tests/fixtures
 Checks every `.jsonl` file for valid JSON, size <= 200 KiB, and absence of absolute user paths,
 OS usernames, passwords, auth headers, and API keys.
 
+## Native chat live tests
+
+Run `python tools/opencode-record/live.py --binary "<path to the binary>"` from the workspace.
+To run only the project session listing and reopen scenario, add
+`--filter opencode_chat::live_tests::live_17`. It creates a conversation with the local stub,
+lists it from a blank chat, and checks that attaching the returned ID in another chat loads the
+saved transcript while the blank chat remains empty.
+
 ## Isolation guarantees
 
 - Only runs `<binary> serve --hostname 127.0.0.1 --port 0` (never `--service` or any other

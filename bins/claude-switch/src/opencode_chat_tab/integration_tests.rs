@@ -85,7 +85,7 @@ fn drain_pane_until(pane: &mut OpenCodePane, timeout: Duration, mut pred: impl F
     assert!(ok, "timed out waiting for pane condition");
 }
 
-fn wire_standard_routes(server: &FakeServer, messages_json: Arc<Mutex<Vec<Value>>>) {
+fn wire_standard_routes(server: &FakeServer, folder: &std::path::Path, messages_json: Arc<Mutex<Vec<Value>>>) {
     let sessions: Arc<Mutex<std::collections::HashSet<String>>> =
         Arc::new(Mutex::new(["ses_1", "ses_saved"].into_iter().map(str::to_owned).collect()));
     let sessions_post = Arc::clone(&sessions);
@@ -107,6 +107,7 @@ fn wire_standard_routes(server: &FakeServer, messages_json: Arc<Mutex<Vec<Value>
             body: json!({"data": {"id": id, "projectID": "proj_1", "title": "Native Chat"}}),
         }
     });
+    let folder = folder.to_owned();
     server.on("GET", "/api/session*", move |req| {
         if req.path == "/api/session/active" {
             return ResponseAction::Json { status: 200, body: json!({"data": {}}) };
@@ -135,7 +136,7 @@ fn wire_standard_routes(server: &FakeServer, messages_json: Arc<Mutex<Vec<Value>
         }
         ResponseAction::Json {
             status: 200,
-            body: json!({"data": {"id": sid, "projectID": "proj_1", "title": "Native Chat"}}),
+            body: json!({"data": {"id": sid, "location":{"directory":folder}, "projectID": "proj_1", "title": "Native Chat"}}),
         }
     });
     server.on("POST", "/api/session/*", |req| {
@@ -164,7 +165,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     let server = FakeServer::start("test-secret-pw", "2.5.1");
     server.write_registration(&service_path);
     let stored_messages: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    wire_standard_routes(&server, Arc::clone(&stored_messages));
+    wire_standard_routes(&server, &folder, Arc::clone(&stored_messages));
 
     let hub = Arc::new(Hub::with_config(fast_hub_config(service_path)));
 
@@ -556,7 +557,7 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
     let service_path = tmp.path().join("service.json");
     let server = FakeServer::start("secret-save", "2.5.1");
     server.write_registration(&service_path);
-    wire_standard_routes(&server, Arc::new(Mutex::new(Vec::new())));
+    wire_standard_routes(&server, &folder, Arc::new(Mutex::new(Vec::new())));
 
     let hub = Arc::new(Hub::with_config(fast_hub_config(service_path)));
 
@@ -611,6 +612,106 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
         !server.requests().iter().any(|r| r.method == "POST" && r.path.ends_with("/prompt")),
         "merging saved rows must NEVER send anything"
     );
+}
+
+#[test]
+fn sessions_picker_follows_recorded_cursors_filters_and_opens_without_posting() {
+    use crate::opencode_chat::fake_server::Fixture;
+    use crate::opencode_chat::link::http::percent_encode;
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("project & tools");
+    std::fs::create_dir_all(&folder).unwrap();
+    let service = tmp.path().join("service.json");
+    let server = FakeServer::start("private", "2.5.1");
+    server.write_registration(&service);
+    wire_standard_routes(&server, &folder, Arc::new(Mutex::new(Vec::new())));
+    let hub = Arc::new(Hub::with_config(fast_hub_config(service)));
+    let mut st = demo();
+    let factory_hub = Arc::clone(&hub);
+    st.opencode_pane_factory = Some(Box::new(move |attach, draft, wake| {
+        let port = factory_hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), move || wake());
+        Box::new(OpenCodePane::with_attach(port, attach, draft.unwrap_or_default()))
+    }));
+    let attach = Attach { folder: folder.clone(), ..Attach::default() };
+    let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
+    let mut pane = OpenCodePane::with_attach(port, attach.clone(), String::new());
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| matches!(p.status().link, LinkState::Ready { .. }));
+    let source = st.open_opencode_chat_tab(attach, Some("unsent draft".into())).unwrap();
+
+    let fixture = Fixture::load("2.5.1", "12-subagent.jsonl");
+    let mut page =
+        fixture.entries.iter().find(|e| e["path"] == "/api/session?parentID=ses_001").unwrap()["res"].clone();
+    let cursor = page["cursor"]["next"].as_str().unwrap().to_owned();
+    page["data"][0]["location"]["directory"] = json!(folder);
+    let mut root = page["data"][0].clone();
+    root.as_object_mut().unwrap().remove("parentID");
+    root["id"] = json!("ses_1");
+    root["projectID"] = json!("proj_1");
+    root["title"] = json!("Earlier");
+    page["data"].as_array_mut().unwrap().push(root.clone());
+    let mut foreign = root.clone();
+    foreign["location"]["directory"] = json!(tmp.path());
+    foreign["id"] = json!("ses_foreign");
+    page["data"].as_array_mut().unwrap().push(foreign);
+    let older = root.clone();
+    root["id"] = json!("ses_saved");
+    root["title"] = json!("Selected session");
+    root["time"]["updated"] = json!(1797374519999u64);
+    let first = format!("/api/session?location%5Bdirectory%5D={}&limit=100", percent_encode(folder.to_str().unwrap()));
+    server.on_next("GET", first.clone(), ResponseAction::Json { status: 200, body: page });
+    server.on_next(
+        "GET",
+        format!("/api/session?cursor={cursor}&limit=100"),
+        ResponseAction::Json { status: 200, body: json!({"data":[root, older], "cursor":{"next":"end"}}) },
+    );
+    server.on_next(
+        "GET",
+        "/api/session?cursor=end&limit=100",
+        ResponseAction::Json { status: 200, body: json!({"data":[]}) },
+    );
+
+    let now = Instant::now();
+    pane.text("/sessions", now);
+    ChatPane::key(&mut pane, now, &key(KeyName::Enter));
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().sessions.is_some());
+    let rows = pane.status().sessions.as_ref().unwrap().rows.as_ref().unwrap();
+    assert_eq!(rows.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["ses_saved", "ses_1"]);
+    // Move the older row to another folder after listing, before the click.
+    server.on_next(
+        "GET",
+        "/api/session/ses_1",
+        ResponseAction::Json {
+            status: 200,
+            body: json!({"data":{"id":"ses_1","projectID":"proj_1","location":{"directory":tmp.path()}}}),
+        },
+    );
+    server.on_next("GET", first, ResponseAction::Json { status: 200, body: json!({"data":[root]}) });
+    pane.text("Earlier", now);
+    assert!(ChatPane::key(&mut pane, now, &key(KeyName::Enter)).actions.is_empty());
+    assert!(wait_until(TEST_TIMEOUT, || {
+        assert!(ChatPane::drain(&mut pane, now).actions.is_empty());
+        pane.status().sessions.as_ref().is_some_and(|l| l.request == 3 && l.rows.as_ref().unwrap().len() == 1)
+    }));
+    assert_eq!(st.tabs.active, Some(source));
+    pane.text("selected", now);
+    let out = ChatPane::key(&mut pane, now, &key(KeyName::Enter));
+    assert!(out.actions.is_empty());
+    assert!(wait_until(TEST_TIMEOUT, || {
+        let drained = ChatPane::drain(&mut pane, now);
+        if drained.actions.is_empty() {
+            return false;
+        }
+        assert!(matches!(&drained.actions[..], [HostAction::OpenSession(Some(target))] if target.id == "ses_saved"));
+        st.apply_opencode_actions(source, now, drained.actions);
+        true
+    }));
+    let selected = st.tabs.active.unwrap();
+    assert_ne!(source, selected);
+    drain_tab_until(&mut st, selected, TEST_TIMEOUT, |p| p.title() == Some("Native Chat"));
+    let source_pane = st.tabs.get(source).unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(source_pane.draft().as_deref(), Some("unsent draft"));
+    assert!(source_pane.attach().session.is_none());
+    assert!(!server.requests().iter().any(|r| r.method == "POST"));
 }
 
 #[test]

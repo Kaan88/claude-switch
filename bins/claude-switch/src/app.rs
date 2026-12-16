@@ -130,6 +130,7 @@ impl AppState {
             Target::TabClose(id) => self.ask_close_tab(id),
             Target::Worker(_) | Target::WorkerCancel | Target::WorkerCopy => self.workers_activate(t),
             Target::RestoreTabs => self.begin_tab_restore(now),
+            Target::RestoreOpenCode { chat } => self.restore_with_opencode(now, chat),
             Target::DismissTabs => self.dismiss_tab_restore(),
             Target::IdleHandoverAccept => self.accept_idle_offer(now),
             Target::IdleHandoverDismiss => self.dismiss_idle_offer(now),

@@ -93,8 +93,10 @@ impl PanelHarness {
     ) {
         self.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
         let session_obj = match revert {
-            Some(msg_id) => json!({"data": {"id": session, "projectID": "proj_1", "revert": {"messageID": msg_id}}}),
-            None => json!({"data": {"id": session, "projectID": "proj_1"}}),
+            Some(msg_id) => {
+                json!({"data": {"id": session, "location":{"directory":r"C:\work\demo"}, "projectID": "proj_1", "revert": {"messageID": msg_id}}})
+            }
+            None => json!({"data": {"id": session, "location":{"directory":r"C:\work\demo"}, "projectID": "proj_1"}}),
         };
         // Drain initial sync calls and any immediate follow-up `SessionDiff` emitted on sync finish.
         for _ in 0..2 {
@@ -912,9 +914,10 @@ fn hub_fake_server_and_magic_context_end_to_end() {
         let status = if n == 0 { "pending" } else { "connected" };
         ResponseAction::Json { status: 200, body: json!({"data": {"context7": {"status": status}}}) }
     });
-    server.on("GET", "/api/session/ses_e2e", |_| ResponseAction::Json {
+    let folder = project_dir.clone();
+    server.on("GET", "/api/session/ses_e2e", move |_| ResponseAction::Json {
         status: 200,
-        body: json!({"data": {"id": "ses_e2e", "projectID": "proj_e2e"}}),
+        body: json!({"data": {"id": "ses_e2e", "location":{"directory":folder}, "projectID": "proj_e2e"}}),
     });
     server.on("GET", "/api/session/ses_e2e/message", |_| ResponseAction::Json {
         status: 200,

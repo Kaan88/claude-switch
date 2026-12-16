@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::opencode_chat::types::{Request, RequestError};
+use crate::opencode_chat::types::{Request, RequestError, SessionTarget};
 
 pub use http::{CancelHandle, HttpClient, MAX_RESPONSE_BYTES};
 pub use service::{
@@ -126,4 +126,77 @@ pub fn probe_server(config: &LinkConfig, registration: Registration, cancel: &Ca
         Compatibility::Supported { version, .. } => ProbeOutcome::Ready { client, version },
         Compatibility::Unsupported { version, why } => ProbeOutcome::Unsupported { client, version, why },
     }
+}
+
+/// Resolve a saved terminal before spawning it. A bare --continue can pick a
+/// different conversation by the time the child starts. Only an empty list
+/// permits a fresh start. A failed lookup leaves the row available for retry.
+pub(crate) fn resolve_terminal(
+    config: LinkConfig,
+    folder: PathBuf,
+    exact: Option<SessionTarget>,
+    budget: Duration,
+) -> Result<Option<SessionTarget>, &'static str> {
+    // Health checks, all cursor pages and the final metadata GET share one
+    // deadline. Interrupt even a slow response that is still delivering bytes.
+    let deadline = std::time::Instant::now() + budget;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = CancelHandle::new();
+    let worker = cancel.clone();
+    std::thread::Builder::new()
+        .name("opencode-restore".into())
+        .spawn(move || {
+            let result = lookup_terminal(&config, &folder, exact, &worker);
+            let _ = tx.send(result);
+        })
+        .map_err(|_| "could not start session lookup")?;
+    match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("session lookup stopped"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            cancel.cancel();
+            Err("OpenCode session lookup timed out, retry to reopen")
+        }
+    }
+}
+
+fn lookup_terminal(
+    config: &LinkConfig,
+    folder: &std::path::Path,
+    exact: Option<SessionTarget>,
+    cancel: &CancelHandle,
+) -> Result<Option<SessionTarget>, &'static str> {
+    use super::session::listing::{Listing, WRONG_LOCATION, in_folder};
+    const OFFLINE: &str = "start the OpenCode server and retry to verify the saved session";
+    if !folder.is_dir() {
+        return Err("folder unavailable");
+    }
+    let registration = config.read_registration().map_err(|_| OFFLINE)?;
+    let ProbeOutcome::Ready { client, .. } = probe_server(config, registration, cancel) else {
+        return Err(OFFLINE);
+    };
+    let target = if let Some(target) = exact {
+        target
+    } else {
+        let mut listing = Listing::default();
+        let mut cursor = None;
+        loop {
+            let page =
+                client.call(&Request::Sessions { folder: folder.to_owned(), cursor }, cancel).map_err(|_| OFFLINE)?;
+            cursor = listing.append(&page, folder)?;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let Some(row) = listing.sorted().into_iter().next() else { return Ok(None) };
+        SessionTarget { id: row.id, project: row.project }
+    };
+    let body = client
+        .call(&Request::Session { session: target.id.clone() }, cancel)
+        .map_err(|_| "could not verify the saved OpenCode session")?;
+    let data = &body["data"];
+    if data["id"].as_str() != Some(&target.id) || !in_folder(data, folder, target.project.as_deref()) {
+        return Err(WRONG_LOCATION);
+    }
+    Ok(Some(SessionTarget { id: target.id, project: data["projectID"].as_str().map(str::to_owned) }))
 }

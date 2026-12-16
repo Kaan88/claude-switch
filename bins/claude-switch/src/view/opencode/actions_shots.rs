@@ -191,6 +191,46 @@ fn opencode_actions_shots() {
             bmp.write_png(&dir.join(format!("opencode-slash-menu-{theme}.png"))).unwrap();
         }
 
+        // Session search, including the active session and local update times.
+        {
+            use crate::opencode_chat::types::{SessionList, SessionSummary};
+            let port = ShotPort::default();
+            let mut status = base_status();
+            port.push(Update::Status(Box::new(status.clone())));
+            seed_conversation(&port, false);
+            let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo/tiles"), String::new());
+            let _ = render_pane(&mut pane, pal);
+            pane.text("/sessions", now);
+            pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+            let rows = [
+                ("ses_demo", "Refactor tile cache"),
+                ("ses_map", "Map preview at high zoom"),
+                ("ses_metrics", "Tile renderer benchmarks"),
+                ("ses_build", "Windows build fixes"),
+                ("ses_docs", "Document tile formats"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, title))| SessionSummary {
+                project: None,
+                id: id.into(),
+                title: title.into(),
+                updated: 1797394320000 - i as u64 * 41040000,
+            })
+            .collect::<Vec<_>>();
+            status.sessions = Some(SessionList { request: 1, rows: Ok(rows.into()) });
+            port.push(Update::Status(Box::new(status)));
+            pane.drain();
+            for (suffix, query) in [("", ""), ("-search", "tile")] {
+                if !query.is_empty() {
+                    pane.text(query, now);
+                    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+                }
+                let bmp = render_pane(&mut pane, pal);
+                bmp.write_png(&dir.join(format!("opencode-sessions{suffix}-{theme}.png"))).unwrap();
+            }
+        }
+
         // 2. /compact live progress + compaction history record.
         {
             let port = ShotPort::default();

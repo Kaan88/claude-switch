@@ -8,9 +8,57 @@ this file wins.
 
 A plain chat view over OpenCode's own server API, in our GUI: new chats and the tab's own session
 again after a restart, live answers and reasoning, tool cards, message box and Stop, permissions,
-questions, model and agent choice, and the same session in OpenCode's terminal as the fallback.
-Not included: goals, handovers, side panels, undo, usage, accounts, a session browser. No web view,
-and no OpenCode crates as dependencies (small MIT pieces may be copied with credit).
+questions, model and agent choice, project session search, and the same session in OpenCode's terminal
+as the fallback. There is no web view or OpenCode crate dependency.
+
+## Opening a session
+
+- Choose **New OpenCode tab…** in the top bar’s **⋯** menu or the command palette (Ctrl+K).
+  Pick a folder. **Settings → OpenCode → Use Switch's own chat for new OpenCode tabs** selects
+  native chat when on and a terminal when off. Handovers still start a terminal with the first prompt.
+- In a native chat, type **/sessions** and press Enter, or use the **/ …** button. Search by title
+  and use the arrow keys and Enter, or click a row. The picker shows root sessions in this folder
+  by most recent update, with times in local time. The check mark identifies the current session.
+  **New session** opens another blank chat. Choosing a conversation opens its own tab or focuses
+  its existing tab, even when the picker was opened in a blank chat. If a session moved,
+  choosing it in the new project reconnects its existing tab there, keeping the draft and
+  reconciling unsent messages without sending them. Unfinished answers and rejection reasons
+  follow the tab in memory and reappear when matching requests load. This also works if the first create reply
+  was lost and the server verifies the planned session ID. If a send or Take Back is still
+  being saved, wait for the save to finish and select the session again.
+- The terminal tab menu and palette offer **Open in Switch's chat** or **Browse sessions in
+  Switch's chat…**. Both open a blank chat with the project picker. OpenCode can change sessions
+  inside the terminal, and `/api/session/active` only reports work in progress. When the launch
+  session is still listed, **Started with** marks the suggested row. Confirm it or pick another.
+  A selection made while loading takes priority over the suggestion. Reopening saved terminals
+  as chats gives each tab its own picker. Until a choice is confirmed, a blank picker tab saves
+  as its original terminal row, including its launch hint and split layout.
+- Switch checks the selected session's directory and project again before opening it and on
+  attachment. If verification fails, the picker refreshes. Switching tabs cancels any pending
+  choice. Terminal pickers keep their search and selection when you return. Other pickers
+  close when you switch tabs. Repeated Enter presses cannot activate rows. A toolbar
+  command preserves drafts, including leading spaces and unrelated slash tokens.
+- The manual reopen banner offers both modes, with the configured mode highlighted. The choice
+  applies to the eligible OpenCode tabs in that batch. A saved draft, unconfirmed session or
+  unsent message always returns to native chat. Automatic restore keeps the saved mode and defers
+  saved terminal IDs for a click. For a terminal without an ID, Switch looks up the newest
+  root session in the folder. If automatic restore finds one, press Enter or choose
+  **Reopen session in OpenCode** from the tab menu to confirm the launch. Switch rechecks the
+  session ID, directory and known project after confirmation. After five seconds it repeats
+  verification, including the folder search if the previous list was empty. **Started with**
+  appears only after a terminal launches with a session ID. Switch skips duplicates with a
+  notice and starts fresh only for an empty list. The terminal tab opens
+  immediately in its saved position and shows **Finding the session…**. Claude tabs and keyboard
+  shortcuts work while the lookup runs. Switch saves the original row in place until the terminal
+  starts. If verification fails, press Enter in the tab or choose **Retry session lookup** in
+  its tab menu. Under **Never**, an update recovery offer survives until the terminal starts,
+  the chat picker is confirmed or the tab is closed.
+  Each lookup has five seconds across all pages and checks. Duplicate detection uses native
+  chat IDs and terminals launched in that batch. Earlier terminal launch hints cannot block a
+  chat from reopening. Saved split shells reopen in their own tabs
+  when the main pane becomes a chat or reuses another tab.
+- The Sessions list and the session rows in the command palette come from Claude’s transcripts.
+  OpenCode history is fetched on demand and stays out of that index.
 
 ## Decisions
 

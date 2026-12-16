@@ -109,7 +109,9 @@ impl Harness {
         let pending = std::mem::take(&mut self.pending);
         for (ticket, req) in pending {
             let res = match req {
-                Request::Session { .. } => Ok(json!({"data": {"id": session, "projectID": "hash_001"}})),
+                Request::Session { .. } => {
+                    Ok(json!({"data": {"location":{"directory":"/work"}, "id": session, "projectID": "hash_001"}}))
+                }
                 Request::Messages { .. } => Ok(json!({"data": []})),
                 Request::Inbox { .. } => Ok(json!({"data": []})),
                 Request::Active => Ok(json!({"data": {}})),
@@ -227,7 +229,8 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
     let mut h = Harness::new(attach_session(session));
 
     // Track most recent HTTP responses for snapshot replies on reconnect.
-    let mut last_session_res: Value = json!({"data": {"id": session, "projectID": "hash_001"}});
+    let mut last_session_res: Value =
+        json!({"data": {"location":{"directory":"/work"}, "id": session, "projectID": "hash_001"}});
     let mut last_messages_res: Value = json!({"data": []});
     let mut last_inbox_res: Value = json!({"data": []});
     let mut last_active_res: Value = json!({"data": {}});
@@ -252,7 +255,13 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
         let pending = std::mem::take(&mut h.pending);
         for (ticket, req) in pending {
             let res = match req {
-                Request::Session { .. } => Ok(session_res.clone()),
+                Request::Session { .. } => {
+                    let mut res = session_res.clone();
+                    if res["data"]["location"]["directory"] == "<WORKSPACE>" {
+                        res["data"]["location"]["directory"] = json!("/work");
+                    }
+                    Ok(res)
+                }
                 Request::Messages { .. } => Ok(messages_res.clone()),
                 Request::Inbox { .. } => Ok(inbox_res.clone()),
                 Request::Active => Ok(active_res.clone()),
@@ -382,7 +391,9 @@ fn snapshot_only_items(version: &str, session: &str, messages_snapshot: &Value) 
     let pending = std::mem::take(&mut h.pending);
     for (ticket, req) in pending {
         let res = match req {
-            Request::Session { .. } => Ok(json!({"data": {"id": session, "projectID": "hash_001"}})),
+            Request::Session { .. } => {
+                Ok(json!({"data": {"location":{"directory":"/work"}, "id": session, "projectID": "hash_001"}}))
+            }
             Request::Messages { .. } => Ok(messages_snapshot.clone()),
             Request::Inbox { .. } => Ok(json!({"data": []})),
             Request::Active => Ok(json!({"data": {}})),
@@ -610,7 +621,9 @@ fn property_cut_stream_at_every_position_and_reconnect_reaches_same_conversation
             let pending = std::mem::take(&mut h.pending);
             for (ticket, req) in pending {
                 let res = match req {
-                    Request::Session { .. } => Ok(json!({"data": {"id": "ses_001", "projectID": "hash_001"}})),
+                    Request::Session { .. } => Ok(
+                        json!({"data": {"location":{"directory":"/work"}, "id": "ses_001", "projectID": "hash_001"}}),
+                    ),
                     Request::Messages { .. } => Ok(final_snap.clone()),
                     Request::Inbox { .. } => Ok(json!({"data": []})),
                     Request::Active => Ok(json!({"data": {}})),
@@ -1133,7 +1146,7 @@ fn running_ignores_stale_time_busy_and_detects_broken_turn() {
     for (ticket, req) in pending {
         let res = match req {
             Request::Session { .. } => Ok(json!({
-                "data": {"id": "ses_001", "projectID": "hash_001", "time": {"created": 1000, "busy": 1500}}
+                "data": {"location":{"directory":"/work"}, "id": "ses_001", "projectID": "hash_001", "time": {"created": 1000, "busy": 1500}}
             })),
             Request::Messages { .. } => Ok(json!({
                 "data": [
@@ -1166,7 +1179,9 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
     let pending = std::mem::take(&mut h.pending);
     for (ticket, req) in pending {
         let res = match req {
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_001"}})),
+            Request::Session { .. } => {
+                Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_001", "projectID":"hash_001"}}))
+            }
             Request::Messages { .. } => Ok(json!({"data": []})),
             Request::Inbox { .. } => Ok(json!({"data": []})),
             Request::Active => Ok(json!({"data": {}})),
@@ -1498,7 +1513,9 @@ fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
                 "data": [{"id": "m2", "type": "user", "text": "Second", "time": {"created": 2000}}],
                 "cursor": {"next": "cur_page_2"}
             })),
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_001"}})),
+            Request::Session { .. } => {
+                Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_001", "projectID":"hash_001"}}))
+            }
             Request::Active => Ok(json!({"data": {}})),
             _ => Ok(json!({"data": []})),
         };
@@ -1647,7 +1664,9 @@ fn all_tool_types_map_names_and_multi_hunk_diff_and_only_changed_items_emitted()
     for (ticket, req) in pending {
         let res = match req {
             Request::Messages { .. } => Ok(snap.clone()),
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_001"}})),
+            Request::Session { .. } => {
+                Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_001", "projectID":"hash_001"}}))
+            }
             Request::Active => Ok(json!({"data": {}})),
             _ => Ok(json!({"data": []})),
         };
@@ -2090,7 +2109,7 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
     let (probe_t, _) = h2
         .take_call(|r| matches!(r, Request::Session { session } if session == &planned))
         .expect("probes planned_session");
-    h2.reply(probe_t, Ok(json!({"data": {"id": planned, "projectID": "proj_1"}})));
+    h2.reply(probe_t, Ok(json!({"data": {"id": planned, "projectID": "proj_1", "location":{"directory":"/work"}}})));
     assert_eq!(h2.status.session.as_deref(), Some(planned.as_str()));
 
     // Sync finds `msg_first` already delivered -> wish dropped, 0 Prompts, 0 CreateSessions!
@@ -2150,7 +2169,7 @@ fn finding_3_adopt_reconciles_under_saved_ids_without_autosend_or_duplicates() {
     let pending = std::mem::take(&mut h.pending);
     for (ticket, req) in pending {
         let res = match req {
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_adopt"}})),
+            Request::Session { .. } => Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_adopt"}})),
             Request::Messages { .. } => {
                 Ok(json!({"data": [{"id": "msg_already_in_conv", "type": "user", "text": "old"}]}))
             }
@@ -2207,7 +2226,7 @@ fn finding_4_delayed_history_refresh_never_erases_live_delivered_prompt() {
     let pending = std::mem::take(&mut h.pending);
     for (ticket, req) in pending {
         let res = match req {
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_hist"}})),
+            Request::Session { .. } => Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_hist"}})),
             Request::Messages { .. } => Ok(json!({"data": [{"id": "m1", "type": "user", "text": "first"}]})),
             Request::Inbox { .. } => Ok(json!({"data": [{"id": "m2", "type": "user", "payload": {"text": "second"}}]})),
             Request::Active => Ok(json!({"data": {}})),
@@ -2394,7 +2413,8 @@ fn finding_6_ask_key_matches_session_id_revision_and_locks_after_lost_reply() {
 
     // Reconnect bumps revision so pre-reconnect key is rejected.
     h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
-    let child_key_reconn = h.status.asks[0].key().clone();
+    assert!(h.status.asks.is_empty(), "wait for the reconnected session to verify its location");
+    let child_key_reconn = h.chat.asks.snapshot()[0].key().clone();
     assert!(child_key_reconn.revision > child_key_v3.revision, "reconnect must bump ask revision");
 }
 
@@ -2524,7 +2544,7 @@ fn finding_13_disconnect_clears_connected_timers_and_never_reschedules_expired_w
     let pending = std::mem::take(&mut h.pending);
     for (ticket, req) in pending {
         let res = match req {
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_tmr"}})),
+            Request::Session { .. } => Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_tmr"}})),
             Request::Active => Ok(json!({"data": {}})),
             Request::Permissions { .. } => Ok(json!({
                 "data": [{"id": "per_1", "sessionID": "ses_tmr", "action": "shell", "resources": ["ls"], "save": []}]
@@ -2628,7 +2648,7 @@ fn adopt_emits_explicit_operation_acknowledgement_even_when_already_delivered() 
     let pending = std::mem::take(&mut h.pending);
     for (ticket, req) in pending {
         let res = match req {
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_ack"}})),
+            Request::Session { .. } => Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_ack"}})),
             Request::Messages { .. } => {
                 Ok(json!({"data": [{"id": "msg_done", "type": "user", "text": "already delivered"}]}))
             }
@@ -2665,7 +2685,7 @@ fn finding_5_restored_cancelling_intent_cancels_inbox_or_puts_back_on_absence() 
     let pending = std::mem::take(&mut h1.pending);
     for (ticket, req) in pending {
         let res = match req {
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_c1"}})),
+            Request::Session { .. } => Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_c1"}})),
             Request::Inbox { .. } => {
                 Ok(json!({"data": [{"id": "msg_in_inbox", "type": "user", "payload": {"text": "take me back"}}]}))
             }
@@ -2715,7 +2735,7 @@ fn finding_5_restored_cancelling_intent_cancels_inbox_or_puts_back_on_absence() 
     let pending = std::mem::take(&mut h3.pending);
     for (ticket, req) in pending {
         let res = match req {
-            Request::Session { .. } => Ok(json!({"data": {"id": "ses_c3"}})),
+            Request::Session { .. } => Ok(json!({"data": {"location":{"directory":"/work"}, "id": "ses_c3"}})),
             Request::Messages { .. } => {
                 Ok(json!({"data": [{"id": "msg_delivered", "type": "user", "text": "too late"}]}))
             }
@@ -3000,4 +3020,29 @@ fn a_buffered_enqueue_invalidates_an_older_message_absence_check() {
     h.reply_all_sync_empty(session);
     assert_eq!(h.cancel_count(), 1);
     assert!(h.put_backs.is_empty());
+}
+
+#[test]
+fn rejected_attachment_hides_and_blocks_child_permissions_and_forms() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (child, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    h.reply(child, Ok(json!({"data":[{"id":"ses_child","parentID":"ses_001","title":"Worker"}]})));
+    let (meta, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
+    h.reply(meta, Ok(json!({"data":{"id":"ses_001","location":{"directory":"/moved"}}})));
+    assert!(h.status.wrong_location);
+    let (p, _) = h.take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child")).unwrap();
+    let (f, _) = h.take_call(|r| matches!(r, Request::Forms { session } if session == "ses_child")).unwrap();
+    h.reply(p, Ok(json!({"data":[{"id":"per_child","sessionID":"ses_child","action":"shell","resources":["echo"],"save":[]}]})));
+    h.reply(f, Ok(json!({"data":[{"id":"frm_child","sessionID":"ses_child","title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}]})));
+    assert!(h.status.asks.is_empty());
+    let asks = h.chat.asks.snapshot();
+    let key = |id: &str| asks.iter().find(|a| a.id() == id).unwrap().key().clone();
+    h.feed(Input::Command(Command::Permission { key: key("per_child"), decision: Decision::Once, message: None }));
+    h.feed(Input::Command(Command::FormReply { key: key("frm_child"), answer: Default::default() }));
+    h.feed(Input::Command(Command::FormCancel { key: key("frm_child") }));
+    assert!(!h.all_calls.iter().any(|r| matches!(
+        r,
+        Request::PermissionReply { .. } | Request::FormReply { .. } | Request::FormCancel { .. }
+    )));
 }

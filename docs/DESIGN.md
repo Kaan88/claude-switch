@@ -673,14 +673,16 @@ right-click edit menu. Losing focus cancels held controls, including a split ter
 selection or divider and the Sessions details reader's scrollbar, without clicking anything.
 An answer field that disappears when its question card changes also gives up the drag.
 
-**OpenCode tabs.** The palette's **New OpenCode tab…** opens the New session picker with the folder
-only (no account or app) and starts the owner's normal OpenCode there: `opencode_cli::find_program`
+**OpenCode tabs.** **New OpenCode tab…** in the top bar’s **⋯** menu and the palette opens the
+folder picker without a Claude account or app. The OpenCode setting selects a native chat or a
+terminal. See [OpenCode chat](OPENCODE-CHAT.md) for session search, tab identity and reopening.
+The terminal starts the owner's normal OpenCode with `opencode_cli::find_program`
 (native `opencode.exe`), the plain shell's sanitized environment (Claude Code's config and session
 variables removed, `PWD` removed because OpenCode prefers it to the process folder) and no OpenCode
 overrides, so the owner's own config, plugins and Magic Context apply, unlike the handover and
 search jobs. The installed CLI (v2.4.1, `opencode --help`) is `opencode [flags] [<directory>]` with
-`--prompt <text>` and `--continue`; options go before the folder. The tab is labelled “OpenCode ·
-<folder>” and shows a terminal glyph instead of an account colour. It has no session id, account,
+`--prompt <text>` and `--session <id>`. Options go before the folder. The tab is labelled “OpenCode ·
+<folder>” and shows a terminal glyph instead of an account colour. It has no Claude session id, account,
 launch folder in the Claude sense or pane, so it is never a list row, gets no Chat or Session view,
 live-record matching, send gate, usage, handover or auto-handover, exactly as a shell tab; its folder is
 kept in its own field. The handover preview's **In OpenCode** keeps the edited handover as Open does
@@ -691,10 +693,11 @@ handover file; OpenCode may ask permission to read it, since it is outside the p
 session is left as it is and nothing is recorded in `marks.json`. Whether `--prompt` submits at once or
 waits for Enter was not checked (that would need a model request). Saved tabs keep a running OpenCode
 tab as `{"kind":"opencode","folder","active"}` beside the Claude rows in `terminal-tabs.json`
-(older builds skip such rows). Restoring reopens the first such tab of a folder with `--continue`,
-OpenCode's last session there (possibly a later one started elsewhere, or an older one when that tab
-was never used), and further tabs of the same folder fresh, so two tabs never show one session; a
-first prompt is never repeated. OpenCode's own session id is not kept: `--session <id>` with a new id
+(older builds skip such rows). Restore resolves the latest root session for a folder-only terminal
+through the registered server on a worker thread. It verifies the directory of each resolved or
+explicit ID before launching with `--session` and skips duplicate IDs with a notice. Saved chats with
+drafts or unsent text take priority. An empty list starts a fresh terminal. An unavailable server
+leaves the row for retry. Restore never repeats the first prompt. `--session <id>` with a new id
 does not create the session at startup (checked with `--standalone` in a scratch folder), and
 whether a later first message keeps that id could only be seen with a model request, so it is not
 relied on.

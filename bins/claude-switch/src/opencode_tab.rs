@@ -3,7 +3,7 @@
 //! "OpenCode tabs".
 //!
 //! The installed CLI (checked with `opencode --help`, v2.4.1) takes `opencode [flags] [<directory>]`
-//! with `--prompt <text>` for a first prompt and `--continue` for the folder's last session.
+//! with `--prompt <text>` for a first prompt and `--session <id>` to resume a verified session.
 
 use std::path::{Path, PathBuf};
 
@@ -20,8 +20,6 @@ pub const GLYPH: &str =
 pub enum Start {
     /// A new session.
     Fresh,
-    /// Reopened at startup: the folder's last OpenCode session, and never a prompt again.
-    Continue,
     /// A handover: this text is the first prompt.
     Prompt(String),
     /// An exact session opened beside a native OpenCode chat tab (`--session <id>`).
@@ -42,7 +40,6 @@ pub fn launch(program: &Path, folder: &Path, start: &Start) -> Launch {
     l.env_remove.push("PWD".into());
     match start {
         Start::Fresh => {}
-        Start::Continue => l.args.push("--continue".into()),
         Start::Prompt(text) => l.args.extend(["--prompt".into(), text.clone()]),
         Start::Session(id) => l.args.extend(["--session".into(), id.clone()]),
     }
@@ -77,28 +74,39 @@ impl AppState {
         self.dialog = Some(crate::dialogs::new_opencode_dialog(self));
     }
 
+    /// Prepare the same terminal for an ordinary open or a tab reserved by restore.
+    pub(crate) fn opencode_term(&self, folder: &Path, start: &Start) -> Result<crate::term::Term, String> {
+        if self.source.is_demo() {
+            let mut term = crate::term::Term::empty(self.grid);
+            let what: std::borrow::Cow<'_, str> = match start {
+                Start::Fresh => "new session".into(),
+                Start::Prompt(_) => "--prompt with the handover".into(),
+                Start::Session(id) => format!("--session {id}").into(),
+            };
+            term.feed(format!("Demo OpenCode tab ({what}); no program started\r\n").as_bytes());
+            return Ok(term);
+        }
+        let l = launch(&program()?, folder, start);
+        let spawn = || {
+            let (l, ..) = self.tab_launch(&l, None, None, false)?;
+            crate::term::Term::spawn_launch(&l, self.grid, self.term_wake())
+        };
+        spawn().map_err(|e| format!("Could not start OpenCode: {e}"))
+    }
+
     /// Opens an OpenCode tab in `folder` and shows it. The demo opens a placeholder tab.
     pub fn open_opencode_tab(&mut self, folder: &Path, start: Start) -> Result<u64, String> {
         if !self.source.is_demo() && !folder.is_dir() {
             return Err(format!("{} is not an available folder.", folder.display()));
         }
-        let id = if self.source.is_demo() {
-            let mut term = crate::term::Term::empty(self.grid);
-            let what: std::borrow::Cow<'_, str> = match &start {
-                Start::Fresh => "new session".into(),
-                Start::Continue => "--continue".into(),
-                Start::Prompt(_) => "--prompt with the handover".into(),
-                Start::Session(id) => format!("--session {id}").into(),
-            };
-            term.feed(format!("Demo OpenCode tab ({what}); no program started\r\n").as_bytes());
-            let color = self.pal().muted;
-            self.tabs.open(crate::tabs::NewTab { label: label(folder), color, session: None, account: None }, term)
-        } else {
-            let l = launch(&program()?, folder, &start);
-            self.open_tab(&l, None, None).map_err(|e| format!("Could not start OpenCode: {e}"))?
-        };
+        let term = self.opencode_term(folder, &start)?;
+        let id = self.open_started(label(folder), self.pal().muted, term, true);
         if let Some(tab) = self.tabs.get_mut(id) {
+            tab.folder = Some(folder.to_owned());
             tab.opencode = Some(folder.to_owned());
+            if let Start::Session(session) = start {
+                tab.opencode_companion = Some(session);
+            }
         }
         Ok(id)
     }

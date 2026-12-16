@@ -202,6 +202,94 @@ fn make_chat_tab(
 }
 
 #[test]
+fn main_menu_opens_the_folder_picker_in_both_modes() {
+    for chat in [false, true] {
+        let mut st = demo();
+        st.config.opencode_chat = chat;
+        st.main_menu(Rect::default());
+        let (MenuKind::Main, menu) = st.menu.take().unwrap() else { panic!("main menu") };
+        let item = menu.items.iter().find(|item| item.label == "New OpenCode tab…").unwrap();
+        let folder = st.sessions[0].cwd.clone();
+        let now = Instant::now();
+        st.command(now, item.id, None);
+        dialogs::text_input(&mut st, &folder.to_string_lossy());
+        dialogs::click(&mut st, now, dialogs::OK, 0.0);
+        let tab = st.tabs.shown().unwrap();
+        assert_eq!(tab.opencode.as_ref(), Some(&folder));
+        assert_eq!(tab.is_opencode_chat(), chat);
+    }
+}
+
+#[test]
+fn terminal_menu_palette_and_picker_focus_exact_chats_and_leave_their_state_alone() {
+    use crate::opencode_tab::Start;
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let now = Instant::now();
+    let unsent = vec![Unsent::new("msg_wait", "only in source")];
+    let source = st
+        .open_opencode_chat_tab(
+            Attach {
+                folder: folder.clone(),
+                session: Some("ses_a".into()),
+                unsent: unsent.clone(),
+                ..Default::default()
+            },
+            Some("draft".into()),
+        )
+        .unwrap();
+    let terminal = st.open_opencode_tab(&folder, Start::Session("ses_A".into())).unwrap();
+    st.tab_menu(terminal, Rect::default());
+    let (_, menu) = st.menu.take().unwrap();
+    let item = menu.items.iter().find(|item| item.label == "Open in Switch's chat").unwrap();
+    st.tab_menu_chosen(now, terminal, item.id);
+    let opened = st.tabs.active.unwrap();
+    assert_ne!(opened, source);
+    assert!(st.tabs.shown().unwrap().opencode_chat_session().is_none(), "launch id needs confirmation");
+    st.show_tab(terminal);
+    st.open_palette();
+    let palette = st.palette.take().unwrap();
+    assert_eq!(palette.label_of(crate::actions::OPEN_OPENCODE_CHAT), Some("Open in Switch's chat"));
+    st.command(now, crate::actions::OPEN_OPENCODE_CHAT, None);
+    assert_ne!(st.tabs.active, Some(opened));
+    assert!(st.tabs.shown().unwrap().opencode_chat_session().is_none());
+    st.apply_opencode_actions(
+        opened,
+        now,
+        vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+            id: "ses_a".into(),
+            project: None,
+        }))],
+    );
+    assert_eq!(st.tabs.active, Some(source));
+    assert_eq!(st.tabs.list.len(), 4);
+    st.apply_opencode_actions(source, now, vec![HostAction::OpenSession(None)]);
+    let fresh = st.tabs.shown().unwrap().opencode_chat.as_ref().unwrap().attach();
+    assert!(fresh.session.is_none() && fresh.unsent.is_empty());
+    assert_eq!(fresh.folder, folder);
+    let planned = fresh.planned_session.unwrap();
+    let blank = st.tabs.active;
+    st.apply_opencode_actions(
+        source,
+        now,
+        vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget { id: planned, project: None }))],
+    );
+    assert_eq!(st.tabs.active, blank);
+    assert_eq!(st.tabs.list.len(), 5);
+    let original = st.tabs.get(source).unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(original.draft().as_deref(), Some("draft"));
+    assert_eq!(original.attach().unsent, unsent);
+
+    let unknown = st.open_opencode_tab(&folder, Start::Fresh).unwrap();
+    st.tab_menu(unknown, Rect::default());
+    let (_, menu) = st.menu.take().unwrap();
+    let browse = menu.items.iter().find(|item| item.label == "Browse sessions in Switch's chat…").unwrap();
+    st.tab_menu_chosen(now, unknown, browse.id);
+    let tab = st.tabs.shown().unwrap();
+    assert!(tab.is_opencode_chat() && tab.opencode_chat_session().is_none());
+}
+
+#[test]
 fn new_opencode_tab_follows_setting_and_handover_stays_in_terminal() {
     let mut st = demo();
     let folder = st.sessions[0].cwd.clone();
@@ -668,3 +756,48 @@ fn host_commit_routing_does_not_carry_state_across_opencode_tab_switches() {
 
 #[path = "integration_tests.rs"]
 mod integration_tests;
+
+#[test]
+fn verified_picker_moves_the_existing_session_tab_with_its_draft_and_unsent() {
+    verify_move(false);
+}
+
+#[test]
+fn verified_picker_moves_planned_session_after_lost_create_reply() {
+    verify_move(true);
+}
+
+fn verify_move(planned: bool) {
+    use crate::opencode_chat::types::SessionTarget;
+    let mut st = demo();
+    let old = std::env::temp_dir().join("old");
+    let new = std::env::temp_dir().join("new");
+    let unsent = vec![Unsent::new("msg_pending", "unconfirmed")];
+    let stale = st
+        .open_opencode_chat_tab(
+            Attach {
+                folder: old,
+                session: (!planned).then(|| "ses_moved".into()),
+                planned_session: planned.then(|| "ses_moved".into()),
+                project: Some("before".into()),
+                unsent: unsent.clone(),
+            },
+            Some("draft with spaces  ".into()),
+        )
+        .unwrap();
+    let source = st.open_opencode_chat_tab(Attach { folder: new.clone(), ..Default::default() }, None).unwrap();
+    let target = SessionTarget { id: "ses_moved".into(), project: Some("after".into()) };
+    st.apply_opencode_actions(source, Instant::now(), vec![HostAction::OpenSession(Some(target))]);
+    assert_eq!(st.tabs.active, Some(stale));
+    assert_eq!(st.tabs.list.len(), 2);
+    let pane = st.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(pane.draft().as_deref(), Some("draft with spaces  "));
+    let attach = pane.attach();
+    assert_eq!(attach.folder, new);
+    assert_eq!(attach.session.as_deref(), Some("ses_moved"));
+    assert!(attach.planned_session.is_none());
+    assert_eq!(attach.project.as_deref(), Some("after"));
+    assert_eq!(attach.unsent, unsent);
+    assert!(st.tabs.get(source).unwrap().opencode_chat_session().is_none());
+    assert!(!st.toasts.is_empty());
+}

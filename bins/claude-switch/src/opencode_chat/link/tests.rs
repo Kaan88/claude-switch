@@ -142,6 +142,12 @@ fn all_request_encodings_match_recorded_contract_including_windows_paths() {
     let win_dir = PathBuf::from(r"C:\work\my repo & tests");
     let expected_dir_q = "location%5Bdirectory%5D=C%3A%5Cwork%5Cmy%20repo%20%26%20tests";
 
+    let sessions = encode_request(&Request::Sessions { folder: win_dir.clone(), cursor: None }).unwrap();
+    assert_eq!(sessions.method, HttpMethod::Get);
+    assert_eq!(sessions.path_and_query, format!("/api/session?{expected_dir_q}&limit=100"));
+    let next = encode_request(&Request::Sessions { folder: win_dir.clone(), cursor: Some("cur+1/2=".into()) }).unwrap();
+    assert_eq!(next.path_and_query, "/api/session?cursor=cur%2B1%2F2%3D&limit=100");
+
     let agents = encode_request(&Request::Agents { folder: win_dir.clone() }).unwrap();
     assert_eq!(agents.method, HttpMethod::Get);
     assert_eq!(agents.path_and_query, format!("/api/agent?{expected_dir_q}"));
@@ -803,4 +809,41 @@ fn http_error_body_echoing_password_or_authorization_never_leaks_into_request_er
         err3,
         RequestError::Refused { status: 409, tag: "ConflictError".into(), message: "already exists".into() }
     );
+}
+
+#[test]
+fn session_moved_after_attach_blocks_the_last_prompt_preflight() {
+    let dir = Scratch::created("oc-folder-preflight");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("private", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data":{"id":"ses_1","projectID":"proj","location":{"directory":"C:/moved"}}}),
+    });
+    let config = fast_config(reg_path);
+    let client = config.client(config.read_registration().unwrap());
+    let prompt = Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "draft".into() };
+    let result = client.call_in_location(&prompt, &CancelHandle::new(), Some((Path::new("C:/original"), Some("proj"))));
+    assert!(matches!(result, Err(RequestError::Refused { status: 409, .. })));
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn undo_with_files_rechecks_project_before_writing() {
+    let dir = Scratch::created("oc-undo-preflight");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("private", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data":{"id":"ses_1","projectID":"other","location":{"directory":"C:/repo"}}}),
+    });
+    let config = fast_config(reg_path);
+    let client = config.client(config.read_registration().unwrap());
+    let undo = Request::RevertStage { session: "ses_1".into(), message_id: "msg_1".into(), files: true };
+    let result = client.call_in_location(&undo, &CancelHandle::new(), Some((Path::new("C:/repo"), Some("proj"))));
+    assert!(matches!(result, Err(RequestError::Refused { status: 409, .. })));
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(server.requests()[0].method, "GET");
 }

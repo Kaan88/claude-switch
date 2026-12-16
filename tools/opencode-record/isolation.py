@@ -93,10 +93,14 @@ class IsolatedRoot:
     password: str
 
     @classmethod
-    def create(cls, stub_base_url: str) -> "IsolatedRoot":
-        root = Path(tempfile.mkdtemp(prefix="opencode-record-")).resolve()
+    def create(cls, stub_base_url: str, *, live: bool = False) -> "IsolatedRoot":
+        # OpenCode adds two 40-character hashes under its snapshot directory.
+        # Git for Windows rejects a long GIT_DIR even with core.longpaths enabled.
+        # Keep live roots short while preserving the recorder's sanitization prefix.
+        short = live and os.name == "nt"
+        root = Path(tempfile.mkdtemp(prefix="oc-" if short else "opencode-record-")).resolve()
         xdg_state = root / "xdg_state"
-        xdg_data = root / "xdg_data"
+        xdg_data = root / ("d" if short else "xdg_data")
         xdg_config = root / "xdg_config"
         xdg_cache = root / "xdg_cache"
         config_dir = root / "config"

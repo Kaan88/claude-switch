@@ -3040,6 +3040,15 @@ fn opencode_send_waits_for_in_flight_write_and_checkpoint_moves_draft_to_unsent_
 
 #[test]
 fn opencode_take_back_on_queued_persists_cancelling_intent_before_dispatch() {
+    queued_take_back(false);
+}
+
+#[test]
+fn opencode_unsaved_take_back_blocks_relocation() {
+    queued_take_back(true);
+}
+
+fn queued_take_back(try_move: bool) {
     use crate::opencode_chat::types::{Attach, Command, LinkState, Outgoing, Port, SendState, Status, Unsent, Update};
     use crate::view::opencode::OpenCodePane;
     use mdshared_text::Bitmap;
@@ -3090,7 +3099,13 @@ fn opencode_take_back_on_queued_persists_cancelling_intent_before_dispatch() {
     let tab_id = app
         .open_opencode_chat_tab(Attach { folder, session: Some("ses_q1".into()), ..Attach::default() }, None)
         .unwrap();
-    app.opencode_pane_factory = None;
+    let source = try_move.then(|| {
+        let folder = file.parent().unwrap().join("new");
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = app.open_opencode_chat_tab(Attach { folder, ..Default::default() }, None).unwrap();
+        app.show_tab(tab_id);
+        source
+    });
 
     // Baseline save before Take Back: plain Queued message is NOT in unsent yet.
     let now = Instant::now();
@@ -3150,6 +3165,17 @@ fn opencode_take_back_on_queued_persists_cancelling_intent_before_dispatch() {
         let out = pane.pointer_release(now, bx, by, Button::Left, Mods::default());
         assert!(out.checkpoint_send, "Take Back on Queued must require checkpoint before DELETE");
         app.finish_opencode_input(tab_id, now, out);
+    }
+
+    if let Some(source) = source {
+        use crate::opencode_chat::types::SessionTarget;
+        use crate::opencode_chat_tab::HostAction;
+        app.show_tab(source);
+        let target = SessionTarget { id: "ses_q1".into(), project: None };
+        app.apply_opencode_actions(source, now, vec![HostAction::OpenSession(Some(target))]);
+        assert!(app.info.as_ref().unwrap().message().contains("saving a message"));
+        assert_eq!(app.tabs.get(tab_id).unwrap().opencode.as_deref(), file.parent());
+        assert_eq!(app.tabs.active, Some(source));
     }
 
     // 1. Command::TakeBack (which fires DELETE) MUST NOT be dispatched before disk write completes!

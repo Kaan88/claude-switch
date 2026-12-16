@@ -185,6 +185,9 @@ pub enum Target {
     ChatMode(bool),
     Chat(crate::view::chat::Control),
     RestoreTabs,
+    RestoreOpenCode {
+        chat: bool,
+    },
     DismissTabs,
     /// Accept or dismiss the cold-cache handover offer bar shown in an idle tab.
     IdleHandoverAccept,

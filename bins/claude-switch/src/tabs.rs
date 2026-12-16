@@ -99,6 +99,11 @@ pub struct Tab {
     /// Companion terminal tab opened via "Open in terminal" from an OpenCode chat tab for this
     /// session id; excluded from folder-based restore while its chat tab exists.
     pub opencode_companion: Option<String>,
+    /// A terminal's launch id is evidence for duplicate detection only within its restore batch.
+    pub(crate) opencode_batch: Option<u64>,
+    pub(crate) opencode_lookup: Option<crate::resume_tabs::TerminalLookup>,
+    /// Save the original row while verifying a terminal or waiting for a chat picker choice.
+    pub(crate) pending_opencode: Option<Box<crate::resume_tabs::PendingTerminal>>,
     /// A Codex CLI tab (`codex_open`). Its folder is in [`Self::folder`]; not a Claude session.
     pub codex: bool,
     /// The folder the tab's program was started in, whatever it is (new panes start there).
@@ -128,6 +133,17 @@ pub struct Tab {
 impl Tab {
     pub fn is_opencode_chat(&self) -> bool {
         self.opencode_chat.is_some()
+    }
+
+    /// Only a terminal started with --session has an exact identity.
+    pub fn opencode_chat_action(&self) -> Option<&'static str> {
+        self.opencode.as_ref().filter(|_| !self.is_opencode_chat()).map(|_| {
+            if self.opencode_companion.is_some() {
+                crate::actions::OPEN_CHAT_LABEL
+            } else {
+                "Browse sessions in Switch's chat…"
+            }
+        })
     }
 
     /// The OpenCode session id attached to this chat tab, if known and valid.
@@ -402,6 +418,9 @@ impl Tabs {
             opencode: None,
             opencode_chat: None,
             opencode_companion: None,
+            pending_opencode: None,
+            opencode_lookup: None,
+            opencode_batch: None,
             codex: false,
             attention: Default::default(),
             folder: None,

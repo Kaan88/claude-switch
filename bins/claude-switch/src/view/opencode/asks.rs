@@ -407,6 +407,24 @@ pub struct Asks {
 }
 
 impl Asks {
+    /// Carry only editable answers. Cards, authorization and pointer state must
+    /// come from the newly verified session.
+    pub(crate) fn inherit_drafts(&mut self, old: &mut Self) {
+        old.cancel_all_fields();
+        old.clear_all_preedits();
+        self.drafts.extend(old.drafts.drain());
+        self.reject_fields.extend(old.reject_fields.drain());
+        // The replacement port may already have produced its first snapshot.
+        self.set(&self.asks.clone());
+    }
+
+    pub(super) fn suspend(&mut self) {
+        if !self.asks.is_empty() {
+            let mut old = std::mem::take(self);
+            self.inherit_drafts(&mut old);
+        }
+    }
+
     /// Updates the queue of pending asks (oldest first). Preserves typed text and ticks
     /// for requests that remain in the list; cancels held presses and re-arms whenever the
     /// front request's full [`AskKey`] (session, id, or revision) changes.
@@ -416,17 +434,21 @@ impl Asks {
         let prev_front_dkey = self.asks.first().map(draft_key);
         let next_front_dkey = asks.first().map(draft_key);
 
+        // Drop departed cards, but keep inherited drafts until their matching
+        // cards arrive. Subagent requests may load after the root snapshot.
+        for old in &self.asks {
+            let dk = draft_key(old);
+            match old {
+                Ask::Form(_) if !asks.iter().any(|a| matches!(a, Ask::Form(f) if f.key.session == dk.0 && f.key.id == dk.1 && f.fields.is_some())) => {
+                    self.drafts.remove(&dk);
+                }
+                Ask::Permission(_) if !asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.session == dk.0 && p.key.id == dk.1)) => {
+                    self.reject_fields.remove(&dk);
+                }
+                _ => {}
+            }
+        }
         self.asks = asks.to_vec();
-
-        // Keep drafts and reject-reason fields keyed by (session, id) so root and subagent asks never collide.
-        self.drafts.retain(|dk, _| {
-            self.asks
-                .iter()
-                .any(|a| matches!(a, Ask::Form(f) if f.key.session == dk.0 && f.key.id == dk.1 && f.fields.is_some()))
-        });
-        self.reject_fields.retain(|dk, _| {
-            self.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.session == dk.0 && p.key.id == dk.1))
-        });
         for ask in &self.asks {
             match ask {
                 Ask::Form(FormAsk { key, title, description, fields: Some(fields), .. }) => {

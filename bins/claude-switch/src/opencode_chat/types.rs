@@ -294,6 +294,34 @@ impl Ask {
     }
 }
 
+/// One root session in the current project, with the server's millisecond timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub project: Option<String>,
+    pub id: String,
+    pub title: String,
+    pub updated: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTarget {
+    pub id: String,
+    pub project: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCheck {
+    pub request: u64,
+    pub target: Result<SessionTarget, &'static str>,
+}
+
+/// Only the latest picker request is kept. Status updates during streaming share its rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionList {
+    pub request: u64,
+    pub rows: Result<std::sync::Arc<[SessionSummary]>, &'static str>,
+}
+
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
@@ -307,6 +335,9 @@ pub struct Status {
     pub agents: Vec<AgentInfo>,
     pub models: Vec<ModelInfo>,
     pub commands: Vec<CommandInfo>,
+    pub sessions: Option<SessionList>,
+    pub session_check: Option<SessionCheck>,
+    pub wrong_location: bool,
     pub compaction: CompactionState,
     pub revert: Option<RevertInfo>,
     pub revert_busy: Option<RevertBusy>,
@@ -346,6 +377,13 @@ pub enum Update {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    CheckSession {
+        request: u64,
+        session: String,
+    },
+    ListSessions {
+        request: u64,
+    },
     /// Sends a user message under the window-generated `id`. A `Send` with an `id` already known
     /// does nothing.
     Send {
@@ -449,6 +487,10 @@ pub trait Port: Send {
 /// subagent's permission is answered on the subagent's session.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
+    Sessions {
+        folder: PathBuf,
+        cursor: Option<String>,
+    },
     CreateSession {
         id: String,
         folder: PathBuf,
@@ -563,6 +605,8 @@ pub enum Request {
 /// Revert-state requirement for a request that can admit a new turn or resolve an undo.
 #[derive(Clone, Copy)]
 pub(crate) enum RevertPrecondition<'a> {
+    /// Undo can move an existing boundary. It still needs verified session metadata.
+    Stage,
     Unstaged,
     Confirmed(&'a RevertInfo),
 }
@@ -570,7 +614,7 @@ pub(crate) enum RevertPrecondition<'a> {
 impl RevertPrecondition<'_> {
     pub(crate) fn check(self, staged: Option<&RevertInfo>) -> Result<(), RequestError> {
         match (self, staged) {
-            (Self::Unstaged, None) => Ok(()),
+            (Self::Stage, _) | (Self::Unstaged, None) => Ok(()),
             (Self::Unstaged, Some(_)) => Err(RevertWriteBlock::Staged.error()),
             (Self::Confirmed(expected), Some(current)) if current.same_boundary(expected) => Ok(()),
             (Self::Confirmed(_), _) => Err(RevertWriteBlock::Changed.error()),
@@ -581,6 +625,7 @@ impl RevertPrecondition<'_> {
 impl Request {
     pub(crate) fn revert_precondition(&self) -> Option<(&str, RevertPrecondition<'_>)> {
         match self {
+            Self::RevertStage { session, .. } => Some((session, RevertPrecondition::Stage)),
             Self::Prompt { session, .. } | Self::RunCommand { session, .. } | Self::Compact { session } => {
                 Some((session, RevertPrecondition::Unstaged))
             }
@@ -683,6 +728,11 @@ pub enum Effect {
 /// One chat's state. `now` is passed in, so tests need no clock.
 pub trait Machine: Send {
     fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect>;
+
+    /// Expected location for the HTTP worker's last metadata read before a turn write.
+    fn write_location(&self) -> Option<(PathBuf, Option<String>)> {
+        None
+    }
 
     /// Recheck ordered writes against state that may have changed since their effects were emitted.
     fn validate_dispatch(&self, _request: &Request) -> Result<(), RequestError> {
