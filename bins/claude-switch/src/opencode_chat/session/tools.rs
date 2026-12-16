@@ -762,6 +762,7 @@ pub(super) fn bound_json_value(v: &Value, max_bytes: usize) -> Value {
 
 fn bound_json_inner(v: &Value, rem: &mut usize, depth: usize) -> Value {
     if depth == 0 {
+        *rem = rem.saturating_sub(16);
         return Value::Null;
     }
     match v {
@@ -1019,4 +1020,15 @@ pub(super) fn short_chars(text: &str, limit: usize) -> String {
 
 fn first_non_empty_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn depth_truncation_still_charges_each_retained_array_entry() {
+    let mut value = Value::Array(vec![Value::Bool(true); 64]);
+    for _ in 1..MAX_JSON_DEPTH {
+        value = Value::Array(vec![value]);
+    }
+    let budget = MAX_JSON_DEPTH * 24 + 100;
+    assert!(json_approx_bytes(&bound_json_value(&value, budget)) <= budget);
 }

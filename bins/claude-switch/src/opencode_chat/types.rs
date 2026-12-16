@@ -105,10 +105,18 @@ pub enum SendState {
     /// Take Back was requested and awaits confirmation; the text stays here until delivery or
     /// cancellation is confirmed so the window can persist it.
     Cancelling,
+    /// Take Back intent is still saved, but confirmation needs another check.
+    CancelUnconfirmed,
     /// The answer to the send was lost, and the id is in neither the messages nor the inbox (or
     /// that could not be asked yet). The user sends it again or takes it back.
     Uncertain,
     Failed(String),
+}
+
+impl SendState {
+    pub fn is_cancelling(&self) -> bool {
+        matches!(self, Self::Cancelling | Self::CancelUnconfirmed)
+    }
 }
 
 /// A message of the user's that is not in the conversation yet; shown under it.
@@ -236,12 +244,8 @@ pub struct Status {
     pub loaded: bool,
     /// One line for the user: what went wrong, or why something is off.
     pub notice: Option<String>,
-    /// Bounded recent prompt IDs acknowledged by the core for `Command::Send` / `Command::Adopt`
-    /// (retained across status coalescing and resync so the pane retires staged/adopted entries
-    /// strictly by ID).
-    pub acknowledged_ids: Vec<String>,
-    /// Bounded recent prompt IDs acknowledged by the core for `Command::TakeBack`.
-    pub acknowledged_take_backs: Vec<String>,
+    /// Last recovery operation processed on this port. Commands are consumed in port order.
+    pub acknowledged_operation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,7 +259,10 @@ pub enum Update {
     },
     Status(Box<Status>),
     /// The text of a message taken back or refused: it goes into the message box.
-    PutBack(String),
+    PutBack {
+        id: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -263,18 +270,25 @@ pub enum Command {
     /// Sends a user message under the window-generated `id`. A `Send` with an `id` already known
     /// does nothing.
     Send {
+        operation: u64,
         id: String,
         text: String,
     },
     /// Saved messages from another row of the same session. They enter the outbox under their own
     /// ids and go through server reconciliation before anything is offered; never sent by
     /// themselves.
-    Adopt(Vec<Unsent>),
+    Adopt {
+        operation: u64,
+        unsent: Vec<Unsent>,
+    },
     /// The user's own click on an uncertain or failed message: the same id and text once more.
     Resend(String),
     /// Takes a message back: an unsent one is dropped, a queued one cancelled on the server. Its
     /// text returns with [`Update::PutBack`].
-    TakeBack(String),
+    TakeBack {
+        operation: u64,
+        id: String,
+    },
     Stop,
     Earlier,
     Agent(String),

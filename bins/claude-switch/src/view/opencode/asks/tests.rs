@@ -1062,3 +1062,47 @@ fn form_schema_change_revalidates_or_clears_selections_by_key_and_option_value()
     let submit5 = hit_rect(&asks, Hit::SendAnswer);
     assert_eq!(click(&mut asks, submit5, t9), Some(AskEvent::Redraw), "renamed field key must clear prior selection");
 }
+
+#[test]
+fn revisions_that_change_the_question_clear_the_recorded_answer() {
+    let key = AskKey { session: "ses_form".into(), id: "question".into(), revision: 1 };
+    let mut form = FormAsk {
+        key,
+        subagent: None,
+        title: "Proceed?".into(),
+        fields: Some(vec![Field {
+            key: "decision".into(),
+            title: "Proceed?".into(),
+            description: "Check the preview".into(),
+            kind: FieldKind::YesNo,
+            required: true,
+        }]),
+    };
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    for change_description in [true, false] {
+        let ask = Ask::Form(form.clone());
+        let dk = draft_key(&ask);
+        asks.set(&[ask]);
+        asks.drafts.get_mut(&dk).unwrap().fields[0] = FieldDraft::YesNo(Some(true));
+        form.key.revision += 1;
+        if change_description {
+            form.fields.as_mut().unwrap()[0].description = "Apply the change".into();
+        } else {
+            form.title = "Proceed with all changes?".into();
+        }
+        asks.set(&[Ask::Form(form.clone())]);
+        assert_eq!(asks.submit_form(&form, form.key.clone(), now), Some(AskEvent::Redraw));
+        assert!(asks.drafts[&dk].missing[0]);
+    }
+}
+
+#[test]
+fn permission_resources_show_carriage_returns_even_at_line_ends() {
+    let shown = |resource: &str| {
+        layout::wrap_resources(&[resource.into()], 600.0, 7.5).into_iter().map(|row| row.text).collect::<Vec<_>>()
+    };
+    assert_eq!(shown("first\r\nsecond\r"), [r"first\r", r"second\r"]);
+    assert_eq!(shown("first\nsecond"), ["first", "second"]);
+    assert_eq!(shown(r"first\r"), [r"first\\r"]);
+}

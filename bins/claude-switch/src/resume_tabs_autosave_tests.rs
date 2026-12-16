@@ -2996,43 +2996,25 @@ fn opencode_send_waits_for_in_flight_write_and_checkpoint_moves_draft_to_unsent_
         assert_eq!(pane.attach().unsent[0].text, "ship it");
     }
 
-    // Release the blocker so write #1 (the pre-send draft save) finishes, then collect it.
-    // Note: `ticket.poll()` consumes the channel message, so wait via `save_queue::flush()` /
-    // `autosave_collect` directly without calling `ticket.poll()` externally.
     drop(held);
     let _ = blocker.wait();
-    // Wait until write #1 completes and collect it; collecting write #1 starts write #2 (the
-    // staged Send checkpoint) on the writer thread without dispatching Send yet!
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut started_write_2 = false;
-    while Instant::now() < deadline {
-        // Hold write #2 behind a second gate before write #1's collect submits it? Even simpler:
-        // write #1 has writing_opencode_gen == 0, so the moment collect finishes write #1, it
-        // immediately submits write #2 (with writing_opencode_gen == 1) and does NOT dispatch yet.
-        let before_gen = app.autosave.writing_opencode_gen;
-        let _ = app.autosave_collect(now);
-        if before_gen == 0 && app.autosave.writing_opencode_gen > 0 {
-            started_write_2 = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(started_write_2, "collecting write #1 must enqueue write #2 for the staged Send");
-    assert!(
-        port.cmds.lock().unwrap().is_empty(),
-        "completing an earlier write must NOT dispatch Send before write #2 completes"
-    );
+    save_queue::flush();
+    let _ = app.autosave_collect(now);
+    assert_eq!(app.autosave.writing_opencode_gen, 1);
+    assert!(port.cmds.lock().unwrap().is_empty());
 
-    // Wait for write #2 to finish on disk and collect it.
-    let mut collected_write_2 = false;
-    while Instant::now() < deadline {
-        if app.autosave_collect(now) && app.autosave.writing.is_none() {
-            collected_write_2 = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(collected_write_2, "collecting completed Send checkpoint dispatches and triggers redraw");
+    // Finish A's checkpoint, then stage B on the same tab before collecting A's result.
+    save_queue::flush();
+    let pane = app.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
+    let _ = pane.paste(now, "next prompt", None);
+    let out = pane.key(now, &enter);
+    assert!(out.checkpoint_send);
+    app.finish_opencode_input(tab_id, now, out);
+    assert_eq!(app.autosave.writing_opencode_gen, 2);
+    assert!(matches!(&port.cmds.lock().unwrap()[..], [Command::Send { operation: 1, text, .. }] if text == "ship it"));
+
+    save_queue::flush();
+    assert!(app.autosave_collect(now));
 
     // 3. Disk file MUST hold the staged unsent record + plannedSessionID and NO duplicate draft!
     let disk_raw: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -3040,12 +3022,20 @@ fn opencode_send_waits_for_in_flight_write_and_checkpoint_moves_draft_to_unsent_
     assert!(disk_raw[0].get("draft").is_none(), "checkpoint must not write both draft and unsent: {:?}", disk_raw[0]);
     assert!(disk_raw[0]["plannedSessionID"].as_str().is_some_and(|s| s.starts_with("ses_")));
     let disk_unsent = disk_raw[0]["unsent"].as_array().expect("unsent persisted on disk");
-    assert_eq!(disk_unsent.len(), 1);
+    assert_eq!(disk_unsent.len(), 2);
     let disk_id = disk_unsent[0]["id"].as_str().unwrap().to_owned();
     assert_eq!(disk_unsent[0]["text"], "ship it");
+    let next_id = disk_unsent[1]["id"].as_str().unwrap().to_owned();
+    assert_eq!(disk_unsent[1]["text"], "next prompt");
 
     // 4. ONLY AFTER write #2 completed on disk did Command::Send dispatch with that exact ID!
-    assert_eq!(*port.cmds.lock().unwrap(), vec![Command::Send { id: disk_id, text: "ship it".into() }]);
+    assert_eq!(
+        *port.cmds.lock().unwrap(),
+        vec![
+            Command::Send { operation: 1, id: disk_id, text: "ship it".into() },
+            Command::Send { operation: 2, id: next_id, text: "next prompt".into() }
+        ]
+    );
 }
 
 #[test]
@@ -3190,9 +3180,9 @@ fn opencode_take_back_on_queued_persists_cancelling_intent_before_dispatch() {
     assert_eq!(after_raw[0]["unsent"][0]["cancelling"], true);
 
     // 3. NOW Command::TakeBack("msg_q1") has been dispatched!
-    assert_eq!(*port.cmds.lock().unwrap(), vec![Command::TakeBack("msg_q1".into())]);
+    assert_eq!(*port.cmds.lock().unwrap(), vec![Command::TakeBack { operation: 1, id: "msg_q1".into() }]);
 
-    // 4. A stale Status (still showing Queued without acknowledged_take_backs) keeps cancelling=true!
+    // 4. A stale Status (still showing Queued without an operation acknowledgement) keeps cancelling=true!
     port.updates.lock().unwrap().push(Update::Status(Box::new(queued_status)));
     let _ = app.drain_opencode_chats(now);
     assert_eq!(

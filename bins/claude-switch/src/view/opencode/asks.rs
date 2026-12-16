@@ -26,10 +26,9 @@
 //!     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Option<AskEvent>;
 //!     pub fn lost(&mut self) -> Option<AskEvent>;
 //!     pub fn deadline(&self) -> Option<Instant>;
-//!     // Additional helpers for timers, cursor shape and IME candidate placement:
+//!     // Additional helpers for timers and cursor shape:
 //!     pub fn tick(&mut self, now: Instant) -> Option<AskEvent>;
 //!     pub fn cursor_at(&self, x: f32, y: f32) -> Option<Cursor>;
-//!     pub fn ime_rect(&self) -> Option<Rect>;
 //!     pub fn is_empty(&self) -> bool;
 //! }
 //! ```
@@ -209,6 +208,8 @@ enum FieldSchemaKind {
 struct FieldSchema {
     key: String,
     title: String,
+    description: String,
+    required: bool,
     kind: FieldSchemaKind,
 }
 
@@ -224,7 +225,13 @@ impl FieldSchema {
             }
             FieldKind::YesNo => FieldSchemaKind::YesNo,
         };
-        Self { key: field.key.clone(), title: field.title.clone(), kind }
+        Self {
+            key: field.key.clone(),
+            title: field.title.clone(),
+            description: field.description.clone(),
+            required: field.required,
+            kind,
+        }
     }
 }
 
@@ -232,21 +239,27 @@ pub(super) struct FormDraft {
     pub(super) fields: Vec<FieldDraft>,
     pub(super) missing: Vec<bool>,
     schemas: Vec<FieldSchema>,
+    title: String,
 }
 
 impl FormDraft {
-    fn for_fields(fields: &[Field]) -> Self {
+    fn for_fields(title: &str, fields: &[Field]) -> Self {
         Self {
             fields: fields.iter().map(FieldDraft::for_field).collect(),
             missing: vec![false; fields.len()],
             schemas: fields.iter().map(FieldSchema::from_field).collect(),
+            title: title.to_owned(),
         }
     }
 
     /// Revalidates every answer against `field.key`, `field.title`, and each option's exact
     /// `(value, label, description)` when the form schema changes, never reusing an old choice
     /// blindly by index.
-    fn sync(&mut self, fields: &[Field]) {
+    fn sync(&mut self, title: &str, fields: &[Field]) {
+        if self.title != title {
+            *self = Self::for_fields(title, fields);
+            return;
+        }
         let new_schemas: Vec<FieldSchema> = fields.iter().map(FieldSchema::from_field).collect();
         if self.schemas == new_schemas
             && self.fields.len() == fields.len()
@@ -259,7 +272,12 @@ impl FormDraft {
         let mut rebuilt = Vec::with_capacity(fields.len());
         for field in fields {
             let matched = old.iter_mut().find_map(|slot| {
-                if slot.as_ref().is_some_and(|(s, _)| s.key == field.key && s.title == field.title) {
+                if slot.as_ref().is_some_and(|(s, _)| {
+                    s.key == field.key
+                        && s.title == field.title
+                        && s.description == field.description
+                        && s.required == field.required
+                }) {
                     slot.take()
                 } else {
                     None
@@ -363,17 +381,21 @@ impl Asks {
         self.asks = asks.to_vec();
 
         // Keep drafts and reject-reason fields keyed by (session, id) so root and subagent asks never collide.
-        self.drafts.retain(|dk, _| self.asks.iter().any(|a| a.session() == dk.0 && a.id() == dk.1));
+        self.drafts.retain(|dk, _| {
+            self.asks
+                .iter()
+                .any(|a| matches!(a, Ask::Form(f) if f.key.session == dk.0 && f.key.id == dk.1 && f.fields.is_some()))
+        });
         self.reject_fields.retain(|dk, _| {
             self.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.key.session == dk.0 && p.key.id == dk.1))
         });
         for ask in &self.asks {
             match ask {
-                Ask::Form(FormAsk { key, fields: Some(fields), .. }) => {
+                Ask::Form(FormAsk { key, title, fields: Some(fields), .. }) => {
                     self.drafts
                         .entry((key.session.clone(), key.id.clone()))
-                        .and_modify(|d| d.sync(fields))
-                        .or_insert_with(|| FormDraft::for_fields(fields));
+                        .and_modify(|d| d.sync(title, fields))
+                        .or_insert_with(|| FormDraft::for_fields(title, fields));
                 }
                 Ask::Permission(perm) => {
                     self.reject_fields
@@ -555,6 +577,7 @@ impl Asks {
     }
 
     /// Caret rectangle of the focused text field for platform IME candidate placement.
+    #[cfg(test)]
     pub fn ime_rect(&self) -> Option<Rect> {
         self.painted.ime_rect
     }
@@ -1413,8 +1436,8 @@ impl Asks {
             let draft = self
                 .drafts
                 .entry((key.session.clone(), key.id.clone()))
-                .or_insert_with(|| FormDraft::for_fields(fields));
-            draft.sync(fields);
+                .or_insert_with(|| FormDraft::for_fields(&form.title, fields));
+            draft.sync(&form.title, fields);
             for (fi, (field, fdraft)) in fields.iter().zip(&draft.fields).enumerate() {
                 let value = extract_field_value(field, fdraft);
                 let is_missing = field.required && value.is_none();

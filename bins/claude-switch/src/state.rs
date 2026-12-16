@@ -375,22 +375,6 @@ pub struct AppState {
     pub opencode_chat_area: Rect,
     /// True once the user confirmed the server-restart warning before `opencode --session`.
     pub opencode_terminal_warned: bool,
-    /// True once an OpenCode chat tab has opted the window into host-managed IME.
-    pub(crate) opencode_ime_managed: bool,
-    /// Tab id of the OpenCode chat tab that last owned IME focus (Finding 11).
-    pub(crate) opencode_ime_owner: Option<u64>,
-    /// Tab id of the OpenCode chat tab currently holding an active IME preedit.
-    pub(crate) opencode_ime_composing: Option<u64>,
-    /// True when focus left an OpenCode editor and `cx.cancel_ime_composition()` must run.
-    pub(crate) opencode_ime_cancel_needed: bool,
-    /// True when the OpenCode editor being left actually held an active IME composition.
-    pub(crate) opencode_ime_cancel_had_composition: bool,
-    /// Armed ONLY after a confirmed native cancel of an active OpenCode composition; drops a
-    /// single flushed `Event::Text` commit if it arrives before any other input event, and never
-    /// while the active tab owns its own composition.
-    pub(crate) opencode_ime_drop_next_commit: bool,
-    /// True while a non-OpenCode tab/field currently has an active preedit composition of its own.
-    pub(crate) other_ime_composing: bool,
     /// Optional pane constructor for tests or custom embeddings (`opencode_chat_tab`).
     pub(crate) opencode_pane_factory: Option<crate::opencode_chat_tab::PaneFactory>,
     pub menu: Option<(MenuKind, Menu<u32>)>,
@@ -593,13 +577,6 @@ impl AppState {
             opencode: Default::default(),
             opencode_chat_area: Rect::default(),
             opencode_terminal_warned: false,
-            opencode_ime_managed: false,
-            opencode_ime_owner: None,
-            opencode_ime_composing: None,
-            opencode_ime_cancel_needed: false,
-            opencode_ime_cancel_had_composition: false,
-            opencode_ime_drop_next_commit: false,
-            other_ime_composing: false,
             opencode_pane_factory: None,
             menu: None,
             context_folder: None,

@@ -146,23 +146,6 @@ impl AppState {
             }
             PeekInput::Pass => {}
         }
-        // Any input event other than the immediate flushed Text commit (or Preedit(None) emitted
-        // alongside cancel) disarms the post-cancel OpenCode IME commit drop guard.
-        if matches!(
-            event,
-            Event::Key(_)
-                | Event::Press { .. }
-                | Event::Release { .. }
-                | Event::Wheel { .. }
-                | Event::MenuKey { .. }
-                | Event::FilesDropped(_)
-                | Event::ImeEnabled
-                | Event::ImeDisabled
-                | Event::Focus(_)
-                | Event::Preedit(Some(_))
-        ) {
-            self.opencode_ime_disarm_drop();
-        }
         let checkpoint = matches!(event, Event::Key(_) | Event::Text(_) | Event::Press { .. } | Event::Release { .. });
         // A typed key does its input work and draws first; the rest waits (`typing`).
         let typed = matches!(event, Event::Key(_) | Event::Text(_));
@@ -305,7 +288,7 @@ impl AppState {
                 }
             }
             Event::Text(t) => crate::keytrace::time("handle", || {
-                if self.opencode_ime_should_drop_commit() {
+                if !self.accepts_host_ime_commit() {
                     return;
                 }
                 if self.dialog.is_some() {
@@ -313,9 +296,7 @@ impl AppState {
                 } else if self.find_focused() {
                     self.find_text(&t);
                 } else if self.terminal_shown() && self.nothing_over() && !self.picture_overlay() {
-                    if self.opencode_chat_active() {
-                        self.opencode_chat_text(cx, &t);
-                    } else if !self.chat_text(cx, &t) {
+                    if !self.chat_text(cx, &t) {
                         self.term_text(&t);
                     }
                 } else if self.focus == Focus::Search
@@ -326,22 +307,11 @@ impl AppState {
                     self.after_search();
                 }
             }),
-            Event::ImeEnabled => return,
-            Event::Preedit(p) => {
-                if !self.opencode_ime_note_preedit(cx.now(), p) {
-                    return;
-                }
-            }
-            Event::ImeDisabled => {
-                if !self.opencode_ime_note_disabled(cx.now()) {
-                    return;
-                }
-            }
+            Event::ImeEnabled | Event::Preedit(_) | Event::ImeDisabled => return,
             Event::PressLost { .. } => {
                 self.pointer_lost();
             }
             Event::Focus(false) => {
-                self.other_ime_composing = false;
                 self.pointer_lost();
                 self.usage.popup = Default::default();
                 self.term_focus(false);
@@ -476,7 +446,6 @@ impl AppState {
             Event::CloseRequested => self.request_window_close(cx),
             _ => {}
         }
-        self.sync_opencode_ime_transition(cx);
         if self.exit_if_requested(cx) {
             return;
         }

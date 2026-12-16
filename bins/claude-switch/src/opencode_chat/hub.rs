@@ -1008,7 +1008,7 @@ impl Coordinator {
             if overflow {
                 let retained_len = {
                     let mut out = chat.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    out.updates.retain(|u| matches!(u, Update::PutBack(_)));
+                    out.updates.retain(|u| matches!(u, Update::PutBack { .. }));
                     out.notify_on_drain = true;
                     out.updates.len()
                 };
@@ -1511,10 +1511,10 @@ pub(crate) fn push_coalesced(queue: &mut VecDeque<Update>, update: Update, max_u
     let max_merged_items = max_updates.saturating_mul(4);
 
     match (queue.back_mut(), update) {
-        (_, put_back @ Update::PutBack(_)) => {
+        (_, put_back @ Update::PutBack { .. }) => {
             let overflow = queue.len() >= max_updates;
             if overflow {
-                queue.retain(|u| matches!(u, Update::PutBack(_)));
+                queue.retain(|u| matches!(u, Update::PutBack { .. }));
             }
             queue.push_back(put_back);
             overflow

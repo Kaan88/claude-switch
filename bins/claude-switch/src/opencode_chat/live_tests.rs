@@ -134,7 +134,7 @@ impl WindowChat {
 
     fn send_text(&self, text: &str) -> String {
         let id = new_message_id();
-        self.send(Command::Send { id: id.clone(), text: text.to_owned() });
+        self.send(Command::Send { operation: 1, id: id.clone(), text: text.to_owned() });
         id
     }
 
@@ -155,7 +155,7 @@ impl WindowChat {
                 Update::Status(status) => {
                     self.status = *status;
                 }
-                Update::PutBack(text) => {
+                Update::PutBack { text, .. } => {
                     self.put_backs.push(text);
                 }
             }
@@ -609,7 +609,7 @@ fn live_03_two_messages_during_turn_queued_delivered_and_take_back() {
     });
 
     let p4_id = win.status.outgoing.iter().find(|o| o.text.contains("Prompt 4 taken back.")).unwrap().id.clone();
-    win.send(Command::TakeBack(p4_id));
+    win.send(Command::TakeBack { operation: 2, id: p4_id });
 
     win.wait_until(TIMEOUT, "prompt 4 put back and both queued prompts delivered", |w| {
         w.put_backs.iter().any(|t| t.contains("Prompt 4 taken back."))
@@ -674,7 +674,7 @@ fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
     assert_eq!(win.count_prompt("Stay queued across Stop."), 0, "queued message must not have been delivered");
 
     // Clean up by taking back the queued message.
-    win.send(Command::TakeBack(queued_id));
+    win.send(Command::TakeBack { operation: 2, id: queued_id });
     win.wait_until(TIMEOUT, "queued message taken back", |w| w.status.outgoing.is_empty());
 }
 
@@ -1125,7 +1125,7 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
             Attach { folder: workspace.clone(), planned_session: Some(planned.clone()), ..Attach::default() },
         );
         win1.wait_ready();
-        win1.send(Command::Send { id: msg_id.clone(), text: text.clone() });
+        win1.send(Command::Send { operation: 1, id: msg_id.clone(), text: text.clone() });
         // Simulate immediate process exit right after Send!
         drop(win1);
         drop(hub1);
@@ -1186,7 +1186,7 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
             Attach { folder: workspace.clone(), planned_session: Some(planned.clone()), ..Attach::default() },
         );
         win1.wait_ready();
-        win1.send(Command::Send { id: msg_id.clone(), text: text.clone() });
+        win1.send(Command::Send { operation: 1, id: msg_id.clone(), text: text.clone() });
         win1.wait_until(TIMEOUT, "first hub created planned session", |w| {
             w.status.session.as_deref() == Some(planned.as_str())
                 && (w.status.outgoing.iter().any(|o| o.state == SendState::Queued) || w.count_prompt(&text) == 1)

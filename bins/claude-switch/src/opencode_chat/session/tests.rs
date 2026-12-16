@@ -65,7 +65,7 @@ impl Harness {
                 Effect::Update(Update::Status(st)) => {
                     self.status = (**st).clone();
                 }
-                Effect::Update(Update::PutBack(text)) => {
+                Effect::Update(Update::PutBack { text, .. }) => {
                     self.put_backs.push(text.clone());
                 }
                 Effect::WakeAt(at) => {
@@ -148,7 +148,7 @@ impl Harness {
 }
 
 fn send_cmd(text: &str) -> Command {
-    Command::Send { id: new_message_id(), text: text.to_owned() }
+    Command::Send { operation: 1, id: new_message_id(), text: text.to_owned() }
 }
 
 fn attach_session(session: &str) -> Attach {
@@ -995,7 +995,7 @@ fn take_back_rules_unsent_queued_delivered_meanwhile_and_refused() {
     let mut h = Harness::new(attach_session("ses_001"));
     h.feed(Input::Command(send_cmd("Draft unsent")));
     let id = h.status.outgoing[0].id.clone();
-    h.feed(Input::Command(Command::TakeBack(id)));
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id }));
     assert!(h.status.outgoing.is_empty());
     assert_eq!(h.put_backs, vec!["Draft unsent"]);
     assert_eq!(h.prompt_count(), 0);
@@ -1013,7 +1013,7 @@ fn take_back_rules_unsent_queued_delivered_meanwhile_and_refused() {
     h.reply(pt, Ok(json!({"data": {"id": id}})));
     assert_eq!(h.status.outgoing[0].state, SendState::Queued);
 
-    h.feed(Input::Command(Command::TakeBack(id.clone())));
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
     assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
     assert!(h.put_backs.is_empty(), "must NOT PutBack before cancellation is confirmed");
     let (ct, _) =
@@ -1034,7 +1034,7 @@ fn take_back_rules_unsent_queued_delivered_meanwhile_and_refused() {
     };
     h.reply(pt, Ok(json!({"data": {"id": id}})));
 
-    h.feed(Input::Command(Command::TakeBack(id.clone())));
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
     let (ct, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
     // Delivered arrives before CancelInbox returns 404.
     h.feed(Input::Event {
@@ -1066,7 +1066,7 @@ fn take_back_rules_unsent_queued_delivered_meanwhile_and_refused() {
     );
     assert!(matches!(&h.status.outgoing[0].state, SendState::Failed(msg) if msg.contains("conflicts")));
     assert_eq!(h.prompt_count(), 1);
-    h.feed(Input::Command(Command::TakeBack(id)));
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id }));
     assert!(h.status.outgoing.is_empty());
     assert_eq!(h.put_backs, vec!["Bad prompt"]);
 }
@@ -1691,7 +1691,7 @@ fn take_back_during_inflight_and_confirmed_uncertain() {
         Request::Prompt { id, .. } => id,
         _ => unreachable!(),
     };
-    h.feed(Input::Command(Command::TakeBack(id.clone())));
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
     assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
     assert!(h.put_backs.is_empty(), "must wait for Prompt reply before PutBack");
     h.reply(pt, Ok(json!({"data": {"id": id}})));
@@ -1903,7 +1903,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     {
         let (mut h, id, it) = start_check();
         h.feed(Input::Command(Command::Resend(id.clone())));
-        h.feed(Input::Command(Command::TakeBack(id)));
+        h.feed(Input::Command(Command::TakeBack { operation: 2, id }));
         h.reply(it, Ok(json!({"data": []})));
         let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
         h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
@@ -1915,7 +1915,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     // Way 2: TakeBack then Resend -> Resend wins (absent -> 1 further Prompt, no PutBack).
     {
         let (mut h, id, it) = start_check();
-        h.feed(Input::Command(Command::TakeBack(id.clone())));
+        h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
         h.feed(Input::Command(Command::Resend(id.clone())));
         h.reply(it, Ok(json!({"data": []})));
         let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
@@ -1928,7 +1928,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     // Way 2b: TakeBack then Resend when found in inbox -> Resend wins (shows Queued, no CancelInbox).
     {
         let (mut h, id, it) = start_check();
-        h.feed(Input::Command(Command::TakeBack(id.clone())));
+        h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
         h.feed(Input::Command(Command::Resend(id.clone())));
         h.reply(
             it,
@@ -2015,9 +2015,9 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
     h.reply_all_sync_empty("ses_dup");
 
     let msg_id = "msg_fixed_001".to_owned();
-    h.feed(Input::Command(Command::Send { id: msg_id.clone(), text: "Hello".into() }));
+    h.feed(Input::Command(Command::Send { operation: 1, id: msg_id.clone(), text: "Hello".into() }));
     assert_eq!(h.prompt_count(), 1);
-    h.feed(Input::Command(Command::Send { id: msg_id.clone(), text: "Hello".into() }));
+    h.feed(Input::Command(Command::Send { operation: 1, id: msg_id.clone(), text: "Hello".into() }));
     assert_eq!(h.prompt_count(), 1, "duplicate Send while in outbox must do nothing");
     assert_eq!(h.status.outgoing.len(), 1);
 
@@ -2030,7 +2030,7 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
     assert!(h.status.outgoing.is_empty());
     assert_eq!(h.items.len(), 1);
 
-    h.feed(Input::Command(Command::Send { id: msg_id, text: "Hello".into() }));
+    h.feed(Input::Command(Command::Send { operation: 1, id: msg_id, text: "Hello".into() }));
     assert_eq!(h.prompt_count(), 1, "duplicate Send for already-delivered ID must do nothing");
     assert!(h.status.outgoing.is_empty());
 
@@ -2128,12 +2128,15 @@ fn finding_3_adopt_reconciles_under_saved_ids_without_autosend_or_duplicates() {
     assert_eq!(h.status.outgoing.len(), 1);
 
     // Adopt 4 entries: one in conversation, one already in outbox, one on server inbox, one absent.
-    h.feed(Input::Command(Command::Adopt(vec![
-        Unsent::new("msg_already_in_conv", "old"),
-        Unsent::new("msg_already_queued", "queued"),
-        Unsent::new("msg_in_server_inbox", "server queued"),
-        Unsent::new("msg_truly_missing", "missing"),
-    ])));
+    h.feed(Input::Command(Command::Adopt {
+        operation: 19,
+        unsent: vec![
+            Unsent::new("msg_already_in_conv", "old"),
+            Unsent::new("msg_already_queued", "queued"),
+            Unsent::new("msg_in_server_inbox", "server queued"),
+            Unsent::new("msg_truly_missing", "missing"),
+        ],
+    }));
     assert_eq!(h.prompt_count(), 0, "Adopt must NEVER send by itself");
     // Only the 2 new ones enter outbox (plus existing `msg_already_queued` = 3 total, no duplicate!).
     assert_eq!(h.status.outgoing.len(), 3);
@@ -2216,11 +2219,11 @@ fn finding_5_take_back_issues_single_cancel_and_keeps_cancelling_text_on_lost_re
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
     h.reply_all_sync_empty("ses_tb");
 
-    h.feed(Input::Command(Command::Send { id: "msg_tb".into(), text: "Keep my text safe".into() }));
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_tb".into(), text: "Keep my text safe".into() }));
     let (pt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
 
     // User clicks Take Back while Prompt POST is in flight.
-    h.feed(Input::Command(Command::TakeBack("msg_tb".into())));
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: "msg_tb".into() }));
     assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
     assert_eq!(h.status.outgoing[0].text, "Keep my text safe");
 
@@ -2247,6 +2250,23 @@ fn finding_5_take_back_issues_single_cancel_and_keeps_cancelling_text_on_lost_re
     assert_eq!(h.status.outgoing.len(), 1);
     assert_eq!(h.status.outgoing[0].state, SendState::Cancelling, "must stay Cancelling (not Queued) until confirmed");
     assert_eq!(h.status.outgoing[0].text, "Keep my text safe", "text stays in Status.outgoing for persistence");
+
+    // A delayed Enqueue event must not issue another DELETE while the result is being checked.
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_late", "type": "session.inbox.enqueued", "data": {
+            "sessionID": "ses_tb", "inboxID": "msg_tb", "item": {"type": "user"}
+        }}),
+    });
+    assert_eq!(h.cancel_count(), 1);
+
+    // A malformed inbox body cannot confirm absence. Keep the text and allow a manual retry.
+    let (failed_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(failed_inbox, Ok(json!({"data": null})));
+    assert_eq!(h.status.outgoing[0].state, SendState::CancelUnconfirmed);
+    assert!(h.put_backs.is_empty());
+    h.feed(Input::Command(Command::TakeBack { operation: 3, id: "msg_tb".into() }));
+    assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
 
     // Reconciliation checks Inbox -> absent -> checks Message -> 404 -> PutBack!
     let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("check inbox after lost cancel");
@@ -2403,14 +2423,14 @@ fn finding_9_newer_prompt_never_overtakes_earlier_prompt_waiting_for_retry() {
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
     h.reply_all_sync_empty("ses_ord");
 
-    h.feed(Input::Command(Command::Send { id: "msg_A".into(), text: "First A".into() }));
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_A".into(), text: "First A".into() }));
     let (ta, _) = h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_A")).expect("A sent");
     // A gets NotSent while connected -> waits 1s for retry.
     h.reply(ta, Err(RequestError::NotSent));
     assert_eq!(h.prompt_count(), 1);
 
     // User sends B while A is waiting for its retry deadline -> B MUST NOT overtake A!
-    h.feed(Input::Command(Command::Send { id: "msg_B".into(), text: "Second B".into() }));
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_B".into(), text: "Second B".into() }));
     assert!(
         h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none(),
         "B must not overtake A while A waits for its retry"
@@ -2435,7 +2455,7 @@ fn finding_10_inbox_scans_past_256_for_known_ids_and_reads_inbox_before_message(
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
     h.reply_all_sync_empty("ses_big_inbox");
 
-    h.feed(Input::Command(Command::Send { id: "msg_mine".into(), text: "My prompt".into() }));
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_mine".into(), text: "My prompt".into() }));
     let (pt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
     h.reply(pt, Err(RequestError::Lost));
 
@@ -2564,7 +2584,7 @@ fn finding_14_single_assistant_message_bounds_parts_and_memory_with_visible_noti
 }
 
 #[test]
-fn adopt_emits_explicit_per_id_acknowledgement_even_when_already_delivered() {
+fn adopt_emits_explicit_operation_acknowledgement_even_when_already_delivered() {
     let mut h = Harness::new(attach_session("ses_ack"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
     let pending = std::mem::take(&mut h.pending);
@@ -2582,14 +2602,13 @@ fn adopt_emits_explicit_per_id_acknowledgement_even_when_already_delivered() {
     assert!(h.status.outgoing.is_empty());
 
     // Adopt ONLY an already-delivered ID: Status.outgoing does not change, yet core MUST emit
-    // an explicit per-ID acknowledgement in Status.acknowledged_ids.
-    h.feed(Input::Command(Command::Adopt(vec![Unsent::new("msg_done", "already delivered")])));
+    // the operation acknowledgement in Status.
+    h.feed(Input::Command(Command::Adopt {
+        operation: 19,
+        unsent: vec![Unsent::new("msg_done", "already delivered")],
+    }));
     assert!(h.status.outgoing.is_empty());
-    assert!(
-        h.status.acknowledged_ids.iter().any(|id| id == "msg_done"),
-        "already-delivered adopted ID must still be explicitly acknowledged: {:?}",
-        h.status.acknowledged_ids
-    );
+    assert_eq!(h.status.acknowledged_operation, 19);
 }
 
 #[test]
@@ -2777,4 +2796,46 @@ fn finding_14_tool_input_and_inner_calls_bounded_and_counted_in_memory_budget() 
         h2.items.values().any(|it| matches!(&it.kind, ItemKind::Notice { text, .. } if text.contains("trimmed"))),
         "trimming oversized tool parts must emit visible notice"
     );
+}
+
+#[test]
+fn previously_returned_prompt_cannot_reappear_from_a_delayed_snapshot_or_saved_copy() {
+    let session = "ses_returned";
+    let id = "msg_returned";
+    let text = "back once";
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    h.feed(Input::Command(Command::Send { operation: 1, id: id.into(), text: text.into() }));
+    let (prompt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(prompt, Ok(json!({"data": {"id": id}})));
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.execution.succeeded", "data": {"sessionID": session}}),
+    });
+    let (stale, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.into() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    let effects = h.reply(cancel, Ok(Value::Null));
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Update(Update::PutBack { id: returned, .. }) if returned == id))
+    );
+
+    let item = json!({"id": id, "type": "user", "payload": {"text": text}});
+    h.reply(stale, Ok(json!({"data": [item.clone()]})));
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": id, "item": item,
+        }}),
+    });
+    h.feed(Input::Command(Command::Adopt {
+        operation: 3,
+        unsent: vec![Unsent { id: id.into(), text: text.into(), cancelling: true }],
+    }));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.status.acknowledged_operation, 3);
+    assert_eq!(h.put_backs, [text]);
+    assert_eq!(h.prompt_count(), 1);
+    assert_eq!(h.cancel_count(), 1);
 }

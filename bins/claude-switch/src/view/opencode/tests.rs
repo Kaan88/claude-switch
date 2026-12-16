@@ -12,7 +12,7 @@ use mdshared_ui::textfield::Preedit;
 use mdshared_ui::theme::Palette;
 
 use super::composer::{MODEL_SEARCH_THRESHOLD, PickerKind, TEST_OPEN_TERMINAL_ID, TEST_START_SERVER_ID, ToolbarHit};
-use super::{OpenCodePane, OutgoingHit, PaneEvent};
+use super::{OpenCodePane, OutgoingHit, PaneEvent, StagedOp, StagedOpKind};
 use crate::opencode_chat::types::{
     AgentInfo, Ask, Command, Decision, FormAsk, LinkState, ModelInfo, ModelRef, Outgoing, PermissionAsk, Port,
     RunState, SendState, Status, Unsent, Update,
@@ -102,8 +102,7 @@ fn ready_status() -> Status {
         has_earlier: false,
         loaded: true,
         notice: None,
-        acknowledged_ids: Vec::new(),
-        acknowledged_take_backs: Vec::new(),
+        acknowledged_operation: 0,
     }
 }
 
@@ -380,12 +379,12 @@ fn put_back_preserves_existing_draft_and_is_undoable() {
     let now = Instant::now();
 
     // Empty box receives PutBack cleanly.
-    port.push(Update::PutBack("first returned".into()));
+    port.push(Update::PutBack { id: "first returned".into(), text: "first returned".into() });
     assert!(pane.drain());
     assert_eq!(pane.draft(), "first returned");
 
     // Non-empty draft is NOT overwritten when another message is put back.
-    port.push(Update::PutBack("second returned".into()));
+    port.push(Update::PutBack { id: "second returned".into(), text: "second returned".into() });
     assert!(pane.drain());
     assert!(pane.draft().contains("first returned"));
     assert!(pane.draft().contains("second returned"));
@@ -590,13 +589,15 @@ fn outgoing_messages_expose_expected_buttons_and_send_commands() {
         assert_eq!(
             port.take_commands(),
             vec![
-                Command::TakeBack("q1".into()),
+                Command::TakeBack { operation: 1, id: "q1".into() },
                 Command::Resend("u1".into()),
-                Command::TakeBack("u1".into()),
+                Command::TakeBack { operation: 2, id: "u1".into() },
                 Command::Resend("f1".into()),
-                Command::TakeBack("f1".into()),
+                Command::TakeBack { operation: 3, id: "f1".into() },
             ]
         );
+        click(&mut pane, u_resend, now);
+        assert!(port.take_commands().is_empty(), "a Resend hit painted before Take Back cannot send afterward");
     }
 }
 
@@ -1347,7 +1348,8 @@ fn seeded_attach_staged_send_and_port_send_failure_keep_draft_and_show_notice() 
 
     // 3. If Port::send returns false, staging is rolled back, text returns to the box, and a notice shows.
     port.set_reject_sends(true);
-    assert!(!ChatPane::dispatch_staged_ops(&mut pane, u64::MAX));
+    pane.tag_staged_ops(1);
+    assert!(!ChatPane::dispatch_staged_ops(&mut pane, 1));
     assert_eq!(pane.draft(), "first prompt", "failed Port::send restores draft to box");
     assert!(pane.attach().unsent.is_empty(), "failed Port::send rolls back staged unsent");
     assert!(pane.composer.limit_notice().is_some(), "failed Port::send shows visible refusal notice");
@@ -1357,9 +1359,13 @@ fn seeded_attach_staged_send_and_port_send_failure_keep_draft_and_show_notice() 
     let out2 = ChatPane::key(&mut pane, now, &enter);
     assert!(out2.checkpoint_send);
     let staged_id2 = pane.attach().unsent[0].id.clone();
-    assert!(ChatPane::dispatch_staged_ops(&mut pane, u64::MAX));
+    pane.tag_staged_ops(1);
+    assert!(ChatPane::dispatch_staged_ops(&mut pane, 1));
     assert_eq!(pane.draft(), "", "composer stays clear after Port::send succeeds");
-    assert_eq!(port.take_commands(), vec![Command::Send { id: staged_id2.clone(), text: "first prompt".into() }]);
+    assert_eq!(
+        port.take_commands(),
+        vec![Command::Send { operation: 2, id: staged_id2.clone(), text: "first prompt".into() }]
+    );
     // Still persisted in attach().unsent until core acknowledges that exact id.
     assert_eq!(pane.attach().unsent, vec![Unsent::new(staged_id2, "first prompt")]);
 }
@@ -1376,7 +1382,7 @@ fn merge_saved_dispatches_command_adopt_and_waits_for_core_reconciliation() {
     pane.merge_saved(Some("second draft"), &saved);
 
     // Must dispatch Command::Adopt (never Command::Send) and NOT expose Resend/Take Back yet.
-    assert_eq!(port.take_commands(), vec![Command::Adopt(saved.clone())]);
+    assert_eq!(port.take_commands(), vec![Command::Adopt { operation: 1, unsent: saved.clone() }]);
     draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, now);
     assert!(
         pane.outgoing_hit_rect(&OutgoingHit::Resend("msg_dup_1".into())).is_none(),
@@ -1425,7 +1431,7 @@ fn attach_keeps_cancelling_entries_until_confirmed_and_excludes_queued() {
 }
 
 #[test]
-fn staged_send_is_retired_only_by_explicit_id_ack_never_by_equal_text() {
+fn staged_send_is_retired_only_by_operation_ack_never_by_equal_text() {
     use crate::opencode_chat_tab::ChatPane;
     use mdshared_ui::host::KeyPress;
 
@@ -1438,7 +1444,8 @@ fn staged_send_is_retired_only_by_explicit_id_ack_never_by_equal_text() {
     let out = ChatPane::key(&mut pane, now, &enter);
     assert!(out.checkpoint_send);
     let staged_id = pane.attach().unsent[0].id.clone();
-    assert!(ChatPane::dispatch_staged_ops(&mut pane, u64::MAX));
+    pane.tag_staged_ops(1);
+    assert!(ChatPane::dispatch_staged_ops(&mut pane, 1));
     assert_eq!(pane.attach().unsent, vec![Unsent::new(staged_id.clone(), "repeat me")]);
 
     // 1. An unrelated history prompt with identical wording must NOT retire our staged ID.
@@ -1455,7 +1462,7 @@ fn staged_send_is_retired_only_by_explicit_id_ack_never_by_equal_text() {
     );
 
     // 2. An unrelated PutBack with identical wording must NOT retire our staged ID either.
-    port.push(Update::PutBack("repeat me".into()));
+    port.push(Update::PutBack { id: "repeat me".into(), text: "repeat me".into() });
     assert!(pane.drain());
     assert_eq!(
         pane.attach().unsent,
@@ -1463,28 +1470,28 @@ fn staged_send_is_retired_only_by_explicit_id_ack_never_by_equal_text() {
         "equal-text PutBack must not retire staged send"
     );
 
-    // 3. An unrelated Status without our ID in outgoing or acknowledged_ids keeps staged_id.
+    // 3. An unrelated Status without our ID in outgoing or acknowledged_operation keeps staged_id.
     port.push_status(ready_status());
     assert!(pane.drain());
     assert_eq!(pane.attach().unsent, vec![Unsent::new(staged_id.clone(), "repeat me")]);
 
-    // 4. Only an explicit per-ID acknowledgement retires staged_id.
+    // 4. Only an explicit operation acknowledgement retires staged_id.
     let mut ack = ready_status();
-    ack.acknowledged_ids.push(staged_id);
+    ack.acknowledged_operation = 1;
     port.push_status(ack);
     assert!(pane.drain());
     assert!(pane.attach().unsent.is_empty());
 }
 
 #[test]
-fn adopted_unsent_survives_stale_status_until_explicit_id_ack() {
+fn adopted_unsent_survives_stale_status_until_operation_ack() {
     let port = FakePort::new();
     port.push_status(ready_status());
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
 
     let saved = vec![Unsent::new("msg_adopt_keep", "still pending"), Unsent::new("msg_adopt_done", "already there")];
     pane.merge_saved(None, &saved);
-    assert_eq!(port.take_commands(), vec![Command::Adopt(saved.clone())]);
+    assert_eq!(port.take_commands(), vec![Command::Adopt { operation: 1, unsent: saved.clone() }]);
 
     // A stale Status queued BEFORE Adopt was processed must NOT wipe adopting_unsent.
     let mut stale = ready_status();
@@ -1494,12 +1501,97 @@ fn adopted_unsent_survives_stale_status_until_explicit_id_ack() {
     assert_eq!(pane.attach().unsent, saved, "stale Status must not discard unacknowledged adopted prompts");
 
     // Once the core acknowledges both IDs (keeping the still-uncertain one in outgoing and retiring
-    // the already-delivered one via acknowledged_ids), only the unresolved one remains.
+    // the already-delivered one via acknowledged_operation), only the unresolved one remains.
     let mut reconciled = ready_status();
     reconciled.outgoing =
         vec![Outgoing { id: "msg_adopt_keep".into(), text: "still pending".into(), state: SendState::Uncertain }];
-    reconciled.acknowledged_ids = vec!["msg_adopt_keep".into(), "msg_adopt_done".into()];
+    reconciled.acknowledged_operation = 1;
     port.push_status(reconciled);
     assert!(pane.drain());
     assert_eq!(pane.attach().unsent, vec![Unsent::new("msg_adopt_keep", "still pending")]);
+}
+
+#[test]
+fn only_operations_covered_by_a_save_leave_the_pending_queue() {
+    for success in [true, false] {
+        let port = FakePort::new();
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        let a = Unsent::new("msg_a", "covered by the first write");
+        let b = Unsent { id: "msg_b".into(), text: "take back after the next write".into(), cancelling: true };
+        pane.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::Send(a.clone()) });
+        pane.tag_staged_ops(1);
+        pane.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(b.clone()) });
+
+        if success {
+            assert!(pane.dispatch_staged_ops(1));
+            assert!(matches!(&port.take_commands()[..], [Command::Send { id, .. }] if id == &a.id));
+        } else {
+            assert!(pane.rollback_staged_ops(1, "write failed"));
+            assert_eq!(pane.draft(), a.text);
+            assert!(port.take_commands().is_empty());
+        }
+        assert!(pane.attach().unsent.contains(&b));
+        pane.tag_staged_ops(2);
+        assert!(!pane.dispatch_staged_ops(1));
+        assert!(pane.dispatch_staged_ops(2));
+        assert!(matches!(&port.take_commands()[..], [Command::TakeBack { id, .. }] if id == &b.id));
+    }
+}
+
+#[test]
+fn old_adoption_status_cannot_retire_a_later_cancellation_for_that_id() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let mut saved = Unsent::new("msg_same", "keep the intent");
+    pane.merge_saved(None, std::slice::from_ref(&saved));
+    let old_status = Status {
+        outgoing: vec![Outgoing { id: saved.id.clone(), text: saved.text.clone(), state: SendState::Queued }],
+        acknowledged_operation: 1,
+        ..ready_status()
+    };
+    // This duplicate row has a newer intent, but the first attempt to hand it to the port fails.
+    saved.cancelling = true;
+    port.set_reject_sends(true);
+    pane.merge_saved(None, std::slice::from_ref(&saved));
+    port.set_reject_sends(false);
+    port.push_status(old_status.clone());
+    assert!(pane.drain());
+    assert_eq!(pane.attach().unsent, std::slice::from_ref(&saved));
+    assert_eq!(port.take_commands().len(), 2, "the refused operation is retried on drain");
+
+    // An ack for the retry can remove the reservation once core state reflects its outcome.
+    port.push_status(Status { acknowledged_operation: 3, ..old_status });
+    assert!(pane.drain());
+    assert!(pane.attach().unsent.is_empty());
+}
+
+#[test]
+fn old_take_back_ack_cannot_retire_a_retry_and_put_back_retires_it_without_status() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let request = Unsent { id: "msg_retry".into(), text: "back to the box".into(), cancelling: true };
+    let mut queued = ready_status();
+    queued.outgoing.push(Outgoing { id: request.id.clone(), text: request.text.clone(), state: SendState::Queued });
+    for generation in [1, 2] {
+        pane.pending_ops
+            .push(StagedOp { checkpoint_gen: Some(generation), kind: StagedOpKind::TakeBack(request.clone()) });
+        assert!(pane.dispatch_staged_ops(generation));
+        queued.acknowledged_operation = 1;
+        port.push_status(queued.clone());
+        assert!(pane.drain());
+        if generation == 1 {
+            assert!(pane.attach().unsent.is_empty());
+        } else {
+            assert_eq!(pane.attach().unsent, std::slice::from_ref(&request));
+        }
+    }
+    // The port can wake the UI after PutBack and before the associated Status arrives.
+    port.push(Update::PutBack { id: request.id, text: request.text.clone() });
+    assert!(pane.drain());
+    assert_eq!(pane.draft(), request.text);
+    assert!(pane.attach().unsent.is_empty());
+    port.push_status(Status { acknowledged_operation: 2, ..ready_status() });
+    assert!(pane.drain());
+    assert_eq!(pane.draft(), request.text);
+    assert!(pane.attach().unsent.is_empty());
 }

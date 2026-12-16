@@ -183,8 +183,7 @@ pub(super) fn wrap_resources(resources: &[String], inner_w: f32, mono_char_w: f3
             continue;
         }
         for raw_line in res.split('\n') {
-            let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let clean = escape_visible(stripped);
+            let clean = escape_visible(raw_line);
             if clean.is_empty() {
                 out.push(WellLine { text: String::new(), item_start: first_of_item });
                 first_of_item = false;

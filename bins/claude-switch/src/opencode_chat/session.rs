@@ -39,7 +39,6 @@ pub fn new_session_id() -> String {
 
 const MAX_SEEN_EVENT_IDS: usize = 8192;
 const MAX_BUFFERED_EVENTS: usize = 4096;
-const MAX_ACK_IDS: usize = 512;
 const GAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
@@ -83,7 +82,7 @@ struct SyncState {
     pending_forms: bool,
     session_body: Option<Value>,
     messages_body: Option<Value>,
-    inbox_body: Option<Value>,
+    inbox_items: Option<Vec<Value>>,
     active_body: Option<Value>,
     permissions_body: Option<Value>,
     permissions_snapshot_seq: u64,
@@ -105,7 +104,7 @@ impl SyncState {
             pending_forms: true,
             session_body: preloaded_session,
             messages_body: None,
-            inbox_body: None,
+            inbox_items: None,
             active_body: None,
             permissions_body: None,
             permissions_snapshot_seq: perm_seq,
@@ -181,8 +180,7 @@ pub struct Chat {
     gap_poll_at: Option<Instant>,
     scheduled_wake: Option<Instant>,
     last_status: Option<Status>,
-    acknowledged_ids: VecDeque<String>,
-    acknowledged_take_backs: VecDeque<String>,
+    acknowledged_operation: u64,
 }
 
 impl Chat {
@@ -236,19 +234,8 @@ impl Chat {
             gap_poll_at: None,
             scheduled_wake: None,
             last_status: None,
-            acknowledged_ids: VecDeque::new(),
-            acknowledged_take_backs: VecDeque::new(),
+            acknowledged_operation: 0,
         }
-    }
-
-    fn record_ack(queue: &mut VecDeque<String>, id: &str) {
-        if id.is_empty() || queue.iter().any(|existing| existing == id) {
-            return;
-        }
-        if queue.len() >= MAX_ACK_IDS {
-            queue.pop_front();
-        }
-        queue.push_back(id.to_owned());
     }
 
     fn may_have_session(&self) -> bool {
@@ -927,6 +914,7 @@ impl Chat {
                 }
             }
             PendingCall::SyncInbox { generation } => {
+                let items = result.ok().and_then(inbox_items);
                 if generation != self.generation {
                     return;
                 }
@@ -934,9 +922,9 @@ impl Chat {
                     && sync.generation == generation
                 {
                     sync.pending_inbox = false;
-                    match result {
-                        Ok(body) => sync.inbox_body = Some(body),
-                        Err(_) => {
+                    match items {
+                        Some(items) => sync.inbox_items = Some(items),
+                        None => {
                             let actions = self.outbox.on_inbox_check_failed(ticket);
                             self.apply_outbox_actions(actions, effects);
                         }
@@ -1006,14 +994,14 @@ impl Chat {
             }
             PendingCall::RefreshInbox { generation } => {
                 if generation == self.generation {
-                    match result {
-                        Ok(body) => {
+                    match result.ok().and_then(inbox_items) {
+                        Some(items) => {
                             let ids = self.conversation.message_ids();
-                            let actions = self.outbox.apply_inbox_snapshot(&body, &ids);
+                            let actions = self.outbox.apply_inbox_snapshot(&items, &ids);
                             self.apply_outbox_actions(actions, effects);
                             self.dispatch_pending_sends(now, effects);
                         }
-                        Err(_) => {
+                        None => {
                             let actions = self.outbox.on_inbox_check_failed(ticket);
                             self.apply_outbox_actions(actions, effects);
                         }
@@ -1056,6 +1044,9 @@ impl Chat {
                             let actions = self.outbox.mark_delivered_ids(&set);
                             self.apply_outbox_actions(actions, effects);
                             self.dispatch_pending_sends(now, effects);
+                        } else if for_outbox_check {
+                            let actions = self.outbox.on_message_check_failed(&id, ticket);
+                            self.apply_outbox_actions(actions, effects);
                         }
                         if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
                             self.ensure_gap_poll_scheduled(now);
@@ -1064,7 +1055,7 @@ impl Chat {
                         }
                     }
                     Err(RequestError::Refused { status: 404, .. }) if for_outbox_check => {
-                        let actions = self.outbox.on_message_absent(&id);
+                        let actions = self.outbox.on_message_absent(&id, ticket);
                         self.apply_outbox_actions(actions, effects);
                         self.dispatch_pending_sends(now, effects);
                     }
@@ -1401,8 +1392,8 @@ impl Chat {
         let actions = self.outbox.mark_delivered_ids(&delivered_ids);
         self.apply_outbox_actions(actions, effects);
 
-        if let Some(body) = &sync.inbox_body {
-            let actions = self.outbox.apply_inbox_snapshot(body, &delivered_ids);
+        if let Some(items) = &sync.inbox_items {
+            let actions = self.outbox.apply_inbox_snapshot(items, &delivered_ids);
             self.apply_outbox_actions(actions, effects);
         }
         if let Some(body) = &sync.active_body {
@@ -1501,10 +1492,8 @@ impl Chat {
 
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
         match command {
-            Command::Send { id, text } => {
-                if !id.is_empty() {
-                    Self::record_ack(&mut self.acknowledged_ids, &id);
-                }
+            Command::Send { operation, id, text } => {
+                self.acknowledged_operation = operation;
                 if id.is_empty() || text.trim().is_empty() {
                     return;
                 }
@@ -1514,12 +1503,12 @@ impl Chat {
                 }
                 if text.len() > MAX_PROMPT_BYTES {
                     self.notice = Some("Message is too long to send (limit is 1 MiB).".to_owned());
-                    effects.push(Effect::Update(Update::PutBack(text)));
+                    self.return_prompt(id, text, effects);
                     return;
                 }
                 if let Some(reason) = self.sending_blocked_reason() {
                     self.notice = Some(reason);
-                    effects.push(Effect::Update(Update::PutBack(text)));
+                    self.return_prompt(id, text, effects);
                     return;
                 }
                 let has_session = self.session.is_some();
@@ -1530,12 +1519,8 @@ impl Chat {
                     self.maybe_create_session(now, effects);
                 }
             }
-            Command::Adopt(unsent) => {
-                for u in &unsent {
-                    if !u.id.is_empty() {
-                        Self::record_ack(&mut self.acknowledged_ids, &u.id);
-                    }
-                }
+            Command::Adopt { operation, unsent } => {
+                self.acknowledged_operation = operation;
                 let delivered = self.conversation.message_ids();
                 let has_session = self.session.is_some();
                 let (needs_check, actions) =
@@ -1574,10 +1559,8 @@ impl Chat {
                     self.maybe_create_session(now, effects);
                 }
             }
-            Command::TakeBack(id) => {
-                if !id.is_empty() {
-                    Self::record_ack(&mut self.acknowledged_take_backs, &id);
-                }
+            Command::TakeBack { operation, id } => {
+                self.acknowledged_operation = operation;
                 let has_session = self.session.is_some();
                 let may_have_session = self.may_have_session();
                 let actions = self.outbox.take_back(&id, self.connected, has_session, may_have_session);
@@ -1866,12 +1849,18 @@ impl Chat {
         }
     }
 
+    fn return_prompt(&mut self, id: String, text: String, effects: &mut Vec<Effect>) {
+        if self.outbox.record_return(&id) {
+            effects.push(Effect::Update(Update::PutBack { id, text }));
+        }
+    }
+
     fn apply_outbox_actions(&mut self, actions: OutboxActions, effects: &mut Vec<Effect>) {
         if let Some(notice) = actions.notice {
             self.notice = Some(notice);
         }
-        for text in actions.put_back {
-            effects.push(Effect::Update(Update::PutBack(text)));
+        for (id, text) in actions.put_back {
+            self.return_prompt(id, text, effects);
         }
         if self.connected
             && let Some(session) = self.session.clone()
@@ -1939,8 +1928,7 @@ impl Chat {
             has_earlier: self.conversation.has_earlier(),
             loaded: self.loaded,
             notice: self.notice.clone(),
-            acknowledged_ids: self.acknowledged_ids.iter().cloned().collect(),
-            acknowledged_take_backs: self.acknowledged_take_backs.iter().cloned().collect(),
+            acknowledged_operation: self.acknowledged_operation,
         }
     }
 
@@ -1993,5 +1981,15 @@ impl Machine for Chat {
         }
         self.flush_updates(&mut effects);
         effects
+    }
+}
+
+fn inbox_items(mut body: Value) -> Option<Vec<Value>> {
+    if let Value::Array(items) = if body.is_array() { body } else { body.get_mut("data")?.take() }
+        && items.iter().all(|item| item.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()))
+    {
+        Some(items)
+    } else {
+        None
     }
 }

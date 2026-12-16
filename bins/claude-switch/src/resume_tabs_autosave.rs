@@ -71,26 +71,26 @@ pub(crate) struct Done {
 
 /// Retries of one file after a failed write.
 #[derive(Default)]
-struct Retry {
+pub(super) struct Retry {
     reported: bool,
     failures: u32,
     at: Option<Instant>,
 }
 
 impl Retry {
-    fn waiting(&self, now: Instant) -> bool {
+    pub(super) fn waiting(&self, now: Instant) -> bool {
         self.at.is_some_and(|at| at > now)
     }
 
     /// True when this failure is to be reported (the first since the last success).
-    fn failed(&mut self, now: Instant) -> bool {
+    pub(super) fn failed(&mut self, now: Instant) -> bool {
         let wait = BACKOFF.saturating_mul(1 << self.failures.min(5)).min(BACKOFF_MAX);
         self.failures += 1;
         self.at = Some(now + wait);
         !std::mem::replace(&mut self.reported, true)
     }
 
-    fn succeeded(&mut self) {
+    pub(super) fn succeeded(&mut self) {
         *self = Self::default();
     }
 }
@@ -101,7 +101,7 @@ pub struct Autosave {
     pub due: Option<Instant>,
     /// window.ini as this window last read or wrote it.
     window: Option<String>,
-    tabs_retry: Retry,
+    pub(super) tabs_retry: Retry,
     window_retry: Retry,
     /// The write under way on the writer thread.
     pub(crate) writing: Option<Ticket<Done>>,
@@ -270,8 +270,7 @@ impl AppState {
         if self.quit {
             return;
         }
-        self.autosave_collect(now);
-        self.autosave.opencode_gen = self.autosave.opencode_gen.wrapping_add(1).max(1);
+        self.autosave.opencode_gen += 1;
         let seq = self.autosave.opencode_gen;
         if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
             pane.tag_staged_ops(seq);
@@ -279,6 +278,7 @@ impl AppState {
             return;
         }
         self.autosave.pending_opencode.push((tab_id, seq));
+        self.autosave_collect(now);
         let _ = self.drive_opencode_checkpoints(now);
     }
 
@@ -301,24 +301,13 @@ impl AppState {
         let side = self.side_plan(now);
         let tabs = self.tabs_plan(now);
         if side.is_none() && tabs.is_none() {
-            let need_side = self.restore.second_window || self.autosave.blocked || self.autosave.unread;
-            if need_side && self.autosave.side.is_none() {
-                return self.rollback_opencode_checkpoints(
-                    target_gen,
-                    "Could not save before sending — the message is still in the box.",
-                    now,
-                );
-            }
-            // The exact snapshot carrying these staged records is already durably on disk.
-            return self.dispatch_opencode_checkpoints(target_gen, now);
+            return self.rollback_opencode_checkpoints(
+                target_gen,
+                "Could not save before sending — the message is still in the box.",
+                now,
+            );
         }
-        if save_queue::inline() {
-            let done = run(tabs, None, side);
-            return self.finish_autosave_write(done, false, target_gen, now);
-        }
-        self.autosave.writing_opencode_gen = target_gen;
-        self.autosave.writing = Some(save_queue::submit(self.wake_fn(), move || run(tabs, None, side)));
-        false
+        self.autosave_write(tabs, None, side, now)
     }
 
     fn dispatch_opencode_checkpoints(&mut self, up_to_gen: u64, now: Instant) -> bool {
@@ -709,12 +698,13 @@ impl AppState {
             // No file yet and nothing to save: nothing to write either.
             None => text == "[]",
         };
-        if unchanged {
+        let needs_checkpoint = !self.autosave.pending_opencode.is_empty();
+        if unchanged && !needs_checkpoint {
             // The file holds all there is to save, so also whatever was taken in from other
             // windows' files and is still to reopen.
             self.autosave.saved_adopted();
         }
-        (!unchanged).then_some(Planned { file, text, baseline })
+        (!unchanged || needs_checkpoint).then_some(Planned { file, text, baseline })
     }
 
     /// The tabs of a window that does not write the saved tabs (a second window, or one whose
@@ -751,11 +741,8 @@ impl AppState {
             }
         }
         let side = self.autosave.side.as_ref()?;
-        (side.written.as_deref() != Some(text.as_str())).then(|| Planned {
-            file: side.file.clone(),
-            text,
-            baseline: None,
-        })
+        (side.written.as_deref() != Some(text.as_str()) || !self.autosave.pending_opencode.is_empty())
+            .then(|| Planned { file: side.file.clone(), text, baseline: None })
     }
 
     /// Include everything a receipt claims this private file has replaced.

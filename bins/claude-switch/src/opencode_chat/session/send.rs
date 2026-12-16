@@ -1,7 +1,7 @@
 //! Outgoing prompt lifecycle: ID generation, ordered sending, `NotSent`/`Lost`/`Refused`
 //! handling, `TakeBack`/`Resend`, and reconciliation against `GET /inbox` and `GET /message/{id}`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -12,6 +12,7 @@ pub(super) const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub(super) const RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(super) const MAX_CONNECTED_RETRIES: u8 = 3;
 const MAX_EXTERNAL_INBOX: usize = 256;
+const MAX_RECENT_RETURNS: usize = 512;
 
 /// Status of one half (`GET /message/{id}` or `GET /inbox`) of a `LostNeedCheck` verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,12 @@ pub(super) struct OutboxEntry {
 
 impl OutboxEntry {
     pub(super) fn send_state(&self) -> SendState {
+        if self.wants_cancel()
+            && matches!(self.phase, OutPhase::LostNeedCheck { message, inbox }
+                if !matches!(message, CheckStatus::InFlight(_)) && !matches!(inbox, CheckStatus::InFlight(_)))
+        {
+            return SendState::CancelUnconfirmed;
+        }
         if matches!(self.phase, OutPhase::Cancelling { .. }) || self.wants_cancel() {
             return SendState::Cancelling;
         }
@@ -96,7 +103,7 @@ impl OutboxEntry {
 /// Result of resolving or mutating an outbox entry.
 #[derive(Default)]
 pub(super) struct OutboxActions {
-    pub put_back: Vec<String>,
+    pub put_back: Vec<(String, String)>,
     pub notice: Option<String>,
     /// Prompts that should now be cancelled on the server (`CancelInbox`).
     pub cancel_on_server: Vec<String>,
@@ -110,6 +117,8 @@ pub(super) struct OutboxActions {
 pub(super) struct Outbox {
     /// Strictly ordered by creation/arrival order.
     pub entries: Vec<OutboxEntry>,
+    /// Recently returned IDs can still arrive in an inbox snapshot taken before cancellation.
+    returned: VecDeque<String>,
     /// Pending `CreateSession` ID (kept immutable across retries so `POST /session` is idempotent).
     pub creating_session: Option<CreatingSession>,
     /// Non-user inbox payloads (`type: "synthetic"`, e.g. subagent completion results) kept out
@@ -152,11 +161,26 @@ impl Outbox {
                 cancel_attempted: false,
             });
         }
-        Self { entries, creating_session: None, synthetic_inbox: HashMap::new() }
+        Self { entries, ..Self::default() }
     }
 
     pub(super) fn has_id(&self, id: &str) -> bool {
-        self.entries.iter().any(|e| e.id == id)
+        self.was_returned(id) || self.entries.iter().any(|e| e.id == id)
+    }
+
+    fn was_returned(&self, id: &str) -> bool {
+        self.returned.iter().any(|previous| previous == id)
+    }
+
+    pub(super) fn record_return(&mut self, id: &str) -> bool {
+        if self.was_returned(id) {
+            return false;
+        }
+        if self.returned.len() == MAX_RECENT_RETURNS {
+            self.returned.pop_front();
+        }
+        self.returned.push_back(id.to_owned());
+        true
     }
 
     /// Adopts saved messages from another row of the same session into this outbox under their
@@ -173,7 +197,7 @@ impl Outbox {
         let mut needs_check = false;
         let mut actions = OutboxActions::default();
         for u in unsent {
-            if u.id.is_empty() || in_conversation.contains(&u.id) {
+            if u.id.is_empty() || in_conversation.contains(&u.id) || self.was_returned(&u.id) {
                 continue;
             }
             if let Some(existing) = self.entries.iter_mut().find(|e| e.id == u.id) {
@@ -190,7 +214,7 @@ impl Outbox {
                 continue;
             }
             if u.cancelling && !may_have_session {
-                actions.put_back.push(u.text);
+                actions.put_back.push((u.id, u.text));
                 continue;
             }
             let phase = if may_have_session {
@@ -218,7 +242,7 @@ impl Outbox {
         while i < self.entries.len() {
             if matches!(self.entries[i].phase, OutPhase::UncertainConfirmed) && self.entries[i].wants_cancel() {
                 let removed = self.entries.remove(i);
-                actions.put_back.push(removed.text);
+                actions.put_back.push((removed.id, removed.text));
             } else {
                 i += 1;
             }
@@ -376,8 +400,8 @@ impl Outbox {
                 OutPhase::UncertainConfirmed if has_session => {
                     entry.phase = OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed };
                 }
-                OutPhase::Cancelling { ticket } => {
-                    *ticket = None;
+                OutPhase::Cancelling { .. } => {
+                    entry.phase = OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed };
                     entry.cancel_attempted = false;
                 }
                 _ => {}
@@ -438,7 +462,7 @@ impl Outbox {
                 };
                 if self.entries[pos].wants_cancel() {
                     let removed = self.entries.remove(pos);
-                    actions.put_back.push(removed.text);
+                    actions.put_back.push((removed.id, removed.text));
                     return actions;
                 }
                 // `NotSent`: never left this computer, so retry up to `MAX_CONNECTED_RETRIES` while
@@ -475,7 +499,7 @@ impl Outbox {
                 }
                 if self.entries[pos].wants_cancel() {
                     let removed = self.entries.remove(pos);
-                    actions.put_back.push(removed.text);
+                    actions.put_back.push((removed.id, removed.text));
                     return actions;
                 }
                 self.entries[pos].wish = None;
@@ -498,7 +522,7 @@ impl Outbox {
             self.synthetic_inbox.insert(inbox_id.to_owned(), item.clone());
             return actions;
         }
-        if already_in_conversation {
+        if already_in_conversation || self.was_returned(inbox_id) {
             return actions;
         }
         let text = item.get("payload").and_then(|p| p.get("text")).and_then(Value::as_str).unwrap_or("").to_owned();
@@ -507,7 +531,8 @@ impl Outbox {
                 entry.text = text;
             }
             if entry.wants_cancel() {
-                if !matches!(entry.phase, OutPhase::Cancelling { ticket: Some(_) }) {
+                // Enqueue events can trail an ambiguous DELETE. Wait for its inbox check.
+                if !entry.cancel_attempted && !matches!(entry.phase, OutPhase::Cancelling { ticket: Some(_) }) {
                     entry.phase = OutPhase::Cancelling { ticket: None };
                     entry.cancel_attempted = true;
                     actions.cancel_on_server.push(inbox_id.to_owned());
@@ -555,7 +580,7 @@ impl Outbox {
         };
         let entry = self.entries.remove(pos);
         if entry.wants_cancel() || matches!(entry.phase, OutPhase::Cancelling { .. }) {
-            actions.put_back.push(entry.text);
+            actions.put_back.push((entry.id, entry.text));
         } else {
             actions.notice = Some("A queued message was cancelled in another client.".to_owned());
         }
@@ -583,11 +608,8 @@ impl Outbox {
     /// Reconciles `GET /api/session/{id}/inbox` snapshot against the outbox.
     /// Searches the entire bounded response for IDs already in our outbox, capping only how many
     /// foreign/external rows are added and displayed.
-    pub(super) fn apply_inbox_snapshot(&mut self, body: &Value, in_conversation: &HashSet<String>) -> OutboxActions {
+    pub(super) fn apply_inbox_snapshot(&mut self, arr: &[Value], in_conversation: &HashSet<String>) -> OutboxActions {
         let mut actions = OutboxActions::default();
-        let Some(arr) = body.get("data").and_then(Value::as_array).or_else(|| body.as_array()) else {
-            return actions;
-        };
         let mut live_user_ids: HashSet<String> = HashSet::new();
         let mut external_seen = 0usize;
         for item in arr {
@@ -599,7 +621,7 @@ impl Outbox {
                 }
                 continue;
             }
-            if in_conversation.contains(id) {
+            if in_conversation.contains(id) || self.was_returned(id) {
                 continue;
             }
             let text = item.get("payload").and_then(|p| p.get("text")).and_then(Value::as_str).unwrap_or("").to_owned();
@@ -671,18 +693,10 @@ impl Outbox {
                 }
                 OutPhase::LostNeedCheck { message, inbox } => {
                     *inbox = CheckStatus::Absent;
-                    match *message {
-                        CheckStatus::Absent => {
-                            if self.resolve_absent_entry(i, &mut actions, true) {
-                                continue;
-                            }
-                        }
-                        CheckStatus::Needed => {
-                            // Phase 2: inbox confirmed absent, now check `GET /message/{id}` so
-                            // delivery between the two reads cannot appear absent from both.
-                            actions.check_messages.push(id);
-                        }
-                        CheckStatus::InFlight(_) => {}
+                    if *message == CheckStatus::Needed {
+                        // Phase 2: inbox confirmed absent, now check `GET /message/{id}` so
+                        // delivery between the two reads cannot appear absent from both.
+                        actions.check_messages.push(id);
                     }
                     i += 1;
                 }
@@ -695,20 +709,16 @@ impl Outbox {
     }
 
     /// Called when `GET /api/session/{id}/message/{msg_id}` returns 404 (confirmed NOT delivered).
-    pub(super) fn on_message_absent(&mut self, msg_id: &str) -> OutboxActions {
+    pub(super) fn on_message_absent(&mut self, msg_id: &str, ticket: u64) -> OutboxActions {
         let mut actions = OutboxActions::default();
         let Some(pos) = self.entries.iter().position(|e| e.id == msg_id) else {
             return actions;
         };
-        if let OutPhase::LostNeedCheck { message, inbox } = &mut self.entries[pos].phase {
-            *message = CheckStatus::Absent;
-            let inbox_status = *inbox;
-            if inbox_status == CheckStatus::Absent {
-                self.resolve_absent_entry(pos, &mut actions, true);
-            } else if inbox_status == CheckStatus::Needed && self.entries[pos].wish.is_some() {
-                self.entries[pos].wish = None;
-                actions.notice = Some("Could not check message status with OpenCode. Try again.".to_owned());
-            }
+        if let OutPhase::LostNeedCheck { message, inbox } = &self.entries[pos].phase
+            && *message == CheckStatus::InFlight(ticket)
+            && *inbox == CheckStatus::Absent
+        {
+            self.resolve_absent_entry(pos, &mut actions, true);
         }
         actions
     }
@@ -765,7 +775,7 @@ impl Outbox {
         match self.entries[pos].wish.take() {
             Some(PendingWish::Cancel) => {
                 let removed = self.entries.remove(pos);
-                actions.put_back.push(removed.text);
+                actions.put_back.push((removed.id, removed.text));
                 true
             }
             Some(PendingWish::Resend) => {
@@ -802,7 +812,7 @@ impl Outbox {
             | OutPhase::Failed(_)
             | OutPhase::UncertainConfirmed => {
                 let removed = self.entries.remove(pos);
-                actions.put_back.push(removed.text);
+                actions.put_back.push((removed.id, removed.text));
             }
             OutPhase::Queued { .. } => {
                 self.entries[pos].wish = Some(PendingWish::Cancel);
@@ -824,7 +834,7 @@ impl Outbox {
             OutPhase::LostNeedCheck { message, inbox } => {
                 if !may_have_session {
                     let removed = self.entries.remove(pos);
-                    actions.put_back.push(removed.text);
+                    actions.put_back.push((removed.id, removed.text));
                 } else {
                     // Last click wins: overwrites any prior `Resend` wish.
                     self.entries[pos].wish = Some(PendingWish::Cancel);
@@ -872,7 +882,7 @@ impl Outbox {
         match result {
             Ok(_) => {
                 let removed = self.entries.remove(pos);
-                actions.put_back.push(removed.text);
+                actions.put_back.push((removed.id, removed.text));
             }
             Err(RequestError::Refused { status: 404 | 409, .. }) => {
                 if already_in_conversation {
@@ -905,6 +915,7 @@ impl Outbox {
             }
             Err(RequestError::Refused { status, tag, message }) => {
                 self.entries[pos].wish = None;
+                self.entries[pos].cancel_attempted = false;
                 self.entries[pos].phase = OutPhase::Queued { external: false };
                 actions.notice = Some(format_refusal(*status, tag, message));
             }

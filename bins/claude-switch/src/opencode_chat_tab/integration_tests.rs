@@ -183,7 +183,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     let now = Instant::now();
     let out = {
         let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
-        let _ = pane.text(now, "Hello OpenCode");
+        let _ = pane.paste(now, "Hello OpenCode", None);
         pane.key(now, &key(KeyName::Enter))
     };
     assert!(out.checkpoint_send, "first send stages id+planned_session for checkpoint before dispatch");

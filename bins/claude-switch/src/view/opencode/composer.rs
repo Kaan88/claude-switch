@@ -15,7 +15,9 @@ use mdshared_ui::menu::{Item, MarkedItem};
 use mdshared_ui::platform;
 use mdshared_ui::submenu::{Cascade, MarkedNode, Outcome as CascadeOutcome};
 use mdshared_ui::textarea::{Area, AreaColors, ContextMenu, ContextSection, MenuAction, Outcome, TabKey, TextArea};
-use mdshared_ui::textfield::{EditLabels, FieldInput, FieldOutcome, Preedit};
+#[cfg(test)]
+use mdshared_ui::textfield::Preedit;
+use mdshared_ui::textfield::{EditLabels, FieldInput, FieldOutcome};
 use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
@@ -270,6 +272,7 @@ impl Composer {
         changed
     }
 
+    #[cfg(test)]
     pub fn ime_caret(&self) -> Option<Rect> {
         if let Some(picker) = &self.picker
             && let Some(root) = picker.cascade.menu(0)
@@ -1117,6 +1120,7 @@ impl Composer {
         self.map_editor_outcome(o)
     }
 
+    #[cfg(test)]
     pub fn preedit_input(&mut self, preedit: Option<Preedit>) -> ComposerAction {
         if let Some(picker) = &mut self.picker {
             if let Some(root) = picker.cascade.menu_mut(0)

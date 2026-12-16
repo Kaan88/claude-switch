@@ -1663,20 +1663,24 @@ impl AppState {
             // after an update restart, keep them as UPDATE_RETRY so autosave preserves the offer.
             let offered =
                 if self.win_file.restore_tabs == RestoreTabs::Never { offer::UPDATE_RETRY } else { offer::MANUAL };
+            if self.restore.pending.iter().all(|row| row.opencode_companion.is_some())
+                && (self.autosave.writing.is_some() || self.autosave.tabs_retry.waiting(now))
+            {
+                return false;
+            }
             let mut auto = VecDeque::new();
-            let mut deferred_any = false;
+            let deferred_before = self.restore.deferred.len();
             while let Some(mut row) = self.restore.pending.pop_front() {
                 if row.opencode_companion.is_some() {
                     row.offered = offered;
                     self.restore.deferred.push_back(row);
-                    deferred_any = true;
                 } else {
                     auto.push_back(row);
                 }
             }
             self.restore.pending = auto;
             if self.restore.pending.is_empty() {
-                if deferred_any {
+                if self.restore.deferred.len() > deferred_before {
                     // Persist the deferred offer tag before clearing the update-restart marker so
                     // a crash before the next autosave does not drop the UPDATE_RETRY row.
                     if let Some(file) = path(&self.source) {
@@ -1685,7 +1689,15 @@ impl AppState {
                         } else {
                             self.rows_to_save(rows(&self.tabs, true))
                         };
-                        let _ = self.commit_tab_rows(&file, own);
+                        if let Err(e) = self.commit_tab_rows(&file, own) {
+                            self.restore.pending.extend(self.restore.deferred.drain(deferred_before..));
+                            if self.autosave.tabs_retry.failed(now) {
+                                self.error("Could not save the OpenCode reopen offer", e.to_string());
+                            }
+                            self.autosave_soon(now);
+                            return false;
+                        }
+                        self.autosave.tabs_retry.succeeded();
                     }
                     self.restore.after_update = false;
                     self.restart_restored();
@@ -3676,9 +3688,24 @@ mod tests {
         app.load_tab_restore();
         assert_eq!(app.restore.pending.len(), 1);
 
+        // Refuse a competing snapshot first. The restart marker and companion must survive.
+        std::fs::write(&file, "[]").unwrap();
+        let now = Instant::now();
+        assert!(!app.restore_tabs_if_always(now));
+        assert!(app.info.is_some());
+        assert!(app.restore.after_update && app.restore.restarted);
+        assert!(restart::pending(&file, std::time::SystemTime::now()));
+        assert_eq!(app.restore.pending.len(), 1);
+        assert!(app.restore.deferred.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+
+        std::fs::write(&file, &initial_text).unwrap();
+        assert!(!app.restore_tabs_if_always(now));
+        assert!(app.restore.after_update, "do not retry on every event while the write is blocked");
+
         // restore_tabs_if_always must NOT launch the companion, must defer it as UPDATE_RETRY
         // (not MANUAL), must clear after_update + restarted, and must delete terminal-tabs.restart.
-        let now = Instant::now();
+        let now = now + autosave::SAFETY;
         assert!(!app.restore_tabs_if_always(now), "companion must be offered, never auto-launched");
         assert!(app.tabs.list.is_empty());
         assert!(!app.restore.after_update, "update restore finished when no tabs auto-open");

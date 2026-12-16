@@ -178,7 +178,7 @@ fn reconnect_after_sse_cut_bumps_generation_and_delivers_inflight_ticket_once_as
 
     let hub = Hub::with_config(test_hub_config(reg_path));
     let (machine, log) = TestMachine::with_handler(|_, input| match input {
-        Input::Command(Command::Send { id, text }) => vec![Effect::Call {
+        Input::Command(Command::Send { id, text, .. }) => vec![Effect::Call {
             ticket: 77,
             request: Request::Prompt { session: "ses_1".into(), id: id.clone(), text: text.clone() },
         }],
@@ -189,7 +189,7 @@ fn reconnect_after_sse_cut_bumps_generation_and_delivers_inflight_ticket_once_as
     log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
 
     // Fire a prompt and wait until the server has received it and is holding at the gate.
-    assert!(port.send(Command::Send { id: "msg_1".into(), text: "hello".into() }));
+    assert!(port.send(Command::Send { operation: 1, id: "msg_1".into(), text: "hello".into() }));
     entered_rx.recv_timeout(Duration::from_secs(5)).expect("request reached gate");
 
     // Cut the SSE stream while ticket 77 is still in flight.
@@ -465,7 +465,7 @@ fn mutating_commands_of_one_chat_execute_in_strict_order() {
     let port = hub.open(Attach::default(), machine, || {});
     log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
 
-    assert!(port.send(Command::Send { id: "msg_1".into(), text: "burst".into() }));
+    assert!(port.send(Command::Send { operation: 1, id: "msg_1".into(), text: "burst".into() }));
     m_entered_rx.recv_timeout(Duration::from_secs(5)).expect("SetModel reached server");
 
     // While SetModel is held, SetAgent and Prompt must NOT have been sent yet!
@@ -543,7 +543,7 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
         Update::Items { reset: false, upsert: vec![dummy_item(1, "ab"), dummy_item(2, "c")], remove: vec![] },
         10
     ));
-    assert!(!push_coalesced(&mut q, Update::PutBack("draft".into()), 10));
+    assert!(!push_coalesced(&mut q, Update::PutBack { id: "draft".into(), text: "draft".into() }, 10));
     assert!(!push_coalesced(
         &mut q,
         Update::Status(Box::new(Status { notice: Some("3".into()), ..Status::default() })),
@@ -553,7 +553,7 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
     assert_eq!(q.len(), 4);
     assert!(matches!(&q[0], Update::Status(s) if s.notice.as_deref() == Some("2")));
     assert!(matches!(&q[1], Update::Items { upsert, .. } if upsert.len() == 2));
-    assert_eq!(q[2], Update::PutBack("draft".into()));
+    assert_eq!(q[2], Update::PutBack { id: "draft".into(), text: "draft".into() });
     assert!(matches!(&q[3], Update::Status(s) if s.notice.as_deref() == Some("3")));
 
     // Live wake throttling check.
@@ -683,7 +683,7 @@ fn unsupported_version_disables_mutations_and_recovers_when_replaced() {
 
     let hub = Hub::with_config(test_hub_config(reg_path.clone()));
     let (machine, log) = TestMachine::with_handler(|_, input| match input {
-        Input::Command(Command::Send { id, text }) => vec![Effect::Call {
+        Input::Command(Command::Send { id, text, .. }) => vec![Effect::Call {
             ticket: 55,
             request: Request::Prompt { session: "ses_1".into(), id: id.clone(), text: text.clone() },
         }],
@@ -695,7 +695,7 @@ fn unsupported_version_disables_mutations_and_recovers_when_replaced() {
         xs.iter().any(|i| matches!(i, Input::Link(LinkState::Unsupported { version, .. }) if version == "3.0.0"))
     });
     // Mutating requests on Unsupported are refused locally as NotSent.
-    assert!(port.send(Command::Send { id: "msg_1".into(), text: "blocked".into() }));
+    assert!(port.send(Command::Send { operation: 1, id: "msg_1".into(), text: "blocked".into() }));
     log.wait_for(Duration::from_secs(5), |xs| {
         xs.iter().any(|i| matches!(i, Input::Reply { ticket: 55, result: Err(RequestError::NotSent) }))
     });
@@ -788,7 +788,7 @@ fn unauthorized_reply_still_settles_queued_mutations_once_as_lost() {
     server.set_password("pw-new");
     server.write_registration(&reg_path);
 
-    assert!(port.send(Command::Send { id: "msg_1".into(), text: "go".into() }));
+    assert!(port.send(Command::Send { operation: 1, id: "msg_1".into(), text: "go".into() }));
     log.wait_for(Duration::from_secs(5), |xs| {
         xs.iter()
             .any(|i| matches!(i, Input::Reply { ticket: 101, result: Err(RequestError::Refused { status: 401, .. }) }))
@@ -859,14 +859,17 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
         )],
         remove: Vec::new(),
     };
-    assert!(!push_coalesced(&mut q, Update::PutBack("first".into()), 2));
+    assert!(!push_coalesced(&mut q, Update::PutBack { id: "first".into(), text: "first".into() }, 2));
     assert!(!push_coalesced(&mut q, item(1), 2));
     // Queue is now at capacity (len == 2). Incoming `PutBack("second")` triggers overflow AND
     // must NOT be dropped!
-    assert!(push_coalesced(&mut q, Update::PutBack("second".into()), 2));
+    assert!(push_coalesced(&mut q, Update::PutBack { id: "second".into(), text: "second".into() }, 2));
     assert_eq!(
         q.iter().cloned().collect::<Vec<_>>(),
-        vec![Update::PutBack("first".into()), Update::PutBack("second".into())]
+        vec![
+            Update::PutBack { id: "first".into(), text: "first".into() },
+            Update::PutBack { id: "second".into(), text: "second".into() }
+        ]
     );
 
     // 2. End-to-end Hub + Chat overflow: pane drops stale updates, keeps PutBack, and receives a
@@ -914,7 +917,7 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
     // oversized Send that produces `Update::PutBack` on top of the full queue!
     std::thread::sleep(Duration::from_millis(200));
     let oversized = "x".repeat(1024 * 1024 + 8);
-    assert!(port.send(Command::Send { id: "msg_big".into(), text: oversized.clone() }));
+    assert!(port.send(Command::Send { operation: 1, id: "msg_big".into(), text: oversized.clone() }));
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_put_back = false;
@@ -923,7 +926,7 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
     while Instant::now() < deadline && !(saw_put_back && saw_reset_with_msg && saw_status) {
         for upd in port.drain() {
             match upd {
-                Update::PutBack(t) if t == oversized => saw_put_back = true,
+                Update::PutBack { text: t, .. } if t == oversized => saw_put_back = true,
                 Update::Items { reset: true, upsert, .. } => {
                     if upsert.iter().any(
                         |(_, it)| matches!(&it.kind, ItemKind::Prompt { text, .. } if text == "hello before overflow"),
