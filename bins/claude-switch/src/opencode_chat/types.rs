@@ -560,6 +560,71 @@ pub enum Request {
     },
 }
 
+/// Revert-state requirement for a request that can admit a new turn or resolve an undo.
+#[derive(Clone, Copy)]
+pub(crate) enum RevertPrecondition<'a> {
+    Unstaged,
+    Confirmed(&'a RevertInfo),
+}
+
+impl RevertPrecondition<'_> {
+    pub(crate) fn check(self, staged: Option<&RevertInfo>) -> Result<(), RequestError> {
+        match (self, staged) {
+            (Self::Unstaged, None) => Ok(()),
+            (Self::Unstaged, Some(_)) => Err(RevertWriteBlock::Staged.error()),
+            (Self::Confirmed(expected), Some(current)) if current.same_boundary(expected) => Ok(()),
+            (Self::Confirmed(_), _) => Err(RevertWriteBlock::Changed.error()),
+        }
+    }
+}
+
+impl Request {
+    pub(crate) fn revert_precondition(&self) -> Option<(&str, RevertPrecondition<'_>)> {
+        match self {
+            Self::Prompt { session, .. } | Self::RunCommand { session, .. } | Self::Compact { session } => {
+                Some((session, RevertPrecondition::Unstaged))
+            }
+            Self::CommitRevertPrompt { session, expected, .. } | Self::RevertClear { session, expected } => {
+                Some((session, RevertPrecondition::Confirmed(expected)))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RevertWriteBlock {
+    Unverified,
+    Staged,
+    Changed,
+}
+
+impl RevertWriteBlock {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Unverified => "SessionNotVerified",
+            Self::Staged => "RevertStaged",
+            Self::Changed => "RevertChanged",
+        }
+    }
+
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
+        [Self::Unverified, Self::Staged, Self::Changed].into_iter().find(|reason| reason.tag() == tag)
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Unverified => "Waiting for OpenCode to synchronize the session and staged undo.",
+            Self::Staged => "An undo is staged. Review it before sending, or Redo to restore the hidden messages.",
+            Self::Changed => REVERT_CHANGED,
+        }
+    }
+
+    pub(crate) fn error(self) -> RequestError {
+        RequestError::Refused { status: 409, tag: self.tag().into(), message: self.message().into() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestError {
     /// It never left this computer: it can be made again.
@@ -618,4 +683,9 @@ pub enum Effect {
 /// One chat's state. `now` is passed in, so tests need no clock.
 pub trait Machine: Send {
     fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect>;
+
+    /// Recheck ordered writes against state that may have changed since their effects were emitted.
+    fn validate_dispatch(&self, _request: &Request) -> Result<(), RequestError> {
+        Ok(())
+    }
 }

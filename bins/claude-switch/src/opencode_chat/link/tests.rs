@@ -310,20 +310,26 @@ fn revert_writes_recheck_the_boundary_at_the_server_before_transmitting() {
     let expected =
         crate::opencode_chat::session::actions::parse_revert(&json!({"messageID": "msg_old", "files": []})).unwrap();
     let cancel = CancelHandle::new();
-    for request in [
-        Request::CommitRevertPrompt {
-            session: "ses_1".into(),
-            id: "msg_prompt".into(),
-            text: "draft".into(),
-            expected: expected.clone(),
-        },
-        Request::RevertClear { session: "ses_1".into(), expected },
+    for (request, tag) in [
+        (
+            Request::CommitRevertPrompt {
+                session: "ses_1".into(),
+                id: "msg_prompt".into(),
+                text: "draft".into(),
+                expected: expected.clone(),
+            },
+            "RevertChanged",
+        ),
+        (Request::RevertClear { session: "ses_1".into(), expected }, "RevertChanged"),
+        (Request::Prompt { session: "ses_1".into(), id: "msg_normal".into(), text: "draft".into() }, "RevertStaged"),
+        (Request::RunCommand { session: "ses_1".into(), name: "review".into(), text: "src".into() }, "RevertStaged"),
+        (Request::Compact { session: "ses_1".into() }, "RevertStaged"),
     ] {
         assert!(
-            matches!(client.call(&request, &cancel), Err(RequestError::Refused { status: 409, tag, .. }) if tag == "RevertChanged")
+            matches!(client.call(&request, &cancel), Err(RequestError::Refused { status: 409, tag: actual, .. }) if actual == tag)
         );
     }
-    assert_eq!(server.requests().len(), 2, "only the two session reads may reach OpenCode");
+    assert_eq!(server.requests().len(), 5, "only the five session reads may reach OpenCode");
     assert!(server.requests().iter().all(|req| req.method == "GET"));
 }
 
@@ -403,17 +409,21 @@ fn not_sent_vs_lost_is_strict_and_effectful_requests_are_never_retried() {
         .unwrap_err();
     assert_eq!(err, RequestError::NotSent);
 
-    // 2. Server accepts TCP and drops BEFORE reading the request:
-    // Client has already handed bytes to the kernel socket, so it cannot be certain -> Lost!
+    // 2. A lost preflight reply could not have admitted the prompt. Block the write.
     let server = FakeServer::start("pw", "2.5.1");
     server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": {"id": "ses_1"}}),
+    });
     let client = cfg.client(cfg.read_registration().unwrap());
 
     server.cut_next_connections_before_read(1);
     let err = client
         .call(&Request::Prompt { session: "ses_1".into(), id: "msg_2".into(), text: "hi".into() }, &cancel)
         .unwrap_err();
-    assert_eq!(err, RequestError::Lost);
+    assert!(matches!(err, RequestError::Refused { tag, .. } if tag == "SessionNotVerified"));
+    assert!(server.requests().iter().all(|r| r.method != "POST"));
 
     // 3. Server reads the request and cuts BEFORE responding -> Lost, and NEVER retried!
     server.on_next("POST", "/api/session/ses_1/prompt", ResponseAction::CutAfterRead);

@@ -6,6 +6,7 @@
 //!
 //! Security and resilience guarantees:
 //! - Loopback only (`127.0.0.1` via [`LoopbackConnector`], no proxies, no redirects).
+//! - Bearer tokens are only sent over the socket that answered the unauthenticated health probe.
 //! - Bearer token is never logged, formatted in `Debug`, or echoed in error messages.
 //! - Version-sensitive: tolerates unknown fields, drops mistyped optional fields, and returns an
 //!   explicit [`UnavailableReason`] instead of fabricating zeros when a response is malformed,
@@ -513,8 +514,7 @@ pub enum DetailOutcome {
 
 // ---- loopback HTTP transport & discovery ----------------------------------------------------
 
-fn build_agent(connect_timeout: Duration, request_timeout: Duration, cancel: &CancelHandle) -> (Agent, SendState) {
-    let send_state = SendState::default();
+fn build_agent(connect_timeout: Duration, request_timeout: Duration, cancel: &CancelHandle) -> Agent {
     let config = Agent::config_builder()
         .https_only(false)
         .proxy(None)
@@ -525,24 +525,38 @@ fn build_agent(connect_timeout: Duration, request_timeout: Duration, cancel: &Ca
         .accept("application/json")
         .timeout_connect(Some(connect_timeout))
         .timeout_global(Some(request_timeout))
-        .max_idle_connections(0)
-        .max_idle_connections_per_host(0)
+        .max_idle_connections(1)
+        .max_idle_connections_per_host(1)
         .build();
-    let connector =
-        LoopbackConnector::new(connect_timeout, Some(request_timeout), CANCEL_POLL, send_state.clone(), cancel.clone());
-    (Agent::with_parts(config, connector, DefaultResolver::default()), send_state)
+    let connector = LoopbackConnector::new(
+        connect_timeout,
+        Some(request_timeout),
+        CANCEL_POLL,
+        SendState::default(),
+        cancel.clone(),
+    )
+    .single_connection();
+    Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
-fn check_health(endpoint: &Endpoint, cancel: &CancelHandle) -> bool {
+fn check_health(agent: &Agent, endpoint: &Endpoint, cancel: &CancelHandle) -> bool {
     if cancel.is_cancelled()
         || !is_pid_alive(endpoint.pid)
         || (endpoint.token.is_some() && endpoint.instance_id.is_none())
     {
         return false;
     }
-    let (agent, _) = build_agent(HEALTH_CONNECT_TIMEOUT, HEALTH_REQUEST_TIMEOUT, cancel);
     let url = format!("http://127.0.0.1:{}/health", endpoint.port);
-    let Ok(mut resp) = agent.get(&url).call() else { return false };
+    let Ok(mut resp) = agent
+        .get(&url)
+        .header("Connection", "keep-alive")
+        .config()
+        .timeout_global(Some(HEALTH_REQUEST_TIMEOUT))
+        .build()
+        .call()
+    else {
+        return false;
+    };
     if resp.status().as_u16() != 200 {
         return false;
     }
@@ -571,16 +585,16 @@ fn rpc_post(
     if cancel.is_cancelled() {
         return Err(UnavailableReason::RpcError("Cancelled".to_owned()));
     }
-    let (agent, _) = build_agent(connect_timeout, request_timeout, cancel);
+    let agent = build_agent(connect_timeout, request_timeout, cancel);
     let url = format!("http://127.0.0.1:{}/rpc/{method}", endpoint.port);
     let body_bytes =
         serde_json::to_vec(params).map_err(|_| UnavailableReason::RpcError("Failed to encode RPC request".into()))?;
-    // A cached PID can outlive its listener. Verify the unauthenticated identity immediately
-    // before each RPC, including discovery probes that use the bearer token.
-    if !check_health(endpoint, cancel) || cancel.is_cancelled() {
+    // Reading the entire health body returns its socket to this agent's private pool.
+    // The connector refuses to dial again if the socket was closed or cannot be reused.
+    if !check_health(&agent, endpoint, cancel) || cancel.is_cancelled() {
         return Err(UnavailableReason::RpcError("Could not verify the Magic Context endpoint".to_owned()));
     }
-    let mut req = agent.post(&url).header("Content-Type", "application/json");
+    let mut req = agent.post(&url).header("Content-Type", "application/json").header("Connection", "close");
     if let Some(tok) = &endpoint.token {
         req = req.header("Authorization", &format!("Bearer {}", tok.as_str()));
     }
@@ -643,7 +657,8 @@ fn discover_endpoint_with_scope(
                 return None;
             }
             let candidate = Endpoint { port: rec.port, pid: rec.pid, token: rec.token, instance_id: rec.instance_id };
-            if check_health(&candidate, cancel) {
+            let agent = build_agent(HEALTH_CONNECT_TIMEOUT, HEALTH_REQUEST_TIMEOUT, cancel);
+            if check_health(&agent, &candidate, cancel) {
                 return Some((candidate, String::new()));
             }
         }
@@ -1282,6 +1297,7 @@ mod tests {
         routes: MockRoutes,
         seen_auth: Arc<Mutex<Vec<Option<String>>>>,
         health_identity: Arc<Mutex<Option<String>>>,
+        close_after_health: Arc<AtomicBool>,
         health_hits: Arc<AtomicUsize>,
         connections: Arc<AtomicUsize>,
         shutdown: Arc<AtomicBool>,
@@ -1306,6 +1322,8 @@ mod tests {
             let expected_tok = token.map(str::to_owned);
             let health_identity = Arc::new(Mutex::new(instance_id.map(str::to_owned)));
             let health_inst = Arc::clone(&health_identity);
+            let close_after_health = Arc::new(AtomicBool::new(false));
+            let close_health = Arc::clone(&close_after_health);
 
             let thread = std::thread::spawn(move || {
                 for incoming in listener.incoming() {
@@ -1319,65 +1337,84 @@ mod tests {
                     t_conns.fetch_add(1, Ordering::SeqCst);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                     let Ok(mut reader) = stream.try_clone().map(BufReader::new) else { continue };
-                    let mut req_line = String::new();
-                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                        continue;
-                    }
-                    let mut parts = req_line.split_whitespace();
-                    let method = parts.next().unwrap_or("").to_owned();
-                    let path = parts.next().unwrap_or("").to_owned();
-                    let mut content_len = 0usize;
-                    let mut auth_header = None;
+                    let mut health_passed = false;
                     loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
                             break;
                         }
-                        let trimmed = line.trim_end_matches(['\r', '\n']);
-                        if trimmed.is_empty() {
-                            break;
-                        }
-                        if let Some((k, v)) = trimmed.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case("content-length") {
-                                content_len = v.trim().parse().unwrap_or(0);
-                            } else if k.trim().eq_ignore_ascii_case("authorization") {
-                                auth_header = Some(v.trim().to_owned());
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_owned();
+                        let path = parts.next().unwrap_or("").to_owned();
+                        let mut content_len = 0usize;
+                        let mut auth_header = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim_end_matches(['\r', '\n']);
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = trimmed.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                    auth_header = Some(v.trim().to_owned());
+                                }
                             }
                         }
-                    }
-                    let mut body = vec![0u8; content_len];
-                    if content_len > 0 {
-                        let _ = reader.read_exact(&mut body);
-                    }
-                    if path == "/health" && method == "GET" {
-                        t_health.fetch_add(1, Ordering::SeqCst);
-                        let mut res = serde_json::Map::new();
-                        res.insert("ok".into(), Value::Bool(true));
-                        res.insert("pid".into(), Value::from(pid));
-                        if let Some(inst) = health_inst.lock().unwrap().as_ref() {
-                            res.insert("instance_id".into(), Value::String(inst.clone()));
+                        let mut body = vec![0u8; content_len];
+                        if content_len > 0 {
+                            let _ = reader.read_exact(&mut body);
                         }
-                        write_json(&mut stream, 200, &Value::Object(res));
-                        continue;
-                    }
-                    t_auth.lock().unwrap().push(auth_header.clone());
-                    if let Some(exp) = &expected_tok
-                        && auth_header.as_deref() != Some(format!("Bearer {exp}").as_str())
-                    {
-                        write_json(&mut stream, 401, &json!({ "error": "Unauthorized" }));
-                        continue;
-                    }
-                    let matched = t_routes
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .rev()
-                        .find(|(m, p, _, _)| *m == method && *p == path)
-                        .map(|(_, _, st, b)| (*st, b.clone()));
-                    if let Some((st, val)) = matched {
-                        write_json(&mut stream, st, &val);
-                    } else {
-                        write_json(&mut stream, 404, &json!({ "error": "not found" }));
+                        if path == "/health" && method == "GET" {
+                            assert!(auth_header.is_none(), "/health must be unauthenticated");
+                            t_health.fetch_add(1, Ordering::SeqCst);
+                            let mut res = serde_json::Map::new();
+                            res.insert("ok".into(), Value::Bool(true));
+                            res.insert("pid".into(), Value::from(pid));
+                            if let Some(inst) = health_inst.lock().unwrap().as_ref() {
+                                res.insert("instance_id".into(), Value::String(inst.clone()));
+                            }
+                            write_json(&mut stream, 200, &Value::Object(res), true);
+                            if close_health.load(Ordering::SeqCst) {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                break;
+                            }
+                            health_passed = true;
+                            continue;
+                        }
+                        t_auth.lock().unwrap().push(auth_header.clone());
+                        if !health_passed {
+                            write_json(
+                                &mut stream,
+                                403,
+                                &json!({"error": "health required on this connection"}),
+                                false,
+                            );
+                            break;
+                        }
+                        if let Some(exp) = &expected_tok
+                            && auth_header.as_deref() != Some(format!("Bearer {exp}").as_str())
+                        {
+                            write_json(&mut stream, 401, &json!({ "error": "Unauthorized" }), false);
+                            break;
+                        }
+                        let matched = t_routes
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .rev()
+                            .find(|(m, p, _, _)| *m == method && *p == path)
+                            .map(|(_, _, st, b)| (*st, b.clone()));
+                        if let Some((st, val)) = matched {
+                            write_json(&mut stream, st, &val, false);
+                        } else {
+                            write_json(&mut stream, 404, &json!({ "error": "not found" }), false);
+                        }
+                        break;
                     }
                 }
             });
@@ -1390,6 +1427,7 @@ mod tests {
                 routes,
                 seen_auth,
                 health_identity,
+                close_after_health,
                 health_hits,
                 connections,
                 shutdown,
@@ -1433,16 +1471,19 @@ mod tests {
         }
     }
 
-    fn write_json(stream: &mut TcpStream, status: u16, body: &Value) {
+    fn write_json(stream: &mut TcpStream, status: u16, body: &Value, keep_alive: bool) {
         let bytes = serde_json::to_vec(body).unwrap();
+        let connection = if keep_alive { "keep-alive" } else { "close" };
         let head = format!(
-            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
             bytes.len()
         );
         let _ = stream.write_all(head.as_bytes());
         let _ = stream.write_all(&bytes);
         let _ = stream.flush();
-        let _ = stream.shutdown(Shutdown::Both);
+        if !keep_alive {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     /// Captured `SidebarSnapshot` JSON shape matching cached `rpc-types.ts`.
@@ -1767,6 +1808,34 @@ mod tests {
             );
             assert_eq!(server.seen_auth.lock().unwrap().len(), 1, "no RPC may reach the replacement listener");
         }
+    }
+
+    #[test]
+    fn authenticated_rpc_uses_only_the_health_socket_and_fails_if_that_socket_closes() {
+        let pid = u64::from(std::process::id());
+        let server = FakeMagicServer::start(pid, Some("instance"), Some("local-token"));
+        server.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
+        let endpoint = Endpoint {
+            port: server.port,
+            pid,
+            instance_id: Some("instance".into()),
+            token: Some(SecretToken("local-token".into())),
+        };
+        let cancel = CancelHandle::new();
+        let send =
+            || rpc_post(&endpoint, "sidebar-snapshot", &json!({}), RPC_CONNECT_TIMEOUT, RPC_REQUEST_TIMEOUT, &cancel);
+        assert!(send().is_ok());
+        assert_eq!(
+            server.connections.load(Ordering::SeqCst),
+            1,
+            "health and the authorized POST must share one connection"
+        );
+        assert_eq!(server.seen_auth.lock().unwrap().len(), 1);
+
+        server.close_after_health.store(true, Ordering::SeqCst);
+        assert!(send().is_err());
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2, "the library must not dial a replacement socket");
+        assert_eq!(server.seen_auth.lock().unwrap().len(), 1, "the bearer must not reach another connection");
     }
 
     #[test]

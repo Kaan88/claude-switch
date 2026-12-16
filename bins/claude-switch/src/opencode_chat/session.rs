@@ -36,7 +36,7 @@ use crate::opencode_chat::panels::{
 };
 use crate::opencode_chat::types::{
     Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef, REVERT_CHANGED, Request,
-    RequestError, RevertBusy, RevertInfo, RunState, Status, Update,
+    RequestError, RevertBusy, RevertInfo, RevertWriteBlock, RunState, Status, Update,
 };
 
 pub fn new_message_id() -> String {
@@ -190,6 +190,7 @@ pub struct Chat {
     actions: ActionsState,
 
     sync: Option<SyncState>,
+    replaying_sync: bool,
     session_metadata_unknown: bool,
     session_metadata_retry_at: Option<Instant>,
     revert_revision: u64,
@@ -250,6 +251,7 @@ impl Chat {
             panels,
             actions: ActionsState::default(),
             sync: None,
+            replaying_sync: false,
             session_metadata_unknown: has_session,
             session_metadata_retry_at: None,
             revert_revision: 0,
@@ -283,6 +285,7 @@ impl Chat {
 
     fn session_sync_pending(&self) -> bool {
         self.sync.is_some()
+            || self.replaying_sync
             || self.session_metadata_unknown
             || (self.planned_session.is_some() && !self.planned_session_absent)
     }
@@ -784,18 +787,12 @@ impl Chat {
                     }
                 }
             }
-            "session.revert.cleared" => {
+            "session.revert.cleared" | "session.revert.committed" => {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
                     self.set_revert(None);
                     self.actions.clear_put_back();
                     self.refresh_after_revert_change(effects, false);
-                }
-            }
-            "session.revert.committed" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
-                    self.set_revert(None);
-                    self.actions.clear_put_back();
-                    self.refresh_after_revert_change(effects, false);
+                    self.dispatch_pending_sends(now, effects);
                 }
             }
             "session.inbox.enqueued" => {
@@ -1374,16 +1371,13 @@ impl Chat {
                 let was_commit_revert = self.outbox.is_commit_revert(&id);
                 let actions = self.outbox.on_prompt_reply(&id, ticket, result.as_ref(), already, self.connected, now);
                 self.apply_outbox_actions(actions, effects);
+                self.note_revert_write_block(&result, effects);
                 if was_commit_revert {
                     match &result {
                         Ok(_) if self.actions.revert.is_some() => {
                             self.refresh_after_revert_change(effects, true);
                         }
                         Err(RequestError::Lost | RequestError::Unreadable(_)) => {
-                            self.resync_after_ambiguous_action(effects);
-                        }
-                        Err(RequestError::Refused { tag, .. }) if tag == "RevertChanged" => {
-                            self.notice = Some(REVERT_CHANGED.to_owned());
                             self.resync_after_ambiguous_action(effects);
                         }
                         _ => {}
@@ -1489,6 +1483,7 @@ impl Chat {
                 if self.actions.pending_command.as_ref().is_some_and(|cmd| cmd.id == id) {
                     self.actions.pending_command = None;
                 }
+                self.note_revert_write_block(&result, effects);
                 match result {
                     Ok(_) => {
                         if self.actions.revert.is_some() {
@@ -1512,38 +1507,41 @@ impl Chat {
                     }
                 }
             }
-            PendingCall::Compact { id, raw } => match result {
-                Ok(body) => {
-                    let data = body.get("data").filter(|v| v.is_object()).unwrap_or(&body);
-                    if let Some(id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        self.actions.remember_compaction_inbox_id(id);
+            PendingCall::Compact { id, raw } => {
+                self.note_revert_write_block(&result, effects);
+                match result {
+                    Ok(body) => {
+                        let data = body.get("data").filter(|v| v.is_object()).unwrap_or(&body);
+                        if let Some(id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            self.actions.remember_compaction_inbox_id(id);
+                        }
+                        if self.actions.revert.is_some() {
+                            self.refresh_after_revert_change(effects, true);
+                        }
                     }
-                    if self.actions.revert.is_some() {
-                        self.refresh_after_revert_change(effects, true);
+                    Err(RequestError::NotSent) => {
+                        self.actions.compaction = CompactionState::Idle;
+                        self.notice = Some("Could not send /compact to OpenCode.".to_owned());
+                        if let Some(raw) = raw {
+                            self.return_prompt(id, raw, effects);
+                        }
+                    }
+                    Err(RequestError::Refused { status, tag, message }) => {
+                        self.actions.compaction = CompactionState::Idle;
+                        self.notice = Some(format_refusal(status, &tag, &message));
+                        if let Some(raw) = raw {
+                            self.return_prompt(id, raw, effects);
+                        }
+                    }
+                    Err(RequestError::Lost | RequestError::Unreadable(_)) => {
+                        self.actions.compaction = CompactionState::Idle;
+                        self.notice = Some(
+                            "Could not confirm whether compaction started on OpenCode — refreshing session.".to_owned(),
+                        );
+                        self.resync_after_ambiguous_action(effects);
                     }
                 }
-                Err(RequestError::NotSent) => {
-                    self.actions.compaction = CompactionState::Idle;
-                    self.notice = Some("Could not send /compact to OpenCode.".to_owned());
-                    if let Some(raw) = raw {
-                        self.return_prompt(id, raw, effects);
-                    }
-                }
-                Err(RequestError::Refused { status, tag, message }) => {
-                    self.actions.compaction = CompactionState::Idle;
-                    self.notice = Some(format_refusal(status, &tag, &message));
-                    if let Some(raw) = raw {
-                        self.return_prompt(id, raw, effects);
-                    }
-                }
-                Err(RequestError::Lost | RequestError::Unreadable(_)) => {
-                    self.actions.compaction = CompactionState::Idle;
-                    self.notice = Some(
-                        "Could not confirm whether compaction started on OpenCode — refreshing session.".to_owned(),
-                    );
-                    self.resync_after_ambiguous_action(effects);
-                }
-            },
+            }
             PendingCall::RevertStage { message_id, restore_text } => {
                 self.actions.revert_busy = None;
                 self.actions.pending_revert_stage = None;
@@ -1792,6 +1790,7 @@ impl Chat {
         }
         let Some(sync) = self.sync.take() else { return };
         let generation = sync.generation;
+        self.replaying_sync = true;
         self.session_metadata_unknown = sync.overflowed;
 
         if let Some(body) = &sync.session_body {
@@ -1828,6 +1827,7 @@ impl Chat {
         for event in &sync.buffered_events {
             self.apply_event(now, event, effects);
         }
+        self.replaying_sync = false;
 
         if sync.overflowed
             && self.connected
@@ -2675,6 +2675,20 @@ impl Chat {
         self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
     }
 
+    fn note_revert_write_block(&mut self, result: &Result<Value, RequestError>, effects: &mut Vec<Effect>) {
+        let Err(RequestError::Refused { tag, .. }) = result else { return };
+        let Some(reason) = RevertWriteBlock::from_tag(tag) else { return };
+        self.notice = Some(reason.message().to_owned());
+        let refresh = match reason {
+            RevertWriteBlock::Unverified => !self.session_sync_pending() && !self.actions.has_in_flight_revert(),
+            RevertWriteBlock::Staged => self.actions.revert.is_none(),
+            RevertWriteBlock::Changed => true,
+        };
+        if refresh {
+            self.resync_after_ambiguous_action(effects);
+        }
+    }
+
     fn current_status(&self) -> Status {
         let revert = self.actions.revert.as_ref().map(|r| {
             let mut copy = r.clone();
@@ -2762,6 +2776,17 @@ impl Chat {
 }
 
 impl Machine for Chat {
+    fn validate_dispatch(&self, request: &Request) -> Result<(), RequestError> {
+        let Some((session, precondition)) = request.revert_precondition() else { return Ok(()) };
+        if self.session_sync_pending()
+            || self.session.as_deref() != Some(session)
+            || (self.actions.has_in_flight_revert() && !matches!(request, Request::RevertClear { .. }))
+        {
+            return Err(RevertWriteBlock::Unverified.error());
+        }
+        precondition.check(self.actions.revert.as_ref())
+    }
+
     fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect> {
         let mut effects = Vec::new();
         match input {

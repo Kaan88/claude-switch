@@ -19,7 +19,6 @@ const MAX_COMMAND_NAME_CHARS: usize = 96;
 const MAX_COMMAND_DESC_CHARS: usize = 160;
 const MAX_COMPACTION_PREVIEW_BYTES: usize = 16 * 1024;
 const MAX_COMPACTION_INBOX_IDS: usize = 64;
-const MAX_REVERT_FILES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingSlashCommand {
@@ -246,9 +245,7 @@ pub(crate) fn parse_revert(value: &Value) -> Option<RevertInfo> {
     let mut files = Vec::new();
     if let Some(value) = obj.get("files").filter(|value| !value.is_null()) {
         let arr = value.as_array()?;
-        if arr.len() > MAX_REVERT_FILES {
-            return None;
-        }
+        files.reserve(arr.len());
         for f in arr {
             let path = f.get("file").and_then(Value::as_str).filter(|s| !s.is_empty())?;
             let additions = f.get("additions").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;

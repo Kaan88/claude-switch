@@ -307,6 +307,38 @@ fn undo_confirm_card_warns_about_files_stages_with_choice_and_redo_clears() {
 }
 
 #[test]
+fn large_redo_card_bounds_the_preview_and_confirms_the_full_file_list() {
+    let port = TestPort::default();
+    let mut status = ready_status_with_commands();
+    status.revert = Some(RevertInfo {
+        message_id: "msg_u2".into(),
+        part_id: None,
+        snapshot: None,
+        files: (0..257)
+            .map(|i| RevertFile {
+                file: format!("file-{i:03}.txt"),
+                additions: 1,
+                deletions: 0,
+                status: "modified".into(),
+            })
+            .collect(),
+        hidden_messages: 1,
+    });
+    let expected = status.revert.clone().unwrap();
+    port.push(Update::Status(Box::new(status)));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), "/redo".into());
+    let now = Instant::now();
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(
+        pane.revert.test_file_summary().as_deref(),
+        Some("file-000.txt, file-001.txt, file-002.txt, and 254 more")
+    );
+    assert!(port.take_commands().is_empty());
+    pane.key(Some(&KeyName::Char('1')), Mods::default(), None, false, now + Duration::from_secs(1));
+    assert_eq!(port.take_commands(), vec![Command::RevertClear { expected, restore_files: true }]);
+}
+
+#[test]
 fn slash_terminal_opens_terminal_event() {
     let port = TestPort::default();
     port.push(Update::Status(Box::new(ready_status_with_commands())));

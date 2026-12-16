@@ -164,6 +164,10 @@ fn reconnect_after_sse_cut_bumps_generation_and_delivers_inflight_ticket_once_as
     let reg_path = dir.join("service.json");
     let server = FakeServer::start("pw-rec", "2.5.1");
     server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": {"id": "ses_1"}}),
+    });
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -426,6 +430,10 @@ fn mutating_commands_of_one_chat_execute_in_strict_order() {
     let reg_path = dir.join("service.json");
     let server = FakeServer::start("pw-order", "2.5.1");
     server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": {"id": "ses_1"}}),
+    });
 
     let (m_entered_tx, m_entered_rx) = mpsc::channel();
     let (m_release_tx, m_release_rx) = mpsc::channel();
@@ -483,6 +491,86 @@ fn mutating_commands_of_one_chat_execute_in_strict_order() {
 
     let all_posts: Vec<String> = server.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
     assert_eq!(all_posts, vec!["/api/session/ses_1/model", "/api/session/ses_1/agent", "/api/session/ses_1/prompt"]);
+}
+
+#[test]
+fn staged_revert_vetoes_each_already_queued_turn_write_without_stalling_the_queue() {
+    use crate::opencode_chat::session::Chat;
+    use crate::opencode_chat::types::SendState;
+
+    let dir = Scratch::created("oc-hub-revert-queued");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-revert", "2.5.1");
+    server.write_registration(&reg_path);
+    // Leave server preflight metadata unstaged so only the coordinator's known event can veto.
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": {"id": "ses_1", "agent": "build"}}),
+    });
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    server.on_next(
+        "POST",
+        "/api/session/ses_1/model",
+        ResponseAction::Gate {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+            inner: Box::new(ResponseAction::Empty { status: 400 }),
+        },
+    );
+    server.on_next("POST", "/api/session/ses_1/agent", ResponseAction::Empty { status: 204 });
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let attach = Attach { folder: dir.to_path_buf(), session: Some("ses_1".into()), ..Attach::default() };
+    let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), || {});
+    let wait_for = |pred: &dyn Fn(&Status) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if port.drain().iter().any(|u| matches!(u, Update::Status(status) if pred(status))) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "did not reach expected chat status");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_for(&|s| matches!(s.link, LinkState::Ready { .. }) && !s.session_sync_pending);
+    assert!(port.send(Command::Model(ModelRef { provider: "stub".into(), id: "beta".into(), variant: None })));
+    entered_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(port.send(Command::Send { operation: 1, id: "msg_prompt".into(), text: "keep this".into() }));
+    assert!(port.send(Command::Slash {
+        operation: 2,
+        id: "cs_action_slash".into(),
+        name: "review".into(),
+        text: "src".into(),
+        raw: "/review src".into(),
+    }));
+    assert!(port.send(Command::Compact { operation: 3, id: "cs_action_compact".into(), raw: Some("/compact".into()) }));
+    assert!(port.send(Command::Agent("build".into())));
+    wait_for(&|s| s.acknowledged_operation >= 3 && s.outgoing.len() == 3);
+    server.push_event(&json!({"type": "session.revert.staged", "id": "blocked-by-revert", "data": {
+        "sessionID": "ses_1", "revert": {"messageID": "msg_boundary", "files": []}
+    }}));
+    wait_for(&|s| s.revert.is_some());
+    release_tx.send(()).unwrap();
+
+    assert!(server.wait_for_requests(Duration::from_secs(4), |requests| {
+        requests.iter().any(|r| r.path == "/api/session/ses_1/agent")
+    }));
+    let updates = port.drain();
+    assert!(updates.iter().any(|u| matches!(u, Update::Status(s) if s.outgoing.iter().any(|item| {
+       item.text == "keep this" && matches!(&item.state, SendState::Failed(reason) if reason.contains("staged"))
+    }))));
+    for draft in ["/review src", "/compact"] {
+        assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text == draft)));
+    }
+    assert!(server.requests().iter().all(|r| !matches!(
+        r.path.as_str(),
+        "/api/session/ses_1/prompt" | "/api/session/ses_1/command" | "/api/session/ses_1/compact"
+    )));
+    assert_eq!(
+        server.requests().iter().filter(|r| r.path == "/api/session/ses_1").count(),
+        1,
+        "vetoed writes never reach worker preflight"
+    );
 }
 
 #[test]

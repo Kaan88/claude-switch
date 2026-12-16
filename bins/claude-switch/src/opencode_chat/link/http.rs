@@ -17,7 +17,7 @@ use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport};
 
 use super::service::Registration;
-use crate::opencode_chat::types::{Decision, ModelRef, Request, RequestError};
+use crate::opencode_chat::types::{Decision, ModelRef, Request, RequestError, RevertWriteBlock};
 
 const USER_AGENT: &str = concat!("claude-switch/", env!("CARGO_PKG_VERSION"));
 /// Default response cap (16 MiB).
@@ -159,6 +159,7 @@ pub(crate) struct LoopbackConnector {
     cancel_poll: Duration,
     send_state: SendState,
     cancel: CancelHandle,
+    single_connection: Option<AtomicBool>,
 }
 
 impl LoopbackConnector {
@@ -169,7 +170,14 @@ impl LoopbackConnector {
         send_state: SendState,
         cancel: CancelHandle,
     ) -> Self {
-        Self { connect_timeout, read_timeout, cancel_poll, send_state, cancel }
+        Self { connect_timeout, read_timeout, cancel_poll, send_state, cancel, single_connection: None }
+    }
+
+    /// Pins the lifetime of an agent to its first TCP connection. If the HTTP pool
+    /// cannot return that socket, even a library retry must fail before dialing.
+    pub(crate) fn single_connection(mut self) -> Self {
+        self.single_connection = Some(AtomicBool::new(false));
+        self
     }
 }
 
@@ -187,6 +195,9 @@ impl Connector<()> for LoopbackConnector {
     fn connect(&self, details: &ConnectionDetails, _chained: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
         if self.cancel.is_cancelled() {
             return Err(cancelled_err());
+        }
+        if self.single_connection.as_ref().is_some_and(|connected| connected.swap(true, Ordering::SeqCst)) {
+            return Err(ureq::Error::ConnectionFailed);
         }
         let addrs: Vec<SocketAddr> = details.addrs.iter().copied().collect();
         if addrs.is_empty() {
@@ -662,23 +673,17 @@ impl HttpClient {
     /// Executes one [`types::Request`]. Effectful requests are never retried.
     pub fn call(&self, request: &Request, cancel: &CancelHandle) -> Result<Value, RequestError> {
         let encoded = encode_request(request)?;
-        if let Request::CommitRevertPrompt { session, expected, .. } | Request::RevertClear { session, expected } =
-            request
-        {
+        if let Some((session, precondition)) = request.revert_precondition() {
             // Recheck when the worker is ready to write, after any coordinator queue wait.
             // The v2 mutation endpoints do not expose an atomic precondition.
-            let read = encode_request(&Request::Session { session: session.clone() })?;
-            let current = self
-                .call_encoded(&read, cancel)
-                .ok()
-                .and_then(|body| crate::opencode_chat::session::actions::session_revert(&body, session).ok());
-            if !matches!(current, Some(Some(revert)) if revert.same_boundary(expected)) {
-                return Err(RequestError::Refused {
-                    status: 409,
-                    tag: "RevertChanged".into(),
-                    message: crate::opencode_chat::types::REVERT_CHANGED.into(),
-                });
-            }
+            let read = encode_request(&Request::Session { session: session.to_owned() })?;
+            let body = self.call_encoded(&read, cancel).map_err(|error| match error {
+                RequestError::Refused { status: 401, .. } | RequestError::NotSent => error,
+                _ => RevertWriteBlock::Unverified.error(),
+            })?;
+            let current = crate::opencode_chat::session::actions::session_revert(&body, session)
+                .map_err(|()| RevertWriteBlock::Unverified.error())?;
+            precondition.check(current.as_ref())?;
         }
         self.call_encoded(&encoded, cancel)
     }

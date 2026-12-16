@@ -722,50 +722,79 @@ impl FakeMagicRpc {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut req_line = String::new();
-                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                            continue;
-                        }
-                        let mut parts = req_line.split_whitespace();
-                        let _method = parts.next().unwrap_or("");
-                        let path = parts.next().unwrap_or("");
-                        let mut content_len = 0usize;
-                        let mut auth = String::new();
                         loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
                                 break;
                             }
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                } else if k.eq_ignore_ascii_case("authorization") {
-                                    auth = v.trim().to_owned();
+                            let mut parts = req_line.split_whitespace();
+                            let _method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let mut content_len = 0usize;
+                            let mut auth = String::new();
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    } else if k.eq_ignore_ascii_case("authorization") {
+                                        auth = v.trim().to_owned();
+                                    }
                                 }
                             }
-                        }
-                        if content_len > 0 {
-                            let mut body = vec![0u8; content_len];
-                            let _ = reader.read_exact(&mut body);
-                        }
-                        let (status, body) = if path == "/health" {
-                            h_hits.fetch_add(1, Ordering::Relaxed);
-                            (200, json!({"ok": true, "pid": pid, "instance_id": inst, "version": "0.49.143"}))
-                        } else if auth != format!("Bearer {tok}") {
-                            (401, json!({"error": "unauthorized"}))
-                        } else if path == "/rpc/sidebar-snapshot" {
-                            if m_flag.load(Ordering::Relaxed) {
-                                (200, json!({"usagePercentage": "not-a-number"}))
-                            } else {
+                            if content_len > 0 {
+                                let mut body = vec![0u8; content_len];
+                                let _ = reader.read_exact(&mut body);
+                            }
+                            let (status, body) = if path == "/health" {
+                                h_hits.fetch_add(1, Ordering::Relaxed);
+                                (200, json!({"ok": true, "pid": pid, "instance_id": inst, "version": "0.49.143"}))
+                            } else if auth != format!("Bearer {tok}") {
+                                (401, json!({"error": "unauthorized"}))
+                            } else if path == "/rpc/sidebar-snapshot" {
+                                if m_flag.load(Ordering::Relaxed) {
+                                    (200, json!({"usagePercentage": "not-a-number"}))
+                                } else {
+                                    (
+                                        200,
+                                        json!({
+                                            "usagePercentage": 41.2,
+                                            "inputTokens": 82400,
+                                            "contextLimit": 200000,
+                                            "executeThreshold": 75.0,
+                                            "systemPromptTokens": 4200,
+                                            "docTokens": 8000,
+                                            "compartmentTokens": 12000,
+                                            "compartmentCount": 3,
+                                            "factTokens": 2400,
+                                            "memoryTokens": 6000,
+                                            "memoryCount": 14,
+                                            "memoryBlockCount": 2,
+                                            "profileTokens": 1800,
+                                            "conversationTokens": 31000,
+                                            "toolCallTokens": 12000,
+                                            "toolDefinitionTokens": 5000,
+                                            "pendingOpsCount": 0,
+                                            "historianRunning": false,
+                                            "futureUnknownField": {"ignored": true}
+                                        }),
+                                    )
+                                }
+                            } else if path == "/rpc/status-detail" {
+                                d_hits.fetch_add(1, Ordering::Relaxed);
                                 (
                                     200,
                                     json!({
+                                        "pluginVersion": "0.49.143",
                                         "usagePercentage": 41.2,
                                         "inputTokens": 82400,
                                         "contextLimit": 200000,
                                         "executeThreshold": 75.0,
                                         "systemPromptTokens": 4200,
-                                        "docTokens": 8000,
+                                        "docsTokens": 8000,
                                         "compartmentTokens": 12000,
                                         "compartmentCount": 3,
                                         "factTokens": 2400,
@@ -778,59 +807,36 @@ impl FakeMagicRpc {
                                         "toolDefinitionTokens": 5000,
                                         "pendingOpsCount": 0,
                                         "historianRunning": false,
-                                        "futureUnknownField": {"ignored": true}
+                                        "activeTags": 12,
+                                        "droppedTags": 3,
+                                        "totalTags": 15,
+                                        "activeBytes": 98000,
+                                        "lastNudgeTokens": 1200,
+                                        "protectedTagCount": 2,
+                                        "historyBlockTokens": 12000,
+                                        "lastResponseTime": 1734000000000i64,
+                                        "cacheRemainingMs": 180000,
+                                        "isSubagent": false,
+                                        "cacheExpired": false,
+                                        "cacheTtl": "5m",
+                                        "unknownFutureDetailField": [1, 2, 3]
                                     }),
                                 )
+                            } else {
+                                (404, json!({"error": "not found"}))
+                            };
+                            let payload = body.to_string();
+                            let connection = if path == "/health" { "keep-alive" } else { "close" };
+                            let resp = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{payload}",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            if path != "/health" {
+                                break;
                             }
-                        } else if path == "/rpc/status-detail" {
-                            d_hits.fetch_add(1, Ordering::Relaxed);
-                            (
-                                200,
-                                json!({
-                                    "pluginVersion": "0.49.143",
-                                    "usagePercentage": 41.2,
-                                    "inputTokens": 82400,
-                                    "contextLimit": 200000,
-                                    "executeThreshold": 75.0,
-                                    "systemPromptTokens": 4200,
-                                    "docsTokens": 8000,
-                                    "compartmentTokens": 12000,
-                                    "compartmentCount": 3,
-                                    "factTokens": 2400,
-                                    "memoryTokens": 6000,
-                                    "memoryCount": 14,
-                                    "memoryBlockCount": 2,
-                                    "profileTokens": 1800,
-                                    "conversationTokens": 31000,
-                                    "toolCallTokens": 12000,
-                                    "toolDefinitionTokens": 5000,
-                                    "pendingOpsCount": 0,
-                                    "historianRunning": false,
-                                    "activeTags": 12,
-                                    "droppedTags": 3,
-                                    "totalTags": 15,
-                                    "activeBytes": 98000,
-                                    "lastNudgeTokens": 1200,
-                                    "protectedTagCount": 2,
-                                    "historyBlockTokens": 12000,
-                                    "lastResponseTime": 1734000000000i64,
-                                    "cacheRemainingMs": 180000,
-                                    "isSubagent": false,
-                                    "cacheExpired": false,
-                                    "cacheTtl": "5m",
-                                    "unknownFutureDetailField": [1, 2, 3]
-                                }),
-                            )
-                        } else {
-                            (404, json!({"error": "not found"}))
-                        };
-                        let payload = body.to_string();
-                        let resp = format!(
-                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                            payload.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));

@@ -62,6 +62,29 @@ enum CardKind {
 }
 
 impl CardKind {
+    fn file_summary(&self) -> Option<String> {
+        const FILES_SHOWN: usize = 3;
+        let expected = match self {
+            Self::Undo { .. } => return None,
+            Self::CommitSend { expected, .. } | Self::Redo { expected } => expected,
+        };
+        if expected.files.is_empty() {
+            return None;
+        }
+        let mut names = expected
+            .files
+            .iter()
+            .take(FILES_SHOWN)
+            .map(|file| collapse_single_line(&file.file, 36))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = expected.files.len().saturating_sub(FILES_SHOWN);
+        if more > 0 {
+            names.push_str(&format!(", and {more} more"));
+        }
+        Some(names)
+    }
+
     fn choice_count(&self) -> usize {
         match self {
             Self::Undo { .. } => 2,
@@ -229,6 +252,9 @@ impl RevertCard {
                     p.paragraph_height(Face::Semibold, 12.0, inner_w, &redo_warning(expected.files.len())).ceil() + 4.0;
             }
         }
+        if let Some(files) = state.kind.file_summary() {
+            h += p.paragraph_height(Face::Ui, 12.0, inner_w, &files).ceil() + 4.0;
+        }
         let choices = state.kind.choice_count() as f32;
         h += 6.0 + CHOICE_H * choices + CHOICE_GAP * (choices - 1.0).max(0.0);
         if state.hint.is_some() {
@@ -326,6 +352,11 @@ impl RevertCard {
             }
         }
 
+        if let Some(files) = state.kind.file_summary() {
+            let h = p.paragraph_height(Face::Ui, 12.0, w, &files).ceil();
+            p.paragraph(Face::Ui, 12.0, x, y, w, &files, pal.muted);
+            y += h + 4.0;
+        }
         y += 6.0;
 
         let cooling = state.is_cooling(now);
@@ -574,6 +605,11 @@ impl RevertCard {
     #[cfg(test)]
     pub fn test_hit_rect(&self, target: RevertHit) -> Option<Rect> {
         self.state.as_ref()?.hits.iter().rev().find_map(|(r, h)| (*h == target).then_some(*r))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_file_summary(&self) -> Option<String> {
+        self.state.as_ref()?.kind.file_summary()
     }
 }
 

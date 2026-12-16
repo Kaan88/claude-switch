@@ -1109,6 +1109,9 @@ impl Outbox {
 /// Formats an HTTP refusal into local UI text with status and safe `_tag` only, never echoing
 /// arbitrary server `message` text (which could reflect credentials or untrusted content).
 pub(super) fn format_refusal(status: u16, tag: &str, _message: &str) -> String {
+    if let Some(reason) = crate::opencode_chat::types::RevertWriteBlock::from_tag(tag) {
+        return reason.message().to_owned();
+    }
     let safe_tag: String =
         tag.trim().chars().take(64).filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).collect();
     if status == 409 || safe_tag == "ConflictError" {

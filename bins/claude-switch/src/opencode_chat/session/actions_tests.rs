@@ -509,6 +509,55 @@ fn sending_waits_for_successful_session_metadata_and_replayed_revert_state() {
 }
 
 #[test]
+fn a_waiting_prompt_retries_only_after_all_buffered_revert_events_are_replayed() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    h.settle_sync(two_turn_messages(), Value::Null, json!({"data": {}}));
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_retry".into(), text: "keep this draft".into() }));
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(ticket, Err(RequestError::NotSent));
+    h.connect();
+    h.event(json!({"id": "inbox", "type": "session.inbox.enqueued", "data": {
+        "sessionID": "ses_1", "inboxID": "msg_other", "item": {"type": "user", "payload": {"text": "other client"}}
+    }}));
+    h.event(json!({"id": "staged", "type": "session.revert.staged", "data": {
+        "sessionID": "ses_1", "revert": {"messageID": "msg_u2"}
+    }}));
+    h.settle_sync(two_turn_messages(), Value::Null, json!({"data": {}}));
+    assert!(h.status.revert.is_some());
+    assert!(h.status.outgoing.iter().any(|item| item.text == "keep this draft"));
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
+
+    h.event(json!({"id": "clear", "type": "session.revert.cleared", "data": {"sessionID": "ses_1"}}));
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_retry")).is_some());
+}
+
+#[test]
+fn a_large_revert_synchronizes_and_uses_the_complete_boundary_for_send_and_redo() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    let files: Vec<_> = (0..257).map(|i| json!({"file": format!("file-{i:03}.txt"), "additions": 1})).collect();
+    h.settle_sync(two_turn_messages(), json!({"messageID": "msg_u2", "files": files}), json!({"data": {}}));
+    assert!(!h.status.session_sync_pending);
+    let expected = h.status.revert.clone().unwrap();
+    assert_eq!(expected.files.len(), 257);
+    let mut stale = expected.clone();
+    stale.files.last_mut().unwrap().additions += 1;
+    h.feed(Input::Command(Command::RevertClear { expected: stale, restore_files: true }));
+    assert!(h.take_call(|r| matches!(r, Request::RevertClear { .. })).is_none());
+    h.feed(Input::Command(Command::SendCommitRevert {
+        operation: 1,
+        id: "msg_branch".into(),
+        text: "new branch".into(),
+        expected: expected.clone(),
+    }));
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::CommitRevertPrompt { .. })).unwrap();
+    h.reply(ticket, Err(RequestError::NotSent));
+    h.feed(Input::Command(Command::RevertClear { expected, restore_files: true }));
+    assert!(h.take_call(|r| matches!(r, Request::RevertClear { .. })).is_some());
+}
+
+#[test]
 fn lost_slash_text_is_returned_once_even_if_disconnect_precedes_the_worker_reply() {
     for disconnect_first in [false, true] {
         let mut h = Harness::attached("ses_1");

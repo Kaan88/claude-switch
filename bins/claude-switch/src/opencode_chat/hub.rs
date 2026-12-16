@@ -968,11 +968,12 @@ impl Coordinator {
             return;
         }
 
-        let next_mutation = self
+        while let Some(queued) = self
             .chats
             .get_mut(&done.chat_id)
-            .and_then(|chat| if chat.mutation_in_flight.is_none() { chat.pending_mutations.pop_front() } else { None });
-        if let Some(queued) = next_mutation {
+            .filter(|chat| chat.mutation_in_flight.is_none())
+            .and_then(|chat| chat.pending_mutations.pop_front())
+        {
             self.dispatch_ordered_mutation(done.chat_id, queued);
             self.drain_local_inputs(now);
         }
@@ -1240,6 +1241,10 @@ impl Coordinator {
         if self.active_conn.is_none() || chat.generation != item.generation {
             self.local_inputs
                 .push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(item.discard_error()) }));
+            return;
+        }
+        if let Err(error) = chat.machine.validate_dispatch(&item.request) {
+            self.local_inputs.push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(error) }));
             return;
         }
         chat.mutation_in_flight = Some((item.generation, item.ticket));
