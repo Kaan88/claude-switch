@@ -100,6 +100,11 @@ Paths are relative to `bins/claude-switch/src/`. The chat-motion line numbers re
   fast answers this can trigger extra exact Markdown layout and evict visible entries from the
   renderer cache.
   (found 2026-12-16 in the chat-motion review)
+- **Medium** — `view/ui/paint/opencode_trial_tests.rs:867–875`. The 2,000-item frame test now
+  compares against 200 items (3× limit, 2 s backstop) instead of a fixed 100 ms ceiling, so CI
+  speed no longer fails it. It still catches full-history painting and lost text reuse, but not
+  a cheap extra scan of every item, nor a slowdown that hits both sizes equally.
+  (found 2026-12-16 in the CI timing tests review)
 
 ## Owner's live checks (released in 0.1.17, not yet seen)
 

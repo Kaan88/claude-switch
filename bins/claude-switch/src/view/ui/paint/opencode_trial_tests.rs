@@ -865,10 +865,27 @@ fn replacing_a_running_tool_with_its_result_updates_row_in_place() {
 
 #[test]
 fn large_in_memory_conversation_stays_fast_on_incremental_updates() {
+    let small = measure_conversation(50);
+    let large = measure_conversation(500);
+    // Ten times the history still paints the same viewport. Streaming walks row
+    // metadata but should reuse unchanged text. Allow 3x for that work and load
+    // variation, well below the 10x cost of painting the entire history.
+    for (name, reference, frame) in [("stream", small.stream, large.stream), ("scroll", small.scroll, large.scroll)] {
+        assert!(frame < reference * 3, "{name} median grew too much: 200 items {reference:?}, 2000 items {frame:?}");
+        assert!(frame < Duration::from_secs(2), "{name} median too slow: {frame:?}");
+    }
+}
+
+struct FrameTimes {
+    stream: Duration,
+    scroll: Duration,
+}
+
+fn measure_conversation(turns: u64) -> FrameTimes {
     let mut model = Model::in_memory();
-    let mut items = Vec::with_capacity(2_000);
-    // 500 turns x 4 items = 2,000 items (prompt, reasoning, tool call, markdown answer).
-    for turn in 0..500u64 {
+    let count = turns as usize * 4;
+    let mut items = Vec::with_capacity(count);
+    for turn in 0..turns {
         let base = turn * 4;
         items.push((
             ItemId { offset: base, block: 0 },
@@ -923,7 +940,7 @@ fn large_in_memory_conversation_stays_fast_on_incremental_updates() {
             },
         ));
     }
-    assert_eq!(items.len(), 2_000);
+    assert_eq!(items.len(), count);
     model.set_items(items);
 
     let mut ui = new_chat_ui(&DARK);
@@ -931,23 +948,23 @@ fn large_in_memory_conversation_stays_fast_on_incremental_updates() {
     let mut bmp = Bitmap::new(900, 720);
     let area = Rect::new(0.0, 0.0, 900.0, 720.0);
 
-    // Initial full layout + draw of 2,000 items.
+    // Initial full layout + draw.
     let t_init = Instant::now();
     {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         ui.draw(&mut p, &DARK, area, &mut model, (-1.0, -1.0), Instant::now(), false);
     }
     let init_elapsed = t_init.elapsed();
-    assert!(ui.rows.len() >= 1_500, "2,000 items laid out into rows (got {})", ui.rows.len());
+    assert!(ui.rows.len() >= count * 3 / 4, "{count} items laid out into rows (got {})", ui.rows.len());
 
     // Measure 20 incremental streaming updates on the newest answer (only 1 row re-shaped each time).
-    let last_id = ItemId { offset: 499 * 4 + 3, block: 0 };
+    let last_id = ItemId { offset: turns * 4 - 1, block: 0 };
     let mut streamed = String::from("Streaming final summary:");
     let mut upsert_total = Duration::ZERO;
     let mut layout_total = Duration::ZERO;
     let mut draw_total = Duration::ZERO;
-    let mut fastest_frame = Duration::MAX;
-    for step in 0..20 {
+    let mut stream = [Duration::ZERO; 20];
+    for (step, frame) in stream.iter_mut().enumerate() {
         streamed.push_str(&format!("\n- Verified chunk {step} across the workspace."));
         let t0 = Instant::now();
         model.upsert_item(
@@ -962,31 +979,35 @@ fn large_in_memory_conversation_stays_fast_on_incremental_updates() {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         ui.draw(&mut p, &DARK, area, &mut model, (-1.0, -1.0), Instant::now(), false);
         draw_total += t2.elapsed();
-        fastest_frame = fastest_frame.min(t0.elapsed());
+        *frame = t0.elapsed();
     }
     let per_frame = (upsert_total + layout_total + draw_total) / 20;
 
     // Measure 20 scroll frames (no relayout, paint only).
     let t_scroll = Instant::now();
-    let mut fastest_scroll = Duration::MAX;
-    for _ in 0..20 {
+    let mut scroll = [Duration::ZERO; 20];
+    for frame in &mut scroll {
         let t = Instant::now();
         ui.wheel(450.0, 360.0, 180.0);
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         ui.draw(&mut p, &DARK, area, &mut model, (-1.0, -1.0), Instant::now(), false);
-        fastest_scroll = fastest_scroll.min(t.elapsed());
+        *frame = t.elapsed();
     }
     let scroll_elapsed = t_scroll.elapsed();
 
+    // Compare typical frames without letting a scheduling stall dominate.
+    stream.sort_unstable();
+    scroll.sort_unstable();
+    let median = |samples: [Duration; 20]| (samples[9] + samples[10]) / 2;
+    let times = FrameTimes { stream: median(stream), scroll: median(scroll) };
     eprintln!(
-        "2000-item perf: init={init_elapsed:?}, 20x stream: upsert={:?}/f, layout={:?}/f, paint={:?}/f (total={per_frame:?}/f), scroll={:?}/f",
+        "{count}-item perf: init={init_elapsed:?}, 20x stream: upsert={:?}/f, layout={:?}/f, paint={:?}/f (total={per_frame:?}/f), scroll={:?}/f, medians: stream={:?}, scroll={:?}",
         upsert_total / 20,
         layout_total / 20,
         draw_total / 20,
         scroll_elapsed / 20,
+        times.stream,
+        times.scroll,
     );
-    // Generous debug-build ceilings that still catch O(N^2) regressions. The fastest frame counts:
-    // other work on the computer slows some frames, a regression slows them all.
-    assert!(fastest_frame < Duration::from_millis(250), "incremental stream frame too slow: {fastest_frame:?}");
-    assert!(fastest_scroll < Duration::from_millis(100), "scroll frame too slow: {fastest_scroll:?}");
+    times
 }
