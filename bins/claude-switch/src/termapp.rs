@@ -632,8 +632,10 @@ impl AppState {
         let id = tab.id;
         let pane = tab.focused_pane();
         let term = tab.focused_term();
-        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Retry))
-            && k.name == Some(KeyName::Enter)
+        if matches!(
+            tab.opencode_lookup,
+            Some(crate::resume_tabs::TerminalLookup::Retry | crate::resume_tabs::TerminalLookup::Confirm)
+        ) && k.name == Some(KeyName::Enter)
         {
             if !k.repeat && k.mods == Default::default() {
                 self.retry_opencode_lookup(id);

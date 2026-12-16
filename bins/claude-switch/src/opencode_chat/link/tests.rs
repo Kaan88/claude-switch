@@ -828,3 +828,22 @@ fn session_moved_after_attach_blocks_the_last_prompt_preflight() {
     assert!(matches!(result, Err(RequestError::Refused { status: 409, .. })));
     assert!(server.requests().iter().all(|r| r.method == "GET"));
 }
+
+#[test]
+fn undo_with_files_rechecks_project_before_writing() {
+    let dir = Scratch::created("oc-undo-preflight");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("private", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data":{"id":"ses_1","projectID":"other","location":{"directory":"C:/repo"}}}),
+    });
+    let config = fast_config(reg_path);
+    let client = config.client(config.read_registration().unwrap());
+    let undo = Request::RevertStage { session: "ses_1".into(), message_id: "msg_1".into(), files: true };
+    let result = client.call_in_location(&undo, &CancelHandle::new(), Some((Path::new("C:/repo"), Some("proj"))));
+    assert!(matches!(result, Err(RequestError::Refused { status: 409, .. })));
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(server.requests()[0].method, "GET");
+}

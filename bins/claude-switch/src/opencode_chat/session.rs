@@ -1984,6 +1984,13 @@ impl Chat {
     }
 
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
+        // Ask replies use the urgent queue and bypass ordered mutation validation.
+        // A child snapshot may arrive before the root's location is verified.
+        if (self.wrong_location || self.session_sync_pending())
+            && matches!(command, Command::Permission { .. } | Command::FormReply { .. } | Command::FormCancel { .. })
+        {
+            return;
+        }
         match command {
             Command::CheckSession { request, session } => self.check_session(request, session, effects),
             Command::ListSessions { request } => self.list_sessions(request, effects),
@@ -2777,7 +2784,7 @@ impl Chat {
                     _ => None,
                 }))
                 .collect(),
-            asks: self.asks.snapshot(),
+            asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
             has_earlier: self.conversation.has_earlier(),
             loaded: self.loaded,
             session_sync_pending: self.session_sync_pending(),
@@ -2837,7 +2844,8 @@ impl Machine for Chat {
         let Some((session, precondition)) = request.revert_precondition() else { return Ok(()) };
         if self.session_sync_pending()
             || self.session.as_deref() != Some(session)
-            || (self.actions.has_in_flight_revert() && !matches!(request, Request::RevertClear { .. }))
+            || (self.actions.has_in_flight_revert()
+                && !matches!(request, Request::RevertClear { .. } | Request::RevertStage { .. }))
         {
             return Err(RevertWriteBlock::Unverified.error());
         }

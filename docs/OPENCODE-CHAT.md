@@ -22,7 +22,8 @@ as the fallback. There is no web view or OpenCode crate dependency.
   **New session** opens another blank chat. Choosing a conversation opens its own tab or focuses
   its existing tab, even when the picker was opened in a blank chat. If a session moved,
   choosing it in the new project reconnects its existing tab there, keeping the draft and
-  reconciling unsent messages without sending them. This also works if the first create reply
+  reconciling unsent messages without sending them. Unfinished answers and rejection reasons
+  follow the tab in memory and reappear when matching requests load. This also works if the first create reply
   was lost and the server verifies the planned session ID. If a send or Take Back is still
   being saved, wait for the save to finish and select the session again.
 - The terminal tab menu and palette offer **Open in Switch's chat** or **Browse sessions in
@@ -41,12 +42,15 @@ as the fallback. There is no web view or OpenCode crate dependency.
   applies to the eligible OpenCode tabs in that batch. A saved draft, unconfirmed session or
   unsent message always returns to native chat. Automatic restore keeps the saved mode and defers
   saved terminal IDs for a click. For a terminal without an ID, Switch looks up the newest
-  root session in the folder. It checks the resolved ID before launching the terminal, skips
+  root session in the folder. If automatic restore finds one, press Enter or choose
+  **Reopen session in OpenCode** from the tab menu to confirm the launch. Switch checks the
+  exact ID again after confirmation or when a lookup result is over five seconds old. It skips
   duplicates with a notice and starts fresh only for an empty list. The terminal tab opens
   immediately in its saved position and shows **Finding the session…**. Claude tabs and keyboard
   shortcuts work while the lookup runs. Switch saves the original row in place until the terminal
   starts. If verification fails, press Enter in the tab or choose **Retry session lookup** in
-  its tab menu.
+  its tab menu. Under **Never**, an update recovery offer survives until the terminal starts,
+  the chat picker is confirmed or the tab is closed.
   Each lookup has five seconds across all pages and checks. Duplicate detection uses native
   chat IDs and terminals launched in that batch. Earlier terminal launch hints cannot block a
   chat from reopening. Saved split shells reopen in their own tabs

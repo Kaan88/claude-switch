@@ -2413,7 +2413,8 @@ fn finding_6_ask_key_matches_session_id_revision_and_locks_after_lost_reply() {
 
     // Reconnect bumps revision so pre-reconnect key is rejected.
     h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
-    let child_key_reconn = h.status.asks[0].key().clone();
+    assert!(h.status.asks.is_empty(), "wait for the reconnected session to verify its location");
+    let child_key_reconn = h.chat.asks.snapshot()[0].key().clone();
     assert!(child_key_reconn.revision > child_key_v3.revision, "reconnect must bump ask revision");
 }
 
@@ -3019,4 +3020,29 @@ fn a_buffered_enqueue_invalidates_an_older_message_absence_check() {
     h.reply_all_sync_empty(session);
     assert_eq!(h.cancel_count(), 1);
     assert!(h.put_backs.is_empty());
+}
+
+#[test]
+fn rejected_attachment_hides_and_blocks_child_permissions_and_forms() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (child, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    h.reply(child, Ok(json!({"data":[{"id":"ses_child","parentID":"ses_001","title":"Worker"}]})));
+    let (meta, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
+    h.reply(meta, Ok(json!({"data":{"id":"ses_001","location":{"directory":"/moved"}}})));
+    assert!(h.status.wrong_location);
+    let (p, _) = h.take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child")).unwrap();
+    let (f, _) = h.take_call(|r| matches!(r, Request::Forms { session } if session == "ses_child")).unwrap();
+    h.reply(p, Ok(json!({"data":[{"id":"per_child","sessionID":"ses_child","action":"shell","resources":["echo"],"save":[]}]})));
+    h.reply(f, Ok(json!({"data":[{"id":"frm_child","sessionID":"ses_child","title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}]})));
+    assert!(h.status.asks.is_empty());
+    let asks = h.chat.asks.snapshot();
+    let key = |id: &str| asks.iter().find(|a| a.id() == id).unwrap().key().clone();
+    h.feed(Input::Command(Command::Permission { key: key("per_child"), decision: Decision::Once, message: None }));
+    h.feed(Input::Command(Command::FormReply { key: key("frm_child"), answer: Default::default() }));
+    h.feed(Input::Command(Command::FormCancel { key: key("frm_child") }));
+    assert!(!h.all_calls.iter().any(|r| matches!(
+        r,
+        Request::PermissionReply { .. } | Request::FormReply { .. } | Request::FormCancel { .. }
+    )));
 }

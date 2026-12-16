@@ -122,7 +122,9 @@ impl AppState {
         if let Some(label) = tab.opencode_chat_action() {
             items.insert(0, Item::new(OPEN_IN_CHAT, label));
         }
-        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Retry)) {
+        if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Confirm)) {
+            items.insert(0, Item::new(RETRY_OPENCODE, "Reopen session in OpenCode"));
+        } else if matches!(tab.opencode_lookup, Some(crate::resume_tabs::TerminalLookup::Retry)) {
             items.insert(0, Item::new(RETRY_OPENCODE, "Retry session lookup"));
         }
         // A goal is a Claude session's: a shell or OpenCode tab has no such entries.

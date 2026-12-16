@@ -106,6 +106,10 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    fn asks_mut(&mut self) -> Option<&mut crate::view::opencode::Asks> {
+        None
+    }
+
     /// Draws the pane in `area` (including any pane-local context menu drawn last).
     /// Returns true while animating (requests another frame).
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool;
@@ -488,6 +492,11 @@ impl AppState {
             // Same session and tab, fresh port. Reconcile unsent records exactly
             // as on restart, without submitting the draft or resending anything.
             let tab = self.tabs.get_mut(id).unwrap();
+            if let Some(old) = tab.opencode_chat.as_mut().and_then(|p| p.asks_mut())
+                && let Some(new) = pane.asks_mut()
+            {
+                new.inherit_drafts(old);
+            }
             tab.label = label;
             tab.folder = Some(folder.clone());
             tab.opencode = Some(folder);

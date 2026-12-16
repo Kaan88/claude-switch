@@ -1577,3 +1577,46 @@ fn unseen_form_introduction_blocks_mouse_and_keyboard_submit_until_reviewed() {
             if answer.get("confirm") == Some(&json!(true))));
     }
 }
+
+#[test]
+fn verified_move_keeps_form_answers_and_rejection_until_cards_reload() {
+    use crate::opencode_chat::types::{Attach, Port, SessionTarget, Update};
+    use crate::opencode_chat_tab::HostAction;
+    use crate::view::opencode::OpenCodePane;
+    struct Quiet;
+    impl Port for Quiet {
+        fn send(&self, _: Command) -> bool {
+            panic!("draft was submitted")
+        }
+        fn drain(&self) -> Vec<Update> {
+            vec![]
+        }
+    }
+    let mut app = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+    app.opencode_pane_factory =
+        Some(Box::new(|attach, _, _| Box::new(OpenCodePane::with_attach(Box::new(Quiet), attach, String::new()))));
+    let id = app
+        .open_opencode_chat_tab(
+            Attach { folder: "C:/old".into(), session: Some("ses_1".into()), ..Default::default() },
+            None,
+        )
+        .unwrap();
+    let form = sample_form("q");
+    let perm = sample_permission("p", vec![]);
+    let old = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+    old.set(&[form.clone(), perm.clone()]);
+    old.drafts.get_mut(&draft_key(&form)).unwrap().fields[1].text_entry_mut().unwrap().field.set_text("answer");
+    old.reject_fields.get_mut(&draft_key(&perm)).unwrap().field.set_text("reason");
+    old.suspend();
+    let source = app.open_opencode_chat_tab(Attach { folder: "C:/new".into(), ..Default::default() }, None).unwrap();
+    let target = SessionTarget { id: "ses_1".into(), project: None };
+    app.apply_opencode_actions(source, Instant::now(), vec![HostAction::OpenSession(Some(target))]);
+    assert_eq!(app.tabs.active, Some(id));
+    let new = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+    new.set(&[]);
+    assert!(new.is_empty());
+    new.set(std::slice::from_ref(&form));
+    new.set(&[form.clone(), perm.clone()]);
+    assert_eq!(new.drafts[&draft_key(&form)].fields[1].text_entry().unwrap().field.text(), "answer");
+    assert_eq!(new.reject_fields[&draft_key(&perm)].field.text(), "reason");
+}

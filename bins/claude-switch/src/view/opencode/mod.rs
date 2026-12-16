@@ -41,7 +41,8 @@ use crate::view::model::Model;
 use crate::view::ui::{self, Reading, Ui};
 use crate::view::working::Footer;
 
-use self::asks::{AskEvent, Asks};
+use self::asks::AskEvent;
+pub(crate) use self::asks::Asks;
 use self::composer::{Composer, ComposerAction};
 use self::panel::{PanelEvent, SidePanel};
 use self::revert::{RevertAction, RevertCard};
@@ -334,7 +335,11 @@ impl OpenCodePane {
                     self.staged_sends.retain(|s| s.operation > ack);
                     self.adopting_unsent.retain(|s| s.operation > ack);
                     self.staged_take_backs.retain(|s| s.operation > ack);
-                    self.asks.set(&st.asks);
+                    if st.wrong_location || st.session_sync_pending {
+                        self.asks.suspend();
+                    } else {
+                        self.asks.set(&st.asks);
+                    }
                     if self.revert.boundary_changed(st.revert.as_ref()) {
                         self.revert.close();
                         self.composer.set_notice(REVERT_CHANGED);
@@ -2507,6 +2512,10 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    fn asks_mut(&mut self) -> Option<&mut Asks> {
+        Some(&mut self.asks)
+    }
+
     fn browse_sessions_when_ready(&mut self, started_with: Option<String>) {
         self.terminal_picker = true;
         self.started_with = started_with;

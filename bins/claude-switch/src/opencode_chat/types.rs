@@ -605,6 +605,8 @@ pub enum Request {
 /// Revert-state requirement for a request that can admit a new turn or resolve an undo.
 #[derive(Clone, Copy)]
 pub(crate) enum RevertPrecondition<'a> {
+    /// Undo can move an existing boundary. It still needs verified session metadata.
+    Stage,
     Unstaged,
     Confirmed(&'a RevertInfo),
 }
@@ -612,7 +614,7 @@ pub(crate) enum RevertPrecondition<'a> {
 impl RevertPrecondition<'_> {
     pub(crate) fn check(self, staged: Option<&RevertInfo>) -> Result<(), RequestError> {
         match (self, staged) {
-            (Self::Unstaged, None) => Ok(()),
+            (Self::Stage, _) | (Self::Unstaged, None) => Ok(()),
             (Self::Unstaged, Some(_)) => Err(RevertWriteBlock::Staged.error()),
             (Self::Confirmed(expected), Some(current)) if current.same_boundary(expected) => Ok(()),
             (Self::Confirmed(_), _) => Err(RevertWriteBlock::Changed.error()),
@@ -623,6 +625,7 @@ impl RevertPrecondition<'_> {
 impl Request {
     pub(crate) fn revert_precondition(&self) -> Option<(&str, RevertPrecondition<'_>)> {
         match self {
+            Self::RevertStage { session, .. } => Some((session, RevertPrecondition::Stage)),
             Self::Prompt { session, .. } | Self::RunCommand { session, .. } | Self::Compact { session } => {
                 Some((session, RevertPrecondition::Unstaged))
             }
