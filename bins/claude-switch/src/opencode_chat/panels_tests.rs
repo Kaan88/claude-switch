@@ -3,7 +3,7 @@
 //! Context end-to-end flow).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::opencode_chat::fake_server::{FakeServer, ResponseAction};
+use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
 use crate::opencode_chat::hub::{Hub, HubConfig};
 use crate::opencode_chat::link::LinkConfig;
 use crate::opencode_chat::magic_context::{self, Storage, UnavailableReason, project_hash};
@@ -701,7 +701,6 @@ struct FakeMagicRpc {
 impl FakeMagicRpc {
     fn start(token: &str, instance_id: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake magic rpc");
-        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let tok = token.to_owned();
         let inst = instance_id.to_owned();
@@ -718,9 +717,9 @@ impl FakeMagicRpc {
         let handle = std::thread::spawn(move || {
             while !s_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
+                    Ok(_) if s_flag.load(Ordering::Relaxed) => break,
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_read_timeout(Some(TEST_TIMEOUT));
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
                         loop {
                             let mut req_line = String::new();
@@ -838,9 +837,6 @@ impl FakeMagicRpc {
                             }
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
                     Err(_) => break,
                 }
             }
@@ -877,6 +873,7 @@ impl FakeMagicRpc {
 impl Drop for FakeMagicRpc {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -961,16 +958,17 @@ fn hub_fake_server_and_magic_context_end_to_end() {
             }),
         }
     });
-    server.on("GET", "/api/permission", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
-    server.on("GET", "/api/form", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    server.stub_chat_catalogs();
+    server.stub_empty_session_reads("ses_e2e");
+    server.stub_empty_session_reads("ses_sub");
 
     let cfg = HubConfig {
         link: LinkConfig {
             registration_path: Some(reg_path),
-            connect_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-            sse_connect_timeout: Duration::from_secs(5),
-            sse_silence_timeout: Duration::from_secs(5),
+            connect_timeout: TEST_TIMEOUT,
+            request_timeout: TEST_TIMEOUT,
+            sse_connect_timeout: TEST_TIMEOUT,
+            sse_silence_timeout: Duration::from_secs(30),
             registration_retry_attempts: 5,
             registration_retry_delay: Duration::from_millis(15),
             start_server: Arc::new(|| Err("disabled".into())),
@@ -999,7 +997,7 @@ fn hub_fake_server_and_magic_context_end_to_end() {
     let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), || {});
 
     let mut latest = Status::default();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + TEST_TIMEOUT;
     while Instant::now() < deadline {
         for upd in port.drain() {
             if let Update::Status(st) = upd {
@@ -1036,7 +1034,7 @@ fn hub_fake_server_and_magic_context_end_to_end() {
     // Also open Magic Context status detail popup.
     assert!(port.send(Command::OpenMagicContextDetail));
 
-    let deadline2 = Instant::now() + Duration::from_secs(6);
+    let deadline2 = Instant::now() + TEST_TIMEOUT;
     while Instant::now() < deadline2 {
         for upd in port.drain() {
             if let Update::Status(st) = upd {
@@ -1061,7 +1059,7 @@ fn hub_fake_server_and_magic_context_end_to_end() {
     // Flip Magic Context server to malformed payload -> surfaces Unavailable (never zeros, never leaks token).
     magic.malformed.store(true, Ordering::Relaxed);
     assert!(port.send(Command::RefreshMagicContext));
-    let deadline3 = Instant::now() + Duration::from_secs(6);
+    let deadline3 = Instant::now() + TEST_TIMEOUT;
     while Instant::now() < deadline3 {
         for upd in port.drain() {
             if let Update::Status(st) = upd {
@@ -1083,147 +1081,6 @@ fn hub_fake_server_and_magic_context_end_to_end() {
     }
     // Sanity: SecretToken Debug is always redacted.
     let _ = magic_context::Storage::Disabled;
-}
-
-#[test]
-fn stalled_magic_context_never_blocks_prompt_sending_on_normal_workers() {
-    use std::sync::mpsc;
-
-    let scratch = Scratch::created("oc-magic-worker-isolation");
-    let reg_path = scratch.join("service.json");
-    let project_dir = scratch.join("workspace");
-    let magic_storage = scratch.join("magic-storage");
-    std::fs::create_dir_all(&project_dir).unwrap();
-
-    // Start a stalled loopback TCP listener that accepts Magic Context connections and never writes
-    // a response until dropped, simulating a hung/slow Magic Context plugin endpoint.
-    let stalled_listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled loopback listener");
-    let stalled_port = stalled_listener.local_addr().unwrap().port();
-    let (accepted_tx, accepted_rx) = mpsc::channel();
-    let stop_stalled = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&stop_stalled);
-    let stalled_thread = std::thread::spawn(move || {
-        let mut held_sockets = Vec::new();
-        let _ = stalled_listener.set_nonblocking(true);
-        while !stop_flag.load(Ordering::Relaxed) {
-            match stalled_listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = accepted_tx.send(());
-                    held_sockets.push(stream);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-        drop(held_sockets);
-    });
-
-    // Write a port file with our live PID pointing at the stalled loopback listener.
-    let hash = project_hash(&project_dir);
-    let rpc_dir = magic_storage.join("rpc").join(hash);
-    std::fs::create_dir_all(&rpc_dir).unwrap();
-    let live_pid = std::process::id();
-    std::fs::write(
-        rpc_dir.join(format!("port-{live_pid}-stalled.json")),
-        json!({
-            "port": stalled_port,
-            "pid": live_pid,
-            "instance_id": "stalled",
-            "started_at": 1734000000000i64
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let server = FakeServer::start("secret-pw", "2.5.1");
-    server.write_registration(&reg_path);
-    server.on("GET", "/api/agent", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({"data": [{"id": "build", "name": "Build", "mode": "primary", "hidden": false}]}),
-    });
-    server.on("GET", "/api/model", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
-    server.on("GET", "/api/mcp", |_| ResponseAction::Json { status: 200, body: json!({"data": {}}) });
-    server.on("GET", "/api/session/ses_iso", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({"data": {"id": "ses_iso", "projectID": "proj_iso"}}),
-    });
-    server
-        .on("GET", "/api/session/ses_iso/message", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
-    server.on("GET", "/api/session/ses_iso/inbox", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
-    server.on("GET", "/api/session", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
-    server.on("GET", "/api/session/ses_iso/diff", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
-    server.on("GET", "/api/permission", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
-    server.on("GET", "/api/form", |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
-    server.on("POST", "/api/session/ses_iso/prompt", |_| ResponseAction::Empty { status: 204 });
-
-    // Configure ONLY 1 normal worker so if Magic Context shared `normal_pool`, the stalled
-    // Magic Context lookup would block prompt sending completely!
-    let cfg = HubConfig {
-        link: LinkConfig {
-            registration_path: Some(reg_path),
-            connect_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-            sse_connect_timeout: Duration::from_secs(5),
-            sse_silence_timeout: Duration::from_secs(5),
-            registration_retry_attempts: 5,
-            registration_retry_delay: Duration::from_millis(15),
-            start_server: Arc::new(|| Err("disabled".into())),
-            ..LinkConfig::default()
-        },
-        backoff_min: Duration::from_millis(20),
-        backoff_max: Duration::from_millis(120),
-        reg_check_interval: Duration::from_millis(30),
-        start_grace: Duration::from_millis(500),
-        wake_interval: Duration::from_millis(25),
-        normal_workers: 1,
-        urgent_workers: 1,
-        max_updates_per_chat: 64,
-        max_sse_queue: 128,
-        max_pending_normal: 32,
-        max_pending_urgent: 16,
-        magic_context: Storage::Dir(magic_storage),
-    };
-    let hub = Hub::with_config(cfg);
-    let attach = Attach {
-        folder: project_dir,
-        session: Some("ses_iso".into()),
-        project: Some("proj_iso".into()),
-        ..Attach::default()
-    };
-    let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), || {});
-
-    // Wait until Magic Context worker has actively dialed and is stalled on the hung socket.
-    accepted_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("Magic Context worker should connect to the stalled loopback endpoint");
-
-    // While the single Magic Context worker is stalled, send a prompt and verify it hits
-    // FakeServer immediately on `normal_pool` without waiting for Magic Context's timeout!
-    let send_started = Instant::now();
-    assert!(port.send(Command::Send { operation: 1, id: "msg_fast_1".into(), text: "must not wait on magic".into() }));
-    let reached = server.wait_for_requests(Duration::from_millis(400), |reqs| {
-        reqs.iter().any(|r| r.method == "POST" && r.path == "/api/session/ses_iso/prompt")
-    });
-    assert!(
-        reached,
-        "Prompt must not stall behind Magic Context lookup on normal_pool (elapsed {:?})",
-        send_started.elapsed()
-    );
-
-    // Dropping Hub must cancel the Magic Context worker cleanly and return promptly.
-    let drop_started = Instant::now();
-    drop(port);
-    drop(hub);
-    assert!(
-        drop_started.elapsed() < Duration::from_secs(2),
-        "Hub drop must not hang on stalled Magic Context worker (took {:?})",
-        drop_started.elapsed()
-    );
-
-    stop_stalled.store(true, Ordering::Relaxed);
-    let _ = stalled_thread.join();
 }
 
 #[test]

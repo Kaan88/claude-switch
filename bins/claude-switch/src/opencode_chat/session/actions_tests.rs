@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
 use serde_json::{Value, json};
 
-use crate::opencode_chat::fake_server::{FakeServer, ResponseAction};
+use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
 use crate::opencode_chat::hub::{Hub, HubConfig};
 use crate::opencode_chat::link::LinkConfig;
 use crate::opencode_chat::session::{Chat, new_message_id};
@@ -491,13 +491,13 @@ fn sending_waits_for_successful_session_metadata_and_replayed_revert_state() {
             .any(|(_, r)| matches!(r, Request::Prompt { .. } | Request::RunCommand { .. } | Request::Compact { .. }))
     );
 
-    h.advance(Duration::from_secs(3));
+    h.advance(TEST_TIMEOUT);
     h.feed(Input::Tick);
     let (retry, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
     h.reply(retry, Ok(json!({"data": {"id": "ses_1", "revert": {"files": []}}})));
     assert!(h.status.session_sync_pending, "malformed revert metadata must keep the send gate closed");
 
-    h.advance(Duration::from_secs(3));
+    h.advance(TEST_TIMEOUT);
     h.feed(Input::Tick);
     let (retry, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
     h.reply(retry, Ok(json!({"data": {"id": "ses_1", "revert": {"messageID": "msg_u2", "files": []}}})));
@@ -688,7 +688,7 @@ fn staged_revert_blocks_automatic_retries_compact_slash_resend_and_unconfirmed_s
     h.calls.clear();
 
     // 1. Automatic retry timer fires -> MUST NOT send while revert is staged!
-    h.advance(Duration::from_secs(2));
+    h.advance(TEST_TIMEOUT);
     h.feed(Input::Tick);
     assert!(
         h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none(),
@@ -742,7 +742,7 @@ fn staged_revert_blocks_automatic_retries_compact_slash_resend_and_unconfirmed_s
     h.reply(tc_fail, Err(RequestError::NotSent));
     assert_eq!(h.put_backs, vec!["Confirmed once"], "NotSent confirmed send must put text back");
     h.put_backs.clear();
-    h.advance(Duration::from_secs(2));
+    h.advance(TEST_TIMEOUT);
     h.feed(Input::Tick);
     assert!(
         h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none(),
@@ -792,8 +792,6 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
         two_turn_messages(),
     )));
 
-    srv.on("GET", "/api/agent", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    srv.on("GET", "/api/model", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
     srv.on("GET", "/api/command", |_| ResponseAction::Json {
         status: 200,
         body: json!({ "data": [{ "name": "review", "description": "Review branch" }] }),
@@ -808,13 +806,8 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
         let msgs = st_m.lock().unwrap().1.clone();
         ResponseAction::Json { status: 200, body: msgs }
     });
-    srv.on("GET", "/api/session/ses_f1/inbox", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    srv.on("GET", "/api/session/ses_f1/permission", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({ "data": [] }),
-    });
-    srv.on("GET", "/api/session/ses_f1/form", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    srv.on("GET", "/api/session", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    srv.stub_chat_catalogs();
+    srv.stub_empty_session_reads("ses_f1");
     srv.on("POST", "/api/session/ses_f1/command", |_| ResponseAction::Empty { status: 204 });
     srv.on("POST", "/api/session/ses_f1/compact", |_| ResponseAction::Json {
         status: 200,
@@ -837,10 +830,10 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
     let hub = Hub::with_config(HubConfig {
         link: LinkConfig {
             registration_path: Some(reg_path),
-            connect_timeout: Duration::from_secs(2),
-            request_timeout: Duration::from_secs(5),
-            sse_connect_timeout: Duration::from_secs(2),
-            sse_silence_timeout: Duration::from_secs(10),
+            connect_timeout: TEST_TIMEOUT,
+            request_timeout: TEST_TIMEOUT,
+            sse_connect_timeout: TEST_TIMEOUT,
+            sse_silence_timeout: Duration::from_secs(30),
             ..LinkConfig::default()
         },
         backoff_min: Duration::from_millis(20),
@@ -864,8 +857,10 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
     let mut put_backs = Vec::<String>::new();
     type WaitPred = Box<dyn FnMut(&Status, &BTreeMap<ItemId, Item>, &[String]) -> bool>;
     let mut wait = |label: &str, mut pred: WaitPred| {
-        let dl = Instant::now() + Duration::from_secs(5);
+        let dl = Instant::now() + TEST_TIMEOUT;
+        let (lock, cv) = &*woke;
         loop {
+            let observed = *lock.lock().unwrap();
             for u in port.drain() {
                 match u {
                     Update::Items { reset, upsert, remove } => {
@@ -886,16 +881,21 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
             if pred(&status, &items, &put_backs) {
                 return;
             }
-            assert!(Instant::now() < dl, "timed out waiting for {label}; status={status:?}");
-            let (l, cv) = &*woke;
-            let g = l.lock().unwrap();
-            let _ = cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
+            let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for {label}; status={status:?}");
+            };
+            let _ = cv.wait_timeout_while(lock.lock().unwrap(), remaining, |n| *n == observed).unwrap();
         }
     };
 
     wait(
         "ready with command catalog",
-        Box::new(|st, _, _| matches!(st.link, LinkState::Ready { .. }) && st.loaded && st.commands.len() == 1),
+        Box::new(|st, _, _| {
+            matches!(st.link, LinkState::Ready { .. })
+                && st.loaded
+                && !st.session_sync_pending
+                && st.commands.len() == 1
+        }),
     );
 
     // 1. Run slash command over HTTP.
@@ -906,7 +906,7 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
         text: "--staged".into(),
         raw: "/review --staged".into(),
     }));
-    assert!(srv.wait_for_requests(Duration::from_secs(3), |reqs| {
+    assert!(srv.wait_for_requests(TEST_TIMEOUT, |reqs| {
         reqs.iter().any(|r| {
             r.method == "POST"
                 && r.path == "/api/session/ses_f1/command"
@@ -916,7 +916,7 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
 
     // 2. Compact + live SSE events.
     assert!(port.send(Command::Compact { operation: 3, id: new_message_id(), raw: None }));
-    assert!(srv.wait_for_requests(Duration::from_secs(3), |reqs| {
+    assert!(srv.wait_for_requests(TEST_TIMEOUT, |reqs| {
         reqs.iter().any(|r| r.method == "POST" && r.path == "/api/session/ses_f1/compact")
     }));
     srv.push_event(&json!({ "id": "e1", "type": "session.compaction.started", "data": { "sessionID": "ses_f1", "reason": "manual" } }));

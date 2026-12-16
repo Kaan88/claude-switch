@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
-use crate::opencode_chat::fake_server::{FakeServer, ResponseAction};
+use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
 use crate::opencode_chat::hub::{Hub, HubConfig};
 use crate::opencode_chat::link::LinkConfig;
 use crate::opencode_chat::session::Chat;
@@ -29,9 +29,9 @@ fn fast_hub_config(service_path: PathBuf) -> HubConfig {
         registration_path: Some(service_path),
         registration_retry_attempts: 2,
         registration_retry_delay: Duration::from_millis(5),
-        connect_timeout: Duration::from_secs(2),
-        request_timeout: Duration::from_secs(5),
-        sse_connect_timeout: Duration::from_secs(5),
+        connect_timeout: TEST_TIMEOUT,
+        request_timeout: TEST_TIMEOUT,
+        sse_connect_timeout: TEST_TIMEOUT,
         sse_silence_timeout: Duration::from_secs(30),
         start_server: Arc::new(|| Err("start disabled in test".into())),
         ..LinkConfig::default()
@@ -41,6 +41,7 @@ fn fast_hub_config(service_path: PathBuf) -> HubConfig {
         backoff_min: Duration::from_millis(20),
         backoff_max: Duration::from_millis(80),
         start_grace: Duration::from_millis(300),
+        magic_context: crate::opencode_chat::magic_context::Storage::Disabled,
         ..HubConfig::default()
     }
 }
@@ -96,6 +97,7 @@ fn wire_standard_routes(server: &FakeServer, messages_json: Arc<Mutex<Vec<Value>
         status: 200,
         body: json!({"data": [{"id": "stub-1", "providerID": "stub", "name": "Stub 1", "enabled": true, "variants": []}]}),
     });
+    server.stub_chat_catalogs();
     server.on("POST", "/api/session", move |req| {
         let body = req.json().unwrap_or_default();
         let id = body["id"].as_str().unwrap_or("ses_created").to_owned();
@@ -116,9 +118,13 @@ fn wire_standard_routes(server: &FakeServer, messages_json: Arc<Mutex<Vec<Value>
         if req.path.ends_with("/inbox")
             || req.path.ends_with("/permission")
             || req.path.ends_with("/form")
+            || req.path.ends_with("/diff")
             || req.query.contains("parentID=")
         {
             return ResponseAction::Json { status: 200, body: json!({"data": []}) };
+        }
+        if req.path.contains("/message/") {
+            return ResponseAction::Json { status: 404, body: json!({"_tag": "MessageNotFoundError"}) };
         }
         let sid = req.path.trim_start_matches("/api/session/").split('/').next().unwrap_or("ses_1");
         if !sessions.lock().unwrap().contains(sid) {
@@ -171,10 +177,10 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         Box::new(OpenCodePane::with_attach(port, pane_attach, draft.unwrap_or_default()))
     }));
     let tab_id = st.open_opencode_chat_tab(Attach { folder: folder.clone(), ..Default::default() }, None).unwrap();
-    assert!(server.wait_for_sse_connections(1, Duration::from_secs(5)));
+    assert!(server.wait_for_sse_connections(1, TEST_TIMEOUT));
 
     // Wait for Agents/Models sync and LinkState::Ready via real AppState drain.
-    assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {
+    assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| r.path == "/api/agent") && rs.iter().any(|r| r.path == "/api/model")
     }));
     // The planned-session probe can finish after the catalog. Submit through the real pane
@@ -184,7 +190,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     let _ = pane.paste(now, "Hello OpenCode", None);
     let mut staged = None;
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(TEST_TIMEOUT, || {
             st.drain_opencode_chats(Instant::now());
             let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
             let out = pane.key(Instant::now(), &key(KeyName::Enter));
@@ -198,7 +204,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     st.finish_opencode_input(tab_id, now, staged.unwrap());
 
     // Session created and prompt sent!
-    assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {
+    assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| r.method == "POST" && r.path == "/api/session")
             && rs.iter().any(|r| r.method == "POST" && r.path.ends_with("/prompt"))
     }));
@@ -218,7 +224,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "session.inbox.delivered",
         "data": {"sessionID": session_id, "inboxID": first_msg_id}
     }));
-    drain_tab_until(&mut st, tab_id, Duration::from_secs(5), |p| p.attach().session.as_deref() == Some(&session_id));
+    drain_tab_until(&mut st, tab_id, TEST_TIMEOUT, |p| p.attach().session.as_deref() == Some(&session_id));
     assert_eq!(st.tabs.get(tab_id).unwrap().opencode_chat_session().as_deref(), Some(session_id.as_str()));
 
     // Now test the remaining rich pane interactions directly on an OpenCodePane attached to the
@@ -238,7 +244,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     }));
     let port = hub.open(attach_existing.clone(), Box::new(Chat::new(attach_existing)), || {});
     let mut pane = OpenCodePane::new(port, tmp.path().join("project"), String::new());
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| {
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| {
         matches!(p.status().link, LinkState::Ready { .. }) && !p.model_items().is_empty()
     });
     // First message shown exactly once.
@@ -275,7 +281,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "session.text.delta",
         "data": {"sessionID": session_id, "assistantMessageID": "msg_asst_1", "ordinal": 0, "delta": "your request."}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| {
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| {
         p.status().run == RunState::Running
             && p.model_items()
                 .iter()
@@ -286,7 +292,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     let now = Instant::now();
     pane.text("Follow up while busy", now);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
-    assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {
+    assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| {
             r.method == "POST"
                 && r.path.ends_with("/prompt")
@@ -310,7 +316,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "session.inbox.enqueued",
         "data": {"sessionID": session_id, "inboxID": queued_id, "item": {"type": "user", "payload": {"text": "Follow up while busy"}}}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| {
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| {
         p.status().outgoing.iter().any(|o| o.id == queued_id && o.state == SendState::Queued)
     });
     server.push_event(&json!({
@@ -318,7 +324,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "session.inbox.delivered",
         "data": {"sessionID": session_id, "inboxID": queued_id}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| {
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| {
         p.status().outgoing.is_empty()
             && p.model_items()
                 .iter()
@@ -330,7 +336,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     let stop_r = pane.stop_button_rect().expect("Stop button visible while running with empty box");
     pane.pointer_press(stop_r.cx(), stop_r.cy(), Button::Left, 1, Mods::default(), now);
     pane.pointer_release(stop_r.cx(), stop_r.cy(), Button::Left, Mods::default(), now);
-    assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {
+    assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| r.method == "POST" && r.path.ends_with("/interrupt"))
     }));
     server.push_event(&json!({
@@ -338,7 +344,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "session.execution.interrupted",
         "data": {"sessionID": session_id}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| p.status().run == RunState::Idle);
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().run == RunState::Idle);
 
     // 5a. Permission allowed (Once); typing/Escape in composer while visible does NOT answer it.
     server.push_event(&json!({
@@ -346,7 +352,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "permission.asked",
         "data": {"id": "per_allow", "sessionID": session_id, "action": "shell", "resources": ["cargo check"], "save": ["cargo *"]}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| p.status().asks.len() == 1);
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.len() == 1);
     draw_pane_offscreen(&mut pane, Instant::now());
     let armed = Instant::now() + Duration::from_millis(600);
     pane.text("draft stays safe", armed);
@@ -359,7 +365,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     // Tab into card (AllowOnce) + Enter -> sends {"decision":"once"}.
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
-    assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {
+    assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter()
             .any(|r| r.path.ends_with("/permission/per_allow/reply") && r.json() == Some(json!({"decision": "once"})))
     }));
@@ -368,7 +374,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "permission.replied",
         "data": {"sessionID": session_id, "requestID": "per_allow", "reply": "once"}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| p.status().asks.is_empty());
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
 
     // 5b. Permission rejected WITH a reason -> {"decision":"reject","message":"Run only unit tests"}.
     server.push_event(&json!({
@@ -376,7 +382,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "permission.asked",
         "data": {"id": "per_reject", "sessionID": session_id, "action": "shell", "resources": ["cargo test"], "save": []}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| p.status().asks.len() == 1);
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.len() == 1);
     draw_pane_offscreen(&mut pane, Instant::now());
     let armed2 = Instant::now() + Duration::from_millis(600);
     // Shift+Tab enters the last focus stop on the permission card: RejectField.
@@ -384,7 +390,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     pane.key(Some(&KeyName::Tab), shift, None, false, armed2);
     pane.text("Run only unit tests", armed2);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2);
-    assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {
+    assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| {
             r.path.ends_with("/permission/per_reject/reply")
                 && r.json() == Some(json!({"decision": "reject", "message": "Run only unit tests"}))
@@ -395,7 +401,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "permission.replied",
         "data": {"sessionID": session_id, "requestID": "per_reject", "reply": "reject"}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| p.status().asks.is_empty());
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
 
     // 6. Question answered (FormReply).
     server.push_event(&json!({
@@ -415,7 +421,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
             }
         }
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| p.status().asks.len() == 1);
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.len() == 1);
     draw_pane_offscreen(&mut pane, Instant::now());
     let armed3 = Instant::now() + Duration::from_millis(600);
     // The first Tab visits the form title, then Tab focuses the answer field.
@@ -423,7 +429,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed3);
     pane.text("unit-suite", armed3);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed3);
-    assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {
+    assert!(server.wait_for_requests(TEST_TIMEOUT, |rs| {
         rs.iter().any(|r| {
             r.path.ends_with("/form/frm_1/reply") && r.json() == Some(json!({"answer": {"target": "unit-suite"}}))
         })
@@ -433,7 +439,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "form.replied",
         "data": {"sessionID": session_id, "id": "frm_1"}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| p.status().asks.is_empty());
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
 
     // 7. Connection lost and back in mid-answer: conversation + draft stay, reconnect recovers full text.
     server.push_event(&json!({
@@ -456,7 +462,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "session.text.delta",
         "data": {"sessionID": session_id, "assistantMessageID": "msg_asst_2", "ordinal": 0, "delta": "First half..."}
     }));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| {
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| {
         p.model_items()
             .iter()
             .any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown.contains("First half...")))
@@ -470,14 +476,16 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "content": [{"type": "text", "text": "First half... and finished after reconnect!"}]
     }));
     let prev_sse = server.sse_connection_count();
+    server.set_auto_server_connected(false);
     server.cut_sse();
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| matches!(p.status().link, LinkState::Lost));
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| matches!(p.status().link, LinkState::Lost));
     assert_eq!(pane.draft(), "draft stays safe", "draft survives disconnect");
     assert!(!pane.model_items().is_empty(), "conversation stays readable while disconnected");
 
     // Reconnects automatically and loads the completed answer.
-    assert!(server.wait_for_sse_connections(prev_sse + 1, Duration::from_secs(5)));
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| {
+    assert!(server.wait_for_sse_connections(prev_sse + 1, TEST_TIMEOUT));
+    server.push_event(&json!({"id": "ev_reconnect", "type": "server.connected", "data": {"stream": "reconnect"}}));
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| {
         matches!(p.status().link, LinkState::Ready { .. })
             && p.model_items().iter().any(|i| {
                 matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown.contains("finished after reconnect!"))
@@ -499,9 +507,7 @@ fn full_stack_no_server_failing_start_and_malformed_service_json() {
     let attach = Attach { folder: folder.clone(), ..Default::default() };
     let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), || {});
     let mut pane = OpenCodePane::new(port, folder.clone(), String::new());
-    drain_pane_until(&mut pane, Duration::from_secs(5), |p| {
-        matches!(p.status().link, LinkState::NoServer { why: None })
-    });
+    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| matches!(p.status().link, LinkState::NoServer { why: None }));
 
     // Clicking "Start OpenCode" invokes start_service and surfaces the failure reason.
     let now = Instant::now();
@@ -517,7 +523,7 @@ fn full_stack_no_server_failing_start_and_malformed_service_json() {
 
     drain_pane_until(
         &mut pane,
-        Duration::from_secs(5),
+        TEST_TIMEOUT,
         |p| matches!(&p.status().link, LinkState::NoServer { why: Some(msg) } if msg.contains("opencode binary not found")),
     );
     // Button stays available after failure so the user can retry.
@@ -537,7 +543,7 @@ fn full_stack_no_server_failing_start_and_malformed_service_json() {
     let mut pane2 = OpenCodePane::new(port2, folder, String::new());
     drain_pane_until(
         &mut pane2,
-        Duration::from_secs(5),
+        TEST_TIMEOUT,
         |p| matches!(&p.status().link, LinkState::NoServer { why: Some(msg) } if msg.contains("service.json")),
     );
 }
@@ -570,11 +576,16 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
         unsent: vec![Unsent::new("msg_unsent_1", "Did this reach OpenCode?")],
     };
     let tab_id = st.open_opencode_chat_tab(initial, Some("Unfinished draft".into())).unwrap();
-    assert!(server.wait_for_sse_connections(1, Duration::from_secs(5)));
+    assert!(server.wait_for_sse_connections(1, TEST_TIMEOUT));
 
-    // Wait for initial sync to finish; unsent message stays uncertain and is NEVER auto-sent!
-    drain_tab_until(&mut st, tab_id, Duration::from_secs(5), |p| {
-        p.attach().unsent.iter().any(|u| u.id == "msg_unsent_1") && p.draft().as_deref() == Some("Unfinished draft")
+    // Wait for the restored pane to reconcile the saved message with the fake server.
+    assert!(server.wait_for_requests(TEST_TIMEOUT, |requests| {
+        requests.iter().any(|r| r.method == "GET" && r.path == "/api/session/ses_saved/message/msg_unsent_1")
+    }));
+    drain_tab_until(&mut st, tab_id, TEST_TIMEOUT, |p| {
+        p.title() == Some("Native Chat")
+            && p.attach().unsent.iter().any(|u| u.id == "msg_unsent_1")
+            && p.draft().as_deref() == Some("Unfinished draft")
     });
     assert!(
         !server.requests().iter().any(|r| r.method == "POST" && r.path.ends_with("/prompt")),

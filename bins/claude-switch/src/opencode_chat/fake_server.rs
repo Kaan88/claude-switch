@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// One HTTP request observed by [`FakeServer`].
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
@@ -117,7 +119,7 @@ struct Inner {
     requests: Mutex<Vec<RecordedRequest>>,
     req_cv: Condvar,
     sse_total: AtomicUsize,
-    sse_streams: Mutex<Vec<TcpStream>>,
+    sse_streams: Mutex<Vec<(usize, TcpStream)>>,
     sse_cv: Condvar,
     shutdown: AtomicBool,
 }
@@ -238,6 +240,30 @@ impl FakeServer {
         self.inner.routes.lock().unwrap().push((method.into(), path_or_target.into(), Arc::new(handler)));
     }
 
+    /// Install after any test-specific routes, which take precedence.
+    pub fn stub_chat_catalogs(&self) {
+        for (path, data) in [
+            ("/api/agent", json!([{"id": "build"}])),
+            ("/api/model", json!([{"id": "test-model", "providerID": "test", "enabled": true}])),
+            ("/api/command", json!([{"name": "review"}])),
+            ("/api/mcp", json!({})),
+        ] {
+            self.on("GET", path, move |_| ResponseAction::Json { status: 200, body: json!({"data": data}) });
+        }
+    }
+
+    /// Stub the empty snapshots for an existing session. The test supplies its metadata.
+    pub fn stub_empty_session_reads(&self, session: &str) {
+        for suffix in ["message", "inbox", "permission", "form", "diff"] {
+            self.on_empty_array(format!("/api/session/{session}/{suffix}"));
+        }
+        self.on_empty_array(format!("/api/session?parentID={session}"));
+    }
+
+    fn on_empty_array(&self, target: String) {
+        self.on("GET", target, |_| ResponseAction::Json { status: 200, body: json!({"data": []}) });
+    }
+
     /// Queues a script for the next `GET /api/event` connection.
     pub fn script_sse(&self, script: SseScript) {
         self.inner.sse_scripts.lock().unwrap().push_back(script);
@@ -257,13 +283,13 @@ impl FakeServer {
     /// Sends raw bytes to all connected SSE clients.
     pub fn push_raw_sse(&self, bytes: &[u8]) {
         let mut streams = self.inner.sse_streams.lock().unwrap();
-        streams.retain_mut(|stream| stream.write_all(bytes).and_then(|()| stream.flush()).is_ok());
+        streams.retain_mut(|(_, stream)| stream.write_all(bytes).and_then(|()| stream.flush()).is_ok());
     }
 
     /// Cuts all currently open SSE connections.
     pub fn cut_sse(&self) {
         let mut streams = self.inner.sse_streams.lock().unwrap();
-        for stream in streams.drain(..) {
+        for (_, stream) in streams.drain(..) {
             let _ = stream.shutdown(Shutdown::Both);
         }
         self.inner.sse_cv.notify_all();
@@ -460,8 +486,7 @@ fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn write_connected_event(stream: &mut TcpStream, inner: &Inner) -> std::io::Result<()> {
-    let n = inner.sse_total.load(Ordering::SeqCst) + 1;
+fn write_connected_event(stream: &mut TcpStream, n: usize) -> std::io::Result<()> {
     let frame = format!(
         "data: {{\"id\":\"evt_conn_{n}\",\"type\":\"server.connected\",\"data\":{{\"stream\":\"fake-{n}\"}}}}\n\n"
     );
@@ -473,18 +498,19 @@ fn register_and_hold_sse(mut stream: TcpStream, inner: Arc<Inner>, send_connecte
     let Ok(mut reader_clone) = stream.try_clone() else {
         return;
     };
-    let peer = stream.peer_addr().ok();
-    {
+    let connection_id = {
         // Hold `sse_streams` across `server.connected` + registration so a client that wakes on
         // `server.connected` and immediately calls `push_event` can never race ahead of `list.push`.
         let mut list = inner.sse_streams.lock().unwrap();
-        if send_connected && write_connected_event(&mut stream, &inner).is_err() {
+        let id = inner.sse_total.load(Ordering::SeqCst) + 1;
+        if send_connected && write_connected_event(&mut stream, id).is_err() {
             return;
         }
-        inner.sse_total.fetch_add(1, Ordering::SeqCst);
-        list.push(stream);
+        list.push((id, stream));
+        inner.sse_total.store(id, Ordering::SeqCst);
         inner.sse_cv.notify_all();
-    }
+        id
+    };
     // Wait until the client closes or `cut_sse` shuts down the socket.
     let _ = reader_clone.set_read_timeout(Some(Duration::from_millis(50)));
     let mut buf = [0u8; 64];
@@ -497,9 +523,8 @@ fn register_and_hold_sse(mut stream: TcpStream, inner: Arc<Inner>, send_connecte
         }
     }
     let mut list = inner.sse_streams.lock().unwrap();
-    if let Some(peer) = peer {
-        list.retain(|s| s.peer_addr().ok() != Some(peer));
-    }
+    // Windows may no longer report the peer address after EOF or shutdown.
+    list.retain(|(id, _)| *id != connection_id);
     inner.sse_cv.notify_all();
 }
 
@@ -601,7 +626,7 @@ fn execute_action(stream: &mut TcpStream, action: ResponseAction) {
         }
         ResponseAction::Gate { entered, release, inner } => {
             let _ = entered.send(());
-            let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            let _ = release.lock().unwrap().recv();
             execute_action(stream, *inner);
         }
         ResponseAction::WaitForPeerClose { timeout, closed, inner } => {

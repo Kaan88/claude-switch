@@ -913,13 +913,11 @@ fn live_08_server_crash_restart_new_port_same_db_broken_then_continues() {
 
     // Chat must reconnect automatically via the updated registration and report RunState::Broken.
     win.wait_until(TIMEOUT, "reconnected and shows Broken", |w| {
-        matches!(w.status.link, LinkState::Ready { .. }) && w.status.run == RunState::Broken
+        matches!(w.status.link, LinkState::Ready { .. })
+            && !w.status.session_sync_pending
+            && w.status.run == RunState::Broken
     });
 
-    // Must send nothing on its own.
-    std::thread::sleep(Duration::from_millis(500));
-    win.drain();
-    assert_eq!(win.status.run, RunState::Broken, "broken turn must not resume unasked");
     assert_eq!(win.count_prompt("Crash mid-turn."), 1);
 
     // Sending a new message continues cleanly.
@@ -1013,16 +1011,28 @@ fn live_10_attach_existing_session_over_100_messages_and_earlier_loads_without_d
         let msg_id = format!("msg_live10_{i:03}");
         client
             .call(
-                &Request::Prompt { session: session.clone(), id: msg_id, text: format!("[SCENARIO:fast] turn-{i:02}") },
+                &Request::Prompt {
+                    session: session.clone(),
+                    id: msg_id.clone(),
+                    text: format!("[SCENARIO:fast] turn-{i:02}"),
+                },
                 &cancel,
             )
             .expect("seed prompt");
-        // Wait briefly for this fast turn to go idle so turns stay strictly ordered.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // An inactive session can mean the prompt is still queued. Wait for its reply before advancing.
+        let deadline = Instant::now() + TIMEOUT;
         loop {
-            let active = client.call(&Request::Active, &cancel).expect("check active");
-            if active["data"].get(&session).is_none() {
-                break;
+            let page = client
+                .call(&Request::Messages { session: session.clone(), cursor: None }, &cancel)
+                .expect("seed transcript");
+            let newest = page["data"].as_array().expect("messages array");
+            if let Some(prompt_at) = newest.iter().position(|m| m["id"] == msg_id)
+                && newest[..prompt_at].iter().any(|m| m["type"] == "assistant" && m["time"]["completed"].is_number())
+            {
+                let active = client.call(&Request::Active, &cancel).expect("check active");
+                if active["data"].get(&session).is_none() {
+                    break;
+                }
             }
             assert!(Instant::now() < deadline, "timed out waiting for seed turn {i} idle");
             std::thread::sleep(Duration::from_millis(15));

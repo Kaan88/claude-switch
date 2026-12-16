@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind};
 use serde_json::{Value, json};
 
-use super::{Hub, HubConfig, backoff_delay, push_coalesced};
-use crate::opencode_chat::fake_server::{FakeServer, Fixture, RecordedRequest, ResponseAction};
+use super::{
+    AttachRequest, ChatEntry, ChatPort, CoordInbox, Coordinator, Hub, HubConfig, Outbox, Port, backoff_delay,
+    push_coalesced,
+};
+use crate::opencode_chat::fake_server::{FakeServer, Fixture, RecordedRequest, ResponseAction, TEST_TIMEOUT};
 use crate::opencode_chat::link::LinkConfig;
+use crate::opencode_chat::panels::{DiffLoadState, McpLoadState};
 use crate::opencode_chat::types::{
     Attach, Command, Decision, Effect, Input, LinkState, Machine, ModelRef, Request, RequestError, Status, Update,
 };
@@ -19,10 +23,10 @@ fn test_hub_config(reg_path: PathBuf) -> HubConfig {
     HubConfig {
         link: LinkConfig {
             registration_path: Some(reg_path),
-            connect_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-            sse_connect_timeout: Duration::from_secs(5),
-            sse_silence_timeout: Duration::from_secs(5),
+            connect_timeout: TEST_TIMEOUT,
+            request_timeout: Duration::from_secs(30),
+            sse_connect_timeout: TEST_TIMEOUT,
+            sse_silence_timeout: Duration::from_secs(30),
             registration_retry_attempts: 5,
             registration_retry_delay: Duration::from_millis(15),
             start_server: Arc::new(|| Err("starter not configured".into())),
@@ -112,6 +116,62 @@ fn dummy_item(offset: u64, text: &str) -> (ItemId, Item) {
     )
 }
 
+fn coordinator_with_port(
+    config: HubConfig,
+    machine: Box<dyn Machine>,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> (Coordinator, ChatPort) {
+    let inbox = Arc::new((Mutex::new(CoordInbox::default()), Condvar::new()));
+    let outbox = Arc::new(Mutex::new(Outbox::default()));
+    let mut coord = Coordinator::new(config, Arc::clone(&inbox));
+    coord.chats.insert(
+        1,
+        ChatEntry::new(AttachRequest {
+            chat_id: 1,
+            _attach: Attach::default(),
+            machine,
+            outbox: Arc::clone(&outbox),
+            wake: Arc::new(wake),
+        }),
+    );
+    (coord, ChatPort { chat_id: 1, inbox, outbox })
+}
+
+fn wait_for_chat_startup(port: &dyn Port, wakes: &AtomicUsize, wake_interval: Duration) -> usize {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut latest = Status::default();
+    let mut last_activity = Instant::now();
+    let mut wake_count = 0;
+    loop {
+        let updates = port.drain();
+        let current_wakes = wakes.load(Ordering::SeqCst);
+        let now = Instant::now();
+        if !updates.is_empty() || current_wakes != wake_count {
+            last_activity = now;
+            wake_count = current_wakes;
+        }
+        for update in updates {
+            if let Update::Status(status) = update {
+                latest = *status;
+            }
+        }
+        if latest.loaded
+            && !latest.session_sync_pending
+            && matches!(latest.link, LinkState::Ready { .. })
+            && !latest.agents.is_empty()
+            && !latest.models.is_empty()
+            && !latest.commands.is_empty()
+            && matches!(latest.panels.mcp, McpLoadState::Ready(_))
+            && matches!(latest.panels.diff, DiffLoadState::Ready(_))
+            && now.duration_since(last_activity) >= wake_interval
+        {
+            return wake_count;
+        }
+        assert!(now < deadline, "startup did not settle: {latest:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn backoff_grows_exponentially_with_jitter_and_caps_at_max() {
     let min = Duration::from_millis(250);
@@ -141,18 +201,18 @@ fn connected_only_arrives_after_server_connected_frame() {
 
     let hub = Hub::with_config(test_hub_config(reg_path));
     let (machine, log) = TestMachine::recording();
-    let _port = hub.open(Attach::default(), machine, || {});
+    let port = hub.open(Attach::default(), machine, || {});
 
-    assert!(server.wait_for_sse_connections(1, Duration::from_secs(5)));
-    // Wait briefly and confirm Connected has NOT been delivered yet.
-    std::thread::sleep(Duration::from_millis(60));
+    assert!(server.wait_for_sse_connections(1, TEST_TIMEOUT));
+    assert!(port.send(Command::Earlier));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Command(Command::Earlier))));
     assert!(
         !log.snapshot().iter().any(|i| matches!(i, Input::Connected { .. })),
         "Connected must not fire before server.connected"
     );
 
     server.push_event(&json!({ "id": "e1", "type": "server.connected", "data": { "stream": "s1" } }));
-    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+    let inputs = log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, version } if version == "2.5.1"))
     });
     assert!(inputs.iter().any(|i| matches!(i, Input::Link(LinkState::Ready { version }) if version == "2.5.1")));
@@ -181,37 +241,40 @@ fn reconnect_after_sse_cut_bumps_generation_and_delivers_inflight_ticket_once_as
         },
     );
 
-    let hub = Hub::with_config(test_hub_config(reg_path));
+    let mut config = test_hub_config(reg_path);
+    config.normal_workers = 1;
+    let hub = Hub::with_config(config);
     let (machine, log) = TestMachine::with_handler(|_, input| match input {
         Input::Command(Command::Send { id, text, .. }) => vec![Effect::Call {
             ticket: 77,
             request: Request::Prompt { session: "ses_1".into(), id: id.clone(), text: text.clone() },
         }],
+        Input::Command(Command::Earlier) => vec![Effect::Call { ticket: 78, request: Request::Active }],
         _ => Vec::new(),
     });
     let port = hub.open(Attach::default(), machine, || {});
 
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
 
     // Fire a prompt and wait until the server has received it and is holding at the gate.
     assert!(port.send(Command::Send { operation: 1, id: "msg_1".into(), text: "hello".into() }));
-    entered_rx.recv_timeout(Duration::from_secs(5)).expect("request reached gate");
+    entered_rx.recv_timeout(TEST_TIMEOUT).expect("request reached gate");
 
     // Cut the SSE stream while ticket 77 is still in flight.
     server.cut_sse();
 
     // Ticket 77 must be delivered as Lost, and hub must reconnect with generation > 1.
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Reply { ticket: 77, result: Err(RequestError::Lost) }))
             && xs.iter().any(|i| matches!(i, Input::Connected { generation, .. } if *generation >= 2))
     });
 
-    // Release the old server response and verify ticket 77 is NOT delivered a second time!
+    // A reply from the single normal worker fences the abandoned request's completion.
     let _ = release_tx.send(());
-    std::thread::sleep(Duration::from_millis(60));
-    let replies_for_77: Vec<_> =
-        log.snapshot().into_iter().filter(|i| matches!(i, Input::Reply { ticket: 77, .. })).collect();
-    assert_eq!(replies_for_77.len(), 1, "ticket must be delivered exactly once");
+    assert!(port.send(Command::Earlier));
+    let inputs =
+        log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Reply { ticket: 78, result: Ok(_) })));
+    assert_eq!(inputs.iter().filter(|i| matches!(i, Input::Reply { ticket: 77, .. })).count(), 1);
 }
 
 #[test]
@@ -233,7 +296,7 @@ fn changed_password_causes_401_then_recovers_with_new_registration() {
         _ => Vec::new(),
     });
     let port = hub.open(Attach::default(), machine, || {});
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
 
     // Rotate password on server AND update service.json.
     server.set_password("new-pw");
@@ -241,7 +304,7 @@ fn changed_password_causes_401_then_recovers_with_new_registration() {
 
     // Next HTTP call using the old client hits 401 -> delivered once, and hub reloads service.json.
     assert!(port.send(Command::Earlier));
-    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+    let inputs = log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter()
             .any(|i| matches!(i, Input::Reply { ticket: 10, result: Err(RequestError::Refused { status: 401, .. }) }))
             && xs.iter().any(|i| matches!(i, Input::Connected { generation, .. } if *generation >= 2))
@@ -260,9 +323,9 @@ fn server_swap_in_middle_of_events_switches_port_password_and_generation() {
     let (machine, log) = TestMachine::recording();
     let _port = hub.open(Attach::default(), machine, || {});
 
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
     server_a.push_event(&json!({ "id": "e1", "type": "from.a" }));
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Event { generation: 1, event } if event["type"] == "from.a"))
     });
 
@@ -270,15 +333,15 @@ fn server_swap_in_middle_of_events_switches_port_password_and_generation() {
     let server_b = FakeServer::with_pid("pw-beta", "2.5.2", 2002);
     server_b.write_registration(&reg_path);
 
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter()
             .any(|i| matches!(i, Input::Connected { generation, version } if *generation >= 2 && version == "2.5.2"))
     });
 
     // Server A's old SSE should be dropped and events from Server B arrive on the new generation.
-    assert!(server_a.wait_for_active_sse(0, Duration::from_secs(5)));
+    assert!(server_a.wait_for_active_sse(0, TEST_TIMEOUT));
     server_b.push_event(&json!({ "id": "e2", "type": "from.b" }));
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter()
             .any(|i| matches!(i, Input::Event { generation, event } if *generation >= 2 && event["type"] == "from.b"))
     });
@@ -292,42 +355,64 @@ fn two_chats_share_one_sse_connection_and_dropping_last_port_closes_it() {
     server.write_registration(&reg_path);
 
     let hub = Hub::with_config(test_hub_config(reg_path));
-    let (m1, log1) = TestMachine::recording();
-    let (m2, log2) = TestMachine::recording();
+    let (attached_tx, attached_rx) = mpsc::channel::<()>();
+    let (m1, log1) = TestMachine::with_handler(move |_, _| {
+        // Keep the sender with the machine so disconnection signals that the hub processed detach.
+        let _ = &attached_tx;
+        Vec::new()
+    });
+    let (busy_tx, busy_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let (m2, log2) = TestMachine::with_handler(move |_, input| {
+        if matches!(input, Input::Command(Command::Earlier)) {
+            busy_tx.send(()).unwrap();
+            let _ = resume_rx.recv();
+        }
+        Vec::new()
+    });
 
     let port1 = hub.open(Attach::default(), m1, || {});
-    log1.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    log1.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
 
     let port2 = hub.open(Attach::default(), m2, || {});
-    log2.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    log2.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
 
-    // Only ONE SSE connection for both chats.
+    // The client can handle server.connected before the fake server records the socket.
+    assert!(server.wait_for_sse_connections(1, TEST_TIMEOUT));
     assert_eq!(server.sse_connection_count(), 1);
     assert_eq!(server.active_sse_count(), 1);
 
     // Both chats receive the broadcast event.
     server.push_event(&json!({ "id": "e1", "type": "shared.ev" }));
-    log1.wait_for(Duration::from_secs(5), |xs| {
+    log1.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Event { event, .. } if event["type"] == "shared.ev"))
     });
-    log2.wait_for(Duration::from_secs(5), |xs| {
+    log2.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Event { event, .. } if event["type"] == "shared.ev"))
     });
 
     // Dropping port 1 keeps SSE open for chat 2.
     drop(port1);
-    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(attached_rx.recv_timeout(TEST_TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected));
     assert_eq!(server.active_sse_count(), 1);
     server.push_event(&json!({ "id": "e2", "type": "still.alive" }));
-    log2.wait_for(Duration::from_secs(5), |xs| {
+    log2.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Event { event, .. } if event["type"] == "still.alive"))
     });
 
-    // Dropping the last port closes SSE immediately without blocking the caller.
-    let drop_start = Instant::now();
-    drop(port2);
-    assert!(drop_start.elapsed() < Duration::from_millis(50), "Port::drop must never block");
-    assert!(server.wait_for_active_sse(0, Duration::from_secs(5)), "last port drop must close SSE");
+    // Dropping the last port returns even while the coordinator is busy. Processing that detach
+    // then closes the connection while the hub itself stays alive.
+    assert_eq!(server.sse_connection_count(), 1);
+    assert!(port2.send(Command::Earlier));
+    busy_rx.recv_timeout(TEST_TIMEOUT).expect("coordinator entered the gate");
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(port2);
+        let _ = dropped_tx.send(());
+    });
+    dropped_rx.recv_timeout(TEST_TIMEOUT).expect("port drop must not wait for the coordinator");
+    resume_tx.send(()).unwrap();
+    assert!(server.wait_for_active_sse(0, TEST_TIMEOUT), "last port drop must close SSE");
 }
 
 #[test]
@@ -392,12 +477,12 @@ fn slow_requests_do_not_delay_stop_or_replies() {
         _ => Vec::new(),
     });
     let port = hub.open(Attach::default(), machine, || {});
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
 
     // Saturate all 2 normal workers.
     assert!(port.send(Command::Earlier));
-    e1_rx.recv_timeout(Duration::from_secs(5)).expect("slow req 1 entered");
-    e2_rx.recv_timeout(Duration::from_secs(5)).expect("slow req 2 entered");
+    e1_rx.recv_timeout(TEST_TIMEOUT).expect("slow req 1 entered");
+    e2_rx.recv_timeout(TEST_TIMEOUT).expect("slow req 2 entered");
 
     // Stop and PermissionReply must finish immediately while slow requests are still blocked!
     assert!(port.send(Command::Stop));
@@ -407,7 +492,7 @@ fn slow_requests_do_not_delay_stop_or_replies() {
         message: None,
     }));
 
-    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+    let inputs = log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Reply { ticket: 3, result: Ok(v) } if v["interrupted"] == true))
             && xs.iter().any(|i| matches!(i, Input::Reply { ticket: 4, result: Ok(Value::Null) }))
     });
@@ -418,7 +503,7 @@ fn slow_requests_do_not_delay_stop_or_replies() {
 
     let _ = r1_tx.send(());
     let _ = r2_tx.send(());
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Reply { ticket: 1, result: Ok(_) }))
             && xs.iter().any(|i| matches!(i, Input::Reply { ticket: 2, result: Ok(_) }))
     });
@@ -469,25 +554,25 @@ fn mutating_commands_of_one_chat_execute_in_strict_order() {
                 request: Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "go".into() },
             },
         ],
+        Input::Command(Command::Earlier) => vec![Effect::Call { ticket: 4, request: Request::Active }],
         _ => Vec::new(),
     });
     let port = hub.open(Attach::default(), machine, || {});
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
 
     assert!(port.send(Command::Send { operation: 1, id: "msg_1".into(), text: "burst".into() }));
-    m_entered_rx.recv_timeout(Duration::from_secs(5)).expect("SetModel reached server");
+    m_entered_rx.recv_timeout(TEST_TIMEOUT).expect("SetModel reached server");
 
-    // While SetModel is held, SetAgent and Prompt must NOT have been sent yet!
-    std::thread::sleep(Duration::from_millis(60));
+    // A read can complete via the other normal worker while SetModel is held.
+    assert!(port.send(Command::Earlier));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Reply { ticket: 4, result: Ok(_) })));
     let seen_paths: Vec<String> =
         server.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
     assert_eq!(seen_paths, vec!["/api/session/ses_1/model"]);
 
     // Release SetModel; SetAgent and Prompt must then arrive strictly in order.
     let _ = m_release_tx.send(());
-    log.wait_for(Duration::from_secs(5), |xs| {
-        xs.iter().any(|i| matches!(i, Input::Reply { ticket: 3, result: Ok(_) }))
-    });
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Reply { ticket: 3, result: Ok(_) })));
 
     let all_posts: Vec<String> = server.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
     assert_eq!(all_posts, vec!["/api/session/ses_1/model", "/api/session/ses_1/agent", "/api/session/ses_1/prompt"]);
@@ -507,6 +592,8 @@ fn staged_revert_vetoes_each_already_queued_turn_write_without_stalling_the_queu
         status: 200,
         body: json!({"data": {"id": "ses_1", "agent": "build"}}),
     });
+    server.stub_chat_catalogs();
+    server.stub_empty_session_reads("ses_1");
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     server.on_next(
@@ -523,7 +610,7 @@ fn staged_revert_vetoes_each_already_queued_turn_write_without_stalling_the_queu
     let attach = Attach { folder: dir.to_path_buf(), session: Some("ses_1".into()), ..Attach::default() };
     let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), || {});
     let wait_for = |pred: &dyn Fn(&Status) -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + TEST_TIMEOUT;
         loop {
             if port.drain().iter().any(|u| matches!(u, Update::Status(status) if pred(status))) {
                 break;
@@ -534,7 +621,7 @@ fn staged_revert_vetoes_each_already_queued_turn_write_without_stalling_the_queu
     };
     wait_for(&|s| matches!(s.link, LinkState::Ready { .. }) && !s.session_sync_pending);
     assert!(port.send(Command::Model(ModelRef { provider: "stub".into(), id: "beta".into(), variant: None })));
-    entered_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    entered_rx.recv_timeout(TEST_TIMEOUT).unwrap();
     assert!(port.send(Command::Send { operation: 1, id: "msg_prompt".into(), text: "keep this".into() }));
     assert!(port.send(Command::Slash {
         operation: 2,
@@ -552,15 +639,27 @@ fn staged_revert_vetoes_each_already_queued_turn_write_without_stalling_the_queu
     wait_for(&|s| s.revert.is_some());
     release_tx.send(()).unwrap();
 
-    assert!(server.wait_for_requests(Duration::from_secs(4), |requests| {
-        requests.iter().any(|r| r.path == "/api/session/ses_1/agent")
-    }));
-    let updates = port.drain();
-    assert!(updates.iter().any(|u| matches!(u, Update::Status(s) if s.outgoing.iter().any(|item| {
-       item.text == "keep this" && matches!(&item.state, SendState::Failed(reason) if reason.contains("staged"))
-    }))));
-    for draft in ["/review src", "/compact"] {
-        assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text == draft)));
+    assert!(
+        server.wait_for_requests(TEST_TIMEOUT, |requests| {
+            requests.iter().any(|r| r.path == "/api/session/ses_1/agent")
+        })
+    );
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut updates = Vec::new();
+    loop {
+        updates.extend(port.drain());
+        let prompt_failed = updates.iter().any(|u| matches!(u, Update::Status(s) if s.outgoing.iter().any(|item| {
+            item.text == "keep this" && matches!(&item.state, SendState::Failed(reason) if reason.contains("staged"))
+        })));
+        if prompt_failed
+            && ["/review src", "/compact"]
+                .iter()
+                .all(|draft| updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text == draft)))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "queued drafts did not recover: {updates:?}");
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert!(server.requests().iter().all(|r| !matches!(
         r.path.as_str(),
@@ -596,13 +695,13 @@ fn chat_outbox_overflow_forces_new_generation_instead_of_dropping_single_events(
         _ => Vec::new(),
     });
     let port = hub.open(Attach::default(), machine, || {});
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
 
     // Push several events without draining: outbox overflows and hub issues a fresh generation.
     for n in 1..=4 {
         server.push_event(&json!({ "id": format!("e{n}"), "type": "burst", "n": n }));
     }
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Connected { generation, .. } if *generation >= 2))
     });
     let _ = port.drain();
@@ -645,50 +744,25 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
     assert_eq!(q[2], Update::PutBack { id: "draft".into(), text: "draft".into() });
     assert!(matches!(&q[3], Update::Status(s) if s.notice.as_deref() == Some("3")));
 
-    // Live wake throttling check.
-    let dir = Scratch::created("oc-hub-wake");
-    let reg_path = dir.join("service.json");
-    let server = FakeServer::start("pw-wake", "2.5.1");
-    server.write_registration(&reg_path);
-
-    let mut cfg = test_hub_config(reg_path);
-    cfg.wake_interval = Duration::from_millis(60);
-
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_clone = Arc::clone(&wakes);
-    let hub = Hub::with_config(cfg);
-    let (machine, log) = TestMachine::with_handler(|_, input| match input {
-        Input::Event { event, .. } => {
-            let n = event["n"].as_u64().unwrap_or(0);
-            vec![Effect::Update(Update::Items { reset: false, upsert: vec![dummy_item(n, "delta")], remove: vec![] })]
-        }
-        _ => Vec::new(),
-    });
-    let port = hub.open(Attach::default(), machine, move || {
-        wakes_clone.fetch_add(1, Ordering::SeqCst);
-    });
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
-
+    let config = test_hub_config(PathBuf::new());
+    let interval = config.wake_interval;
+    let (tx, rx) = mpsc::channel();
+    let (coord_machine, _) = TestMachine::recording();
+    let (mut coord, port) = coordinator_with_port(config, coord_machine, move || tx.send(()).unwrap());
+    let now = Instant::now();
     for n in 1..=20 {
-        server.push_event(&json!({ "id": format!("w{n}"), "type": "delta", "n": n }));
+        coord.push_chat_update(
+            1,
+            Update::Items { reset: false, upsert: vec![dummy_item(n, "delta")], remove: vec![] },
+            now,
+        );
     }
-    log.wait_for(Duration::from_secs(5), |xs| {
-        xs.iter().filter(|i| matches!(i, Input::Event { event, .. } if event["type"] == "delta")).count() == 20
-    });
-    // Wait for trailing coalesced wake.
-    std::thread::sleep(Duration::from_millis(90));
-    let total_wakes = wakes.load(Ordering::SeqCst);
-    assert!((1..=5).contains(&total_wakes), "expected coalesced wakes (got {total_wakes})");
-
+    assert_eq!(rx.try_iter().count(), 1, "only the first update wakes during the interval");
+    coord.run_timers(now + interval);
+    assert_eq!(rx.try_iter().count(), 1, "pending updates cause one trailing wake");
     let drained = port.drain();
-    let total_items: usize = drained
-        .iter()
-        .map(|u| match u {
-            Update::Items { upsert, .. } => upsert.len(),
-            _ => 0,
-        })
-        .sum();
-    assert_eq!(total_items, 20, "all 20 upserts preserved in order");
+    let expected: Vec<_> = (1..=20).map(|n| dummy_item(n, "delta")).collect();
+    assert!(matches!(drained.as_slice(), [Update::Items { upsert, .. }] if *upsert == expected));
 }
 
 #[test]
@@ -718,11 +792,11 @@ fn start_server_runs_only_when_absent_and_looks_again_first() {
     });
     let port = hub.open(Attach::default(), machine, || {});
 
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer { .. }))));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer { .. }))));
     assert_eq!(starter_calls.load(Ordering::SeqCst), 0, "server must never start unasked");
 
     assert!(port.send(Command::StartServer));
-    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+    let inputs = log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Link(LinkState::Starting)))
             && xs.iter().any(|i| matches!(i, Input::Connected { version, .. } if version == "2.5.1"))
     });
@@ -750,14 +824,14 @@ fn start_server_runs_only_when_absent_and_looks_again_first() {
         _ => Vec::new(),
     });
     let port2 = hub2.open(Attach::default(), m2, || {});
-    log2.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer { .. }))));
+    log2.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer { .. }))));
 
     // Another app starts OpenCode before the user clicks Start.
     let existing = FakeServer::start("pw-existing", "2.5.1");
     existing.write_registration(&reg2);
 
     assert!(port2.send(Command::StartServer));
-    log2.wait_for(Duration::from_secs(5), |xs| {
+    log2.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Connected { version, .. } if version == "2.5.1"))
     });
     assert_eq!(starter_calls2.load(Ordering::SeqCst), 0, "must not start when server is already running");
@@ -780,12 +854,12 @@ fn unsupported_version_disables_mutations_and_recovers_when_replaced() {
     });
     let port = hub.open(Attach::default(), machine, || {});
 
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Link(LinkState::Unsupported { version, .. }) if version == "3.0.0"))
     });
     // Mutating requests on Unsupported are refused locally as NotSent.
     assert!(port.send(Command::Send { operation: 1, id: "msg_1".into(), text: "blocked".into() }));
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Reply { ticket: 55, result: Err(RequestError::NotSent) }))
     });
     assert!(
@@ -796,7 +870,7 @@ fn unsupported_version_disables_mutations_and_recovers_when_replaced() {
     // Replacing registration with a supported 2.5.1 server recovers automatically.
     let good_srv = FakeServer::with_pid("pw-v2", "2.5.1", 2005);
     good_srv.write_registration(&reg_path);
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().any(|i| matches!(i, Input::Connected { version, .. } if version == "2.5.1"))
     });
 }
@@ -816,10 +890,10 @@ fn recorded_fixture_02_streams_through_hub() {
     let (machine, log) = TestMachine::recording();
     let _port = hub.open(Attach::default(), machine, || {});
 
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
     fixture.replay_sse(&server);
 
-    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+    let inputs = log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter().filter(|i| matches!(i, Input::Event { generation: 1, .. })).count() == expected_events
     });
     assert!(
@@ -846,7 +920,7 @@ fn wake_at_effect_delivers_tick_at_requested_time() {
     });
     let _port = hub.open(Attach::default(), machine, || {});
 
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Tick)));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Tick)));
 }
 
 #[test]
@@ -879,14 +953,14 @@ fn unauthorized_reply_still_settles_queued_mutations_once_as_lost() {
         _ => Vec::new(),
     });
     let port = hub.open(Attach::default(), machine, || {});
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
 
     // Rotate password so ticket 101 fails with 401 while ticket 102 is queued behind it.
     server.set_password("pw-new");
     server.write_registration(&reg_path);
 
     assert!(port.send(Command::Send { operation: 1, id: "msg_1".into(), text: "go".into() }));
-    log.wait_for(Duration::from_secs(5), |xs| {
+    log.wait_for(TEST_TIMEOUT, |xs| {
         xs.iter()
             .any(|i| matches!(i, Input::Reply { ticket: 101, result: Err(RequestError::Refused { status: 401, .. }) }))
             && xs.iter().any(|i| matches!(i, Input::Reply { ticket: 102, result: Err(RequestError::Lost) }))
@@ -917,14 +991,14 @@ fn port_send_returns_false_when_hub_is_dropped_or_command_queue_is_full() {
             && let Some(tx) = entered_tx.lock().unwrap().take()
         {
             let _ = tx.send(());
-            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.lock().unwrap().recv_timeout(TEST_TIMEOUT);
         }
         Vec::new()
     });
     let hub = Hub::with_config(test_hub_config(reg_path));
     let port = hub.open(Attach::default(), machine, || {});
     assert!(port.send(Command::Stop));
-    entered_rx.recv_timeout(Duration::from_secs(5)).expect("coordinator entered handler");
+    entered_rx.recv_timeout(TEST_TIMEOUT).expect("coordinator entered handler");
 
     // Fill the per-chat command queue to its limit, then assert the next send returns false.
     let mut accepted = 0usize;
@@ -991,19 +1065,12 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
             ]
         }),
     });
-    server.on("GET", "/api/session/ses_r/inbox", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/session/active", |_| ResponseAction::Json { status: 200, body: json!({ "data": {} }) });
-    server.on("GET", "/api/session/ses_r/permission", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({ "data": [] }),
-    });
-    server.on("GET", "/api/session/ses_r/form", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/session", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/agent", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/model", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    server.stub_chat_catalogs();
+    server.stub_empty_session_reads("ses_r");
 
     let mut cfg = test_hub_config(reg_path);
     cfg.max_updates_per_chat = 2;
+    let wake_interval = cfg.wake_interval;
     let hub = Hub::with_config(cfg);
     let attach = Attach {
         folder: dir.to_path_buf(),
@@ -1012,15 +1079,45 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
         project: None,
         unsent: Vec::new(),
     };
-    let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), || {});
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wakes);
+    let inbox = hub.ensure_started();
+    let outbox = Arc::new(Mutex::new(Outbox::default()));
+    super::notify_inbox(&inbox, |guard| {
+        guard.attaches.push_back(AttachRequest {
+            chat_id: 1,
+            _attach: attach.clone(),
+            machine: Box::new(Chat::new(attach)),
+            outbox: Arc::clone(&outbox),
+            wake: Arc::new(move || {
+                wake_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        });
+    });
+    let port = ChatPort { chat_id: 1, inbox, outbox };
+    wait_for_chat_startup(&port, &wakes, wake_interval);
 
-    // Wait until initial snapshot has loaded, without draining the port yet — then trigger an
-    // oversized Send that produces `Update::PutBack` on top of the full queue!
-    std::thread::sleep(Duration::from_millis(200));
+    // Fill the queue with a run status and a transcript delta, leaving both for the pane to drain.
+    server.push_event(&json!({ "type": "session.step.started", "data": {
+        "sessionID": "ses_r", "assistantMessageID": "a_fill"
+    }}));
+    server.push_event(&json!({ "type": "session.text.ended", "data": {
+        "sessionID": "ses_r", "assistantMessageID": "a_fill", "ordinal": 0, "text": "fill the queue"
+    }}));
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while port.outbox.lock().unwrap().updates.len() < 2 {
+        assert!(Instant::now() < deadline, "chat outbox did not fill");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let oversized = "x".repeat(1024 * 1024 + 8);
     assert!(port.send(Command::Send { operation: 1, id: "msg_big".into(), text: oversized.clone() }));
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while !port.outbox.lock().unwrap().notify_on_drain {
+        assert!(Instant::now() < deadline, "oversized Send did not overflow the full outbox");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + TEST_TIMEOUT;
     let mut saw_put_back = false;
     let mut saw_reset_with_msg = false;
     let mut saw_status = false;
@@ -1048,14 +1145,9 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
 
 #[test]
 fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
-    use super::{AttachRequest, ChatEntry, ChatPort, CoordInbox, Coordinator, Outbox, Port};
-
     let mut config = test_hub_config(PathBuf::new());
     config.max_updates_per_chat = 2;
     let wake_interval = config.wake_interval;
-    let inbox = Arc::new((Mutex::new(CoordInbox::default()), Condvar::new()));
-    let outbox = Arc::new(Mutex::new(Outbox::default()));
-    let port = ChatPort { chat_id: 1, inbox: Arc::clone(&inbox), outbox: Arc::clone(&outbox) };
     let (wake_tx, wake_rx) = mpsc::channel();
     let (machine, _) = TestMachine::with_handler(|_, input| match input {
         Input::Resync => vec![
@@ -1064,17 +1156,7 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
         ],
         _ => Vec::new(),
     });
-    let mut coord = Coordinator::new(config, Arc::clone(&inbox));
-    coord.chats.insert(
-        1,
-        ChatEntry::new(AttachRequest {
-            chat_id: 1,
-            _attach: Attach::default(),
-            machine,
-            outbox: Arc::clone(&outbox),
-            wake: Arc::new(move || wake_tx.send(()).unwrap()),
-        }),
-    );
+    let (mut coord, port) = coordinator_with_port(config, machine, move || wake_tx.send(()).unwrap());
 
     let now = Instant::now();
     let delta = || Update::Items { reset: false, upsert: vec![dummy_item(2, "delta")], remove: vec![] };
@@ -1089,7 +1171,7 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
     coord.push_chat_update(1, delta(), now);
     assert!(coord.chats[&1].paused_until_drain);
     {
-        let out = outbox.lock().unwrap();
+        let out = port.outbox.lock().unwrap();
         assert!(out.updates.is_empty());
         assert!(out.notify_on_drain);
     }
@@ -1104,7 +1186,7 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
     assert_eq!(wake_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 
     assert!(port.drain().is_empty());
-    let drained = std::mem::take(&mut inbox.0.lock().unwrap().drained);
+    let drained = std::mem::take(&mut port.inbox.0.lock().unwrap().drained);
     assert_eq!(drained, vec![1]);
     coord.handle_drained(drained[0], wake_at + wake_interval);
     assert!(!coord.chats[&1].paused_until_drain);
@@ -1116,7 +1198,6 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
 
 #[test]
 fn second_overflow_real_chat_recovers_after_drain() {
-    use crate::opencode_chat::panels::{DiffLoadState, McpLoadState};
     use crate::opencode_chat::session::Chat;
 
     let dir = Scratch::created("oc-hub-second-overflow");
@@ -1133,41 +1214,14 @@ fn second_overflow_real_chat_recovers_after_drain() {
             "data": [{ "id": "m_init", "type": "user", "text": "initial" }]
         }),
     });
-    server
-        .on("GET", "/api/session/ses_ov2/inbox", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/session/active", |_| ResponseAction::Json { status: 200, body: json!({ "data": {} }) });
-    server.on("GET", "/api/session/ses_ov2/permission", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({ "data": [] }),
-    });
-    server
-        .on("GET", "/api/session/ses_ov2/form", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/session?parentID=ses_ov2", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({ "data": [] }),
-    });
-    server
-        .on("GET", "/api/session/ses_ov2/diff", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
-    server.on("GET", "/api/agent", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({ "data": [{ "id": "build" }] }),
-    });
-    server.on("GET", "/api/model", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({ "data": [{ "id": "test-model", "providerID": "test", "enabled": true }] }),
-    });
-    server.on("GET", "/api/command", |_| ResponseAction::Json {
-        status: 200,
-        body: json!({ "data": [{ "name": "review" }] }),
-    });
-    server.on("GET", "/api/mcp", |_| ResponseAction::Json { status: 200, body: json!({ "data": {} }) });
+    server.stub_chat_catalogs();
+    server.stub_empty_session_reads("ses_ov2");
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
     let mut cfg = test_hub_config(reg_path);
     cfg.max_updates_per_chat = 2;
     cfg.wake_interval = Duration::from_millis(200);
-    cfg.link.sse_silence_timeout = Duration::from_secs(30);
     let wake_interval = cfg.wake_interval;
     let hub = Hub::with_config(cfg);
     let attach = Attach {
@@ -1183,38 +1237,7 @@ fn second_overflow_real_chat_recovers_after_drain() {
 
     // Ready alone can describe a resync in progress, and the side panels can finish later.
     // Drain through both, then observe a full interval with neither updates nor wakes.
-    let sync_deadline = Instant::now() + Duration::from_secs(8);
-    let mut latest = Status::default();
-    let mut last_activity = Instant::now();
-    let mut wake_count = 0;
-    loop {
-        let updates = port.drain();
-        let current_wakes = wakes.load(Ordering::SeqCst);
-        let now = Instant::now();
-        if !updates.is_empty() || current_wakes != wake_count {
-            last_activity = now;
-            wake_count = current_wakes;
-        }
-        for update in updates {
-            if let Update::Status(status) = update {
-                latest = *status;
-            }
-        }
-        if latest.loaded
-            && !latest.session_sync_pending
-            && matches!(latest.link, LinkState::Ready { .. })
-            && !latest.agents.is_empty()
-            && !latest.models.is_empty()
-            && !latest.commands.is_empty()
-            && matches!(latest.panels.mcp, McpLoadState::Ready(_))
-            && matches!(latest.panels.diff, DiffLoadState::Ready(_))
-            && now.duration_since(last_activity) >= wake_interval
-        {
-            break;
-        }
-        assert!(now < sync_deadline, "startup did not settle: {latest:?}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let mut wake_count = wait_for_chat_startup(&*port, &wakes, wake_interval);
 
     let message_reads = |requests: &[RecordedRequest]| {
         requests.iter().filter(|req| req.method == "GET" && req.path == "/api/session/ses_ov2/message").count()
@@ -1239,12 +1262,12 @@ fn second_overflow_real_chat_recovers_after_drain() {
         }));
     }
     assert!(
-        server.wait_for_requests(Duration::from_secs(5), |requests| message_reads(requests) > reads_before_burst),
+        server.wait_for_requests(TEST_TIMEOUT, |requests| message_reads(requests) > reads_before_burst),
         "burst should cause a resync before the window drains"
     );
 
     // As the window would, drain in response to wakes and check the restored transcript.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + TEST_TIMEOUT;
     let mut resumed_with_reset = false;
     let mut resumed_with_status = false;
     while Instant::now() < deadline && !(resumed_with_reset && resumed_with_status) {
@@ -1327,7 +1350,7 @@ fn overflowing_a_chat_cancels_mutations_and_waits_for_the_workers_before_recover
             entered_tx.send(()).unwrap();
             let _ = release_rx.recv();
         }));
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         release_tx
     };
     let unblock_normal = block(&coord.normal_pool);
@@ -1348,9 +1371,8 @@ fn overflowing_a_chat_cancels_mutations_and_waits_for_the_workers_before_recover
 
     let take_reply = || {
         let (lock, cv) = &*shared;
-        let (mut inbox, _) = cv
-            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(5), |inbox| inbox.replies.is_empty())
-            .unwrap();
+        let (mut inbox, _) =
+            cv.wait_timeout_while(lock.lock().unwrap(), TEST_TIMEOUT, |inbox| inbox.replies.is_empty()).unwrap();
         inbox.replies.pop_front().expect("worker completion")
     };
     unblock_normal.send(()).unwrap();
@@ -1378,4 +1400,72 @@ fn overflowing_a_chat_cancels_mutations_and_waits_for_the_workers_before_recover
     assert_eq!(take_reply().ticket, 3);
     assert_eq!(server.requests().len(), 1);
     assert_eq!(server.requests()[0].method, "GET");
+}
+
+#[test]
+fn magic_context_work_does_not_block_prompt_sending() {
+    use super::{ActiveConn, ActiveConnKind, CancelHandle};
+    use crate::opencode_chat::magic_context::{SidebarOutcome, Storage};
+    use crate::opencode_chat::panels::{MagicContextReply, MagicContextRequest};
+
+    let dir = Scratch::created("oc-magic-worker-isolation");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-magic", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_iso", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": {"id": "ses_iso"}}),
+    });
+    server.on("POST", "/api/session/ses_iso/prompt", |_| ResponseAction::Empty { status: 204 });
+
+    let mut config = test_hub_config(reg_path);
+    config.normal_workers = 1;
+    config.magic_context = Storage::Dir(dir.join("empty-magic-storage"));
+    let registration = config.link.read_registration().unwrap();
+    let client = config.link.client(registration.clone());
+    let (machine, _) = TestMachine::recording();
+    let (mut coord, port) = coordinator_with_port(config, machine, || {});
+    coord.active_conn = Some(ActiveConn {
+        attempt_id: 1,
+        registration,
+        client,
+        kind: ActiveConnKind::Ready { version: "2.5.1".into() },
+        request_cancel: CancelHandle::new(),
+    });
+
+    // Keep the Magic Context worker occupied until the prompt has completed on the normal lane.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    assert!(coord.magic_pool.try_submit(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+    entered_rx.recv_timeout(TEST_TIMEOUT).expect("Magic Context worker is parked");
+    coord.dispatch_magic_context(
+        1,
+        1,
+        MagicContextRequest::Sidebar { folder: dir.to_path_buf(), session: "ses_iso".into() },
+    );
+    coord.dispatch_call(1, 2, Request::Prompt { session: "ses_iso".into(), id: "msg_fast".into(), text: "go".into() });
+
+    let (lock, cv) = &*port.inbox;
+    {
+        let (mut inbox, _) =
+            cv.wait_timeout_while(lock.lock().unwrap(), TEST_TIMEOUT, |i| i.replies.is_empty()).unwrap();
+        let reply = inbox.replies.pop_front().expect("prompt completed while Magic Context is blocked");
+        assert_eq!(reply.ticket, 2);
+        assert!(reply.result.is_ok());
+        assert!(inbox.magic_replies.is_empty(), "Magic Context lookup must stay on its own lane");
+    }
+    release_tx.send(()).unwrap();
+    let (mut inbox, _) =
+        cv.wait_timeout_while(lock.lock().unwrap(), TEST_TIMEOUT, |i| i.magic_replies.is_empty()).unwrap();
+    let magic = inbox.magic_replies.pop_front().expect("Magic Context completed after the lane was released");
+    assert_eq!(magic.seq, 1);
+    assert!(matches!(magic.reply, MagicContextReply::Sidebar(SidebarOutcome::NotPresent)));
+    drop(inbox);
+
+    let magic_cancel = coord.magic_cancel.clone();
+    coord.teardown();
+    assert!(magic_cancel.is_cancelled());
 }

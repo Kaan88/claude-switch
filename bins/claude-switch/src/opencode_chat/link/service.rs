@@ -252,6 +252,19 @@ pub(crate) fn read_registration_with(
     attempts: usize,
     retry_delay: Duration,
 ) -> Result<Registration, RegistrationError> {
+    read_registration_retrying(path, max_bytes, attempts, || {
+        if !retry_delay.is_zero() {
+            std::thread::sleep(retry_delay);
+        }
+    })
+}
+
+pub(super) fn read_registration_retrying(
+    path: &Path,
+    max_bytes: usize,
+    attempts: usize,
+    mut on_retry: impl FnMut(),
+) -> Result<Registration, RegistrationError> {
     let attempts = attempts.max(1);
     let mut last_err = RegistrationError::Io;
     for attempt in 0..attempts {
@@ -264,8 +277,8 @@ pub(crate) fn read_registration_with(
             }
             Err(err @ (RegistrationError::InvalidJson | RegistrationError::Io)) => {
                 last_err = err;
-                if attempt + 1 < attempts && !retry_delay.is_zero() {
-                    std::thread::sleep(retry_delay);
+                if attempt + 1 < attempts {
+                    on_retry();
                 }
             }
         }

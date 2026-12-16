@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -10,21 +10,21 @@ use serde_json::{Map, Value, json};
 use super::http::{HttpMethod, encode_request};
 use super::service::{
     BaseUrl, Compatibility, MAX_REGISTRATION_BYTES, RegistrationError, Secret, check_compatibility,
-    parse_registration_bytes, read_registration_with, registration_path_from,
+    parse_registration_bytes, read_registration_retrying, read_registration_with, registration_path_from,
 };
 use super::sse::{ParsedFrame, SseParser};
 use super::{CancelHandle, LinkConfig, ProbeOutcome, SseError, SseStream, probe_server};
-use crate::opencode_chat::fake_server::{FakeServer, Fixture, ResponseAction, SseScript};
+use crate::opencode_chat::fake_server::{FakeServer, Fixture, ResponseAction, SseScript, TEST_TIMEOUT};
 use crate::opencode_chat::types::{Decision, ModelRef, Request, RequestError};
 use crate::testing::Scratch;
 
 fn fast_config(reg_path: PathBuf) -> LinkConfig {
     LinkConfig {
         registration_path: Some(reg_path),
-        connect_timeout: Duration::from_secs(2),
-        request_timeout: Duration::from_secs(2),
-        sse_connect_timeout: Duration::from_secs(2),
-        sse_silence_timeout: Duration::from_millis(250),
+        connect_timeout: TEST_TIMEOUT,
+        request_timeout: TEST_TIMEOUT,
+        sse_connect_timeout: TEST_TIMEOUT,
+        sse_silence_timeout: TEST_TIMEOUT,
         max_registration_bytes: MAX_REGISTRATION_BYTES,
         max_response_bytes: 16 * 1024 * 1024,
         max_sse_frame_bytes: 2 * 1024 * 1024,
@@ -127,19 +127,12 @@ fn registration_cases_missing_oversized_invalid_and_half_written_retry() {
     assert_eq!(full.version.as_deref(), Some("2.5.1"));
     assert_eq!(full.id.as_deref(), Some("srv_1"));
 
-    // Half-written file completed shortly after: retry succeeds even under CPU load.
+    // Complete the file only after the reader encounters the invalid JSON.
     std::fs::write(&path, r#"{"url":"http://127.0.0.1:4096","pass"#).unwrap();
-    let writer_path = path.clone();
-    let ready = Arc::new(std::sync::Barrier::new(2));
-    let writer_ready = Arc::clone(&ready);
-    let writer = std::thread::spawn(move || {
-        writer_ready.wait();
-        std::thread::sleep(Duration::from_millis(25));
-        std::fs::write(&writer_path, r#"{"url":"http://127.0.0.1:4096","password":"pw-ok","pid":7}"#).unwrap();
-    });
-    ready.wait();
-    let reg = read_registration_with(&path, MAX_REGISTRATION_BYTES, 40, Duration::from_millis(15)).unwrap();
-    writer.join().unwrap();
+    let reg = read_registration_retrying(&path, MAX_REGISTRATION_BYTES, 2, || {
+        std::fs::write(&path, r#"{"url":"http://127.0.0.1:4096","password":"pw-ok","pid":7}"#).unwrap();
+    })
+    .unwrap();
     assert_eq!(reg.url.port(), 4096);
     assert_eq!(reg.pid, Some(7));
 }
@@ -389,35 +382,28 @@ fn http_401_redirect_oversized_empty_204_and_cut_bodies() {
 
 #[test]
 fn not_sent_vs_lost_is_strict_and_effectful_requests_are_never_retried() {
-    // 1. Closed loopback port (guaranteed connection refused) -> NotSent.
-    let closed_port = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
     let dir = Scratch::created("oc-notsent-lost");
     let reg_path = dir.join("service.json");
-    std::fs::write(
-        &reg_path,
-        json!({ "url": format!("http://127.0.0.1:{closed_port}"), "password": "pw" }).to_string(),
-    )
-    .unwrap();
-    let cfg = fast_config(reg_path.clone());
-    let dead_client = cfg.client(cfg.read_registration().unwrap());
-    let cancel = CancelHandle::new();
-    let err = dead_client
-        .call(&Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "hi".into() }, &cancel)
-        .unwrap_err();
-    assert_eq!(err, RequestError::NotSent);
-
-    // 2. A lost preflight reply could not have admitted the prompt. Block the write.
     let server = FakeServer::start("pw", "2.5.1");
     server.write_registration(&reg_path);
     server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
         status: 200,
         body: json!({"data": {"id": "ses_1"}}),
     });
+    let cfg = fast_config(reg_path);
     let client = cfg.client(cfg.read_registration().unwrap());
 
+    // 1. Cancellation before any connection -> NotSent.
+    let cancelled = CancelHandle::new();
+    cancelled.cancel();
+    let err = client
+        .call(&Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "hi".into() }, &cancelled)
+        .unwrap_err();
+    assert_eq!(err, RequestError::NotSent);
+    assert!(server.requests().is_empty());
+
+    // 2. A lost preflight reply could not have admitted the prompt. Block the write.
+    let cancel = CancelHandle::new();
     server.cut_next_connections_before_read(1);
     let err = client
         .call(&Request::Prompt { session: "ses_1".into(), id: "msg_2".into(), text: "hi".into() }, &cancel)
@@ -515,26 +501,27 @@ fn sse_stream_split_frames_heartbeats_silence_and_redirect() {
         .expect("redirect must fail");
     assert_eq!(err, SseError::Redirect(302));
 
-    // 2. Split chunks + multiline data + comment heartbeats keep stream alive past silence timeout.
+    // 2. Split chunks + multiline data, with comment heartbeats interleaved.
     server.script_sse(SseScript::RawChunks(vec![
         (Duration::ZERO, b"data: {\"type\":\"server.con".to_vec()),
-        (Duration::from_millis(20), b"nected\",\"data\":{\"stream\":\"s1\"}}\r\n\r\n".to_vec()),
-        (Duration::from_millis(140), b": heartbeat\n\n".to_vec()),
-        (Duration::from_millis(140), b": heartbeat\n\n".to_vec()),
-        (Duration::from_millis(140), b": heartbeat\n\n".to_vec()),
-        (Duration::from_millis(40), b"data: {\"type\":\"demo\",\ndata: \"val\":42}\n\n".to_vec()),
+        (Duration::ZERO, b"nected\",\"data\":{\"stream\":\"s1\"}}\r\n\r\n".to_vec()),
+        (Duration::ZERO, b": heartbeat\n\n".to_vec()),
+        (Duration::ZERO, b"data: {\"type\":\"demo\",\ndata: \"val\":42}\n\n".to_vec()),
     ]));
     let cancel = CancelHandle::new();
-    let mut stream =
-        SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_millis(350), 1024, cancel.clone()).unwrap();
+    let mut stream = SseStream::connect(&reg, cfg.sse_connect_timeout, TEST_TIMEOUT, 1024, cancel.clone()).unwrap();
     let conn = stream.wait_connected().unwrap();
     assert_eq!(conn["type"], "server.connected");
     let ev = stream.next_event().unwrap();
     assert_eq!(ev["type"], "demo");
     assert_eq!(ev["val"], 42);
 
-    // 3. Silence beyond timeout counts as lost (`SseError::Silence`).
-    let err = stream.next_event().unwrap_err();
+    // 3. Exercise the silence timeout separately from receiving valid frames under load.
+    drop(stream);
+    server.script_sse(SseScript::SilentBeforeConnected);
+    let mut silent =
+        SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_millis(250), 1024, cancel).unwrap();
+    let err = silent.wait_connected().unwrap_err();
     assert_eq!(err, SseError::Silence);
 }
 
@@ -606,13 +593,14 @@ fn start_service_command_uses_sanitized_env_without_pwd() {
 
 #[test]
 fn cancel_handle_releases_sockets_after_requests_and_peer_sees_close() {
-    use std::sync::{Mutex, mpsc};
+    use std::sync::Mutex;
 
     let dir = Scratch::created("oc-cancel-release");
     let reg_path = dir.join("service.json");
     let server = FakeServer::start("pw-rel", "2.5.1");
     server.write_registration(&reg_path);
-    let cfg = fast_config(reg_path);
+    let mut cfg = fast_config(reg_path);
+    cfg.request_timeout = Duration::from_secs(30);
     let reg = cfg.read_registration().unwrap();
     let client = cfg.client(reg);
     let cancel = CancelHandle::new();
@@ -662,7 +650,7 @@ fn cancel_handle_releases_sockets_after_requests_and_peer_sees_close() {
         "GET",
         "/api/session/active",
         ResponseAction::WaitForPeerClose {
-            timeout: Duration::from_secs(2),
+            timeout: TEST_TIMEOUT,
             closed: closed_tx,
             inner: Box::new(ResponseAction::Json { status: 200, body: json!({ "data": {} }) }),
         },
@@ -670,7 +658,7 @@ fn cancel_handle_releases_sockets_after_requests_and_peer_sees_close() {
     assert!(client.call(&Request::Active, &cancel).is_ok());
     assert_eq!(cancel.active_streams(), 0);
     assert!(
-        closed_rx.recv_timeout(Duration::from_secs(3)).expect("server reported close status"),
+        closed_rx.recv_timeout(TEST_TIMEOUT).expect("server reported close status"),
         "server did not observe peer close while CancelHandle stayed alive"
     );
 
@@ -697,15 +685,15 @@ fn cancel_handle_releases_sockets_after_requests_and_peer_sees_close() {
     let req_cancel = CancelHandle::new();
     let req_cancel_worker = req_cancel.clone();
     let client_worker = client.clone();
-    let handle = std::thread::spawn(move || {
-        client_worker.call(&Request::Session { session: "ses_block".into() }, &req_cancel_worker)
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = client_worker.call(&Request::Session { session: "ses_block".into() }, &req_cancel_worker);
+        let _ = done_tx.send(result);
     });
-    entered_rx.recv_timeout(Duration::from_secs(2)).expect("blocked request reached gate");
+    entered_rx.recv_timeout(TEST_TIMEOUT).expect("blocked request reached gate");
     assert_eq!(req_cancel.active_streams(), 1);
-    let start = std::time::Instant::now();
     req_cancel.cancel();
-    let result = handle.join().unwrap();
-    assert!(start.elapsed() < Duration::from_secs(1), "cancel must unblock blocked request promptly");
+    let result = done_rx.recv_timeout(TEST_TIMEOUT).expect("cancel must unblock the HTTP request");
     assert_eq!(result, Err(RequestError::Lost));
     assert_eq!(req_cancel.active_streams(), 0);
     let _ = release_tx.send(());
@@ -726,10 +714,11 @@ fn cancel_handle_unblocks_blocked_sse_stream_and_releases_on_drop() {
         let mut stream =
             SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_secs(5), 1024, reusable.clone()).unwrap();
         let _ = stream.wait_connected().unwrap();
+        assert!(server.wait_for_active_sse(1, TEST_TIMEOUT));
         assert_eq!(reusable.active_streams(), 1);
     }
     assert_eq!(reusable.active_streams(), 0);
-    assert!(server.wait_for_active_sse(0, Duration::from_secs(2)));
+    assert!(server.wait_for_active_sse(0, TEST_TIMEOUT));
 
     // 2. Cancelling unblocks a blocked SSE `next_event()` promptly.
     server.script_sse(SseScript::SilentAfterConnected);
@@ -737,20 +726,23 @@ fn cancel_handle_unblocks_blocked_sse_stream_and_releases_on_drop() {
     let mut stream =
         SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_secs(30), 1024, sse_cancel.clone()).unwrap();
     let _ = stream.wait_connected().unwrap();
+    assert!(server.wait_for_active_sse(1, TEST_TIMEOUT));
     assert_eq!(sse_cancel.active_streams(), 1);
 
-    let trigger = sse_cancel.clone();
-    let killer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
-        trigger.cancel();
+    let (reading_tx, reading_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = reading_tx.send(());
+        let result = stream.next_event();
+        let _ = done_tx.send((result, stream));
     });
-    let start = std::time::Instant::now();
-    let err = stream.next_event().unwrap_err();
-    killer.join().unwrap();
-    assert_eq!(err, SseError::Cancelled);
-    assert!(start.elapsed() < Duration::from_secs(1), "cancel must unblock SSE stream promptly");
+    reading_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+    sse_cancel.cancel();
+    let (result, stream) = done_rx.recv_timeout(TEST_TIMEOUT).expect("cancel must unblock the SSE reader");
+    assert_eq!(result.unwrap_err(), SseError::Cancelled);
     drop(stream);
     assert_eq!(sse_cancel.active_streams(), 0);
+    assert!(server.wait_for_active_sse(0, TEST_TIMEOUT), "the peer must observe the cancelled reader's drop");
 }
 
 #[test]

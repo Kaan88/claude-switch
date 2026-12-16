@@ -1769,14 +1769,16 @@ mod tests {
         assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
         assert_eq!(srv1.health_hits.load(Ordering::SeqCst), 4);
 
-        // Simulate plugin restart on a new port: stop srv1, start srv2 with a newer port file.
-        drop(srv1);
+        // Keep the old port reserved but make that listener fail identity verification.
         let srv2 = FakeMagicServer::start(live_pid, Some("inst-2"), Some("tok-2"));
         srv2.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
         srv2.write_port_file(&storage, &proj, 2_000);
+        *srv1.health_identity.lock().unwrap() = Some("retired".into());
 
-        // Next call fails against stopped srv1, invalidates cache, re-verifies srv2, and succeeds.
+        // Next call verifies the stale address, invalidates the cache and discovers srv2.
         assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
+        assert_eq!(srv1.health_hits.load(Ordering::SeqCst), 5);
+        assert_eq!(srv1.seen_auth.lock().unwrap().len(), 3);
         assert_eq!(srv2.health_hits.load(Ordering::SeqCst), 2);
 
         assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
