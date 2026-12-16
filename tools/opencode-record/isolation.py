@@ -33,33 +33,29 @@ from typing import Any
 
 LISTEN_RE = re.compile(r"server listening on (http://127\.0\.0\.1:(\d+))")
 
-SENSITIVE_ENV_PREFIXES = (
-    "OPENCODE_",
-    "OPENAI_",
-    "ANTHROPIC_",
-    "GEMINI_",
-    "GOOGLE_",
-    "OPENROUTER_",
-    "GROQ_",
-    "DEEPSEEK_",
-    "XAI_",
-    "AZURE_",
-    "AWS_",
-    "COHERE_",
-    "MISTRAL_",
-    "TOGETHER_",
-    "FIREWORKS_",
-    "CEREBRAS_",
-    "GITHUB_",
-    "GH_",
-    "GITLAB_",
-    "PERPLEXITY_",
-    "EXA_",
-    "TAVILY_",
-    "HF_",
-    "HUGGINGFACE_",
-    "CLAUDE_",
-)
+MAGIC_PLUGIN = "@cortexkit/opencode-magic-context@0.49.143"
+
+
+# Only OS and executable lookup settings. Never forward arbitrary provider or tool variables.
+def system_env() -> dict[str, str]:
+    names = ("PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "SystemDrive",
+             "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "LANG", "LC_ALL", "TZ")
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
+def checked_temp_dir() -> Path:
+    parent = Path(tempfile.gettempdir()).resolve(strict=True)
+    repo = Path(__file__).resolve().parents[2]
+    listing = subprocess.check_output(
+        ["git", "worktree", "list", "--porcelain", "-z"], cwd=repo, env=system_env()
+    )
+    roots = {repo}
+    for field in listing.split(b"\0"):
+        if field.startswith(b"worktree "):
+            roots.add(Path(os.fsdecode(field.removeprefix(b"worktree "))).resolve())
+    if any(parent.is_relative_to(root) for root in roots):
+        raise RuntimeError(f"ISOLATION ABORT: temporary directory {parent} is inside a repository worktree")
+    return parent
 
 
 @dataclass
@@ -91,14 +87,23 @@ class IsolatedRoot:
     db_path: Path
     workspace: Path
     password: str
+    magic_storage: Path
 
     @classmethod
-    def create(cls, stub_base_url: str, *, live: bool = False) -> "IsolatedRoot":
+    def create(
+        cls, stub_base_url: str, *, live: bool = False, magic_context_plugin: str | None = None,
+    ) -> "IsolatedRoot":
         # OpenCode adds two 40-character hashes under its snapshot directory.
         # Git for Windows rejects a long GIT_DIR even with core.longpaths enabled.
         # Keep live roots short while preserving the recorder's sanitization prefix.
         short = live and os.name == "nt"
-        root = Path(tempfile.mkdtemp(prefix="oc-" if short else "opencode-record-")).resolve()
+        if magic_context_plugin is not None and magic_context_plugin != MAGIC_PLUGIN:
+            raise ValueError("Only the pinned Magic Context package is allowed")
+        prefix = "oc-" if short else "opencode-record-"
+        parent = checked_temp_dir()
+        root = Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve(strict=True)
+        if root.parent != parent:
+            raise RuntimeError("ISOLATION ABORT: temporary root escaped its checked parent")
         xdg_state = root / "xdg_state"
         xdg_data = root / ("d" if short else "xdg_data")
         xdg_config = root / "xdg_config"
@@ -109,6 +114,7 @@ class IsolatedRoot:
         localappdata = root / "localappdata"
         tmp_dir = root / "tmp"
         workspace = root / "workspace"
+        magic_storage = root / "magic-context"
         for d in (
             xdg_state,
             xdg_data,
@@ -120,6 +126,9 @@ class IsolatedRoot:
             localappdata,
             tmp_dir,
             workspace,
+            magic_storage,
+            root / "bun-cache",
+            root / "npm-cache",
         ):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -171,6 +180,8 @@ class IsolatedRoot:
                 }
             },
         }
+        if magic_context_plugin:
+            config_obj["plugins"] = [magic_context_plugin]
         (config_dir / "opencode.json").write_text(json.dumps(config_obj, indent=2), encoding="utf-8")
 
         # Seed deterministic fixture files inside workspace.
@@ -186,7 +197,7 @@ class IsolatedRoot:
         # Initialize a local git repo inside the isolated workspace so OpenCode's
         # snapshot engine can track and restore files during revert/stage & redo.
         git_env = {
-            **{key: val for key, val in os.environ.items() if not key.upper().startswith("GIT_")},
+            **system_env(),
             "HOME": str(home),
             "USERPROFILE": str(home),
             "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
@@ -222,6 +233,7 @@ class IsolatedRoot:
             db_path=db_path,
             workspace=workspace,
             password=password,
+            magic_storage=magic_storage,
         )
 
     def reset_workspace_files(self) -> None:
@@ -235,16 +247,7 @@ class IsolatedRoot:
         )
 
     def build_env(self, extra_flags: str | None = None) -> dict[str, str]:
-        env: dict[str, str] = {}
-        for k, v in os.environ.items():
-            ku = k.upper()
-            if ku.startswith("GIT_") or any(ku.startswith(prefix) for prefix in SENSITIVE_ENV_PREFIXES):
-                continue
-            # Also drop proxy vars so loopback traffic cannot be proxied.
-            if ku in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
-                continue
-            env[k] = v
-
+        env = system_env()
         env.update(
             {
                 "XDG_STATE_HOME": str(self.xdg_state),
@@ -252,6 +255,7 @@ class IsolatedRoot:
                 "XDG_CONFIG_HOME": str(self.xdg_config),
                 "XDG_CACHE_HOME": str(self.xdg_cache),
                 "OPENCODE_CONFIG_DIR": str(self.config_dir),
+                "MAGIC_CONTEXT_STORAGE_DIR": str(self.magic_storage),
                 "OPENCODE_DB": str(self.db_path),
                 "OPENCODE_PASSWORD": self.password,
                 "OPENCODE_DISABLE_AUTOUPDATE": "1",
@@ -268,6 +272,9 @@ class IsolatedRoot:
                 "LOCALAPPDATA": str(self.localappdata),
                 "TEMP": str(self.tmp_dir),
                 "TMP": str(self.tmp_dir),
+                "TMPDIR": str(self.tmp_dir),
+                "BUN_INSTALL_CACHE_DIR": str(self.root / "bun-cache"),
+                "NPM_CONFIG_CACHE": str(self.root / "npm-cache"),
             }
         )
         if extra_flags is not None:
@@ -344,9 +351,10 @@ class IsolatedServer:
         deadline = time.monotonic() + timeout_s
         while not url_event.is_set():
             if self.proc.poll() is not None:
+                code = self.proc.returncode
                 self.stop()
                 raise RuntimeError(
-                    f"opencode serve exited early (code={self.proc.returncode}).\n"
+                    f"opencode serve exited early (code={code}).\n"
                     f"stdout: {self.stdout_lines[-10:]}\nstderr: {self.stderr_lines[-10:]}"
                 )
             if time.monotonic() > deadline:

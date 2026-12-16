@@ -205,9 +205,11 @@ Not recorded: a graceful server swap, provider retries, `opencode --session`.
 ## Checking a switch
 
 Run `py tools/opencode-record/live.py --binary "<path to opencode.exe>"` for each build.
-The handover and switch scenario uses a private server and the stub model. It checks the
-session from a second API client and reattaches the original tab. The terminal launch uses
-Switch's demo terminal so it cannot discover or replace a desktop server.
+The handover scenario (`live_18`) uses the demo terminal. The PTY scenario (`live_21`) runs
+the supplied CLI against the private server with `--server`, sends a prompt through Switch's
+terminal and checks the original conversation and recovered draft in chat. Add `--shots <folder>`
+for its offscreen frames and those of the menu, picker, Sessions and Ctrl+K scenarios.
+See the [live runner guide](../tools/opencode-record/README.md) for isolation and options.
 
 For the two offscreen views, set `OC_ACTIONS_SHOTS` to a folder outside the repository and run
 `cargo test -p claude-switch opencode_switch_shots -- --ignored`. The test writes

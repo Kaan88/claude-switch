@@ -13,31 +13,35 @@ import argparse
 import base64
 import json
 import os
+import secrets
 import subprocess
-import sys
+import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from isolation import IsolatedRoot, IsolatedServer
+from isolation import MAGIC_PLUGIN, IsolatedRoot, IsolatedServer
 from stub_llm import StubLLMServer
 
 
-def _write_service_json(path: Path, srv: IsolatedServer, isolated: IsolatedRoot) -> None:
-    assert srv.proof is not None
-    payload: dict[str, Any] = {
-        "url": srv.base_url,
-        "password": isolated.password,
-        "pid": srv.proof.reported_pid,
-    }
-    if srv.proof.reported_version:
-        payload["version"] = srv.proof.reported_version
+def _write_service_json(srv: IsolatedServer, run: str, name: str = "service.json") -> dict[str, Any]:
+    proof = srv.proof
+    if (not proof or not proof.service_json_absent or not srv.proc
+            or srv.proc.poll() is not None or proof.reported_pid != srv.proc.pid):
+        raise RuntimeError("Refusing registration without a verified live child")
+    path = srv.isolated.root / name
+    child = {"root": proof.temp_root, "url": proof.listen_url, "pid": proof.child_pid}
+    payload = {**child, "run": run, "password": srv.isolated.password}
+    if proof.reported_version:
+        payload["version"] = proof.reported_version
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     os.replace(tmp, path)
+    return child
 
 
 def _detect_full_codemode(srv: IsolatedServer, isolated: IsolatedRoot) -> bool:
@@ -69,14 +73,14 @@ class LiveControlServer:
         stub_base_url: str,
         crash_root: IsolatedRoot,
         crash_srv: IsolatedServer,
-        crash_reg_path: Path,
+        run: str,
     ) -> None:
         self._lock = threading.Lock()
         self._binary = binary
         self._stub_base_url = stub_base_url
         self._crash_root = crash_root
         self._crash_srv = crash_srv
-        self._crash_reg_path = crash_reg_path
+        self._run = run
         self._extra_servers: list[tuple[IsolatedServer, IsolatedRoot]] = []
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
         self.url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
@@ -101,34 +105,23 @@ class LiveControlServer:
             self._crash_srv.kill_hard()
             self._crash_srv.stop()
             new_srv = IsolatedServer(binary=self._binary, isolated=self._crash_root)
-            proof = new_srv.start(wait_for_models=True)
+            new_srv.start(wait_for_models=True)
             self._crash_srv = new_srv
-            _write_service_json(self._crash_reg_path, new_srv, self._crash_root)
-            return {
-                "url": new_srv.base_url,
-                "pid": proof.reported_pid,
-                "version": proof.reported_version,
-            }
+            # Rust verifies the replacement before publishing it to the reconnecting hub.
+            return _write_service_json(new_srv, self._run, "restart.json")
 
     def _spawn_cold(self) -> dict[str, Any]:
         with self._lock:
             cold_root = IsolatedRoot.create(self._stub_base_url, live=True)
             cold_srv = IsolatedServer(binary=self._binary, isolated=cold_root)
             try:
-                proof = cold_srv.start(wait_for_models=False)
+                cold_srv.start(wait_for_models=False)
             except Exception:
                 cold_srv.stop()
                 cold_root.cleanup()
                 raise
-            reg_path = cold_root.root / "service.json"
-            _write_service_json(reg_path, cold_srv, cold_root)
             self._extra_servers.append((cold_srv, cold_root))
-            return {
-                "service_json": str(reg_path),
-                "workspace": str(cold_root.workspace),
-                "pid": proof.reported_pid,
-                "version": proof.reported_version,
-            }
+            return _write_service_json(cold_srv, self._run)
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         ctrl = self
@@ -165,27 +158,74 @@ class LiveControlServer:
         return Handler
 
 
+def build_tests() -> Path:
+    # Build before changing HOME. Run only the test executable with isolated Switch state.
+    output = subprocess.check_output([
+        "cargo", "test", "-p", "claude-switch", "--locked", "--no-run",
+        "--message-format=json-render-diagnostics",
+    ], text=True, encoding="utf-8")
+    exe, = (row["executable"] for row in map(json.loads, output.splitlines())
+            if row.get("executable") and row["target"]["name"] == "claude-switch")
+    return Path(exe)
+
+
+def plugin_installed(root: IsolatedRoot, timeout: float = 30) -> bool:
+    # Installation is asynchronous. Both supported CLIs publish a versioned npm directory
+    # by renaming a .staging-* directory. Never use a desktop cache or test RPC to decide
+    # availability: an installed plugin with a broken RPC must still fail live_20.
+    package, _, version = MAGIC_PLUGIN.rpartition("@")
+    cache = root.xdg_cache / "opencode" / "npm" / MAGIC_PLUGIN
+    deadline = time.monotonic() + timeout
+    while True:
+        for manifest in cache.glob(f"*/node_modules/{package}/package.json"):
+            if not root.is_inside_root(str(manifest)) or any(p.startswith(".staging-") for p in manifest.parts):
+                continue
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+            if metadata.get("name") != package or metadata.get("version") != version:
+                raise RuntimeError("Unexpected Magic Context package metadata")
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run ignored Rust live tests against an isolated OpenCode server.")
-    parser.add_argument("--binary", type=Path, required=True, help="Path to opencode executable")
+    parser.add_argument("--binary", type=Path, nargs="?", help="Path to opencode executable")
     parser.add_argument(
         "--filter",
         type=str,
         default="opencode_chat::live_tests",
         help="Cargo test filter (default: opencode_chat::live_tests)",
     )
+    parser.add_argument(
+        "--magic-context-plugin",
+        choices=[MAGIC_PLUGIN], nargs="?", const=None,
+        help="Enable the pinned plugin for live_20",
+    )
+    parser.add_argument("--shots", type=Path, help="Directory for offscreen live test PNGs")
     args = parser.parse_args(argv)
+    if not args.binary or not args.binary.is_file():
+        print("[live] SKIP: no OpenCode executable supplied or file missing")
+        return 0
+    plugin_test = "opencode_chat::live_tests::live_20_magic_context_plugin_sidebar_and_detail_reach_switch"
+    if not args.magic_context_plugin and plugin_test.startswith(args.filter):
+        print(f"[live] SKIP live_20: supply --magic-context-plugin {MAGIC_PLUGIN}")
+        if "live_20" in args.filter:
+            return 0
+    if not args.filter.startswith("opencode_chat::live_tests"):
+        parser.error("only OpenCode live tests are supported")
 
     binary = args.binary.resolve()
-    if not binary.is_file():
-        print(f"[live] binary not found: {binary}", file=sys.stderr)
-        return 2
-
+    run = secrets.token_hex(32)
+    exe = build_tests()
     stub = StubLLMServer()
     stub.start()
     print(f"[live] stub listening on {stub.base_url}", flush=True)
 
-    main_root = IsolatedRoot.create(stub.base_url, live=True)
+    main_root = IsolatedRoot.create(
+        stub.base_url, live=True, magic_context_plugin=args.magic_context_plugin
+    )
     main_srv = IsolatedServer(binary=binary, isolated=main_root)
     alt_root: IsolatedRoot | None = None
     alt_srv: IsolatedServer | None = None
@@ -195,8 +235,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         main_proof = main_srv.start(wait_for_models=True)
-        main_reg = main_root.root / "service.json"
-        _write_service_json(main_reg, main_srv, main_root)
+        main_child = _write_service_json(main_srv, run)
         main_fc = _detect_full_codemode(main_srv, main_root)
         print(
             f"[live] main server ready: version={main_proof.reported_version} pid={main_proof.reported_pid} "
@@ -210,8 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         alt_root = IsolatedRoot.create(stub.base_url, live=True)
         alt_srv = IsolatedServer(binary=binary, isolated=alt_root, extra_flags=alt_flag)
         alt_proof = alt_srv.start(wait_for_models=True)
-        alt_reg = alt_root.root / "service.json"
-        _write_service_json(alt_reg, alt_srv, alt_root)
+        alt_child = _write_service_json(alt_srv, run)
         print(
             f"[live] alt server ready ({alt_flag}): version={alt_proof.reported_version} "
             f"pid={alt_proof.reported_pid} url={alt_proof.listen_url}",
@@ -220,39 +258,42 @@ def main(argv: list[str] | None = None) -> int:
 
         # Dedicated server + DB for scenario 8 (kill mid-turn and restart on new port with same DB).
         crash_proof = crash_srv.start(wait_for_models=True)
-        crash_reg = crash_root.root / "service.json"
-        _write_service_json(crash_reg, crash_srv, crash_root)
+        crash_child = _write_service_json(crash_srv, run)
         print(
             f"[live] crash server ready: version={crash_proof.reported_version} "
             f"pid={crash_proof.reported_pid} url={crash_proof.listen_url}",
             flush=True,
         )
 
-        ctrl = LiveControlServer(binary, stub.base_url, crash_root, crash_srv, crash_reg)
+        ctrl = LiveControlServer(binary, stub.base_url, crash_root, crash_srv, run)
         ctrl.start()
 
-        env = os.environ.copy()
-        env["OPENCODE_LIVE_SERVICE_JSON"] = str(main_reg)
-        env["OPENCODE_LIVE_WORKSPACE"] = str(main_root.workspace)
+        plugin = args.magic_context_plugin
+        if plugin and plugin_test.startswith(args.filter) and not plugin_installed(main_root):
+            print(f"[live] SKIP live_20: {MAGIC_PLUGIN} unavailable in the private cache")
+            if "live_20" in args.filter:
+                return 0
+            plugin = None
+        env = main_root.build_env()
+        env["OPENCODE_LIVE_RUN"] = json.dumps({
+            "token": run, "temp": str(Path(tempfile.gettempdir()).resolve()),
+            "main": main_child, "alt": alt_child, "crash": crash_child,
+            "binary": str(binary), "control": ctrl.url, "plugin": plugin,
+        })
+        if args.shots:
+            args.shots.mkdir(parents=True, exist_ok=True)
+            env["OPENCODE_LIVE_SHOTS"] = str(args.shots.resolve())
         env["OPENCODE_LIVE_MAIN_CODEMODE"] = "1" if main_fc else "0"
-        env["OPENCODE_LIVE_ALT_SERVICE_JSON"] = str(alt_reg)
-        env["OPENCODE_LIVE_ALT_WORKSPACE"] = str(alt_root.workspace)
-        env["OPENCODE_LIVE_CRASH_SERVICE_JSON"] = str(crash_reg)
-        env["OPENCODE_LIVE_CRASH_WORKSPACE"] = str(crash_root.workspace)
-        env["OPENCODE_LIVE_CONTROL_URL"] = ctrl.url
 
         cmd = [
-            "cargo",
-            "test",
-            "-p",
-            "claude-switch",
-            "--locked",
+            str(exe),
             args.filter,
-            "--",
             "--ignored",
             "--test-threads=1",
             "--nocapture",
         ]
+        if not plugin:
+            cmd.extend(["--skip", "live_20"])
         print(f"[live] running: {' '.join(cmd)}", flush=True)
         result = subprocess.run(cmd, env=env)
         print(f"[live] stub handled {len(stub.requests)} model requests", flush=True)
