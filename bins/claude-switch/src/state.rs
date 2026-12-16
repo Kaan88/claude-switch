@@ -907,11 +907,10 @@ impl AppState {
 
     pub fn select_first(&mut self) {
         self.oc_history.selected = None;
+        // Automatic selection belongs to the transcript list. Only explicit
+        // pointer or keyboard navigation can select an OpenCode row.
         let first = self.sections.nav(None, mdshared_ui::rows::Nav::Home);
-        if first.is_some_and(|e| self.select_history(e)) {
-            return;
-        }
-        match first.and_then(|e| self.session_at(e)) {
+        match first.and_then(|e| (e..self.sections.len()).find_map(|entry| self.session_at(entry))) {
             Some(i) => {
                 let id = self.sessions[i].id.clone();
                 self.select(&id);

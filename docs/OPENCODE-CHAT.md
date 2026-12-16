@@ -60,7 +60,7 @@ as the fallback. There is no web view or OpenCode crate dependency.
 
 ## Sessions and the command palette
 
-**Show OpenCode sessions** is on by default. Use the switch below the filters in Sessions
+**Show OpenCode sessions** is on by default. Use the switch beside Archive in Sessions
 or the same switch in **Settings → OpenCode**, just below the chat preference. It controls
 both Sessions and Ctrl+K. Turning it off removes the OpenCode rows and leaves Claude’s
 selection, transcript index and scan alone. The chat’s folder-specific `/sessions` picker
@@ -78,12 +78,17 @@ directory filter. All pages share a five-second deadline. Only unarchived root s
 are shown. A missing server, timeout or error leaves the list with a quiet **Unavailable**
 beside the switch. Listing never starts a server, invokes the CLI or writes OpenCode data.
 
-Press Enter, double-click a row or choose it in Ctrl+K. Switch reuses an open tab when
+Switch automatically selects only Claude rows. To open an OpenCode session, select it
+with the arrow keys and press Enter, double-click it or choose it in Ctrl+K. If new rows
+would change a pressed row or displace the selection from the palette results, reopen
+Ctrl+K to see them. Switch reuses an open tab when
 possible. A terminal’s launch ID and folder are the only available hint if someone
 changed sessions inside the terminal. For a new tab, **Use Switch's own chat for new
 OpenCode tabs** chooses native chat or `opencode --session`. The first terminal launch
 asks for confirmation. Switch verifies the ID, directory, project and root status before
-opening, after any confirmation. Switching tabs while verification runs cancels the choice.
+opening or reusing a tab, after any confirmation. During that check Switch ignores input
+so it cannot reach the previous session. Escape cancels. Reusing a split terminal focuses
+its OpenCode pane. A remaining shell alone does not count as a running OpenCode session.
 
 The private live harness’s `live_18` scenario creates sessions in two folders, lists both
 and verifies each target. Run it through `tools/opencode-record/live.py` only.

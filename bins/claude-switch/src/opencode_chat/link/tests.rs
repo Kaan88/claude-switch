@@ -863,7 +863,10 @@ fn all_folders_pages_are_read_only_and_recheck_project_and_root() {
     archived["id"] = json!("ses_archived");
     archived["time"]["archived"] = json!(12);
     let respond = |path: &str, body: Value| server.on_next("GET", path, ResponseAction::Json { status: 200, body });
-    respond("/api/session?limit=100", json!({"data":[child,archived],"cursor":{"next":"page+2"}}));
+    let mut invalid_time = row.clone();
+    invalid_time["id"] = json!("ses_bad_date");
+    invalid_time["time"]["updated"] = json!(u64::MAX / 2);
+    respond("/api/session?limit=100", json!({"data":[child,archived,invalid_time],"cursor":{"next":"page+2"}}));
     respond("/api/session?limit=100&cursor=page%2B2", json!({"data":[row]}));
     let rows = super::list_all(config.clone(), TEST_TIMEOUT).unwrap();
     assert_eq!(rows.len(), 1);

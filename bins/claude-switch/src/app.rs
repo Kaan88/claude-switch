@@ -565,14 +565,23 @@ impl AppState {
         true
     }
 
+    pub(crate) fn palette_press(
+        &mut self,
+        at: (f32, f32),
+        mods: Mods,
+        clicks: u32,
+        now: std::time::Instant,
+    ) -> Option<PalOutcome> {
+        let p = self.palette.as_mut()?;
+        self.oc_history.palette_pressed();
+        Some(crate::fieldmouse::with_gfx(|gfx| p.pointer_press(at, mods, clicks.min(3) as u8, now, gfx)))
+    }
+
     fn press(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, clicks: u32) {
         let hover = self.hit(x, y);
         self.tip.press(hover);
         let bar = Bar::layout(cx.size().0);
-        if let Some(p) = &mut self.palette {
-            let o = crate::fieldmouse::with_gfx(|gfx| {
-                p.pointer_press((x, y), cx.mods(), clicks.min(3) as u8, cx.now(), gfx)
-            });
+        if let Some(o) = self.palette_press((x, y), cx.mods(), clicks, cx.now()) {
             self.palette_outcome(cx, o);
             return;
         }

@@ -22,7 +22,7 @@ use mdshared_ui::tokens::legible;
 use crate::state::{AppState, Focus, Msg, Target};
 use model::Filter;
 
-const CONTROLS_H: f32 = 131.0;
+const CONTROLS_H: f32 = 101.0;
 
 /// The controls' height: the field chips add a row while the search box has text.
 fn controls_h(st: &AppState) -> f32 {
@@ -30,10 +30,15 @@ fn controls_h(st: &AppState) -> f32 {
 }
 
 fn control_rects(r: Rect) -> (Rect, Rect, Rect) {
+    // Share the grouping line so the viewport and Page Up/Down distance
+    // stay exactly as they were before adding the history switch.
+    let archive = if r.w < 320.0 { 90.0 } else { 99.0 };
+    let switch = if r.w >= 428.0 { 188.0 } else { 106.0 };
+    let group = (r.w - 24.0 - archive - switch - 12.0).clamp(62.0, 148.0);
     (
         Rect::new(r.x + 12.0, r.y + 8.0, r.w - 24.0, 28.0),
-        Rect::new(r.x + 12.0, r.y + 40.0, 148.0, 28.0),
-        Rect::new(r.right() - 111.0, r.y + 40.0, 99.0, 28.0),
+        Rect::new(r.x + 12.0, r.y + 40.0, group, 28.0),
+        Rect::new(r.right() - archive - 12.0, r.y + 40.0, archive, 28.0),
     )
 }
 
@@ -203,6 +208,7 @@ fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
                 Mode::Topics => ("By meaning", st.config.meaning.group_topics),
                 _ => ("Sittings", st.config.show_sittings),
             };
+            let label = if grouping.w < 125.0 { label.strip_prefix("Group by: ").unwrap_or(label) } else { label };
             let target = Target::ListGrouping;
             mdshared_ui::overlay::draw_dialog_button(
                 p,
@@ -263,7 +269,8 @@ fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
     }
     use mdshared_ui::toggle::{self, Toggle};
     let t = Target::OpenCodeSessions;
-    let line = Rect::new(r.x + 12., r.y + 99., r.w - 24., 28.);
+    let left = grouping.right() + 6.0;
+    let line = Rect::new(left, grouping.y, (menu.x - left - 6.0).max(toggle::TOGGLE_W), grouping.h);
     let switch = Rect::new(line.x, line.cy() - toggle::TOGGLE_H / 2., toggle::TOGGLE_W, toggle::TOGGLE_H);
     toggle::draw_toggle(
         p,
@@ -272,18 +279,13 @@ fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
         &Toggle::new(st.config.show_opencode_sessions),
         toggle::Look { hovered: st.hover == Some(t), ..Default::default() },
     );
-    let x = switch.right() + 8.;
-    let width = p.text(Face::Ui, 12., x, line.cy(), opencode::LABEL, pal.text, line.right() - x);
+    let x = switch.right() + 6.0;
+    let room = (line.right() - x).max(0.0);
+    let label = if p.measure(Face::Ui, 12., opencode::LABEL) <= room { opencode::LABEL } else { "OpenCode" };
+    let y = if st.oc_history.failed { line.cy() - 6.5 } else { line.cy() };
+    p.text(Face::Ui, 12., x, y, label, pal.text, room);
     if st.oc_history.failed {
-        p.text(
-            Face::Ui,
-            11.5,
-            x + width + 10.,
-            line.cy(),
-            "Unavailable",
-            pal.muted,
-            (line.right() - x - width - 10.).max(0.),
-        );
+        p.text(Face::Ui, 11., x, line.cy() + 6.5, "Unavailable", pal.muted, room);
     }
     st.hits.push((line, t));
     if st.field_chips_shown() {
@@ -319,6 +321,14 @@ pub fn draw_undo(st: &mut AppState, p: &mut Painter, window: Rect) {
     st.hits.push((button, Target::UndoHide));
 }
 
+pub(super) fn folder_heading_path<'a>(st: &'a AppState, vg: &crate::state::ViewGroup) -> Option<&'a std::path::Path> {
+    vg.key.strip_prefix("folder:")?;
+    vg.rows.iter().find_map(|&i| st.sessions.get(i).map(|s| s.cwd.as_path())).or_else(|| {
+        let i = vg.rows.first()?.checked_sub(st.sessions.len())?;
+        Some(st.oc_history.rows.get(i)?.1.as_path())
+    })
+}
+
 fn heading(st: &mut AppState, p: &mut Painter, r: Rect, g: usize, i: usize, (now, offset): (u64, i32)) {
     let pal = *st.pal();
     p.fill(r, pal.pane);
@@ -333,12 +343,7 @@ fn heading(st: &mut AppState, p: &mut Painter, r: Rect, g: usize, i: usize, (now
     let name_w = p.text(Face::Semibold, 12.5, r.x + 28.0, r.cy(), &vg.name, pal.text, max_name);
     let count = vg.rows.len().to_string();
     p.text(Face::Ui, 12.0, r.x + 36.0 + name_w, r.cy(), &count, pal.muted, 60.0);
-    let path = vg
-        .key
-        .strip_prefix("folder:")
-        .and_then(|_| vg.rows.first())
-        .and_then(|&r| st.sessions.get(r))
-        .map(|s| s.cwd.display().to_string());
+    let path = folder_heading_path(st, vg).map(|path| path.display().to_string());
     if let Some(path) = summary.as_deref().or(path.as_deref()) {
         let x = r.x + 43.0 + name_w + p.measure(Face::Ui, 12.0, &count);
         let color = if summary.is_some() { pal.muted } else { pal.faint };

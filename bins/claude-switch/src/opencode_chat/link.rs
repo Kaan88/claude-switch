@@ -236,7 +236,10 @@ fn lookup_terminal(
         .call(&Request::Session { session: target.id.clone() }, cancel)
         .map_err(|_| "could not verify the saved OpenCode session")?;
     let data = &body["data"];
-    if (root_only && (!data["parentID"].is_null() || !data["time"]["archived"].is_null()))
+    if (root_only
+        && (!data["parentID"].is_null()
+            || !data["time"]["archived"].is_null()
+            || data["projectID"].as_str() != target.project.as_deref()))
         || data["id"].as_str() != Some(&target.id)
         || !in_folder(data, folder, target.project.as_deref())
     {

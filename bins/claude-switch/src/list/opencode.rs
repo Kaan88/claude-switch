@@ -22,41 +22,85 @@ use std::{collections::HashMap, path::PathBuf, time::Duration};
 const BUDGET: Duration = Duration::from_secs(5);
 pub const LABEL: &str = "Show OpenCode sessions";
 type Row = (SessionSummary, PathBuf);
-struct Verified {
+/// Captured when the row is presented. A later listing cannot redirect a choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
     target: SessionTarget,
     folder: PathBuf,
-    chat: bool,
+}
+impl Choice {
+    fn new((s, folder): &Row) -> Self {
+        Self { target: SessionTarget { id: s.id.clone(), project: s.project.clone() }, folder: folder.clone() }
+    }
+}
+
+struct Opening {
     selection: u64,
+    chat: bool,
+    job: Job<Result<Choice, &'static str>>,
 }
 #[derive(Default)]
 pub struct History {
     pub rows: Vec<Row>,
-    pub selected: Option<String>,
-    pub palette: HashMap<u32, String>,
+    pub selected: Option<Choice>,
+    pub palette: HashMap<u32, Choice>,
     pub failed: bool,
     pub snapshot: Option<(Vec<Entry>, Vec<u64>)>,
     pub loading: Option<Job<Result<Vec<Row>, &'static str>>>,
-    opening: Option<Job<Result<Verified, &'static str>>>,
+    opening: Option<Opening>,
+    #[cfg(test)]
+    registration: Option<PathBuf>,
 }
 
 impl History {
-    // Keep the palette's original entries and IDs even if a Claude scan
-    // completes between typing a query and the OpenCode worker returning.
+    pub fn pending(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    // Gate input before dispatch, including repeats, paste shortcuts, mouse
+    // reports and IME commits. Never replay it into either session.
+    pub fn hold_input(&mut self, event: &mdshared_ui::host::Event) -> bool {
+        use mdshared_ui::{host::Event, keys::KeyName};
+        if !self.pending() {
+            return false;
+        }
+        match event {
+            Event::Key(key) => {
+                if key.name == Some(KeyName::Escape) {
+                    self.opening = None;
+                }
+                true
+            }
+            Event::Text(_)
+            | Event::FilesDropped(_)
+            | Event::MenuKey { .. }
+            | Event::Press { .. }
+            | Event::Release { .. }
+            | Event::Wheel { .. }
+            | Event::PointerMove { .. } => true,
+            _ => false,
+        }
+    }
+
+    // The toolkit remembers a press by row number. Freeze this palette's
+    // entries after a press, even if the release or focus is lost.
+    pub fn palette_pressed(&mut self) {
+        self.snapshot = None;
+    }
+
     pub fn merge_palette(&mut self, mut base: Vec<Entry>, times: Vec<u64>) -> Vec<Entry> {
-        let previous: HashMap<_, _> = self.palette.drain().map(|(key, id)| (id, key)).collect();
+        self.palette.clear();
         if self.rows.is_empty() {
             return base;
         }
-        let mut next = previous.values().min().copied().unwrap_or(u32::MAX);
         let mut other = self
             .rows
             .iter()
-            .map(|(s, folder)| {
-                let key = previous.get(&s.id).copied().unwrap_or_else(|| {
-                    next -= 1;
-                    next
-                });
-                self.palette.insert(key, s.id.clone());
+            .enumerate()
+            .map(|(i, row)| {
+                let (s, folder) = row;
+                let key = u32::MAX - 1 - i as u32;
+                self.palette.insert(key, Choice::new(row));
                 (
                     s.updated,
                     Entry::new(key, format!("Open {}", s.title))
@@ -108,31 +152,42 @@ impl AppState {
             self.oc_history.failed = result.is_none();
             let rows = result.unwrap_or_default();
             if rows != self.oc_history.rows {
-                self.oc_history.rows = rows;
-                self.rebuild_view();
-                if self.selected.is_none()
-                    && self.oc_history.selected.is_none()
-                    && !self.conversation_search.on
-                    && self.scanned
-                {
-                    self.select_first();
-                }
+                self.replace_history(rows);
             }
+            // Only an initially empty history can populate a palette in place.
+            // Keep its old entries if the toolkit's result limit would evict
+            // the selected command. No limit or ranking rules duplicated here.
             if let Some((base, times)) = self.oc_history.snapshot.take()
                 && let Some(p) = &mut self.palette
+                && !self.oc_history.rows.is_empty()
             {
-                p.set_entries(self.oc_history.merge_palette(base, times));
+                let entries = self.oc_history.merge_palette(base, times);
+                if let Some(selected) = p.selected_id()
+                    && !p.needle().is_empty()
+                {
+                    let mut preview = mdshared_ui::palette::Palette::new();
+                    preview.set_entries(entries.clone());
+                    preview.open(p.query());
+                    if preview.listed_ids().contains(&selected) {
+                        p.set_entries(entries);
+                    } else {
+                        self.oc_history.palette.clear();
+                    }
+                } else {
+                    p.set_entries(entries);
+                }
             }
             changed = true;
         }
-        if let Some(job) = self.oc_history.opening.take_if(|j| !j.running()) {
-            match job.take().and_then(Result::ok) {
-                Some(open) if open.selection == self.tabs.selection_gen() => {
-                    self.open_verified_history(open.target, open.folder, open.chat)
-                }
-                Some(_) => {}
-                None => {
-                    self.toast("Could not verify this OpenCode session.".into(), std::time::Instant::now());
+        if let Some(open) = self.oc_history.opening.take_if(|o| !o.job.running()) {
+            if open.selection == self.tabs.selection_gen() {
+                if let Some(Ok(choice)) = open.job.take() {
+                    self.open_verified_history(choice, open.chat);
+                } else {
+                    self.toast(
+                        "Could not verify the OpenCode session, folder or project. Refresh and choose again.".into(),
+                        std::time::Instant::now(),
+                    );
                     self.load_opencode_history();
                 }
             }
@@ -141,36 +196,44 @@ impl AppState {
         changed
     }
 
-    pub fn open_history(&mut self, id: &str) {
-        self.oc_history.opening = None;
-        let Some((s, folder)) = self.oc_history.rows.iter().find(|(s, _)| s.id == id) else { return };
-        let target = SessionTarget { id: s.id.clone(), project: s.project.clone() };
-        let folder = folder.clone();
-        let chat = self.config.opencode_chat;
-        // A native tab has an exact identity. Refocus it immediately, but
-        // let the verified picker path handle a session that moved.
-        if let Some((tab, attached)) = self.history_chat(id) {
-            if attached.session.is_some()
-                && attached.project == target.project
-                && crate::opencode_chat::session::listing::same_folder(&attached.folder, &folder)
-            {
-                self.show_tab(tab);
-                return;
-            }
-        } else if let Some(tab) = self.history_terminal(id, &folder) {
-            self.show_tab(tab);
-            return;
-        } else if !chat && !self.opencode_terminal_warned {
-            self.dialog = Some(Dialog::Confirm {
-                title: "Open in terminal?".into(),
-                text: crate::opencode_chat_tab::TERMINAL_WARNING.into(),
-                ok: "Open".into(),
-                then: Pending::OpenHistory { target, folder },
-            });
-            return;
+    fn replace_history(&mut self, rows: Vec<Row>) {
+        use crate::state::Target;
+        let pin = if let Some(Target::Pin(e)) = self.pressed {
+            self.session_at(e).map(|i| self.sessions[i].id.clone())
+        } else {
+            None
+        };
+        self.oc_history.rows = rows;
+        // Never select or mark anything seen on a history wake.
+        self.rebuild_view();
+        if let Some(id) = pin {
+            self.pressed = self.entry_of(&id).map(Target::Pin);
         }
-        self.verify_history(target, folder, chat);
     }
+
+    pub fn open_history(&mut self, choice: Choice) {
+        let id = &choice.target.id;
+        let chat = self.config.opencode_chat;
+        if !chat
+            && !self.opencode_terminal_warned
+            && !self.has_history_chat(id)
+            && self.history_terminal(id, &choice.folder).is_none()
+        {
+            self.confirm_history(choice);
+        } else {
+            self.verify_history(choice, chat);
+        }
+    }
+
+    fn confirm_history(&mut self, choice: Choice) {
+        self.dialog = Some(Dialog::Confirm {
+            title: "Open in terminal?".into(),
+            text: crate::opencode_chat_tab::TERMINAL_WARNING.into(),
+            ok: "Open".into(),
+            then: Pending::OpenHistory(choice),
+        });
+    }
+
     fn history_terminal(&self, id: &str, folder: &std::path::Path) -> Option<u64> {
         self.tabs
             .list
@@ -180,53 +243,69 @@ impl AppState {
                     && t.opencode
                         .as_deref()
                         .is_some_and(|dir| crate::opencode_chat::session::listing::same_folder(dir, folder))
-                    && (self.source.is_demo() || t.any_running())
+                    && (t.term.running() || (self.source.is_demo() && t.term.ended.is_none()))
             })
             .map(|t| t.id)
     }
-    fn history_chat(&self, id: &str) -> Option<(u64, Attach)> {
-        self.tabs.list.iter().find_map(|t| {
-            let a = t.opencode_chat.as_ref()?.attach();
-            (a.session.as_ref().or(a.planned_session.as_ref()).is_some_and(|s| s == id)).then_some((t.id, a))
+    fn has_history_chat(&self, id: &str) -> bool {
+        self.tabs.list.iter().any(|tab| {
+            tab.opencode_chat.as_ref().is_some_and(|pane| {
+                let attached = pane.attach();
+                attached.session.or(attached.planned_session).as_deref() == Some(id)
+            })
         })
     }
-    pub fn verify_history(&mut self, target: SessionTarget, folder: PathBuf, chat: bool) {
+
+    pub fn verify_history(&mut self, choice: Choice, chat: bool) {
         if !self.config.show_opencode_sessions {
             return;
         }
-        if self.source.is_demo() {
-            self.open_verified_history(target, folder, chat);
+        #[cfg(test)]
+        let registration_path = self.oc_history.registration.clone();
+        #[cfg(not(test))]
+        let registration_path: Option<PathBuf> = None;
+        if self.source.is_demo() && registration_path.is_none() {
+            self.open_verified_history(choice, chat);
             return;
         }
-        if cfg!(test) {
+        if cfg!(test) && registration_path.is_none() {
             return;
         }
         let selection = self.tabs.selection_gen();
+        self.pointer_lost();
         self.oc_history.opening = Job::start(self.wake_fn(), move |_, _| {
-            let target = link::verify_listed(Default::default(), folder.clone(), target, BUDGET)?;
-            Ok(Verified { target, folder, chat, selection })
+            let config = link::LinkConfig { registration_path, ..Default::default() };
+            let target = link::verify_listed(config, choice.folder.clone(), choice.target, BUDGET)?;
+            Ok(Choice { target, folder: choice.folder })
         })
-        .ok();
+        .ok()
+        .map(|job| Opening { selection, chat, job });
         if self.oc_history.opening.is_none() {
             self.toast("Could not start OpenCode session lookup.".into(), std::time::Instant::now());
         }
     }
-    fn open_verified_history(&mut self, target: SessionTarget, folder: PathBuf, chat: bool) {
-        let existing_chat = self.history_chat(&target.id).is_some();
-        if !existing_chat && let Some(tab) = self.history_terminal(&target.id, &folder) {
+
+    fn open_verified_history(&mut self, choice: Choice, chat: bool) {
+        let existing_chat = self.has_history_chat(&choice.target.id);
+        if !existing_chat && let Some(tab) = self.history_terminal(&choice.target.id, &choice.folder) {
             self.show_tab(tab);
+            self.focus_pane(crate::panes::MAIN);
             return;
         }
+        // The old tab could have exited during the check.
+        if !existing_chat && !chat && !self.opencode_terminal_warned {
+            self.confirm_history(choice);
+            return;
+        }
+        let Choice { target, folder } = choice;
         let result = if chat || existing_chat {
             self.open_native_chat(
                 Attach { folder, session: Some(target.id), project: target.project, ..Default::default() },
                 None,
                 true,
             )
-        } else if self.opencode_terminal_warned {
-            self.open_opencode_tab(&folder, crate::opencode_tab::Start::Session(target.id))
         } else {
-            return;
+            self.open_opencode_tab(&folder, crate::opencode_tab::Start::Session(target.id))
         };
         if let Err(e) = result {
             self.toast(e, std::time::Instant::now());
@@ -239,14 +318,14 @@ impl AppState {
         self.oc_history.rows.get(i)
     }
     pub fn history_cursor(&self) -> Option<usize> {
-        let id = self.oc_history.selected.as_ref()?;
+        let id = &self.oc_history.selected.as_ref()?.target.id;
         let i = self.oc_history.rows.iter().position(|(s, _)| s.id == *id)?;
         let &(group, row) = self.row_locations.get(&(self.sessions.len() + i))?;
         self.sections.index(mdshared_ui::sections::Entry::Row { group, row })
     }
     pub fn select_history(&mut self, entry: usize) -> bool {
-        let Some((s, _)) = self.history_at(entry) else { return false };
-        self.oc_history.selected = Some(s.id.clone());
+        let Some(row) = self.history_at(entry) else { return false };
+        self.oc_history.selected = Some(Choice::new(row));
         self.selected = None;
         self.details_reader = None;
         self.session_size.cancel();
@@ -325,7 +404,10 @@ impl AppState {
                 let mut rows = add.rows.into_iter().peekable();
                 let mut merged = Vec::with_capacity(g.rows.len() + rows.len());
                 for i in g.rows.drain(..) {
-                    while rows.peek().is_some_and(|&j| ranks[j] > ranks[i]) {
+                    // A sitting has one position, that of its first member.
+                    while !matches!(self.grouping.brackets.get(&i), Some((false, _)))
+                        && rows.peek().is_some_and(|&j| ranks[j] > ranks[i])
+                    {
                         merged.push(rows.next().unwrap());
                     }
                     merged.push(i);
@@ -357,151 +439,4 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{actions, dialogs, source::Source, view::chat::readme_shots};
-    use std::time::Instant;
-    fn seed(st: &mut AppState) {
-        let now = super::super::now_ms();
-        st.oc_history.rows =
-            [("ses_a", "Review the map tile cache", "atlas"), ("ses_b", "Update the release notes", "handbook")]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (id, title, folder))| {
-                    (
-                        SessionSummary {
-                            id: id.into(),
-                            title: title.into(),
-                            project: Some("project".into()),
-                            updated: now.saturating_sub(i as u64 * 240000),
-                        },
-                        PathBuf::from(folder),
-                    )
-                })
-                .collect();
-        st.rebuild_view();
-    }
-    fn demo() -> AppState {
-        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
-        st.apply_scan(crate::demo::scan(&st.config));
-        st
-    }
-    fn claude(st: &AppState) -> Vec<String> {
-        (0..st.sections.len()).filter_map(|e| st.session_at(e)).map(|i| st.sessions[i].id.clone()).collect()
-    }
-    #[test]
-    fn switch_keeps_claude_order_index_selection_and_scan() {
-        for mode in Mode::ALL {
-            let mut st = demo();
-            st.config.sessions_mode = mode;
-            st.rebuild_view();
-            let before = claude(&st);
-            let index = st.by_id.clone();
-            let selected = st.selected.clone();
-            assert!(st.config.show_opencode_sessions);
-            seed(&mut st);
-            assert_eq!(claude(&st), before);
-            assert_eq!(st.by_id, index);
-            assert_eq!(st.selected, selected);
-            assert_eq!((0..st.sections.len()).filter(|&e| st.history_at(e).is_some()).count(), 2);
-            st.set_opencode_sessions(false);
-            assert_eq!(claude(&st), before);
-            assert_eq!(st.selected, selected);
-            st.open_palette();
-            assert!(st.oc_history.palette.is_empty());
-            st.set_opencode_sessions(true);
-            assert_eq!(claude(&st), before);
-            assert!(st.scan_job.is_none() && st.last_scan.is_none());
-        }
-    }
-    #[test]
-    fn search_enter_palette_and_existing_tab() {
-        let mut st = demo();
-        seed(&mut st);
-        st.config.opencode_chat = true;
-        st.search.set_text("title:tile in:atlas");
-        st.after_search();
-        assert_eq!(st.oc_history.selected.as_deref(), Some("ses_a"));
-        assert!(st.selected.is_none() && st.selected_session().is_none());
-        st.command(Instant::now(), actions::OPEN_LAST, None);
-        let id = st.tabs.active.unwrap();
-        assert_eq!(st.tabs.get(id).unwrap().opencode_chat_session().as_deref(), Some("ses_a"));
-        st.show_sessions();
-        st.config.opencode_chat = false;
-        st.open_palette();
-        let p = st.palette.as_mut().unwrap();
-        p.set_query("Review the map tile cache");
-        let choice = p.selected_id().unwrap();
-        assert_eq!(st.oc_history.palette[&choice], "ses_a");
-        st.palette = None;
-        st.command(Instant::now(), choice, None);
-        assert_eq!(st.tabs.active, Some(id));
-        assert_eq!(st.tabs.list.len(), 1);
-    }
-    #[test]
-    fn late_history_preserves_the_palette_query_and_claude_selection() {
-        let mut st = demo();
-        seed(&mut st);
-        let rows = std::mem::take(&mut st.oc_history.rows);
-        st.rebuild_view();
-        st.oc_history.loading = Some(Job::start(st.wake_fn(), move |_, _| Ok(rows)).unwrap());
-        st.open_palette();
-        let p = st.palette.as_mut().unwrap();
-        p.set_query("quiet the crlf");
-        let selected = p.selected_id().unwrap();
-        let before = st.palette_sessions.clone();
-        assert!(before.contains_key(&selected));
-        while st.oc_history.loading.as_ref().unwrap().running() {
-            std::thread::yield_now();
-        }
-        assert!(st.collect_opencode_history());
-        let p = st.palette.as_ref().unwrap();
-        assert_eq!(p.query(), "quiet the crlf");
-        assert_eq!(p.selected_id(), Some(selected));
-        assert_eq!(st.palette_sessions, before);
-        assert_eq!(st.oc_history.palette.len(), 2);
-    }
-
-    #[test]
-    fn terminal_confirms_once_then_reuses_session() {
-        let mut st = demo();
-        seed(&mut st);
-        st.open_history("ses_b");
-        assert!(matches!(st.dialog, Some(Dialog::Confirm { then: Pending::OpenHistory { .. }, .. })));
-        assert!(st.tabs.list.is_empty());
-        dialogs::click(&mut st, Instant::now(), dialogs::OK, 0.);
-        let tab = st.tabs.active.unwrap();
-        assert_eq!(st.tabs.get(tab).unwrap().opencode_companion.as_deref(), Some("ses_b"));
-        st.open_history("ses_a");
-        assert_eq!(st.tabs.list.len(), 2);
-        st.open_history("ses_b");
-        assert_eq!(st.tabs.active, Some(tab));
-        assert_eq!(st.tabs.list.len(), 2);
-    }
-    #[test]
-    fn history_badge_and_switch_offscreen() {
-        let mut st = readme_shots::window(true);
-        seed(&mut st);
-        let size = readme_shots::Size { w: 1260., h: 800., scale: 1. };
-        let frame = readme_shots::settled_at(&mut st, Instant::now() + Duration::from_secs(1), size);
-        assert!(st.rect_of(crate::state::Target::OpenCodeSessions).is_some());
-        let entry = st.sections.visible().into_iter().find(|&e| st.history_at(e).is_some()).unwrap();
-        let row = st.rect_of(crate::state::Target::Entry(entry)).unwrap();
-        // At 1x, check the badge interior for both the tinted fill and light lettering.
-        let mut fill = 0;
-        let mut ink = 0;
-        for y in 3..17 {
-            for x in 21..82 {
-                let i = (((row.cy() as u32 + y) * frame.width + row.x as u32 + x) * 4) as usize;
-                let rgb = &frame.pixels[i..i + 3];
-                fill += usize::from(rgb[0].abs_diff(rgb[2]) > 12);
-                ink += usize::from(rgb.iter().all(|&v| v > 150));
-            }
-        }
-        assert!(fill > 100 && ink > 20, "badge fill {fill}, ink {ink}");
-        if let Some(dir) = std::env::var_os("CLAUDE_SWITCH_OPENCODE_SETTINGS_SHOT") {
-            std::fs::create_dir_all(&dir).unwrap();
-            frame.write_png(&PathBuf::from(dir).join("sessions-opencode.png")).unwrap();
-        }
-    }
-}
+mod tests;

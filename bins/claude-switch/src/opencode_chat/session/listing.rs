@@ -46,6 +46,11 @@ impl Listing {
                 continue;
             }
             let updated = row["time"]["updated"].as_u64().or_else(|| row["time"]["created"].as_u64()).unwrap_or(0);
+            // Only history feeds the calendar, which applies a local offset
+            // to signed milliseconds. Ignore dates beyond the year 9999.
+            if folder.is_none() && updated > 253_402_300_799_999 {
+                continue;
+            }
             if self.rows.get(id).is_some_and(|prev| prev.0.updated >= updated) {
                 continue;
             }

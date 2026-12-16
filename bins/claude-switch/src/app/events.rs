@@ -130,6 +130,10 @@ fn within(damage: Rect, field: Rect) -> bool {
 
 impl AppState {
     fn handle_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if self.oc_history.hold_input(&event) {
+            cx.request_redraw_all();
+            return;
+        }
         if matches!(event, Event::Wake(_)) {
             self.chat_clipboard_tick(cx);
         }

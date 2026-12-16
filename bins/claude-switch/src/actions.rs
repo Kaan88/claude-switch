@@ -400,8 +400,8 @@ impl AppState {
                 }
             }
             OPEN_LAST => {
-                if let Some(id) = self.oc_history.selected.clone() {
-                    self.open_history(&id);
+                if let Some(choice) = self.oc_history.selected.clone() {
+                    self.open_history(choice);
                 } else if let Some(id) = self.selected_session().map(|s| s.id.clone()) {
                     self.open_last(now, &id);
                 }
@@ -459,8 +459,8 @@ impl AppState {
                 }
             }
             x if x >= SESSION_BASE => {
-                if let Some(id) = self.oc_history.palette.get(&x).cloned() {
-                    self.open_history(&id);
+                if let Some(choice) = self.oc_history.palette.get(&x).cloned() {
+                    self.open_history(choice);
                 } else if let Some(id) = self.palette_session(x).map(str::to_owned) {
                     self.select(&id);
                     self.reveal_selected();
@@ -1931,7 +1931,7 @@ impl AppState {
         self.oc_history.palette.clear();
         self.oc_history.snapshot = None;
         if self.config.show_opencode_sessions {
-            if self.oc_history.loading.is_some() {
+            if self.oc_history.loading.is_some() && self.oc_history.rows.is_empty() {
                 self.oc_history.snapshot = Some((entries.clone(), times.clone()));
             }
             entries = self.oc_history.merge_palette(entries, times);
