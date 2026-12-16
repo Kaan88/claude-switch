@@ -375,7 +375,10 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "permission.replied",
         "data": {"sessionID": session_id, "requestID": "per_allow", "reply": "once"}
     }));
-    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
+    // A replied event can close the card before our HTTP result arrives.
+    // Only our successful send clears the corresponding draft.
+    let answer_finished = |p: &OpenCodePane| p.status().asks.is_empty() && p.status().answers.in_flight.is_empty();
+    drain_pane_until(&mut pane, TEST_TIMEOUT, answer_finished);
 
     // 5b. Permission rejected WITH a reason -> {"decision":"reject","message":"Run only unit tests"}.
     server.push_event(&json!({
@@ -403,7 +406,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "permission.replied",
         "data": {"sessionID": session_id, "requestID": "per_reject", "reply": "reject"}
     }));
-    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
+    drain_pane_until(&mut pane, TEST_TIMEOUT, answer_finished);
     assert!(!pane.answers().unwrap().has_drafts());
 
     // 6. Question answered (FormReply).
@@ -443,7 +446,7 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
         "type": "form.replied",
         "data": {"sessionID": session_id, "id": "frm_1"}
     }));
-    drain_pane_until(&mut pane, TEST_TIMEOUT, |p| p.status().asks.is_empty());
+    drain_pane_until(&mut pane, TEST_TIMEOUT, answer_finished);
     assert!(!pane.answers().unwrap().has_drafts());
 
     // 7. Connection lost and back in mid-answer: conversation + draft stay, reconnect recovers full text.
