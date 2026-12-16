@@ -1317,6 +1317,36 @@ fn visible_permission_row_cannot_approve_an_offscreen_resource() {
 }
 
 #[test]
+fn permission_review_requires_contiguous_uncovered_paints_of_this_scope() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    let Ask::Permission(mut request) = sample_permission("review", vec!["src/*"]) else { unreachable!() };
+    request.resources = (0..24).map(|i| format!("src/file{i}.rs")).collect();
+    asks.set(&[Ask::Permission(request.clone())]);
+    let area = Rect::new(0.0, 0.0, 640.0, 200.0);
+    paint_asks(&mut asks, area, now);
+    let scope_end = asks.painted.well_rect.unwrap().bottom();
+    let at_action = scope_end - 40.0;
+    asks.card_scroll = at_action;
+    paint_asks(&mut asks, area, now);
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+    for uncovered in [false, true] {
+        asks.card_scroll = 0.0;
+        while asks.card_scroll < at_action {
+            paint_asks_with_visibility(&mut asks, area, now, uncovered);
+            asks.card_scroll = (asks.card_scroll + 80.0).min(at_action);
+        }
+        paint_asks(&mut asks, area, now);
+        assert_eq!(asks.visible_hit(Hit::AllowOnce), uncovered);
+    }
+    request.resources[0] = "src/other.rs".into();
+    asks.set(&[Ask::Permission(request)]);
+    asks.card_scroll = at_action;
+    paint_asks(&mut asks, area, now);
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+}
+
+#[test]
 fn a_tall_form_field_starts_at_its_heading_and_requires_contiguous_review() {
     let now = Instant::now();
     let mut asks = Asks::default();

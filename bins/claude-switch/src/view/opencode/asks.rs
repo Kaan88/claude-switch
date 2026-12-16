@@ -371,6 +371,7 @@ pub(super) struct PaintedLayout {
     pub(super) card_scroll: f32,
     pub(super) well_scroll: f32,
     pub(super) permission_scope_complete: bool,
+    pub(super) approval_at_top: bool,
     pub(super) well_over: f32,
     pub(super) hits: Vec<(Rect, Hit)>,
     pub(super) focus_spans: Vec<(FocusTarget, f32, f32)>,
@@ -516,6 +517,9 @@ pub struct Asks {
     review_geometry: Option<(f32, f32)>,
     reviewed_through: Vec<f32>,
     reviewed_intro: f32,
+    // Contiguous uncovered permission content, in logical pixels from the top.
+    permission_through: f32,
+    permission_geometry: Option<(f32, f32, f32)>,
     #[cfg(test)]
     test_clock: Option<Instant>,
 }
@@ -667,6 +671,7 @@ impl Asks {
         let prev_front_dkey = self.asks.first().map(draft_key);
         let next_front_dkey = asks.first().map(draft_key);
 
+        let changed_scope = matches!(asks.first(), Some(Ask::Permission(_))) && asks.first() != self.asks.first();
         self.asks = asks.to_vec();
         for ask in &self.asks {
             match ask {
@@ -689,7 +694,9 @@ impl Asks {
             self.slow_at = None;
         }
 
-        if prev_front_key != next_front_key {
+        if prev_front_key != next_front_key || changed_scope {
+            self.permission_through = 0.0;
+            self.permission_geometry = None;
             self.reviewed_through.clear();
             self.reviewed_intro = 0.0;
             self.card_gen = self.card_gen.wrapping_add(1);
@@ -698,7 +705,7 @@ impl Asks {
             self.pressed = None;
             self.painted.key = None;
             self.armed_at = None;
-            if prev_front_dkey != next_front_dkey {
+            if prev_front_dkey != next_front_dkey || changed_scope {
                 self.hover = None;
                 self.focus = None;
                 self.notice = None;
@@ -1666,7 +1673,19 @@ impl Asks {
     }
 
     fn body_scroll_step(&self, delta: f32) -> f32 {
-        let height = self.painted.body_rect.h;
+        let mut height = self.painted.body_rect.h;
+        if matches!(self.asks.first(), Some(Ask::Permission(_))) {
+            // A small clip at the bottom can be resolved by just scrolling
+            // away the top padding. Do not skip the only simultaneous view.
+            if self.painted.approval_at_top
+                && self.card_scroll < layout::TOP_PAD
+                && self.card_scroll + delta > layout::TOP_PAD
+            {
+                return layout::TOP_PAD - self.card_scroll;
+            }
+            // Keep enough overlap to land on a whole approval row, even on Page Down.
+            height = (height - layout::CHOICE_MIN_H).max(1.0);
+        }
         delta.clamp(-height, height)
     }
 

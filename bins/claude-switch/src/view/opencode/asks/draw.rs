@@ -14,10 +14,10 @@ use crate::opencode_chat::types::{Ask, Choice, Field, FieldKind, FormAsk, Permis
 use crate::view::look;
 
 use super::layout::{
-    self, BODY_SIZE, BOTTOM_PAD, BUTTON_GAP, BUTTON_H, CHIP_SIZE, CHOICE_NOTE_GAP, CHOICE_PAD_Y, CHOICE_SIZE,
-    FIELD_GAP, FIELD_H, FOOT_H, HEAD_GAP, HEAD_H, INCOMPLETE_SCOPE_TEXT, INSET, MONO_SIZE, NOTE_SIZE, STATUS_H,
-    SUBAGENT_GAP, SUBAGENT_H, TERMINAL_ONLY_TEXT, TITLE_SIZE, TOP_PAD, WELL_BAR_H, WELL_GAP, WELL_LINE, WELL_PAD_X,
-    WELL_PAD_Y, YESNO_H,
+    self, BODY_SIZE, BOTTOM_PAD, BUTTON_GAP, BUTTON_H, CHIP_SIZE, CHOICE_MIN_H, CHOICE_NOTE_GAP, CHOICE_PAD_Y,
+    CHOICE_SIZE, FIELD_GAP, FIELD_H, FOOT_H, HEAD_GAP, HEAD_H, INCOMPLETE_SCOPE_TEXT, INSET, MONO_SIZE, NOTE_SIZE,
+    STATUS_H, SUBAGENT_GAP, SUBAGENT_H, TERMINAL_ONLY_TEXT, TITLE_SIZE, TOP_PAD, WELL_BAR_H, WELL_GAP, WELL_LINE,
+    WELL_PAD_X, WELL_PAD_Y, YESNO_H,
 };
 use super::{AskDraftKey, Asks, FieldDraft, FocusTarget, Hit, PaintedLayout, draft_key};
 
@@ -69,6 +69,7 @@ impl Asks {
                     enabled,
                     status.as_ref(),
                     &mut painted,
+                    uncovered,
                 );
             }
             Ask::Form(form) => {
@@ -133,17 +134,42 @@ impl Asks {
         enabled: bool,
         status: Option<&(String, bool)>,
         painted: &mut PaintedLayout,
+        uncovered: bool,
     ) {
         let (heading, icon) = layout::permission_heading(perm);
         let scale = p.scale;
 
         // Measure the whole card to decide whether the body needs vertical scrolling.
-        let (natural, _, _) =
+        let (mut natural, _, minimum) =
             layout::measure_card_height(&Ask::Permission(perm.clone()), None, self.well_expanded, status, area.w, p);
         let foot_h = FOOT_H
             + status.map_or(0.0, |(s, _)| layout::text_height(s, scale, w, NOTE_SIZE, false).max(STATUS_H) + 4.0);
         let foot_top = area.bottom() - BOTTOM_PAD - foot_h;
-        let well = (!perm.resources.is_empty()).then(|| layout::measure_well(perm, w, self.well_expanded, p));
+        if foot_top - 6.0 - area.y < CHOICE_MIN_H + WELL_LINE {
+            let reject = Rect::new(area.right() - INSET - 80.0, area.cy() - BUTTON_H / 2.0, 80.0, BUTTON_H);
+            p.text(
+                Face::Ui,
+                12.5,
+                x,
+                area.cy(),
+                "Enlarge the window to review this request.",
+                pal.text,
+                (w - 90.0).max(0.0),
+            );
+            self.draw_pill_button(p, pal, reject, "Reject", false, enabled, Hit::Reject, FocusTarget::Reject, painted);
+            return;
+        }
+        let mut well = (!perm.resources.is_empty()).then(|| layout::measure_well(perm, w, self.well_expanded, p));
+        // In a short card use a single scroll coordinate for heading, resources
+        // and choices. A nested viewport would allow skipping resource lines.
+        if minimum > area.h
+            && let Some(well) = &mut well
+        {
+            natural += well.content_h - well.total_h;
+            well.total_h = well.content_h;
+            well.viewport_h = well.content_h;
+            well.overflow = false;
+        }
         let choices = layout::permission_choice_rows(perm, w, scale);
         let choice_w = (w - 28.0).max(40.0);
         let scope_fits = choices.scope_complete && (perm.save.is_empty() || choice_w <= w - 14.0);
@@ -203,6 +229,20 @@ impl Asks {
             y += well.total_h + WELL_GAP;
         }
 
+        let scope_end = y - area.y + self.card_scroll;
+        let geometry = (w, scale, scope_end);
+        if self.permission_geometry != Some(geometry) {
+            self.permission_through = 0.0;
+            self.permission_geometry = Some(geometry);
+        }
+        if uncovered
+            && !self.menu_open()
+            && painted.permission_scope_complete
+            && well.as_ref().is_none_or(|well| well.content_h <= well.viewport_h)
+            && self.card_scroll <= self.permission_through
+        {
+            self.permission_through = self.permission_through.max(self.card_scroll + body_clip_rect.h);
+        }
         if !painted.permission_scope_complete {
             let warn_layout = layout::text_layout(INCOMPLETE_SCOPE_TEXT, pal, pal.warn, scale, w, NOTE_SIZE, false);
             warn_layout.draw(p, x, y, None, pal);
@@ -231,10 +271,17 @@ impl Asks {
             };
             let label_fits = layout::text_layout(label, pal, pal.text, scale, choice_w, CHOICE_SIZE, true).width()
                 <= (w - 28.0).max(0.0);
+            // Prefer simultaneous visibility. Only use sequential review when
+            // the scope and this entire action cannot fit together.
+            let fits = row.bottom() - scope_top <= body_clip_rect.h;
+            if hit != Hit::Reject && fits && row.bottom() + self.card_scroll > body_clip_rect.bottom() {
+                painted.approval_at_top = true;
+            }
+            let reviewed = !fits && self.permission_through >= scope_end && uncovered;
             let row_enabled = enabled
                 && contains_rect(body_clip_rect, row)
                 && label_fits
-                && ((painted.permission_scope_complete && scope_visible) || hit == Hit::Reject);
+                && ((painted.permission_scope_complete && (scope_visible || reviewed)) || hit == Hit::Reject);
             let focused = row_enabled && self.focus == Some(focus_id);
             let hot = row_enabled && self.hover == Some(hit);
             if hot {
@@ -297,6 +344,12 @@ impl Asks {
         let has_approval = painted.hits.iter().any(|(_, hit)| matches!(hit, Hit::AllowOnce | Hit::AlwaysAllow));
         let hint = if has_approval {
             "Esc to reject"
+        } else if painted.permission_scope_complete && painted.well_over == 0.0 {
+            if self.card_scroll > self.permission_through {
+                "Scroll back to review the skipped scope"
+            } else {
+                "Scroll to review the full scope and choose an action"
+            }
         } else {
             "Show the full scope to approve, or review it in OpenCode's terminal"
         };
@@ -330,8 +383,9 @@ impl Asks {
         let text_w = well.text_w;
 
         // Paint only the lines intersecting the visible viewport (fast even for 200+ resources).
-        let first_line = (self.well_scroll / WELL_LINE).floor().max(0.0) as usize;
-        let visible_lines = (text_view.h / WELL_LINE).ceil() as usize + 2;
+        let visible = intersect(text_view, painted.body_rect);
+        let first_line = ((self.well_scroll + (visible.y - text_view.y)) / WELL_LINE).floor().max(0.0) as usize;
+        let visible_lines = (visible.h / WELL_LINE).ceil() as usize + 2;
         let end_line = (first_line + visible_lines).min(well.lines.len());
         let sep_color = mix(ground, pal.text, if pal.dark { 0.08 } else { 0.09 });
 

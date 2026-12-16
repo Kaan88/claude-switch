@@ -87,7 +87,7 @@ const STRIP_H: f32 = 32.0;
 
 struct OutgoingRowLayout {
     first_line: String,
-    queued: bool,
+    strip_label: Option<&'static str>,
     bubble_text: String,
     note: String,
     warn: bool,
@@ -823,12 +823,23 @@ impl OpenCodePane {
             outgoing_rows.iter().map(|r| r.total_h).sum::<f32>() + if outgoing_rows.is_empty() { 0.0 } else { 8.0 };
 
         let (card_h, card_min) = self.asks.heights(box_w, p);
-        let reserve = raw_outgoing_h.min(STRIP_H);
+        // Below the supported pane size, keep the permission notice and
+        // Reject reachable. Do not offer Take back without an editable line.
+        let has_permission = matches!(self.status.asks.first(), Some(crate::opencode_chat::types::Ask::Permission(_)));
+        let room = main_area.h - notice_line_h;
+        let decision_room = if has_permission { 36.0 } else { 0.0 };
+        let reserve =
+            if room >= composer::MIN_HEIGHT + decision_room + STRIP_H { raw_outgoing_h.min(STRIP_H) } else { 0.0 };
         let remaining = (main_area.h - notice_line_h - reserve).max(0.0);
-        // Give the composer its compact layout before squeezing a decision below
-        // its measured minimum. The card takes priority in very short panes.
-        let composer_room =
-            if reserve > 0.0 && card_h > 0.0 { (remaining - card_min - 6.0).max(0.0) } else { remaining };
+        // Always budget a real text line, including editor padding. A long
+        // permission scrolls through its scope instead of hiding the draft.
+        let composer_room = if remaining < decision_room + composer::MIN_HEIGHT {
+            0.0
+        } else if card_h > 0.0 {
+            (remaining - card_min - 6.0).max(composer::MIN_HEIGHT).min(remaining)
+        } else {
+            remaining
+        };
         let composer_layout = self.composer.measure(p, main_area, column, &self.status, composer_room);
         // The pane starts below the title, tabs and banners. Keep the whole card in the space
         // above the composer so its scroll viewport and input bounds are actually on screen.
@@ -941,7 +952,22 @@ impl OpenCodePane {
         }
 
         // 2. Outgoing messages directly under the conversation.
-        self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
+        if composer_layout.has_line() {
+            self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
+        } else {
+            self.outgoing_hits.clear();
+            if !has_permission {
+                p.text(
+                    Face::Ui,
+                    12.0,
+                    main_area.x + 10.0,
+                    main_area.cy(),
+                    "Enlarge the window to edit messages.",
+                    pal.text,
+                    (main_area.w - 20.0).max(0.0),
+                );
+            }
+        }
         self.outgoing_hits.sort_by(|a, b| a.0.y.total_cmp(&b.0.y).then(a.0.x.total_cmp(&b.0.x)));
         if self.outgoing_focus.as_ref().is_some_and(|hit| !self.outgoing_hits.iter().any(|(_, h)| h == hit)) {
             self.outgoing_focus = None;
@@ -990,7 +1016,16 @@ impl OpenCodePane {
 
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
         self.ui.motion.card().draw(p, asks_rect, |p| {
-            self.asks.draw(p, asks_rect, pal, focused && !self.revert.is_open() && !self.popup_open());
+            self.asks.draw(
+                p,
+                asks_rect,
+                pal,
+                focused
+                    && !self.usage_open
+                    && !self.ui.motion.card_entering()
+                    && !self.revert.is_open()
+                    && !self.popup_open(),
+            );
         });
         if revert_rect.h > 0.0 {
             self.revert.draw(p, revert_rect, pal, now);
@@ -1009,7 +1044,7 @@ impl OpenCodePane {
             main_area,
             side_area,
             composer_box,
-            self.ui.motion.sending() || outgoing_rect.h > 0.0,
+            self.ui.motion.sending() || outgoing_rect.h > 0.0 || asks_rect.h > 0.0,
             &self.status.panels,
             diff,
             bg_mouse,
@@ -1207,7 +1242,12 @@ impl OpenCodePane {
             let total_h = OUTGOING_BUBBLE_H + 5.0 + controls_h + 8.0;
             out.push(OutgoingRowLayout {
                 first_line: item.text.lines().next().unwrap_or_default().chars().take(OUTGOING_BUBBLE_CHARS).collect(),
-                queued: matches!(effective_state, SendState::Queued),
+                strip_label: match effective_state {
+                    SendState::Queued => Some("Queued"),
+                    SendState::Uncertain | SendState::CancelUnconfirmed => Some("Not confirmed"),
+                    SendState::Failed(_) => Some("Unsent"),
+                    _ => None,
+                },
                 bubble_text,
                 note,
                 warn,
@@ -1248,13 +1288,7 @@ impl OpenCodePane {
                 buttons.push((OutgoingHit::Next, "Next", 48.0));
             }
             buttons.extend_from_slice(&row.buttons);
-            let label = if row.queued {
-                "Queued"
-            } else if row.warn {
-                "Unsent"
-            } else {
-                row.note.as_str()
-            };
+            let label = row.strip_label.unwrap_or(&row.note);
             let count = format!("{label} {} of {}", self.outgoing_first + 1, rows.len());
             let count_w = p.measure(Face::Semibold, 12.0, &count).ceil();
             let space = area.w - buttons.iter().map(|b| b.2 + 6.0).sum::<f32>();

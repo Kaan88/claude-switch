@@ -1705,6 +1705,117 @@ fn queue_frame(pane: &mut OpenCodePane, scale: f32, now: Instant, shot: &str) {
     }
 }
 
+fn scope_status(kind: &str) -> Status {
+    let mut status = ready_status();
+    let resources = match kind {
+        "wrapped" => vec![format!("cargo test {}", "--package workspace-crate ".repeat(40))],
+        _ => (1..=if kind == "six" { 6 } else { 3 }).map(|i| format!("src/module_{i}.rs")).collect(),
+    };
+    status.asks = vec![Ask::Permission(PermissionAsk {
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "scope".into(), revision: 1 },
+        subagent: None,
+        action: if kind == "wrapped" { "shell" } else { "edit" }.into(),
+        resources,
+        save: vec!["src/**".into()],
+        message: None,
+        incomplete: false,
+    })];
+    status
+}
+
+#[test]
+fn outgoing_room_review_long_permissions_and_edit_draft() {
+    use super::asks::Hit;
+    let mut gfx = Gfx::new();
+    let pal = dark_pal();
+    let shots = std::env::var_os("SWITCH_OUTGOING_SHOTS").map(PathBuf::from);
+    for scale in [1.0, 1.5, 2.0] {
+        for height in [300.0, 362.0] {
+            let area = Rect::new(0.0, 0.0, 760.0, height);
+            let mut bmp = Bitmap::new((area.w * scale) as u32, (height * scale) as u32);
+            for kind in ["three", "six", "wrapped"] {
+                for count in [0, 1, 3] {
+                    let (mut pane, port) = small_queue(scope_status(kind), count);
+                    let now = Instant::now() + Duration::from_secs(5);
+                    let mut frame = |pane: &mut OpenCodePane, stage: &str| {
+                        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                        pane.draw(&mut p, &pal, area, now, false, true);
+                        let editor = pane.composer.layout.editor;
+                        assert!(editor.h >= 8.0 + super::composer::LINE && editor.bottom() <= area.bottom());
+                        assert!(editor.y >= pane.layout.asks.bottom());
+                        if !stage.is_empty()
+                            && let Some(dir) = &shots
+                        {
+                            bmp.write_png(
+                                &dir.join(format!("scope-{kind}-{height}-{count}-{stage}-{}pct.png", scale * 100.0)),
+                            )
+                            .unwrap();
+                        }
+                    };
+                    frame(&mut pane, "");
+                    pane.text("Check the result", now);
+                    assert_eq!(pane.draft(), "Check the result");
+                    frame(&mut pane, "start");
+                    let target = if count == 1 { Hit::AlwaysAllow } else { Hit::AllowOnce };
+                    for step in 0..24 {
+                        if let Some(&(r, _)) = pane.asks.painted.hits.iter().find(|(_, h)| *h == target) {
+                            if step > 0 {
+                                frame(&mut pane, "reviewed");
+                            }
+                            click(&mut pane, r, now);
+                            break;
+                        }
+                        let body = pane.asks.painted.body_rect;
+                        pane.wheel(body.cx(), body.cy(), 0.0, -48.0, now);
+                        frame(&mut pane, "");
+                    }
+                    let expected = if target == Hit::AlwaysAllow { Decision::Always } else { Decision::Once };
+                    assert!(
+                        matches!(&port.take_commands()[..],[Command::Permission{decision,..}] if *decision==expected),
+                        "{kind} height {height} count {count} scale {scale}"
+                    );
+                    if count > 0 {
+                        let take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).unwrap();
+                        click(&mut pane, take, now);
+                        assert!(matches!(&port.take_commands()[..], [Command::TakeBack { .. }]));
+                        port.push(Update::PutBack { id: "1".into(), text: "Returned draft".into() });
+                        pane.drain();
+                        frame(&mut pane, "");
+                        assert!(pane.draft().ends_with("Returned draft"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn outgoing_room_no_hidden_input_or_send_and_reject_survives() {
+    use super::asks::Hit;
+    let (mut pane, port) = small_queue(scope_status("six"), 1);
+    let pal = dark_pal();
+    let now = Instant::now() + Duration::from_secs(2);
+    draw_frame(&mut pane, &pal, 760.0, 300.0, 1.0, now);
+    pane.text("Draft", now);
+    let take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).unwrap();
+    click(&mut pane, take, now);
+    assert!(matches!(&port.take_commands()[..], [Command::TakeBack { .. }]));
+    draw_frame(&mut pane, &pal, 760.0, 45.0, 1.0, now);
+    assert!(pane.asks.painted.hits.iter().any(|(_, h)| *h == Hit::Reject));
+    port.push(Update::PutBack { id: "1".into(), text: "Returned".into() });
+    pane.drain();
+    pane.text("hidden", now);
+    pane.paste("hidden", None, now);
+    queue_key(&mut pane, KeyName::Enter, now);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "Draft\n\nReturned");
+    draw_frame(&mut pane, &pal, 760.0, 145.0, 1.0, now);
+    assert_eq!(pane.draft(), "Draft\n\nReturned");
+    let reject = pane.asks.painted.hits.iter().find(|(_, h)| *h == Hit::Reject).unwrap().0;
+    click(&mut pane, reject, now);
+    assert!(matches!(&port.take_commands()[..], [Command::Permission { decision: Decision::Reject, .. }]));
+}
+
 #[test]
 fn outgoing_room_permission_and_strip_controls() {
     use super::asks::{FocusTarget, Hit};
