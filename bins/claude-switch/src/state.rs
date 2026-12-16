@@ -194,8 +194,6 @@ pub enum Target {
     /// A link in one of the user's own messages in Chat, for its tooltip (the address, hashed):
     /// never in the hit list, the conversation finds it (`sent_link_tip`).
     SentLink(u64),
-    /// A tooltip reported by an OpenCode chat pane (keyed by hashed text).
-    OpenCodeChatTip(u64),
 }
 
 /// Which popup menu is open.
@@ -377,6 +375,8 @@ pub struct AppState {
     pub opencode_chat_area: Rect,
     /// True once the user confirmed the server-restart warning before `opencode --session`.
     pub opencode_terminal_warned: bool,
+    /// True once an OpenCode chat tab has opted the window into host-managed IME.
+    pub(crate) opencode_ime_managed: bool,
     /// Optional pane constructor for tests or custom embeddings (`opencode_chat_tab`).
     pub(crate) opencode_pane_factory: Option<crate::opencode_chat_tab::PaneFactory>,
     pub menu: Option<(MenuKind, Menu<u32>)>,
@@ -579,6 +579,7 @@ impl AppState {
             opencode: Default::default(),
             opencode_chat_area: Rect::default(),
             opencode_terminal_warned: false,
+            opencode_ime_managed: false,
             opencode_pane_factory: None,
             menu: None,
             context_folder: None,

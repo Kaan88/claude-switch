@@ -12,13 +12,13 @@ use mdshared_ui::textfield::Preedit;
 use mdshared_ui::theme::Palette;
 
 use super::composer::{MODEL_SEARCH_THRESHOLD, PickerKind, TEST_OPEN_TERMINAL_ID, TEST_START_SERVER_ID, ToolbarHit};
-use super::{AskCards, AskEvent, OpenCodePane, OutgoingHit, PaneEvent};
+use super::{OpenCodePane, OutgoingHit, PaneEvent};
 use crate::opencode_chat::types::{
-    AgentInfo, Ask, Command, Decision, LinkState, ModelInfo, ModelRef, Outgoing, PermissionAsk, Port, RunState,
-    SendState, Status, Unsent, Update,
+    AgentInfo, Ask, Command, Decision, FormAsk, LinkState, ModelInfo, ModelRef, Outgoing, PermissionAsk, Port,
+    RunState, SendState, Status, Unsent, Update,
 };
 
-// ---- Fake Port & Fake Asks ----------------------------------------------------------------
+// ---- Fake Port ----------------------------------------------------------------------------
 
 #[derive(Default)]
 struct PortInner {
@@ -47,10 +47,6 @@ impl FakePort {
     fn take_commands(&self) -> Vec<Command> {
         std::mem::take(&mut self.inner.lock().unwrap().commands)
     }
-
-    fn commands(&self) -> Vec<Command> {
-        self.inner.lock().unwrap().commands.clone()
-    }
 }
 
 impl Port for FakePort {
@@ -60,61 +56,6 @@ impl Port for FakePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().updates.drain(..).collect()
-    }
-}
-
-#[derive(Default)]
-struct FakeAsksState {
-    received: Vec<Vec<Ask>>,
-    height: f32,
-    drawn: Vec<Rect>,
-    lost_count: usize,
-    next_press: Option<AskEvent>,
-    next_key: Option<AskEvent>,
-    next_text: Option<AskEvent>,
-}
-
-#[derive(Clone, Default)]
-struct FakeAsks {
-    state: Arc<Mutex<FakeAsksState>>,
-}
-
-impl AskCards for FakeAsks {
-    fn set(&mut self, asks: &[Ask]) {
-        self.state.lock().unwrap().received.push(asks.to_vec());
-    }
-
-    fn height(&mut self, _width: f32, _p: &mut Painter) -> f32 {
-        self.state.lock().unwrap().height
-    }
-
-    fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette) {
-        self.state.lock().unwrap().drawn.push(area);
-        p.frame(area, 8.0, pal.field, pal.accent);
-    }
-
-    fn key(&mut self, _name: Option<&KeyName>, _mods: Mods, _text: Option<&str>, _repeat: bool) -> Option<AskEvent> {
-        self.state.lock().unwrap().next_key.take()
-    }
-
-    fn text(&mut self, _text: &str) -> Option<AskEvent> {
-        self.state.lock().unwrap().next_text.take()
-    }
-
-    fn pointer_move(&mut self, _x: f32, _y: f32) -> Option<AskEvent> {
-        None
-    }
-
-    fn pointer_press(&mut self, _x: f32, _y: f32, _button: Button, _clicks: u32, _mods: Mods) -> Option<AskEvent> {
-        self.state.lock().unwrap().next_press.take()
-    }
-
-    fn pointer_release(&mut self, _x: f32, _y: f32, _button: Button, _mods: Mods) -> Option<AskEvent> {
-        None
-    }
-
-    fn lost(&mut self) {
-        self.state.lock().unwrap().lost_count += 1;
     }
 }
 
@@ -523,7 +464,7 @@ fn send_and_stop_buttons_follow_running_and_draft_rules() {
 fn connection_and_run_states_behave_and_offer_correct_actions() {
     let port = FakePort::new();
     let mut st = ready_status();
-    st.link = LinkState::NoServer;
+    st.link = LinkState::NoServer { why: None };
     port.push_status(st.clone());
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "keep me".into());
     let now = Instant::now();
@@ -593,7 +534,7 @@ fn connection_and_run_states_behave_and_offer_correct_actions() {
     port.push_status(st);
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
-    assert!(pane.layout.notice_line.h > 0.0);
+    assert!(pane.status().notice.is_some());
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert_eq!(port.take_commands(), vec![Command::Send("keep me".into())]);
 }
@@ -856,8 +797,6 @@ fn long_conversation_scroll_copy_links_expand_and_find_work() {
 #[test]
 fn lost_press_cancels_held_buttons_and_notifies_asks() {
     let port = FakePort::new();
-    let asks = FakeAsks::default();
-    asks.state.lock().unwrap().height = 60.0;
     let mut st = ready_status();
     st.outgoing = vec![Outgoing { id: "u1".into(), text: "retry me".into(), state: SendState::Uncertain }];
     st.asks = vec![Ask::Permission(PermissionAsk {
@@ -872,8 +811,7 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
     port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
     port.push_status(st);
 
-    let mut pane =
-        OpenCodePane::with_asks(Box::new(port.clone()), PathBuf::from("/repo"), String::new(), Box::new(asks.clone()));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
     draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, now);
 
@@ -883,7 +821,6 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
     assert!(pane.focus(false));
     pane.pointer_release(resend_r.cx(), resend_r.cy(), Button::Left, Mods::default(), now);
     assert!(port.take_commands().is_empty(), "lost press must not fire Resend");
-    assert!(asks.state.lock().unwrap().lost_count >= 1, "asks.lost() must be called on lost press");
 
     // Hold press on toolbar "Open in terminal", call lost_press(), then release -> MUST NOT open terminal.
     pane.focus(true);
@@ -927,10 +864,8 @@ fn ime_preedit_blocks_enter_send_until_commit() {
 }
 
 #[test]
-fn asks_interface_routes_set_draw_and_events() {
+fn asks_keyboard_isolation_and_real_card_routing() {
     let port = FakePort::new();
-    let asks = FakeAsks::default();
-    asks.state.lock().unwrap().height = 96.0;
     let mut st = ready_status();
     let perm = Ask::Permission(PermissionAsk {
         id: "perm_1".into(),
@@ -941,28 +876,48 @@ fn asks_interface_routes_set_draw_and_events() {
         save: vec!["src/**".into()],
         message: None,
     });
-    st.asks = vec![perm.clone()];
+    st.asks = vec![perm];
     port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
-    port.push_status(st);
+    port.push_status(st.clone());
 
-    let mut pane =
-        OpenCodePane::with_asks(Box::new(port.clone()), PathBuf::from("/repo"), String::new(), Box::new(asks.clone()));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
     draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, now);
+    assert!(pane.layout.asks.h > 100.0, "real asks card measured and laid out");
+    let armed = Instant::now() + Duration::from_millis(600);
 
-    assert_eq!(asks.state.lock().unwrap().received.last().map(Vec::as_slice), Some(&[perm][..]));
-    let drawn = *asks.state.lock().unwrap().drawn.last().expect("asks card drawn");
-    assert!((drawn.h - 96.0).abs() < 0.5);
+    // While the message box has keyboard focus, typing and Escape MUST NOT answer/reject the card.
+    assert!(!pane.asks.has_focus());
+    pane.text("123 draft text", armed);
+    assert_eq!(pane.draft(), "123 draft text");
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, armed);
+    assert!(port.take_commands().is_empty(), "Escape in message box must not reject permission");
 
-    // Command event forwards to port.
-    asks.state.lock().unwrap().next_press =
-        Some(AskEvent::Command(Command::Permission { id: "perm_1".into(), decision: Decision::Once }));
-    pane.pointer_press(drawn.cx(), drawn.cy(), Button::Left, 1, Mods::default(), now);
-    assert_eq!(port.take_commands(), vec![Command::Permission { id: "perm_1".into(), decision: Decision::Once }]);
+    // Tab moves keyboard focus to the card (AllowOnce), Enter approves it.
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed);
+    assert!(pane.asks.has_focus());
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    assert_eq!(
+        port.take_commands(),
+        vec![Command::Permission { id: "perm_1".into(), decision: Decision::Once, message: None }]
+    );
 
-    // Terminal event returns PaneEvent::OpenTerminal.
-    asks.state.lock().unwrap().next_key = Some(AskEvent::Terminal);
-    assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now), Some(PaneEvent::OpenTerminal));
+    // Terminal-only form: Tab to OpenTerminal and Enter returns PaneEvent::OpenTerminal.
+    st.asks = vec![Ask::Form(FormAsk {
+        id: "frm_term".into(),
+        session: "ses_01".into(),
+        subagent: None,
+        title: "Sign in to provider".into(),
+        fields: None,
+    })];
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, armed);
+    let armed2 = Instant::now() + Duration::from_millis(600);
+    // Focus stops: Dismiss -> OpenTerminal.
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
+    assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2), Some(PaneEvent::OpenTerminal));
 }
 
 // ---- Offscreen Pictures (ignored, inspected manually) -------------------------------------
@@ -1105,7 +1060,7 @@ fn opencode_pane_pictures() {
             // 3. No server.
             let port = FakePort::new();
             let mut st = ready_status();
-            st.link = LinkState::NoServer;
+            st.link = LinkState::NoServer { why: None };
             st.model = None;
             st.agent = None;
             port.push_status(st);
@@ -1137,6 +1092,75 @@ fn opencode_pane_pictures() {
             pane.key(Some(&KeyName::Right), Mods::default(), None, false, now);
             let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
             write(&format!("model_menu_{tname}_{sname}.png"), &bmp);
+
+            // 6. Permission card (with reject-with-reason field, no digit badges) in the pane.
+            let port = FakePort::new();
+            let mut st = ready_status();
+            st.run = RunState::Running;
+            st.asks = vec![Ask::Permission(PermissionAsk {
+                id: "per_shot".into(),
+                session: "ses_01".into(),
+                subagent: None,
+                action: "shell".into(),
+                resources: vec!["cargo test -p claude-switch --locked".into()],
+                save: vec!["cargo test *".into()],
+                message: Some("Run the crate test suite to verify the changes.".into()),
+            })];
+            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(
+                Box::new(port),
+                PathBuf::from("C:/work/trail-planner"),
+                "Draft stays intact while deciding".into(),
+            );
+            let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("permission_card_{tname}_{sname}.png"), &bmp);
+
+            // 7. Question card (choices + text + yes/no) in the pane.
+            let port = FakePort::new();
+            let mut st = ready_status();
+            st.run = RunState::Running;
+            st.asks = vec![Ask::Form(FormAsk {
+                id: "frm_shot".into(),
+                session: "ses_01".into(),
+                subagent: Some("planner".into()),
+                title: "How should we structure the migration?".into(),
+                fields: Some(vec![
+                    crate::opencode_chat::types::Field {
+                        key: "strategy".into(),
+                        title: "Migration strategy".into(),
+                        description: "Choose how existing settings files are updated.".into(),
+                        required: true,
+                        kind: crate::opencode_chat::types::FieldKind::One {
+                            options: vec![
+                                crate::opencode_chat::types::Choice {
+                                    value: "merge".into(),
+                                    label: "Merge missing keys".into(),
+                                    description: "Keep hand-edited comments and formatting.".into(),
+                                },
+                                crate::opencode_chat::types::Choice {
+                                    value: "rewrite".into(),
+                                    label: "Rewrite cleanly".into(),
+                                    description: "Normalise ordering and indentation.".into(),
+                                },
+                            ],
+                            custom: true,
+                        },
+                    },
+                    crate::opencode_chat::types::Field {
+                        key: "backup".into(),
+                        title: "Keep a backup copy?".into(),
+                        description: String::new(),
+                        required: true,
+                        kind: crate::opencode_chat::types::FieldKind::YesNo,
+                    },
+                ]),
+            })];
+            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
+            let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("question_card_{tname}_{sname}.png"), &bmp);
         }
     }
     eprintln!("Wrote OpenCodePane inspection PNGs to {}", dir.display());

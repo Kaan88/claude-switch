@@ -179,7 +179,7 @@ fn permission_shows_always_allow_only_when_save_is_non_empty_and_displays_projec
     let always = hit_rect(&asks, Hit::AlwaysAllow);
     assert_eq!(
         click(&mut asks, always, t1),
-        Some(AskEvent::Command(Command::Permission { id: "p2".into(), decision: Decision::Always }))
+        Some(AskEvent::Command(Command::Permission { id: "p2".into(), decision: Decision::Always, message: None }))
     );
 }
 
@@ -219,7 +219,7 @@ fn cooldown_blocks_clicks_and_keys_on_new_and_moved_cards() {
     let t_ready = t_moved + ARM_DELAY + Duration::from_millis(50);
     assert_eq!(
         click(&mut asks, moved_once, t_ready),
-        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once }))
+        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once, message: None }))
     );
 }
 
@@ -262,7 +262,7 @@ fn buttons_disable_after_answer_and_recover_after_timeout_or_when_ask_leaves() {
     let once = hit_rect(&asks, Hit::AllowOnce);
     assert_eq!(
         click(&mut asks, once, t1),
-        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once }))
+        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once, message: None }))
     );
     assert!(asks.deadline().is_some(), "pending timeout deadline is reported");
 
@@ -278,7 +278,7 @@ fn buttons_disable_after_answer_and_recover_after_timeout_or_when_ask_leaves() {
     let once_again = hit_rect(&asks, Hit::AllowOnce);
     assert_eq!(
         click(&mut asks, once_again, t_recover),
-        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once }))
+        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once, message: None }))
     );
 
     // When the ask leaves the list, pending clears immediately.
@@ -310,7 +310,7 @@ fn enter_never_approves_permission_without_explicit_user_focus() {
 
     assert_eq!(
         asks.key(&key(KeyName::Enter), t1),
-        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once }))
+        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once, message: None }))
     );
 }
 
@@ -520,7 +520,65 @@ fn full_keyboard_navigation_works_for_form_and_permission() {
     let t2 = t1 + ARM_DELAY + Duration::from_millis(50);
     assert_eq!(
         asks.key(&key(KeyName::Escape), t2),
-        Some(AskEvent::Command(Command::Permission { id: "p_esc".into(), decision: Decision::Reject }))
+        Some(AskEvent::Command(Command::Permission { id: "p_esc".into(), decision: Decision::Reject, message: None }))
+    );
+}
+
+#[test]
+fn permission_reject_reason_field_ignores_empty_and_sends_reason() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let mut asks = Asks::default();
+    asks.set(&[sample_permission("p_reason", vec!["cargo *"])]);
+    let h = measure_height(&asks, 600.0);
+    let area = Rect::new(20.0, 20.0, 600.0, h);
+    paint_asks(&mut asks, area, t0);
+
+    // Empty reject field: clicking the arrow or pressing Enter sends nothing.
+    let send_btn = hit_rect(&asks, Hit::RejectSend);
+    assert_eq!(click(&mut asks, send_btn, t1), None);
+    assert!(asks.pending.is_none());
+
+    let field_rect = hit_rect(&asks, Hit::RejectField);
+    asks.pointer_press(field_rect.x + 12.0, field_rect.cy(), Button::Left, Mods::default(), t1);
+    asks.pointer_release(field_rect.x + 12.0, field_rect.cy(), Button::Left, t1);
+    assert_eq!(asks.focus, Some(FocusTarget::RejectField));
+    assert_eq!(asks.key(&key(KeyName::Enter), t1), None);
+    assert!(asks.pending.is_none());
+
+    // Whitespace-only still sends nothing.
+    type_str(&mut asks, "   ", t1);
+    assert_eq!(asks.key(&key(KeyName::Enter), t1), None);
+    assert!(asks.pending.is_none());
+
+    // Non-empty reason sends Reject with trimmed message via Enter.
+    type_str(&mut asks, "Run only unit tests instead", t1);
+    assert_eq!(
+        asks.key(&key(KeyName::Enter), t1),
+        Some(AskEvent::Command(Command::Permission {
+            id: "p_reason".into(),
+            decision: Decision::Reject,
+            message: Some("Run only unit tests instead".into()),
+        }))
+    );
+
+    // Clicking the arrow button also sends Reject with trimmed message.
+    asks.set(&[sample_permission("p_reason2", vec![])]);
+    let h2 = measure_height(&asks, 600.0);
+    paint_asks(&mut asks, Rect::new(20.0, 20.0, 600.0, h2), t1);
+    let t2 = t1 + ARM_DELAY + Duration::from_millis(50);
+    let field2 = hit_rect(&asks, Hit::RejectField);
+    asks.pointer_press(field2.x + 12.0, field2.cy(), Button::Left, Mods::default(), t2);
+    asks.pointer_release(field2.x + 12.0, field2.cy(), Button::Left, t2);
+    type_str(&mut asks, "Use cargo check", t2);
+    let btn2 = hit_rect(&asks, Hit::RejectSend);
+    assert_eq!(
+        click(&mut asks, btn2, t2),
+        Some(AskEvent::Command(Command::Permission {
+            id: "p_reason2".into(),
+            decision: Decision::Reject,
+            message: Some("Use cargo check".into()),
+        }))
     );
 }
 

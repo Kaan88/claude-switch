@@ -16,7 +16,7 @@ use ureq::Agent;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport};
 
-use super::service::{BaseUrl, Registration};
+use super::service::Registration;
 use crate::opencode_chat::types::{Decision, ModelRef, Request, RequestError};
 
 const USER_AGENT: &str = concat!("claude-switch/", env!("CARGO_PKG_VERSION"));
@@ -26,9 +26,12 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_TAG_CHARS: usize = 128;
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 const BUFFER_SIZE: usize = 16 * 1024;
-/// Upper bound on a single blocking socket read so cancellation wakes promptly even on Windows,
-/// where `shutdown(SD_BOTH)` does not interrupt a synchronous `recv` if the peer stays silent.
-const CANCEL_POLL: Duration = Duration::from_millis(50);
+/// Upper bound on a single blocking socket read for HTTP requests so cancellation wakes promptly
+/// even on Windows, where `shutdown(SD_BOTH)` does not interrupt a synchronous `recv` if the peer
+/// stays silent.
+const REQUEST_CANCEL_POLL: Duration = Duration::from_millis(50);
+/// Longer read slice for the long-lived SSE event stream so an idle chat wakes ~2x/s instead of 20x/s.
+pub(crate) const SSE_CANCEL_POLL: Duration = Duration::from_millis(500);
 
 /// Shared cancellation handle that aborts pending connects and unblocks active socket reads/writes
 /// immediately across Windows, Linux and macOS via `TcpStream::shutdown(Shutdown::Both)`.
@@ -153,6 +156,7 @@ impl SendState {
 pub(crate) struct LoopbackConnector {
     connect_timeout: Duration,
     read_timeout: Option<Duration>,
+    cancel_poll: Duration,
     send_state: SendState,
     cancel: CancelHandle,
 }
@@ -161,10 +165,11 @@ impl LoopbackConnector {
     pub(crate) fn new(
         connect_timeout: Duration,
         read_timeout: Option<Duration>,
+        cancel_poll: Duration,
         send_state: SendState,
         cancel: CancelHandle,
     ) -> Self {
-        Self { connect_timeout, read_timeout, send_state, cancel }
+        Self { connect_timeout, read_timeout, cancel_poll, send_state, cancel }
     }
 }
 
@@ -208,6 +213,7 @@ impl Connector<()> for LoopbackConnector {
                         stream,
                         buffers: LazyBuffers::new(BUFFER_SIZE, BUFFER_SIZE),
                         read_timeout: self.read_timeout,
+                        cancel_poll: self.cancel_poll,
                         send_state: self.send_state.clone(),
                         cancel: self.cancel.clone(),
                     }));
@@ -229,6 +235,7 @@ pub(crate) struct LoopbackTransport {
     stream: TcpStream,
     buffers: LazyBuffers,
     read_timeout: Option<Duration>,
+    cancel_poll: Duration,
     send_state: SendState,
     cancel: CancelHandle,
 }
@@ -277,9 +284,9 @@ impl Transport for LoopbackTransport {
                     if rem.is_zero() {
                         return Err(ureq::Error::Timeout(timeout.reason));
                     }
-                    rem.min(CANCEL_POLL)
+                    rem.min(self.cancel_poll)
                 }
-                None => CANCEL_POLL,
+                None => self.cancel_poll,
             };
             let _ = self.stream.set_read_timeout(Some(slice));
             let buf = self.buffers.input_append_buf();
@@ -465,7 +472,7 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
                 body: None,
             })
         }
-        Request::PermissionReply { session, id, decision } => {
+        Request::PermissionReply { session, id, decision, message } => {
             let s = encode_segment(session)?;
             let p = encode_segment(id)?;
             let decision_str = match decision {
@@ -473,10 +480,15 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
                 Decision::Always => "always",
                 Decision::Reject => "reject",
             };
+            let mut body = Map::new();
+            body.insert("decision".into(), Value::String(decision_str.into()));
+            if let Some(msg) = message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                body.insert("message".into(), Value::String(msg.to_owned()));
+            }
             Ok(EncodedRequest {
                 method: HttpMethod::Post,
                 path_and_query: format!("/api/session/{s}/permission/{p}/reply"),
-                body: Some(serde_json::json!({ "decision": decision_str })),
+                body: Some(Value::Object(body)),
             })
         }
         Request::Forms { session } => {
@@ -574,14 +586,6 @@ impl HttpClient {
         Self { registration, connect_timeout, request_timeout, max_response_bytes }
     }
 
-    pub fn registration(&self) -> &Registration {
-        &self.registration
-    }
-
-    pub fn base_url(&self) -> &BaseUrl {
-        &self.registration.url
-    }
-
     /// Calls `GET /api/info` to check server identity and version compatibility.
     pub fn info(&self, cancel: &CancelHandle) -> Result<Value, RequestError> {
         self.call_encoded(
@@ -626,7 +630,8 @@ impl HttpClient {
             .max_idle_connections(0)
             .max_idle_connections_per_host(0)
             .build();
-        let connector = LoopbackConnector::new(self.connect_timeout, None, send_state.clone(), cancel.clone());
+        let connector =
+            LoopbackConnector::new(self.connect_timeout, None, REQUEST_CANCEL_POLL, send_state.clone(), cancel.clone());
         let agent = Agent::with_parts(config, connector, DefaultResolver::default());
 
         let result = match encoded.method {
@@ -702,7 +707,7 @@ fn parse_error_body(bytes: &[u8]) -> (String, String) {
     (tag, message)
 }
 
-fn sanitize_bounded(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_bounded(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0;
     for ch in raw.chars() {

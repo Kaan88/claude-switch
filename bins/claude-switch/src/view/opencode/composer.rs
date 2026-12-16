@@ -213,12 +213,6 @@ impl Composer {
         self.picker.as_ref().map(|p| p.kind)
     }
 
-    pub fn close_popups(&mut self) -> bool {
-        let mut changed = self.picker.take().is_some();
-        changed |= self.editor.close_menu();
-        changed
-    }
-
     pub fn ime_caret(&self) -> Option<Rect> {
         if let Some(picker) = &self.picker
             && let Some(root) = picker.cascade.menu(0)
@@ -1174,7 +1168,7 @@ fn pill_width(p: &mut Painter, label: &str) -> f32 {
 fn placeholder_for(status: &Status) -> &'static str {
     match status.link {
         LinkState::Unsupported { .. } => "Sending is turned off for this OpenCode version",
-        LinkState::NoServer | LinkState::Connecting | LinkState::Starting | LinkState::Lost => {
+        LinkState::NoServer { .. } | LinkState::Connecting | LinkState::Starting | LinkState::Lost => {
             "Write a draft while OpenCode connects…"
         }
         LinkState::Ready { .. } => match status.run {
@@ -1187,16 +1181,29 @@ fn placeholder_for(status: &Status) -> &'static str {
 pub(super) fn state_infobar(status: &Status) -> Option<InfoBar> {
     match &status.link {
         LinkState::Connecting => Some(InfoBar::new(Severity::Info, "", "Connecting to OpenCode…").closable(false)),
-        LinkState::NoServer => Some(
-            InfoBar::new(
-                Severity::Info,
-                "OpenCode is not running",
-                "Starts OpenCode's background server so you can chat here.",
-            )
-            .closable(false)
-            .side_actions(true)
-            .action_with(ACT_START_SERVER, "Start OpenCode", ActionKind::Accent),
-        ),
+        LinkState::NoServer { why } => {
+            let reason = why.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let (sev, title, body) = match reason {
+                Some(r) => {
+                    let r = r.trim_end_matches('.');
+                    (
+                        Severity::Warning,
+                        "OpenCode is not running",
+                        format!("{r}. Starts OpenCode's background server so you can chat here."),
+                    )
+                }
+                None => (
+                    Severity::Info,
+                    "OpenCode is not running",
+                    "Starts OpenCode's background server so you can chat here.".to_owned(),
+                ),
+            };
+            Some(InfoBar::new(sev, title, body).closable(false).side_actions(true).action_with(
+                ACT_START_SERVER,
+                "Start OpenCode",
+                ActionKind::Accent,
+            ))
+        }
         LinkState::Starting => {
             Some(InfoBar::new(Severity::Info, "", "Starting OpenCode's background server…").closable(false))
         }

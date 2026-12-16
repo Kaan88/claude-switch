@@ -82,8 +82,14 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         windowlook::draw_tip(st, p, window);
     }
     st.draw_session_overlay(p, &pal, window);
-    st.draw_opencode_chat_overlay(p, &pal, window);
     windowlook::draw_overlays(st, cx, p, window);
+    if st.terminal_shown() && st.opencode_chat_active() && st.nothing_over() && !st.picture_overlay() {
+        st.opencode_ime_managed = true;
+        cx.set_ime_focus(st.opencode_chat_ime_caret());
+    } else if st.opencode_ime_managed {
+        // Keep IME commits enabled for Claude's Chat, terminals, search and dialogs once managed.
+        cx.set_ime_focus(st.chat_field_rect().or(Some(Rect::new(0.0, 0.0, 1.0, 1.0))));
+    }
     st.usage.repaint_at = if st.config.show_usage
         && (st.usage.popup.open || matches!(st.dialog, Some(crate::dialogs::Dialog::Accounts { .. })))
     {

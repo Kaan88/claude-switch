@@ -1407,15 +1407,19 @@ impl Chat {
                     self.dispatch_pending_selections(effects);
                 }
             }
-            Command::Permission { id, decision } => {
+            Command::Permission { id, decision, message } => {
                 if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
                     self.notice = Some("Cannot answer permission request while disconnected.".to_owned());
                     return;
                 }
                 if let Some(session) = self.asks.start_answer(AskKind::Permission, &id) {
+                    let message = message
+                        .filter(|_| decision == Decision::Reject)
+                        .map(|m| m.trim().to_owned())
+                        .filter(|m| !m.is_empty());
                     self.call(
                         effects,
-                        Request::PermissionReply { session: session.clone(), id: id.clone(), decision },
+                        Request::PermissionReply { session: session.clone(), id: id.clone(), decision, message },
                         PendingCall::PermissionReply { session, id, decision },
                     );
                 }

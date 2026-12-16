@@ -10,7 +10,7 @@ use mdshared_ui::glyph;
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
 use mdshared_ui::theme::Palette;
 
-use crate::opencode_chat::types::{Ask, Field, FieldKind, FormAsk, PermissionAsk};
+use crate::opencode_chat::types::{Ask, Choice, Field, FieldKind, FormAsk, PermissionAsk};
 use crate::view::look;
 
 use super::layout::{
@@ -26,7 +26,7 @@ impl Asks {
             self.painted = PaintedLayout::default();
             return;
         };
-        let mut painted = PaintedLayout { area, scale: p.scale, ..PaintedLayout::default() };
+        let mut painted = PaintedLayout { area, ..PaintedLayout::default() };
         let total_asks = self.asks.len();
         let ask_id = front.id().to_owned();
         let enabled = !self.is_disabled_for_paint(&ask_id);
@@ -75,6 +75,11 @@ impl Asks {
 
         // Draw any open text field edit menu last, outside the card's clip, bounded by the window.
         let window = Rect::new(0.0, 0.0, p.bmp.width as f32 / p.scale, p.bmp.height as f32 / p.scale);
+        if let Some(entry) = self.reject_fields.get_mut(&ask_id)
+            && entry.input.menu_open()
+        {
+            entry.input.draw_menu(p, pal, window);
+        }
         if let Some(draft) = self.drafts.get_mut(&ask_id) {
             for field in &mut draft.fields {
                 if let Some(entry) = field.text_entry_mut()
@@ -179,13 +184,8 @@ impl Asks {
             if i > 0 {
                 p.fill(Rect::new(x + 1.0, row_y, w - 2.0, p.px()), edge);
             }
-            let cap_y = if desc.is_empty() { row.cy() - 10.0 } else { row_y + CHOICE_PAD_Y };
-            let cap = Rect::new(x + 12.0, cap_y, 20.0, 20.0);
-            p.frame(cap, 6.0, look::raised(pal), edge);
-            p.text_center(Face::Ui, 11.5, cap, &(i + 1).to_string(), pal.muted);
-
-            let tx = x + 44.0;
-            let text_w = (w - 58.0).max(40.0);
+            let tx = x + 14.0;
+            let text_w = (w - 28.0).max(40.0);
             let ink = if enabled { pal.text } else { pal.muted };
             let label_y = if desc.is_empty() { row.cy() - m.label_h / 2.0 } else { row_y + CHOICE_PAD_Y };
             layout::text_layout(label, pal, ink, scale, text_w, CHOICE_SIZE, true).draw(p, tx, label_y, None, pal);
@@ -208,6 +208,10 @@ impl Asks {
             row_y += m.row_h;
         }
         y = row_y + 10.0;
+
+        let reject_rect = Rect::new(x, y, w, FIELD_H);
+        self.draw_reject_box(p, pal, &perm.id, reject_rect, enabled, body_origin_y, body_clip_rect, painted);
+        y += FIELD_H + 10.0;
 
         p.restore(body_clip);
         clip_hits(&mut painted.hits, first_body_hit, body_clip_rect);
@@ -560,157 +564,27 @@ impl Asks {
                 );
                 y += FIELD_H;
             }
-            FieldKind::One { options, custom } => {
-                if !options.is_empty() {
-                    let selected = match self.drafts.get(ask_id).and_then(|d| d.fields.get(fi)) {
-                        Some(FieldDraft::One { selected, .. }) => *selected,
-                        _ => None,
-                    };
-                    let list_h: f32 = metrics.choices.iter().map(|c| c.row_h).sum();
-                    p.frame(Rect::new(x, y, w, list_h), 10.0, pal.page, border);
-                    let mut ry = y;
-                    for (oi, (opt, m)) in options.iter().zip(&metrics.choices).enumerate() {
-                        let row = Rect::new(x, ry, w, m.row_h);
-                        let on = selected == Some(oi);
-                        let hit = Hit::FieldOption(fi, oi);
-                        let focus_id = FocusTarget::FieldOption(fi, oi);
-                        let hot = enabled && self.hover == Some(hit);
-                        let focused = self.focus == Some(focus_id);
-                        if hot || on {
-                            p.rbox(row.inset(2.0), 8.0, if hot { pal.hover } else { selected_fill(pal) });
-                        }
-                        if oi > 0 {
-                            p.fill(Rect::new(x + 1.0, ry, w - 2.0, p.px()), edge);
-                        }
-                        let mark_cy = if opt.description.is_empty() { row.cy() } else { ry + CHOICE_PAD_Y + 9.0 };
-                        draw_radio(p, pal, x + 20.0, mark_cy, on, enabled);
-                        let tx = x + 40.0;
-                        let tw = (w - 54.0).max(40.0);
-                        let ink = if enabled { pal.text } else { pal.muted };
-                        let ly =
-                            if opt.description.is_empty() { row.cy() - m.label_h / 2.0 } else { ry + CHOICE_PAD_Y };
-                        layout::text_layout(&opt.label, pal, ink, scale, tw, CHOICE_SIZE, true)
-                            .draw(p, tx, ly, None, pal);
-                        if !opt.description.is_empty() {
-                            layout::text_layout(&opt.description, pal, pal.muted, scale, tw, NOTE_SIZE, false).draw(
-                                p,
-                                tx,
-                                ly + m.label_h + CHOICE_NOTE_GAP,
-                                None,
-                                pal,
-                            );
-                        }
-                        if focused {
-                            draw_ring(p, pal, row.inset(2.0), 8.0);
-                        }
-                        painted.focus_spans.push((
-                            focus_id,
-                            ry - body_origin_y + self.card_scroll,
-                            ry + m.row_h - body_origin_y + self.card_scroll,
-                        ));
-                        if enabled {
-                            painted.hits.push((row, hit));
-                        }
-                        ry += m.row_h;
-                    }
-                    y = ry;
-                }
-                if *custom {
-                    if !options.is_empty() {
-                        y += 6.0;
-                    }
-                    let rect = Rect::new(x, y, w, FIELD_H);
-                    self.draw_text_box(
-                        p,
-                        pal,
-                        ask_id,
-                        fi,
-                        rect,
-                        "Or type your own answer…",
-                        enabled,
-                        missing,
-                        body_origin_y,
-                        body_clip,
-                        painted,
-                    );
-                    y += FIELD_H;
-                }
-            }
-            FieldKind::Many { options, custom } => {
-                if !options.is_empty() {
-                    let checked: Vec<bool> = match self.drafts.get(ask_id).and_then(|d| d.fields.get(fi)) {
-                        Some(FieldDraft::Many { checked, .. }) => checked.clone(),
-                        _ => vec![false; options.len()],
-                    };
-                    let list_h: f32 = metrics.choices.iter().map(|c| c.row_h).sum();
-                    p.frame(Rect::new(x, y, w, list_h), 10.0, pal.page, border);
-                    let mut ry = y;
-                    for (oi, (opt, m)) in options.iter().zip(&metrics.choices).enumerate() {
-                        let row = Rect::new(x, ry, w, m.row_h);
-                        let on = checked.get(oi).copied().unwrap_or(false);
-                        let hit = Hit::FieldOption(fi, oi);
-                        let focus_id = FocusTarget::FieldOption(fi, oi);
-                        let hot = enabled && self.hover == Some(hit);
-                        let focused = self.focus == Some(focus_id);
-                        if hot || on {
-                            p.rbox(row.inset(2.0), 8.0, if hot { pal.hover } else { selected_fill(pal) });
-                        }
-                        if oi > 0 {
-                            p.fill(Rect::new(x + 1.0, ry, w - 2.0, p.px()), edge);
-                        }
-                        let mark_cy = if opt.description.is_empty() { row.cy() } else { ry + CHOICE_PAD_Y + 9.0 };
-                        draw_checkbox(p, pal, x + 12.0, mark_cy - 8.0, on, enabled);
-                        let tx = x + 40.0;
-                        let tw = (w - 54.0).max(40.0);
-                        let ink = if enabled { pal.text } else { pal.muted };
-                        let ly =
-                            if opt.description.is_empty() { row.cy() - m.label_h / 2.0 } else { ry + CHOICE_PAD_Y };
-                        layout::text_layout(&opt.label, pal, ink, scale, tw, CHOICE_SIZE, true)
-                            .draw(p, tx, ly, None, pal);
-                        if !opt.description.is_empty() {
-                            layout::text_layout(&opt.description, pal, pal.muted, scale, tw, NOTE_SIZE, false).draw(
-                                p,
-                                tx,
-                                ly + m.label_h + CHOICE_NOTE_GAP,
-                                None,
-                                pal,
-                            );
-                        }
-                        if focused {
-                            draw_ring(p, pal, row.inset(2.0), 8.0);
-                        }
-                        painted.focus_spans.push((
-                            focus_id,
-                            ry - body_origin_y + self.card_scroll,
-                            ry + m.row_h - body_origin_y + self.card_scroll,
-                        ));
-                        if enabled {
-                            painted.hits.push((row, hit));
-                        }
-                        ry += m.row_h;
-                    }
-                    y = ry;
-                }
-                if *custom {
-                    if !options.is_empty() {
-                        y += 6.0;
-                    }
-                    let rect = Rect::new(x, y, w, FIELD_H);
-                    self.draw_text_box(
-                        p,
-                        pal,
-                        ask_id,
-                        fi,
-                        rect,
-                        "Add your own answer…",
-                        enabled,
-                        missing,
-                        body_origin_y,
-                        body_clip,
-                        painted,
-                    );
-                    y += FIELD_H;
-                }
+            FieldKind::One { options, custom } | FieldKind::Many { options, custom } => {
+                let multi = matches!(&field.kind, FieldKind::Many { .. });
+                y = self.draw_choice_field(
+                    p,
+                    pal,
+                    ask_id,
+                    fi,
+                    options,
+                    &metrics.choices,
+                    *custom,
+                    multi,
+                    x,
+                    y,
+                    w,
+                    border,
+                    enabled,
+                    missing,
+                    body_origin_y,
+                    body_clip,
+                    painted,
+                );
             }
             FieldKind::YesNo => {
                 let value = match self.drafts.get(ask_id).and_then(|d| d.fields.get(fi)) {
@@ -762,6 +636,109 @@ impl Asks {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_choice_field(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        ask_id: &str,
+        fi: usize,
+        options: &[Choice],
+        choices: &[layout::ChoiceMetrics],
+        custom: bool,
+        multi: bool,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        border: mdshared_ui::gfx::Rgb,
+        enabled: bool,
+        missing: bool,
+        body_origin_y: f32,
+        body_clip: Rect,
+        painted: &mut PaintedLayout,
+    ) -> f32 {
+        let scale = p.scale;
+        let edge = look::edge(pal);
+        if !options.is_empty() {
+            let selected: Vec<bool> = match self.drafts.get(ask_id).and_then(|d| d.fields.get(fi)) {
+                Some(FieldDraft::One { selected, .. }) => (0..options.len()).map(|oi| *selected == Some(oi)).collect(),
+                Some(FieldDraft::Many { checked, .. }) => checked.clone(),
+                _ => vec![false; options.len()],
+            };
+            let list_h: f32 = choices.iter().map(|c| c.row_h).sum();
+            p.frame(Rect::new(x, y, w, list_h), 10.0, pal.page, border);
+            let mut ry = y;
+            for (oi, (opt, m)) in options.iter().zip(choices).enumerate() {
+                let row = Rect::new(x, ry, w, m.row_h);
+                let on = selected.get(oi).copied().unwrap_or(false);
+                let hit = Hit::FieldOption(fi, oi);
+                let focus_id = FocusTarget::FieldOption(fi, oi);
+                let hot = enabled && self.hover == Some(hit);
+                let focused = self.focus == Some(focus_id);
+                if hot || on {
+                    p.rbox(row.inset(2.0), 8.0, if hot { pal.hover } else { selected_fill(pal) });
+                }
+                if oi > 0 {
+                    p.fill(Rect::new(x + 1.0, ry, w - 2.0, p.px()), edge);
+                }
+                let mark_cy = if opt.description.is_empty() { row.cy() } else { ry + CHOICE_PAD_Y + 9.0 };
+                if multi {
+                    draw_checkbox(p, pal, x + 12.0, mark_cy - 8.0, on, enabled);
+                } else {
+                    draw_radio(p, pal, x + 20.0, mark_cy, on, enabled);
+                }
+                let tx = x + 40.0;
+                let tw = (w - 54.0).max(40.0);
+                let ink = if enabled { pal.text } else { pal.muted };
+                let ly = if opt.description.is_empty() { row.cy() - m.label_h / 2.0 } else { ry + CHOICE_PAD_Y };
+                layout::text_layout(&opt.label, pal, ink, scale, tw, CHOICE_SIZE, true).draw(p, tx, ly, None, pal);
+                if !opt.description.is_empty() {
+                    layout::text_layout(&opt.description, pal, pal.muted, scale, tw, NOTE_SIZE, false).draw(
+                        p,
+                        tx,
+                        ly + m.label_h + CHOICE_NOTE_GAP,
+                        None,
+                        pal,
+                    );
+                }
+                if focused {
+                    draw_ring(p, pal, row.inset(2.0), 8.0);
+                }
+                painted.focus_spans.push((
+                    focus_id,
+                    ry - body_origin_y + self.card_scroll,
+                    ry + m.row_h - body_origin_y + self.card_scroll,
+                ));
+                if enabled {
+                    painted.hits.push((row, hit));
+                }
+                ry += m.row_h;
+            }
+            y = ry;
+        }
+        if custom {
+            if !options.is_empty() {
+                y += 6.0;
+            }
+            let placeholder = if multi { "Add your own answer…" } else { "Or type your own answer…" };
+            self.draw_text_box(
+                p,
+                pal,
+                ask_id,
+                fi,
+                Rect::new(x, y, w, FIELD_H),
+                placeholder,
+                enabled,
+                missing,
+                body_origin_y,
+                body_clip,
+                painted,
+            );
+            y += FIELD_H;
+        }
+        y
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_box(
         &mut self,
         p: &mut Painter,
@@ -791,33 +768,10 @@ impl Asks {
             draw_ring(p, pal, rect, 10.0);
         }
         let text_rect = Rect::new(rect.x + 12.0, rect.y + 7.0, (rect.w - 24.0).max(0.0), (rect.h - 14.0).max(0.0));
-        let colors = FieldColors {
-            text: if enabled { pal.text } else { pal.muted },
-            placeholder: pal.faint,
-            selection: pal.selection,
-            caret: pal.text,
-        };
         if let Some(entry) =
             self.drafts.get_mut(ask_id).and_then(|d| d.fields.get_mut(fi)).and_then(FieldDraft::text_entry_mut)
         {
-            let caret = entry.field.draw_with_caret(
-                p,
-                text_rect,
-                Face::Ui,
-                CHOICE_SIZE,
-                &colors,
-                placeholder,
-                focused,
-                focused,
-            );
-            let visible = rect.bottom() > body_clip.y && rect.y < body_clip.bottom();
-            let clipped_frame = intersect(rect, body_clip);
-            let hit = FieldHit { area: text_rect, face: Face::Ui, size: CHOICE_SIZE, scale: p.scale };
-            entry.area = visible.then(|| FieldArea::new(clipped_frame, hit));
-            entry.caret = (focused && visible).then_some(caret);
-            if focused && visible {
-                painted.ime_rect = Some(caret);
-            }
+            paint_text_entry(p, pal, entry, rect, rect, text_rect, placeholder, enabled, focused, body_clip, painted);
         }
         painted.focus_spans.push((
             focus_id,
@@ -826,6 +780,68 @@ impl Asks {
         ));
         if enabled {
             painted.hits.push((rect, Hit::FieldText(fi)));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_reject_box(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        ask_id: &str,
+        rect: Rect,
+        enabled: bool,
+        body_origin_y: f32,
+        body_clip: Rect,
+        painted: &mut PaintedLayout,
+    ) {
+        let edge = look::edge(pal);
+        let focus_id = FocusTarget::RejectField;
+        let focused = enabled && self.focus == Some(focus_id);
+        let border = if focused { mix(edge, pal.text, 0.45) } else { edge };
+        p.frame(rect, 10.0, pal.page, border);
+        if focused {
+            draw_ring(p, pal, rect, 10.0);
+        }
+
+        let btn = Rect::new(rect.right() - 34.0, rect.cy() - 14.0, 28.0, 28.0);
+        let typed = self.reject_fields.get(ask_id).is_some_and(|e| !e.field.text().trim().is_empty());
+        let btn_hot = enabled && self.hover == Some(Hit::RejectSend);
+        let (fill, ink) = match (enabled, typed, btn_hot) {
+            (false, _, _) => (look::quiet_fill(pal, pal.page), pal.muted),
+            (true, true, _) => (pal.accent, pal.on_accent),
+            (true, false, true) => (pal.hover, pal.text),
+            (true, false, false) => (look::quiet_fill(pal, pal.page), pal.muted),
+        };
+        look::round_icon(p, btn, fill, look::ARROW_UP, 14.0, ink);
+
+        let right = btn.x - 6.0;
+        let field_frame = Rect::new(rect.x, rect.y, (right - rect.x).max(0.0), rect.h);
+        let text_rect =
+            Rect::new(rect.x + 12.0, rect.y + 7.0, (right - rect.x - 12.0).max(0.0), (rect.h - 14.0).max(0.0));
+        if let Some(entry) = self.reject_fields.get_mut(ask_id) {
+            paint_text_entry(
+                p,
+                pal,
+                entry,
+                rect,
+                field_frame,
+                text_rect,
+                "No, and tell OpenCode what to do instead…",
+                enabled,
+                focused,
+                body_clip,
+                painted,
+            );
+        }
+        painted.focus_spans.push((
+            focus_id,
+            rect.y - body_origin_y + self.card_scroll,
+            rect.bottom() - body_origin_y + self.card_scroll,
+        ));
+        if enabled {
+            painted.hits.push((field_frame, Hit::RejectField));
+            painted.hits.push((btn, Hit::RejectSend));
         }
     }
 
@@ -917,6 +933,37 @@ impl Asks {
         if enabled {
             painted.hits.push((rect, hit));
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_text_entry(
+    p: &mut Painter,
+    pal: &Palette,
+    entry: &mut super::TextEntry,
+    outer_rect: Rect,
+    field_frame: Rect,
+    text_rect: Rect,
+    placeholder: &str,
+    enabled: bool,
+    focused: bool,
+    body_clip: Rect,
+    painted: &mut PaintedLayout,
+) {
+    let colors = FieldColors {
+        text: if enabled { pal.text } else { pal.muted },
+        placeholder: pal.faint,
+        selection: pal.selection,
+        caret: pal.text,
+    };
+    let caret =
+        entry.field.draw_with_caret(p, text_rect, Face::Ui, CHOICE_SIZE, &colors, placeholder, focused, focused);
+    let visible = outer_rect.bottom() > body_clip.y && outer_rect.y < body_clip.bottom();
+    let hit = FieldHit { area: text_rect, face: Face::Ui, size: CHOICE_SIZE, scale: p.scale };
+    entry.area = visible.then(|| FieldArea::new(intersect(field_frame, body_clip), hit));
+    entry.caret = (focused && visible).then_some(caret);
+    if focused && visible {
+        painted.ime_rect = Some(caret);
     }
 }
 

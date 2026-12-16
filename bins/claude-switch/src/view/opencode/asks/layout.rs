@@ -208,7 +208,6 @@ pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ChoiceMetrics {
     pub label_h: f32,
-    pub desc_h: f32,
     pub row_h: f32,
 }
 
@@ -217,7 +216,7 @@ pub(super) fn measure_choice(label: &str, desc: &str, text_w: f32, scale: f32) -
     let desc_h = if desc.is_empty() { 0.0 } else { text_height(desc, scale, text_w, NOTE_SIZE, false) };
     let content = label_h + if desc_h > 0.0 { CHOICE_NOTE_GAP + desc_h } else { 0.0 };
     let row_h = (content + 2.0 * CHOICE_PAD_Y).max(CHOICE_MIN_H);
-    ChoiceMetrics { label_h, desc_h, row_h }
+    ChoiceMetrics { label_h, row_h }
 }
 
 /// Measured heights for one permission choice row.
@@ -226,8 +225,7 @@ pub(super) fn permission_choice_rows(
     inner_w: f32,
     scale: f32,
 ) -> Vec<(String, String, ChoiceMetrics)> {
-    // Keycap occupies 44px on left, 14px right margin.
-    let text_w = (inner_w - 58.0).max(40.0);
+    let text_w = (inner_w - 28.0).max(40.0);
     let mut rows = Vec::with_capacity(3);
     rows.push(("Allow once".into(), String::new(), measure_choice("Allow once", "", text_w, scale)));
     if !perm.save.is_empty() {
@@ -244,7 +242,6 @@ pub(super) struct FieldMetrics {
     pub title_h: f32,
     pub desc_h: f32,
     pub choices: Vec<ChoiceMetrics>,
-    pub has_custom: bool,
     pub error_h: f32,
     pub total_h: f32,
 }
@@ -264,7 +261,6 @@ pub(super) fn measure_field(field: &Field, missing: bool, inner_w: f32, scale: f
         h += desc_h + 6.0;
     }
     let mut choices = Vec::new();
-    let mut has_custom = false;
     match &field.kind {
         FieldKind::Text => {
             h += FIELD_H;
@@ -278,7 +274,6 @@ pub(super) fn measure_field(field: &Field, missing: bool, inner_w: f32, scale: f
                 choices.push(m);
             }
             if *custom {
-                has_custom = true;
                 if !options.is_empty() {
                     h += 6.0;
                 }
@@ -296,7 +291,7 @@ pub(super) fn measure_field(field: &Field, missing: bool, inner_w: f32, scale: f
     } else {
         0.0
     };
-    FieldMetrics { title_h, desc_h, choices, has_custom, error_h, total_h: h }
+    FieldMetrics { title_h, desc_h, choices, error_h, total_h: h }
 }
 
 pub(super) fn field_heading(field: &Field) -> String {
@@ -353,6 +348,7 @@ pub(super) fn measure_card_height(
             h += text_height("Do you want to allow this?", scale, inner_w, CHOICE_SIZE, true) + 8.0;
             let choices = permission_choice_rows(perm, inner_w, scale);
             h += choices.iter().map(|(_, _, m)| m.row_h).sum::<f32>() + 10.0;
+            h += FIELD_H + 10.0;
             if let Some((text, _)) = status {
                 h += text_height(text, scale, inner_w, NOTE_SIZE, false).max(STATUS_H) + 4.0;
             }

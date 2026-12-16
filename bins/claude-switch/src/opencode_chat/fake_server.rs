@@ -2,6 +2,8 @@
 //! for `link`, `hub`, and integration tests. Supports recorded fixture playback, custom HTTP
 //! responses, deterministic gates/delays, connection cuts, SSE chunk scripting, and server swaps.
 
+#![allow(dead_code)]
+
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -414,15 +416,14 @@ fn handle_sse(mut stream: TcpStream, inner: Arc<Inner>) {
             if write_sse_headers(&mut stream).is_err() {
                 return;
             }
-            register_and_hold_sse(stream, inner);
+            register_and_hold_sse(stream, inner, false);
             return;
         }
         SseScript::SilentAfterConnected => {
             if write_sse_headers(&mut stream).is_err() {
                 return;
             }
-            let _ = write_connected_event(&mut stream, &inner);
-            register_and_hold_sse(stream, inner);
+            register_and_hold_sse(stream, inner, true);
             return;
         }
         SseScript::RawChunks(chunks) => {
@@ -439,7 +440,7 @@ fn handle_sse(mut stream: TcpStream, inner: Arc<Inner>) {
                     return;
                 }
             }
-            register_and_hold_sse(stream, inner);
+            register_and_hold_sse(stream, inner, false);
             return;
         }
         SseScript::Normal => {}
@@ -448,10 +449,8 @@ fn handle_sse(mut stream: TcpStream, inner: Arc<Inner>) {
     if write_sse_headers(&mut stream).is_err() {
         return;
     }
-    if inner.auto_server_connected.load(Ordering::SeqCst) && write_connected_event(&mut stream, &inner).is_err() {
-        return;
-    }
-    register_and_hold_sse(stream, inner);
+    let send_connected = inner.auto_server_connected.load(Ordering::SeqCst);
+    register_and_hold_sse(stream, inner, send_connected);
 }
 
 fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
@@ -470,13 +469,18 @@ fn write_connected_event(stream: &mut TcpStream, inner: &Inner) -> std::io::Resu
     stream.flush()
 }
 
-fn register_and_hold_sse(stream: TcpStream, inner: Arc<Inner>) {
+fn register_and_hold_sse(mut stream: TcpStream, inner: Arc<Inner>, send_connected: bool) {
     let Ok(mut reader_clone) = stream.try_clone() else {
         return;
     };
     let peer = stream.peer_addr().ok();
     {
+        // Hold `sse_streams` across `server.connected` + registration so a client that wakes on
+        // `server.connected` and immediately calls `push_event` can never race ahead of `list.push`.
         let mut list = inner.sse_streams.lock().unwrap();
+        if send_connected && write_connected_event(&mut stream, &inner).is_err() {
+            return;
+        }
         inner.sse_total.fetch_add(1, Ordering::SeqCst);
         list.push(stream);
         inner.sse_cv.notify_all();
@@ -511,7 +515,10 @@ fn pick_action(inner: &Inner, req: &RecordedRequest) -> ResponseAction {
     {
         let routes = inner.routes.lock().unwrap();
         for (m, p, handler) in routes.iter() {
-            if m == &req.method && (p == &req.target || p == &req.path) {
+            let matched = p == &req.target
+                || p == &req.path
+                || p.strip_suffix('*').is_some_and(|prefix| req.path.starts_with(prefix));
+            if m == &req.method && matched {
                 return handler(req);
             }
         }

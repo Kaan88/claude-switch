@@ -257,7 +257,7 @@ struct CallDone {
 
 enum ConnSignal {
     NoServer { attempt_id: u64 },
-    InvalidRegistration { attempt_id: u64 },
+    InvalidRegistration { attempt_id: u64, why: String },
     Unauthorized { attempt_id: u64 },
     Unreachable { attempt_id: u64 },
     Unsupported { attempt_id: u64, registration: Registration, client: HttpClient, version: String, why: String },
@@ -387,6 +387,7 @@ struct Coordinator {
     starting_server: bool,
     start_cancel: Option<CancelHandle>,
     start_grace_until: Option<Instant>,
+    last_start_error: Option<String>,
     reconnect_attempt: u32,
     next_reconnect_at: Option<Instant>,
     next_reg_check_at: Option<Instant>,
@@ -414,6 +415,7 @@ impl Coordinator {
             starting_server: false,
             start_cancel: None,
             start_grace_until: None,
+            last_start_error: None,
             reconnect_attempt: 0,
             next_reconnect_at: None,
             next_reg_check_at: None,
@@ -583,6 +585,7 @@ impl Coordinator {
             }
             self.starting_server = false;
             self.start_grace_until = None;
+            self.last_start_error = None;
             self.next_reconnect_at = None;
             self.next_reg_check_at = None;
             self.reconnect_attempt = 0;
@@ -638,9 +641,7 @@ impl Coordinator {
 
     fn handle_conn_signal(&mut self, signal: ConnSignal, now: Instant) {
         match signal {
-            ConnSignal::NoServer { attempt_id }
-            | ConnSignal::InvalidRegistration { attempt_id }
-            | ConnSignal::Unreachable { attempt_id } => {
+            ConnSignal::NoServer { attempt_id } | ConnSignal::Unreachable { attempt_id } => {
                 if !self.is_current_attempt(attempt_id) {
                     return;
                 }
@@ -651,7 +652,28 @@ impl Coordinator {
                     self.schedule_reconnect(now, Some(self.config.backoff_min));
                 } else {
                     self.start_grace_until = None;
-                    let next_state = if self.ever_connected { LinkState::Lost } else { LinkState::NoServer };
+                    let next_state = if self.ever_connected {
+                        LinkState::Lost
+                    } else {
+                        LinkState::NoServer { why: self.last_start_error.clone() }
+                    };
+                    self.set_link_state(next_state, now);
+                    self.schedule_reconnect(now, None);
+                }
+            }
+            ConnSignal::InvalidRegistration { attempt_id, why } => {
+                if !self.is_current_attempt(attempt_id) {
+                    return;
+                }
+                self.in_flight_attempt = None;
+                let in_start_grace = self.start_grace_until.is_some_and(|until| now < until);
+                if in_start_grace {
+                    self.set_link_state(LinkState::Starting, now);
+                    self.schedule_reconnect(now, Some(self.config.backoff_min));
+                } else {
+                    self.start_grace_until = None;
+                    let next_state =
+                        if self.ever_connected { LinkState::Lost } else { LinkState::NoServer { why: Some(why) } };
                     self.set_link_state(next_state, now);
                     self.schedule_reconnect(now, None);
                 }
@@ -671,6 +693,7 @@ impl Coordinator {
                 }
                 self.in_flight_attempt = None;
                 self.start_grace_until = None;
+                self.last_start_error = None;
                 self.reconnect_attempt = 0;
                 self.active_conn = Some(ActiveConn {
                     attempt_id,
@@ -687,6 +710,7 @@ impl Coordinator {
                     return;
                 }
                 self.start_grace_until = None;
+                self.last_start_error = None;
                 self.reconnect_attempt = 0;
                 self.ever_connected = true;
                 let generation = self.alloc_generation();
@@ -863,24 +887,31 @@ impl Coordinator {
             StartSignal::AlreadyRunning => {
                 self.starting_server = false;
                 self.start_cancel = None;
+                self.last_start_error = None;
                 self.reconnect_attempt = 0;
                 self.start_connect_attempt();
             }
             StartSignal::Launching => {
+                self.last_start_error = None;
                 self.set_link_state(LinkState::Starting, now);
             }
             StartSignal::Finished(Ok(())) => {
                 self.starting_server = false;
                 self.start_cancel = None;
+                self.last_start_error = None;
                 self.start_grace_until = Some(now + self.config.start_grace);
                 self.reconnect_attempt = 0;
                 self.start_connect_attempt();
             }
-            StartSignal::Finished(Err(_)) => {
+            StartSignal::Finished(Err(why)) => {
                 self.starting_server = false;
                 self.start_cancel = None;
                 self.start_grace_until = None;
-                self.set_link_state(LinkState::NoServer, now);
+                let why =
+                    if why.trim().is_empty() { "Could not start OpenCode's background server.".into() } else { why };
+                self.last_start_error = Some(why.clone());
+                self.set_link_state(LinkState::NoServer { why: Some(why) }, now);
+                self.schedule_reconnect(now, None);
             }
         }
     }
@@ -1277,8 +1308,9 @@ fn run_connection_attempt(
             send_conn_signal(&inbox, ConnSignal::NoServer { attempt_id });
             return;
         }
-        Err(_) => {
-            send_conn_signal(&inbox, ConnSignal::InvalidRegistration { attempt_id });
+        Err(err) => {
+            let why = err.reason().unwrap_or_else(|| "OpenCode's service.json file could not be read.".into());
+            send_conn_signal(&inbox, ConnSignal::InvalidRegistration { attempt_id, why });
             return;
         }
     };
@@ -1382,31 +1414,25 @@ fn run_connection_attempt(
     }
 }
 
-fn send_conn_signal(inbox: &(Mutex<CoordInbox>, Condvar), signal: ConnSignal) {
+fn notify_inbox(inbox: &(Mutex<CoordInbox>, Condvar), push: impl FnOnce(&mut CoordInbox)) {
     let (lock, cv) = inbox;
     let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !guard.shutdown {
-        guard.conn_signals.push_back(signal);
+        push(&mut guard);
         cv.notify_one();
     }
+}
+
+fn send_conn_signal(inbox: &(Mutex<CoordInbox>, Condvar), signal: ConnSignal) {
+    notify_inbox(inbox, |g| g.conn_signals.push_back(signal));
 }
 
 fn send_start_signal(inbox: &(Mutex<CoordInbox>, Condvar), signal: StartSignal) {
-    let (lock, cv) = inbox;
-    let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !guard.shutdown {
-        guard.start_signals.push_back(signal);
-        cv.notify_one();
-    }
+    notify_inbox(inbox, |g| g.start_signals.push_back(signal));
 }
 
 fn send_call_done(inbox: &(Mutex<CoordInbox>, Condvar), done: CallDone) {
-    let (lock, cv) = inbox;
-    let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !guard.shutdown {
-        guard.replies.push_back(done);
-        cv.notify_one();
-    }
+    notify_inbox(inbox, |g| g.replies.push_back(done));
 }
 
 // ---- request classification, coalescing, and backoff ----------------------------------------

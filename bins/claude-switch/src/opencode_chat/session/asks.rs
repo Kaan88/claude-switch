@@ -118,10 +118,6 @@ impl AsksState {
         child_ids
     }
 
-    pub(super) fn child_ids(&self) -> Vec<String> {
-        self.children.keys().cloned().collect()
-    }
-
     fn refresh_subagent_labels(&mut self, child_id: &str, label: &str) {
         for entry in &mut self.entries {
             if entry.session == child_id {

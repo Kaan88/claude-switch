@@ -16,10 +16,11 @@ use mdshared_ui::host::{Button, Cx, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::platform;
 use mdshared_ui::termview::Scheme;
+use mdshared_ui::textfield::Preedit;
 use mdshared_ui::theme::Palette;
 
 use crate::dialogs::{Dialog, Pending};
-use crate::opencode_chat::types::Attach;
+use crate::opencode_chat::types::{Attach, Unsent};
 use crate::state::{AppState, Msg};
 use crate::tabs::NewTab;
 use crate::term::Term;
@@ -38,8 +39,6 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub type PaneFactory = Box<dyn FnMut(Attach, Option<String>, Wake) -> Box<dyn ChatPane>>;
 
 /// Frame context passed when drawing a [`ChatPane`], matching what `view::Pane` reads from the host.
-// Fields are read by `view::opencode::OpenCodePane` in the joining stage.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct DrawCtx {
     pub now: Instant,
@@ -50,11 +49,10 @@ pub struct DrawCtx {
     pub diff: look::Diff,
     pub scheme: Scheme,
     pub reading: Reading,
+    pub high_contrast: bool,
 }
 
 /// Actions a [`ChatPane`] can ask the window host to perform.
-// Variants are constructed by `view::opencode::OpenCodePane` in the joining stage.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
     /// Open this session in an OpenCode terminal tab beside the chat tab.
@@ -63,8 +61,6 @@ pub enum HostAction {
     Copy(String),
     /// Open an external `http://` or `https://` link.
     OpenLink(String),
-    /// Show a transient toast message.
-    Toast(String),
 }
 
 /// Result of routing a user input event or timer tick into a [`ChatPane`].
@@ -108,17 +104,18 @@ pub trait ChatPane {
     /// Returns true while animating (requests another frame).
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool;
 
-    /// Draws any window-spanning overlay (such as a zoomed image preview) above the main layout.
-    fn draw_overlay(&mut self, _p: &mut Painter, _pal: &Palette, _window: Rect, _mouse: (f32, f32), _radius: f32) {}
-
-    /// True while a window-spanning overlay of this pane is open.
-    fn overlay_open(&self) -> bool {
-        false
-    }
-
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome;
     fn text(&mut self, now: Instant, text: &str) -> InputOutcome;
-    fn paste(&mut self, now: Instant, text: &str) -> InputOutcome;
+    fn preedit(&mut self, _preedit: Option<Preedit>) -> InputOutcome {
+        InputOutcome::ignored()
+    }
+    fn ime_disabled(&mut self) -> InputOutcome {
+        InputOutcome::ignored()
+    }
+    fn ime_caret(&self) -> Option<Rect> {
+        None
+    }
+    fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome;
     fn pointer_press(&mut self, now: Instant, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> InputOutcome;
     fn pointer_move(&mut self, now: Instant, x: f32, y: f32, mods: Mods) -> InputOutcome;
     fn pointer_release(&mut self, now: Instant, x: f32, y: f32, button: Button, mods: Mods) -> InputOutcome;
@@ -151,10 +148,6 @@ pub trait ChatPane {
         Cursor::Default
     }
 
-    fn tooltip(&self, _x: f32, _y: f32) -> Option<(String, Rect)> {
-        None
-    }
-
     /// Session title from OpenCode, if known; the tab strip falls back to the launch label when None.
     fn title(&self) -> Option<&str>;
 
@@ -171,6 +164,10 @@ pub trait ChatPane {
     fn unsent_count(&self) -> usize {
         self.attach().unsent.len()
     }
+
+    /// Merges a saved draft and unsent messages from a duplicate tab row for this session
+    /// without sending anything automatically.
+    fn merge_saved(&mut self, _draft: Option<&str>, _unsent: &[Unsent]) {}
 }
 
 /// Validates an OpenCode session/project/message id: non-empty, bounded, printable, and never
@@ -262,8 +259,8 @@ impl ChatPane for StubPane {
         InputOutcome { handled: true, redraw: true, save: true, actions: Vec::new() }
     }
 
-    fn paste(&mut self, _now: Instant, text: &str) -> InputOutcome {
-        self.text(_now, text)
+    fn paste(&mut self, now: Instant, text: &str, _html: Option<&str>) -> InputOutcome {
+        self.text(now, text)
     }
 
     fn pointer_press(
@@ -334,12 +331,38 @@ impl ChatPane for StubPane {
     fn running(&self) -> bool {
         self.running
     }
+
+    fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
+        if let Some(d) = draft.filter(|s| !s.trim().is_empty())
+            && self.draft.trim() != d.trim()
+        {
+            if self.draft.is_empty() {
+                self.draft = d.to_owned();
+            } else {
+                self.draft.push_str("\n\n");
+                self.draft.push_str(d);
+            }
+        }
+        for u in unsent {
+            if !u.id.is_empty() && !u.text.is_empty() && !self.attach.unsent.iter().any(|x| x.id == u.id) {
+                self.attach.unsent.push(u.clone());
+            }
+        }
+    }
 }
 
-/// Constructs the pane for an OpenCode chat tab. Demo mode starts nothing.
-/// The joining stage replaces the non-demo branch with `view::opencode::OpenCodePane`.
-pub fn make_pane(attach: Attach, draft: Option<String>, _wake: Wake, demo: bool) -> Box<dyn ChatPane> {
-    Box::new(StubPane::new(attach, draft, demo))
+/// Constructs the pane for an OpenCode chat tab. Demo mode starts nothing and never touches the hub.
+pub fn make_pane(attach: Attach, draft: Option<String>, wake: Wake, demo: bool) -> Box<dyn ChatPane> {
+    if demo {
+        return Box::new(StubPane::new(attach, draft, true));
+    }
+    let folder = attach.folder.clone();
+    let port = crate::opencode_chat::hub::open(
+        attach.clone(),
+        Box::new(crate::opencode_chat::session::Chat::new(attach)),
+        move || wake(),
+    );
+    Box::new(crate::view::opencode::OpenCodePane::new(port, folder, draft.unwrap_or_default()))
 }
 
 impl AppState {
@@ -357,11 +380,6 @@ impl AppState {
     /// True when the currently shown tab is an OpenCode chat tab.
     pub fn opencode_chat_active(&self) -> bool {
         self.tabs.shown().is_some_and(crate::tabs::Tab::is_opencode_chat)
-    }
-
-    /// True when the shown OpenCode chat tab has a window-spanning overlay open.
-    pub fn opencode_chat_overlay_open(&self) -> bool {
-        self.tabs.shown().and_then(|t| t.opencode_chat.as_ref()).is_some_and(|p| p.overlay_open())
     }
 
     /// Opens an OpenCode chat tab for `attach` (with optional restored `draft`) and shows it.
@@ -445,12 +463,13 @@ impl AppState {
         let ctx = DrawCtx {
             now: cx.now(),
             mouse: self.background_pointer(),
-            focused: self.window_focused && self.nothing_over() && !self.opencode_chat_overlay_open(),
+            focused: self.window_focused && self.nothing_over(),
             motion: cx.anim().animates(),
             blink: self.blink,
             diff: look::Diff::from_ansi(&self.term_colours.0.ansi),
             scheme: self.term_colours.0,
             reading: Reading::from_key(&self.win_file.chat_reading),
+            high_contrast: self.high_contrast,
         };
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()) else { return };
         let animating = pane.draw(p, pal, area, ctx);
@@ -459,14 +478,6 @@ impl AppState {
         }
         if let Some(at) = pane.deadline() {
             cx.wake_at(at);
-        }
-    }
-
-    pub fn draw_opencode_chat_overlay(&mut self, p: &mut Painter, pal: &Palette, window: Rect) {
-        let mouse = self.picture_pointer();
-        let radius = crate::windowlook::Cards::for_frame(self, p).decoration(10.0);
-        if let Some(pane) = self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()) {
-            pane.draw_overlay(p, pal, window, mouse, radius);
         }
     }
 
@@ -490,13 +501,40 @@ impl AppState {
         self.finish_opencode_input(tab_id, now, out);
     }
 
+    pub fn opencode_chat_preedit(&mut self, cx: &mut Cx<'_, Msg>, preedit: Option<Preedit>) {
+        let now = cx.now();
+        let Some((tab_id, out)) =
+            self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut().map(|p| (t.id, p.preedit(preedit))))
+        else {
+            return;
+        };
+        self.finish_opencode_input(tab_id, now, out);
+    }
+
+    pub fn opencode_chat_ime_disabled(&mut self, cx: &mut Cx<'_, Msg>) {
+        let now = cx.now();
+        let Some((tab_id, out)) =
+            self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut().map(|p| (t.id, p.ime_disabled())))
+        else {
+            return;
+        };
+        self.finish_opencode_input(tab_id, now, out);
+    }
+
+    pub fn opencode_chat_ime_caret(&self) -> Option<Rect> {
+        self.tabs.shown()?.opencode_chat.as_ref()?.ime_caret()
+    }
+
     pub fn opencode_chat_paste(&mut self, now: Instant) -> bool {
         if !self.opencode_chat_active() {
             return false;
         }
         let Some(text) = platform::clipboard_text() else { return true };
-        let Some((tab_id, out)) =
-            self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut().map(|p| (t.id, p.paste(now, &text))))
+        let html = platform::clipboard_html();
+        let Some((tab_id, out)) = self
+            .tabs
+            .shown_mut()
+            .and_then(|t| t.opencode_chat.as_mut().map(|p| (t.id, p.paste(now, &text, html.as_deref()))))
         else {
             return true;
         };
@@ -579,15 +617,7 @@ impl AppState {
 
     pub fn opencode_chat_cursor(&self, x: f32, y: f32) -> Option<Cursor> {
         let pane = self.tabs.shown()?.opencode_chat.as_ref()?;
-        (pane.overlay_open() || self.opencode_chat_area.contains(x, y)).then(|| pane.cursor(x, y))
-    }
-
-    pub fn opencode_chat_tooltip(&self, x: f32, y: f32) -> Option<(String, Rect)> {
-        let pane = self.tabs.shown()?.opencode_chat.as_ref()?;
-        if !pane.overlay_open() && !self.opencode_chat_area.contains(x, y) {
-            return None;
-        }
-        pane.tooltip(x, y)
+        self.opencode_chat_area.contains(x, y).then(|| pane.cursor(x, y))
     }
 
     /// Runs due timer ticks for OpenCode chat panes (shown or hidden). True when a redraw is needed.
@@ -699,7 +729,6 @@ impl AppState {
                         self.toast(format!("Could not open link: {e}"), now);
                     }
                 }
-                HostAction::Toast(msg) => self.toast(msg, now),
             }
         }
     }

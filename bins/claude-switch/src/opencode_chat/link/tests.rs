@@ -211,10 +211,20 @@ fn all_request_encodings_match_recorded_contract_including_windows_paths() {
         session: "ses_002".into(),
         id: "per_001".into(),
         decision: Decision::Always,
+        message: None,
     })
     .unwrap();
     assert_eq!(perm.path_and_query, "/api/session/ses_002/permission/per_001/reply");
     assert_eq!(perm.body.unwrap(), json!({ "decision": "always" }));
+
+    let perm_reason = encode_request(&Request::PermissionReply {
+        session: "ses_002".into(),
+        id: "per_002".into(),
+        decision: Decision::Reject,
+        message: Some("Use cargo check instead".into()),
+    })
+    .unwrap();
+    assert_eq!(perm_reason.body.unwrap(), json!({ "decision": "reject", "message": "Use cargo check instead" }));
 
     let mut answer = Map::new();
     answer.insert("q0".into(), json!("Blue"));
