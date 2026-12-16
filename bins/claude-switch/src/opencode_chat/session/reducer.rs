@@ -294,6 +294,8 @@ pub(crate) struct Conversation {
     /// Monotonic sequence incremented on every live message addition or mutation so delayed
     /// history snapshots never erase or roll back newer rows.
     mutation_seq: u64,
+    /// When a revert is staged, messages from this ID onwards (inclusive) are hidden from projection.
+    revert_boundary: Option<String>,
 }
 
 impl Conversation {
@@ -332,10 +334,33 @@ impl Conversation {
         self.earlier_cursor.is_some()
     }
 
+    pub(super) fn set_revert_boundary(&mut self, boundary: Option<&str>) {
+        if self.revert_boundary.as_deref() != boundary {
+            self.revert_boundary = boundary.map(str::to_owned);
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn user_message_text(&self, id: &str) -> Option<&str> {
+        let &idx = self.index.get(id)?;
+        match &self.messages[idx].body {
+            MessageBody::User { text } => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Counts loaded user messages at or after `boundary` (inclusive).
+    pub(super) fn count_reverted_user_messages(&self, boundary: &str) -> usize {
+        let Some(&idx) = self.index.get(boundary) else { return 0 };
+        self.messages[idx..].iter().filter(|m| matches!(m.body, MessageBody::User { .. })).count()
+    }
+
     /// True if the newest non-control message is an unfinished assistant step or a delivered
     /// user prompt with no `idle` closing the turn.
     pub(super) fn has_open_turn(&self) -> bool {
-        for msg in self.messages.iter().rev() {
+        let end =
+            self.revert_boundary.as_deref().and_then(|id| self.index.get(id).copied()).unwrap_or(self.messages.len());
+        for msg in self.messages[..end].iter().rev() {
             match &msg.body {
                 MessageBody::Control => continue,
                 MessageBody::Idle { .. } | MessageBody::Compaction { .. } => return false,
@@ -1027,6 +1052,9 @@ impl Conversation {
         let mut out = BTreeMap::new();
         let mut prev_assistant_had_error = false;
         for msg in &self.messages {
+            if self.revert_boundary.as_deref() == Some(msg.id.as_str()) {
+                break;
+            }
             let ts = msg.created_ms.and_then(format_epoch_ms);
             match &msg.body {
                 MessageBody::User { text } => {
@@ -1037,7 +1065,7 @@ impl Conversation {
                             timestamp: ts,
                             kind: ItemKind::Prompt {
                                 text: text.clone(),
-                                uuid: None,
+                                uuid: Some(msg.id.clone()),
                                 pastes: Vec::new(),
                                 pictures: Vec::new(),
                                 synthetic: false,

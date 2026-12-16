@@ -1584,7 +1584,14 @@ fn is_urgent(request: &Request) -> bool {
 fn is_ordered_mutation(request: &Request) -> bool {
     matches!(
         request,
-        Request::CreateSession { .. } | Request::Prompt { .. } | Request::SetAgent { .. } | Request::SetModel { .. }
+        Request::CreateSession { .. }
+            | Request::Prompt { .. }
+            | Request::SetAgent { .. }
+            | Request::SetModel { .. }
+            | Request::RunCommand { .. }
+            | Request::Compact { .. }
+            | Request::RevertStage { .. }
+            | Request::RevertClear { .. }
     )
 }
 

@@ -102,8 +102,7 @@ fn ready_status() -> Status {
         has_earlier: false,
         loaded: true,
         notice: None,
-        acknowledged_operation: 0,
-        panels: crate::opencode_chat::panels::PanelSnapshot::default(),
+        ..Status::default()
     }
 }
 

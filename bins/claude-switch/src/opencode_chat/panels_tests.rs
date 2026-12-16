@@ -1200,7 +1200,7 @@ fn stalled_magic_context_never_blocks_prompt_sending_on_normal_workers() {
     // While the single Magic Context worker is stalled, send a prompt and verify it hits
     // FakeServer immediately on `normal_pool` without waiting for Magic Context's timeout!
     let send_started = Instant::now();
-    assert!(port.send(Command::Send { id: "msg_fast_1".into(), text: "must not wait on magic".into() }));
+    assert!(port.send(Command::Send { operation: 1, id: "msg_fast_1".into(), text: "must not wait on magic".into() }));
     let reached = server.wait_for_requests(Duration::from_millis(400), |reqs| {
         reqs.iter().any(|r| r.method == "POST" && r.path == "/api/session/ses_iso/prompt")
     });

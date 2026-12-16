@@ -67,6 +67,10 @@ pub(super) struct OutboxEntry {
     /// True after a `CancelInbox` attempt has already been issued in this connection/run, so a
     /// lost cancel reply does not trigger an automatic cancel loop when inbox still holds the item.
     pub cancel_attempted: bool,
+    /// True only for an explicit user-confirmed `SendCommitRevert` prompt sent while a revert was
+    /// staged; never auto-retried on `NotSent` and put back on refusal so no automatic path can
+    /// commit a staged revert.
+    pub commit_revert: bool,
 }
 
 impl OutboxEntry {
@@ -164,6 +168,7 @@ impl Outbox {
                 },
                 wish: u.cancelling.then_some(PendingWish::Cancel),
                 cancel_attempted: false,
+                commit_revert: false,
             });
         }
         Self { entries, ..Self::default() }
@@ -265,6 +270,7 @@ impl Outbox {
                 phase,
                 wish: u.cancelling.then_some(PendingWish::Cancel),
                 cancel_attempted: false,
+                commit_revert: false,
             });
         }
         (needs_check, actions)
@@ -320,7 +326,23 @@ impl Outbox {
         } else {
             OutPhase::WaitingForSession
         };
-        self.entries.push(OutboxEntry { id, text, phase, wish: None, cancel_attempted: false });
+        self.entries.push(OutboxEntry { id, text, phase, wish: None, cancel_attempted: false, commit_revert: false });
+    }
+
+    /// Records an explicit user-confirmed `SendCommitRevert` prompt already dispatched in flight.
+    pub(super) fn enqueue_commit_revert_in_flight(&mut self, id: String, text: String, ticket: u64, generation: u64) {
+        self.entries.push(OutboxEntry {
+            id,
+            text,
+            phase: OutPhase::InFlight { ticket, generation, retries: 0 },
+            wish: None,
+            cancel_attempted: false,
+            commit_revert: true,
+        });
+    }
+
+    pub(super) fn is_commit_revert(&self, id: &str) -> bool {
+        self.entries.iter().any(|e| e.id == id && e.commit_revert)
     }
 
     /// Transitions all `WaitingForSession` entries to `WaitingToSend` once the session exists.
@@ -500,9 +522,14 @@ impl Outbox {
                 let Some(prev_retries) = in_flight_retries else {
                     return actions;
                 };
-                if self.entries[pos].wants_cancel() {
+                if self.entries[pos].wants_cancel() || self.entries[pos].commit_revert {
                     let removed = self.entries.remove(pos);
+                    let notify = removed.commit_revert && !removed.wants_cancel();
                     actions.put_back.push((removed.id, removed.text));
+                    if notify {
+                        actions.notice =
+                            Some("Could not send the message to OpenCode — undo is still staged.".to_owned());
+                    }
                     return actions;
                 }
                 // `NotSent`: never left this computer, so retry up to `MAX_CONNECTED_RETRIES` while
@@ -537,9 +564,13 @@ impl Outbox {
                 if in_flight_retries.is_none() {
                     return actions;
                 }
-                if self.entries[pos].wants_cancel() {
+                if self.entries[pos].wants_cancel() || self.entries[pos].commit_revert {
                     let removed = self.entries.remove(pos);
+                    let notify = removed.commit_revert && !removed.wants_cancel();
                     actions.put_back.push((removed.id, removed.text));
+                    if notify {
+                        actions.notice = Some(format_refusal(*status, tag, message));
+                    }
                     return actions;
                 }
                 self.entries[pos].wish = None;
@@ -558,6 +589,9 @@ impl Outbox {
     ) -> OutboxActions {
         let mut actions = OutboxActions::default();
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("user");
+        if item_type == "compaction" {
+            return actions;
+        }
         if item_type != "user" {
             self.synthetic_inbox.insert(inbox_id.to_owned(), item.clone());
             return actions;
@@ -590,6 +624,7 @@ impl Outbox {
                 phase: OutPhase::Queued { external: true },
                 wish: None,
                 cancel_attempted: false,
+                commit_revert: false,
             });
         }
         actions
@@ -664,6 +699,9 @@ impl Outbox {
                 continue;
             }
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("user");
+            if item_type == "compaction" {
+                continue;
+            }
             if item_type != "user" {
                 if self.synthetic_inbox.len() < MAX_EXTERNAL_INBOX || self.synthetic_inbox.contains_key(id) {
                     self.synthetic_inbox.insert(id.to_owned(), item.clone());
@@ -709,6 +747,7 @@ impl Outbox {
                     phase: OutPhase::Queued { external: true },
                     wish: None,
                     cancel_attempted: false,
+                    commit_revert: false,
                 });
             }
         }

@@ -773,11 +773,12 @@ fn property_answer_before_and_after_event() {
 fn send_creates_session_first_with_agent_model_and_keeps_order_of_multiple_messages() {
     let mut h = Harness::new(attach_fresh());
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
-    // Sessionless Connected asks for Agents, Models, and directory-scoped MCP status.
-    assert_eq!(h.pending.len(), 3);
+    // Sessionless Connected asks for Agents, Models, Commands, and directory-scoped MCP status.
+    assert_eq!(h.pending.len(), 4);
     assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Agents { .. })));
     assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Models { .. })));
     assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Mcp { .. })));
+    assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Commands { .. })));
     h.reply_all_sync_empty("");
 
     // Select agent & model before session exists -> must go into CreateSession.

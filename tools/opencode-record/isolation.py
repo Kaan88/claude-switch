@@ -126,6 +126,12 @@ class IsolatedRoot:
         config_obj = {
             "update": "disable",
             "model": "stub/stub-alpha",
+            "commands": {
+                "ping-stub": {
+                    "description": "Stub custom slash command for live test",
+                    "template": "[SCENARIO:plain] Custom slash command ran with: $ARGUMENTS",
+                }
+            },
             "providers": {
                 "stub": {
                     "name": "Stub Local",
@@ -168,6 +174,35 @@ class IsolatedRoot:
             "line-one\nline-two-before\ncodemode-before\nline-four\n",
             encoding="utf-8",
         )
+        (workspace / "undo_target.txt").write_text(
+            "undo-before\n",
+            encoding="utf-8",
+        )
+
+        # Initialize a local git repo inside the isolated workspace so OpenCode's
+        # snapshot engine can track and restore files during revert/stage & redo.
+        git_env = {
+            **{key: val for key, val in os.environ.items() if not key.upper().startswith("GIT_")},
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        (home / ".gitconfig").write_text(
+            "[user]\n\tname = Stub\n\temail = stub@local\n[core]\n\tlongpaths = true\n",
+            encoding="utf-8",
+        )
+        for git_cmd in (
+            ["git", "init", "-q"],
+            ["git", "add", "sample.txt", "undo_target.txt"],
+            ["git", "commit", "-q", "-m", "seed workspace"],
+        ):
+            subprocess.run(
+                git_cmd,
+                cwd=str(workspace),
+                env=git_env,
+                check=True,
+            )
 
         return cls(
             root=root,
@@ -190,12 +225,16 @@ class IsolatedRoot:
             "line-one\nline-two-before\ncodemode-before\nline-four\n",
             encoding="utf-8",
         )
+        (self.workspace / "undo_target.txt").write_text(
+            "undo-before\n",
+            encoding="utf-8",
+        )
 
     def build_env(self, extra_flags: str | None = None) -> dict[str, str]:
         env: dict[str, str] = {}
         for k, v in os.environ.items():
             ku = k.upper()
-            if any(ku.startswith(prefix) for prefix in SENSITIVE_ENV_PREFIXES):
+            if ku.startswith("GIT_") or any(ku.startswith(prefix) for prefix in SENSITIVE_ENV_PREFIXES):
                 continue
             # Also drop proxy vars so loopback traffic cannot be proxied.
             if ku in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
@@ -217,6 +256,8 @@ class IsolatedRoot:
                 "OPENCODE_DISABLE_CLAUDE_CODE": "1",
                 "OPENCODE_DISABLE_FILEWATCHER": "1",
                 "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig"),
+                "GIT_CONFIG_NOSYSTEM": "1",
                 "HOME": str(self.home),
                 "USERPROFILE": str(self.home),
                 "APPDATA": str(self.appdata),
