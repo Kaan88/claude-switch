@@ -107,7 +107,15 @@ pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDe
 
 impl AppState {
     pub(super) fn update_retry_rows(&self) -> Vec<Entry> {
-        self.rows_to_save(Vec::new()).into_iter().filter(|row| row.offered == UPDATE_RETRY).collect()
+        // A resolving or failed terminal still owns the offer until its process starts.
+        let pending = self
+            .tabs
+            .list
+            .iter()
+            .filter(|tab| tab.opencode_lookup.is_some())
+            .filter_map(|tab| tab.pending_opencode.as_ref().map(|saved| saved.0.clone()))
+            .collect();
+        self.rows_to_save(pending).into_iter().filter(|row| row.offered == UPDATE_RETRY).collect()
     }
 
     /// The offer is on screen and waits for an answer.

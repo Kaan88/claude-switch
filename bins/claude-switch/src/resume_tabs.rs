@@ -2313,25 +2313,39 @@ impl AppState {
     /// Jobs belong to their tabs. Closing one drops its result, and neither focus
     /// nor strip order has to be reconstructed when a result arrives.
     fn drain_opencode_lookups(&mut self, now: Instant) -> bool {
-        let ready: Vec<_> = self
+        // Tab ids follow saved order even if the user rearranges the strip.
+        // Leave later results in their jobs until earlier lookups in that batch finish.
+        let mut lookups: Vec<_> = self
             .tabs
             .list
             .iter()
-            .filter_map(|t| {
-                let result = match t.opencode_lookup.as_ref()? {
+            .filter_map(|t| Some((t.id, t.opencode_batch?, t.opencode_lookup.as_ref()?)))
+            .collect();
+        lookups.sort_unstable_by_key(|&(id, ..)| id);
+        let mut blocked = HashSet::new();
+        let ready: Vec<_> = lookups
+            .into_iter()
+            .filter_map(|(id, batch, lookup)| {
+                if blocked.contains(&batch) {
+                    return None;
+                }
+                let result = match lookup {
                     TerminalLookup::Running(job) => {
                         // The last wake may arrive before running() turns false.
                         let running = job.running();
                         match job.take() {
                             Some(result) => result,
-                            None if running => return None,
+                            None if running => {
+                                blocked.insert(batch);
+                                return None;
+                            }
                             None => Err("session lookup stopped"),
                         }
                     }
                     TerminalLookup::Ready(result) => result.clone(),
                     TerminalLookup::Retry => return None,
                 };
-                Some((t.id, result))
+                Some((id, result))
             })
             .collect();
         if ready.is_empty() {
@@ -4088,6 +4102,78 @@ mod tests {
     }
 
     #[test]
+    fn earlier_split_terminal_wins_duplicate_in_both_lookup_orders() {
+        use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        for exact_first in [true, false] {
+            let dir = crate::testing::Scratch::created("oc-duplicate-order");
+            let folder = dir.to_path_buf();
+            let server = FakeServer::start("private", "2.5.1");
+            let reg = dir.join("service.json");
+            server.write_registration(&reg);
+            let row = json!({"id":"ses_latest","location":{"directory":folder},"time":{"updated":100}});
+            let gate = |path: &str, body| {
+                let (entered, wait) = mpsc::channel();
+                let (release, receiver) = mpsc::channel();
+                server.on_next(
+                    "GET",
+                    path,
+                    ResponseAction::Gate {
+                        entered,
+                        release: Arc::new(Mutex::new(receiver)),
+                        inner: Box::new(ResponseAction::Json { status: 200, body }),
+                    },
+                );
+                (wait, release)
+            };
+            // The list is gated, so the first metadata request must be the exact row's.
+            let (list, release_list) = gate("/api/session", json!({"data":[row]}));
+            let (exact, release_exact) = gate("/api/session/ses_latest", json!({"data":row}));
+            server.on_next(
+                "GET",
+                "/api/session/ses_latest",
+                ResponseAction::Json { status: 200, body: json!({"data":row}) },
+            );
+            let mut app = AppState::new(Source::Demo, None, Default::default());
+            app.apply_scan(crate::demo::scan(&app.config));
+            let claude = app.sessions[2].id.clone();
+            let panes = json!({"tree":{"axis":"right","ratio":0.5,"a":0,"b":1},"folders":[folder],"focus":0});
+            app.restore.pending = [
+                Entry { panes: Some(panes), ..Entry::opencode(folder.clone(), false) },
+                Entry { active: true, ..entry(&claude) },
+                Entry { opencode_companion: Some("ses_latest".into()), ..Entry::opencode(folder, false) },
+            ]
+            .into();
+            app.restore.test_opencode_registration = Some(reg);
+            app.restore_with_opencode(Instant::now(), false);
+            list.recv_timeout(TEST_TIMEOUT).unwrap();
+            exact.recv_timeout(TEST_TIMEOUT).unwrap();
+            let first = app.tabs.list[0].id;
+            let (early, late, index) =
+                if exact_first { (release_exact, release_list, 2) } else { (release_list, release_exact, 0) };
+            early.send(()).unwrap();
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while matches!(&app.tabs.list[index].opencode_lookup, Some(TerminalLookup::Running(job)) if job.running()) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            app.continue_paused_restore(Instant::now());
+            assert_eq!(app.tabs.shown().unwrap().resume_id.as_ref(), Some(&claude));
+            assert!(app.tabs.list[2].opencode_lookup.is_some());
+            assert_eq!(app.tabs.list[0].opencode_lookup.is_some(), exact_first);
+            late.send(()).unwrap();
+            wait_for_lookups(&mut app);
+            assert_eq!(app.tabs.list.len(), 2);
+            assert_eq!(app.tabs.list[0].id, first);
+            assert!(app.tabs.list[0].panes.is_split());
+            assert_eq!(app.tabs.list[0].opencode_companion.as_deref(), Some("ses_latest"));
+            assert_eq!(app.tabs.list[1].resume_id.as_ref(), Some(&claude));
+            assert!(!app.toasts.is_empty());
+        }
+    }
+
+    #[test]
     fn opencode_resolves_continue_before_launch_and_skips_duplicate_in_either_order() {
         use crate::opencode_chat::fake_server::{FakeServer, ResponseAction};
         let dir = crate::testing::Scratch::created("opencode-restore");
@@ -4355,6 +4441,63 @@ mod tests {
         assert_eq!(raw[0]["plannedSessionID"], "ses_planned_42");
         assert_eq!(raw[0]["unsent"][0]["cancelling"], true);
         assert_eq!(decode(&json_text), saved);
+    }
+
+    #[test]
+    fn never_preserves_update_retry_during_lookup_and_after_failure() {
+        use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let dir = crate::testing::Scratch::created("oc-update-retry");
+        let root = dir.to_path_buf();
+        let disk = Source::Real(claude_switch_core::Roots { home: root.clone(), appdata: root.clone() });
+        let file = path(&disk).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let server = FakeServer::start("private", "2.5.1");
+        let reg = dir.join("service.json");
+        server.write_registration(&reg);
+        let (entered, wait) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        server.on_next(
+            "GET",
+            "/api/session/ses_retry",
+            ResponseAction::Gate {
+                entered,
+                release: Arc::new(Mutex::new(gate)),
+                inner: Box::new(ResponseAction::Json { status: 404, body: json!({}) }),
+            },
+        );
+        let saved = Entry {
+            offered: offer::UPDATE_RETRY,
+            opencode_companion: Some("ses_retry".into()),
+            ..Entry::opencode(root, true)
+        };
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.source = disk.clone();
+        app.win_file.restore_tabs = RestoreTabs::Never;
+        app.scanned = true;
+        app.restore.test_opencode_registration = Some(reg);
+        app.restore.deferred.push_back(saved.clone());
+        app.restore_with_opencode(Instant::now(), false);
+        wait.recv_timeout(TEST_TIMEOUT).unwrap();
+        let expected = VecDeque::from([saved]);
+        let check = |app: &mut AppState| {
+            app.autosave_tabs().unwrap();
+            assert_eq!(decode(&std::fs::read_to_string(&file).unwrap()), expected);
+            app.save_tab_restore().unwrap();
+            let mut next = AppState::new(Source::Demo, None, Default::default());
+            next.source = disk.clone();
+            next.win_file.restore_tabs = RestoreTabs::Never;
+            next.load_tab_restore();
+            assert_eq!(next.restore.deferred, expected);
+        };
+        check(&mut app);
+        release.send(()).unwrap();
+        wait_for_lookups(&mut app);
+        assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Retry)));
+        check(&mut app);
+        app.close_tab_now(app.tabs.list[0].id);
+        assert!(app.update_retry_rows().is_empty());
     }
 
     #[test]
