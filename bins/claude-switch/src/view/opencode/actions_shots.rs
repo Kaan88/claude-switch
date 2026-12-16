@@ -374,7 +374,8 @@ fn opencode_chat_motion() {
         if let Some((id, item)) = item {
             pane.model.upsert_item(id, item);
         }
-        pane.draw(p, &DARK, area, now, enabled, false);
+        pane.draw(p, &DARK, area, now, enabled, true);
+        assert_eq!(pane.panel.toggle_chip_rect().is_none(), pane.ui.motion.sending());
         (pane.ui.offset(), pane.animating())
     });
 }

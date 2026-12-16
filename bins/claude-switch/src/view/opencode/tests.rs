@@ -1298,6 +1298,8 @@ fn running_pane_tick_clears_expired_working_deadline_and_draw_catches_up() {
     draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, t_later);
     let next_due = pane.next_deadline().expect("shown running pane re-schedules next second");
     assert!(next_due > t_later);
+    pane.focus(false);
+    assert!(pane.working_deadline.is_none());
 }
 
 #[test]
@@ -1964,4 +1966,37 @@ fn current_request_error_and_retained_answer_have_separate_lines() {
     assert!(lines[1].0.contains("Review unfinished work"));
     draw_frame(&mut pane, &dark_pal(), 900., 760., 1., now);
     assert_eq!(pane.layout.asks.y, y - super::NOTICE_LINE_H);
+}
+
+#[test]
+fn chat_motion_scroll_wakes_are_consumed_without_a_redraw() {
+    let mut pane = OpenCodePane::new(Box::new(FakePort::new()), PathBuf::from("/repo"), String::new());
+    pane.status = ready_status();
+    pane.set_blink(None);
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(880, 640);
+    let now = Instant::now();
+    let id = ItemId { offset: 1, block: 0 };
+    pane.model.upsert_item(id, assistant_item(&"Long answer.\n\n".repeat(25)));
+    for ms in [0, 10] {
+        if ms == 10 {
+            assert!(pane.ui.wheel(200., 200., 180.));
+        }
+        pane.draw(
+            &mut Painter::new(&mut bmp, &mut gfx, 1.),
+            &dark_pal(),
+            Rect::new(0., 0., 880., 640.),
+            now + Duration::from_millis(ms),
+            true,
+            true,
+        );
+    }
+    // The host stops painting on minimize but continues delivering timer ticks.
+    let fade = pane.next_deadline().expect("end of hold");
+    assert!(pane.tick(fade));
+    let end = pane.next_deadline().expect("end of fade");
+    assert!(end > fade);
+    assert!(pane.tick(end));
+    assert!(pane.next_deadline().is_none());
+    assert!(!pane.tick(end));
 }

@@ -934,7 +934,7 @@ fn claude_json_chat_motion() {
             tab(&mut app).pane.as_mut().unwrap().model.upsert_item(id, item);
         }
         app.layout_chat(area);
-        let (_, moving) = app.draw_chat_with(p, area, &mdshared_ui::theme::DARK, now, enabled, false);
+        let (_, moving) = app.draw_chat_with(p, area, &mdshared_ui::theme::DARK, now, enabled, true);
         (tab(&mut app).pane.as_ref().unwrap().ui.offset(), moving.is_some())
     });
 }

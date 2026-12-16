@@ -169,6 +169,7 @@ pub struct Ui {
     offer: Option<(ItemId, bool)>,
     /// Where the last frame drew that button.
     offer_rect: Option<Rect>,
+    offer_entering: bool,
     /// The pending call a card asks about: its line says it waits, not that it runs.
     awaiting: Option<ItemId>,
     /// The colours of added and removed lines, from the terminal's theme.
@@ -422,7 +423,7 @@ impl Ui {
 
     /// Where the last frame drew "Run in background", for the host to take its click.
     pub(super) fn offer_rect(&self) -> Option<Rect> {
-        self.offer_rect.filter(|_| self.offer.is_some_and(|(_, busy)| !busy))
+        self.offer_rect.filter(|_| !self.offer_entering && self.offer.is_some_and(|(_, busy)| !busy))
     }
 
     /// Chat's messages waiting in Claude Code's queue: each a quiet bubble after the last
@@ -732,13 +733,13 @@ impl Ui {
             );
         }
         if self.chat && motion {
-            for visibility in [&self.conversation_visibility, &self.markdown_visibility] {
-                if let Some(start) = visibility.fade_start() {
-                    if now >= start {
-                        self.busy_visible = true;
-                    } else {
-                        self.chat_scroll_wake = Some(self.chat_scroll_wake.map_or(start, |at| at.min(start)));
-                    }
+            for start in
+                [self.conversation_visibility.fade_start(), self.markdown_visibility.fade_start()].into_iter().flatten()
+            {
+                if now >= start {
+                    self.busy_visible = true;
+                } else {
+                    self.hold_scroll_until(start);
                 }
             }
         }
@@ -1165,6 +1166,20 @@ impl Ui {
     pub fn animating(&self) -> bool {
         (self.motion.moving() || self.busy_visible || !self.chat && self.scroll_deadline().is_some())
             && !self.overlay_open()
+    }
+
+    pub(super) fn hold_scroll_until(&mut self, start: Instant) {
+        self.chat_scroll_wake = Some(self.chat_scroll_wake.map_or(start, |at| at.min(start)));
+    }
+
+    /// A minimized window may not paint after this tick. Consume both the
+    /// start and the end of a scrollbar fade before timers are armed again.
+    pub(super) fn scroll_tick(&mut self, now: Instant) -> bool {
+        let wake = self.chat_scroll_wake.take_if(|at| *at <= now).is_some();
+        let conversation = self.conversation_visibility.expire(now);
+        let markdown = self.markdown_visibility.expire(now);
+        let find = self.take_find_wake(now);
+        wake || conversation || markdown || find
     }
 
     pub fn scroll_deadline(&self) -> Option<Instant> {

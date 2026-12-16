@@ -656,12 +656,8 @@ impl OpenCodePane {
             self.anim_deadline = None;
             changed = true;
         }
-        if self.ui.scroll_deadline().is_some_and(|due| now >= due)
-            || self.ui.find_deadline().is_some_and(|due| now >= due)
-            || self.panel.deadline().is_some_and(|due| now >= due)
-        {
-            changed = true;
-        }
+        changed |= self.ui.scroll_tick(now);
+        changed |= self.panel.scroll_tick(now);
         changed
     }
 
@@ -725,6 +721,7 @@ impl OpenCodePane {
         let changed = self.window_focused != focused;
         self.window_focused = focused;
         if !focused {
+            self.working_deadline = None;
             return self.lost_press() | self.revert.close() | changed;
         }
         changed
@@ -774,6 +771,7 @@ impl OpenCodePane {
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, now: Instant, motion: bool, focused: bool) {
         self.scale = p.scale;
         self.window_focused = focused;
+        let motion = motion && focused;
         self.anim.begin_frame(now);
         self.anim.set_system_reduced(!motion);
 
@@ -966,6 +964,7 @@ impl OpenCodePane {
             main_area,
             side_area,
             composer_box,
+            self.ui.motion.sending(),
             &self.status.panels,
             diff,
             bg_mouse,
@@ -1065,7 +1064,7 @@ impl OpenCodePane {
                 format!("Working… ({elapsed})")
             };
             self.ui.set_working(Some(Footer { label, stop: None }));
-            self.working_deadline = (!asking).then(|| since + Duration::from_secs(age + 1));
+            self.working_deadline = (!asking && self.window_focused).then(|| since + Duration::from_secs(age + 1));
         } else {
             self.ui.set_working(None);
             self.working_deadline = None;
@@ -1925,7 +1924,11 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        // 6. Ask cards.
+        // 6. Ask cards. Use the last painted position, even if the next
+        // frame is late and the card's own safety delay has elapsed.
+        if self.ui.motion.card_entering() && self.layout.asks.contains(x, y) {
+            return Some(PaneEvent::Redraw);
+        }
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
             self.conv_focused = false;
             self.ui.blur();

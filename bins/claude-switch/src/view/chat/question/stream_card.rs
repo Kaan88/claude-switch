@@ -1156,6 +1156,41 @@ mod tests {
     }
 
     #[test]
+    fn rising_background_card_withholds_stop_until_settled() {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::gfx::{Gfx, Painter, Rect};
+        let (mut app, tab, _fake) = background_app();
+        let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+        pane.model.loaded = true;
+        pane.ui.set_chat(true);
+        let agents = std::mem::take(&mut pane.chat.question.agents);
+        let now = Instant::now();
+        let area = Rect::new(0., 0., 900., 680.);
+        let mut bmp = Bitmap::new(900, 680);
+        let mut gfx = Gfx::new();
+        let mut stop = |app: &mut AppState, ms| {
+            app.hits.clear();
+            app.layout_chat(area);
+            app.draw_chat_with(
+                &mut Painter::new(&mut bmp, &mut gfx, 1.),
+                area,
+                &mdshared_ui::theme::DARK,
+                now + std::time::Duration::from_millis(ms),
+                true,
+                true,
+            );
+            app.hits.iter().any(|(_, hit)| {
+                matches!(hit, crate::view::Target::Chat(crate::view::chat::Control::Question(Hit::StopAgent(_))))
+            })
+        };
+        assert!(!stop(&mut app, 0));
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question.agents = agents;
+        assert!(!stop(&mut app, 10));
+        assert!(!stop(&mut app, 80));
+        assert!(stop(&mut app, 160));
+    }
+
+    #[test]
     fn each_background_shell_and_agent_has_its_own_stop_by_task_id() {
         let (mut app, tab, fake) = background_app();
         let offers: Vec<_> = card(&app, tab).agents.iter().map(|a| (a.name.clone(), a.task.clone())).collect();

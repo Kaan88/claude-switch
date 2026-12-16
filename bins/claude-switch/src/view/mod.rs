@@ -19,7 +19,7 @@ mod segment;
 mod shells;
 mod text;
 mod ui;
-pub(crate) use ui::Reading;
+pub(crate) use ui::{Reading, motion::draw_chat_frame};
 mod working;
 
 use std::path::{Path, PathBuf};
@@ -469,15 +469,14 @@ impl Pane {
 }
 
 impl AppState {
-    pub(crate) fn scroll_wake_due(&self, now: Instant) -> bool {
+    pub(crate) fn scroll_wake_due(&mut self, now: Instant) -> bool {
         if !self.session_visible(self.session_view.area.w) {
             return false;
         }
-        self.tabs.shown().and_then(|tab| tab.pane.as_ref()).is_some_and(|pane| {
-            [pane.ui.scroll_deadline(), pane.chat.details.visibility.deadline(), pane.ui.cut_deadline]
-                .into_iter()
-                .flatten()
-                .any(|d| d <= now)
+        self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()).is_some_and(|pane| {
+            let scroll = pane.ui.scroll_tick(now);
+            let side = pane.chat.details.visibility.expire(now);
+            scroll || side || pane.ui.cut_deadline.is_some_and(|d| d <= now)
         })
     }
     pub fn session_visible(&self, width: f32) -> bool {

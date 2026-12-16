@@ -76,7 +76,11 @@ impl Ui {
             let mut py = y + geo.ty;
             let layers = self.motion.row(p, row, frame, tx, py);
             let marked = self.find_card_marks(row);
+            let entering = self.motion.entering(&row.id);
             let mut frame_hit = |r, action| {
+                if entering {
+                    return false;
+                }
                 let Some(hit) = intersection(r, body) else { return false };
                 self.hits.push((hit, action));
                 hit.contains(mouse.0, mouse.1)
@@ -130,6 +134,7 @@ impl Ui {
                             p.frame(pill, 12.0, if over { pal.hover } else { pal.page }, edge);
                             p.text_center(Face::Ui, 12.0, pill, label, if busy { pal.muted } else { pal.text });
                             self.offer_rect = intersection(pill, body);
+                            self.offer_entering = entering;
                             reserve = w + 8.0;
                         }
                         if row.background && head.w >= 120.0 + reserve {

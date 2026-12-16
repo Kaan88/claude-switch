@@ -7,6 +7,41 @@ use mdshared_ui::gfx::{Painter, Rect};
 
 use super::{Id, ItemId, Model, Row, Style};
 
+const PULSE: Duration = Duration::from_millis(2400);
+
+/// The window calls this only for the shown tab. Keep damage, timer wakes
+/// and animation scheduling together for both native chats.
+pub(crate) fn draw_chat_frame(
+    cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>,
+    draw: impl FnOnce(bool) -> (Option<Instant>, Option<Rect>),
+) {
+    let visible = !cx.hidden() && cx.window().is_minimized() != Some(true);
+    let focused = cx.focused();
+    let (deadline, moving) = chat_frame(cx.anim(), focused, visible, draw);
+    if let Some(at) = deadline {
+        cx.wake_at(at);
+    }
+    if let Some(r) = moving {
+        cx.animating(r);
+    }
+}
+
+/// The host takes damage from Cx::animating but its next frame from
+/// Animator::end_frame. Keep one cycle alive only while this chat needs it.
+fn chat_frame(
+    anim: &mut anim::Animator,
+    focused: bool,
+    visible: bool,
+    draw: impl FnOnce(bool) -> (Option<Instant>, Option<Rect>),
+) -> (Option<Instant>, Option<Rect>) {
+    let enabled = focused && visible && anim.animates();
+    let frame = draw(enabled);
+    if enabled && frame.1.is_some() {
+        anim.cycle("chat-motion", PULSE);
+    }
+    frame
+}
+
 const FOLLOW: Duration = web::DURATION_NORMAL;
 const ENTER: Duration = web::DURATION_FAST;
 const FADE: f32 = 0.65;
@@ -148,7 +183,30 @@ impl ChatMotion {
         let Some(now) = self.now else { return 1.0 };
         self.moving = true;
         let age = now.saturating_duration_since(*self.pulse.get_or_insert(now));
-        0.89 + 0.11 * (age.as_secs_f32() * std::f32::consts::TAU / 2.4).cos()
+        0.89 + 0.11 * (age.as_secs_f32() * std::f32::consts::TAU / PULSE.as_secs_f32()).cos()
+    }
+
+    pub(super) fn gliding(&self) -> bool {
+        self.glide.is_some()
+    }
+
+    pub(super) fn cancel_follow(&mut self) {
+        self.glide = None;
+        self.bottom = None;
+    }
+
+    pub(super) fn entering(&self, id: &Id) -> bool {
+        self.arrivals.iter().any(|a| &a.id == id && a.chunk.is_none())
+    }
+
+    pub(in crate::view) fn sending(&self) -> bool {
+        self.moving
+            && (self.arrivals.iter().any(|a| a.sent)
+                || self.now.zip(self.send).is_some_and(|(now, start)| Entrance::at(now, start, true).moving()))
+    }
+
+    pub(in crate::view) fn card_entering(&self) -> bool {
+        self.now.zip(self.appeared).is_some_and(|(now, start)| Entrance::at(now, start, false).moving())
     }
 
     pub(super) fn follow(&mut self, bottom: f32, following: bool, resized: bool) -> f32 {

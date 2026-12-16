@@ -21,26 +21,37 @@ pub(in crate::view) fn check_frames(
     let dir = std::env::var_os("CHAT_MOTION_SHOTS").map(std::path::PathBuf::from);
     let mut gfx = Gfx::new();
     let start = Instant::now();
-    let mut frame = |ms, update: Option<(u64, ItemKind)>, enabled, shot: Option<(&str, u64)>| {
+    let mut host = anim::Animator::new();
+    host.set_frame_interval(Duration::from_millis(20));
+    let mut frame = |ms, update: Option<(u64, ItemKind)>, enabled: bool, shot: Option<(&str, u64)>| {
         let mut bmp = Bitmap::new(880, 640);
-        let state = draw(
-            update.map(|(offset, kind)| (ItemId { offset, block: 0 }, Item { timestamp: None, kind })),
-            match ms {
-                480 => Some(PROMPT),
-                500 => Some(""),
-                _ => None,
-            },
-            start + Duration::from_millis(ms),
-            enabled,
-            &mut Painter::new(&mut bmp, &mut gfx, 1.0),
-            Rect::new(0., 0., 880., 640.),
-        );
+        let now = start + Duration::from_millis(ms);
+        let area = Rect::new(0., 0., 880., 640.);
+        host.set_system_reduced(!enabled);
+        host.begin_frame(now);
+        let mut offset = 0.;
+        chat_frame(&mut host, true, true, |motion| {
+            let (y, moving) = draw(
+                update.map(|(offset, kind)| (ItemId { offset, block: 0 }, Item { timestamp: None, kind })),
+                match ms {
+                    480 => Some(PROMPT),
+                    500 => Some(""),
+                    _ => None,
+                },
+                now,
+                motion,
+                &mut Painter::new(&mut bmp, &mut gfx, 1.0),
+                area,
+            );
+            offset = y;
+            (None, moving.then_some(area))
+        });
         if let Some((kind, t)) = shot
             && let Some(dir) = &dir
         {
             bmp.write_png(&dir.join(format!("{name}-{kind}-{t:03}.png"))).unwrap();
         }
-        state
+        (offset, host.end_frame())
     };
     let history = "## Local builds
 
@@ -62,7 +73,7 @@ A local worker can reuse the compiler and dependencies across builds. Keeping it
     let answer =
         |extra: &str| Some((100, ItemKind::Assistant { markdown: format!("{history}{extra}"), thought: false }));
     let (mut old, moving) = frame(0, answer(""), true, None);
-    assert!(!moving && old > 0.0, "history opens at rest: {old} {moving}");
+    assert!(moving.is_none() && old > 0.0, "history opens at rest: {old} {moving:?}");
     for (ms, kind, item) in [
         (100, "stream", answer("\n- Stop the worker when the queue is empty.")),
         (
@@ -82,24 +93,25 @@ A local worker can reuse the compiler and dependencies across builds. Keeping it
         ),
     ] {
         frame(ms - 20, None, true, Some((kind, 0)));
-        let (first, moving) = frame(ms, item, true, Some((kind, 20)));
+        // Only the arrival is external. Without the host's next deadline
+        // there is no redraw, exactly as for a final answer on an idle tab.
+        let (first, mut next) = frame(ms, item, true, Some((kind, 20)));
         assert_eq!(old, first);
-        assert!(moving);
-        let mut mid = old;
-        for t in (20..=180).step_by(20) {
-            if t == 100 || dir.is_some() {
-                let (offset, moving) = frame(ms + t, None, true, Some((kind, t + 20)));
-                assert!(moving && offset > mid);
-                mid = offset;
-            }
+        let mut last = ms;
+        while let Some(at) = next {
+            let due = at.duration_since(start).as_millis() as u64;
+            assert!(due > last && due <= ms + 200, "{name} {kind} deadline {due}");
+            let (offset, deadline) = frame(due, None, true, Some((kind, due - ms + 20)));
+            assert!(offset > old);
+            next = deadline;
+            last = due;
+            old = offset;
         }
-        let (end, moving) = frame(ms + 200, None, true, Some((kind, 220)));
-        assert!(!moving && end > mid, "{name} {kind} settled: {mid} {end} {moving}");
-        old = end;
+        assert_eq!(last, ms + 200, "{name} {kind} stalled");
     }
     let (end, moving) = frame(900, answer("\n\nAn instant update."), false, None);
-    assert!(!moving && end > old);
-    assert_eq!(frame(2500, None, true, None), (end, false));
+    assert!(moving.is_none() && end > old);
+    assert_eq!(frame(2500, None, true, None), (end, None));
 }
 
 #[test]
@@ -212,4 +224,106 @@ fn working_only_requests_frames_when_visible_with_motion() {
     assert!((motion.working() - 0.78).abs() < 0.001);
     motion.begin(now + Duration::from_secs(2), true, &model, 0, None);
     assert!(!motion.moving());
+}
+
+#[test]
+fn chat_motion_host_stops_the_pulse_when_inactive_or_hidden() {
+    let start = Instant::now();
+    let model = Model::in_memory();
+    let mut host = anim::Animator::new();
+    let mut motion = ChatMotion::default();
+    for (i, (focused, visible, shown, active)) in [
+        (true, true, true, true),
+        (false, true, true, false),
+        (true, true, true, true),
+        (true, false, true, false),
+        (true, true, true, true),
+        (true, true, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = start + Duration::from_millis(i as u64 * 20);
+        host.begin_frame(now);
+        if shown {
+            chat_frame(&mut host, focused, visible, |enabled| {
+                motion.begin(now, enabled, &model, 0, None);
+                motion.working();
+                (None, motion.moving().then_some(Rect::new(0., 0., 900., 600.)))
+            });
+        }
+        assert_eq!(host.end_frame().is_some(), active);
+    }
+}
+
+#[test]
+fn manual_scrolling_cancels_the_glide_even_at_the_bottom() {
+    use super::super::{Scrollbar, Surface, Ui};
+    use mdshared_ui::keys::Mods;
+    for drag in [false, true] {
+        let mut model = Model::in_memory();
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        ui.area = Rect::new(0., 0., 330., 400.);
+        ui.scrollbar = Scrollbar::new(Rect::new(290., 100., 13., 200.), 800.);
+        ui.max = 800.;
+        let now = Instant::now();
+        ui.motion.begin(now, true, &model, 0, None);
+        ui.motion.follow(600., true, false);
+        ui.offset = ui.motion.follow(800., true, false);
+        assert!(ui.motion.gliding());
+        if drag {
+            ui.press(295., 240., 1, Mods::default(), &mut model);
+            assert!(ui.scroll_dragging() && !ui.motion.gliding() && !ui.follow.active());
+            ui.release(295., 340., Mods::default(), &mut model);
+        } else {
+            ui.wheel(100., 100., -500.);
+        }
+        assert!(ui.follow.active() && !ui.motion.gliding());
+        assert_eq!(ui.offset, 800.);
+        ui.motion.begin(now + Duration::from_millis(10), true, &model, 0, None);
+        assert_eq!(ui.motion.follow(800., true, false), 800.);
+        assert!(!ui.motion.moving());
+        ui.motion.follow(900., true, false);
+        ui.max = 900.;
+        ui.scroll_to(Surface::Conversation, 100.);
+        assert!(!ui.follow.active() && !ui.motion.gliding());
+    }
+}
+
+#[test]
+fn rising_transcript_footer_has_no_early_click_target() {
+    use super::super::{Action, Ui};
+    use claude_switch_core::transcript::{Item, ItemKind};
+    use mdshared_text::Bitmap;
+    use mdshared_ui::{gfx::Gfx, theme::DARK};
+    let mut ui = Ui::default();
+    ui.set_chat(true);
+    let mut model = Model::in_memory();
+    let start = Instant::now();
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(680, 300);
+    for ms in [0, 10, 90, 160] {
+        if ms == 10 {
+            model.upsert_item(
+                ItemId { offset: 10, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Assistant { markdown: "Here is the answer.".into(), thought: false },
+                },
+            );
+        }
+        let now = start + Duration::from_millis(ms);
+        ui.motion.begin(now, true, &model, 0, None);
+        ui.draw(
+            &mut Painter::new(&mut bmp, &mut gfx, 1.),
+            &DARK,
+            Rect::new(0., 0., 680., 300.),
+            &mut model,
+            (-1., -1.),
+            now,
+            true,
+        );
+        assert_eq!(ui.hits.iter().any(|(_, action)| matches!(action, Action::CopyMessage(_))), ms == 160);
+    }
 }
