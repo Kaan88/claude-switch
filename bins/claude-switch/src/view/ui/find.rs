@@ -99,6 +99,10 @@ impl Ui {
     }
 
     /// When a search that waits for its time may run.
+    pub(super) fn take_find_wake(&mut self, now: Instant) -> bool {
+        self.find.as_mut().and_then(|c| c.due.take_if(|at| *at <= now)).is_some()
+    }
+
     pub(crate) fn find_deadline(&self) -> Option<Instant> {
         self.find.as_ref().filter(|_| !self.find_off())?.due
     }

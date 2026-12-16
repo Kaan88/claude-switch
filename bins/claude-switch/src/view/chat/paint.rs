@@ -225,13 +225,7 @@ impl AppState {
         if keyed && blink.is_some() && motion {
             cx.animating(area);
         }
-        let (deadline, moving) = self.draw_chat_with(p, area, pal, now, motion, focused);
-        if let Some(deadline) = deadline {
-            cx.wake_at(deadline);
-        }
-        if let Some(r) = moving {
-            cx.animating(r);
-        }
+        crate::view::draw_chat_frame(cx, |enabled| self.draw_chat_with(p, area, pal, now, enabled, focused));
     }
 
     /// [`draw_chat`](Self::draw_chat) without a window, at `now`, in a window that has the
@@ -245,6 +239,7 @@ impl AppState {
         motion: bool,
         window_focused: bool,
     ) -> (Option<std::time::Instant>, Option<Rect>) {
+        let motion = motion && window_focused;
         let mut frame = (None, None);
         let Some(tab_id) = self.tabs.active else { return frame };
         let details_active = self.nothing_over() && !self.picture_overlay() && !self.usage.popup.open;
@@ -304,6 +299,7 @@ impl AppState {
         let asking = chat.question.visible() && !chat.question.only_denials();
         let waiting = pane.ui.working().is_some_and(|w| super::question::waits_for_user(&w.label));
         pane.ui.hide_working(asking && waiting);
+        pane.ui.working_covered = !details_active || suggestions.is_some() || popup.is_some();
         // Stop is the composer's: beside Send while a turn runs, dimmed while its checks fail.
         let info = &pane.model.chat;
         let running = chat.last_gate == Some(super::Gate::Running) || pane.ui.working().is_some() && !waiting;
@@ -321,7 +317,14 @@ impl AppState {
             None
         };
         pane.ui.set_offer(chat.question.background_inline());
-        pane.ui.set_queued(chat.queued_shown());
+        let queued = chat.queued_shown();
+        let card = if chat.question.visible() {
+            Some(mdshared_ui::anim::Id::new(("question", chat.question.card_gen)))
+        } else {
+            chat.terminal_card.shown().then(|| mdshared_ui::anim::Id::new("terminal"))
+        };
+        pane.ui.motion.begin(now, motion, &pane.model, queued.messages.len() + queued.pending.len(), card);
+        pane.ui.set_queued(queued);
         chat.queued_painted = chat.stream_queued.iter().map(|q| q.uuid.clone()).collect();
         // An empty conversation: the greeting of a new session (drawn below), or a quiet line
         // while there is nothing to read yet.
@@ -411,10 +414,16 @@ impl AppState {
             chat.details.draw_tabs(p, pal, &mut panel, self.pressed, &mut self.hits);
             detail_hits = chat.details.draw(p, pal, panel);
             if let Some(deadline) = chat.details.visibility.deadline() {
-                frame.0 = Some(frame.0.map_or(deadline, |d| d.min(deadline)));
-                if motion {
-                    frame.1 = Some(if frame.1.is_some() { area } else { l.side });
-                }
+                let wake = if let Some(start) = chat.details.visibility.fade_start().filter(|&at| motion && at > now) {
+                    pane.ui.hold_scroll_until(start);
+                    start
+                } else {
+                    if motion {
+                        frame.1 = Some(if frame.1.is_some() { area } else { l.side });
+                    }
+                    deadline
+                };
+                frame.0 = Some(frame.0.map_or(wake, |d| d.min(wake)));
             }
             p.restore(clip);
         } else {
@@ -476,8 +485,21 @@ impl AppState {
         }
         chat.question.colours = Some(diff);
         super::screen_context::draw(&chat.screen_context, p, pal);
-        super::question::Draw { pal, scheme, hover, focused, now }.card(p, chat, &pane.model, &mut self.hits);
-        super::terminal_card::draw(chat, p, pal, scheme, hover, &mut self.hits);
+        let entrance = pane.ui.motion.card();
+        let bounds = if chat.terminal_card.shown() { chat.terminal_card.rect } else { chat.question.rect };
+        if entrance.moving() {
+            frame.1 = Some(area);
+        }
+        let before_card = self.hits.len();
+        entrance.draw(p, bounds, |p| {
+            super::question::Draw { pal, scheme, hover, focused, now }.card(p, chat, &pane.model, &mut self.hits);
+            super::terminal_card::draw(chat, p, pal, scheme, hover, &mut self.hits);
+        });
+        // Keep the card's own paint/arming logic intact, but don't expose
+        // settled pointer targets until the pixels have reached them.
+        if entrance.moving() {
+            self.hits.truncate(before_card);
+        }
         if std::mem::take(&mut chat.question.relayout) {
             // The card was measured at another scale: the next frame lays it out at this one.
             frame.1 = Some(area);

@@ -6,6 +6,7 @@ mod find;
 mod input;
 mod jump_lines;
 mod markdown;
+pub(super) mod motion;
 mod paint;
 mod rows;
 mod select;
@@ -82,6 +83,7 @@ enum Action {
 
 #[derive(Default)]
 pub struct Ui {
+    pub(super) motion: motion::ChatMotion,
     /// The changed files the Details pages last listed, for the Files tab's count.
     file_count: Option<usize>,
     /// Extra height of the Session tab strip when running badges wrap.
@@ -119,6 +121,7 @@ pub struct Ui {
     markdown_visibility: Visibility,
     chat_reading: Reading,
     selection: Option<select::Selection>,
+    selection_paint: select::PaintCache,
     /// Find in the conversation (Chat), while its bar is open.
     find: Option<find::ConvFind>,
     /// Which parts of the messages Switch sent from the message box were long pastes
@@ -143,6 +146,7 @@ pub struct Ui {
     focused: bool,
     agent_origin: Option<Page>,
     busy_visible: bool,
+    chat_scroll_wake: Option<Instant>,
     mouse: (f32, f32),
     working: Option<Footer>,
     /// The code block or paste copied last, so its button can say so without copying big text.
@@ -161,11 +165,15 @@ pub struct Ui {
     seen: Option<ItemId>,
     /// Chat shows a card that says what Claude waits for: the working line does not repeat it.
     working_hidden: bool,
+    /// A popup painted later can cover the line without changing its layout.
+    pub(super) working_covered: bool,
+    pub(super) working_visible: bool,
     /// The running shell call the CLI offers to move to the background, and whether that key is
     /// on its way: its line in the conversation carries the button.
     offer: Option<(ItemId, bool)>,
     /// Where the last frame drew that button.
     offer_rect: Option<Rect>,
+    offer_entering: bool,
     /// The pending call a card asks about: its line says it waits, not that it runs.
     awaiting: Option<ItemId>,
     /// The colours of added and removed lines, from the terminal's theme.
@@ -271,6 +279,7 @@ impl Ui {
     pub fn set_chat(&mut self, chat: bool) {
         if self.chat != chat {
             self.chat = chat;
+            self.motion = Default::default();
             self.cache = None;
             self.scroll_drag = None;
         }
@@ -418,7 +427,7 @@ impl Ui {
 
     /// Where the last frame drew "Run in background", for the host to take its click.
     pub(super) fn offer_rect(&self) -> Option<Rect> {
-        self.offer_rect.filter(|_| self.offer.is_some_and(|(_, busy)| !busy))
+        self.offer_rect.filter(|_| !self.offer_entering && self.offer.is_some_and(|(_, busy)| !busy))
     }
 
     /// Chat's messages waiting in Claude Code's queue: each a quiet bubble after the last
@@ -519,10 +528,13 @@ impl Ui {
         now: Instant,
         motion: bool,
     ) {
+        self.jump.visible = false;
+        self.working_visible = false;
         self.cut_hits.clear();
         self.cut_deadline = None;
         self.mouse = mouse;
         self.busy_visible = false;
+        self.chat_scroll_wake = None;
         if self.generation.replace(m.generation).is_some_and(|g| g != m.generation) {
             self.pointer_lost();
             self.copied = None;
@@ -726,6 +738,17 @@ impl Ui {
                 width,
             );
         }
+        if self.chat && motion {
+            for start in
+                [self.conversation_visibility.fade_start(), self.markdown_visibility.fade_start()].into_iter().flatten()
+            {
+                if now >= start {
+                    self.busy_visible = true;
+                } else {
+                    self.hold_scroll_until(start);
+                }
+            }
+        }
         if let Some(overlay) = &mut self.overlay {
             overlay.refresh(m);
         }
@@ -738,6 +761,7 @@ impl Ui {
             .as_ref()
             .map_or(0, |records| records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revision());
         let key = (m.revision, pastes_rev, self.body.w, scale, *pal);
+        let resized = self.cache.is_some_and(|(_, _, w, s, _)| w != self.body.w || s != scale);
         if self.cache.as_ref() != Some(&key) {
             let anchor =
                 self.rows.iter().find(|r| r.bottom() > self.offset).map(|r| (r.id.clone(), self.offset - r.top));
@@ -778,6 +802,9 @@ impl Ui {
                 Page::Details(_) => unreachable!("shared Details draws outside transcript rows"),
             }
             self.rows = r.list;
+            if self.chat {
+                self.motion.layout(m, &self.rows);
+            }
             self.rows_gen += 1;
             self.cache = Some(key);
             if let Some((id, delta)) = anchor
@@ -795,11 +822,9 @@ impl Ui {
             self.offset = (row.top - 12.0).max(0.0);
             *pending = false;
         }
-        self.offset = if self.page == Page::Conversation && self.follow.active() {
-            self.max
-        } else {
-            self.offset.clamp(0.0, self.max)
-        };
+        let following = self.page == Page::Conversation && self.follow.active();
+        let end = if self.chat { self.motion.follow(self.max, following, resized) } else { self.max };
+        self.offset = if following { end } else { self.offset.clamp(0.0, self.max) };
     }
 
     /// Where the conversation's rows end, with a little air under the last.
@@ -831,7 +856,18 @@ impl Ui {
             self.progress_rect = intersection(r, body);
             room -= w + 12.0;
         }
-        super::working::draw_chat_line(p, pal, body.x, cy, &work.label, room);
+        self.working_visible = !self.working_covered
+            && !self.overlay_open()
+            && room > 0.0
+            && body.h > 0.0
+            && cy >= body.y
+            && cy <= body.bottom();
+        let pulse = self.working_visible && !super::chat::question::waits_for_user(&work.label);
+        let alpha = if pulse { self.motion.working() } else { 1.0 };
+        let bounds = Rect::new(body.x, cy - 13.0, room, 26.0);
+        mdshared_ui::anim::pop(p, bounds, alpha, (0.0, 0.0), |p| {
+            super::working::draw_chat_line(p, pal, body.x, cy, &work.label, room);
+        });
         p.restore(clip);
     }
 
@@ -875,8 +911,18 @@ impl Ui {
             };
             let w = (p.measure(Face::Ui, 13.5, &line) + 32.0).max(80.0).min(max_w);
             let r = Rect::new(body.right() - w, y, w, QUEUED_BUBBLE);
-            p.frame(r, (QUEUED_BUBBLE / 2.0).min(16.0), pal.page, edge);
-            p.text(Face::Ui, 13.5, r.x + 16.0, r.cy(), &line, pal.muted, (r.w - 32.0).max(0.0));
+            let entrance = if i + 1 == self.queued.messages.len() + self.queued.pending.len()
+                && r.y < body.bottom()
+                && r.bottom() > body.y
+            {
+                self.motion.outgoing()
+            } else {
+                Default::default()
+            };
+            entrance.draw(p, r, |p| {
+                p.frame(r, (QUEUED_BUBBLE / 2.0).min(16.0), pal.page, edge);
+                p.text(Face::Ui, 13.5, r.x + 16.0, r.cy(), &line, pal.muted, (r.w - 32.0).max(0.0));
+            });
             let note = match each {
                 Some(e) if pending_id.is_some() && e.asked => "Waiting to return to the message box",
                 Some(e) if e.asked => "Waiting for Claude Code…",
@@ -1122,15 +1168,44 @@ impl Ui {
     pub fn overlay_open(&self) -> bool {
         self.overlay.is_some()
     }
+    pub(super) fn hide_conversation(&mut self) {
+        self.jump.visible = false;
+        self.working_visible = false;
+        self.busy_visible = false;
+        self.chat_scroll_wake = None;
+        self.conversation_visibility = Visibility::default();
+        self.markdown_visibility = Visibility::default();
+    }
+
     pub fn animating(&self) -> bool {
-        (self.busy_visible || self.scroll_deadline().is_some()) && !self.overlay_open()
+        (self.motion.moving() || self.busy_visible || !self.chat && self.scroll_deadline().is_some())
+            && !self.overlay_open()
+    }
+
+    pub(super) fn hold_scroll_until(&mut self, start: Instant) {
+        self.chat_scroll_wake = Some(self.chat_scroll_wake.map_or(start, |at| at.min(start)));
+    }
+
+    /// A minimized window may not paint after this tick. Consume both the
+    /// start and the end of a scrollbar fade before timers are armed again.
+    pub(super) fn scroll_tick(&mut self, now: Instant) -> bool {
+        let wake = self.chat_scroll_wake.take_if(|at| *at <= now).is_some();
+        let conversation = self.conversation_visibility.expire(now);
+        let markdown = self.markdown_visibility.expire(now);
+        let find = self.take_find_wake(now);
+        wake || conversation || markdown || find
     }
 
     pub fn scroll_deadline(&self) -> Option<Instant> {
-        [self.conversation_visibility.deadline(), self.markdown_visibility.deadline(), self.find_deadline()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.chat_scroll_wake,
+            self.conversation_visibility.deadline(),
+            self.markdown_visibility.deadline(),
+            self.find_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 

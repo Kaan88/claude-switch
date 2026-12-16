@@ -43,6 +43,7 @@ pub struct DrawCtx {
     pub now: Instant,
     pub mouse: (f32, f32),
     pub focused: bool,
+    pub usage_open: bool,
     pub motion: bool,
     pub blink: Option<Duration>,
     pub diff: look::Diff,
@@ -876,25 +877,24 @@ impl AppState {
 
     pub fn draw_opencode_chat(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, area: Rect, pal: &Palette) {
         self.opencode_chat_area = area;
-        let ctx = DrawCtx {
-            now: cx.now(),
-            mouse: self.background_pointer(),
-            focused: self.window_focused && self.nothing_over(),
-            motion: cx.anim().animates(),
-            blink: self.blink,
-            diff: look::Diff::from_ansi(&self.term_colours.0.ansi),
-            scheme: self.term_colours.0,
-            reading: Reading::from_key(&self.win_file.chat_reading),
-            high_contrast: self.high_contrast,
-        };
-        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()) else { return };
-        let animating = pane.draw(p, pal, area, ctx);
-        if animating && ctx.motion {
-            cx.animating(area);
-        }
-        if let Some(at) = pane.deadline() {
-            cx.wake_at(at);
-        }
+        let now = cx.now();
+        crate::view::draw_chat_frame(cx, |motion| {
+            let ctx = DrawCtx {
+                now,
+                mouse: self.background_pointer(),
+                focused: self.window_focused && self.nothing_over(),
+                usage_open: self.usage.popup.open,
+                motion,
+                blink: self.blink,
+                diff: look::Diff::from_ansi(&self.term_colours.0.ansi),
+                scheme: self.term_colours.0,
+                reading: Reading::from_key(&self.win_file.chat_reading),
+                high_contrast: self.high_contrast,
+            };
+            let Some(pane) = self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()) else { return (None, None) };
+            let moving = pane.draw(p, pal, area, ctx);
+            (pane.deadline(), (motion && moving).then_some(area))
+        });
     }
 
     pub fn opencode_chat_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {

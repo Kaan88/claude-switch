@@ -54,8 +54,7 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
-Paths are relative to `bins/claude-switch/src/`. The chat-motion line numbers refer to
-`feature/opencode-chat-motion`, which may land later.
+Paths are relative to `bins/claude-switch/src/`.
 
 - **High** — `view/chat/question/stream_card.rs:276–297`, `view/chat/question.rs:1078–1089`.
   A JSON question first drawn from the request remaps selections when the transcript arrives,
@@ -90,12 +89,12 @@ Paths are relative to `bins/claude-switch/src/`. The chat-motion line numbers re
   shell's keyboard hold stays on, and typing and Enter are swallowed until a left-click. Needs
   that takeover followed at once by the context menu. Predates the card focus fix.
   (found 2026-12-16 in the card focus re-check)
-- **Medium** — `view/ui.rs:818–820`, `app/events.rs:105–114`, `opencode_chat_tab.rs:1050–1058`.
+- **Medium** — `view/ui.rs:819–821`, `app/events.rs:105–114`, `opencode_chat_tab.rs:1053–1055`.
   If a hidden OpenCode tab changes title while the displayed chat glides, a tab-strip-only repaint
   advances the scroll offset and rebuilds hit targets without redrawing the transcript. A click
   in the brief interval before the next full repaint can hit another row.
   (found 2026-12-16 in the chat-motion review)
-- **Medium** — `view/ui/motion.rs:223–229`, `view/preview.rs:1463–1474, 1487–1495`. With the
+- **Medium** — `view/ui/motion.rs:281–286`, `view/preview.rs:1463–1474, 1487–1495`. With the
   reader scrolled far up, each appended chunk still requests selection geometry. For very large,
   fast answers this can trigger extra exact Markdown layout and evict visible entries from the
   renderer cache.
@@ -105,6 +104,10 @@ Paths are relative to `bins/claude-switch/src/`. The chat-motion line numbers re
   speed no longer fails it. It still catches full-history painting and lost text reuse, but not
   a cheap extra scan of every item, nor a slowdown that hits both sizes equally.
   (found 2026-12-16 in the CI timing tests review)
+- **Medium** — `view/ui/select.rs:197–216`, `view/opencode/mod.rs:1978–1991`. A right-click near
+  the edge of a sent message during its 130 ms entrance uses the settled geometry, so its menu can
+  act on the neighbouring message. Needs a right-click within the six-pixel rise in that window.
+  (found 2026-12-16 in the chat-motion re-check)
 
 ## Owner's live checks (released in 0.1.17, not yet seen)
 

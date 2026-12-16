@@ -111,6 +111,76 @@ impl View {
 }
 
 #[test]
+fn chat_motion_pulse_reuses_jump_layout_and_selection_endpoints() {
+    let mut m = Model::in_memory();
+    for i in 0..320 {
+        prompt(&mut m, i, &format!("Question {i}"), false);
+    }
+    let mut v = View::new(200.);
+    v.ui.set_working(Some(crate::view::working::Footer { label: "Working…".into(), stop: None }));
+    let start = Instant::now();
+    let mut bmp = Bitmap::new(700, 200);
+    for i in 0..9 {
+        // Click in the last prompt, leave the empty selection for several
+        // pulses, then extend it backwards across two prompts with Shift.
+        if i == 1 || i == 5 {
+            let extend = i == 5;
+            let row = &v.ui.rows[v.ui.rows.len() - if extend { 2 } else { 1 }];
+            let x = v.ui.body.x + row.geo.tx + 28.;
+            let y = v.ui.body.y + row.top + row.geo.ty + 7. - v.ui.offset;
+            let mods = Mods { shift: extend, ..Mods::default() };
+            v.ui.press(x, y, 1, mods, &mut m);
+            v.ui.release(x, y, mods, &mut m);
+            assert!(v.ui.selection.is_some());
+            assert_eq!(v.ui.has_selection(), extend);
+            if extend {
+                let copied = v.ui.selected_text().unwrap();
+                assert!(copied.contains("318\n\nQ"), "{copied:?}");
+            }
+        }
+        let now = start + std::time::Duration::from_millis(i * 20);
+        v.ui.motion.begin(now, true, &m, 0, None);
+        v.ui.draw(
+            &mut Painter::new(&mut bmp, &mut v.gfx, 1.),
+            &mdshared_ui::theme::DARK,
+            v.area,
+            &mut m,
+            (-1., -1.),
+            now,
+            true,
+        );
+        assert!(v.ui.motion.moving() && v.ui.animating());
+        let changes = usize::from(i >= 1) + usize::from(i >= 5);
+        assert_eq!(v.ui.selection_paint.resolutions, changes, "pulse {i}");
+        assert_eq!(v.ui.jump.builds, 1);
+        assert_eq!(v.ui.jump.marks.len(), 320);
+        assert!(v.ui.jump.ink.len() <= 200);
+    }
+    let (x, y) = v.ui.jump_mark_points()[60];
+    assert_eq!(v.ui.jump_tip_at(x, y).unwrap().0, "Question 60");
+    assert!(matches!(v.ui.jump_action(x, y), Some(Action::JumpTo(ItemId { offset: 60, block: 0 }))));
+    v.ui.scroll_to(Surface::Conversation, 0.);
+    let now = start + std::time::Duration::from_secs(2);
+    v.ui.motion.begin(now, true, &m, 0, None);
+    v.ui.draw(
+        &mut Painter::new(&mut bmp, &mut v.gfx, 1.),
+        &mdshared_ui::theme::DARK,
+        v.area,
+        &mut m,
+        (-1., -1.),
+        now,
+        true,
+    );
+    assert!(!v.ui.motion.moving(), "Working scrolled out of sight");
+    assert_eq!(v.ui.jump.builds, 2, "jump button changed strip height");
+    prompt(&mut m, 321, "Another question", false);
+    v.draw(&mut m, (-1., -1.));
+    assert_eq!(v.ui.selection_paint.resolutions, 3, "new layout resolves the selection again");
+    assert_eq!(v.ui.jump.builds, 3, "a prompt arrived");
+    assert_eq!(v.ui.jump.marks.len(), 321);
+}
+
+#[test]
 fn one_mark_per_message_sent_at_the_right_edge_and_a_click_scrolls_to_it() {
     let mut m = conversation(6);
     let mut v = View::new(420.0);
@@ -121,8 +191,7 @@ fn one_mark_per_message_sent_at_the_right_edge_and_a_click_scrolls_to_it() {
     assert!(points.iter().all(|(x, _)| *x > v.ui.body.right() + GUTTER && *x < v.area.right()), "{points:?}");
     assert!(points.windows(2).all(|w| w[0].1 < w[1].1), "in conversation order");
     // Following the latest: the newest is the one in view.
-    assert!(v.ui.jump.marks.last().unwrap().current);
-    assert_eq!(v.ui.jump.marks.iter().filter(|mark| mark.current).count(), 1);
+    assert_eq!(v.ui.jump.current, Some(points.len() - 1));
     // Pointing shows the first line.
     let (x, y) = points[2];
     assert_eq!(v.ui.jump_tip_at(x, y).map(|(line, _)| line), Some("question 2"));
@@ -132,7 +201,7 @@ fn one_mark_per_message_sent_at_the_right_edge_and_a_click_scrolls_to_it() {
     assert_eq!(v.ui.offset, (top - ABOVE).max(0.0));
     assert!(!v.ui.follow.active());
     v.draw(&mut m, (-1.0, -1.0));
-    assert!(v.ui.jump.marks[2].current);
+    assert_eq!(v.ui.jump.current, Some(2));
 }
 
 #[test]

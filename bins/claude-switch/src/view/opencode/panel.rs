@@ -168,6 +168,13 @@ impl SidePanel {
         self.hits.iter().rev().find_map(|(r, h)| (*h == PanelHit::MagicDetails).then_some(*r))
     }
 
+    pub fn scroll_tick(&mut self, now: Instant) -> bool {
+        let rail = self.visibility.expire(now);
+        let diff = self.diff_overlay.visibility.expire(now);
+        let popup = self.magic_popup.visibility.expire(now);
+        rail || diff || popup
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         [self.visibility.deadline(), self.diff_overlay.deadline(), self.magic_popup.deadline()]
             .into_iter()
@@ -374,6 +381,7 @@ impl SidePanel {
         main_area: Rect,
         side_area: Rect,
         composer_frame: Rect,
+        sending: bool,
         panels: &PanelSnapshot,
         diff_colours: look::Diff,
         mouse: (f32, f32),
@@ -401,6 +409,10 @@ impl SidePanel {
                         CHIP_H,
                     )
                 } else if composer_frame.w > 0.0 {
+                    // Leave the floating corner clear while the prompt rises through it.
+                    if sending {
+                        return;
+                    }
                     // Narrower window: sit neatly above the composer's right corner.
                     Rect::new(
                         (composer_frame.right() - w).max(main_area.x + 10.0),

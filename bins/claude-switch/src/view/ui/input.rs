@@ -9,7 +9,12 @@ use super::*;
 
 impl Ui {
     fn hit(&self, x: f32, y: f32) -> Option<Action> {
-        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, a)| a.clone())
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, a)| a.clone())
+            .or_else(|| self.jump_action(x, y))
     }
 
     fn text_at(&self, x: f32, y: f32) -> Option<(&Row, usize, Option<&str>)> {
@@ -22,7 +27,7 @@ impl Ui {
         }
         let yy = y - self.body.y + self.offset;
         let i = self.rows.partition_point(|r| r.top + r.h < yy);
-        let row = self.rows.get(i).filter(|row| accepts(row))?;
+        let row = self.rows.get(i).filter(|row| !self.motion.entering(&row.id) && accepts(row))?;
         let layout = row.body.as_ref()?;
         let dx = x - self.body.x - row.geo.tx;
         let dy = yy - row.top - row.geo.ty;
@@ -52,6 +57,7 @@ impl Ui {
     pub(super) fn scroll_to(&mut self, surface: Surface, offset: f32) -> bool {
         match surface {
             Surface::Conversation => {
+                self.motion.cancel_follow();
                 let offset = offset.clamp(0.0, self.max);
                 let changed = std::mem::replace(&mut self.offset, offset) != offset;
                 let followed = self.follow.active();
@@ -74,7 +80,13 @@ impl Ui {
             Press::Page(to) => {
                 self.scroll_to(surface, to);
             }
-            Press::Thumb(fraction) => self.scroll_drag = Some(Drag { surface, fraction }),
+            Press::Thumb(fraction) => {
+                if surface == Surface::Conversation && self.motion.gliding() {
+                    self.motion.cancel_follow();
+                    self.follow.scrolled(offset, self.max);
+                }
+                self.scroll_drag = Some(Drag { surface, fraction });
+            }
         }
         true
     }
@@ -345,6 +357,7 @@ impl Ui {
                 m.earlier();
             }
             Action::Latest => {
+                self.motion.cancel_follow();
                 self.tool_jump = None;
                 self.follow.latest();
             }
@@ -498,6 +511,7 @@ impl Ui {
 
     pub(super) fn show(&mut self, page: Page) {
         self.close_markdown();
+        self.motion.cancel_follow();
         self.page = page;
         self.selection = None;
         self.tool_jump = None;

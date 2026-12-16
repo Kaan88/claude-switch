@@ -25,7 +25,16 @@ const TIP_CHARS: usize = 80;
 
 #[derive(Default)]
 pub(super) struct JumpLines {
+    pub(super) visible: bool,
+    // Row generation, strip, conversation height and earlier-page availability.
+    layout: Option<(u64, Rect, f32, bool)>,
     marks: Vec<Mark>,
+    tops: Vec<f32>,
+    current: Option<usize>,
+    /// Last mark painted at each distinct rounded y. Hits keep their full precision.
+    ink: Vec<usize>,
+    #[cfg(test)]
+    builds: usize,
     /// The mark standing for pages not loaded yet.
     earlier: Option<Rect>,
     /// A click on that mark: pages are loaded until one holds a message of the user's.
@@ -33,11 +42,11 @@ pub(super) struct JumpLines {
 }
 
 struct Mark {
+    id: ItemId,
     /// Where the pointer takes the mark (the column's width, the mark's share of its height).
     hit: Rect,
     y: f32,
     line: String,
-    current: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +127,17 @@ fn sent(m: &Model, id: &ItemId) -> bool {
     })
 }
 
+impl JumpLines {
+    fn at(&self, x: f32, y: f32) -> Option<usize> {
+        let strip = self.layout?.1;
+        if !self.visible || !strip.contains(x, y) {
+            return None;
+        }
+        let i = self.marks.partition_point(|m| m.hit.y <= y).checked_sub(1)?;
+        self.marks[i].hit.contains(x, y).then_some(i)
+    }
+}
+
 impl Ui {
     /// The marks show: Chat's own conversation (not an agent's, not beside a docked panel), longer
     /// than the view.
@@ -133,11 +153,30 @@ impl Ui {
     /// Draws the marks in `strip` (the column at the conversation's right edge) and takes their
     /// clicks. Called once the rows are laid out.
     pub(super) fn paint_jump_lines(&mut self, p: &mut Painter, pal: &Palette, m: &Model, strip: Rect) {
-        self.jump.marks.clear();
-        self.jump.earlier = None;
         if !self.jump_lines_shown(m) || strip.w < 4.0 || strip.h < 4.0 * GAP {
             return;
         }
+        self.jump.visible = true;
+        let total = (self.max + self.body.h).max(1.0);
+        let earlier = m.has_earlier && m.error.is_none();
+        let layout = (self.rows_gen, strip, total, earlier);
+        if self.jump.layout != Some(layout) {
+            self.jump.layout = Some(layout);
+            self.layout_jump_lines(m, strip, total, earlier);
+        }
+        self.jump.current = current(&self.jump.tops, self.offset, strip.h, self.max);
+        self.draw_jump_lines(p, pal, strip);
+    }
+
+    fn layout_jump_lines(&mut self, m: &Model, strip: Rect, total: f32, earlier: bool) {
+        #[cfg(test)]
+        {
+            self.jump.builds += 1;
+        }
+        self.jump.marks.clear();
+        self.jump.ink.clear();
+        self.jump.tops.clear();
+        self.jump.earlier = None;
         // One pass over the rows: each message's place and first line (no search per mark).
         let prompts: Vec<(ItemId, f32, String)> = self
             .rows
@@ -154,29 +193,28 @@ impl Ui {
                 _ => None,
             })
             .collect();
-        let earlier = m.has_earlier && m.error.is_none();
-        if prompts.is_empty() && !earlier {
-            return;
-        }
-        let total = (self.max + self.body.h).max(1.0);
         let mut fractions: Vec<f32> = prompts.iter().map(|(_, top, _)| top / total).collect();
         if earlier {
             fractions.insert(0, 0.0);
         }
         let ys = place(&fractions, strip.y + GAP / 2.0, strip.h - GAP, GAP);
-        let tops: Vec<f32> = prompts.iter().map(|(_, top, _)| *top).collect();
-        let now = current(&tops, self.offset, self.shown_body().h, self.max);
+        self.jump.tops.extend(prompts.iter().map(|(_, top, _)| *top));
         let hits = shares(&ys, strip.x, strip.w);
         let mut placed = ys.into_iter().zip(hits);
         if earlier {
             let (_, hit) = placed.next().unwrap();
             self.jump.earlier = Some(hit);
-            self.hits.push((hit, Action::JumpEarlier));
         }
         for (i, ((id, _, line), (y, hit))) in prompts.into_iter().zip(placed).enumerate() {
-            self.hits.push((hit, Action::JumpTo(id)));
-            self.jump.marks.push(Mark { hit, y, line, current: now == Some(i) });
+            if i > 0 && self.jump.marks[i - 1].y.round() == y.round() {
+                self.jump.ink.pop();
+            }
+            self.jump.ink.push(i);
+            self.jump.marks.push(Mark { id, hit, y, line });
         }
+    }
+
+    fn draw_jump_lines(&self, p: &mut Painter, pal: &Palette, strip: Rect) {
         let (mx, my) = self.mouse;
         let right = strip.right() - 1.0;
         let px = p.px().max(1.0);
@@ -188,30 +226,48 @@ impl Ui {
                 p.fill(Rect::new(right - LEN + 2.5 * k as f32, r.cy() - thick / 2.0, thick, thick), ink);
             }
         }
-        for mark in &self.jump.marks {
-            let hot = mark.hit.contains(mx, my);
+        let hover = self.jump.at(mx, my);
+        for &i in &self.jump.ink {
+            let mark = &self.jump.marks[i];
+            let hot = hover == Some(i);
             let len = if hot { HOT_LEN } else { LEN };
-            let ink = if mark.current {
+            let ink = if self.jump.current == Some(i) {
                 pal.accent
             } else if hot {
                 pal.text
             } else {
                 pal.muted
             };
-            p.fill(Rect::new(right - len, (mark.y - thick / 2.0).round(), len, thick), ink);
+            let y = (mark.y - thick / 2.0).round();
+            // A longer hover mark can peek out from behind a later mark on the same pixel.
+            if let Some(h) = hover.filter(|&h| h < i && self.jump.marks[h].y.round() == mark.y.round()) {
+                let color = if self.jump.current == Some(h) { pal.accent } else { pal.text };
+                p.fill(Rect::new(right - HOT_LEN, y, HOT_LEN, thick), color);
+            }
+            p.fill(Rect::new(right - len, y, len, thick), ink);
         }
+    }
+
+    pub(super) fn jump_action(&self, x: f32, y: f32) -> Option<Action> {
+        if !self.jump.visible || self.overlay_open() {
+            return None;
+        }
+        if self.jump.earlier.is_some_and(|r| r.contains(x, y)) {
+            return Some(Action::JumpEarlier);
+        }
+        Some(Action::JumpTo(self.jump.marks[self.jump.at(x, y)?].id))
     }
 
     /// The first line of the message whose mark is under the pointer, and the mark's box for its
     /// tooltip; for the top mark, what a click does.
     pub fn jump_tip_at(&self, x: f32, y: f32) -> Option<(&str, Rect)> {
-        if self.overlay_open() {
+        if !self.jump.visible || self.overlay_open() {
             return None;
         }
         if let Some(r) = self.jump.earlier.filter(|r| r.contains(x, y)) {
             return Some(("Earlier messages: click to load", r));
         }
-        let mark = self.jump.marks.iter().find(|mark| mark.hit.contains(x, y))?;
+        let mark = &self.jump.marks[self.jump.at(x, y)?];
         Some((mark.line.as_str(), mark.hit))
     }
 
@@ -264,6 +320,9 @@ impl Ui {
 
     #[cfg(test)]
     pub(in crate::view) fn jump_mark_points(&self) -> Vec<(f32, f32)> {
+        if !self.jump.visible {
+            return Vec::new();
+        }
         self.jump.earlier.iter().chain(self.jump.marks.iter().map(|mark| &mark.hit)).map(|r| (r.cx(), r.cy())).collect()
     }
 }

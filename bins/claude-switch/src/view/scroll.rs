@@ -32,6 +32,19 @@ impl Visibility {
         }
     }
 
+    // Chat can wake once at the end of the hold instead of drawing unchanged frames.
+    pub(super) fn fade_start(&self) -> Option<Instant> {
+        self.deadline().map(|end| end - FADE)
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) -> bool {
+        if self.deadline().is_some_and(|end| end <= now) {
+            self.active = None;
+            return true;
+        }
+        false
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         if self.hot { None } else { self.active.map(|at| at + HOLD + FADE) }
     }

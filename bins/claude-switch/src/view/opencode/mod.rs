@@ -201,6 +201,7 @@ pub struct OpenCodePane {
     scale: f32,
     mouse: (f32, f32),
     window_focused: bool,
+    usage_open: bool,
     conv_focused: bool,
     earlier_pending: bool,
     ime_surface: ImeSurface,
@@ -276,6 +277,7 @@ impl OpenCodePane {
             scale: 1.0,
             mouse: (-1.0, -1.0),
             window_focused: true,
+            usage_open: false,
             conv_focused: false,
             earlier_pending: false,
             ime_surface: ImeSurface::Composer,
@@ -302,6 +304,7 @@ impl OpenCodePane {
             match update {
                 Update::Items { reset, upsert, remove } => {
                     if reset {
+                        self.ui.motion = Default::default();
                         self.model.set_items(upsert);
                         self.earlier_pending = false;
                     } else {
@@ -655,12 +658,8 @@ impl OpenCodePane {
             self.anim_deadline = None;
             changed = true;
         }
-        if self.ui.scroll_deadline().is_some_and(|due| now >= due)
-            || self.ui.find_deadline().is_some_and(|due| now >= due)
-            || self.panel.deadline().is_some_and(|due| now >= due)
-        {
-            changed = true;
-        }
+        changed |= self.ui.scroll_tick(now);
+        changed |= self.panel.scroll_tick(now);
         changed
     }
 
@@ -724,6 +723,7 @@ impl OpenCodePane {
         let changed = self.window_focused != focused;
         self.window_focused = focused;
         if !focused {
+            self.working_deadline = None;
             return self.lost_press() | self.revert.close() | changed;
         }
         changed
@@ -773,6 +773,7 @@ impl OpenCodePane {
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, now: Instant, motion: bool, focused: bool) {
         self.scale = p.scale;
         self.window_focused = focused;
+        let motion = motion && focused;
         self.anim.begin_frame(now);
         self.anim.set_system_reduced(!motion);
 
@@ -887,9 +888,16 @@ impl OpenCodePane {
         // Paint page background so gaps between conversation, outgoing band, asks and composer match.
         p.fill(area, pal.page);
 
-        let bg_mouse = if self.popup_open() { (-1.0, -1.0) } else { self.mouse };
+        let popup = self.popup_open();
+        self.ui.working_covered = self.usage_open || popup || self.revert.is_open();
+        let bg_mouse = if popup { (-1.0, -1.0) } else { self.mouse };
 
+        let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
+        self.ui.motion.begin(now, motion, &self.model, outgoing_rows.len(), card);
         // 1. Conversation or empty-chat welcome.
+        if welcome_rect.h > 0.0 || conv_rect.h <= 0.0 {
+            self.ui.hide_conversation();
+        }
         if welcome_rect.h > 0.0 {
             self.draw_welcome(p, pal, welcome_rect);
         } else if conv_rect.h > 0.0 {
@@ -897,6 +905,10 @@ impl OpenCodePane {
             self.ui.draw(p, pal, conv_rect, &mut self.model, bg_mouse, now, motion);
             self.flush_earlier();
             self.draw_find_bar(p, pal, conv_rect, focused);
+        }
+
+        if !self.ui.working_visible {
+            self.working_deadline = None;
         }
 
         // 2. Outgoing messages directly under the conversation.
@@ -940,7 +952,9 @@ impl OpenCodePane {
         }
 
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
-        self.asks.draw(p, asks_rect, pal, focused && !self.revert.is_open() && !self.popup_open());
+        self.ui.motion.card().draw(p, asks_rect, |p| {
+            self.asks.draw(p, asks_rect, pal, focused && !self.revert.is_open() && !self.popup_open());
+        });
         if revert_rect.h > 0.0 {
             self.revert.draw(p, revert_rect, pal, now);
         }
@@ -958,6 +972,7 @@ impl OpenCodePane {
             main_area,
             side_area,
             composer_box,
+            self.ui.motion.sending(),
             &self.status.panels,
             diff,
             bg_mouse,
@@ -1057,7 +1072,7 @@ impl OpenCodePane {
                 format!("Working… ({elapsed})")
             };
             self.ui.set_working(Some(Footer { label, stop: None }));
-            self.working_deadline = (!asking).then(|| since + Duration::from_secs(age + 1));
+            self.working_deadline = (!asking && self.window_focused).then(|| since + Duration::from_secs(age + 1));
         } else {
             self.ui.set_working(None);
             self.working_deadline = None;
@@ -1172,24 +1187,26 @@ impl OpenCodePane {
         let edge = look::edge(pal);
         let max_bubble_w = (area.w * 0.78).floor().max(80.0).min(area.w);
         let mut y = area.y + 4.0;
-        for row in rows {
+        for (i, row) in rows.iter().enumerate() {
             if y >= area.bottom() {
                 break;
             }
             let bw = (p.measure(Face::Ui, 13.5, &row.bubble_text) + 32.0).clamp(80.0_f32.min(area.w), max_bubble_w);
             let bubble = Rect::new(area.right() - bw, y, bw, OUTGOING_BUBBLE_H);
             let border = if row.warn { mix(edge, pal.warn, 0.55) } else { edge };
-            p.frame(bubble, (OUTGOING_BUBBLE_H / 2.0).min(16.0), pal.page, border);
-            p.text(
-                Face::Ui,
-                13.5,
-                bubble.x + 16.0,
-                bubble.cy(),
-                &row.bubble_text,
-                pal.muted,
-                (bubble.w - 32.0).max(0.0),
-            );
-
+            let entrance = if i + 1 == rows.len() { self.ui.motion.outgoing() } else { Default::default() };
+            entrance.draw(p, bubble, |p| {
+                p.frame(bubble, (OUTGOING_BUBBLE_H / 2.0).min(16.0), pal.page, border);
+                p.text(
+                    Face::Ui,
+                    13.5,
+                    bubble.x + 16.0,
+                    bubble.cy(),
+                    &row.bubble_text,
+                    pal.muted,
+                    (bubble.w - 32.0).max(0.0),
+                );
+            });
             let icon = if row.warn { glyph::WARN } else { glyph::RECENT };
             let note_ink = if row.warn { pal.warn } else { pal.muted };
             let note_top = bubble.bottom() + 5.0;
@@ -1915,7 +1932,11 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        // 6. Ask cards.
+        // 6. Ask cards. Use the last painted position, even if the next
+        // frame is late and the card's own safety delay has elapsed.
+        if self.ui.motion.card_entering() && self.layout.asks.contains(x, y) {
+            return Some(PaneEvent::Redraw);
+        }
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
             self.conv_focused = false;
             self.ui.blur();
@@ -2566,6 +2587,7 @@ impl ChatPane for OpenCodePane {
 
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool {
         self.mouse = ctx.mouse;
+        self.usage_open = ctx.usage_open;
         self.set_blink(ctx.blink);
         self.set_reading(ctx.reading);
         self.set_terminal_colours(ctx.scheme);

@@ -4055,6 +4055,7 @@ mod tests {
             now,
             mouse: (-1., -1.),
             focused: true,
+            usage_open: false,
             motion: false,
             blink: None,
             diff: look::Diff::from_ansi(&app.term_colours.0.ansi),
