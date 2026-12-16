@@ -221,6 +221,7 @@ pub struct Chat {
     scheduled_wake: Option<Instant>,
     last_status: Option<Status>,
     answer_commands: u64,
+    dispatched_answer: u64,
     acknowledged_operation: u64,
     handover_id: Option<String>,
 }
@@ -287,6 +288,7 @@ impl Chat {
             scheduled_wake: None,
             last_status: None,
             answer_commands: 0,
+            dispatched_answer: 0,
             acknowledged_operation: 0,
             handover_id: None,
         }
@@ -304,6 +306,9 @@ impl Chat {
     fn call(&mut self, effects: &mut Vec<Effect>, request: Request, kind: PendingCall) -> u64 {
         let ticket = self.next_ticket;
         self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        if kind.answer().is_some() {
+            self.dispatched_answer = self.answer_commands;
+        }
         self.pending_calls.insert(ticket, kind);
         effects.push(Effect::Call { ticket, request });
         ticket
@@ -2817,6 +2822,7 @@ impl Chat {
                 .collect(),
             answers: AnswerProgress {
                 processed: self.answer_commands,
+                dispatched: self.dispatched_answer,
                 in_flight: self
                     .pending_calls
                     .values()

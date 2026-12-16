@@ -3121,6 +3121,7 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
             h.advance(Duration::from_secs(20));
             h.feed(Input::Tick);
             assert_eq!(h.status.answers.processed, 1);
+            assert_eq!(h.status.answers.dispatched, 1);
             assert_eq!(h.status.answers.in_flight, [(kind, "ses_001".into(), "req".into())]);
             let before = h.status.request_lists.clone();
             assert!(before.settled.is_empty());
@@ -3130,6 +3131,17 @@ fn answer_settlement_reaches_the_pane_without_a_followup_list() {
                 }
                 "failed" => {
                     h.reply(ticket, Err(RequestError::Lost));
+                    // Retrying before reconciliation is locally rejected. That edit
+                    // never became the version eligible for settlement.
+                    let key = h.ask_key("req");
+                    h.feed(Input::Command(match kind {
+                        AskKind::Form => Command::FormReply { key, answer: Default::default() },
+                        AskKind::Permission => {
+                            Command::Permission { key, decision: Decision::Reject, message: Some("edit".into()) }
+                        }
+                    }));
+                    assert_eq!(h.status.answers.processed, 2);
+                    assert_eq!(h.status.answers.dispatched, 1);
                 }
                 "refused" => {
                     h.reply(

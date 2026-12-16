@@ -31,11 +31,15 @@ as the fallback. There is no web view or OpenCode crate dependency.
   through a switch. **Review unfinished work…** shows them while requests load.
   While a reply is in flight, the card stays locked. After eight seconds it says
   **Still sending…**. A failed or timed-out submission leaves the text available to edit.
-  When OpenCode accepts a reply or reports that a request has settled, Switch clears that request's answer
-  or rejection reason. A complete question or permission list also clears drafts for requests
-  missing from that list in the same session. A parent session’s list cannot
-  clear subagent drafts. Failed or unreadable lists leave the corresponding work intact.
-  If a list remains unavailable, choose **Discard answers…** in the review and confirm.
+  When a reply succeeds, a settlement event arrives, or a complete list for that session
+  and request type shows the request is gone, Switch clears only the version it submitted.
+  It compares the exact text, including whitespace, and the selected choices.
+  If you edited an answer or rejection reason after a timeout, the card tells you when
+  the earlier version was sent. Your edits stay unsent. A request closed elsewhere also
+  leaves any local-only answer available for review. A parent session’s list cannot clear
+  subagent drafts. Failed or unreadable lists leave the corresponding work intact.
+  Choose **Review unfinished work…** in the tab menu to **Copy** the text or choose
+  **Discard answers…** and confirm.
   This clears only the answers and rejection reasons shown. It leaves the message draft and
   unsent messages alone. Switch warns before discarding work on **Close**, **Close others**,
   closing the main pane of a split tab, or quitting. **Restart to update** waits until you

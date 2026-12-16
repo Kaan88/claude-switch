@@ -379,8 +379,103 @@ pub(super) struct PaintedLayout {
     pub(super) ime_rect: Option<Rect>,
 }
 
+// Keep the exact editable values, including whitespace and choice identities.
+// The wire representation trims text and cannot distinguish every local edit.
+#[derive(PartialEq, Eq)]
+struct AnswerField {
+    key: String,
+    title: String,
+    choices: Vec<ChoiceKey>,
+    text: String,
+    yes_no: Option<bool>,
+}
+
+impl AnswerField {
+    fn review(&self) -> String {
+        let mut values: Vec<_> = self.choices.iter().map(|c| c.label.as_str()).collect();
+        if let Some(yes) = self.yes_no {
+            values.push(if yes { "Yes" } else { "No" });
+        }
+        if !self.text.is_empty() {
+            values.push(&self.text);
+        }
+        format!("{}\n{}", self.title, values.join("\n"))
+    }
+}
+
+impl FormDraft {
+    fn version(&self) -> Vec<AnswerField> {
+        self.fields
+            .iter()
+            .zip(&self.schemas)
+            .filter_map(|(field, schema)| {
+                let mut choices = Vec::new();
+                let mut yes_no = None;
+                match (field, &schema.kind) {
+                    (FieldDraft::One { selected: Some(i), .. }, FieldSchemaKind::One { options, .. }) => {
+                        choices.extend(options.get(*i).cloned());
+                    }
+                    (FieldDraft::Many { checked, .. }, FieldSchemaKind::Many { options, .. }) => {
+                        choices.extend(options.iter().zip(checked).filter_map(|(c, on)| on.then_some(c.clone())));
+                    }
+                    (FieldDraft::YesNo(value), _) => yes_no = *value,
+                    _ => {}
+                }
+                let text = field.text_entry().map_or("", |entry| entry.field.text());
+                if text.is_empty() && choices.is_empty() && yes_no.is_none() {
+                    return None;
+                }
+                Some(AnswerField {
+                    key: schema.key.clone(),
+                    title: schema.title.clone(),
+                    choices,
+                    text: text.to_owned(),
+                    yes_no,
+                })
+            })
+            .collect()
+    }
+}
+
+fn reason_version(entry: &TextEntry) -> Vec<AnswerField> {
+    let text = entry.field.text();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![AnswerField {
+        key: String::new(),
+        title: "Rejection reason".into(),
+        choices: Vec::new(),
+        text: text.to_owned(),
+        yes_no: None,
+    }]
+}
+
+type RequestKey = (AskKind, String, String);
+
+#[derive(Default)]
+struct AnswerHistory {
+    submitted: HashMap<RequestKey, Vec<AnswerField>>,
+    retained: Vec<String>,
+    earlier_sent: bool,
+}
+
+impl AnswerHistory {
+    fn settle(&mut self, key: RequestKey, current: Vec<AnswerField>) {
+        let sent = self.submitted.remove(&key);
+        if current.is_empty() || sent.as_ref() == Some(&current) {
+            return;
+        }
+        self.earlier_sent |= sent.is_some();
+        self.retained.extend(current.iter().map(AnswerField::review));
+    }
+}
+
 #[derive(Default)]
 pub struct Asks {
+    history: AnswerHistory,
+    // Captured at handoff, promoted only if the worker dispatched the command.
+    queued_answer: Option<(u64, RequestKey, Vec<AnswerField>)>,
     lists: Arc<RequestLists>,
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
@@ -408,7 +503,8 @@ pub struct Asks {
 
 impl Asks {
     pub(crate) fn has_drafts(&self) -> bool {
-        self.reject_fields.values().any(|entry| !entry.field.text().is_empty())
+        !self.history.retained.is_empty()
+            || self.reject_fields.values().any(|entry| !entry.field.text().is_empty())
             || self.drafts.values().flat_map(|form| &form.fields).any(|field| {
                 field.text_entry().is_some_and(|entry| !entry.field.text().is_empty())
                     || match field {
@@ -422,32 +518,14 @@ impl Asks {
 
     /// Read-only recovery does not need the original server cards to be available.
     pub(crate) fn review_drafts(&self) -> Vec<String> {
-        let mut notes = Vec::new();
-        for form in self.drafts.values() {
-            for (field, schema) in form.fields.iter().zip(&form.schemas) {
-                let mut values = Vec::new();
-                match (field, &schema.kind) {
-                    (FieldDraft::One { selected: Some(i), .. }, FieldSchemaKind::One { options, .. }) => {
-                        if let Some(choice) = options.get(*i) {
-                            values.push(choice.label.as_str());
-                        }
-                    }
-                    (FieldDraft::Many { checked, .. }, FieldSchemaKind::Many { options, .. }) => {
-                        values.extend(options.iter().zip(checked).filter_map(|(c, on)| on.then_some(c.label.as_str())));
-                    }
-                    (FieldDraft::YesNo(Some(yes)), _) => values.push(if *yes { "Yes" } else { "No" }),
-                    _ => {}
-                }
-                if let Some(entry) = field.text_entry().filter(|entry| !entry.field.text().is_empty()) {
-                    values.push(entry.field.text());
-                }
-                if !values.is_empty() {
-                    notes.push(format!("{}\n{}", schema.title, values.join("\n")));
-                }
-            }
-        }
-        for entry in self.reject_fields.values().filter(|e| !e.field.text().is_empty()) {
-            notes.push(format!("Rejection reason\n{}", entry.field.text()));
+        let mut notes = self.history.retained.clone();
+        for field in self
+            .drafts
+            .values()
+            .flat_map(FormDraft::version)
+            .chain(self.reject_fields.values().flat_map(reason_version))
+        {
+            notes.push(field.review());
         }
         notes.sort();
         notes
@@ -457,6 +535,8 @@ impl Asks {
     pub(crate) fn discard_drafts(&mut self) {
         self.clear_focus();
         self.pressed = None;
+        self.queued_answer = None;
+        self.history = AnswerHistory::default();
         self.drafts.clear();
         self.reject_fields.clear();
         self.set(&self.asks.clone());
@@ -467,6 +547,9 @@ impl Asks {
     pub(crate) fn inherit_drafts(&mut self, old: &mut Self) {
         old.cancel_all_fields();
         old.clear_all_preedits();
+        self.history.submitted.extend(old.history.submitted.drain());
+        self.history.retained.append(&mut old.history.retained);
+        self.history.earlier_sent |= std::mem::take(&mut old.history.earlier_sent);
         self.drafts.extend(old.drafts.drain());
         self.reject_fields.extend(old.reject_fields.drain());
         // The replacement port may already have produced its first snapshot.
@@ -481,6 +564,8 @@ impl Asks {
             self.cancel_all_fields();
             self.clear_all_preedits();
             *self = Self {
+                history: std::mem::take(&mut self.history),
+                queued_answer: self.queued_answer.take(),
                 drafts: std::mem::take(&mut self.drafts),
                 reject_fields: std::mem::take(&mut self.reject_fields),
                 lists: self.lists.clone(),
@@ -490,36 +575,44 @@ impl Asks {
         }
     }
 
-    /// Only an explicit settlement or a complete list for the same kind
-    /// and session can retire a draft. Consume each change just once.
+    /// A list proves absence only for its own session and kind. Events and
+    /// list results both pass through the same submitted-version check.
     pub(super) fn update_requests(&mut self, asks: &[Ask], lists: &Arc<RequestLists>) {
         if !Arc::ptr_eq(&self.lists, lists) {
-            for (kind, session, id) in lists.settled.difference(&self.lists.settled) {
-                let key = (session.clone(), id.clone());
-                match kind {
-                    AskKind::Form => {
-                        self.drafts.remove(&key);
-                    }
-                    AskKind::Permission => {
-                        self.reject_fields.remove(&key);
-                    }
-                }
-            }
-            self.drafts.retain(|(session, id), _| {
-                lists.forms.get(session).is_none_or(|list| {
-                    self.lists.forms.get(session).is_some_and(|old| old.sequence >= list.sequence)
-                        || list.ids.contains(id)
-                })
+            let resolved = |kind, session: &String, id: &String| {
+                let key = (kind, session.clone(), id.clone());
+                let (old, new) = match kind {
+                    AskKind::Form => (&self.lists.forms, &lists.forms),
+                    AskKind::Permission => (&self.lists.permissions, &lists.permissions),
+                };
+                let omitted = new.get(session).is_some_and(|list| {
+                    old.get(session).is_none_or(|previous| previous.sequence < list.sequence) && !list.ids.contains(id)
+                });
+                (omitted || lists.settled.contains(&key) && !self.lists.settled.contains(&key)).then_some(key)
+            };
+            self.drafts.retain(|(session, id), draft| {
+                let Some(key) = resolved(AskKind::Form, session, id) else { return true };
+                self.history.settle(key, draft.version());
+                false
             });
-            self.reject_fields.retain(|(session, id), _| {
-                lists.permissions.get(session).is_none_or(|list| {
-                    self.lists.permissions.get(session).is_some_and(|old| old.sequence >= list.sequence)
-                        || list.ids.contains(id)
-                })
+            self.reject_fields.retain(|(session, id), entry| {
+                let Some(key) = resolved(AskKind::Permission, session, id) else { return true };
+                self.history.settle(key, reason_version(entry));
+                false
             });
             self.lists = lists.clone();
         }
         self.set(asks);
+    }
+
+    pub(super) fn retained_notice(&self) -> Option<&'static str> {
+        if self.history.earlier_sent {
+            Some("An earlier version was sent. Your edits are unsent.")
+        } else if !self.history.retained.is_empty() {
+            Some("Request closed. Your answers are unsent.")
+        } else {
+            None
+        }
     }
 
     /// Updates the queue of pending asks (oldest first). Preserves typed text and ticks
@@ -583,6 +676,7 @@ impl Asks {
     /// and tells the user instead of staying stuck in "Sending…".
     pub fn send_failed(&mut self) {
         // Port rejection is synchronous. The worker never saw this command.
+        self.queued_answer = None;
         self.answers.in_flight.pop();
         self.answers.processed -= 1;
         self.slow_at = None;
@@ -632,10 +726,10 @@ impl Asks {
         false
     }
 
-    /// The card's wanted height for `width` (0 when nothing is asked).
+    /// The card's wanted height, including a read-only recovery notice.
     pub fn height(&self, width: f32, p: &mut Painter) -> f32 {
         let Some(front) = self.asks.first() else {
-            return 0.0;
+            return if self.retained_notice().is_some() { 56.0 } else { 0.0 };
         };
         let status = self.status_line();
         let draft = self.drafts.get(&draft_key(front));
@@ -645,7 +739,7 @@ impl Asks {
 
     /// Paints the oldest pending ask inside `area`, plus any open text-field edit menu on top.
     pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool) {
-        if self.asks.is_empty() || area.w <= 0.0 || area.h <= 0.0 {
+        if area.w <= 0.0 || area.h <= 0.0 || (self.asks.is_empty() && self.retained_notice().is_none()) {
             self.painted = PaintedLayout::default();
             self.painted_gen = None;
             self.pressed = None;
@@ -1231,6 +1325,11 @@ impl Asks {
         // A status queued before our latest click cannot unlock it. Once
         // caught up, the worker's outstanding HTTP requests are authoritative.
         if progress.processed >= self.answers.processed {
+            if let Some((seq, key, version)) = self.queued_answer.take()
+                && progress.dispatched == seq
+            {
+                self.history.submitted.insert(key, version);
+            }
             self.answers.clone_from(progress);
             if !self.is_pending() {
                 self.slow_at = None;
@@ -1656,6 +1755,9 @@ impl Asks {
         now: Instant,
     ) -> Option<AskEvent> {
         self.mark_pending(key.clone(), now);
+        if message.is_some() {
+            self.queue_version(AskKind::Permission, &key);
+        }
         Some(AskEvent::Command(Command::Permission { key, decision, message }))
     }
 
@@ -1672,6 +1774,15 @@ impl Asks {
             return None;
         }
         self.send_permission(key, Decision::Reject, Some(trimmed), now)
+    }
+
+    fn queue_version(&mut self, kind: AskKind, key: &AskKey) {
+        let draft = (key.session.clone(), key.id.clone());
+        let version = match kind {
+            AskKind::Form => self.drafts.get(&draft).map(FormDraft::version),
+            AskKind::Permission => self.reject_fields.get(&draft).map(reason_version),
+        };
+        self.queued_answer = version.map(|value| (self.answers.processed, (kind, draft.0, draft.1), value));
     }
 
     fn mark_pending(&mut self, key: AskKey, now: Instant) {
@@ -1739,6 +1850,7 @@ impl Asks {
         }
 
         self.mark_pending(key.clone(), now);
+        self.queue_version(AskKind::Form, &key);
         Some(AskEvent::Command(Command::FormReply { key, answer }))
     }
 }

@@ -776,6 +776,10 @@ impl OpenCodePane {
 
         let (notice_text, notice_warn) = if let Some(msg) = self.composer.limit_notice() {
             (Some(msg.to_owned()), true)
+        } else if !self.asks.is_empty()
+            && let Some(notice) = self.asks.retained_notice()
+        {
+            (Some(format!("{notice} Review unfinished work in the tab menu.")), true)
         } else {
             (self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), false)
         };

@@ -1765,12 +1765,24 @@ fn root_lists(sequence: u64, asks: &[Ask]) -> Arc<RequestLists> {
     Arc::new(lists)
 }
 
+// These fixtures represent replies handed off before the switch. A local
+// edit with no submission must survive even a complete empty list.
+fn submitted_answers(asks: &mut Asks) {
+    for (kind, id) in [(AskKind::Form, "q"), (AskKind::Permission, "p")] {
+        let seq = asks.answers.processed + 1;
+        asks.answers.processed = seq;
+        asks.queue_version(kind, &ask_key(id));
+        asks.sync_answers(&AnswerProgress { processed: seq, dispatched: seq, ..Default::default() });
+    }
+}
+
 #[test]
 fn loaded_snapshots_prune_resolved_answers_before_or_after_inheritance() {
     for loaded_first in [false, true] {
         for snapshot in [vec![], vec![sample_form("other"), sample_permission("another", vec![])]] {
             let mut app = quiet_chat_app();
             let id = chat_with_answers(&mut app, "obsolete answer", "obsolete reason");
+            submitted_answers(app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap());
             app.flip_opencode(id);
             app.flip_opencode(id);
             let tab = app.tabs.get_mut(id).unwrap();
@@ -1800,6 +1812,7 @@ fn partial_snapshot_keeps_only_matching_answers_and_they_are_reviewable() {
     chat_with_answers(&mut app, "still here", "resolved");
     let pane = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap();
     let asks = pane.asks_mut().unwrap();
+    submitted_answers(asks);
     asks.suspend();
     let cards = [sample_form("q")];
     asks.update_requests(&cards, &root_lists(1, &cards));
@@ -1850,6 +1863,7 @@ fn missing_request_list_preserves_only_its_own_kind_until_success() {
         let mut app = quiet_chat_app();
         chat_with_answers(&mut app, "my answer", "my reason");
         let old = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+        submitted_answers(old);
         let mut new = Asks::default();
         new.inherit_drafts(old);
         let mut lists = root_lists(1, &[]);
@@ -1886,6 +1900,7 @@ fn unrelated_status_cannot_reapply_a_previously_empty_list() {
     let perm = sample_permission("p", vec![]);
     asks.set(std::slice::from_ref(&perm));
     asks.reject_fields.get_mut(&draft_key(&perm)).unwrap().field.set_text("entered after snapshot");
+    submitted_answers(asks);
     asks.suspend();
     asks.update_requests(&[], &root_lists(1, &[]));
     assert!(asks.has_drafts());
@@ -1924,6 +1939,7 @@ fn settlements_clear_only_the_matching_work_and_unblock_restart() {
     let id = chat_with_answers(&mut app, "typed answer", "typed reason");
     let mut lists = Arc::new(RequestLists::default());
     let asks = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+    submitted_answers(asks);
     Arc::make_mut(&mut lists).settled.extend([
         (AskKind::Form, "other".into(), "q".into()),
         (AskKind::Form, "ses_1".into(), "p".into()),
@@ -1978,7 +1994,7 @@ fn slow_answer(success: bool) {
         asks.sync_answers(&AnswerProgress::default());
         assert!(asks.is_pending());
         let request = (kind, "ses_1".to_owned(), "req".to_owned());
-        let mut progress = AnswerProgress { processed: 1, in_flight: vec![request.clone()] };
+        let mut progress = AnswerProgress { processed: 1, dispatched: 1, in_flight: vec![request.clone()] };
         asks.sync_answers(&progress);
         let late = armed + Duration::from_secs(20);
         asks.tick(late);
@@ -2017,4 +2033,104 @@ fn slow_answer(success: bool) {
             assert_eq!(asks.answers.processed, 1);
         }
     }
+}
+
+#[test]
+fn timed_out_form_keeps_edits_when_the_original_settles() {
+    timeout_then_settlement(AskKind::Form, true);
+}
+
+#[test]
+fn timed_out_form_clears_the_unchanged_answer() {
+    timeout_then_settlement(AskKind::Form, false);
+}
+
+#[test]
+fn timed_out_rejection_keeps_edits_when_the_original_settles() {
+    timeout_then_settlement(AskKind::Permission, true);
+}
+
+#[test]
+fn timed_out_rejection_clears_the_unchanged_reason() {
+    timeout_then_settlement(AskKind::Permission, false);
+}
+
+fn timeout_then_settlement(kind: AskKind, edited: bool) {
+    for by_list in [false, true] {
+        let mut app = quiet_chat_app();
+        let id = chat_with_answers(&mut app, "", "");
+        let asks = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+        let (card, field) = match kind {
+            AskKind::Form => {
+                let mut form = sample_form("q");
+                let Ask::Form(ref mut f) = form else { unreachable!() };
+                f.fields.as_mut().unwrap().retain(|field| field.kind == FieldKind::Text);
+                (form, Hit::FieldText(0))
+            }
+            AskKind::Permission => (sample_permission("p", vec![]), Hit::RejectField),
+        };
+        let request = (kind, card.session().to_owned(), card.id().to_owned());
+        asks.set(std::slice::from_ref(&card));
+        let area = Rect::new(10., 10., 640., 400.);
+        let now = Instant::now();
+        paint_asks(asks, area, now);
+        let armed = now + Duration::from_secs(1);
+        let rect = hit_rect(asks, field);
+        click(asks, rect, armed);
+        type_str(asks, "original", armed);
+        assert!(matches!(asks.key(&key(KeyName::Enter), armed), Some(AskEvent::Command(_))));
+        // Start and timeout may coalesce into one status. No settlement yet.
+        let late = armed + Duration::from_secs(31);
+        asks.sync_answers(&AnswerProgress { processed: 1, dispatched: 1, ..Default::default() });
+        assert!(!asks.is_pending());
+        if edited {
+            assert_eq!(asks.paste(" edited ", late), Some(AskEvent::Redraw));
+            // A retry rejected by the worker while it checks the first reply
+            // must not replace the original submission.
+            assert!(matches!(asks.key(&key(KeyName::Enter), late), Some(AskEvent::Command(_))));
+            asks.sync_answers(&AnswerProgress { processed: 2, dispatched: 1, ..Default::default() });
+        }
+        let lists = if by_list {
+            root_lists(1, &[])
+        } else {
+            let mut lists = RequestLists::default();
+            lists.settled.insert(request);
+            Arc::new(lists)
+        };
+        asks.update_requests(&[], &lists);
+        asks.update_requests(&[], &root_lists(2, &[]));
+        assert!(asks.is_empty());
+        assert_eq!(asks.has_drafts(), edited);
+        if edited {
+            assert!(asks.retained_notice().unwrap().contains("earlier version was sent"));
+            assert!(asks.review_drafts()[0].ends_with("original edited "));
+            let height = measure_height(asks, 640.);
+            assert!(height > 0.);
+            paint_asks(asks, Rect::new(10., 10., 640., height), late);
+            assert!(asks.painted.hits.is_empty());
+            assert!(app.tabs.get(id).unwrap().opencode_work().answers);
+            assert!(app.switch_restart_allowed().is_err());
+            app.review_opencode_work(id);
+            assert!(
+                matches!(app.dialog.as_ref(),Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains("original edited "))
+            );
+            crate::dialogs::click(&mut app, late, crate::dialogs::DISCARD_ANSWERS, 0.);
+            crate::dialogs::click(&mut app, late, crate::dialogs::OK, 0.);
+        } else {
+            assert!(asks.retained_notice().is_none());
+            assert!(asks.review_drafts().is_empty());
+        }
+        assert!(app.switch_restart_allowed().is_ok());
+    }
+}
+
+#[test]
+fn settlement_never_claims_a_local_only_answer_was_sent() {
+    let mut app = quiet_chat_app();
+    chat_with_answers(&mut app, "never sent", "not submitted");
+    let asks = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap().asks_mut().unwrap();
+    let before = asks.review_drafts();
+    asks.update_requests(&[], &root_lists(1, &[]));
+    assert_eq!(asks.review_drafts(), before);
+    assert!(asks.retained_notice().unwrap().contains("unsent"));
 }

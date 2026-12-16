@@ -333,6 +333,8 @@ pub enum AskKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnswerProgress {
     pub processed: u64,
+    /// A retry rejected during reconciliation is processed but never dispatched.
+    pub dispatched: u64,
     pub in_flight: Vec<(AskKind, String, String)>,
 }
 

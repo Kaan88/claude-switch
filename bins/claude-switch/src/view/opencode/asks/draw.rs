@@ -25,6 +25,22 @@ impl Asks {
     pub(super) fn draw_inner(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool) {
         let Some(front) = self.asks.first().cloned() else {
             self.painted = PaintedLayout::default();
+            if let Some(notice) = self.retained_notice() {
+                let clip = p.clip(area);
+                look::raised_box(p, pal, area, false);
+                let w = (area.w - 2.0 * INSET).max(0.0);
+                p.text(Face::Ui, BODY_SIZE, area.x + INSET, area.cy() - 10.0, notice, pal.text, w);
+                p.text(
+                    Face::Ui,
+                    NOTE_SIZE,
+                    area.x + INSET,
+                    area.cy() + 10.0,
+                    "Tab menu > Review unfinished work",
+                    pal.muted,
+                    w,
+                );
+                p.restore(clip);
+            }
             return;
         };
         let ask_key = front.key().clone();
