@@ -703,7 +703,7 @@ fn live_05_permissions_once_always_reject_and_subagent() {
         }
         other => panic!("expected Permission ask, got {other:?}"),
     };
-    win.send(Command::Permission { id: perm_id, decision: Decision::Once });
+    win.send(Command::Permission { id: perm_id, decision: Decision::Once, message: None });
     win.wait_until(TIMEOUT, "perm-once completed", |w| {
         w.status.run == RunState::Idle
             && w.status.asks.is_empty()
@@ -722,7 +722,7 @@ fn live_05_permissions_once_always_reject_and_subagent() {
         }
         other => panic!("expected Permission ask, got {other:?}"),
     };
-    win.send(Command::Permission { id: always_id, decision: Decision::Always });
+    win.send(Command::Permission { id: always_id, decision: Decision::Always, message: None });
     win.wait_until(TIMEOUT, "perm-always completed without second ask", |w| {
         w.status.run == RunState::Idle
             && w.status.asks.is_empty()
@@ -735,8 +735,25 @@ fn live_05_permissions_once_always_reject_and_subagent() {
         w.status.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.action == "shell"))
     });
     let reject_id = win.status.asks.first().unwrap().id().to_owned();
-    win.send(Command::Permission { id: reject_id, decision: Decision::Reject });
+    win.send(Command::Permission { id: reject_id, decision: Decision::Reject, message: None });
     win.wait_until(TIMEOUT, "perm-reject settled", |w| w.status.run == RunState::Idle && w.status.asks.is_empty());
+
+    // 3b. Reject with a reason: the model hears it and goes on.
+    win.send(Command::Send("[SCENARIO:perm-reject] Reject shell with a reason.".into()));
+    win.wait_until(TIMEOUT, "permission ask for reject with a reason", |w| {
+        w.status.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.action == "shell"))
+    });
+    let reason_id = win.status.asks.first().unwrap().id().to_owned();
+    win.send(Command::Permission {
+        id: reason_id,
+        decision: Decision::Reject,
+        message: Some("Use the other script".into()),
+    });
+    win.wait_until(TIMEOUT, "model goes on after a reason", |w| {
+        w.status.run == RunState::Idle
+            && w.status.asks.is_empty()
+            && w.assistant_texts().iter().any(|t| t.contains("Permission rejected handled."))
+    });
 
     // 4. Subagent permission (child session asks `shell: printf from-child`, answered on child session)
     win.send(Command::Send("[SCENARIO:subagent:general] Spawn subagent.".into()));
@@ -760,7 +777,7 @@ fn live_05_permissions_once_always_reject_and_subagent() {
             _ => None,
         })
         .unwrap();
-    win.send(Command::Permission { id: child_perm_id, decision: Decision::Once });
+    win.send(Command::Permission { id: child_perm_id, decision: Decision::Once, message: None });
     win.wait_until(TIMEOUT, "parent received subagent result", |w| {
         w.status.run == RunState::Idle
             && w.status.asks.is_empty()
@@ -769,6 +786,7 @@ fn live_05_permissions_once_always_reject_and_subagent() {
     assert_eq!(win.count_prompt("Run shell once."), 1);
     assert_eq!(win.count_prompt("Run shell twice with always."), 1);
     assert_eq!(win.count_prompt("Reject shell."), 1);
+    assert_eq!(win.count_prompt("Reject shell with a reason."), 1);
     assert_eq!(win.count_prompt("Spawn subagent."), 1);
 }
 
