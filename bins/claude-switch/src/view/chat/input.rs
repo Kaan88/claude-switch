@@ -872,21 +872,10 @@ impl AppState {
         })
     }
 
-    /// Gives the answer field the keyboard, as a click on it does.
-    pub(crate) fn focus_question_field(&mut self) {
+    /// Gives the shown card's answer field or a question's "Other" field the keyboard.
+    pub(crate) fn focus_question_field(&mut self, qi: Option<usize>) {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
-            pane.chat.question.focus = true;
-            pane.chat.question.form.active_field = None;
-            pane.chat.question.focus_target = Some(super::question::Hit::Field);
-        }
-    }
-
-    /// Gives question `qi`'s "Other" field the keyboard, as a click on it does.
-    pub(crate) fn focus_question_form_field(&mut self, qi: usize) {
-        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
-            pane.chat.question.focus = true;
-            pane.chat.question.form.active_field = Some(qi);
-            pane.chat.question.focus_target = Some(super::question::Hit::FormField(qi));
+            pane.chat.focus_question_field(qi);
         }
     }
 

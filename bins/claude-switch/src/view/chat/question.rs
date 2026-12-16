@@ -1226,14 +1226,24 @@ impl Card {
         }
         stops
     }
+}
+
+impl Chat {
+    /// Give the field exclusive keyboard focus. A focused drawer gets keys before the card.
+    pub(super) fn focus_question_field(&mut self, qi: Option<usize>) {
+        self.drawer_focus = false;
+        self.question.focus = true;
+        self.question.form.active_field = qi;
+        self.question.focus_target = Some(qi.map_or(Hit::Field, Hit::FormField));
+    }
 
     /// Moves keyboard focus across the card's interactive controls (`Tab` / arrows).
     fn step_focus(&mut self, model: &Model, forward: bool, wrap: bool) -> bool {
-        let stops = self.focus_stops_for(model);
+        let stops = self.question.focus_stops_for(model);
         if stops.is_empty() {
             return false;
         }
-        let next = match self.focus_target.and_then(|cur| stops.iter().position(|(h, _)| *h == cur)) {
+        let next = match self.question.focus_target.and_then(|cur| stops.iter().position(|(h, _)| *h == cur)) {
             None => {
                 if forward {
                     0
@@ -1268,43 +1278,40 @@ impl Card {
     /// Applies `hit` as the card's keyboard-focused control, syncing text-field focus, previews
     /// and scroll position.
     fn apply_focus_target(&mut self, hit: Hit, span: Option<(f32, f32)>) {
-        self.focus_target = Some(hit);
-        self.focus_notice = false;
-        self.typed_away = false;
+        self.question.focus_notice = false;
+        self.question.typed_away = false;
         match hit {
-            Hit::Field => {
-                self.focus = true;
-                self.form.active_field = None;
-            }
-            Hit::FormField(qi) => {
-                self.focus = true;
-                self.form.active_field = Some(qi);
-            }
+            Hit::Field => self.focus_question_field(None),
+            Hit::FormField(qi) => self.focus_question_field(Some(qi)),
             _ => {
-                self.focus = false;
-                self.form.active_field = None;
+                self.question.focus_target = Some(hit);
+                self.question.focus = false;
+                self.question.form.active_field = None;
             }
         }
+        let card = &mut self.question;
         match hit {
-            Hit::Option(at) => self.previews.hover(at),
-            Hit::FormOption(qi, at) => self.previews.hover_for(qi, at),
+            Hit::Option(at) => card.previews.hover(at),
+            Hit::FormOption(qi, at) => card.previews.hover_for(qi, at),
             _ => {}
         }
         if let Some((top, bottom)) = span
             && bottom > top
-            && self.body_h > 0.0
+            && card.body_h > 0.0
         {
-            let over = (self.natural - self.rect.h).max(0.0).floor();
+            let over = (card.natural - card.rect.h).max(0.0).floor();
             if over > 0.5 {
-                if top < self.scroll {
-                    self.scroll = top.clamp(0.0, over);
-                } else if bottom > self.scroll + self.body_h {
-                    self.scroll = (bottom - self.body_h).clamp(0.0, over);
+                if top < card.scroll {
+                    card.scroll = top.clamp(0.0, over);
+                } else if bottom > card.scroll + card.body_h {
+                    card.scroll = (bottom - card.body_h).clamp(0.0, over);
                 }
             }
         }
     }
+}
 
+impl Card {
     /// Something wants a card in the composer's place: a CLI menu, a permission prompt read from
     /// the screen or for the pending call, or Claude's pending question. A new session's
     /// greeting then gives way, so the card is laid out at the window's foot.
@@ -2371,9 +2378,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     }
     match hit {
         Hit::Field => {
-            chat.question.focus = true;
-            chat.question.form.active_field = None;
-            chat.question.focus_target = Some(Hit::Field);
+            chat.focus_question_field(None);
             return true;
         }
         Hit::FormField(qi) => {
@@ -2383,9 +2388,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
                 let questions = questions.to_vec();
                 chat.question.fit_form(&questions);
             }
-            chat.question.focus = true;
-            chat.question.form.active_field = Some(qi);
-            chat.question.focus_target = Some(Hit::FormField(qi));
+            chat.focus_question_field(Some(qi));
             return true;
         }
         Hit::Open => {
@@ -3015,7 +3018,7 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
         return true;
     }
     // Tab / Shift+Tab navigates across all controls on the card (and wraps).
-    if *name == KeyName::Tab && !mods.ctrl && !mods.alt && chat.question.step_focus(&pane.model, !mods.shift, true) {
+    if *name == KeyName::Tab && !mods.ctrl && !mods.alt && chat.step_focus(&pane.model, !mods.shift, true) {
         return true;
     }
     // ↑ and ↓ navigate controls (and step previews when a preview question has no focus yet).
@@ -3027,11 +3030,11 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
                     Some(Kind::Question(Some(qs))) if form(qs) => Hit::FormOption(qi, at),
                     _ => Hit::Option(at),
                 };
-                chat.question.apply_focus_target(hit, None);
+                chat.apply_focus_target(hit, None);
             }
             return true;
         }
-        if chat.question.step_focus(&pane.model, down, false) {
+        if chat.step_focus(&pane.model, down, false) {
             return true;
         }
     }
@@ -3039,7 +3042,7 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
     if mods.none()
         && !chat.question.focus
         && matches!(name, KeyName::Left | KeyName::Right)
-        && chat.question.step_focus(&pane.model, *name == KeyName::Right, false)
+        && chat.step_focus(&pane.model, *name == KeyName::Right, false)
     {
         return true;
     }
@@ -3074,7 +3077,7 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
                         .into_iter()
                         .find(|(hit, _)| matches!(hit, Hit::FormField(next) if *next > qi));
                     if let Some((hit, span)) = next_field {
-                        chat.question.apply_focus_target(hit, span);
+                        chat.apply_focus_target(hit, span);
                     } else {
                         chat.question.focus = false;
                         chat.question.form.active_field = None;

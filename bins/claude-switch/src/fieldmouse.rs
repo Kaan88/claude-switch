@@ -245,8 +245,8 @@ impl AppState {
             }
             (FieldId::CompactName, Some(Dialog::Compact(compact))) => compact.focus_name(),
             (FieldId::ImportA | FieldId::ImportB, Some(Dialog::Import(d))) => d.focus_field(id == FieldId::ImportB),
-            (FieldId::Question, None) => self.focus_question_field(),
-            (FieldId::QuestionForm(qi), None) => self.focus_question_form_field(qi),
+            (FieldId::Question, None) => self.focus_question_field(None),
+            (FieldId::QuestionForm(qi), None) => self.focus_question_field(Some(qi)),
             _ => {} // The Settings form focuses its own rows.
         }
     }

@@ -288,6 +288,30 @@ fn the_menu_key_reaches_the_answer_field_only_while_it_has_the_keyboard() {
 }
 
 #[test]
+fn the_other_field_menu_takes_the_keyboard_from_the_open_drawer() {
+    use crate::fieldmouse::FieldId;
+    let qs = [size(), speed()];
+    let mut f = Fixture::new(qs.to_vec());
+    let now = Instant::now();
+    f.screen(&form_screen(&qs, 0, 1, &[], None), now);
+    f.sync();
+    let frame = Rect::new(100.0, 200.0, 260.0, 26.0);
+    let chat = f.chat();
+    chat.question.fit_form(&qs);
+    chat.question.rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+    chat.question.form.hits[0] = Some(FieldHit { area: frame.inset(6.0), face: Face::Ui, size: 12.0, scale: 1.0 });
+    chat.drawer = crate::view::chat::Drawer::Manual;
+    chat.drawer_focus = true;
+    f.app.hits = vec![(frame, Target::Chat(Control::Question(Hit::FormField(0))))];
+
+    assert!(f.app.field_menu(frame.x + 8.0, frame.cy(), now + Duration::from_secs(1)));
+    assert!(matches!(f.app.menu, Some((crate::state::MenuKind::Field(FieldId::QuestionForm(0)), _))));
+    f.app.menu = None;
+    assert!(!f.chat().drawer_focus);
+    assert_eq!(f.app.focused_field(), Some(FieldId::QuestionForm(0)));
+}
+
+#[test]
 fn the_answer_field_takes_clicks_drags_shift_clicks_and_its_edit_menu() {
     use crate::fieldmouse::FieldId;
     let mut f = Fixture::tool("cargo test --workspace");
