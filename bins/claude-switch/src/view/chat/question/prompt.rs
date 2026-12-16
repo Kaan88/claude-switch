@@ -375,7 +375,10 @@ impl Chat {
 
     /// The wheel over the card: true when the card took it.
     pub(in crate::view::chat) fn question_wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        self.question.previews.wheel(x, y, dy) || self.question.wheel(x, y, dy) || self.question.wheel_card(x, y, dy)
+        self.question.previews.wheel(x, y, dy)
+            || self.question.wheel_well(x, y, dy)
+            || self.question.wheel(x, y, dy)
+            || self.question.wheel_card(x, y, dy)
     }
 }
 
@@ -413,14 +416,14 @@ pub(super) fn fit(card: &mut Card) {
     }
     let h = card.rect.h - card.denied_row;
     let tight = h < chrome(&card.prompt_view, false) + 3.0 * LINE;
-    let chrome = chrome(&card.prompt_view, tight);
-    let room = (h - chrome) / LINE;
+    let c = chrome(&card.prompt_view, tight);
+    let room = (h - c) / LINE;
     card.prompt_view.tight = tight;
     card.prompt_view.whole_card = room < 1.0;
     if room < 1.0 {
         card.prompt_view.room = card.prompt_view.lines.len();
         card.prompt_view.scroll = 0;
-        card.natural = chrome + card.denied_row + card.prompt_view.room as f32 * LINE;
+        card.natural = c + card.denied_row + card.prompt_view.room as f32 * LINE;
     } else {
         card.prompt_view.room = room.floor() as usize;
     }
@@ -503,9 +506,17 @@ impl Draw<'_> {
         view.mono = p.measure(Face::Mono, MONO, "MMMMMMMMMM") / 10.0;
         view.show(self.now);
         let shown = view.lines.len().saturating_sub(view.scroll).min(view.room);
-        let well = Rect::new(x, y, w, shown as f32 * LINE + 2.0 * WELL.1);
-        p.frame(well, 8.0, if pal.dark { pal.field } else { pal.bar }, crate::view::look::edge(pal));
-        let inner = Rect::new(well.x + WELL.0, well.y + WELL.1, (well.w - 2.0 * WELL.0).max(1.0), well.h);
+        let viewport_h = shown as f32 * LINE + 2.0 * WELL.1;
+        let well = Rect::new(x, y, w, viewport_h);
+        let edge = crate::view::look::edge(pal);
+        p.frame(well, 8.0, if pal.dark { pal.field } else { pal.bar }, edge);
+        let has_scroll = !view.whole_card && view.lines.len() > view.room;
+        let inner = Rect::new(
+            well.x + WELL.0,
+            well.y + WELL.1,
+            (well.w - 2.0 * WELL.0 - if has_scroll { 8.0 } else { 0.0 }).max(1.0),
+            viewport_h,
+        );
         let mut clipped = false;
         let mut ly = inner.y;
         for (index, line) in view.lines.iter().enumerate().skip(view.scroll).take(view.room) {
@@ -536,6 +547,14 @@ impl Draw<'_> {
             p.text(face, size, inner.x, cy, text, ink, inner.w);
         }
         view.clipped |= clipped;
+        if has_scroll {
+            let track = Rect::new(well.right() - 6.0, well.y + 6.0, 3.0, (viewport_h - 12.0).max(0.0));
+            let over = (view.lines.len() - view.room) as f32 * LINE;
+            let scroll_px = view.scroll as f32 * LINE;
+            if let Some(thumb) = cards::thumb_rect(track, viewport_h, over, scroll_px) {
+                p.rbox(thumb, 1.5, pal.thumb);
+            }
+        }
         let more = view.lines.len().saturating_sub(view.scroll + view.room);
         let can_answer = prompt.whole && view.read_all() && !view.clipped;
         let status = notice.or(match () {

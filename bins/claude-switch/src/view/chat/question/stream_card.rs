@@ -30,8 +30,6 @@ const FORM_TOOLS: [&str; 2] = [QUESTION_TOOL, "ExitPlanMode"];
 const FORM_WAITS: &str = "Chat could not read what it asks, so only No is offered (it declines).";
 pub(crate) const OPEN_TERMINAL: &str = "There is no terminal behind a JSON tab: answer here, or Stop.";
 const UNREADABLE: &str = "Claude Code asked something Chat could not read";
-/// The longest an input summary on a request's card gets.
-const SUMMARY: usize = 600;
 
 /// The request the card answers: the oldest one of the main conversation that could be read.
 fn main_ask(session: &Session) -> Option<&Ask> {
@@ -44,9 +42,8 @@ fn other_ask(session: &Session) -> Option<&Ask> {
     session.asks().find(|a| a.agent_id.is_some() || a.unreadable.is_some())
 }
 
-/// What a request's input is about, in one line: the command, the file, the address, else the
-/// input itself, cut.
-fn summary(ask: &Ask) -> Option<String> {
+/// What a request's input is about: the command lines, file path, address, or raw JSON.
+fn summary_lines(ask: &Ask) -> Vec<String> {
     let input = ask.input_value();
     let field = ["command", "file_path", "notebook_path", "path", "url", "pattern", "query"]
         .iter()
@@ -54,14 +51,14 @@ fn summary(ask: &Ask) -> Option<String> {
     let text = match field {
         Some(("command", c)) => format!("$ {c}"),
         Some((_, v)) => v,
-        None if input.as_object().is_some_and(|o| o.is_empty()) || input.is_null() => return None,
+        None if input.as_object().is_some_and(|o| o.is_empty()) || input.is_null() => return Vec::new(),
         None => input.to_string(),
     };
-    let mut text: String = text.chars().take(SUMMARY).collect();
-    if text.chars().count() == SUMMARY {
-        text.push('…');
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.len() > super::MAX_WELL_LINES {
+        lines.truncate(super::MAX_WELL_LINES);
     }
-    Some(text)
+    lines
 }
 
 /// A question or a plan: answered only on its own card.
@@ -92,7 +89,7 @@ fn prompt_of(ask: &Ask) -> Prompt {
     }
     rows.push(ask.title.clone().or_else(|| ask.display.clone()).unwrap_or_else(|| ask.tool.clone()));
     rows.extend(ask.description.clone().filter(|d| !d.is_empty()));
-    rows.extend(summary(ask));
+    rows.extend(summary_lines(ask));
     rows.extend(ask.blocked_path.as_ref().map(|p| format!("Outside the allowed folders: {p}")));
     rows.extend(ask.reason.clone().filter(|r| !r.is_empty()));
     Prompt {
@@ -393,6 +390,10 @@ fn changed(card: &mut Card) {
     card.laid = None;
     card.relayout = true;
     card.error = None;
+    card.well_scroll = 0.0;
+    card.well_expanded = false;
+    card.well_rect = None;
+    card.well_over = 0.0;
 }
 
 /// The input a question's answer sends: the request's own input plus `answers`, keyed by the
@@ -423,6 +424,10 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
         }
         Hit::Open => {
             card.error = Some(OPEN_TERMINAL);
+            return true;
+        }
+        Hit::ToggleWell => {
+            card.toggle_well();
             return true;
         }
         Hit::Preview | Hit::CopyPreview => return false,

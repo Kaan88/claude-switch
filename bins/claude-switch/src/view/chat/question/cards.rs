@@ -50,9 +50,15 @@ const ROWS_LEAST: usize = 1;
 /// How far one wheel notch scrolls a card taller than its room.
 pub(super) const WHEEL_STEP: f32 = 48.0;
 /// A line of the code well.
-const WELL_LINE: f32 = 18.0;
-const WELL_PAD: f32 = 9.0;
+pub(super) const WELL_LINE: f32 = 18.0;
+pub(super) const WELL_PAD_X: f32 = 12.0;
+pub(super) const WELL_PAD_Y: f32 = 9.0;
+pub(super) const WELL_BAR_H: f32 = 26.0;
+/// 8 whole monospace lines (8 * 18) plus top/bottom padding (2 * 9), matching OpenCode's cards.
+pub(super) const WELL_COLLAPSED_H: f32 = 162.0;
+pub(super) const WELL_EXPANDED_H: f32 = 342.0;
 const WELL_GAP: f32 = 12.0;
+pub(super) const MONO_SIZE: f32 = 12.5;
 const ASK_GAP: f32 = 12.0;
 /// A panel's row: as the CLI drew it, or a usage bar.
 const PANEL_ROW: f32 = 16.0;
@@ -112,6 +118,81 @@ pub(super) enum Send {
     Buttons(Vec<(&'static str, Hit)>),
 }
 
+/// Diff highlight tone for a wrapped line inside [`Part::Well`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WellTone {
+    Add,
+    Del,
+}
+
+/// One wrapped monospace line inside [`Part::Well`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WellLine {
+    pub text: String,
+    pub tone: Option<WellTone>,
+}
+
+/// Wraps monospace lines to fit `inner_w` without truncating any character.
+pub(super) fn wrap_well_lines(raw: &[String], inner_w: f32, mono_char_w: f32) -> Vec<WellLine> {
+    let char_w = if mono_char_w > 0.5 { mono_char_w } else { 7.5 };
+    let max_cols = ((inner_w / char_w).floor() as usize).max(12);
+    let mut out = Vec::new();
+    for entry in raw {
+        for raw_line in entry.split('\n') {
+            let clean = raw_line.trim_end_matches('\r');
+            let tone = match clean.chars().next() {
+                Some('+') if clean.starts_with("+ ") => Some(WellTone::Add),
+                Some('−') if clean.starts_with("− ") => Some(WellTone::Del),
+                _ => None,
+            };
+            if clean.is_empty() {
+                out.push(WellLine { text: String::new(), tone });
+                continue;
+            }
+            let chars: Vec<char> = clean.chars().collect();
+            let mut start = 0;
+            while start < chars.len() {
+                let rem = chars.len() - start;
+                if rem <= max_cols {
+                    out.push(WellLine { text: chars[start..].iter().collect(), tone });
+                    break;
+                }
+                let end = start + max_cols;
+                let min_break = start + max_cols / 2;
+                let split = (min_break..end)
+                    .rev()
+                    .find(|&i| matches!(chars[i], ' ' | '/' | '\\' | '&' | '|' | ';'))
+                    .map_or(end, |i| i + 1);
+                out.push(WellLine { text: chars[start..split].iter().collect(), tone });
+                start = split;
+            }
+        }
+    }
+    out
+}
+
+/// Computes the vertical scrollbar thumb rectangle inside `track` for `scroll` in `0..=over`.
+pub(super) fn thumb_rect(track: Rect, view_h: f32, over: f32, scroll: f32) -> Option<Rect> {
+    if over <= 0.5 || track.h <= 4.0 {
+        return None;
+    }
+    let h = (track.h * view_h / (view_h + over)).clamp(16.0_f32.min(track.h), track.h);
+    let frac = (scroll / over).clamp(0.0, 1.0);
+    let y = track.y + (track.h - h) * frac;
+    Some(Rect::new(track.x, y, track.w, h))
+}
+
+/// Builds a bounded scrollable well for commands, diffs or file lists.
+fn build_well(raw: &[String], inner_w: f32, mono_char_w: f32, expanded: bool) -> Part {
+    let text_w = (inner_w - 2.0 * WELL_PAD_X - 8.0).max(40.0);
+    let lines = wrap_well_lines(raw, text_w, mono_char_w);
+    let content_h = (lines.len().max(1) as f32) * WELL_LINE + 2.0 * WELL_PAD_Y;
+    let max_h = if expanded { WELL_EXPANDED_H } else { WELL_COLLAPSED_H };
+    let overflow = content_h > WELL_COLLAPSED_H + 0.5;
+    let viewport_h = content_h.min(max_h);
+    Part::Well { lines, content_h, viewport_h, overflow }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Part {
     /// What asks: a small chip (a question's own header) or an icon and a title (a prompt's own
@@ -137,11 +218,13 @@ pub(super) enum Part {
     Rows(Vec<String>),
     /// Rows of a warning of the CLI's (where a file tool really writes), in the warning colour.
     Warning(Vec<String>),
-    /// Code as the transcript has it (a command, an edit's lines), in a well; `more` of its
-    /// lines are not shown, which its last row says.
+    /// Code, command or file list as the transcript has it, in its own bounded scrolling well
+    /// with a "Show all" / "Show less" bar when it overflows.
     Well {
-        lines: Vec<String>,
-        more: usize,
+        lines: Vec<WellLine>,
+        content_h: f32,
+        viewport_h: f32,
+        overflow: bool,
     },
     /// A read-only panel's rows; `more` of them are only in the terminal.
     Panel {
@@ -188,8 +271,8 @@ impl Part {
                 (*lines as f32 * line).ceil() + 1.0 + cut + ASK_GAP
             }
             Part::Rows(rows) | Part::Warning(rows) => rows.len() as f32 * TEXT_ROW + 6.0,
-            Part::Well { lines, more } => {
-                (lines.len() + usize::from(*more > 0)) as f32 * WELL_LINE + 2.0 * WELL_PAD + WELL_GAP
+            Part::Well { viewport_h, overflow, .. } => {
+                *viewport_h + if *overflow { WELL_BAR_H } else { 0.0 } + WELL_GAP
             }
             Part::Panel { rows, more } => (rows.len() + usize::from(*more > 0)) as f32 * PANEL_ROW + 8.0,
             Part::Choices { rows, side, .. } => {
@@ -344,10 +427,10 @@ fn ask(text: &str, width: f32, size: f32, scale: f32) -> Part {
 }
 
 /// Fits the parts into `room`: the roomiest density that fits; else low choices, with the
-/// command well, the prompt's copied rows and the question cut shorter step by step (each says
-/// what it left out), and a panel's rows cut. The choices and the field are never cut: what still
-/// does not fit scrolls, with the foot kept in view (`Draw::parts`).
-pub(super) fn fit(parts: &mut [Part], room: f32) -> Density {
+/// command well bounded into a scrollable box (unless expanded), the prompt's copied rows and
+/// the question shortened step by step, and a panel's rows cut. The choices and the field are
+/// never cut: what still does not fit scrolls, with the foot kept in view (`Draw::parts`).
+pub(super) fn fit(parts: &mut [Part], room: f32, well_expanded: bool) -> Density {
     if let Some(density) =
         [Density::Roomy, Density::Plain, Density::Tight].into_iter().find(|d| height(parts, *d) <= room)
     {
@@ -356,13 +439,16 @@ pub(super) fn fit(parts: &mut [Part], room: f32) -> Density {
     let density = Density::Tight;
     type Step = fn(&mut Part, usize);
     let well: Step = |part, keep| {
-        if let Part::Well { lines, more } = part
-            && lines.len() > keep
-        {
-            *more += lines.len() - keep;
-            lines.truncate(keep);
+        if let Part::Well { content_h, viewport_h, overflow, .. } = part {
+            let cap = keep as f32 * WELL_LINE + 2.0 * WELL_PAD_Y;
+            if *viewport_h > cap {
+                *viewport_h = cap;
+                *overflow = *content_h > *viewport_h + 0.5;
+            }
         }
     };
+    let noop: Step = |_, _| {};
+    let well_step = if well_expanded { noop } else { well };
     let rows: Step = |part, keep| {
         if let Part::Rows(rows) = part
             && rows.len() > keep
@@ -381,11 +467,11 @@ pub(super) fn fit(parts: &mut [Part], room: f32) -> Density {
         }
     };
     let steps: [(Step, usize); 9] = [
-        (well, 4),
+        (well_step, 4),
         (rows, 2),
         (preview, 10),
         (ask, 4),
-        (well, WELL_LEAST),
+        (well_step, WELL_LEAST),
         (rows, ROWS_LEAST),
         (preview, preview::LEAST_ROWS),
         (ask, ASK_LEAST),
@@ -646,7 +732,7 @@ fn permission(chat: &Chat, kind: &ItemKind, width: f32, scale: f32) -> Vec<Part>
     let Some(shown) = card.shown.as_ref() else { return Vec::new() };
     let can_answer = shown.matched && (card.answerable.is_some() || card.failed);
     let close = card.answerable.is_some() && card.step.is_none();
-    let (detail, more) = detail(kind);
+    let (detail, _more) = detail(kind);
     // The prompt's own first row says what is asked for ("Bash command").
     let title = shown.body.first().cloned().unwrap_or_else(|| tool_title(kind));
     let mut parts = vec![Part::Head { chip: String::new(), title, icon: tool_icon(kind), note: String::new(), close }];
@@ -674,10 +760,10 @@ fn permission(chat: &Chat, kind: &ItemKind, width: f32, scale: f32) -> Vec<Part>
     if !rows.is_empty() {
         parts.push(Part::Rows(rows));
     }
-    if is_plan(kind) {
+    if is_plan(kind) && detail.len() <= 1 {
         parts.push(Part::Rows(detail));
     } else if !detail.is_empty() {
-        parts.push(Part::Well { lines: detail, more });
+        parts.push(build_well(&detail, width, card.well_mono, card.well_expanded));
     }
     parts.push(ask(&shown.question, width, 14.0, scale));
     let rows =
@@ -1110,32 +1196,98 @@ impl Draw<'_> {
         }
     }
 
-    /// Lines of code in a well. An edit's lines keep their signs and get the diff's colours.
-    pub(super) fn well(&self, p: &mut Painter, r: Rect, lines: &[String], more: usize, colours: look::Diff) {
+    /// Bounded scrolling well for commands, diffs or file lists, with a scrollbar and "Show all"
+    /// / "Show less" bar when the content overflows.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn well(
+        &self,
+        p: &mut Painter,
+        chat: &mut Chat,
+        hits: &mut Vec<(Rect, Target)>,
+        r: Rect,
+        lines: &[WellLine],
+        content_h: f32,
+        viewport_h: f32,
+        overflow: bool,
+        colours: look::Diff,
+    ) {
         let pal = self.pal;
         let ground = if pal.dark { pal.field } else { pal.bar };
-        p.frame(r, 8.0, ground, look::edge(pal));
+        let edge = look::edge(pal);
+        let measured = p.measure(Face::Mono, MONO_SIZE, "MMMMMMMMMM") / 10.0;
+        if (measured - chat.question.well_mono).abs() > 0.05 {
+            chat.question.well_mono = measured;
+            chat.question.relayout = true;
+        }
+        let well_over = (content_h - viewport_h).max(0.0).floor();
+        chat.question.well_scroll = chat.question.well_scroll.clamp(0.0, well_over);
+        chat.question.well_rect = Some(r);
+        chat.question.well_over = well_over;
+        let scroll = chat.question.well_scroll;
+
+        p.frame(r, 8.0, ground, edge);
         let ink = colours.on(ground);
-        let clip = p.clip(r.inset(1.0));
-        for (i, line) in lines.iter().enumerate() {
-            let cy = r.y + WELL_PAD + WELL_LINE * (i as f32 + 0.5);
-            let tone = match line.chars().next() {
-                Some('+') if line.starts_with("+ ") => Some(ink.add),
-                Some('−') if line.starts_with("− ") => Some(ink.del),
-                _ => None,
+        let text_view = Rect::new(
+            r.x + 1.0,
+            r.y + WELL_PAD_Y,
+            (r.w - 2.0).max(0.0),
+            (viewport_h - 2.0 * WELL_PAD_Y).max(0.0),
+        );
+        let clip = p.clip(text_view);
+        let text_x = r.x + WELL_PAD_X;
+        let text_w = (r.w - 2.0 * WELL_PAD_X - if well_over > 0.5 { 8.0 } else { 0.0 }).max(24.0);
+        let first_line = (scroll / WELL_LINE).floor().max(0.0) as usize;
+        let visible_lines = (text_view.h / WELL_LINE).ceil() as usize + 2;
+        let end_line = (first_line + visible_lines).min(lines.len());
+        for (i, line) in lines[first_line..end_line].iter().enumerate() {
+            let idx = first_line + i;
+            let top = r.y + WELL_PAD_Y + idx as f32 * WELL_LINE - scroll;
+            let cy = top + WELL_LINE / 2.0;
+            let tone = match line.tone {
+                Some(WellTone::Add) => Some(ink.add),
+                Some(WellTone::Del) => Some(ink.del),
+                None => None,
             };
             if let Some(tone) = tone {
-                let row = Rect::new(r.x + 1.0, cy - WELL_LINE / 2.0, r.w - 2.0, WELL_LINE);
+                let row = Rect::new(r.x + 1.0, top, (r.w - 2.0).max(0.0), WELL_LINE);
                 p.fill(row, mix(ground, tone, if pal.dark { 0.17 } else { 0.13 }));
             }
-            p.text(Face::Mono, 12.5, r.x + 12.0, cy, line, pal.text, (r.w - 24.0).max(0.0));
-        }
-        if more > 0 {
-            let cy = r.y + WELL_PAD + WELL_LINE * (lines.len() as f32 + 0.5);
-            let note = format!("+{more} more {} in the terminal", if more == 1 { "line" } else { "lines" });
-            p.text(Face::Ui, 12.0, r.x + 12.0, cy, &note, pal.muted, (r.w - 24.0).max(0.0));
+            p.text(Face::Mono, MONO_SIZE, text_x, cy, &line.text, pal.text, text_w);
         }
         p.restore(clip);
+
+        if well_over > 0.5 {
+            let track = Rect::new(r.right() - 6.0, r.y + 6.0, 3.0, (viewport_h - 12.0).max(0.0));
+            if let Some(thumb) = thumb_rect(track, viewport_h, well_over, scroll) {
+                p.rbox(thumb, 1.5, pal.thumb);
+            }
+        }
+
+        if overflow {
+            let bar_y = r.y + viewport_h;
+            p.fill(Rect::new(r.x + 1.0, bar_y, (r.w - 2.0).max(0.0), p.px()), edge);
+            let bar = Rect::new(r.x + WELL_PAD_X, bar_y, (r.w - 2.0 * WELL_PAD_X).max(20.0), WELL_BAR_H);
+            let toggle_label = if chat.question.well_expanded { "Show less" } else { "Show all" };
+            let btn_w = (p.measure(Face::Semibold, 11.5, toggle_label) + 14.0).min(bar.w);
+            let btn = Rect::new(bar.right() - btn_w, bar.y + 3.0, btn_w, WELL_BAR_H - 6.0);
+            let target = Self::target(Hit::ToggleWell);
+            let hot = self.hover == Some(target);
+            if hot {
+                p.rbox(btn, 5.0, pal.hover);
+            }
+            p.text_center(Face::Semibold, 11.5, btn, toggle_label, if hot { pal.text } else { pal.accent });
+            hits.push((btn, target));
+
+            let info_w = (btn.x - bar.x - 8.0).max(0.0);
+            if info_w > 40.0 {
+                let info = if well_over > 0.5 {
+                    format!("{} lines · scroll to read all", lines.len())
+                } else {
+                    format!("{} lines", lines.len())
+                };
+                p.text(Face::Ui, 11.5, bar.x, bar.cy(), &info, pal.muted, info_w);
+            }
+        }
     }
 
     /// Draws a card from its parts, inside the card's box. A card taller than its box scrolls
@@ -1251,7 +1403,9 @@ impl Draw<'_> {
                     copied_row(p, Face::Semibold, 13.5, x, cy, row, pal.warn, w);
                 }
             }
-            Part::Well { lines, more } => self.well(p, Rect::new(x, y, w, h - WELL_GAP), lines, *more, colours),
+            Part::Well { lines, content_h, viewport_h, overflow } => {
+                self.well(p, chat, hits, Rect::new(x, y, w, h - WELL_GAP), lines, *content_h, *viewport_h, *overflow, colours);
+            }
             Part::Panel { rows, more } => {
                 for (i, row) in rows.iter().enumerate() {
                     let cy = y + PANEL_ROW * (i as f32 + 0.5);
@@ -1463,13 +1617,20 @@ mod tests {
         let parts = parts(&pane.chat, &pane.model, 700.0).expect("the permission card");
         assert!(matches!(&parts[0], Part::Head { title, chip, .. } if title == "Bash command" && chip.is_empty()));
         assert_eq!(parts[1], Part::Rows(vec!["Run the eviction benchmark".into()]));
-        assert_eq!(parts[2], Part::Well { lines: vec!["cargo bench -p tiles --bench eviction".into()], more: 0 });
+        assert!(
+            matches!(
+                &parts[2],
+                Part::Well { lines, overflow: false, .. }
+                    if lines.len() == 1 && lines[0].text == "cargo bench -p tiles --bench eviction"
+            ),
+            "{:?}",
+            parts[2]
+        );
         let command = parts
             .iter()
             .map(|part| match part {
-                Part::Rows(rows) | Part::Well { lines: rows, .. } => {
-                    rows.iter().filter(|r| r.contains("cargo bench")).count()
-                }
+                Part::Rows(rows) => rows.iter().filter(|r| r.contains("cargo bench")).count(),
+                Part::Well { lines, .. } => lines.iter().filter(|r| r.text.contains("cargo bench")).count(),
                 Part::Head { title, .. } => usize::from(title.contains("cargo bench")),
                 _ => 0,
             })
@@ -1585,7 +1746,7 @@ mod tests {
         let plain = height(&parts, Density::Plain);
         let tight = height(&parts, Density::Tight);
         assert!(roomy > plain && plain > tight);
-        let fitted = |room: f32| fit(&mut parts.clone(), room);
+        let fitted = |room: f32| fit(&mut parts.clone(), room, false);
         assert_eq!(fitted(roomy), Density::Roomy);
         assert_eq!(fitted(roomy - 1.0), Density::Plain);
         assert_eq!(fitted(plain - 1.0), Density::Tight);
@@ -1683,9 +1844,12 @@ mod tests {
         assert!(card.h > 0.0 && card.h <= room + 0.5 && chat(&mut st, id).question.docked());
         let laid = chat(&mut st, id).question.laid.clone().expect("the parts");
         assert!(
-            laid.iter()
-                .any(|part| matches!(part, Part::Well { lines, more } if lines.len() < 6 && lines.len() + more == 6)),
-            "the well is cut and counts what it left out: {laid:?}"
+            laid.iter().any(|part| matches!(
+                part,
+                Part::Well { lines, content_h, viewport_h, overflow: true }
+                    if lines.len() >= 6 && *content_h > *viewport_h
+            )),
+            "the well keeps every line inside a bounded scrolling box with Show all: {laid:?}"
         );
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..30 {
@@ -1699,10 +1863,60 @@ mod tests {
                 Hit::Option(i) => Some(*i),
                 _ => None,
             }));
-            assert!(chat(&mut st, id).question_wheel(card.cx(), card.cy(), -1.0), "the card takes the wheel");
+            let _ = chat(&mut st, id).question_wheel(card.cx(), card.cy(), -1.0);
             shots::frame_at(&mut st, &mut anim, later, short);
         }
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "every choice, No included, is reachable");
+    }
+
+    /// A long command or file list stays in its own bounded scrolling well with a "Show all" /
+    /// "Show less" toggle, and scrolling the wheel over the well moves the well rather than the
+    /// whole card.
+    #[test]
+    fn a_long_command_uses_its_own_bounded_scrolling_well_with_show_all() {
+        // 12 lines (> 8-line collapsed well, within terminal BODY_ROWS=16) so the transcript-paired
+        // permission card renders the command in its own bounded scrolling well.
+        let long_cmd = (1..=12).map(|n| format!("echo step_{n} --file src/module_{n}.rs")).collect::<Vec<_>>().join("\n");
+        let screen = shots::PERMISSION
+            .replace("● Bash(cargo bench -p tiles --bench eviction)", "● Bash(echo step_1…)")
+            .replace(
+                " cargo bench -p tiles --bench eviction\n",
+                &long_cmd.lines().map(|l| format!(" {l}\n")).collect::<String>(),
+            );
+        let (_demo, mut st, id, later) = window((BENCH.0, BENCH.1, &long_cmd), &screen);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        let well_rect = chat(&mut st, id).question.well_rect.expect("the well painted");
+        let well_over = chat(&mut st, id).question.well_over;
+        assert!(well_over > 0.5, "12 lines overflow the 8-line collapsed well");
+        assert_eq!(chat(&mut st, id).question.scroll, 0.0, "the whole card did not need to scroll");
+        assert!(card_hits(&st).iter().any(|(_, h)| *h == Hit::ToggleWell), "Show all toggle is shown");
+        // Wheel over the well scrolls only the well.
+        assert!(chat(&mut st, id).question_wheel(well_rect.cx(), well_rect.cy(), -1.0));
+        assert!(chat(&mut st, id).question.well_scroll > 0.0);
+        assert_eq!(chat(&mut st, id).question.scroll, 0.0);
+        // Clicking Show all expands the well to hold all 12 lines.
+        let collapsed_h = well_rect.h;
+        assert!(press(shots::tab(&mut st, id), later, Hit::ToggleWell));
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        let expanded_rect = chat(&mut st, id).question.well_rect.expect("expanded well");
+        assert!(expanded_rect.h > collapsed_h, "Show all expanded the well: {collapsed_h} -> {}", expanded_rect.h);
+        assert_eq!(chat(&mut st, id).question.well_over, 0.0, "all 12 lines fit in expanded well");
+        // Clicking Show less collapses it again and resets scroll.
+        assert!(press(shots::tab(&mut st, id), later, Hit::ToggleWell));
+        shots::frame_at(&mut st, &mut anim, later, WINDOW);
+        assert_eq!(chat(&mut st, id).question.well_scroll, 0.0);
+        assert!(chat(&mut st, id).question.well_over > 0.5);
+
+        // Long unbroken file paths or 30-line lists wrap cleanly without truncating any character.
+        let files: Vec<String> = (1..=30).map(|n| format!("crates/core/src/very/long/subpath/file_{n:02}.rs")).collect();
+        let Part::Well { lines, content_h, viewport_h, overflow } = build_well(&files, 320.0, 7.5, false) else {
+            panic!("well");
+        };
+        assert!(overflow && content_h > viewport_h);
+        assert_eq!(viewport_h, WELL_COLLAPSED_H);
+        assert!(lines.len() >= 30 && lines.iter().map(|l| l.text.as_str()).collect::<String>().contains("file_30.rs"));
     }
 
     /// A question on a new session was laid out where the greeting stands, in the middle of the
@@ -1810,7 +2024,7 @@ mod tests {
             Part::Foot { left: Vec::new(), text: "", right: vec![("Open terminal", Hit::Open)] },
         ];
         let full = height(&parts, Density::Tight);
-        fit(&mut parts, full - 60.0);
+        fit(&mut parts, full - 60.0, false);
         assert!(matches!(parts[1], Part::Ask { lines, .. } if lines < ASK_LINES));
     }
 

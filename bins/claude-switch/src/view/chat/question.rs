@@ -367,6 +367,8 @@ pub enum Hit {
     ScreenCancel,
     /// Scroll a long permission prompt on (nothing is sent).
     More,
+    /// Expand or collapse a long command / file list well (nothing is sent).
+    ToggleWell,
     /// In Claude Code's list of blocked calls: Enter on the highlighted call (approve, or unmark).
     Approve,
     /// In that list: `r` on the highlighted call (retry, or make a retry an approval).
@@ -594,6 +596,14 @@ pub(super) struct Card {
     /// box uses it; `natural` stays the content's own height (for the wheel).
     tallest: Option<(KeptKey, f32)>,
     scroll: f32,
+    /// Scroll offset and expanded toggle for a permission card's command/file well.
+    pub(super) well_scroll: f32,
+    pub(super) well_expanded: bool,
+    /// Last painted well geometry and overflow, for wheel routing.
+    pub(super) well_rect: Option<Rect>,
+    pub(super) well_over: f32,
+    /// Measured monospace character width for wrapping well lines (0 before first paint).
+    pub(super) well_mono: f32,
     /// The scale the card was last painted at (0 before the first paint), and that it changed:
     /// the question is measured at it.
     painted_scale: f32,
@@ -742,6 +752,35 @@ impl Card {
     pub(super) fn scroll_parts(&mut self, over: f32) -> f32 {
         self.scroll = self.scroll.clamp(0.0, over.max(0.0));
         self.scroll
+    }
+
+    /// The wheel over a scrollable command/file well: true when the well scrolled.
+    pub(in crate::view::chat) fn wheel_well(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        let Some(well) = self.well_rect else { return false };
+        if !well.contains(x, y) || self.well_over <= 0.5 {
+            return false;
+        }
+        let delta = if dy.abs() <= 2.0 {
+            if dy < 0.0 { cards::WHEEL_STEP } else { -cards::WHEEL_STEP }
+        } else {
+            -dy
+        };
+        let next = (self.well_scroll + delta).clamp(0.0, self.well_over);
+        if (next - self.well_scroll).abs() > 0.25 {
+            self.well_scroll = next;
+            return true;
+        }
+        false
+    }
+
+    /// Toggles the well between bounded collapsed height and expanded height.
+    pub(super) fn toggle_well(&mut self) {
+        self.well_expanded = !self.well_expanded;
+        if !self.well_expanded {
+            self.well_scroll = 0.0;
+        }
+        self.laid = None;
+        self.relayout = true;
     }
 
     /// The wheel over a card taller than its room: true when the card took it.
@@ -1485,9 +1524,19 @@ impl Chat {
         if self.question.prompt != prompt {
             self.question.prompt_view = prompt::View::default();
             self.question.prompt = prompt;
+            self.question.well_scroll = 0.0;
+            self.question.well_expanded = false;
+            self.question.well_rect = None;
+            self.question.well_over = 0.0;
             changed = true;
         }
-        changed |= self.question.shown != shown;
+        if self.question.shown != shown {
+            self.question.well_scroll = 0.0;
+            self.question.well_expanded = false;
+            self.question.well_rect = None;
+            self.question.well_over = 0.0;
+            changed = true;
+        }
         self.question.approval = shown.is_some();
         let answerable = pending.as_ref().filter(|_| !self.question.failed).filter(|p| match p.kind {
             Kind::Question(questions) => questions.is_some_and(answerable),
@@ -1701,7 +1750,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     let before = pane.chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
     let chat = &mut pane.chat;
-    if !matches!(hit, Hit::Open | Hit::Denials(_))
+    if !matches!(hit, Hit::Open | Hit::Denials(_) | Hit::ToggleWell)
         && chat
             .question
             .painted_revision
@@ -1733,6 +1782,10 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         }
         Hit::Open => {
             chat.open_drawer();
+            return true;
+        }
+        Hit::ToggleWell => {
+            chat.question.toggle_well();
             return true;
         }
         Hit::Denials(_) | Hit::Review | Hit::AskRetry => return denials::press(tab, now, hit),
@@ -2384,9 +2437,8 @@ const CHOICE: f32 = 28.0;
 const LINE: f32 = 16.0;
 const FIELD: f32 = 30.0;
 const STATUS: f32 = 22.0;
-const DETAIL_LINES: usize = 6;
-/// The plan's lines a card built from the request alone shows (the conversation does not).
-const PLAN_LINES: usize = 60;
+/// Maximum lines kept for a tool's detail well so huge inputs remain bounded in memory.
+const MAX_WELL_LINES: usize = 4000;
 /// The summary of a call built from its request alone (`stream_card`), never a transcript's.
 pub(super) const REQUEST_SUMMARY: &str = "\u{0}request";
 const BODY_LINES: usize = 4;
@@ -2404,7 +2456,8 @@ fn copied_row(p: &mut Painter, face: Face, size: f32, x: f32, cy: f32, text: &st
     }
 }
 
-/// The tool call as the transcript has it, a few lines for the card, and how many more it has.
+/// The tool call as the transcript has it: all lines for the scrollable well, plus any lines
+/// past `MAX_WELL_LINES`.
 pub(super) fn detail(kind: &ItemKind) -> (Vec<String>, usize) {
     let ItemKind::Tool { summary, file_path, card, .. } = kind else { return (Vec::new(), 0) };
     if is_plan(kind) {
@@ -2413,8 +2466,8 @@ pub(super) fn detail(kind: &ItemKind) -> (Vec<String>, usize) {
             && let Some(ToolCard::Plan(plan)) = card
         {
             let mut lines: Vec<String> = plan.lines().map(str::to_owned).collect();
-            let more = lines.len().saturating_sub(PLAN_LINES);
-            lines.truncate(PLAN_LINES);
+            let more = lines.len().saturating_sub(MAX_WELL_LINES);
+            lines.truncate(MAX_WELL_LINES);
             return (lines, more);
         }
         return (vec!["The plan is shown above, in the conversation.".to_owned()], 0);
@@ -2424,10 +2477,14 @@ pub(super) fn detail(kind: &ItemKind) -> (Vec<String>, usize) {
         Some(ToolCard::Edit { path, added, removed, lines, .. }) => {
             std::iter::once(format!("{path}  +{added} −{removed}")).chain(lines.iter().cloned()).collect()
         }
-        _ => file_path.iter().cloned().chain(std::iter::once(summary.clone()).filter(|s| !s.is_empty())).collect(),
+        _ => file_path
+            .iter()
+            .flat_map(|s| s.lines().map(str::to_owned))
+            .chain(summary.lines().map(str::to_owned).filter(|s| !s.is_empty()))
+            .collect(),
     };
-    let more = lines.len().saturating_sub(DETAIL_LINES);
-    lines.truncate(DETAIL_LINES);
+    let more = lines.len().saturating_sub(MAX_WELL_LINES);
+    lines.truncate(MAX_WELL_LINES);
     (lines, more)
 }
 
@@ -2532,6 +2589,10 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         chat.question.natural = 0.0;
         chat.question.tallest = None;
         chat.question.scroll = 0.0;
+        chat.question.well_scroll = 0.0;
+        chat.question.well_expanded = false;
+        chat.question.well_rect = None;
+        chat.question.well_over = 0.0;
         return;
     };
     chat.question.natural = wanted;
@@ -2545,7 +2606,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         let mut h = wanted.min(room);
         if let Some(parts) = &mut parts {
             // Denser, then shorter where it can be read elsewhere; what still does not fit scrolls.
-            chat.question.density = cards::fit(parts, room - denied_row);
+            chat.question.density = cards::fit(parts, room - denied_row, chat.question.well_expanded);
             chat.question.natural = cards::height(parts, chat.question.density) + denied_row;
             let question = card_call(&chat.question, model)
                 .filter(|p| matches!(p.kind, Kind::Question(Some(_))))
@@ -2622,6 +2683,8 @@ impl Draw<'_> {
         chat.question.painted_form = None;
         chat.question.painted_revision = Some((chat.question.revision, chat.question.form.page));
         chat.question.painted_tasks = chat.question.agents.iter().map(|a| a.task.clone()).collect();
+        chat.question.well_rect = None;
+        chat.question.well_over = 0.0;
         let r = chat.question.rect;
         // What was laid out can have nothing left to show by the time it is drawn: "Run in
         // background" went onto the command's own line while the conversation was drawn in this
