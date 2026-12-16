@@ -22,8 +22,8 @@ use super::hub::{Hub, HubConfig};
 use super::link::{CancelHandle, HttpClient, LinkConfig, Registration};
 use super::session::Chat;
 use super::types::{
-    Ask, Attach, Command, Decision, FieldKind, LinkState, ModelRef, Port, Request, RunState, SendState, Status, Unsent,
-    Update,
+    Ask, Attach, Command, CompactionState, Decision, FieldKind, LinkState, ModelRef, Port, Request, RunState,
+    SendState, Status, Unsent, Update,
 };
 use super::{new_message_id, new_session_id};
 
@@ -1228,4 +1228,188 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
             .count();
         assert_eq!(count, 1, "server must hold strictly one copy of {msg_id}");
     }
+}
+
+#[test]
+#[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
+fn live_13_compact_streams_progress_and_records_compaction_summary() {
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let hub = Hub::with_config(live_hub_config(reg.clone()));
+    let mut win = WindowChat::open(&hub, Attach { folder: workspace.clone(), ..Attach::default() });
+    win.wait_ready();
+
+    win.send_text("[SCENARIO:plain] First turn before compact.");
+    win.wait_until(TIMEOUT, "first turn idle", |w| {
+        w.status.session.is_some()
+            && w.status.run == RunState::Idle
+            && w.assistant_texts().iter().any(|t| t.contains("Plain reply from stub-alpha."))
+    });
+    win.send_text("[SCENARIO:plain] Second turn before compact.");
+    win.wait_until(TIMEOUT, "second turn idle", |w| {
+        w.status.run == RunState::Idle && w.count_prompt("Second turn before compact.") == 1
+    });
+
+    win.send(Command::Compact);
+    let mut saw_compacting = false;
+    win.wait_until(TIMEOUT, "compaction finished with summary record", |w| {
+        if w.status.compaction.is_active() {
+            saw_compacting = true;
+        }
+        let has_record = w.items.values().any(|i| {
+            matches!(
+                &i.kind,
+                ItemKind::Notice { kind: NoticeKind::Compaction, text }
+                    if text.contains("Compacted summary:") || !text.trim().is_empty()
+            )
+        });
+        w.status.compaction == CompactionState::Idle && w.status.run == RunState::Idle && has_record
+    });
+    assert!(saw_compacting, "expected live CompactionState progress during /compact");
+
+    // Reattach a fresh WindowChat and verify the persisted `type: "compaction"` record loads cleanly.
+    let session = win.status.session.clone().expect("session id");
+    let fresh_hub = Hub::with_config(live_hub_config(reg));
+    let mut fresh =
+        WindowChat::open(&fresh_hub, Attach { folder: workspace, session: Some(session), ..Attach::default() });
+    fresh.wait_until(TIMEOUT, "fresh attach sees persisted compaction record", |w| {
+        w.status.loaded
+            && w.items.values().any(|i| {
+                matches!(
+                    &i.kind,
+                    ItemKind::Notice { kind: NoticeKind::Compaction, text } if !text.trim().is_empty()
+                )
+            })
+    });
+}
+
+#[test]
+#[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
+fn live_14_undo_redo_stages_restores_files_and_interrupts_running_turn() {
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let target_file = workspace.join("undo_target.txt");
+    std::fs::write(&target_file, "undo-before\n").expect("reset undo_target.txt");
+
+    let hub = Hub::with_config(live_hub_config(reg));
+    let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
+    win.wait_ready();
+
+    // Turn 1: baseline turn that remains visible after undo.
+    win.send_text("[SCENARIO:plain] Baseline turn before edit.");
+    win.wait_until(TIMEOUT, "baseline turn idle", |w| {
+        w.status.session.is_some()
+            && w.status.run == RunState::Idle
+            && w.count_prompt("Baseline turn before edit.") == 1
+    });
+
+    // Turn 2: edits undo_target.txt from "undo-before" -> "undo-after".
+    win.send_text("[SCENARIO:edit-for-undo] Modify undo_target.txt.");
+    win.wait_until(TIMEOUT, "edit-for-undo completed", |w| {
+        w.status.run == RunState::Idle && w.assistant_texts().iter().any(|t| t.contains("Updated undo_target.txt."))
+    });
+    let after_edit = std::fs::read_to_string(&target_file).expect("read undo_target after edit");
+    assert!(after_edit.contains("undo-after"), "expected undo-after on disk, got: {after_edit:?}");
+
+    let turn2_id = win
+        .items
+        .values()
+        .find_map(|item| match &item.kind {
+            ItemKind::Prompt { text, uuid: Some(id), .. } if text.contains("Modify undo_target.txt.") => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .expect("Turn 2 prompt uuid");
+
+    // Stage revert at Turn 2 with files=true -> restores prompt, hides Turn 2, restores file!
+    win.send(Command::RevertStage { message_id: turn2_id.clone(), files: true });
+    win.wait_until(TIMEOUT, "revert staged at turn 2", |w| {
+        w.status.revert_busy.is_none()
+            && w.status.revert.as_ref().is_some_and(|r| r.message_id == turn2_id)
+            && w.count_prompt("Modify undo_target.txt.") == 0
+            && w.count_prompt("Baseline turn before edit.") == 1
+            && w.put_backs.iter().any(|t| t.contains("Modify undo_target.txt."))
+    });
+    assert_eq!(
+        win.put_backs.iter().filter(|t| t.contains("Modify undo_target.txt.")).count(),
+        1,
+        "reverted prompt must be restored into the box strictly once"
+    );
+    let after_undo = std::fs::read_to_string(&target_file).expect("read undo_target after undo");
+    assert!(
+        after_undo.contains("undo-before"),
+        "expected undo_target.txt restored to undo-before, got: {after_undo:?}"
+    );
+
+    // Redo clears the revert boundary, restores Turn 2 in transcript and undo-after on disk!
+    win.send(Command::RevertClear);
+    win.wait_until(TIMEOUT, "redo cleared revert", |w| {
+        w.status.revert_busy.is_none() && w.status.revert.is_none() && w.count_prompt("Modify undo_target.txt.") == 1
+    });
+    let after_redo = std::fs::read_to_string(&target_file).expect("read undo_target after redo");
+    assert!(
+        after_redo.contains("undo-after"),
+        "expected undo_target.txt restored to undo-after after redo, got: {after_redo:?}"
+    );
+
+    // Part B: Undo while a turn is actively running -> interrupts, waits for idle, then stages!
+    win.send_text("[SCENARIO:slow-answer] Running turn to undo.");
+    win.wait_until(TIMEOUT, "slow turn running with delivered prompt", |w| {
+        w.status.run == RunState::Running
+            && w.assistant_texts().iter().any(|t| t.contains("chunk-01"))
+            && w.items.values().any(|i| {
+                matches!(&i.kind, ItemKind::Prompt { text, uuid: Some(_), .. } if text.contains("Running turn to undo."))
+            })
+    });
+    let turn3_id = win
+        .items
+        .values()
+        .find_map(|item| match &item.kind {
+            ItemKind::Prompt { text, uuid: Some(id), .. } if text.contains("Running turn to undo.") => Some(id.clone()),
+            _ => None,
+        })
+        .expect("Turn 3 prompt uuid");
+
+    win.send(Command::RevertStage { message_id: turn3_id.clone(), files: true });
+    win.wait_until(TIMEOUT, "running turn interrupted and reverted", |w| {
+        w.status.run == RunState::Idle
+            && w.status.revert_busy.is_none()
+            && w.status.revert.as_ref().is_some_and(|r| r.message_id == turn3_id)
+            && w.count_prompt("Running turn to undo.") == 0
+            && w.put_backs.iter().any(|t| t.contains("Running turn to undo."))
+    });
+
+    // Sending a new prompt while reverted commits the revert cleanly!
+    win.send_text("[SCENARIO:plain] Branch after running undo.");
+    win.wait_until(TIMEOUT, "branch after undo committed and settled", |w| {
+        w.status.run == RunState::Idle
+            && w.status.revert.is_none()
+            && w.count_prompt("Branch after running undo.") == 1
+            && w.count_prompt("Running turn to undo.") == 0
+    });
+}
+
+#[test]
+#[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
+fn live_15_slash_command_catalog_and_dispatch() {
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let workspace = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let hub = Hub::with_config(live_hub_config(reg));
+    let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
+    win.wait_until(TIMEOUT, "ready with ping-stub in command catalog", |w| {
+        matches!(w.status.link, LinkState::Ready { .. }) && w.status.commands.iter().any(|c| c.name == "ping-stub")
+    });
+
+    win.send(Command::Slash {
+        name: "ping-stub".into(),
+        text: "hello-args".into(),
+        raw: "/ping-stub hello-args".into(),
+    });
+    win.wait_until(TIMEOUT, "ping-stub command executed and answered", |w| {
+        w.status.session.is_some()
+            && w.status.run == RunState::Idle
+            && w.count_prompt("Custom slash command ran with: hello-args") == 1
+            && w.assistant_texts().iter().any(|t| t.contains("Plain reply from stub-alpha."))
+    });
 }

@@ -42,6 +42,24 @@ def _advertised_tool_names(body: dict[str, Any]) -> set[str]:
     return names
 
 
+def _is_compaction_request(messages: list[dict[str, Any]], _tools: set[str]) -> bool:
+    # OpenCode keeps the session's tool definitions in the compaction request to preserve
+    # prompt cache prefixes, and appends a compaction instruction as the latest user message.
+    last_user = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            last_user = _extract_text(m.get("content")).lower()
+            break
+    if not last_user:
+        return False
+    return (
+        "summarize the conversation above into a structured summary" in last_user
+        or "update the existing checkpoint in the conversation above" in last_user
+        or "did not fill in the required summary template" in last_user
+        or "provide a detailed prompt for continuing our conversation" in last_user
+    )
+
+
 def _analyze_messages(messages: list[dict[str, Any]]) -> tuple[str | None, int, str]:
     """Return (scenario_tag, tool_results_since_last_user, last_user_text)."""
     last_user_idx = -1
@@ -330,6 +348,21 @@ class StubLLMServer:
                     )
                     return
 
+                # Route compaction summarization requests cleanly before scenario tags.
+                if _is_compaction_request(messages, tools):
+                    self._stream_text(
+                        model,
+                        cmpl_id,
+                        text_chunks=[
+                            "## Objective\n- Compacted summary: earlier turns were condensed for continued work.\n\n",
+                            "## Requirements\n- (none)\n\n## Decisions\n- (none)\n\n",
+                            "## Work State\n### Completed\n- Completed earlier stub turns.\n\n### Active\n- (none)\n\n### Blocked\n- (none)\n\n",
+                            "## Next Move\n1. Continue with the next prompt.\n\n## Relevant Files\n- (none)\n\n## Important Context\n- Stub compaction checkpoint.\n",
+                        ],
+                        delay_s=0.06,
+                    )
+                    return
+
                 # Route by scenario tag.
                 if tag == "error":
                     self._send_json(
@@ -363,6 +396,26 @@ class StubLLMServer:
 
                 if tag == "fast":
                     self._stream_text(model, cmpl_id, text_chunks=["ok"], delay_s=0.0)
+                    return
+
+                if tag == "edit-for-undo":
+                    if tool_count == 0:
+                        if "edit" in tools:
+                            self._stream_tool_call(
+                                model,
+                                cmpl_id,
+                                "edit",
+                                {
+                                    "path": "undo_target.txt",
+                                    "oldString": "undo-before",
+                                    "newString": "undo-after",
+                                },
+                            )
+                        else:
+                            code = 'return await tools.edit({ path: "undo_target.txt", oldString: "undo-before", newString: "undo-after" });'
+                            self._stream_tool_call(model, cmpl_id, "execute", {"code": code})
+                    else:
+                        self._stream_text(model, cmpl_id, text_chunks=["Updated undo_target.txt."])
                     return
 
                 if tag == "direct-tools":

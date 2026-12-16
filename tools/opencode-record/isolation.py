@@ -126,6 +126,12 @@ class IsolatedRoot:
         config_obj = {
             "update": "disable",
             "model": "stub/stub-alpha",
+            "commands": {
+                "ping-stub": {
+                    "description": "Stub custom slash command for live test",
+                    "template": "[SCENARIO:plain] Custom slash command ran with: $ARGUMENTS",
+                }
+            },
             "providers": {
                 "stub": {
                     "name": "Stub Local",
@@ -168,6 +174,34 @@ class IsolatedRoot:
             "line-one\nline-two-before\ncodemode-before\nline-four\n",
             encoding="utf-8",
         )
+        (workspace / "undo_target.txt").write_text(
+            "undo-before\n",
+            encoding="utf-8",
+        )
+
+        # Initialize a local git repo inside the isolated workspace so OpenCode's
+        # snapshot engine can track and restore files during revert/stage & redo.
+        git_env = {
+            **os.environ,
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        for git_cmd in (
+            ["git", "init", "-q"],
+            ["git", "config", "user.email", "stub@local"],
+            ["git", "config", "user.name", "Stub"],
+            ["git", "add", "sample.txt", "undo_target.txt"],
+            ["git", "commit", "-q", "-m", "seed workspace"],
+        ):
+            subprocess.run(
+                git_cmd,
+                cwd=str(workspace),
+                env=git_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
 
         return cls(
             root=root,
@@ -188,6 +222,10 @@ class IsolatedRoot:
     def reset_workspace_files(self) -> None:
         (self.workspace / "sample.txt").write_text(
             "line-one\nline-two-before\ncodemode-before\nline-four\n",
+            encoding="utf-8",
+        )
+        (self.workspace / "undo_target.txt").write_text(
+            "undo-before\n",
             encoding="utf-8",
         )
 
