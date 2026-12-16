@@ -139,11 +139,11 @@ with the arrow keys and press Enter, double-click it or choose it in Ctrl+K. If 
 would change a pressed row or displace the selection from the palette results, reopen
 Ctrl+K to see them. Both clicks in Sessions must hit the same target. A selected row
 follows its session ID across refreshes. Enter verifies the folder and project displayed
-when you press it. Switch reuses an open tab when possible. A terminal’s launch ID and
-folder are the only available hint if someone changed sessions inside the terminal.
-While a picker or chat is in front of a terminal, Switch ignores the hidden terminal’s launch
-ID when looking for an open session.
-For a new tab, **Use Switch's own chat for new
+when you press it. Switch focuses an existing Switch chat for that session, even when
+new tabs default to terminals. A terminal can switch sessions after launch. OpenCode’s
+`/api/session/active` reports running agents across the server and cannot tell Switch
+which session a terminal displays. Switch therefore leaves existing terminals alone.
+If no chat has the session, **Use Switch's own chat for new
 OpenCode tabs** chooses native chat or `opencode --session`. The first terminal launch
 asks for confirmation. Switch verifies the ID, directory, project and root status before
 opening or reusing a tab, after any confirmation. During that check Switch ignores input

@@ -588,7 +588,7 @@ impl crate::tabs::Tab {
             return false;
         }
         match self.opencode_lookup {
-            None => self.visible_opencode_terminal_session() == Some(sid),
+            None => self.opencode_companion.as_deref() == Some(sid),
             Some(TerminalLookup::Confirm) if self.id < other.id => {
                 self.pending_opencode.as_ref().and_then(|p| p.candidate.as_ref()).is_some_and(|c| c.id == sid)
             }

@@ -126,7 +126,7 @@ fn late_history_preserves_the_palette_query_and_claude_selection() {
 }
 
 #[test]
-fn terminal_confirms_once_then_reuses_session() {
+fn terminal_confirms_once_then_launches_each_pick_separately() {
     let mut st = demo();
     st.config.opencode_chat = false;
     seed(&mut st);
@@ -139,9 +139,55 @@ fn terminal_confirms_once_then_reuses_session() {
     st.open_history(Choice::new(&st.oc_history.rows[0]));
     assert_eq!(st.tabs.list.len(), 2);
     st.open_history(Choice::new(&st.oc_history.rows[1]));
-    assert_eq!(st.tabs.active, Some(tab));
-    assert_eq!(st.tabs.list.len(), 2);
+    assert_ne!(st.tabs.active, Some(tab));
+    assert_eq!(st.tabs.list.len(), 3);
+    assert_eq!(st.tabs.shown().unwrap().opencode_companion.as_deref(), Some("ses_b"));
 }
+
+#[test]
+fn verified_pick_skips_a_terminal_that_switched_sessions_and_prefers_chat() {
+    for palette in [false, true] {
+        let mut st = demo();
+        let scratch = Scratch::created("oc-tui-switch");
+        let folder = scratch.to_path_buf();
+        let server = fake(&mut st, &folder);
+        st.replace_history(vec![history_row("ses_a", "Atlas", folder.clone(), 1)]);
+        st.opencode_terminal_warned = true;
+        let start = crate::opencode_tab::Start::Session("ses_a".into());
+        let terminal = st.open_opencode_tab(&folder, start).unwrap();
+        let tab = st.tabs.get_mut(terminal).unwrap();
+        tab.term.feed(b"OpenCode - ses_b");
+        assert_eq!(tab.opencode_companion.as_deref(), Some("ses_a"));
+        let mut chat = None;
+        for default_chat in [true, false] {
+            st.config.opencode_chat = default_chat;
+            st.show_sessions();
+            server.on_next(
+                "GET",
+                "/api/session/ses_a",
+                ResponseAction::Json {
+                    status: 200,
+                    body: json!({"data":{"id":"ses_a","projectID":"original","location":{"directory":folder}}}),
+                },
+            );
+            if palette {
+                st.open_palette();
+                let entry = *st.oc_history.palette.keys().next().unwrap();
+                st.palette = None;
+                st.command(Instant::now(), entry, None);
+            } else {
+                st.open_history(Choice::new(&st.oc_history.rows[0]));
+            }
+            finish(&mut st);
+            let shown = st.tabs.shown().unwrap();
+            assert_ne!(shown.id, terminal);
+            assert_eq!(shown.opencode_chat_session().as_deref(), Some("ses_a"));
+            assert_eq!(shown.id, *chat.get_or_insert(shown.id));
+            assert_eq!(st.tabs.list.len(), 2);
+        }
+    }
+}
+
 #[test]
 fn history_badge_and_switch_offscreen() {
     let mut st = readme_shots::window(true);
@@ -261,7 +307,7 @@ fn stale_palette_verifies_the_displayed_folder_and_project() {
 }
 
 #[test]
-fn reuse_focuses_main_and_ignores_a_dead_opencode_with_a_shell() {
+fn picking_leaves_a_split_terminal_alone_even_after_opencode_exits() {
     let mut st = demo();
     st.config.opencode_chat = false;
     seed(&mut st);
@@ -272,17 +318,17 @@ fn reuse_focuses_main_and_ignores_a_dead_opencode_with_a_shell() {
     let mut term = crate::term::Term::empty(st.grid);
     term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
     let shell = st.tabs.get_mut(tab).unwrap().panes.split(crate::panes::Axis::Right, term).unwrap();
+    st.focus_pane(shell);
     st.show_sessions();
     st.open_history(choice.clone());
-    assert_eq!(st.tabs.active, Some(tab));
-    assert_eq!(st.tabs.shown().unwrap().focused_pane(), crate::panes::MAIN);
-    st.focus_pane(shell);
+    assert_ne!(st.tabs.active, Some(tab));
+    assert_eq!(st.tabs.get(tab).unwrap().focused_pane(), shell);
     st.tabs.get_mut(tab).unwrap().term.ended = Some(mdshared_pty::Exit { code: Some(0), signal: None });
     assert!(st.tabs.get(tab).unwrap().any_running());
     st.show_sessions();
     st.open_history(choice);
     assert_ne!(st.tabs.active, Some(tab));
-    assert_eq!(st.tabs.list.len(), 2);
+    assert_eq!(st.tabs.list.len(), 3);
 }
 
 #[test]

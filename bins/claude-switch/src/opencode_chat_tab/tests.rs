@@ -850,7 +850,6 @@ fn flip_keeps_terminal_until_selected_chat_has_attached() {
     st.drain_opencode_chats(now);
     let tab = st.tabs.shown().unwrap();
     assert_eq!(tab.opencode_companion.as_deref(), Some("ses_start"));
-    assert_eq!(tab.visible_opencode_terminal_session(), None);
     assert!(tab.owns_opencode_chat("ses_other") && !tab.owns_opencode_chat("ses_start"));
     assert_eq!(tab.opencode_chat_session().as_deref(), Some("ses_other"));
     assert!(tab.flipping == Some(Transition::Attaching));

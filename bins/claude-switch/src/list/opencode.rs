@@ -281,13 +281,8 @@ impl AppState {
 
     pub fn open_history(&mut self, choice: Choice) {
         self.oc_history.suppress_repeats();
-        let id = &choice.target.id;
         let chat = self.config.opencode_chat;
-        if !chat
-            && !self.opencode_terminal_warned
-            && !self.has_history_chat(id)
-            && self.history_terminal(id, &choice.folder).is_none()
-        {
+        if !chat && !self.opencode_terminal_warned && !self.has_history_chat(&choice.target.id) {
             self.confirm_history(choice);
         } else {
             self.verify_history(choice, chat);
@@ -303,19 +298,6 @@ impl AppState {
         });
     }
 
-    fn history_terminal(&self, id: &str, folder: &std::path::Path) -> Option<u64> {
-        self.tabs
-            .list
-            .iter()
-            .find(|t| {
-                t.visible_opencode_terminal_session() == Some(id)
-                    && t.opencode
-                        .as_deref()
-                        .is_some_and(|dir| crate::opencode_chat::session::listing::same_folder(dir, folder))
-                    && (t.term.running() || (self.source.is_demo() && t.term.ended.is_none()))
-            })
-            .map(|t| t.id)
-    }
     fn has_history_chat(&self, id: &str) -> bool {
         self.tabs.list.iter().any(|tab| tab.owns_opencode_chat(id))
     }
@@ -353,12 +335,8 @@ impl AppState {
 
     fn open_verified_history(&mut self, choice: Choice, chat: bool) {
         let existing_chat = self.has_history_chat(&choice.target.id);
-        if !existing_chat && let Some(tab) = self.history_terminal(&choice.target.id, &choice.folder) {
-            self.show_tab(tab);
-            self.focus_pane(crate::panes::MAIN);
-            return;
-        }
-        // The old tab could have exited during the check.
+        // A TUI can switch sessions after launch. Verification proves the session
+        // exists, not which terminal displays it. Only a chat can be reused.
         if !existing_chat && !chat && !self.opencode_terminal_warned {
             self.confirm_history(choice);
             return;
