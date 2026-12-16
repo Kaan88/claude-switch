@@ -1,0 +1,139 @@
+name: OpenCode compatibility
+
+'on':
+  schedule:
+    - cron: '43 5 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Check this branch, tag or commit instead of the workflow commit. Marks nothing as checked.'
+        required: false
+        default: ''
+      only:
+        description: 'Comma-separated live, fixtures or recorder numbers (e.g. live,01,03). Opens no issue and marks nothing.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opencode-compat
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Find the newest OpenCode release
+        id: find
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          [[ "$REF" =~ ^[0-9A-Za-z._/-]{0,200}$ ]] || exit 1
+          tag="$(curl -fsSL --max-time 30 https://api.github.com/repos/anomalyco/opencode/releases/latest | jq -r .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || exit 1
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: seen
+        with:
+          path: opencode-compat-marker
+          key: opencode-compat-${{ steps.find.outputs.version }}
+          lookup-only: true
+      - id: decide
+        run: echo "run=${{ github.event_name == 'workflow_dispatch' || steps.seen.outputs.cache-hit != 'true' }}" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: version
+    if: needs.version.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+    outputs:
+      Linux: ${{ steps.checked.outputs.Linux }}
+      Windows: ${{ steps.checked.outputs.Windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Install Linux build dependencies and fonts
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
+            fonts-inter fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Check native chat and replay fresh recordings
+        id: checked
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'compat'
+          pwsh -NoProfile -File tools/opencode-compat.ps1 -Version $env:VERSION -Only "$env:ONLY" -Out $out
+          $code = $LASTEXITCODE
+          $report = Join-Path $out 'report.md'
+          if (Test-Path $report) {
+            Get-Content $report >> $env:GITHUB_STEP_SUMMARY
+            if ((Get-Content $report -Tail 1).Trim() -in 'PASS', 'MISMATCH') {
+              "$env:RUNNER_OS=checked" >> $env:GITHUB_OUTPUT
+            }
+          }
+          exit $code
+
+  issue:
+    needs: [version, check]
+    if: "!cancelled() && needs.check.result == 'failure' && inputs.only == ''"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue for this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Chat: compatibility check failed for OpenCode $VERSION"
+          body="The check found that Chat no longer reads some answers from OpenCode $VERSION as expected, or the check could not finish.
+          See the Windows and Linux reports in $RUN_URL.
+          What to do: tools/opencode-record/README.md, “After an OpenCode update”."
+          number=$(gh issue list --state all --search "\"$title\" in:title" --json number,title |
+            jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
+
+  remember:
+    needs: [version, check, issue]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && inputs.ref == '' && inputs.only == '' &&
+      needs.check.outputs.Windows == 'checked' && needs.check.outputs.Linux == 'checked' &&
+      (needs.check.result == 'success' || needs.issue.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "${{ needs.version.outputs.version }} ${{ needs.check.result }}" > opencode-compat-marker
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: opencode-compat-marker
+          key: opencode-compat-${{ needs.version.outputs.version }}

@@ -189,8 +189,12 @@ struct FixtureLine {
 }
 
 fn load_fixture(version: &str, name: &str) -> Vec<FixtureLine> {
-    let path = fixtures_dir().join(version).join(name);
-    let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    read_fixture(&fixtures_dir().join(version).join(name))
+}
+
+fn read_fixture(path: &Path) -> Vec<FixtureLine> {
+    let content = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert!(!content.trim().is_empty(), "empty fixture {}", path.display());
     content
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -225,8 +229,8 @@ fn find_last_message_snapshot(lines: &[FixtureLine], session: &str) -> Option<Va
 
 /// Replays a recorded fixture through `Chat` (handling multi-stream reconnects in fixtures 10 and
 /// 11 with their recorded mid-stream/post-crash snapshots) and returns the resulting `Harness`.
-fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Value>) {
-    let lines = load_fixture(version, name);
+fn play_fixture(version: &str, dir: &Path, name: &str, session: &str) -> (Harness, Option<Value>) {
+    let lines = read_fixture(&dir.join(name));
     let mut h = Harness::new(attach_session(session));
 
     // Track most recent HTTP responses for snapshot replies on reconnect.
@@ -342,11 +346,11 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
                     h.feed(Input::Link(LinkState::Lost));
                 }
                 current_gen = line.stream;
-                // In fixture 11 (crash-and-restart), the post-restart HTTP snapshots are recorded
-                // immediately *after* stream 2's `server.connected` line; peek ahead before next SSE
-                // so the machine gets the exact post-restart snapshot.
+                // In fixture 11 the restarted server can announce plugins and agents between
+                // the HTTP replies. Read through the first messages snapshot on that stream.
+                let restarted = current_gen == 2 && name == "11-crash-and-restart.jsonl";
                 for ahead in &lines[idx + 1..] {
-                    if ahead.kind == "sse" {
+                    if ahead.kind == "sse" && (!restarted || ahead.stream != current_gen) {
                         break;
                     }
                     if ahead.kind == "http" && ahead.status == 200 {
@@ -356,6 +360,9 @@ fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Va
                             last_session_res = res;
                         } else if path.starts_with(&format!("/api/session/{session}/message?")) {
                             last_messages_res = res;
+                            if restarted {
+                                break;
+                            }
                         } else if path == format!("/api/session/{session}/inbox") {
                             last_inbox_res = res;
                         } else if path == "/api/session/active" {
@@ -427,8 +434,21 @@ const ALL_FIXTURES: [&str; 13] = [
 ];
 
 fn assert_version_fixtures(version: &str) {
-    for name in ALL_FIXTURES {
-        let (h, final_snap) = play_fixture(version, name, "ses_001");
+    assert_recordings(version, &fixtures_dir().join(version), &ALL_FIXTURES);
+}
+
+#[test]
+#[ignore = "requires a fresh recording from tools/opencode-compat.ps1"]
+fn opencode_compat_recording() {
+    let dir = PathBuf::from(std::env::var_os("OPENCODE_RECORDINGS").expect("scratch directory"));
+    let name = std::env::var("OPENCODE_RECORDING").expect("recording name");
+    assert!(ALL_FIXTURES.contains(&name.as_str()));
+    assert_recordings(dir.file_name().unwrap().to_str().unwrap(), &dir, &[&name]);
+}
+
+fn assert_recordings(version: &str, dir: &Path, names: &[&str]) {
+    for &name in names {
+        let (h, final_snap) = play_fixture(version, dir, name, "ses_001");
         if let Some(snap) = &final_snap {
             let expected = snapshot_only_items(version, "ses_001", snap);
             assert_eq!(h.item_values(), expected, "{version}/{name}: live SSE end state must match final snapshot");

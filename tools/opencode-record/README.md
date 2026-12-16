@@ -5,6 +5,43 @@ isolated `opencode serve --hostname 127.0.0.1 --port 0` child process and an in-
 OpenAI-compatible stub (`stub_llm.py`, Python standard library only, no real model provider or
 credentials).
 
+## After an OpenCode update
+
+From the workspace, with PowerShell 7, Python 3.11+, Git and the usual Switch build tools:
+
+```powershell
+pwsh -NoProfile -File tools/opencode-compat.ps1
+pwsh -NoProfile -File tools/opencode-compat.ps1 -Version installed
+pwsh -NoProfile -File tools/opencode-compat.ps1 -Version 2.5.1 -Only 'live,01,03'
+```
+
+The default is `latest`. For `installed`, only `--version` runs on the executable on PATH,
+with a private profile. All three choices use the official GitHub release archive. Each run
+verifies the archive against the release asset's SHA-256, including on cache hits, and stops
+if the digest is missing or wrong. Nothing is installed. The cache is
+`%LOCALAPPDATA%/claude-switch-opencode-compat` on Windows and
+`~/.cache/claude-switch-opencode-compat` on Linux.
+
+The full check runs `live.py` (including the offscreen tests, skipping the optional plugin),
+then `record.py` and its leak check. Switch's session tests replay each new file through Chat
+and check the snapshots and scenario assertions. Scenario 03 produces two files.
+Each run has its own folder under `runs/` with the recordings under the version number and
+a short `report.md`. The path is printed at startup. Use `-Out <directory>` to put the report
+elsewhere. The checked-in recordings stay untouched. A failure exits nonzero.
+To investigate, rerun the same version with `-Only` and a comma-separated selection of
+`live` (the live suite), `fixtures` (all recordings) or recorder numbers `01` through `12`.
+Compare the failing recording with the checked-in version and the assertions in
+`bins/claude-switch/src/opencode_chat/session/tests.rs`.
+
+**OpenCode compatibility** checks the latest release daily on Windows and Linux against
+the workflow commit. The local stub needs no provider credentials or paid requests.
+Both jobs put their reports in the run summary. A full failure opens one issue per OpenCode
+version or comments on the existing issue, even if closed. A completed full check on main
+is cached after both platforms finish and any failure is reported. A manual run bypasses
+that cache. Set `ref` to check a different Switch branch, tag or commit without marking
+the version, or `only` to select scenarios without marking it or opening an issue.
+The workflow publishes no pass list and changes no release.
+
 ## Run all 12 scenarios against one binary
 
 ```powershell
