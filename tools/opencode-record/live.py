@@ -112,7 +112,7 @@ class LiveControlServer:
 
     def _spawn_cold(self) -> dict[str, Any]:
         with self._lock:
-            cold_root = IsolatedRoot.create(self._stub_base_url)
+            cold_root = IsolatedRoot.create(self._stub_base_url, live=True)
             cold_srv = IsolatedServer(binary=self._binary, isolated=cold_root)
             try:
                 proof = cold_srv.start(wait_for_models=False)
@@ -185,11 +185,11 @@ def main(argv: list[str] | None = None) -> int:
     stub.start()
     print(f"[live] stub listening on {stub.base_url}", flush=True)
 
-    main_root = IsolatedRoot.create(stub.base_url)
+    main_root = IsolatedRoot.create(stub.base_url, live=True)
     main_srv = IsolatedServer(binary=binary, isolated=main_root)
     alt_root: IsolatedRoot | None = None
     alt_srv: IsolatedServer | None = None
-    crash_root = IsolatedRoot.create(stub.base_url)
+    crash_root = IsolatedRoot.create(stub.base_url, live=True)
     crash_srv = IsolatedServer(binary=binary, isolated=crash_root)
     ctrl: LiveControlServer | None = None
 
@@ -207,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         # Start a second isolated server with toggled `full_codemode` so scenario 2 verifies BOTH
         # direct tools (shell/edit diff) and Code Mode `execute` (with failing inner call) on every binary.
         alt_flag = "-full_codemode" if main_fc else "full_codemode"
-        alt_root = IsolatedRoot.create(stub.base_url)
+        alt_root = IsolatedRoot.create(stub.base_url, live=True)
         alt_srv = IsolatedServer(binary=binary, isolated=alt_root, extra_flags=alt_flag)
         alt_proof = alt_srv.start(wait_for_models=True)
         alt_reg = alt_root.root / "service.json"
