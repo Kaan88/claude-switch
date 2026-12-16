@@ -89,6 +89,7 @@ const SET_USE_WORKERS: u32 = 180;
 const TEST_WORKERS: u32 = 181;
 const TEST_OPENCODE: u32 = 182;
 const SET_OPENCODE_CHAT: u32 = 183;
+const SET_OC_SESSIONS: u32 = 184;
 const SET_AUTO_HANDOVER: u32 = 97;
 const SET_AUTO_PERCENT: u32 = 98;
 const SET_CONTINUE_IN: u32 = 120;
@@ -626,6 +627,8 @@ fn opencode(st: &AppState) -> Vec<Row> {
     [
         Row::toggle(SET_OPENCODE_CHAT, "Use Switch's own chat for new OpenCode tabs", st.config.opencode_chat)
             .help("Applies to Reopen too. Handovers stay in the terminal."),
+        Row::toggle(SET_OC_SESSIONS, crate::list::opencode::LABEL, st.config.show_opencode_sessions)
+            .help("In Sessions and the command palette."),
         Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: no Workers page. Tested when on."),
         Row::action(TEST_WORKERS, workers_check, "Test again"),
         Row::action(TEST_OPENCODE, opencode_check, "Test again"),
@@ -812,6 +815,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
                 }
                 (SET_EMBEDDED, Value::Bool(b)) => st.config.embedded_terminal = b,
                 (SET_CLASSIC_VIEW, Value::Bool(b)) => st.config.classic_terminal_view = b,
+                (SET_OC_SESSIONS, Value::Bool(b)) => st.set_opencode_sessions(b),
                 (SET_OPENCODE_CHAT, Value::Bool(b)) => st.config.opencode_chat = b,
                 (claude_code::SET_KEEP_SHELLS, Value::Bool(b)) => st.config.keep_background_shells = b,
                 (SET_TRIM_IDLE, Value::Bool(b)) => st.config.idle_tabs.trim = b,
@@ -1214,6 +1218,7 @@ mod tests {
             ],
             &[
                 SET_OPENCODE_CHAT,
+                SET_OC_SESSIONS,
                 SET_USE_WORKERS,
                 TEST_WORKERS,
                 TEST_OPENCODE,
@@ -1610,5 +1615,8 @@ mod tests {
 
         settings_outcome(&mut st, Outcome::Changed { id: SET_OPENCODE_CHAT, value: Value::Bool(true) });
         assert!(st.config.opencode_chat);
+        settings_outcome(&mut st, Outcome::Changed { id: SET_OC_SESSIONS, value: Value::Bool(false) });
+        assert!(!st.config.show_opencode_sessions);
+        assert!(st.scan_job.is_none());
     }
 }

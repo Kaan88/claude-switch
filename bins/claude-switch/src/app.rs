@@ -59,6 +59,7 @@ impl AppState {
             self.toasts.deadline(),
             self.tabs.list.iter().filter_map(|t| t.pane.as_ref()?.chat.layout_notice.map(|(_, until)| until)).min(),
             self.opencode_chat_deadline(),
+            self.oc_history.deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
             self.marks_flush_at,
             self.memory_look,
@@ -176,6 +177,10 @@ impl AppState {
                 self.config.sessions_mode = mode;
                 self.save_config();
                 self.rebuild_after_mode_change();
+            }
+            Target::OpenCodeSessions => {
+                self.set_opencode_sessions(!self.config.show_opencode_sessions);
+                self.save_config();
             }
             Target::ListGrouping => {
                 use claude_switch_core::grouping::Mode;
@@ -561,14 +566,26 @@ impl AppState {
         true
     }
 
+    pub(crate) fn palette_press(
+        &mut self,
+        at: (f32, f32),
+        mods: Mods,
+        clicks: u32,
+        now: std::time::Instant,
+    ) -> Option<PalOutcome> {
+        let p = self.palette.as_mut()?;
+        self.oc_history.palette_pressed();
+        Some(crate::fieldmouse::with_gfx(|gfx| p.pointer_press(at, mods, clicks.min(3) as u8, now, gfx)))
+    }
+
     fn press(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, clicks: u32) {
+        if clicks != 2 {
+            self.list_press = None;
+        }
         let hover = self.hit(x, y);
         self.tip.press(hover);
         let bar = Bar::layout(cx.size().0);
-        if let Some(p) = &mut self.palette {
-            let o = crate::fieldmouse::with_gfx(|gfx| {
-                p.pointer_press((x, y), cx.mods(), clicks.min(3) as u8, cx.now(), gfx)
-            });
+        if let Some(o) = self.palette_press((x, y), cx.mods(), clicks, cx.now()) {
             self.palette_outcome(cx, o);
             return;
         }
@@ -669,10 +686,8 @@ impl AppState {
                 {
                     return;
                 }
-                let row = self.session_at(e).is_some();
-                list::click(self, e);
-                if clicks == 2 && row {
-                    self.command(cx.now(), actions::row_double_click(cx.mods().shift), None);
+                if let Some(action) = list::press_entry(self, e, clicks, cx.mods().shift) {
+                    self.command(cx.now(), action, None);
                 }
             }
             Some(t) => self.pressed = Some(t),
@@ -757,6 +772,7 @@ impl AppState {
     /// release (winit reports none when the capture goes), so every drag and press ends here as
     /// if it were let go off every control: what a drag reached stays, nothing is clicked.
     pub(crate) fn pointer_lost(&mut self) {
+        self.list_press = None;
         self.pressed = None;
         self.field_mouse.cancel();
         self.folder_scroll_cancel();

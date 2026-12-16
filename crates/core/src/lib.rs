@@ -404,6 +404,7 @@ pub struct Config {
     pub helpers: helpers::Helpers,
     /// Open new OpenCode tabs in Switch's own chat instead of a terminal (`openCodeChat`).
     pub opencode_chat: bool,
+    pub show_opencode_sessions: bool,
     /// Claude Code updates at the start, and where they are looked up (`config::UpdatePrefs`).
     pub updates: config::UpdatePrefs,
     /// The welcome screen was shown (or skipped). A config written before it existed counts as

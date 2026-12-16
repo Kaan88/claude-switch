@@ -425,7 +425,7 @@ impl AppState {
         self.open_native_chat(attach, draft, false)
     }
 
-    fn open_native_chat(
+    pub(crate) fn open_native_chat(
         &mut self,
         mut attach: Attach,
         mut draft: Option<String>,
