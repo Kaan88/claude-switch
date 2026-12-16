@@ -592,3 +592,45 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
         "merging saved rows must NEVER send anything"
     );
 }
+
+#[test]
+fn composer_cut_waits_for_successful_clipboard_write() {
+    use crate::opencode_chat::types::{Command, Port, Update};
+    struct QuietPort;
+    impl Port for QuietPort {
+        fn send(&self, _command: Command) -> bool {
+            false
+        }
+        fn drain(&self) -> Vec<Update> {
+            Vec::new()
+        }
+    }
+    let mut st = demo();
+    st.opencode_pane_factory = Some(Box::new(|attach, draft, _| {
+        Box::new(OpenCodePane::with_attach(Box::new(QuietPort), attach, draft.unwrap_or_default()))
+    }));
+    let folder = st.sessions[0].cwd.clone();
+    let tab = st.open_opencode_chat_tab(Attach { folder, ..Attach::default() }, Some("saved prompt".into())).unwrap();
+    let now = Instant::now();
+    let ctrl = |ch| KeyPress { mods: Mods { ctrl: true, ..Mods::default() }, ..key(KeyName::Char(ch)) };
+    let pane = st.tabs.get_mut(tab).unwrap().opencode_chat.as_mut().unwrap();
+    pane.key(now, &ctrl('a'));
+    let cut = pane.key(now, &ctrl('x'));
+    assert_eq!(cut.actions, [HostAction::Cut("saved prompt".into())]);
+    assert_eq!(pane.draft().as_deref(), Some("saved prompt"));
+    st.apply_opencode_actions_with(tab, now, cut.actions, |_| false, |_| unreachable!());
+    let pane = st.tabs.get_mut(tab).unwrap().opencode_chat.as_mut().unwrap();
+    assert_eq!(pane.draft().as_deref(), Some("saved prompt"));
+    let retry = pane.key(now, &ctrl('x'));
+    st.apply_opencode_actions_with(
+        tab,
+        now,
+        retry.actions,
+        |text| {
+            assert_eq!(text, "saved prompt");
+            true
+        },
+        |_| unreachable!(),
+    );
+    assert!(st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().draft().is_none());
+}

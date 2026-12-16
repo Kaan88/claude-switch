@@ -1531,7 +1531,14 @@ impl AppState {
         // (closing with new tabs open does not answer it) and the tabs of a first window that
         // ended without closing. Each stays until it is reopened or dismissed, or was offered and
         // ignored in too many runs (`offer`).
-        let rows = self.rows_to_save(snapshot(&self.tabs));
+        let mut rows = self.rows_to_save(snapshot(&self.tabs));
+        if restarting && self.win_file.restore_tabs == RestoreTabs::Never {
+            for row in &mut rows {
+                if row.opencode_companion.is_some() {
+                    row.offered = offer::UPDATE_RETRY;
+                }
+            }
+        }
         self.commit_tab_rows(&file, rows)
     }
 
@@ -3731,5 +3738,41 @@ mod tests {
         next.load_tab_restore();
         assert_eq!(next.restore.retry_count(), 1, "companion offer survives next restart under Never");
         assert_eq!(next.restore.deferred[0].opencode_companion.as_deref(), Some("ses_upd_comp"));
+    }
+
+    #[test]
+    fn update_save_preserves_the_companion_offer_after_the_restart_marker_expires() {
+        let scratch = crate::testing::Scratch::new("cs-companion-expired-marker");
+        let root = scratch.to_path_buf();
+        let disk = Source::Real(claude_switch_core::Roots { home: root.clone(), appdata: root.clone() });
+        let file = path(&disk).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut old = AppState::new(Source::Demo, None, Default::default());
+        let id = old.tabs.open(
+            NewTab { label: "OpenCode".into(), color: [0; 3], session: None, account: None },
+            Term::empty(old.grid),
+        );
+        let companion = old.tabs.get_mut(id).unwrap();
+        companion.opencode = Some(root);
+        companion.opencode_companion = Some("ses_update_once".into());
+        old.source = disk.clone();
+        old.win_file.restore_tabs = RestoreTabs::Never;
+        old.switch_update.restarting = true;
+        old.save_tab_restore().unwrap();
+        let at = std::time::SystemTime::now();
+        restart::write(&file, at).unwrap();
+
+        // Simulate the replacement crashing before it can prepare its own deferred write.
+        assert!(!restart::pending(&file, at + restart::PENDING));
+        let mut next = AppState::new(Source::Demo, None, Default::default());
+        next.source = disk;
+        next.win_file.restore_tabs = RestoreTabs::Never;
+        next.load_tab_restore();
+        assert!(next.tabs.list.is_empty());
+        assert!(next.restore.pending.is_empty());
+        assert_eq!(next.restore.retry_count(), 1);
+        assert_eq!(next.restore.deferred[0].opencode_companion.as_deref(), Some("ses_update_once"));
+        next.dismiss_tab_restore();
+        assert!(decode(&std::fs::read_to_string(file).unwrap()).is_empty());
     }
 }

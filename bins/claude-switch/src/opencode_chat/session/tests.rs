@@ -2839,3 +2839,128 @@ fn previously_returned_prompt_cannot_reappear_from_a_delayed_snapshot_or_saved_c
     assert_eq!(h.prompt_count(), 1);
     assert_eq!(h.cancel_count(), 1);
 }
+
+#[test]
+fn older_inbox_read_cannot_mark_a_newly_enqueued_prompt_absent() {
+    let session = "ses_inbox_race";
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    for (operation, id) in [(1, "msg_a"), (2, "msg_b")] {
+        h.feed(Input::Command(Command::Send { operation, id: id.into(), text: id.into() }));
+    }
+    let (first, _) = h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_a")).unwrap();
+    h.reply(first, Err(RequestError::Lost));
+    let (old_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_b")).is_some());
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": "msg_b", "item": {"type": "user"},
+        }}),
+    });
+    h.reply(old_inbox, Ok(json!({"data": []})));
+    assert!(h.take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_a")).is_some());
+    assert!(h.take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_b")).is_none());
+    assert!(h.status.outgoing.iter().any(|o| o.id == "msg_b" && o.state == SendState::Queued));
+    h.feed(Input::Command(Command::TakeBack { operation: 3, id: "msg_b".into() }));
+    assert!(h.take_call(|r| matches!(r, Request::CancelInbox { id, .. } if id == "msg_b")).is_some());
+    assert!(h.put_backs.is_empty());
+}
+
+#[test]
+fn reconnect_snapshot_cannot_erase_a_buffered_take_back_result() {
+    let session = "ses_reconnect_race";
+    let id = "msg_return";
+    let text = "return to the draft";
+    let inbox = json!({"data": [{"id": id, "type": "user", "payload": {"text": text}}]});
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": id, "item": inbox["data"][0],
+        }}),
+    });
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    let (old_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(old_inbox, Ok(inbox.clone()));
+    h.feed(Input::Command(Command::TakeBack { operation: 1, id: id.into() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    h.reply(cancel, Err(RequestError::Lost));
+    let (verify, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"type": "session.inbox.cancelled", "data": {
+            "sessionID": session, "inboxID": id,
+        }}),
+    });
+    // Even a verification response from before the buffered event cannot erase its intent.
+    h.reply(verify, Ok(inbox));
+    h.reply_all_sync_empty(session);
+    assert_eq!(h.put_backs, [text]);
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.cancel_count(), 1);
+}
+
+#[test]
+fn take_back_intent_survives_a_fresh_read_that_still_finds_the_message_queued() {
+    let session = "ses_cancel_wait";
+    let id = "msg_pending";
+    let text = "keep pending cancellation";
+    let item = json!({"id": id, "type": "user", "payload": {"text": text}});
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": id, "item": item,
+        }}),
+    });
+    h.feed(Input::Command(Command::TakeBack { operation: 1, id: id.into() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    h.reply(cancel, Err(RequestError::Lost));
+    let (verify, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(verify, Ok(json!({"data": [item]})));
+    assert_eq!(h.status.outgoing[0].state, SendState::CancelUnconfirmed);
+    assert_eq!(h.cancel_count(), 1);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.cancelled", "data": {
+            "sessionID": session, "inboxID": id,
+        }}),
+    });
+    assert_eq!(h.put_backs, [text]);
+}
+
+#[test]
+fn a_buffered_enqueue_invalidates_an_older_message_absence_check() {
+    let session = "ses_buffered_enqueue";
+    let id = "msg_enqueue";
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    let (sync_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(sync_inbox, Ok(json!({"data": []})));
+    h.feed(Input::Command(Command::Send { operation: 1, id: id.into(), text: "queued while syncing".into() }));
+    let (prompt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(prompt, Err(RequestError::Lost));
+    let (verify_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(verify_inbox, Ok(json!({"data": []})));
+    let (verify_message, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.into() }));
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": id, "item": {"type": "user"},
+        }}),
+    });
+    h.reply(verify_message, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: String::new() }));
+    assert!(h.put_backs.is_empty());
+    h.reply_all_sync_empty(session);
+    assert_eq!(h.cancel_count(), 1);
+    assert!(h.put_backs.is_empty());
+}

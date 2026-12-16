@@ -58,6 +58,8 @@ pub enum HostAction {
     OpenTerminal,
     /// Put text on the system clipboard.
     Copy(String),
+    /// Write the selection to the clipboard before deleting it.
+    Cut(String),
     /// Open an external `http://` or `https://` link.
     OpenLink(String),
 }
@@ -107,6 +109,12 @@ pub trait ChatPane {
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool;
 
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome;
+    fn text(&mut self, _now: Instant, _text: &str) -> InputOutcome {
+        InputOutcome::ignored()
+    }
+    fn complete_cut(&mut self, _text: &str) -> bool {
+        false
+    }
     fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome;
     fn pointer_press(&mut self, now: Instant, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> InputOutcome;
     fn pointer_move(&mut self, now: Instant, x: f32, y: f32, mods: Mods) -> InputOutcome;
@@ -504,11 +512,17 @@ impl AppState {
         self.finish_opencode_input(tab_id, now, out);
     }
 
-    /// The pinned host delivers IME commits without their source editor. Leave winit's IME
-    /// opt-in untouched, as for Claude, so OpenCode cannot start a native composition.
-    /// Untagged text is accepted by the legacy editors and excluded from the OpenCode pane.
-    pub(crate) fn accepts_host_ime_commit(&self) -> bool {
-        !(self.terminal_shown() && self.opencode_chat_active() && self.nothing_over() && !self.picture_overlay())
+    // The toolkit window enables IME on macOS and forwards commits as Text. Windows keeps
+    // native OpenCode IME disabled because the host cannot identify a commit's source editor.
+    pub(crate) fn opencode_chat_text(&mut self, now: Instant, text: &str) {
+        if cfg!(windows) {
+            return;
+        }
+        if let Some((tab_id, outcome)) =
+            self.tabs.shown_mut().and_then(|tab| tab.opencode_chat.as_mut().map(|pane| (tab.id, pane.text(now, text))))
+        {
+            self.finish_opencode_input(tab_id, now, outcome);
+        }
     }
 
     pub fn opencode_chat_paste(&mut self, now: Instant) -> bool {
@@ -716,6 +730,15 @@ impl AppState {
                 HostAction::Copy(text) => {
                     if !copy(&text) {
                         self.toast("Could not copy: the clipboard did not take the text".into(), now);
+                    }
+                }
+                HostAction::Cut(text) => {
+                    if !copy(&text) {
+                        self.toast("Could not cut: the clipboard did not take the text".into(), now);
+                    } else if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|tab| tab.opencode_chat.as_mut())
+                        && pane.complete_cut(&text)
+                    {
+                        self.autosave_soon(now);
                     }
                 }
                 HostAction::OpenLink(url) => {

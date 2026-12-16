@@ -288,15 +288,14 @@ impl AppState {
                 }
             }
             Event::Text(t) => crate::keytrace::time("handle", || {
-                if !self.accepts_host_ime_commit() {
-                    return;
-                }
                 if self.dialog.is_some() {
                     dialogs::text_input(self, &t);
                 } else if self.find_focused() {
                     self.find_text(&t);
                 } else if self.terminal_shown() && self.nothing_over() && !self.picture_overlay() {
-                    if !self.chat_text(cx, &t) {
+                    if self.opencode_chat_active() {
+                        self.opencode_chat_text(cx.now(), &t);
+                    } else if !self.chat_text(cx, &t) {
                         self.term_text(&t);
                     }
                 } else if self.focus == Focus::Search

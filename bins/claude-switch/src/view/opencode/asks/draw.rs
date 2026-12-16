@@ -93,6 +93,9 @@ impl Asks {
         }
 
         self.painted = painted;
+        if self.focus.is_some_and(|target| !self.field_focus_reachable(target)) {
+            self.clear_focus();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -118,7 +121,30 @@ impl Asks {
         let foot_h = FOOT_H
             + status.map_or(0.0, |(s, _)| layout::text_height(s, scale, w, NOTE_SIZE, false).max(STATUS_H) + 4.0);
         let foot_top = area.bottom() - BOTTOM_PAD - foot_h;
-        let over = (natural - area.h).max(0.0).floor();
+        let well = (!perm.resources.is_empty()).then(|| layout::measure_well(perm, w, self.well_expanded, p));
+        let choice_rows = layout::permission_choice_rows(perm, w, scale);
+        let choice_w = (w - 28.0).max(40.0);
+        let scope_fits = choice_rows.iter().all(|(_, scope, _)| {
+            scope.is_empty()
+                || (choice_w <= w - 14.0
+                    && layout::text_layout(scope, pal, pal.muted, scale, choice_w, NOTE_SIZE, false).width()
+                        <= choice_w)
+        });
+        let title_w = head_title_width(p, Rect::new(x, area.y, w, HEAD_H), total_asks) - 34.0;
+        painted.permission_scope_complete = !perm.incomplete
+            && scope_fits
+            && w <= area.w - INSET
+            && p.measure(Face::Semibold, TITLE_SIZE, &heading) <= title_w
+            && foot_top - 6.0 - area.y >= WELL_LINE
+            && well
+                .as_ref()
+                .is_none_or(|well| well.complete && foot_top - 6.0 - area.y >= WELL_LINE + 2.0 * WELL_PAD_Y);
+        let extra_warning = if !painted.permission_scope_complete && !perm.incomplete {
+            layout::text_height(INCOMPLETE_SCOPE_TEXT, scale, w, NOTE_SIZE, false) + 8.0
+        } else {
+            0.0
+        };
+        let over = (natural + extra_warning - area.h).max(0.0);
         self.card_scroll = self.card_scroll.clamp(0.0, over);
         painted.card_over = over;
 
@@ -146,18 +172,17 @@ impl Asks {
             y += msg_layout.height().ceil() + 8.0;
         }
 
-        if !perm.resources.is_empty() {
-            let well = layout::measure_well(perm, w, self.well_expanded, p);
+        if let Some(well) = well.as_ref() {
             let well_over = (well.content_h - well.viewport_h).max(0.0).floor();
             self.well_scroll = self.well_scroll.clamp(0.0, well_over);
             painted.well_over = well_over;
             let well_rect = Rect::new(x, y, w, well.total_h);
             painted.well_rect = Some(well_rect);
-            self.draw_well(p, pal, well_rect, &well, well_over, body_origin_y, painted);
+            self.draw_well(p, pal, well_rect, well, well_over, body_origin_y, painted);
             y += well.total_h + WELL_GAP;
         }
 
-        if perm.incomplete {
+        if !painted.permission_scope_complete {
             let warn_layout = layout::text_layout(INCOMPLETE_SCOPE_TEXT, pal, pal.warn, scale, w, NOTE_SIZE, false);
             warn_layout.draw(p, x, y, None, pal);
             y += warn_layout.height().ceil() + 8.0;
@@ -169,7 +194,6 @@ impl Asks {
         y += prompt_layout.height().ceil() + 8.0;
 
         // Permission choices list.
-        let choice_rows = layout::permission_choice_rows(perm, w, scale);
         let list_h: f32 = choice_rows.iter().map(|(_, _, m)| m.row_h).sum();
         let list_rect = Rect::new(x, y, w, list_h);
         let edge = look::edge(pal);
@@ -184,7 +208,7 @@ impl Asks {
                 (1, true) => (Hit::AlwaysAllow, FocusTarget::AlwaysAllow),
                 _ => (Hit::Reject, FocusTarget::Reject),
             };
-            let row_enabled = enabled && !(perm.incomplete && matches!(hit, Hit::AllowOnce | Hit::AlwaysAllow));
+            let row_enabled = enabled && (painted.permission_scope_complete || hit == Hit::Reject);
             let focused = row_enabled && self.focus == Some(focus_id);
             let hot = row_enabled && self.hover == Some(hit);
             if hot {
@@ -272,7 +296,7 @@ impl Asks {
         );
         let clip = p.clip(text_view);
         let text_x = rect.x + WELL_PAD_X;
-        let text_w = (rect.w - 2.0 * WELL_PAD_X - if well_over > 0.5 { 8.0 } else { 0.0 }).max(24.0);
+        let text_w = well.text_w;
 
         // Paint only the lines intersecting the visible viewport (fast even for 200+ resources).
         let first_line = (self.well_scroll / WELL_LINE).floor().max(0.0) as usize;
@@ -280,7 +304,7 @@ impl Asks {
         let end_line = (first_line + visible_lines).min(well.lines.len());
         let sep_color = mix(ground, pal.text, if pal.dark { 0.08 } else { 0.09 });
 
-        for (i, line) in well.lines[first_line..end_line].iter().enumerate() {
+        for (i, line) in well.lines[first_line.min(end_line)..end_line].iter().enumerate() {
             let idx = first_line + i;
             let top = rect.y + WELL_PAD_Y + idx as f32 * WELL_LINE - self.well_scroll;
             if line.item_start && idx > 0 {
@@ -364,15 +388,18 @@ impl Asks {
         if form.subagent.as_deref().is_some_and(|s| !s.is_empty()) {
             head_total += SUBAGENT_H + SUBAGENT_GAP;
         }
-        let body_h = layout::measure_form_body_height(form, self.drafts.get(&dkey), w, scale);
+        let draft = self.drafts.get(&dkey);
+        let body_h = layout::measure_form_body_height(form, draft, w, scale);
         let foot_h = layout::measure_form_footer_height(form, status, w, p);
-        let natural = (TOP_PAD + head_total + body_h + foot_h + BOTTOM_PAD).ceil();
 
         let foot_top = area.bottom() - BOTTOM_PAD - foot_h;
         let scroll_top = area.y + TOP_PAD + head_total;
         let scroll_room = (foot_top - 10.0 - scroll_top).max(0.0);
-        let over = (body_h - scroll_room).max(0.0).floor();
-        let needs_scroll = natural > area.h + 0.5 && over > 0.5;
+        let needs_scroll = body_h > foot_top - scroll_top;
+        let body_w = if needs_scroll { (w - 8.0).max(24.0) } else { w };
+        let painted_body_h =
+            if needs_scroll { layout::measure_form_body_height(form, draft, body_w, scale) } else { body_h };
+        let over = (painted_body_h - scroll_room).max(0.0);
         self.card_scroll = if needs_scroll { self.card_scroll.clamp(0.0, over) } else { 0.0 };
         painted.card_over = if needs_scroll { over } else { 0.0 };
 
@@ -406,18 +433,17 @@ impl Asks {
         let mut y = scroll_top - self.card_scroll;
 
         if !form.title.trim().is_empty() {
-            let tl = layout::text_layout(&form.title, pal, pal.text, scale, w, ASK_SIZE, true);
+            let tl = layout::text_layout(&form.title, pal, pal.text, scale, body_w, ASK_SIZE, true);
             tl.draw(p, x, y, None, pal);
             y += tl.height().ceil() + 10.0;
         }
 
         match &form.fields {
             None => {
-                let ml = layout::text_layout(TERMINAL_ONLY_TEXT, pal, look::soft(pal), scale, w, BODY_SIZE, false);
+                let ml = layout::text_layout(TERMINAL_ONLY_TEXT, pal, look::soft(pal), scale, body_w, BODY_SIZE, false);
                 ml.draw(p, x, y, None, pal);
             }
             Some(fields) => {
-                let body_w = if needs_scroll { (w - 8.0).max(40.0) } else { w };
                 for (fi, field) in fields.iter().enumerate() {
                     let fh = self.draw_field(
                         p,
@@ -883,15 +909,11 @@ impl Asks {
         let mut right = close_rect.x - 8.0;
 
         // Queue counter ("1 of 3") when more requests wait.
-        if total_asks > 1 {
-            let count = format!("1 of {total_asks}");
-            let cw = p.measure(Face::Semibold, CHIP_SIZE, &count) + 16.0;
-            if right - cw > r.x + 20.0 {
-                let badge = Rect::new(right - cw, r.y + 1.0, cw, 22.0);
-                p.rbox(badge, 11.0, mix(ground, pal.text, 0.07));
-                p.text_center(Face::Semibold, CHIP_SIZE, badge, &count, pal.muted);
-                right = badge.x - 8.0;
-            }
+        if let Some((count, cw)) = queue_badge(p, r, total_asks) {
+            let badge = Rect::new(right - cw, r.y + 1.0, cw, 22.0);
+            p.rbox(badge, 11.0, mix(ground, pal.text, 0.07));
+            p.text_center(Face::Semibold, CHIP_SIZE, badge, &count, pal.muted);
+            right = badge.x - 8.0;
         }
 
         let mut x = r.x;
@@ -975,6 +997,19 @@ fn paint_text_entry(
     if focused && visible {
         painted.ime_rect = Some(caret);
     }
+}
+
+fn queue_badge(p: &mut Painter, r: Rect, total: usize) -> Option<(String, f32)> {
+    if total <= 1 {
+        return None;
+    }
+    let count = format!("1 of {total}");
+    let width = p.measure(Face::Semibold, CHIP_SIZE, &count) + 16.0;
+    (r.w - HEAD_H - 8.0 - width > 20.0).then_some((count, width))
+}
+
+fn head_title_width(p: &mut Painter, r: Rect, total: usize) -> f32 {
+    r.w - HEAD_H - 8.0 - queue_badge(p, r, total).map_or(0.0, |(_, width)| width + 8.0)
 }
 
 fn draw_subagent_badge(p: &mut Painter, pal: &Palette, r: Rect, subagent: &str) {

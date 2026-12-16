@@ -71,6 +71,9 @@ pub(super) struct OutboxEntry {
 
 impl OutboxEntry {
     pub(super) fn send_state(&self) -> SendState {
+        if self.wants_cancel() && self.cancel_attempted && matches!(self.phase, OutPhase::Queued { .. }) {
+            return SendState::CancelUnconfirmed;
+        }
         if self.wants_cancel()
             && matches!(self.phase, OutPhase::LostNeedCheck { message, inbox }
                 if !matches!(message, CheckStatus::InFlight(_)) && !matches!(inbox, CheckStatus::InFlight(_)))
@@ -119,6 +122,8 @@ pub(super) struct Outbox {
     pub entries: Vec<OutboxEntry>,
     /// Recently returned IDs can still arrive in an inbox snapshot taken before cancellation.
     returned: VecDeque<String>,
+    inbox_sequence: u64,
+    inbox_changes: HashMap<String, u64>,
     /// Pending `CreateSession` ID (kept immutable across retries so `POST /session` is idempotent).
     pub creating_session: Option<CreatingSession>,
     /// Non-user inbox payloads (`type: "synthetic"`, e.g. subagent completion results) kept out
@@ -168,6 +173,36 @@ impl Outbox {
         self.was_returned(id) || self.entries.iter().any(|e| e.id == id)
     }
 
+    pub(super) fn next_inbox_sequence(&mut self) -> u64 {
+        self.inbox_sequence += 1;
+        self.inbox_sequence
+    }
+
+    pub(super) fn record_inbox_change(&mut self, id: &str) {
+        let seq = self.next_inbox_sequence();
+        self.inbox_changes.insert(id.to_owned(), seq);
+    }
+
+    pub(super) fn record_inbox_event(&mut self, id: &str) {
+        self.record_inbox_change(id);
+        // A message lookup based on earlier inbox absence must not settle this ID.
+        // During startup the event may still be waiting for the rest of the snapshot.
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id)
+            && matches!(entry.phase, OutPhase::LostNeedCheck { inbox: CheckStatus::Absent, .. })
+        {
+            entry.phase = OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed };
+        }
+    }
+
+    /// Keep removals as well as updates until the last snapshot that needs them has settled.
+    pub(super) fn prune_inbox_changes(&mut self, oldest_snapshot: Option<u64>) {
+        if let Some(seq) = oldest_snapshot {
+            self.inbox_changes.retain(|_, change| *change > seq);
+        } else {
+            self.inbox_changes.clear();
+        }
+    }
+
     fn was_returned(&self, id: &str) -> bool {
         self.returned.iter().any(|previous| previous == id)
     }
@@ -179,6 +214,7 @@ impl Outbox {
         if self.returned.len() == MAX_RECENT_RETURNS {
             self.returned.pop_front();
         }
+        self.record_inbox_change(id);
         self.returned.push_back(id.to_owned());
         true
     }
@@ -324,6 +360,7 @@ impl Outbox {
     }
 
     pub(super) fn mark_in_flight(&mut self, id: &str, ticket: u64, generation: u64) {
+        self.record_inbox_change(id);
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
             let retries = match entry.phase {
                 OutPhase::WaitingToSend { retries, .. } => retries,
@@ -433,6 +470,9 @@ impl Outbox {
             OutPhase::InFlight { ticket: t, retries, .. } if t == ticket => Some(retries),
             _ => None,
         };
+        if in_flight_retries.is_some() {
+            self.record_inbox_change(id);
+        }
         match result {
             Ok(_) => {
                 if already_in_conversation {
@@ -608,16 +648,26 @@ impl Outbox {
     /// Reconciles `GET /api/session/{id}/inbox` snapshot against the outbox.
     /// Searches the entire bounded response for IDs already in our outbox, capping only how many
     /// foreign/external rows are added and displayed.
-    pub(super) fn apply_inbox_snapshot(&mut self, arr: &[Value], in_conversation: &HashSet<String>) -> OutboxActions {
+    pub(super) fn apply_inbox_snapshot(
+        &mut self,
+        arr: &[Value],
+        in_conversation: &HashSet<String>,
+        sequence: u64,
+        ticket: u64,
+    ) -> OutboxActions {
         let mut actions = OutboxActions::default();
         let mut live_user_ids: HashSet<String> = HashSet::new();
         let mut external_seen = 0usize;
         for item in arr {
             let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+            if self.inbox_changes.get(id).is_some_and(|&change| change > sequence) {
+                continue;
+            }
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("user");
             if item_type != "user" {
                 if self.synthetic_inbox.len() < MAX_EXTERNAL_INBOX || self.synthetic_inbox.contains_key(id) {
                     self.synthetic_inbox.insert(id.to_owned(), item.clone());
+                    self.inbox_changes.insert(id.to_owned(), sequence);
                 }
                 continue;
             }
@@ -627,18 +677,17 @@ impl Outbox {
             let text = item.get("payload").and_then(|p| p.get("text")).and_then(Value::as_str).unwrap_or("").to_owned();
             if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
                 live_user_ids.insert(id.to_owned());
+                self.inbox_changes.insert(id.to_owned(), sequence);
                 if !text.is_empty() && entry.text.is_empty() {
                     entry.text = text;
                 }
                 if entry.wants_cancel() {
-                    if matches!(entry.phase, OutPhase::LostNeedCheck { .. }) && entry.cancel_attempted {
-                        // A prior `CancelInbox` was lost/unconfirmed in this run and the server
-                        // still holds this message in its inbox; return to `Queued` so the user
-                        // can retry without triggering an automatic cancel loop.
-                        entry.wish = None;
-                        entry.cancel_attempted = false;
-                        entry.phase = OutPhase::Queued { external: false };
-                    } else if !matches!(entry.phase, OutPhase::Cancelling { ticket: Some(_) }) {
+                    if entry.cancel_attempted {
+                        if matches!(entry.phase, OutPhase::LostNeedCheck { .. }) {
+                            // Offer an explicit retry while still honoring a late cancellation event.
+                            entry.phase = OutPhase::Queued { external: false };
+                        }
+                    } else {
                         // Restored Take Back intent (or reconnect while Cancelling): cancel once
                         // on the server now that inbox confirms the prompt is still queued.
                         entry.phase = OutPhase::Cancelling { ticket: None };
@@ -653,6 +702,7 @@ impl Outbox {
             } else if external_seen < MAX_EXTERNAL_INBOX {
                 external_seen += 1;
                 live_user_ids.insert(id.to_owned());
+                self.inbox_changes.insert(id.to_owned(), sequence);
                 self.entries.push(OutboxEntry {
                     id: id.to_owned(),
                     text,
@@ -667,12 +717,13 @@ impl Outbox {
         let mut i = 0;
         while i < self.entries.len() {
             let id = self.entries[i].id.clone();
-            if live_user_ids.contains(&id) {
+            if live_user_ids.contains(&id) || self.inbox_changes.get(&id).is_some_and(|&change| change > sequence) {
                 i += 1;
                 continue;
             }
             match &mut self.entries[i].phase {
                 OutPhase::Queued { external: true } => {
+                    self.inbox_changes.insert(id, sequence);
                     self.entries.remove(i);
                 }
                 OutPhase::Queued { external: false } => {
@@ -680,6 +731,7 @@ impl Outbox {
                     // verify via `GET /message/{id}` whether it was delivered or cancelled elsewhere.
                     self.entries[i].phase =
                         OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Absent };
+                    self.inbox_changes.insert(id.clone(), sequence);
                     actions.check_messages.push(id);
                     i += 1;
                 }
@@ -688,10 +740,12 @@ impl Outbox {
                     // whether it was delivered before putting text back.
                     self.entries[i].phase =
                         OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Absent };
+                    self.inbox_changes.insert(id.clone(), sequence);
                     actions.check_messages.push(id);
                     i += 1;
                 }
                 OutPhase::LostNeedCheck { message, inbox } => {
+                    self.inbox_changes.insert(id.clone(), sequence);
                     *inbox = CheckStatus::Absent;
                     if *message == CheckStatus::Needed {
                         // Phase 2: inbox confirmed absent, now check `GET /message/{id}` so
@@ -703,6 +757,14 @@ impl Outbox {
                 _ => {
                     i += 1;
                 }
+            }
+        }
+        // A superseded snapshot may still own a check. Release only that ticket.
+        for entry in &mut self.entries {
+            if let OutPhase::LostNeedCheck { inbox, .. } = &mut entry.phase
+                && *inbox == CheckStatus::InFlight(ticket)
+            {
+                *inbox = CheckStatus::Needed;
             }
         }
         actions
@@ -856,6 +918,7 @@ impl Outbox {
     }
 
     pub(super) fn mark_cancel_ticket(&mut self, id: &str, ticket: u64) {
+        self.record_inbox_change(id);
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
             entry.phase = OutPhase::Cancelling { ticket: Some(ticket) };
             entry.cancel_attempted = true;
@@ -879,6 +942,7 @@ impl Outbox {
         if !matches!(self.entries[pos].phase, OutPhase::Cancelling { ticket: Some(t) } if t == ticket) {
             return actions;
         }
+        self.record_inbox_change(id);
         match result {
             Ok(_) => {
                 let removed = self.entries.remove(pos);

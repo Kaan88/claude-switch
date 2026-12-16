@@ -906,7 +906,11 @@ fn incomplete_permission_disables_approvals_escapes_control_and_bidi_and_lists_s
     assert!(lines[2].contains("\\u{001B}"), "ESC escaped: {}", lines[2]);
 
     // 2. Resource well visibly escapes control and bidi formatting characters.
-    let wrapped = layout::wrap_resources(&[spoofed_cmd.into()], 600.0, 7.5);
+    let mut bmp = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let (wrapped, complete) = layout::wrap_resources(&[spoofed_cmd.into()], 600.0, &mut p);
+    assert!(complete);
     let joined: String = wrapped.iter().map(|l| l.text.as_str()).collect();
     assert!(joined.contains("\\r"), "bare CR visibly escaped: {joined}");
     assert!(joined.contains("\\u{001B}"), "ESC visibly escaped: {joined}");
@@ -1099,10 +1103,107 @@ fn revisions_that_change_the_question_clear_the_recorded_answer() {
 
 #[test]
 fn permission_resources_show_carriage_returns_even_at_line_ends() {
-    let shown = |resource: &str| {
-        layout::wrap_resources(&[resource.into()], 600.0, 7.5).into_iter().map(|row| row.text).collect::<Vec<_>>()
+    let mut bmp = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let mut shown = |resource: &str| {
+        layout::wrap_resources(&[resource.into()], 600.0, &mut p).0.into_iter().map(|row| row.text).collect::<Vec<_>>()
     };
-    assert_eq!(shown("first\r\nsecond\r"), [r"first\r", r"second\r"]);
-    assert_eq!(shown("first\nsecond"), ["first", "second"]);
+    assert_eq!(shown("first\r\nsecond\r"), [r"first\r\n", r"second\r"]);
+    assert_eq!(shown("first\nsecond"), [r"first\n", "second"]);
     assert_eq!(shown(r"first\r"), [r"first\\r"]);
+}
+
+#[test]
+fn permission_scope_preserves_hard_breaks_and_fits_the_actual_glyph_width() {
+    use mdshared_ui::gfx::Face;
+    let mut bmp = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let prefix = "a".repeat(24);
+    let width = p.measure(Face::Mono, layout::MONO_SIZE, &prefix) + 0.01;
+    let (soft, soft_complete) = layout::wrap_resources(&[format!("{prefix}pwd")], width, &mut p);
+    let (hard, hard_complete) = layout::wrap_resources(&[format!("{prefix}\npwd")], width, &mut p);
+    assert!(soft_complete && hard_complete);
+    assert_ne!(soft, hard);
+    assert_eq!(hard.iter().map(|row| row.text.as_str()).collect::<String>(), format!(r"{prefix}\npwd"));
+
+    let path = "資料目錄".repeat(40);
+    let (wide, complete) = layout::wrap_resources(std::slice::from_ref(&path), width, &mut p);
+    assert!(complete);
+    assert_eq!(wide.iter().map(|row| row.text.as_str()).collect::<String>(), path);
+    assert!(wide.iter().all(|row| p.measure(Face::Mono, layout::MONO_SIZE, &row.text) <= width));
+
+    let mut asks = Asks::default();
+    let mut ask = sample_permission("narrow", vec!["project/*"]);
+    if let Ask::Permission(perm) = &mut ask {
+        perm.resources = vec![path];
+    }
+    asks.set(&[ask]);
+    let now = Instant::now();
+    paint_asks(&mut asks, Rect::new(0.0, 0.0, 50.0, 300.0), now);
+    assert!(!asks.focus_stops().contains(&FocusTarget::AllowOnce));
+    assert!(!asks.painted.hits.iter().any(|(_, hit)| matches!(hit, Hit::AllowOnce | Hit::AlwaysAllow)));
+    assert!(!matches!(asks.activate_hit(ask_key("narrow"), Hit::AlwaysAllow, now), Some(AskEvent::Command(_))));
+}
+
+#[test]
+fn tab_can_reveal_the_last_form_field_at_the_width_used_for_paint() {
+    let mut asks = Asks::default();
+    let label = "Review the settings before confirming this choice".to_owned();
+    let full = layout::text_layout(&label, &DARK, DARK.text, 1.0, 1000.0, layout::CHOICE_SIZE, true);
+    let inner_w = full.width() + 54.0 + 4.0;
+    let wide = layout::measure_choice(&label, "", inner_w - 54.0, 1.0);
+    let narrow = layout::measure_choice(&label, "", inner_w - 62.0, 1.0);
+    assert!(narrow.row_h > wide.row_h, "the label wraps only after subtracting the scrollbar");
+    let mut fields = vec![Field {
+        key: "choices".into(),
+        title: "Choose a row".into(),
+        description: String::new(),
+        required: true,
+        kind: FieldKind::One {
+            options: (0..20)
+                .map(|i| Choice { value: i.to_string(), label: label.clone(), description: String::new() })
+                .collect(),
+            custom: false,
+        },
+    }];
+    fields.push(Field {
+        key: "last".into(),
+        title: "Ready?".into(),
+        description: String::new(),
+        required: true,
+        kind: FieldKind::YesNo,
+    });
+    let area = Rect::new(0.0, 0.0, inner_w + 2.0 * layout::INSET, 320.0);
+    let now = Instant::now();
+    asks.set(&[Ask::Form(FormAsk {
+        key: ask_key("scroll"),
+        subagent: None,
+        title: String::new(),
+        fields: Some(fields),
+    })]);
+    paint_asks(&mut asks, area, now);
+    let now = now + ARM_DELAY;
+    assert!(asks.enter_focus(true));
+    asks.key(&key(KeyName::Space), now);
+    for _ in 0..20 {
+        asks.key(&key(KeyName::Tab), now);
+    }
+    assert_eq!(asks.focus, Some(FocusTarget::FieldYesNo(1, true)));
+    // A focus move does not allow activation against the old, unscrolled paint.
+    asks.key(&key(KeyName::Space), now);
+    let dk = ("ses_1".into(), "scroll".into());
+    assert!(matches!(asks.drafts[&dk].fields[1], FieldDraft::YesNo(None)));
+    paint_asks(&mut asks, area, now);
+    assert!(
+        asks.painted
+            .body_rect
+            .contains(hit_rect(&asks, Hit::FieldYesNo(1, true)).cx(), hit_rect(&asks, Hit::FieldYesNo(1, true)).cy())
+    );
+    asks.key(&key(KeyName::Space), now);
+    assert!(matches!(asks.drafts[&dk].fields[1], FieldDraft::YesNo(Some(true))));
+    paint_asks(&mut asks, Rect::new(area.x, area.y, area.w, 40.0), now);
+    assert_eq!(asks.focus, None, "a field in a viewport with no room cannot retain focus");
+    assert!(!asks.focus_stops().contains(&FocusTarget::FieldYesNo(1, true)));
 }

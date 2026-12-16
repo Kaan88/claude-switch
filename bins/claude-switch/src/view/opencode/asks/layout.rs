@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::theme::Palette;
 
 use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk, PermissionAsk};
@@ -147,7 +147,7 @@ pub(super) fn permission_heading(perm: &PermissionAsk) -> (String, &'static str)
         "webfetch" | "websearch" | "web" | "fetch" => ("Fetch from the web".into(), mdshared_ui::glyph::GLOBE),
         "external_directory" => ("Access folder outside project".into(), mdshared_ui::glyph::DOC),
         "" => ("Permission request".into(), mdshared_ui::glyph::SLIDERS),
-        _ => (format!("Allow {action}"), mdshared_ui::glyph::SLIDERS),
+        _ => (format!("Allow {}", escape_visible(action)), mdshared_ui::glyph::SLIDERS),
     }
 }
 
@@ -170,58 +170,40 @@ pub(super) struct WellLine {
     pub item_start: bool,
 }
 
-/// Wraps every resource into monospace lines fitting `inner_w` without truncating any character.
-/// Handles very long unbroken tokens (commands, URLs, paths) and 200+ resource lists quickly.
-pub(super) fn wrap_resources(resources: &[String], inner_w: f32, mono_char_w: f32) -> Vec<WellLine> {
-    let char_w = if mono_char_w > 0.5 { mono_char_w } else { 7.5 };
-    let max_cols = ((inner_w / char_w).floor() as usize).max(12);
-    let mut out = Vec::new();
-    for (idx, res) in resources.iter().enumerate() {
-        let mut first_of_item = idx > 0;
-        if res.is_empty() {
-            out.push(WellLine { text: String::new(), item_start: first_of_item });
-            continue;
-        }
-        for raw_line in res.split('\n') {
-            let clean = escape_visible(raw_line);
-            if clean.is_empty() {
-                out.push(WellLine { text: String::new(), item_start: first_of_item });
-                first_of_item = false;
+/// Use the painter's cluster-aware wrapping, then check the width of the lines as drawn.
+pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool) {
+    let mut lines = Vec::new();
+    let mut complete = width > 0.0;
+    for (index, resource) in resources.iter().enumerate() {
+        let mut item_start = index != 0;
+        // A real line break has a visible escape in addition to the visual break.
+        for original in resource.split_inclusive('\n').chain(resource.is_empty().then_some("")) {
+            let escaped = escape_visible(original);
+            if escaped.is_empty() {
+                lines.push(WellLine { text: String::new(), item_start });
                 continue;
             }
-            wrap_mono_line(&clean, max_cols, &mut first_of_item, &mut out);
+            let mut next = 0;
+            for line in p.paragraph_lines_wrapped(Face::Mono, MONO_SIZE, width, &escaped, [0; 3], Wrap::Anywhere) {
+                complete &= line.range.start == next;
+                next = line.range.end;
+                let text = &escaped[line.range];
+                complete &= p.measure(Face::Mono, MONO_SIZE, text) <= width;
+                lines.push(WellLine { text: text.to_owned(), item_start });
+                item_start = false;
+            }
+            complete &= next == escaped.len();
         }
     }
-    out
-}
-
-fn wrap_mono_line(line: &str, max_cols: usize, item_start: &mut bool, out: &mut Vec<WellLine>) {
-    let chars: Vec<char> = line.chars().collect();
-    let mut start = 0;
-    while start < chars.len() {
-        let rem = chars.len() - start;
-        if rem <= max_cols {
-            out.push(WellLine { text: chars[start..].iter().collect(), item_start: *item_start });
-            *item_start = false;
-            break;
-        }
-        // Prefer breaking after a space or path separator in the second half of the line.
-        let end = start + max_cols;
-        let min_break = start + max_cols / 2;
-        let split = (min_break..end)
-            .rev()
-            .find(|&i| matches!(chars[i], ' ' | '/' | '\\' | '&' | '|' | ';'))
-            .map_or(end, |i| i + 1);
-        out.push(WellLine { text: chars[start..split].iter().collect(), item_start: *item_start });
-        *item_start = false;
-        start = split;
-    }
+    (lines, complete)
 }
 
 /// Summary of the measured well geometry for a permission card.
 #[derive(Clone, Debug)]
 pub(super) struct WellMetrics {
     pub lines: Vec<WellLine>,
+    pub text_w: f32,
+    pub complete: bool,
     pub content_h: f32,
     pub viewport_h: f32,
     pub total_h: f32,
@@ -230,15 +212,23 @@ pub(super) struct WellMetrics {
 }
 
 pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p: &mut Painter) -> WellMetrics {
-    let mono_w = p.measure(Face::Mono, MONO_SIZE, "MMMMMMMMMM") / 10.0;
-    let text_w = (inner_w - 2.0 * WELL_PAD_X - 8.0).max(40.0);
-    let lines = wrap_resources(&perm.resources, text_w, mono_w);
+    let text_w = inner_w - 2.0 * WELL_PAD_X - 8.0 - p.px();
+    let (lines, complete) = wrap_resources(&perm.resources, text_w, p);
     let content_h = (lines.len().max(1) as f32) * WELL_LINE + 2.0 * WELL_PAD_Y;
     let max_h = if expanded { WELL_EXPANDED_H } else { WELL_COLLAPSED_H };
     let overflow = content_h > WELL_COLLAPSED_H + 0.5;
     let viewport_h = content_h.min(max_h);
     let total_h = viewport_h + if overflow { WELL_BAR_H } else { 0.0 };
-    WellMetrics { lines, content_h, viewport_h, total_h, overflow, resource_count: perm.resources.len() }
+    WellMetrics {
+        lines,
+        text_w,
+        complete,
+        content_h,
+        viewport_h,
+        total_h,
+        overflow,
+        resource_count: perm.resources.len(),
+    }
 }
 
 /// Measured heights for a single choice row (label + optional wrapped description).

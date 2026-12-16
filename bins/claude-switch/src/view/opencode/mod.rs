@@ -55,6 +55,7 @@ const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
 pub enum PaneEvent {
     OpenTerminal,
     Copy(String),
+    Cut(String),
     OpenLink(String),
     Redraw,
 }
@@ -1271,6 +1272,7 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Copy(text) => Some(PaneEvent::Copy(text)),
+            ComposerAction::Cut(text) => Some(PaneEvent::Cut(text)),
         }
     }
 
@@ -1982,6 +1984,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
         match ev {
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
+            PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
             PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
             PaneEvent::Redraw => {}
         }
@@ -2009,6 +2012,16 @@ impl ChatPane for OpenCodePane {
         let checkpoint_send = self.has_untagged_staged_ops();
         let save = checkpoint_send || self.draft() != before_draft;
         pane_event_to_outcome(ev, save, checkpoint_send)
+    }
+
+    fn text(&mut self, now: Instant, text: &str) -> InputOutcome {
+        let before = self.draft().to_owned();
+        let event = OpenCodePane::text(self, text, now);
+        pane_event_to_outcome(event, self.draft() != before, false)
+    }
+
+    fn complete_cut(&mut self, text: &str) -> bool {
+        self.composer.complete_cut(text)
     }
 
     fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome {

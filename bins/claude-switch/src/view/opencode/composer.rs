@@ -41,7 +41,7 @@ const AGENT_MAX_W: f32 = 136.0;
 /// Show a search field in the model menu once there are more than this many models.
 pub(super) const MODEL_SEARCH_THRESHOLD: usize = 8;
 
-/// Context menu IDs delegated from `TextArea` so Copy/Cut go through `PaneEvent::Copy`
+/// Context menu IDs delegated from `TextArea` so Copy/Cut use the host clipboard
 /// and Paste supports HTML-to-Markdown conversion like Claude's Chat.
 const MENU_COPY: u32 = 1;
 const MENU_CUT: u32 = 2;
@@ -95,6 +95,7 @@ pub(super) enum ComposerAction {
     PickModel(ModelRef),
     PickAgent(String),
     Copy(String),
+    Cut(String),
 }
 
 impl ComposerAction {
@@ -228,6 +229,15 @@ impl Composer {
     }
 
     /// Inserts taken-back text without losing any draft already in the box.
+    pub fn complete_cut(&mut self, copied: &str) -> bool {
+        if copied.is_empty() || self.editor.selected_text() != copied {
+            return false;
+        }
+        self.editor.delete_selection();
+        self.limit_notice = None;
+        true
+    }
+
     pub fn put_back(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
@@ -990,7 +1000,7 @@ impl Composer {
             if self.editor.preedit().is_none() {
                 match name {
                     KeyName::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
-                        return self.try_send(status, outgoing_count);
+                        return if repeat { ComposerAction::Taken } else { self.try_send(status, outgoing_count) };
                     }
                     KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt => {
                         if self.would_exceed_draft_limit(1) {
@@ -1010,10 +1020,7 @@ impl Composer {
                     }
                     KeyName::Char('x' | 'X') if mods.ctrl && !mods.alt => {
                         if self.editor.has_selection() {
-                            let cut = self.editor.selected_text().to_owned();
-                            self.editor.delete_selection();
-                            self.limit_notice = None;
-                            return ComposerAction::Copy(cut);
+                            return ComposerAction::Cut(self.editor.selected_text().to_owned());
                         }
                         return ComposerAction::Taken;
                     }
@@ -1149,10 +1156,7 @@ impl Composer {
             }
             Outcome::AppMenu(MENU_CUT) => {
                 if self.editor.has_selection() {
-                    let cut = self.editor.selected_text().to_owned();
-                    self.editor.delete_selection();
-                    self.limit_notice = None;
-                    ComposerAction::Copy(cut)
+                    ComposerAction::Cut(self.editor.selected_text().to_owned())
                 } else {
                     ComposerAction::Redraw
                 }

@@ -340,6 +340,7 @@ pub(super) struct PaintedLayout {
     pub(super) body_rect: Rect,
     pub(super) well_rect: Option<Rect>,
     pub(super) card_over: f32,
+    pub(super) permission_scope_complete: bool,
     pub(super) well_over: f32,
     pub(super) hits: Vec<(Rect, Hit)>,
     pub(super) focus_spans: Vec<(FocusTarget, f32, f32)>,
@@ -1221,7 +1222,7 @@ impl Asks {
                 if self.painted.hits.iter().any(|(_, h)| *h == Hit::ToggleExpand) {
                     stops.push(FocusTarget::ToggleExpand);
                 }
-                if !perm.incomplete {
+                if self.painted.key.as_ref() == Some(front.key()) && self.painted.permission_scope_complete {
                     stops.push(FocusTarget::AllowOnce);
                     if !perm.save.is_empty() {
                         stops.push(FocusTarget::AlwaysAllow);
@@ -1258,7 +1259,19 @@ impl Asks {
                 }
             },
         }
+        stops.retain(|target| self.field_focus_reachable(*target));
         stops
+    }
+
+    fn field_focus_reachable(&self, target: FocusTarget) -> bool {
+        if !matches!(target, FocusTarget::FieldText(_) | FocusTarget::FieldOption(..) | FocusTarget::FieldYesNo(..)) {
+            return true;
+        }
+        self.painted.key.as_ref() == self.front_key()
+            && self.painted.body_rect.h > 0.0
+            && self.painted.focus_spans.iter().any(|&(found, top, bottom)| {
+                found == target && bottom > 0.0 && top < self.painted.card_over + self.painted.body_rect.h
+            })
     }
 
     fn step_focus(&mut self, forward: bool, exit_at_edge: bool) {
@@ -1294,6 +1307,7 @@ impl Asks {
             return;
         };
         let view_h = self.painted.body_rect.h;
+        let bottom = bottom.min(top + view_h);
         if top < self.card_scroll {
             self.card_scroll = top.clamp(0.0, self.painted.card_over);
         } else if bottom > self.card_scroll + view_h {
@@ -1315,6 +1329,14 @@ impl Asks {
             FocusTarget::SendAnswer => Hit::SendAnswer,
             FocusTarget::OpenTerminal => Hit::OpenTerminal,
         };
+        if matches!(
+            hit,
+            Hit::AllowOnce | Hit::AlwaysAllow | Hit::FieldOption(..) | Hit::FieldYesNo(..) | Hit::FieldText(_)
+        ) && !self.painted.hits.iter().any(|(_, visible)| *visible == hit)
+        {
+            self.scroll_focus_into_view(target);
+            return Some(AskEvent::Redraw);
+        }
         self.activate_hit(key, hit, now)
     }
 
@@ -1332,7 +1354,9 @@ impl Asks {
                 self.focus = Some(FocusTarget::ToggleExpand);
                 Some(AskEvent::Redraw)
             }
-            (Ask::Permission(perm), Hit::AllowOnce | Hit::AlwaysAllow) if perm.incomplete => {
+            (Ask::Permission(perm), Hit::AllowOnce | Hit::AlwaysAllow)
+                if perm.incomplete || !self.painted.permission_scope_complete =>
+            {
                 self.notice = Some(("Approval is disabled because the full scope could not be shown.".into(), true));
                 Some(AskEvent::Redraw)
             }
@@ -1460,8 +1484,10 @@ impl Asks {
                 FieldKind::One { .. } | FieldKind::Many { .. } => FocusTarget::FieldText(fi),
                 FieldKind::YesNo => FocusTarget::FieldYesNo(fi, true),
             };
-            self.focus = Some(target);
-            self.scroll_focus_into_view(target);
+            self.focus = self.field_focus_reachable(target).then_some(target);
+            if self.focus.is_some() {
+                self.scroll_focus_into_view(target);
+            }
             return Some(AskEvent::Redraw);
         }
 

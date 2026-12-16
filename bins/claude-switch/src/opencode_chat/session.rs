@@ -47,13 +47,13 @@ enum PendingCall {
     ProbePlannedSession { generation: u64, session: String },
     SyncSession { generation: u64 },
     SyncMessages { generation: u64 },
-    SyncInbox { generation: u64 },
+    SyncInbox { generation: u64, sequence: u64 },
     SyncActive { generation: u64 },
     SyncPermissions { generation: u64, snapshot_seq: u64 },
     SyncForms { generation: u64, snapshot_seq: u64 },
     RefreshSession { generation: u64 },
     RefreshMessages { generation: u64, snapshot_seq: u64 },
-    RefreshInbox { generation: u64 },
+    RefreshInbox { generation: u64, sequence: u64 },
     RefreshActive { generation: u64 },
     EarlierMessages { generation: u64 },
     FetchMessage { generation: u64, id: String, for_outbox_check: bool },
@@ -82,7 +82,7 @@ struct SyncState {
     pending_forms: bool,
     session_body: Option<Value>,
     messages_body: Option<Value>,
-    inbox_items: Option<Vec<Value>>,
+    inbox_snapshot: Option<(u64, u64, Vec<Value>)>,
     active_body: Option<Value>,
     permissions_body: Option<Value>,
     permissions_snapshot_seq: u64,
@@ -104,7 +104,7 @@ impl SyncState {
             pending_forms: true,
             session_body: preloaded_session,
             messages_body: None,
-            inbox_items: None,
+            inbox_snapshot: None,
             active_body: None,
             permissions_body: None,
             permissions_snapshot_seq: perm_seq,
@@ -356,8 +356,12 @@ impl Chat {
             Request::Messages { session: session.clone(), cursor: None },
             PendingCall::SyncMessages { generation },
         );
-        let sync_inbox_ticket =
-            self.call(effects, Request::Inbox { session: session.clone() }, PendingCall::SyncInbox { generation });
+        let sequence = self.outbox.next_inbox_sequence();
+        let sync_inbox_ticket = self.call(
+            effects,
+            Request::Inbox { session: session.clone() },
+            PendingCall::SyncInbox { generation, sequence },
+        );
         self.call(effects, Request::Active, PendingCall::SyncActive { generation });
         self.call(
             effects,
@@ -408,9 +412,27 @@ impl Chat {
         self.last_status = None;
     }
 
+    fn refresh_inbox(&mut self, session: String, effects: &mut Vec<Effect>) {
+        let generation = self.generation;
+        let sequence = self.outbox.next_inbox_sequence();
+        let ticket = self.call(effects, Request::Inbox { session }, PendingCall::RefreshInbox { generation, sequence });
+        self.outbox.mark_inbox_check_in_flight(ticket);
+    }
+
     fn handle_event(&mut self, now: Instant, generation: u64, event: Value, effects: &mut Vec<Effect>) {
         if !self.connected || generation != self.generation {
             return;
+        }
+        // Record the change on arrival even when the event itself has to wait for sync.
+        if matches!(
+            event.get("type").and_then(Value::as_str),
+            Some("session.inbox.enqueued" | "session.inbox.cancelled" | "session.inbox.delivered")
+        ) && let Some(data) = event.get("data")
+            && self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+            && let Some(id) = data.get("inboxID").and_then(Value::as_str).filter(|s| !s.is_empty())
+            && !event.get("id").and_then(Value::as_str).is_some_and(|id| self.seen_events.contains(id))
+        {
+            self.outbox.record_inbox_event(id);
         }
         if let Some(sync) = self.sync.as_mut()
             && sync.generation == generation
@@ -559,11 +581,7 @@ impl Chat {
                     {
                         let generation = self.generation;
                         let snapshot_seq = self.conversation.mutation_seq();
-                        self.call(
-                            effects,
-                            Request::Inbox { session: session.clone() },
-                            PendingCall::RefreshInbox { generation },
-                        );
+                        self.refresh_inbox(session.clone(), effects);
                         self.call(
                             effects,
                             Request::Messages { session, cursor: None },
@@ -913,7 +931,7 @@ impl Chat {
                     self.maybe_finish_sync(now, effects);
                 }
             }
-            PendingCall::SyncInbox { generation } => {
+            PendingCall::SyncInbox { generation, sequence } => {
                 let items = result.ok().and_then(inbox_items);
                 if generation != self.generation {
                     return;
@@ -923,7 +941,7 @@ impl Chat {
                 {
                     sync.pending_inbox = false;
                     match items {
-                        Some(items) => sync.inbox_items = Some(items),
+                        Some(items) => sync.inbox_snapshot = Some((sequence, ticket, items)),
                         None => {
                             let actions = self.outbox.on_inbox_check_failed(ticket);
                             self.apply_outbox_actions(actions, effects);
@@ -992,12 +1010,12 @@ impl Chat {
                     self.apply_outbox_actions(actions, effects);
                 }
             }
-            PendingCall::RefreshInbox { generation } => {
+            PendingCall::RefreshInbox { generation, sequence } => {
                 if generation == self.generation {
                     match result.ok().and_then(inbox_items) {
                         Some(items) => {
                             let ids = self.conversation.message_ids();
-                            let actions = self.outbox.apply_inbox_snapshot(&items, &ids);
+                            let actions = self.outbox.apply_inbox_snapshot(&items, &ids, sequence, ticket);
                             self.apply_outbox_actions(actions, effects);
                             self.dispatch_pending_sends(now, effects);
                         }
@@ -1392,8 +1410,8 @@ impl Chat {
         let actions = self.outbox.mark_delivered_ids(&delivered_ids);
         self.apply_outbox_actions(actions, effects);
 
-        if let Some(items) = &sync.inbox_items {
-            let actions = self.outbox.apply_inbox_snapshot(items, &delivered_ids);
+        if let Some((sequence, ticket, items)) = &sync.inbox_snapshot {
+            let actions = self.outbox.apply_inbox_snapshot(items, &delivered_ids, *sequence, *ticket);
             self.apply_outbox_actions(actions, effects);
         }
         if let Some(body) = &sync.active_body {
@@ -1419,7 +1437,8 @@ impl Chat {
             && self.connected
             && let Some(session) = self.session.clone()
         {
-            // Buffer overflowed during sync: trigger a fresh message & active refresh.
+            // Buffer overflowed during sync: refresh the state the dropped events can affect.
+            self.refresh_inbox(session.clone(), effects);
             let snapshot_seq = self.conversation.mutation_seq();
             self.call(
                 effects,
@@ -1529,13 +1548,7 @@ impl Chat {
                 if needs_check && self.connected {
                     if let Some(session) = self.session.clone() {
                         if self.sync.is_none() {
-                            let generation = self.generation;
-                            let ticket = self.call(
-                                effects,
-                                Request::Inbox { session },
-                                PendingCall::RefreshInbox { generation },
-                            );
-                            self.outbox.mark_inbox_check_in_flight(ticket);
+                            self.refresh_inbox(session, effects);
                         }
                     } else if self.planned_session.is_some() && !self.planned_session_absent {
                         self.ensure_planned_session_probe(effects);
@@ -1883,8 +1896,7 @@ impl Chat {
                 self.outbox.mark_message_check_in_flight(&id, ticket);
             }
             if actions.check_inbox {
-                let ticket = self.call(effects, Request::Inbox { session }, PendingCall::RefreshInbox { generation });
-                self.outbox.mark_inbox_check_in_flight(ticket);
+                self.refresh_inbox(session, effects);
             }
         }
     }
@@ -1979,6 +1991,21 @@ impl Machine for Chat {
             Input::Tick => self.handle_tick(now, &mut effects),
             Input::Resync => self.handle_resync(),
         }
+        let oldest_snapshot = self
+            .pending_calls
+            .values()
+            .filter_map(|call| match call {
+                PendingCall::SyncInbox { generation, sequence }
+                | PendingCall::RefreshInbox { generation, sequence }
+                    if *generation == self.generation =>
+                {
+                    Some(*sequence)
+                }
+                _ => None,
+            })
+            .chain(self.sync.as_ref().and_then(|sync| sync.inbox_snapshot.as_ref().map(|(sequence, _, _)| *sequence)))
+            .min();
+        self.outbox.prune_inbox_changes(oldest_snapshot);
         self.flush_updates(&mut effects);
         effects
     }

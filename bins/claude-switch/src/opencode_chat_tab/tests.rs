@@ -21,6 +21,7 @@ struct SpyLog {
     draws: usize,
     keys: Vec<Option<KeyName>>,
     pastes: Vec<String>,
+    commits: Vec<String>,
     presses: Vec<(f32, f32, Button, u32)>,
     moves: Vec<(f32, f32)>,
     releases: Vec<(f32, f32, Button)>,
@@ -70,6 +71,12 @@ impl ChatPane for SpyPane {
         self.log.borrow_mut().keys.push(key.name.clone());
         let actions = std::mem::take(&mut self.next_actions);
         InputOutcome { handled: true, redraw: true, save: false, checkpoint_send: false, actions }
+    }
+
+    fn text(&mut self, _now: Instant, text: &str) -> InputOutcome {
+        self.log.borrow_mut().commits.push(text.to_owned());
+        self.draft.push_str(text);
+        InputOutcome { handled: true, redraw: true, save: true, ..InputOutcome::default() }
     }
 
     fn paste(&mut self, _now: Instant, text: &str, _html: Option<&str>) -> InputOutcome {
@@ -647,14 +654,16 @@ fn host_commit_routing_does_not_carry_state_across_opencode_tab_switches() {
         crate::tabs::NewTab { label: "Claude".into(), color: [0; 3], session: None, account: None },
         crate::term::Term::empty(st.grid),
     );
-    let (open_code, _) = make_chat_tab(&mut st, folder, Some("ses_ime"), None, false, vec![]);
+    let (open_code, log) = make_chat_tab(&mut st, folder, Some("ses_ime"), None, false, vec![]);
+    let now = Instant::now();
     st.show_tab(claude);
-    assert!(st.accepts_host_ime_commit());
+    st.opencode_chat_text(now, "on Claude");
     st.show_tab(open_code);
-    assert!(!st.accepts_host_ime_commit());
+    st.opencode_chat_text(now, "é");
     st.show_tab(claude);
-    assert!(st.accepts_host_ime_commit());
-    assert!(st.accepts_host_ime_commit());
+    st.opencode_chat_text(now, "back on Claude");
+    let expected: &[&str] = if cfg!(windows) { &[] } else { &["é"] };
+    assert_eq!(log.borrow().commits, expected);
 }
 
 #[path = "integration_tests.rs"]

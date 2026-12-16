@@ -1595,3 +1595,31 @@ fn old_take_back_ack_cannot_retire_a_retry_and_put_back_retires_it_without_statu
     assert_eq!(pane.draft(), request.text);
     assert!(pane.attach().unsent.is_empty());
 }
+
+#[test]
+fn held_enter_cannot_send_a_prompt_returned_while_the_key_was_down() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "new prompt".into());
+    let now = Instant::now();
+    let enter = |pane: &mut OpenCodePane, repeat| pane.key(Some(&KeyName::Enter), Mods::default(), None, repeat, now);
+    enter(&mut pane, false);
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "new prompt"));
+    port.push(Update::PutBack { id: "msg_taken_back".into(), text: "returned prompt".into() });
+    pane.drain();
+    enter(&mut pane, true);
+    enter(&mut pane, true);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "returned prompt");
+    enter(&mut pane, false);
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "returned prompt"));
+}
+
+#[test]
+fn host_text_commit_updates_the_saved_composer_draft() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), "caf".into());
+    let outcome = crate::opencode_chat_tab::ChatPane::text(&mut pane, Instant::now(), "é");
+    assert!(outcome.handled && outcome.save);
+    assert_eq!(crate::opencode_chat_tab::ChatPane::draft(&pane).as_deref(), Some("café"));
+}
