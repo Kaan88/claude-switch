@@ -2093,7 +2093,7 @@ impl OpenCodePane {
             return self.handle_ask_event(Some(ev));
         }
 
-        if button == Button::Left && self.ui.owns_pointer(x, y) {
+        if button == Button::Left && self.ui.has_press() {
             let rel = self.ui.release(x, y, mods, &mut self.model);
             self.flush_earlier();
             return match rel {

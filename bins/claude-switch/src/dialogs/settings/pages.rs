@@ -126,6 +126,11 @@ pub struct Settings {
 }
 
 impl Settings {
+    #[cfg(test)]
+    pub(crate) fn category_rect(&self, index: usize) -> Rect {
+        self.layout.category(index)
+    }
+
     pub(super) fn new(st: &AppState, index: usize) -> Self {
         Self {
             index,

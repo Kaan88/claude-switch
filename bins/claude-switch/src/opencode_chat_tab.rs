@@ -937,8 +937,7 @@ impl AppState {
         true
     }
 
-    pub fn opencode_chat_press(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, button: Button, clicks: u32) {
-        let (now, mods) = (cx.now(), cx.mods());
+    pub fn opencode_chat_press(&mut self, now: Instant, mods: Mods, x: f32, y: f32, button: Button, clicks: u32) {
         let Some((tab_id, out)) = self
             .tabs
             .shown_mut()
@@ -963,8 +962,7 @@ impl AppState {
         redraw
     }
 
-    pub fn opencode_chat_release(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, button: Button) -> bool {
-        let (now, mods) = (cx.now(), cx.mods());
+    pub fn opencode_chat_release(&mut self, now: Instant, mods: Mods, x: f32, y: f32, button: Button) -> bool {
         let Some((tab_id, out)) = self
             .tabs
             .shown_mut()

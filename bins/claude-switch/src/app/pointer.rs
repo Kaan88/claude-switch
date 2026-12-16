@@ -146,7 +146,7 @@ impl AppState {
             return changed;
         }
         if self.splitter.dragging() {
-            return self.splitter.drag(self.main_area(cx), Axis::Horizontal, x, y);
+            return self.splitter.drag(self.main_area(cx.size()), Axis::Horizontal, x, y);
         }
         self.terminal_shown() && self.term_move(x, y, cx.mods())
     }

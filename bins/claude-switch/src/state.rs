@@ -393,6 +393,7 @@ pub struct AppState {
     pub tip: Tooltip<Target>,
     pub hits: Vec<(Rect, Target)>,
     pub hover: Option<Target>,
+    pub mouse_presses: Vec<(mdshared_ui::host::Button, crate::app::PressOwner)>,
     pub pressed: Option<Target>,
     pub(crate) list_press: Option<crate::list::RowPress>,
     /// A Chat press belongs to this tab and, on a card, to the painted revision and page.
@@ -596,6 +597,7 @@ impl AppState {
             tip: Tooltip::new(),
             hits: Vec::new(),
             hover: None,
+            mouse_presses: Vec::new(),
             pressed: None,
             list_press: None,
             chat_press_subject: None,
