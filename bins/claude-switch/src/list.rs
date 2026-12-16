@@ -614,6 +614,36 @@ pub fn key(st: &mut AppState, k: &mdshared_ui::keys::KeyName) -> bool {
     true
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum RowPress {
+    Claude(String),
+    OpenCode(opencode::Choice),
+}
+
+// The host counts clicks by position. A background refresh can put a
+// different session under that same position between the two presses.
+pub(crate) fn press_entry(st: &mut AppState, entry: usize, clicks: u32, shift: bool) -> Option<u32> {
+    let row = st
+        .session_at(entry)
+        .map(|i| RowPress::Claude(st.sessions[i].id.clone()))
+        .or_else(|| st.history_at(entry).map(|r| RowPress::OpenCode(opencode::Choice::new(r))));
+    if clicks == 2 && st.list_press.take() != row {
+        return None;
+    }
+    click(st, entry);
+    if clicks == 1 {
+        st.list_press = row;
+        return None;
+    }
+    if clicks != 2 {
+        return None;
+    }
+    match row? {
+        RowPress::Claude(_) => Some(crate::actions::row_double_click(shift)),
+        RowPress::OpenCode(_) => Some(crate::actions::OPEN_LAST),
+    }
+}
+
 /// A click on an entry: a heading folds its folder, a row is selected.
 pub fn click(st: &mut AppState, entry: usize) {
     match st.sections.entry(entry) {

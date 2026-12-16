@@ -75,7 +75,7 @@ fn search_enter_palette_and_existing_tab() {
     st.after_search();
     assert!(st.oc_history.selected.is_none());
     assert!(crate::list::key(&mut st, &mdshared_ui::keys::KeyName::Down));
-    assert_eq!(st.oc_history.selected.as_ref().unwrap().target.id, "ses_a");
+    assert_eq!(st.oc_history.selected.as_ref().unwrap(), "ses_a");
     assert!(st.selected.is_none() && st.selected_session().is_none());
     st.command(Instant::now(), actions::OPEN_LAST, None);
     let id = st.tabs.active.unwrap();
@@ -98,14 +98,14 @@ fn late_history_preserves_the_palette_query_and_claude_selection() {
     seed(&mut st);
     let rows = std::mem::take(&mut st.oc_history.rows);
     st.rebuild_view();
-    st.oc_history.loading = Some(Job::start(st.wake_fn(), move |_, _| Ok(rows)).unwrap());
+    incoming(&mut st, rows);
     st.open_palette();
     let p = st.palette.as_mut().unwrap();
     p.set_query("quiet the crlf");
     let selected = p.selected_id().unwrap();
     let before = st.palette_sessions.clone();
     assert!(before.contains_key(&selected));
-    while st.oc_history.loading.as_ref().unwrap().running() {
+    while st.oc_history.loading.as_ref().unwrap().job.running() {
         std::thread::yield_now();
     }
     assert!(st.collect_opencode_history());
@@ -160,7 +160,7 @@ fn history_badge_and_switch_offscreen() {
 }
 
 fn incoming(st: &mut AppState, rows: Vec<Row>) {
-    st.oc_history.loading = Some(Job::start(st.wake_fn(), move |_, _| Ok(rows)).unwrap());
+    st.oc_history.loading = Some(Lookup::new(Job::start(st.wake_fn(), move |_, _| Ok(rows)).unwrap(), Instant::now()));
 }
 fn finish(st: &mut AppState) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -430,4 +430,164 @@ fn folder_heading_keeps_the_claude_path_when_history_is_newer() {
     let group = st.groups.iter().find(|g| g.rows.contains(&0)).unwrap();
     assert_eq!(group.rows[0], st.sessions.len());
     assert_eq!(super::super::folder_heading_path(&st, group), Some(folder.as_path()));
+}
+
+#[test]
+fn activating_enter_stays_held_after_failure_or_escape() {
+    use winit::keyboard::KeyCode;
+    for cancel in [false, true] {
+        let mut st = demo();
+        let scratch = Scratch::created("oc-repeat");
+        let _server = fake(&mut st, &scratch);
+        st.replace_history(vec![history_row("ses_a", "Atlas", scratch.join("gone"), 1)]);
+        st.open_palette();
+        let entry = *st.oc_history.palette.keys().next().unwrap();
+        st.palette = None;
+        let enter = PhysicalKey::Code(KeyCode::Enter);
+        let key = |name, repeat| Event::Key(KeyPress { name: Some(name), text: None, mods: Mods::default(), repeat });
+        st.oc_history.physical_key(enter, true, false);
+        st.command(Instant::now(), entry, None);
+        st.oc_history.end_event();
+        assert!(st.oc_history.pending());
+        if cancel {
+            st.oc_history.physical_key(PhysicalKey::Code(KeyCode::Escape), true, false);
+            assert!(st.oc_history.hold_input(&key(KeyName::Escape, false)));
+            st.oc_history.end_event();
+        }
+        finish(&mut st);
+        assert!(st.tabs.list.is_empty());
+        let repeat = key(KeyName::Enter, true);
+        st.oc_history.physical_key(PhysicalKey::Code(KeyCode::NumpadEnter), true, true);
+        assert!(!st.oc_history.hold_input(&repeat));
+        st.oc_history.physical_key(enter, true, true);
+        assert!(st.oc_history.hold_input(&repeat));
+        st.oc_history.physical_key(enter, false, false);
+        st.oc_history.physical_key(enter, true, false);
+        assert!(!st.oc_history.hold_input(&key(KeyName::Enter, false)));
+        st.oc_history.physical_key(enter, true, true);
+        assert!(!st.oc_history.hold_input(&repeat));
+    }
+}
+
+#[test]
+fn published_results_are_collected_during_the_wake() {
+    use std::sync::{Mutex, mpsc};
+    fn waking<T: Send + 'static>(result: T) -> (Lookup<T>, mpsc::Sender<()>) {
+        let (entered, rx) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let job = Job::start(
+            move || {
+                let _ = entered.send(());
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            },
+            move |_, _| Ok(result),
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(job.running());
+        (Lookup::new(job, Instant::now()), release)
+    }
+    let mut st = demo();
+    let row = history_row("ses_a", "Atlas", "atlas".into(), 1);
+    let (lookup, _open) = waking(Choice::new(&row));
+    let (loading, _load) = waking(vec![row]);
+    st.oc_history.loading = Some(loading);
+    st.oc_history.opening = Some(Opening { lookup, selection: st.tabs.selection_gen(), chat: true });
+    assert!(st.collect_opencode_history());
+    assert_eq!(st.oc_history.rows.len(), 1);
+    assert_eq!(st.tabs.list.len(), 1);
+    assert!(st.oc_history.deadline().is_none());
+}
+
+#[test]
+fn stalled_verification_releases_input_at_deadline() {
+    let mut st = demo();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let start = Instant::now();
+    let job = Job::start(
+        || {},
+        move |_, _| {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            Ok(Choice::new(&history_row("ses_a", "Atlas", "atlas".into(), 1)))
+        },
+    )
+    .unwrap();
+    st.oc_history.opening =
+        Some(Opening { lookup: Lookup::new(job, start), selection: st.tabs.selection_gen(), chat: true });
+    assert_eq!(st.oc_history.deadline(), Some(start + BUDGET));
+    assert!(st.collect_history_at(start + BUDGET));
+    assert!(!st.oc_history.hold_input(&Event::Text("input".into())));
+    assert!(st.oc_history.deadline().is_none());
+    drop(release);
+    assert!(!st.collect_opencode_history());
+    assert!(st.tabs.list.is_empty());
+}
+
+#[test]
+fn automatic_selection_skips_collapsed_claude_groups() {
+    let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+    st.config.sessions_mode = Mode::Projects;
+    st.config.group_by_folder = true;
+    let mut scan = crate::demo::scan(&st.config);
+    scan.sessions.truncate(2);
+    scan.sessions[0].cwd = "beta".into();
+    scan.sessions[1].cwd = "gamma".into();
+    st.apply_scan(scan);
+    st.replace_history(vec![history_row("ses_a", "Atlas", "atlas".into(), st.sessions[0].last_active_ms + 1000)]);
+    assert_eq!(st.groups.len(), 3);
+    assert_eq!(st.groups[0].rows, vec![2]);
+    st.sections.set_collapsed(1, true);
+    st.select_first();
+    assert_eq!(st.selected.as_ref(), Some(&st.sessions[1].id));
+    st.sections.set_collapsed(2, true);
+    st.select_first();
+    assert!(st.selected.is_none());
+}
+
+#[test]
+fn history_cannot_redirect_a_sessions_double_click() {
+    use super::super::press_entry;
+    let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+    let mut scan = crate::demo::scan(&st.config);
+    scan.sessions.truncate(1);
+    st.apply_scan(scan);
+    let id = st.sessions[0].id.clone();
+    let entry = st.entry_of(&id).unwrap();
+    assert_eq!(press_entry(&mut st, entry, 1, false), None);
+    st.replace_history(vec![history_row("ses_a", "Atlas", "atlas".into(), st.sessions[0].last_active_ms + 1000)]);
+    assert!(st.history_at(entry).is_some());
+    assert_eq!(press_entry(&mut st, entry, 2, false), None);
+    assert_eq!(st.selected.as_ref(), Some(&id));
+    press_entry(&mut st, entry, 1, false);
+    assert_eq!(press_entry(&mut st, entry, 2, false), Some(actions::OPEN_LAST));
+}
+
+#[test]
+fn enter_verifies_the_refreshed_location_of_the_selected_session() {
+    let mut st = demo();
+    let scratch = Scratch::created("oc-moved");
+    let server = fake(&mut st, &scratch);
+    let new = scratch.join("new");
+    std::fs::create_dir_all(&new).unwrap();
+    st.replace_history(vec![history_row("ses_a", "Atlas", scratch.join("old"), 1)]);
+    let entry = (0..st.sections.len()).find(|&e| st.history_at(e).is_some()).unwrap();
+    st.select_history(entry);
+    let mut moved = history_row("ses_a", "Atlas", new.clone(), 2);
+    moved.0.project = Some("other".into());
+    st.replace_history(vec![moved]);
+    server.on_next(
+        "GET",
+        "/api/session/ses_a",
+        ResponseAction::Json {
+            status: 200,
+            body: json!({"data":{"id":"ses_a","projectID":"other","location":{"directory":new}}}),
+        },
+    );
+    st.command(Instant::now(), actions::OPEN_LAST, None);
+    finish(&mut st);
+    assert!(server.requests().iter().any(|r| r.path == "/api/session/ses_a"));
+    let attached = st.tabs.list[0].opencode_chat.as_ref().unwrap().attach();
+    assert_eq!(attached.folder, new);
+    assert_eq!(attached.project.as_deref(), Some("other"));
 }

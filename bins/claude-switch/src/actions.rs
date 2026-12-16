@@ -400,7 +400,7 @@ impl AppState {
                 }
             }
             OPEN_LAST => {
-                if let Some(choice) = self.oc_history.selected.clone() {
+                if let Some(choice) = self.selected_history() {
                     self.open_history(choice);
                 } else if let Some(id) = self.selected_session().map(|s| s.id.clone()) {
                     self.open_last(now, &id);

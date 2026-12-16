@@ -393,6 +393,7 @@ pub struct AppState {
     pub hits: Vec<(Rect, Target)>,
     pub hover: Option<Target>,
     pub pressed: Option<Target>,
+    pub(crate) list_press: Option<crate::list::RowPress>,
     /// A Chat press belongs to this tab and, on a card, to the painted revision and page.
     pub chat_press_subject: Option<(u64, Option<(u64, usize)>)>,
     pub mouse: (f32, f32),
@@ -595,6 +596,7 @@ impl AppState {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            list_press: None,
             chat_press_subject: None,
             mouse: (-1.0, -1.0),
             row_anchor: None,
@@ -910,7 +912,11 @@ impl AppState {
         // Automatic selection belongs to the transcript list. Only explicit
         // pointer or keyboard navigation can select an OpenCode row.
         let first = self.sections.nav(None, mdshared_ui::rows::Nav::Home);
-        match first.and_then(|e| (e..self.sections.len()).find_map(|entry| self.session_at(entry))) {
+        match first.and_then(|e| {
+            (e..self.sections.len())
+                .filter(|&entry| self.sections.is_shown(entry))
+                .find_map(|entry| self.session_at(entry))
+        }) {
             Some(i) => {
                 let id = self.sessions[i].id.clone();
                 self.select(&id);

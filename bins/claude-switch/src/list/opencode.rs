@@ -17,7 +17,13 @@ use claude_switch_core::{
 };
 use mdshared_app::job::Job;
 use mdshared_ui::palette::Entry;
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use winit::keyboard::PhysicalKey;
 
 const BUDGET: Duration = Duration::from_secs(5);
 pub const LABEL: &str = "Show OpenCode sessions";
@@ -29,30 +35,76 @@ pub struct Choice {
     folder: PathBuf,
 }
 impl Choice {
-    fn new((s, folder): &Row) -> Self {
+    pub(super) fn new((s, folder): &Row) -> Self {
         Self { target: SessionTarget { id: s.id.clone(), project: s.project.clone() }, folder: folder.clone() }
+    }
+}
+
+/// Job publishes its result before waking us and clears running only after
+/// the wake. Take the result directly. A missing wake or a worker panic
+/// must not leave a request outstanding indefinitely.
+pub struct Lookup<T> {
+    job: Job<Result<T, &'static str>>,
+    deadline: Instant,
+}
+impl<T: Send + 'static> Lookup<T> {
+    fn new(job: Job<Result<T, &'static str>>, started: Instant) -> Self {
+        Self { job, deadline: started + BUDGET }
+    }
+    fn take(&self, now: Instant) -> Option<Result<T, &'static str>> {
+        if now >= self.deadline { Some(Err("OpenCode lookup timed out")) } else { self.job.take() }
     }
 }
 
 struct Opening {
     selection: u64,
     chat: bool,
-    job: Job<Result<Choice, &'static str>>,
+    lookup: Lookup<Choice>,
 }
 #[derive(Default)]
 pub struct History {
     pub rows: Vec<Row>,
-    pub selected: Option<Choice>,
+    pub selected: Option<String>,
     pub palette: HashMap<u32, Choice>,
     pub failed: bool,
     pub snapshot: Option<(Vec<Entry>, Vec<u64>)>,
-    pub loading: Option<Job<Result<Vec<Row>, &'static str>>>,
+    pub loading: Option<Lookup<Vec<Row>>>,
     opening: Option<Opening>,
+    physical: Option<PhysicalKey>,
+    activating: Option<PhysicalKey>,
     #[cfg(test)]
     registration: Option<PathBuf>,
 }
 
 impl History {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.loading
+            .as_ref()
+            .map(|l| l.deadline)
+            .into_iter()
+            .chain(self.opening.as_ref().map(|o| o.lookup.deadline))
+            .min()
+    }
+
+    // The raw key precedes the host's reduced press. A fresh down also
+    // ends a previous press whose release was lost while unfocused.
+    pub fn physical_key(&mut self, key: PhysicalKey, pressed: bool, repeat: bool) {
+        self.physical = pressed.then_some(key);
+        if (!pressed || !repeat) && self.activating == Some(key) {
+            self.activating = None;
+        }
+    }
+
+    pub fn end_event(&mut self) {
+        self.physical = None;
+    }
+
+    fn remember_activator(&mut self) {
+        if self.physical.is_some() {
+            self.activating = self.physical;
+        }
+    }
+
     pub fn pending(&self) -> bool {
         self.opening.is_some()
     }
@@ -61,6 +113,9 @@ impl History {
     // reports and IME commits. Never replay it into either session.
     pub fn hold_input(&mut self, event: &mdshared_ui::host::Event) -> bool {
         use mdshared_ui::{host::Event, keys::KeyName};
+        if matches!(event, Event::Key(k) if k.repeat) && self.activating.is_some() && self.physical == self.activating {
+            return true;
+        }
         if !self.pending() {
             return false;
         }
@@ -128,7 +183,7 @@ impl AppState {
             self.load_opencode_history();
         } else {
             let had_rows = !self.oc_history.rows.is_empty();
-            self.oc_history = History::default();
+            self.oc_history = History { activating: self.oc_history.activating, ..Default::default() };
             if had_rows {
                 self.rebuild_view();
             }
@@ -142,13 +197,20 @@ impl AppState {
         {
             return;
         }
-        self.oc_history.loading = Job::start(self.wake_fn(), |_, _| link::list_all(Default::default(), BUDGET)).ok();
+        let started = Instant::now();
+        self.oc_history.loading = Job::start(self.wake_fn(), |_, _| link::list_all(Default::default(), BUDGET))
+            .ok()
+            .map(|job| Lookup::new(job, started));
         self.oc_history.failed = self.oc_history.loading.is_none();
     }
     pub fn collect_opencode_history(&mut self) -> bool {
+        self.collect_history_at(Instant::now())
+    }
+    fn collect_history_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        if let Some(job) = self.oc_history.loading.take_if(|j| !j.running()) {
-            let result = job.take().and_then(Result::ok);
+        if let Some(result) = self.oc_history.loading.as_ref().and_then(|l| l.take(now)) {
+            self.oc_history.loading = None;
+            let result = result.ok();
             self.oc_history.failed = result.is_none();
             let rows = result.unwrap_or_default();
             if rows != self.oc_history.rows {
@@ -179,9 +241,10 @@ impl AppState {
             }
             changed = true;
         }
-        if let Some(open) = self.oc_history.opening.take_if(|o| !o.job.running()) {
+        if let Some(result) = self.oc_history.opening.as_ref().and_then(|o| o.lookup.take(now)) {
+            let open = self.oc_history.opening.take().unwrap();
             if open.selection == self.tabs.selection_gen() {
-                if let Some(Ok(choice)) = open.job.take() {
+                if let Ok(choice) = result {
                     self.open_verified_history(choice, open.chat);
                 } else {
                     self.toast(
@@ -212,6 +275,7 @@ impl AppState {
     }
 
     pub fn open_history(&mut self, choice: Choice) {
+        self.oc_history.remember_activator();
         let id = &choice.target.id;
         let chat = self.config.opencode_chat;
         if !chat
@@ -260,6 +324,7 @@ impl AppState {
         if !self.config.show_opencode_sessions {
             return;
         }
+        self.oc_history.remember_activator();
         #[cfg(test)]
         let registration_path = self.oc_history.registration.clone();
         #[cfg(not(test))]
@@ -273,13 +338,14 @@ impl AppState {
         }
         let selection = self.tabs.selection_gen();
         self.pointer_lost();
+        let started = Instant::now();
         self.oc_history.opening = Job::start(self.wake_fn(), move |_, _| {
             let config = link::LinkConfig { registration_path, ..Default::default() };
             let target = link::verify_listed(config, choice.folder.clone(), choice.target, BUDGET)?;
             Ok(Choice { target, folder: choice.folder })
         })
         .ok()
-        .map(|job| Opening { selection, chat, job });
+        .map(|job| Opening { selection, chat, lookup: Lookup::new(job, started) });
         if self.oc_history.opening.is_none() {
             self.toast("Could not start OpenCode session lookup.".into(), std::time::Instant::now());
         }
@@ -317,15 +383,20 @@ impl AppState {
         let i = self.view_index(entry)?.checked_sub(self.sessions.len())?;
         self.oc_history.rows.get(i)
     }
+    // List selection follows an id through refreshes. Capture exactly the
+    // displayed location at activation, then keep it fixed for verification.
+    pub fn selected_history(&self) -> Option<Choice> {
+        self.history_at(self.history_cursor()?).map(Choice::new)
+    }
     pub fn history_cursor(&self) -> Option<usize> {
-        let id = &self.oc_history.selected.as_ref()?.target.id;
+        let id = self.oc_history.selected.as_ref()?;
         let i = self.oc_history.rows.iter().position(|(s, _)| s.id == *id)?;
         let &(group, row) = self.row_locations.get(&(self.sessions.len() + i))?;
         self.sections.index(mdshared_ui::sections::Entry::Row { group, row })
     }
     pub fn select_history(&mut self, entry: usize) -> bool {
         let Some(row) = self.history_at(entry) else { return false };
-        self.oc_history.selected = Some(Choice::new(row));
+        self.oc_history.selected = Some(row.0.id.clone());
         self.selected = None;
         self.details_reader = None;
         self.session_size.cancel();

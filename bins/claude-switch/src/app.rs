@@ -59,6 +59,7 @@ impl AppState {
             self.toasts.deadline(),
             self.tabs.list.iter().filter_map(|t| t.pane.as_ref()?.chat.layout_notice.map(|(_, until)| until)).min(),
             self.opencode_chat_deadline(),
+            self.oc_history.deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
             self.marks_flush_at,
             self.memory_look,
@@ -578,6 +579,9 @@ impl AppState {
     }
 
     fn press(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, clicks: u32) {
+        if clicks != 2 {
+            self.list_press = None;
+        }
         let hover = self.hit(x, y);
         self.tip.press(hover);
         let bar = Bar::layout(cx.size().0);
@@ -682,12 +686,8 @@ impl AppState {
                 {
                     return;
                 }
-                let row = self.view_index(e).is_some();
-                list::click(self, e);
-                if clicks == 2 && self.history_at(e).is_some() {
-                    self.command(cx.now(), actions::OPEN_LAST, None);
-                } else if clicks == 2 && row {
-                    self.command(cx.now(), actions::row_double_click(cx.mods().shift), None);
+                if let Some(action) = list::press_entry(self, e, clicks, cx.mods().shift) {
+                    self.command(cx.now(), action, None);
                 }
             }
             Some(t) => self.pressed = Some(t),
@@ -772,6 +772,7 @@ impl AppState {
     /// release (winit reports none when the capture goes), so every drag and press ends here as
     /// if it were let go off every control: what a drag reached stays, nothing is clicked.
     pub(crate) fn pointer_lost(&mut self) {
+        self.list_press = None;
         self.pressed = None;
         self.field_mouse.cancel();
         self.folder_scroll_cancel();
