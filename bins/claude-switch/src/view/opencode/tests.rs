@@ -102,6 +102,7 @@ fn ready_status() -> Status {
         has_earlier: false,
         loaded: true,
         notice: None,
+        panels: crate::opencode_chat::panels::PanelSnapshot::default(),
     }
 }
 
@@ -1422,4 +1423,139 @@ fn attach_keeps_cancelling_entries_until_confirmed_and_excludes_queued() {
     port.push_status(st);
     assert!(pane.drain());
     assert!(pane.attach().unsent.is_empty());
+}
+
+#[test]
+fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
+    use crate::opencode_chat::magic_context::SidebarSnapshot;
+    use crate::opencode_chat::panels::{
+        ContextUsage, DiffLoadState, FileDiffItem, FileDiffStatus, MagicContextSidebarState, McpLoadState, McpServer,
+        McpStatus, PanelSnapshot, TodoItem, TodoStatus, TokenBreakdown,
+    };
+
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.panels = PanelSnapshot {
+        context: ContextUsage {
+            tokens: Some(48_000),
+            limit: Some(200_000),
+            percent: Some(24),
+            step_breakdown: Some(TokenBreakdown {
+                input: 40_000,
+                output: 3_000,
+                reasoning: 1_000,
+                cache_read: 4_000,
+                cache_write: 0,
+            }),
+            step_model: Some(ModelRef {
+                provider: "anthropic".into(),
+                id: "claude-sonnet-4".into(),
+                variant: Some("high".into()),
+            }),
+            compacted_waiting: false,
+            total_cost_nanos: 120_000_000,
+            root_cost_nanos: 120_000_000,
+            descendant_cost_nanos: 0,
+            descendant_count: 0,
+        },
+        mcp: McpLoadState::Ready(vec![McpServer { name: "github".into(), title: None, status: McpStatus::Connected }]),
+        todos: vec![TodoItem { content: "Check diff overlay".into(), status: TodoStatus::InProgress }],
+        diff: DiffLoadState::Ready(vec![FileDiffItem {
+            file: "src/lib.rs".into(),
+            status: FileDiffStatus::Modified,
+            additions: 2,
+            deletions: 1,
+            patch: "@@ -1,2 +1,3 @@\n line\n-old\n+new\n+added\n".into(),
+            more: false,
+        }]),
+        magic_sidebar: MagicContextSidebarState::Ready(Box::new(SidebarSnapshot {
+            usage_pct_tenths: 320,
+            input_tokens: 64_000,
+            context_limit: 200_000,
+            execute_threshold_tenths: 750,
+            execute_threshold_clamped: false,
+            system_prompt_tokens: 4_000,
+            docs_tokens: 2_000,
+            compartment_tokens: 10_000,
+            compartment_count: 2,
+            fact_tokens: 1_000,
+            memory_tokens: 5_000,
+            memory_count: 8,
+            memory_block_count: 1,
+            profile_tokens: 2_000,
+            conversation_tokens: 30_000,
+            tool_call_tokens: 6_000,
+            tool_definition_tokens: 4_000,
+            pending_ops_count: 0,
+            historian_running: false,
+            session_note_count: 0,
+            ready_smart_note_count: 0,
+            compaction_enabled: Some(true),
+            tail_hygiene: None,
+            recomp_progress: None,
+            dreamer_progress: None,
+            last_dreamer_run_at: None,
+            last_transform_error: None,
+            project_binding_warning: None,
+            fork_history_gap: false,
+            ..SidebarSnapshot::default()
+        })),
+        magic_detail: crate::opencode_chat::panels::MagicContextDetailState::Idle,
+    };
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
+    let now = Instant::now();
+    let pal = dark_pal();
+
+    // Auto-opens on wide area (>= 900px) when panel has content.
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    assert!(pane.panel_is_open(), "side panel should auto-open on wide window when content exists");
+    assert!(pane.panel.toggle_chip_rect().is_none());
+
+    // Closing rail via close button hides rail and reveals collapsed toggle chip.
+    let close_r = pane.panel.close_rail_rect().expect("close rail hit rect");
+    pane.pointer_press(close_r.cx(), close_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(close_r.cx(), close_r.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    assert!(!pane.panel_is_open());
+    let chip_r = pane.panel.toggle_chip_rect().expect("collapsed context chip");
+
+    // Clicking toggle chip re-opens rail.
+    pane.pointer_press(chip_r.cx(), chip_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(chip_r.cx(), chip_r.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    assert!(pane.panel_is_open());
+
+    // Holding a press and losing focus cancels without activating!
+    let close_r2 = pane.panel.close_rail_rect().expect("close rail hit rect");
+    pane.pointer_press(close_r2.cx(), close_r2.cy(), Button::Left, 1, Mods::default(), now);
+    assert!(pane.lost_press());
+    pane.pointer_release(close_r2.cx(), close_r2.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    assert!(pane.panel_is_open(), "cancelled press must not close panel");
+
+    // Clicking Magic Context "Details" opens popup and sends Command::OpenMagicContextDetail.
+    let mc_btn = pane.panel.magic_details_rect().expect("Magic Context Details button");
+    pane.pointer_press(mc_btn.cx(), mc_btn.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(mc_btn.cx(), mc_btn.cy(), Button::Left, Mods::default(), now);
+    assert!(pane.panel_overlay_open());
+    assert_eq!(port.take_commands(), vec![Command::OpenMagicContextDetail]);
+
+    // While modal overlay is open, typing must NOT go into composer behind it.
+    pane.text("should not type", now);
+    assert_eq!(pane.draft(), "");
+
+    // Escape closes the Magic Context popup.
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert!(!pane.panel_overlay_open());
+
+    // Clicking a changed file opens DiffOverlay and Escape closes it.
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    let file_r = pane.panel.file_hit_rect(0).expect("first changed file row");
+    pane.pointer_press(file_r.cx(), file_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(file_r.cx(), file_r.cy(), Button::Left, Mods::default(), now);
+    assert!(pane.panel_overlay_open());
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert!(!pane.panel_overlay_open());
 }
