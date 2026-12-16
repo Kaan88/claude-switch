@@ -1,0 +1,1284 @@
+//! OpenCode chat right-hand side panel (matching Claude Chat's side rail):
+//! 1. Context use (tokens, % of model limit, cost incl. descendants)
+//! 2. Magic Context (coloured stacked bar + rows + status detail popup; hidden when absent)
+//! 3. To-do list (derived from `todowrite`, with progress bar & status dots)
+//! 4. Changed files (latest-turn diff list with +N/-M, opening [`diff_view::DiffOverlay`])
+//! 5. MCP servers (status only; loading, empty, connected, pending, disabled, failed, needs auth)
+
+mod diff_view;
+mod magic_popup;
+#[cfg(test)]
+mod shots;
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use mdshared_ui::cursor::Cursor;
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix, rgb};
+use mdshared_ui::glyph;
+use mdshared_ui::host::Button;
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::theme::Palette;
+
+use crate::opencode_chat::magic_context::SidebarSnapshot;
+use crate::opencode_chat::panels::{
+    ContextUsage, DiffLoadState, FileDiffStatus, MagicContextSidebarState, McpLoadState, McpStatus, PanelSnapshot,
+    TodoStatus,
+};
+use crate::opencode_chat::types::Command;
+use crate::view::look;
+use crate::view::scroll::{GUTTER, Press, Scrollbar, Visibility};
+
+use self::diff_view::DiffOverlay;
+use self::magic_popup::{MagicContextPopup, PopupAction};
+
+const HEADER_H: f32 = 34.0;
+const SECTION_H: f32 = 30.0;
+const ROW_H: f32 = 24.0;
+const ITEM_H: f32 = 28.0;
+const CHIP_H: f32 = 24.0;
+
+/// Exact category palette shared with Magic Context's TUI sidebar and status dialog
+/// (`src/tui/slots/sidebar-content.tsx` & `src/shared/status-view.ts`).
+pub(super) const MC_COLOR_SYSTEM: Rgb = rgb(0xc084fc);
+pub(super) const MC_COLOR_DOCS: Rgb = rgb(0x22d3ee);
+pub(super) const MC_COLOR_COMPARTMENTS: Rgb = rgb(0x60a5fa);
+pub(super) const MC_COLOR_FACTS: Rgb = rgb(0xfbbf24);
+pub(super) const MC_COLOR_MEMORIES: Rgb = rgb(0x34d399);
+pub(super) const MC_COLOR_PROFILE: Rgb = rgb(0xa3e635);
+pub(super) const MC_COLOR_CONVERSATION: Rgb = rgb(0xf87171);
+pub(super) const MC_COLOR_TOOL_CALLS: Rgb = rgb(0xfb923c);
+pub(super) const MC_COLOR_TOOL_DEFS: Rgb = rgb(0xf472b6);
+
+#[derive(Clone, Copy)]
+pub(super) struct CategorySegment {
+    pub label: &'static str,
+    pub tokens: u64,
+    pub color: Rgb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Section {
+    Context,
+    MagicContext,
+    Todos,
+    Files,
+    Mcp,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PanelEvent {
+    None,
+    Redraw,
+    Command(Command),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelHit {
+    ToggleChip,
+    CloseRail,
+    Fold(Section),
+    Todo(usize),
+    File(usize),
+    RefreshDiff,
+    RefreshMcp,
+    MagicDetails,
+    MagicRefresh,
+    Scroll,
+}
+
+#[derive(Default)]
+pub(super) struct SidePanel {
+    /// `None` = auto (open on wide screens when panel has content); `Some(bool)` = user choice.
+    choice: Option<bool>,
+    folded: BTreeSet<Section>,
+    expanded_todos: BTreeSet<usize>,
+    offset: f32,
+    max: f32,
+    scrollbar: Option<Scrollbar>,
+    grab: Option<f32>,
+    visibility: Visibility,
+    rail_rect: Rect,
+    body_rect: Rect,
+    chip_rect: Rect,
+    hits: Vec<(Rect, PanelHit)>,
+    hover: Option<PanelHit>,
+    pressed: Option<PanelHit>,
+    diff_overlay: DiffOverlay,
+    magic_popup: MagicContextPopup,
+}
+
+impl SidePanel {
+    /// Computes the right-hand rail width for `area` (0 when hidden or window too narrow).
+    /// Matches Claude Chat's `Layout::panel_width` (`(area.w * 0.24).clamp(252.0, 300.0)`).
+    pub fn width_for(&self, area: Rect, panels: &PanelSnapshot) -> f32 {
+        let open = match self.choice {
+            Some(v) => v && area.w >= 600.0,
+            None => area.w >= 900.0 && panels.has_content(),
+        };
+        if !open {
+            return 0.0;
+        }
+        (area.w * 0.24).clamp(252.0, 300.0).min((area.w - 340.0).max(0.0))
+    }
+
+    pub fn overlay_open(&self) -> bool {
+        self.diff_overlay.is_open() || self.magic_popup.open
+    }
+
+    #[cfg(test)]
+    pub fn is_open(&self) -> bool {
+        self.rail_rect.w > 0.0
+    }
+
+    #[cfg(test)]
+    pub fn set_open(&mut self, open: bool) {
+        self.choice = Some(open);
+    }
+
+    #[cfg(test)]
+    pub fn open_diff(&mut self, index: usize) {
+        self.diff_overlay.open(index);
+    }
+
+    #[cfg(test)]
+    pub fn open_magic_popup(&mut self) {
+        self.magic_popup.open();
+    }
+
+    #[cfg(test)]
+    pub fn toggle_chip_rect(&self) -> Option<Rect> {
+        (self.chip_rect.w > 0.0).then_some(self.chip_rect)
+    }
+
+    #[cfg(test)]
+    pub fn close_rail_rect(&self) -> Option<Rect> {
+        self.hits.iter().rev().find_map(|(r, h)| (*h == PanelHit::CloseRail).then_some(*r))
+    }
+
+    #[cfg(test)]
+    pub fn file_hit_rect(&self, index: usize) -> Option<Rect> {
+        self.hits.iter().rev().find_map(|(r, h)| (*h == PanelHit::File(index)).then_some(*r))
+    }
+
+    #[cfg(test)]
+    pub fn magic_details_rect(&self) -> Option<Rect> {
+        self.hits.iter().rev().find_map(|(r, h)| (*h == PanelHit::MagicDetails).then_some(*r))
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        [self.visibility.deadline(), self.diff_overlay.deadline(), self.magic_popup.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        let mut changed = self.grab.take().is_some() || self.pressed.take().is_some();
+        changed |= self.diff_overlay.cancel();
+        changed |= self.magic_popup.cancel();
+        changed
+    }
+
+    pub fn pointer_left(&mut self) {
+        self.hover = None;
+    }
+
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        self.overlay_open()
+            || (self.rail_rect.w > 0.0 && self.rail_rect.contains(x, y))
+            || (self.chip_rect.w > 0.0 && self.chip_rect.contains(x, y))
+    }
+
+    pub fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
+        if self.diff_overlay.is_open() {
+            return Some(self.diff_overlay.cursor(x, y));
+        }
+        if self.magic_popup.open {
+            return Some(self.magic_popup.cursor(x, y));
+        }
+        if let Some(h) = self.hit(x, y) {
+            return Some(if h == PanelHit::Scroll { Cursor::Default } else { Cursor::Hand });
+        }
+        if self.rail_rect.w > 0.0 && self.rail_rect.contains(x, y) {
+            return Some(Cursor::Default);
+        }
+        None
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<PanelHit> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> PanelEvent {
+        if self.diff_overlay.is_open() {
+            return if self.diff_overlay.pointer_move(x, y) { PanelEvent::Redraw } else { PanelEvent::None };
+        }
+        if self.magic_popup.open {
+            return if self.magic_popup.pointer_move(x, y) { PanelEvent::Redraw } else { PanelEvent::None };
+        }
+        if let (Some(bar), Some(grab)) = (self.scrollbar, self.grab) {
+            let next = bar.drag(y, grab);
+            let changed = (next - self.offset).abs() > 0.1;
+            self.offset = next;
+            return if changed { PanelEvent::Redraw } else { PanelEvent::None };
+        }
+        let next = self.hit(x, y);
+        if next != self.hover {
+            self.hover = next;
+            return PanelEvent::Redraw;
+        }
+        PanelEvent::None
+    }
+
+    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button) -> Option<PanelEvent> {
+        if self.diff_overlay.is_open() {
+            let _ = self.diff_overlay.pointer_press(x, y, button);
+            return Some(PanelEvent::Redraw);
+        }
+        if self.magic_popup.open {
+            return Some(match self.magic_popup.pointer_press(x, y, button) {
+                PopupAction::Refresh => PanelEvent::Command(Command::OpenMagicContextDetail),
+                PopupAction::Redraw => PanelEvent::Redraw,
+                PopupAction::None => PanelEvent::None,
+            });
+        }
+        if !self.contains_point(x, y) {
+            return None;
+        }
+        if button != Button::Left {
+            return Some(PanelEvent::None);
+        }
+        if let Some(bar) = self.scrollbar
+            && bar.track.contains(x, y)
+        {
+            match bar.press(y, self.offset) {
+                Press::Thumb(frac) => self.grab = Some(frac),
+                Press::Page(off) => self.offset = off,
+            }
+            return Some(PanelEvent::Redraw);
+        }
+        if let Some(h) = self.hit(x, y) {
+            self.pressed = Some(h);
+            return Some(PanelEvent::Redraw);
+        }
+        Some(PanelEvent::None)
+    }
+
+    pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, panels: &PanelSnapshot) -> Option<PanelEvent> {
+        if self.diff_overlay.is_open() {
+            let count = match &panels.diff {
+                DiffLoadState::Ready(files) => files.len(),
+                _ => 0,
+            };
+            let _ = self.diff_overlay.pointer_release(x, y, button, count);
+            return Some(PanelEvent::Redraw);
+        }
+        if self.magic_popup.open {
+            return Some(match self.magic_popup.pointer_release(x, y, button) {
+                PopupAction::Refresh => PanelEvent::Command(Command::OpenMagicContextDetail),
+                PopupAction::Redraw => PanelEvent::Redraw,
+                PopupAction::None => PanelEvent::None,
+            });
+        }
+        if button != Button::Left {
+            return None;
+        }
+        if self.grab.take().is_some() {
+            return Some(PanelEvent::Redraw);
+        }
+        let pressed = self.pressed.take()?;
+        if self.hit(x, y) != Some(pressed) {
+            return Some(PanelEvent::Redraw);
+        }
+        match pressed {
+            PanelHit::ToggleChip => {
+                self.choice = Some(true);
+                Some(PanelEvent::Redraw)
+            }
+            PanelHit::CloseRail => {
+                self.choice = Some(false);
+                Some(PanelEvent::Redraw)
+            }
+            PanelHit::Fold(sec) => {
+                if !self.folded.remove(&sec) {
+                    self.folded.insert(sec);
+                }
+                Some(PanelEvent::Redraw)
+            }
+            PanelHit::Todo(idx) => {
+                if !self.expanded_todos.remove(&idx) {
+                    self.expanded_todos.insert(idx);
+                }
+                Some(PanelEvent::Redraw)
+            }
+            PanelHit::File(idx) => {
+                self.diff_overlay.open(idx);
+                Some(PanelEvent::Redraw)
+            }
+            PanelHit::RefreshDiff => Some(PanelEvent::Command(Command::RefreshDiff)),
+            PanelHit::RefreshMcp => Some(PanelEvent::Command(Command::RefreshMcp)),
+            PanelHit::MagicDetails => {
+                self.magic_popup.open();
+                Some(PanelEvent::Command(Command::OpenMagicContextDetail))
+            }
+            PanelHit::MagicRefresh => Some(PanelEvent::Command(Command::RefreshMagicContext)),
+            PanelHit::Scroll => Some(PanelEvent::Redraw),
+        }
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Option<PanelEvent> {
+        if self.diff_overlay.is_open() {
+            return Some(if self.diff_overlay.wheel(dy) { PanelEvent::Redraw } else { PanelEvent::None });
+        }
+        if self.magic_popup.open {
+            return Some(if self.magic_popup.wheel(dy) { PanelEvent::Redraw } else { PanelEvent::None });
+        }
+        if self.rail_rect.w > 0.0 && self.rail_rect.contains(x, y) {
+            let next = (self.offset - dy).clamp(0.0, self.max);
+            let changed = (next - self.offset).abs() > 0.1;
+            self.offset = next;
+            return Some(if changed { PanelEvent::Redraw } else { PanelEvent::None });
+        }
+        None
+    }
+
+    pub fn key(&mut self, name: Option<&KeyName>, mods: Mods, panels: &PanelSnapshot) -> Option<PanelEvent> {
+        if self.diff_overlay.is_open() {
+            let count = match &panels.diff {
+                DiffLoadState::Ready(files) => files.len(),
+                _ => 0,
+            };
+            let _ = self.diff_overlay.key(name, mods, count);
+            return Some(PanelEvent::Redraw);
+        }
+        if self.magic_popup.open {
+            return Some(match self.magic_popup.key(name, mods) {
+                PopupAction::Refresh => PanelEvent::Command(Command::OpenMagicContextDetail),
+                PopupAction::Redraw => PanelEvent::Redraw,
+                PopupAction::None => PanelEvent::None,
+            });
+        }
+        None
+    }
+
+    /// Draws either the right-hand side rail (when `side_area.w > 0`) or the collapsed
+    /// context/panel toggle chip in `main_area` without overlapping conversation bubbles or composer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rail(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        main_area: Rect,
+        side_area: Rect,
+        composer_frame: Rect,
+        panels: &PanelSnapshot,
+        diff_colours: look::Diff,
+        mouse: (f32, f32),
+        now: Instant,
+        motion: bool,
+    ) {
+        self.hits.clear();
+        self.rail_rect = side_area;
+        self.chip_rect = Rect::default();
+
+        if side_area.w <= 0.0 {
+            self.scrollbar = None;
+            self.grab = None;
+            self.body_rect = Rect::default();
+            // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip).
+            if main_area.w >= 600.0 && main_area.h >= 60.0 {
+                let label = context_chip_label(&panels.context);
+                let w = (p.measure(Face::Semibold, 11.5, &label) + 28.0).ceil().clamp(72.0, 180.0);
+                let chip = if composer_frame.w > 0.0 && main_area.right() - composer_frame.right() >= w + 22.0 {
+                    // Fits cleanly in the right gutter beside the composer.
+                    Rect::new(
+                        main_area.right() - w - 14.0,
+                        (composer_frame.bottom() - CHIP_H - 10.0).max(main_area.y + 10.0),
+                        w,
+                        CHIP_H,
+                    )
+                } else if composer_frame.w > 0.0 {
+                    // Narrower window: sit neatly above the composer's right corner.
+                    Rect::new(
+                        (composer_frame.right() - w).max(main_area.x + 10.0),
+                        (composer_frame.y - CHIP_H - 6.0).max(main_area.y + 8.0),
+                        w,
+                        CHIP_H,
+                    )
+                } else {
+                    Rect::new(main_area.right() - w - 14.0, main_area.bottom() - CHIP_H - 14.0, w, CHIP_H)
+                };
+                let hot = chip.contains(mouse.0, mouse.1) && !self.overlay_open();
+                let fill = if hot { pal.hover } else { pal.field };
+                p.frame(chip, 12.0, fill, look::edge(pal));
+                p.icon(glyph::BACK, 9.0, chip.x + 11.0, chip.cy(), pal.muted);
+                p.text(Face::Semibold, 11.5, chip.x + 20.0, chip.cy(), &label, pal.text, (chip.w - 28.0).max(0.0));
+                self.chip_rect = chip;
+                self.hits.push((chip, PanelHit::ToggleChip));
+            }
+            return;
+        }
+
+        let clip = p.clip(side_area);
+        p.fill(side_area, pal.pane);
+        p.fill(Rect::new(side_area.x, side_area.y, p.px(), side_area.h), pal.line);
+
+        // Panel header ("Details" + close button).
+        let head = Rect::new(side_area.x + 1.0, side_area.y, (side_area.w - 1.0).max(0.0), HEADER_H);
+        let close_r = Rect::new(head.right() - 30.0, head.y + 5.0, 24.0, 24.0);
+        let close_hot = self.hover == Some(PanelHit::CloseRail) && !self.overlay_open();
+        if close_hot {
+            p.rbox(close_r, 5.0, pal.hover);
+        }
+        p.icon(glyph::CLOSE, 11.0, close_r.cx(), close_r.cy(), if close_hot { pal.text } else { pal.muted });
+        self.hits.push((close_r, PanelHit::CloseRail));
+        p.text(Face::Semibold, 12.0, head.x + 12.0, head.cy(), "Session details", pal.muted, (head.w - 48.0).max(0.0));
+        p.fill(Rect::new(head.x, head.bottom(), head.w, p.px()), pal.line);
+
+        let body = Rect::new(
+            side_area.x + 8.0,
+            head.bottom() + 4.0,
+            (side_area.w - 8.0 - GUTTER).max(1.0),
+            (side_area.h - HEADER_H - 8.0).max(0.0),
+        );
+        self.body_rect = body;
+        if body.w <= 20.0 || body.h <= 0.0 {
+            self.scrollbar = None;
+            p.restore(clip);
+            return;
+        }
+
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let rows = self.build_rows(p, panels, body.w, now_ms);
+        self.max = (rows.height - body.h).max(0.0);
+        self.offset = self.offset.clamp(0.0, self.max);
+
+        let body_clip = p.clip(body);
+        let ink = diff_colours.on(pal.pane);
+        let allow_hover = !self.overlay_open();
+        let mut add_hit = |r: Rect, hit: PanelHit| -> bool {
+            let y = r.y.max(body.y);
+            let h = r.bottom().min(body.bottom()) - y;
+            if h > 0.0 {
+                self.hits.push((Rect::new(r.x, y, r.w, h), hit));
+            }
+            allow_hover && self.hover == Some(hit)
+        };
+
+        for (y, h, row) in &rows.items {
+            let r = Rect::new(body.x, body.y + *y - self.offset, body.w, *h);
+            if r.bottom() < body.y || r.y > body.bottom() {
+                continue;
+            }
+            match row {
+                RailRow::Rule => {
+                    p.fill(Rect::new(r.x + 6.0, r.cy(), (r.w - 12.0).max(0.0), p.px()), pal.line);
+                }
+                RailRow::Section { section, title, note, folded } => {
+                    let row_r = Rect::new(r.x, r.y + 2.0, r.w, r.h - 4.0);
+                    let hot = add_hit(row_r, PanelHit::Fold(*section));
+                    if hot {
+                        p.rbox(row_r, 5.0, pal.hover);
+                    }
+                    let chevron = if *folded { glyph::RIGHT } else { glyph::DOWN };
+                    p.icon(chevron, 10.0, row_r.right() - 10.0, row_r.cy() + 0.5, pal.faint);
+                    let note_w = p.text_right(Face::Ui, 11.5, row_r.right() - 22.0, row_r.cy(), note, pal.muted);
+                    let room = (row_r.w - 34.0 - note_w).max(0.0);
+                    p.text(Face::Semibold, 12.5, row_r.x + 6.0, row_r.cy(), title, pal.text, room);
+                }
+                RailRow::ProgressBar { fraction, tone } => {
+                    let track = Rect::new(r.x + 6.0, r.y + 3.0, (r.w - 12.0).max(0.0), 4.0);
+                    p.rbox(track, 2.0, pal.line);
+                    if *fraction > 0.0 {
+                        let fw = (track.w * fraction.clamp(0.0, 1.0)).round().max(4.0).min(track.w);
+                        p.rbox(Rect::new(track.x, track.y, fw, track.h), 2.0, tone.color(pal));
+                    }
+                }
+                RailRow::Stat { label, value, tone } => {
+                    let vw = p.text_right(Face::Semibold, 11.5, r.right() - 6.0, r.cy(), value, tone.color(pal));
+                    p.text(Face::Ui, 11.5, r.x + 6.0, r.cy(), label, pal.muted, (r.w - vw - 18.0).max(0.0));
+                }
+                RailRow::MutedNote(text) => {
+                    p.paragraph(Face::Ui, 11.0, r.x + 6.0, r.y + 2.0, (r.w - 12.0).max(20.0), text, pal.muted);
+                }
+                RailRow::WarningLine { text, danger } => {
+                    let color = if *danger { pal.danger } else { pal.warn };
+                    p.icon(glyph::WARN, 11.0, r.x + 12.0, r.y + 9.0, color);
+                    p.paragraph(Face::Ui, 11.0, r.x + 22.0, r.y + 2.0, (r.w - 28.0).max(20.0), text, color);
+                }
+                RailRow::MagicBar(segments) => {
+                    draw_stacked_bar(p, pal, Rect::new(r.x + 6.0, r.y + 2.0, (r.w - 12.0).max(0.0), 8.0), segments);
+                }
+                RailRow::MagicCategory { color, label, value } => {
+                    p.rbox(Rect::new(r.x + 6.0, r.cy() - 4.0, 8.0, 8.0), 4.0, *color);
+                    let vw = p.text_right(Face::Ui, 11.0, r.right() - 6.0, r.cy(), value, pal.muted);
+                    p.text(Face::Ui, 11.5, r.x + 20.0, r.cy(), label, pal.text, (r.w - vw - 28.0).max(0.0));
+                }
+                RailRow::MagicActions => {
+                    let det_label = "Status details";
+                    let det_w = (p.measure(Face::Semibold, 11.0, det_label) + 16.0).ceil();
+                    let ref_label = "Refresh";
+                    let ref_w = (p.measure(Face::Semibold, 11.0, ref_label) + 14.0).ceil();
+                    let det_r = Rect::new(r.x + 6.0, r.y + 2.0, det_w.min((r.w - 12.0).max(0.0)), 22.0);
+                    let det_hot = add_hit(det_r, PanelHit::MagicDetails);
+                    p.frame(det_r, 5.0, if det_hot { pal.hover } else { pal.bar }, look::edge(pal));
+                    p.text_center(Face::Semibold, 11.0, det_r, det_label, pal.text);
+
+                    let rx = det_r.right() + 6.0;
+                    if rx + ref_w <= r.right() - 4.0 {
+                        let ref_r = Rect::new(rx, r.y + 2.0, ref_w, 22.0);
+                        let ref_hot = add_hit(ref_r, PanelHit::MagicRefresh);
+                        p.frame(ref_r, 5.0, if ref_hot { pal.hover } else { pal.bar }, look::edge(pal));
+                        p.text_center(Face::Semibold, 11.0, ref_r, ref_label, pal.muted);
+                    }
+                }
+                RailRow::Todo { index, label, status, expanded } => {
+                    let row_r = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
+                    let hot = add_hit(row_r, PanelHit::Todo(*index));
+                    if hot || *expanded {
+                        p.rbox(row_r, 5.0, if hot { pal.hover } else { pal.on });
+                    }
+                    let ground = if hot {
+                        pal.hover
+                    } else if *expanded {
+                        pal.on
+                    } else {
+                        pal.pane
+                    };
+                    let dot = Rect::new(row_r.x + 6.0, row_r.cy() - 7.5, 15.0, 15.0);
+                    match status {
+                        TodoStatus::Completed => {
+                            p.rbox(dot, 7.5, mix(ground, pal.accent, 0.28));
+                            p.icon(glyph::CHECK, 9.5, dot.cx(), dot.cy(), pal.accent);
+                        }
+                        TodoStatus::InProgress => {
+                            p.rbox(dot, 7.5, pal.accent);
+                            p.rbox(dot.inset(1.5), 6.0, ground);
+                            p.rbox(dot.inset(4.5), 3.0, pal.accent);
+                        }
+                        TodoStatus::Pending => {
+                            p.rbox(dot, 7.5, pal.faint);
+                            p.rbox(dot.inset(1.5), 6.0, ground);
+                        }
+                        TodoStatus::Cancelled => {
+                            p.rbox(dot, 7.5, pal.line);
+                            p.text_center(Face::Semibold, 10.0, dot, "−", pal.muted);
+                        }
+                    }
+                    let (face, text_ink) = match status {
+                        TodoStatus::Completed | TodoStatus::Cancelled => (Face::Ui, pal.muted),
+                        TodoStatus::InProgress => (Face::Semibold, pal.text),
+                        TodoStatus::Pending => (Face::Ui, pal.text),
+                    };
+                    p.text(face, 12.0, row_r.x + 28.0, row_r.cy(), label, text_ink, (row_r.w - 34.0).max(0.0));
+                }
+                RailRow::File { index, name, status, added, removed } => {
+                    let row_r = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
+                    let hot = add_hit(row_r, PanelHit::File(*index));
+                    if hot {
+                        p.rbox(row_r, 5.0, pal.hover);
+                    }
+                    match status {
+                        FileDiffStatus::Added => {
+                            p.text_center(
+                                Face::Semibold,
+                                12.0,
+                                Rect::new(row_r.x + 6.0, row_r.y, 16.0, row_r.h),
+                                "+",
+                                ink.add,
+                            );
+                        }
+                        FileDiffStatus::Deleted => {
+                            p.text_center(
+                                Face::Semibold,
+                                12.0,
+                                Rect::new(row_r.x + 6.0, row_r.y, 16.0, row_r.h),
+                                "−",
+                                ink.del,
+                            );
+                        }
+                        FileDiffStatus::Modified => {
+                            p.icon(glyph::DOC, 13.0, row_r.x + 14.0, row_r.cy(), pal.muted);
+                        }
+                    }
+                    let end = row_r.right() - 6.0;
+                    let minus_w = p.text_right(Face::Semibold, 11.0, end, row_r.cy(), &format!("−{removed}"), ink.del);
+                    let plus_w = p.text_right(
+                        Face::Semibold,
+                        11.0,
+                        end - minus_w - 5.0,
+                        row_r.cy(),
+                        &format!("+{added}"),
+                        ink.add,
+                    );
+                    let room = (end - minus_w - plus_w - 14.0 - (row_r.x + 26.0)).max(0.0);
+                    p.text(
+                        Face::Ui,
+                        12.0,
+                        row_r.x + 26.0,
+                        row_r.cy(),
+                        name,
+                        if hot { pal.accent } else { pal.text },
+                        room,
+                    );
+                }
+                RailRow::Mcp { name, status_label, dot_tone } => {
+                    let dot_color = match dot_tone {
+                        McpDotTone::Connected => ink.add,
+                        McpDotTone::Pending => pal.accent,
+                        McpDotTone::Disabled => pal.faint,
+                        McpDotTone::NeedsAuth => pal.warn,
+                        McpDotTone::Failed => pal.danger,
+                    };
+                    p.rbox(Rect::new(r.x + 8.0, r.cy() - 4.0, 8.0, 8.0), 4.0, dot_color);
+                    let sw = p.text_right(Face::Ui, 11.0, r.right() - 6.0, r.cy(), status_label, pal.muted);
+                    p.text(Face::Ui, 12.0, r.x + 22.0, r.cy(), name, pal.text, (r.w - sw - 30.0).max(0.0));
+                }
+                RailRow::RetryButton { label, hit } => {
+                    let bw = (p.measure(Face::Semibold, 11.0, label) + 16.0).ceil();
+                    let br = Rect::new(r.x + 6.0, r.y + 2.0, bw.min((r.w - 12.0).max(0.0)), 22.0);
+                    let hot = add_hit(br, *hit);
+                    p.frame(br, 5.0, if hot { pal.hover } else { pal.bar }, look::edge(pal));
+                    p.text_center(Face::Semibold, 11.0, br, label, pal.text);
+                }
+            }
+        }
+        p.restore(body_clip);
+
+        let track = Rect::new(body.right() + 1.0, body.y, GUTTER - 1.0, body.h);
+        self.scrollbar = Scrollbar::new(track, self.max);
+        if let Some(bar) = self.scrollbar {
+            let dragging = self.grab.is_some();
+            let hot = dragging || (allow_hover && self.hover == Some(PanelHit::Scroll));
+            let alpha = self.visibility.observe(self.offset, hot, now, motion);
+            bar.draw(p, pal, self.offset, hot, dragging, alpha);
+            self.hits.push((track, PanelHit::Scroll));
+        }
+        p.restore(clip);
+    }
+
+    /// Draws any open modal overlay (Diff View or Magic Context Status Popup) over the whole pane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_overlays(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        area: Rect,
+        panels: &PanelSnapshot,
+        diff_colours: look::Diff,
+        now: Instant,
+        motion: bool,
+    ) {
+        if self.diff_overlay.is_open() {
+            let files = match &panels.diff {
+                DiffLoadState::Ready(f) => f.as_slice(),
+                _ => &[],
+            };
+            self.diff_overlay.draw(p, pal, area, files, diff_colours, now, motion);
+        }
+        if self.magic_popup.open {
+            self.magic_popup.draw(p, pal, area, &panels.magic_detail, now, motion);
+        }
+    }
+
+    fn build_rows(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32, now_ms: i64) -> RailRows {
+        let mut out = RailRows::default();
+        let text_w = (width - 12.0).max(40.0);
+        let warn_w = (width - 28.0).max(40.0);
+        let mut started = false;
+        let mut push_section = |out: &mut RailRows, section: Section, title: &'static str, note: String| -> bool {
+            if std::mem::replace(&mut started, true) {
+                out.push(11.0, RailRow::Rule);
+            }
+            let folded = self.folded.contains(&section);
+            out.push(SECTION_H, RailRow::Section { section, title, note, folded });
+            !folded
+        };
+
+        // 1. Context section
+        let ctx = &panels.context;
+        let ctx_note = match ctx.percent {
+            Some(pct) => format!("{pct}%"),
+            None if ctx.compacted_waiting => "Compacted".to_owned(),
+            None => ctx.tokens.map(format_compact_tokens).unwrap_or_else(|| "—".to_owned()),
+        };
+        if push_section(&mut out, Section::Context, "Context", ctx_note) {
+            if let Some(pct) = ctx.percent {
+                let tone = if pct >= 80 {
+                    BarTone::Danger
+                } else if pct >= 65 {
+                    BarTone::Warn
+                } else {
+                    BarTone::Accent
+                };
+                out.push(12.0, RailRow::ProgressBar { fraction: pct as f32 / 100.0, tone });
+            }
+            let tok_val = match (ctx.tokens, ctx.limit) {
+                (Some(t), Some(l)) => format!("{} / {}", format_compact_tokens(t), format_compact_tokens(l)),
+                (Some(t), None) => format!("{} (limit ?)", format_compact_tokens(t)),
+                (None, Some(l)) if ctx.compacted_waiting => format!("— / {} (compacted)", format_compact_tokens(l)),
+                (None, _) if ctx.compacted_waiting => "Awaiting next step".to_owned(),
+                (None, Some(l)) => format!("0 / {}", format_compact_tokens(l)),
+                (None, None) => "—".to_owned(),
+            };
+            out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Tokens"), value: tok_val, tone: StatTone::Normal });
+
+            let cost_val = if ctx.descendant_cost_nanos > 0 {
+                format!("{} (+sub)", format_usd(ctx.total_cost_usd()))
+            } else {
+                format_usd(ctx.total_cost_usd())
+            };
+            out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Cost"), value: cost_val, tone: StatTone::Normal });
+
+            if let Some(b) = ctx.step_breakdown {
+                let cache = b.cache_read.saturating_add(b.cache_write);
+                let mut parts = vec![
+                    format!("In {}", format_compact_tokens(b.input)),
+                    format!("Out {}", format_compact_tokens(b.output)),
+                ];
+                if b.reasoning > 0 {
+                    parts.push(format!("Reason {}", format_compact_tokens(b.reasoning)));
+                }
+                if cache > 0 {
+                    parts.push(format!("Cache {}", format_compact_tokens(cache)));
+                }
+                let line = parts.join(" · ");
+                let h = p.paragraph_height(Face::Ui, 11.0, text_w, &line) + 6.0;
+                out.push(h, RailRow::MutedNote(line));
+            }
+        }
+
+        // 2. Magic Context section (hidden completely when plugin not present)
+        match &panels.magic_sidebar {
+            MagicContextSidebarState::Hidden => {}
+            MagicContextSidebarState::Unavailable(reason) => {
+                if push_section(&mut out, Section::MagicContext, "Magic Context", "Unavailable".to_owned()) {
+                    let msg = reason.summary();
+                    let h = p.paragraph_height(Face::Ui, 11.0, warn_w, &msg) + 8.0;
+                    out.push(h, RailRow::WarningLine { text: msg, danger: false });
+                    out.push(28.0, RailRow::MagicActions);
+                }
+            }
+            MagicContextSidebarState::Ready(snap) => {
+                let compaction_off = snap.compaction_enabled == Some(false);
+                let note = if compaction_off {
+                    if snap.context_limit > 0 {
+                        let pct = ((snap.input_tokens as f64 / snap.context_limit as f64) * 1000.0).round() as u32;
+                        format_tenths_pct(pct)
+                    } else {
+                        "native".to_owned()
+                    }
+                } else {
+                    format_tenths_pct(snap.usage_pct_tenths)
+                };
+                if push_section(&mut out, Section::MagicContext, "Magic Context", note) {
+                    if let Some(err) = &snap.last_transform_error {
+                        let h = p.paragraph_height(Face::Ui, 11.0, warn_w, err) + 6.0;
+                        out.push(h, RailRow::WarningLine { text: err.clone(), danger: true });
+                    }
+                    if let Some(warn) = &snap.project_binding_warning {
+                        let h = p.paragraph_height(Face::Ui, 11.0, warn_w, warn) + 6.0;
+                        out.push(h, RailRow::WarningLine { text: warn.clone(), danger: false });
+                    }
+                    if snap.fork_history_gap {
+                        let msg = "Fork history gap — rebuild needed".to_owned();
+                        let h = p.paragraph_height(Face::Ui, 11.0, warn_w, &msg) + 6.0;
+                        out.push(h, RailRow::WarningLine { text: msg, danger: false });
+                    }
+                    if snap.input_tokens > 0 {
+                        let left = if compaction_off {
+                            "Native compaction".to_owned()
+                        } else {
+                            format!(
+                                "{} / {}{}",
+                                format_tenths_pct(snap.usage_pct_tenths),
+                                format_tenths_pct(snap.execute_threshold_tenths),
+                                if snap.execute_threshold_clamped { "*" } else { "" }
+                            )
+                        };
+                        let right = format!(
+                            "{} / {}",
+                            format_compact_tokens(snap.input_tokens),
+                            if snap.context_limit > 0 { format_compact_tokens(snap.context_limit) } else { "?".into() }
+                        );
+                        let tone = if compaction_off {
+                            StatTone::Accent
+                        } else if snap.usage_pct_tenths >= 800 {
+                            StatTone::Danger
+                        } else if snap.usage_pct_tenths >= 650 {
+                            StatTone::Warn
+                        } else {
+                            StatTone::Accent
+                        };
+                        out.push(20.0, RailRow::Stat { label: Cow::Owned(left), value: right, tone });
+                    }
+                    let segments = magic_segments(snap);
+                    if !segments.is_empty() {
+                        out.push(14.0, RailRow::MagicBar(segments.clone()));
+                        let total = snap.input_tokens.max(1) as f64;
+                        for seg in &segments {
+                            let pct = ((seg.tokens as f64 / total) * 100.0).round() as u32;
+                            out.push(
+                                19.0,
+                                RailRow::MagicCategory {
+                                    color: seg.color,
+                                    label: seg.label,
+                                    value: format!("{} ({pct}%)", format_compact_tokens(seg.tokens)),
+                                },
+                            );
+                        }
+                    }
+                    if let Some(h) = &snap.tail_hygiene {
+                        let sev = h.severity_bps as f64 / 100.0;
+                        let val = format!(
+                            "{sev:.1}% · {}/{}",
+                            format_compact_tokens(h.u_tokens),
+                            format_compact_tokens(h.t_tokens)
+                        );
+                        out.push(
+                            ROW_H,
+                            RailRow::Stat {
+                                label: Cow::Borrowed("Hygiene"),
+                                value: val,
+                                tone: if h.evaluable { StatTone::Normal } else { StatTone::Warn },
+                            },
+                        );
+                    }
+                    if !compaction_off {
+                        out.push(
+                            ROW_H,
+                            RailRow::Stat {
+                                label: Cow::Borrowed("Historian"),
+                                value: if snap.historian_running {
+                                    format!("running · C:{}", snap.compartment_count)
+                                } else {
+                                    format!("idle · C:{}", snap.compartment_count)
+                                },
+                                tone: if snap.historian_running { StatTone::Warn } else { StatTone::Muted },
+                            },
+                        );
+                    }
+                    if let Some(recomp) = &snap.recomp_progress {
+                        let frac = if recomp.total_messages > 0 {
+                            recomp.processed_messages as f32 / recomp.total_messages as f32
+                        } else {
+                            0.0
+                        };
+                        let label = format!(
+                            "{} ({}) {}/{}",
+                            recomp.kind, recomp.phase, recomp.processed_messages, recomp.total_messages
+                        );
+                        out.push(
+                            ROW_H,
+                            RailRow::Stat { label: Cow::Borrowed("Recomp"), value: label, tone: StatTone::Warn },
+                        );
+                        if recomp.total_messages > 0 {
+                            out.push(10.0, RailRow::ProgressBar { fraction: frac, tone: BarTone::Accent });
+                        }
+                    }
+                    let mem_val = if snap.memory_block_count > 0 {
+                        format!("{}/{}", snap.memory_block_count, snap.memory_count)
+                    } else {
+                        snap.memory_count.to_string()
+                    };
+                    out.push(
+                        ROW_H,
+                        RailRow::Stat { label: Cow::Borrowed("Memories"), value: mem_val, tone: StatTone::Accent },
+                    );
+                    if snap.pending_ops_count > 0 {
+                        out.push(
+                            ROW_H,
+                            RailRow::Stat {
+                                label: Cow::Borrowed("Queue"),
+                                value: format!("{} pending", snap.pending_ops_count),
+                                tone: StatTone::Warn,
+                            },
+                        );
+                    }
+                    if snap.session_note_count > 0 {
+                        out.push(
+                            ROW_H,
+                            RailRow::Stat {
+                                label: Cow::Borrowed("Notes"),
+                                value: snap.session_note_count.to_string(),
+                                tone: StatTone::Muted,
+                            },
+                        );
+                    }
+                    if snap.ready_smart_note_count > 0 {
+                        out.push(
+                            ROW_H,
+                            RailRow::Stat {
+                                label: Cow::Borrowed("Smart Notes"),
+                                value: format!("{} ready", snap.ready_smart_note_count),
+                                tone: StatTone::Accent,
+                            },
+                        );
+                    }
+                    if let Some(dp) = &snap.dreamer_progress {
+                        out.push(
+                            ROW_H,
+                            RailRow::Stat {
+                                label: Cow::Borrowed("Dreamer"),
+                                value: format!("{} {}/{}", dp.task, dp.processed, dp.total),
+                                tone: StatTone::Warn,
+                            },
+                        );
+                    } else if let Some(ts) = snap.last_dreamer_run_at {
+                        out.push(
+                            ROW_H,
+                            RailRow::Stat {
+                                label: Cow::Borrowed("Dreamer"),
+                                value: format!("last {}", format_relative_ms(ts, now_ms)),
+                                tone: StatTone::Muted,
+                            },
+                        );
+                    }
+                    out.push(28.0, RailRow::MagicActions);
+                }
+            }
+        }
+
+        // 3. To-dos section (hidden when empty)
+        if !panels.todos.is_empty() {
+            let done = panels.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
+            let total = panels.todos.len();
+            if push_section(&mut out, Section::Todos, "To-dos", format!("{done} of {total}")) {
+                out.push(12.0, RailRow::ProgressBar { fraction: done as f32 / total as f32, tone: BarTone::Accent });
+                for (idx, todo) in panels.todos.iter().enumerate() {
+                    let expanded = self.expanded_todos.contains(&idx);
+                    let first = first_line(&todo.content).to_owned();
+                    out.push(ITEM_H, RailRow::Todo { index: idx, label: first, status: todo.status, expanded });
+                    if expanded {
+                        let h = p.paragraph_height(Face::Ui, 11.0, text_w, &todo.content) + 6.0;
+                        out.push(h, RailRow::MutedNote(todo.content.clone()));
+                    }
+                }
+            }
+        }
+
+        // 4. Changed files (Latest turn)
+        let files_note = match &panels.diff {
+            DiffLoadState::Idle => "0".to_owned(),
+            DiffLoadState::Loading => "…".to_owned(),
+            DiffLoadState::Ready(files) => files.len().to_string(),
+            DiffLoadState::Error(_) => "!".to_owned(),
+        };
+        if push_section(&mut out, Section::Files, "Changed files", files_note) {
+            out.push(18.0, RailRow::MutedNote("Latest turn".to_owned()));
+            match &panels.diff {
+                DiffLoadState::Idle => {
+                    out.push(20.0, RailRow::MutedNote("No changes yet.".to_owned()));
+                }
+                DiffLoadState::Loading => {
+                    out.push(20.0, RailRow::MutedNote("Loading turn diff…".to_owned()));
+                }
+                DiffLoadState::Error(why) => {
+                    let h = p.paragraph_height(Face::Ui, 11.0, warn_w, why) + 6.0;
+                    out.push(h, RailRow::WarningLine { text: why.clone(), danger: false });
+                    out.push(26.0, RailRow::RetryButton { label: "Retry", hit: PanelHit::RefreshDiff });
+                }
+                DiffLoadState::Ready(files) if files.is_empty() => {
+                    out.push(20.0, RailRow::MutedNote("No file changes in latest turn.".to_owned()));
+                }
+                DiffLoadState::Ready(files) => {
+                    for (idx, f) in files.iter().enumerate() {
+                        let name = Path::new(&f.file).file_name().and_then(|s| s.to_str()).unwrap_or(&f.file);
+                        out.push(
+                            ITEM_H,
+                            RailRow::File {
+                                index: idx,
+                                name: first_line(name).to_owned(),
+                                status: f.status,
+                                added: f.additions,
+                                removed: f.deletions,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. MCP servers (status only; loading, empty, failed, needs-auth all visible)
+        let mcp_note = match &panels.mcp {
+            McpLoadState::Loading => "…".to_owned(),
+            McpLoadState::Error(_) => "!".to_owned(),
+            McpLoadState::Ready(list) => {
+                if list.is_empty() {
+                    "0".to_owned()
+                } else {
+                    let ok = list.iter().filter(|s| matches!(s.status, McpStatus::Connected)).count();
+                    format!("{ok}/{}", list.len())
+                }
+            }
+        };
+        if push_section(&mut out, Section::Mcp, "MCP", mcp_note) {
+            match &panels.mcp {
+                McpLoadState::Loading => {
+                    out.push(20.0, RailRow::MutedNote("Loading MCP servers…".to_owned()));
+                }
+                McpLoadState::Error(why) => {
+                    let h = p.paragraph_height(Face::Ui, 11.0, warn_w, why) + 6.0;
+                    out.push(h, RailRow::WarningLine { text: why.clone(), danger: false });
+                    out.push(26.0, RailRow::RetryButton { label: "Retry", hit: PanelHit::RefreshMcp });
+                }
+                McpLoadState::Ready(list) if list.is_empty() => {
+                    out.push(20.0, RailRow::MutedNote("No MCP servers configured.".to_owned()));
+                }
+                McpLoadState::Ready(list) => {
+                    for srv in list {
+                        let dot_tone = match &srv.status {
+                            McpStatus::Connected => McpDotTone::Connected,
+                            McpStatus::Pending => McpDotTone::Pending,
+                            McpStatus::Disabled => McpDotTone::Disabled,
+                            McpStatus::NeedsAuth(_) => McpDotTone::NeedsAuth,
+                            McpStatus::Failed(_) => McpDotTone::Failed,
+                            McpStatus::Other(_) => McpDotTone::Disabled,
+                        };
+                        out.push(
+                            ROW_H,
+                            RailRow::Mcp {
+                                name: srv.display_name().to_owned(),
+                                status_label: srv.status.label().to_owned(),
+                                dot_tone,
+                            },
+                        );
+                        if let Some(err) = srv.status.error() {
+                            let h = p.paragraph_height(Face::Ui, 11.0, warn_w, err) + 6.0;
+                            out.push(
+                                h,
+                                RailRow::WarningLine {
+                                    text: err.to_owned(),
+                                    danger: matches!(srv.status, McpStatus::Failed(_)),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+#[derive(Default)]
+struct RailRows {
+    items: Vec<(f32, f32, RailRow)>,
+    height: f32,
+}
+
+impl RailRows {
+    fn push(&mut self, h: f32, row: RailRow) {
+        self.items.push((self.height, h, row));
+        self.height += h;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BarTone {
+    Accent,
+    Warn,
+    Danger,
+}
+
+impl BarTone {
+    fn color(self, pal: &Palette) -> Rgb {
+        match self {
+            BarTone::Accent => pal.accent,
+            BarTone::Warn => pal.warn,
+            BarTone::Danger => pal.danger,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StatTone {
+    Normal,
+    Muted,
+    Accent,
+    Warn,
+    Danger,
+}
+
+impl StatTone {
+    fn color(self, pal: &Palette) -> Rgb {
+        match self {
+            StatTone::Normal => pal.text,
+            StatTone::Muted => pal.muted,
+            StatTone::Accent => pal.accent,
+            StatTone::Warn => pal.warn,
+            StatTone::Danger => pal.danger,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum McpDotTone {
+    Connected,
+    Pending,
+    Disabled,
+    NeedsAuth,
+    Failed,
+}
+
+enum RailRow {
+    Rule,
+    Section { section: Section, title: &'static str, note: String, folded: bool },
+    ProgressBar { fraction: f32, tone: BarTone },
+    Stat { label: Cow<'static, str>, value: String, tone: StatTone },
+    MutedNote(String),
+    WarningLine { text: String, danger: bool },
+    MagicBar(Vec<CategorySegment>),
+    MagicCategory { color: Rgb, label: &'static str, value: String },
+    MagicActions,
+    Todo { index: usize, label: String, status: TodoStatus, expanded: bool },
+    File { index: usize, name: String, status: FileDiffStatus, added: usize, removed: usize },
+    Mcp { name: String, status_label: String, dot_tone: McpDotTone },
+    RetryButton { label: &'static str, hit: PanelHit },
+}
+
+// ---- shared formatting & bar painting helpers -----------------------------------------------
+
+pub(super) fn magic_segments(s: &SidebarSnapshot) -> Vec<CategorySegment> {
+    let mut out = Vec::new();
+    let mut push = |label: &'static str, tokens: u64, color: Rgb, always: bool| {
+        if always || tokens > 0 {
+            out.push(CategorySegment { label, tokens, color });
+        }
+    };
+    push("System", s.system_prompt_tokens, MC_COLOR_SYSTEM, false);
+    push("Docs", s.docs_tokens, MC_COLOR_DOCS, false);
+    if s.compaction_enabled != Some(false) {
+        push("Compartments", s.compartment_tokens, MC_COLOR_COMPARTMENTS, false);
+    }
+    push("Facts", s.fact_tokens, MC_COLOR_FACTS, false);
+    push("Memories", s.memory_tokens, MC_COLOR_MEMORIES, false);
+    push("User Profile", s.profile_tokens, MC_COLOR_PROFILE, false);
+    push("Conversation", s.conversation_tokens, MC_COLOR_CONVERSATION, s.input_tokens > 0);
+    push("Tool Calls", s.tool_call_tokens, MC_COLOR_TOOL_CALLS, false);
+    push("Tool Defs", s.tool_definition_tokens, MC_COLOR_TOOL_DEFS, false);
+    out
+}
+
+pub(super) fn draw_stacked_bar(p: &mut Painter, pal: &Palette, bar: Rect, segments: &[CategorySegment]) {
+    if bar.w <= 0.0 || bar.h <= 0.0 {
+        return;
+    }
+    p.rbox(bar, bar.h * 0.5, pal.line);
+    let active: Vec<&CategorySegment> = segments.iter().filter(|s| s.tokens > 0).collect();
+    if active.is_empty() {
+        return;
+    }
+    let total: u64 = active.iter().map(|s| s.tokens).sum();
+    if total == 0 {
+        return;
+    }
+    let clip = p.clip(bar);
+    let min_px = 2.0_f32.min(bar.w / active.len() as f32);
+    let flex_w = (bar.w - min_px * active.len() as f32).max(0.0);
+    let mut x = bar.x;
+    for (i, seg) in active.iter().enumerate() {
+        let w = if i + 1 == active.len() {
+            (bar.right() - x).max(0.0)
+        } else {
+            (min_px + flex_w * (seg.tokens as f64 / total as f64) as f32).round().max(min_px)
+        };
+        if w > 0.0 {
+            p.fill(Rect::new(x, bar.y, w, bar.h), seg.color);
+            x += w;
+        }
+    }
+    p.restore(clip);
+}
+
+pub(super) fn pressure_color(pal: &Palette, pct_tenths: u32) -> Rgb {
+    if pct_tenths >= 800 {
+        pal.danger
+    } else if pct_tenths >= 650 {
+        pal.warn
+    } else {
+        pal.accent
+    }
+}
+
+pub(super) fn format_tenths_pct(tenths: u32) -> String {
+    if tenths.is_multiple_of(10) { format!("{}%", tenths / 10) } else { format!("{}.{}%", tenths / 10, tenths % 10) }
+}
+
+/// Compact token formatting matching Claude Chat's context chip (`view/chat/composer.rs::tokens`).
+pub(super) fn format_compact_tokens(n: u64) -> String {
+    for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")] {
+        if n >= unit {
+            let value = n / unit;
+            return if value < 100 {
+                format!("{value}.{}{suffix}", (n % unit) / (unit / 10))
+            } else {
+                format!("{value}{suffix}")
+            };
+        }
+    }
+    n.to_string()
+}
+
+pub(super) fn format_usd(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        "$0.00".to_owned()
+    } else if cost < 0.01 {
+        format!("${cost:.4}")
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
+pub(super) fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1_024 {
+        format!("{} KB", (bytes as f64 / 1_024.0).round() as u64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(super) fn format_relative_ms(ts_ms: i64, now_ms: i64) -> String {
+    let diff = now_ms.saturating_sub(ts_ms);
+    if diff < 60_000 {
+        "just now".to_owned()
+    } else if diff < 3_600_000 {
+        format!("{}m ago", diff / 60_000)
+    } else if diff < 86_400_000 {
+        format!("{}h ago", diff / 3_600_000)
+    } else {
+        format!("{}d ago", diff / 86_400_000)
+    }
+}
+
+pub(super) fn format_remaining_ms(ms: i64) -> String {
+    let total_secs = (ms.max(0) as f64 / 1000.0).round() as u64;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins == 0 {
+        format!("{secs}s")
+    } else if mins < 60 {
+        format!("{mins}m {secs}s")
+    } else {
+        format!("{}h {}m", mins / 60, mins % 60)
+    }
+}
+
+fn context_chip_label(ctx: &ContextUsage) -> String {
+    match (ctx.tokens, ctx.percent) {
+        (Some(t), Some(pct)) => format!("{} · {pct}%", format_compact_tokens(t)),
+        (Some(t), None) => format_compact_tokens(t),
+        (None, _) if ctx.compacted_waiting => "Compacted".to_owned(),
+        (None, _) => "Details".to_owned(),
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.trim().split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}']).next().unwrap_or("")
+}

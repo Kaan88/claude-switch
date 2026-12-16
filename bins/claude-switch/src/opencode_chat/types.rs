@@ -246,6 +246,8 @@ pub struct Status {
     pub notice: Option<String>,
     /// Last recovery operation processed on this port. Commands are consumed in port order.
     pub acknowledged_operation: u64,
+    /// Side-panel data (context usage, MCP servers, to-dos, turn diff, Magic Context).
+    pub panels: crate::opencode_chat::panels::PanelSnapshot,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,6 +311,14 @@ pub enum Command {
     },
     /// The user asked for the server to be started.
     StartServer,
+    /// Explicitly refresh the latest-turn diff list.
+    RefreshDiff,
+    /// Explicitly refresh the MCP server roster.
+    RefreshMcp,
+    /// Explicitly refresh the Magic Context sidebar snapshot.
+    RefreshMagicContext,
+    /// Fetch `/rpc/status-detail` for the Magic Context status popup.
+    OpenMagicContextDetail,
 }
 
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
@@ -401,6 +411,16 @@ pub enum Request {
     Children {
         parent: String,
     },
+    ChildrenPage {
+        parent: String,
+        cursor: String,
+    },
+    Mcp {
+        folder: PathBuf,
+    },
+    SessionDiff {
+        session: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,12 +461,18 @@ pub enum Input {
     /// Previous updates were dropped (e.g. UI queue overflow): re-emit the full transcript
     /// (`reset: true`) and full [`Status`].
     Resync,
+    /// Reply from the standalone Magic Context RPC adapter, tagged with its request sequence.
+    MagicContextReply {
+        seq: u64,
+        reply: crate::opencode_chat::panels::MagicContextReply,
+    },
 }
 
 /// What a chat's state wants done, in this order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Call { ticket: u64, request: Request },
+    MagicContext { seq: u64, request: crate::opencode_chat::panels::MagicContextRequest },
     Update(Update),
     WakeAt(Instant),
     StartServer,

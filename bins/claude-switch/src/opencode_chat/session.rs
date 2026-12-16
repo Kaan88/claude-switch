@@ -2,9 +2,9 @@
 //! of its own.
 
 mod asks;
-mod reducer;
+pub(crate) mod reducer;
 mod send;
-mod tools;
+pub(crate) mod tools;
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +23,9 @@ use self::reducer::Conversation;
 use self::send::{
     CreatingSession, MAX_CONNECTED_RETRIES, MAX_PROMPT_BYTES, Outbox, OutboxActions, RETRY_DELAY, format_refusal,
     generate_id,
+};
+use crate::opencode_chat::panels::{
+    MagicContextRequest, PanelActions, PanelTracker, parse_cost_nanos, parse_token_breakdown,
 };
 use crate::opencode_chat::types::{
     Attach, Command, Decision, Effect, Input, LinkState, Machine, ModelRef, Request, RequestError, RunState, Status,
@@ -70,6 +73,8 @@ enum PendingCall {
     PermissionReply { session: String, id: String, decision: Decision },
     FormReply { session: String, id: String },
     FormCancel { session: String, id: String },
+    Mcp { generation: u64 },
+    SessionDiff { generation: u64 },
 }
 
 struct SyncState {
@@ -169,6 +174,7 @@ pub struct Chat {
     conversation: Conversation,
     outbox: Outbox,
     asks: AsksState,
+    panels: PanelTracker,
 
     sync: Option<SyncState>,
     next_ticket: u64,
@@ -192,6 +198,7 @@ impl Chat {
         let planned_session_absent = planned_session.is_none();
         let loaded = !has_session && (planned_session.is_none() || attach.unsent.is_empty());
         let outbox = Outbox::from_unsent(attach.unsent, may_have_session);
+        let panels = PanelTracker::new(&attach.folder);
         Self {
             folder: attach.folder,
             session,
@@ -226,6 +233,7 @@ impl Chat {
             conversation: Conversation::default(),
             outbox,
             asks: AsksState::default(),
+            panels,
             sync: None,
             next_ticket: 1,
             pending_calls: HashMap::new(),
@@ -271,6 +279,45 @@ impl Chat {
         None
     }
 
+    fn dispatch_panel_actions(&mut self, actions: PanelActions, effects: &mut Vec<Effect>) {
+        if !self.connected {
+            return;
+        }
+        let generation = self.generation;
+        if actions.fetch_mcp {
+            self.call(effects, Request::Mcp { folder: self.folder.clone() }, PendingCall::Mcp { generation });
+        }
+        if actions.fetch_diff
+            && let Some(session) = self.session.clone()
+        {
+            self.call(effects, Request::SessionDiff { session }, PendingCall::SessionDiff { generation });
+        }
+        for (parent, cursor) in actions.fetch_children {
+            let req = match cursor {
+                Some(c) => Request::ChildrenPage { parent: parent.clone(), cursor: c },
+                None => Request::Children { parent: parent.clone() },
+            };
+            self.call(effects, req, PendingCall::Children { generation, parent });
+        }
+        if let Some(seq) = actions.fetch_magic_sidebar
+            && let Some(session) = self.session.clone()
+        {
+            effects.push(Effect::MagicContext {
+                seq,
+                request: MagicContextRequest::Sidebar { folder: self.folder.clone(), session },
+            });
+        }
+        if let Some(seq) = actions.fetch_magic_detail
+            && let Some(session) = self.session.clone()
+        {
+            let model_key = self.model.as_ref().map(|m| format!("{}/{}", m.provider, m.id));
+            effects.push(Effect::MagicContext {
+                seq,
+                request: MagicContextRequest::StatusDetail { folder: self.folder.clone(), session, model_key },
+            });
+        }
+    }
+
     fn handle_connected(&mut self, now: Instant, generation: u64, version: String, effects: &mut Vec<Effect>) {
         if generation < self.generation {
             return;
@@ -295,6 +342,8 @@ impl Chat {
         // Always fetch agents and models for the folder.
         self.call(effects, Request::Agents { folder: self.folder.clone() }, PendingCall::Agents { generation });
         self.call(effects, Request::Models { folder: self.folder.clone() }, PendingCall::Models { generation });
+        let panel_actions = self.panels.on_connected();
+        self.dispatch_panel_actions(panel_actions, effects);
 
         if let Some(session) = self.session.clone() {
             self.start_session_sync(now, generation, session, None, effects);
@@ -403,6 +452,7 @@ impl Chat {
             self.scheduled_wake = None;
             self.asks.on_disconnected();
             self.outbox.on_disconnected();
+            self.panels.on_disconnected();
         }
         self.link = link;
     }
@@ -478,6 +528,7 @@ impl Chat {
                         .filter(|s| !s.trim().is_empty())
                         .or_else(|| data.get("agent").and_then(Value::as_str).filter(|s| !s.trim().is_empty()));
                     if self.asks.register_child(self.session.as_deref(), sid, parent, label) && self.connected {
+                        self.panels.register_child(sid, data.get("cost").and_then(parse_cost_nanos));
                         let generation = self.generation;
                         let perm_seq = self.asks.next_refresh_seq();
                         let form_seq = self.asks.next_refresh_seq();
@@ -605,7 +656,7 @@ impl Chat {
                     }
                 }
             }
-            "session.compacted" | "session.compaction.completed" => {
+            "session.compacted" | "session.compaction.completed" | "session.compaction.ended" => {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
                     let id = obj
                         .get("id")
@@ -616,6 +667,7 @@ impl Chat {
                         .get("description")
                         .or_else(|| data.get("text"))
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
                         .unwrap_or("Conversation compacted.")
                         .to_owned();
                     self.conversation.append_compaction_notice(id, text, created_ms);
@@ -674,21 +726,24 @@ impl Chat {
                     if let Some(agent) = data.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         self.agent = Some(agent.to_owned());
                     }
-                    if let Some(model) = data.get("model").and_then(parse_model_ref) {
+                    let step_model = data.get("model").and_then(parse_model_ref);
+                    if let Some(model) = step_model.clone() {
                         self.model = Some(model);
                     }
                     if self.run == RunState::Idle || self.run == RunState::Broken {
                         self.run = RunState::Running;
                         self.notice = None;
                     }
-                    self.conversation.on_step_started(mid, started_ms);
+                    self.conversation.on_step_started(mid, step_model, started_ms);
                 }
             }
             "session.step.ended" => {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.conversation.on_step_ended(mid);
+                    let tokens = data.get("tokens").and_then(parse_token_breakdown);
+                    let cost = data.get("cost").and_then(parse_cost_nanos);
+                    self.conversation.on_step_ended(mid, tokens, cost);
                 }
             }
             "session.step.failed" => {
@@ -827,11 +882,12 @@ impl Chat {
                     self.asks.mark_settled(AskKind::Form, sid, form_id);
                 }
             }
-            // Unknown or non-conversation events (usage, instructions, shell.created,
+            // Unknown or non-conversation events (instructions, shell.created,
             // experimental.job.updated, tool.durable, step.first-token, step.streamed, etc.)
-            // are safely ignored.
+            // are safely ignored by the conversation reducer.
             _ => {}
         }
+        self.panels.on_event(now, ev_type, event, self.session.as_deref(), &self.conversation, self.model.as_ref());
     }
 
     fn handle_reply(
@@ -1006,6 +1062,7 @@ impl Chat {
                     && let Ok(body) = result
                 {
                     self.conversation.apply_newest_snapshot(&body, generation, Some(snapshot_seq));
+                    self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
                     let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
                     self.apply_outbox_actions(actions, effects);
                 }
@@ -1041,6 +1098,7 @@ impl Chat {
                 match result {
                     Ok(body) => {
                         self.conversation.apply_earlier_page(&body, generation);
+                        self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
                         let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
                         self.apply_outbox_actions(actions, effects);
                     }
@@ -1057,6 +1115,7 @@ impl Chat {
                 match result {
                     Ok(body) => {
                         if let Some(mid) = self.conversation.apply_single_message(&body, generation) {
+                            self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
                             let mut set = HashSet::new();
                             set.insert(mid);
                             let actions = self.outbox.mark_delivered_ids(&set);
@@ -1090,6 +1149,8 @@ impl Chat {
                 }
                 if let Ok(body) = result {
                     let child_ids = self.asks.apply_children_snapshot(self.session.as_deref(), &parent, &body);
+                    let panel_actions = self.panels.apply_children_page(&parent, &body);
+                    self.dispatch_panel_actions(panel_actions, effects);
                     for cid in child_ids {
                         let perm_seq = self.asks.next_refresh_seq();
                         let form_seq = self.asks.next_refresh_seq();
@@ -1145,6 +1206,7 @@ impl Chat {
                     return;
                 }
                 if let Ok(body) = result {
+                    self.panels.apply_models_body(&body, &self.conversation, self.model.as_ref());
                     let parsed = parse_models(&body);
                     if parsed.is_empty() && self.models_retries < MAX_CATALOG_RETRIES {
                         let delay = catalog_retry_delay(self.models_retries);
@@ -1250,6 +1312,28 @@ impl Chat {
             PendingCall::FormReply { session, id } | PendingCall::FormCancel { session, id } => {
                 self.handle_ask_reply(now, AskKind::Form, &session, &id, None, result, effects);
             }
+            PendingCall::Mcp { generation } => {
+                if generation == self.generation {
+                    match &result {
+                        Ok(body) => self.panels.apply_mcp_reply(Ok(body)),
+                        Err(RequestError::Refused { status, tag, message }) => {
+                            self.panels.apply_mcp_reply(Err(&format_refusal(*status, tag, message)));
+                        }
+                        Err(_) => self.panels.apply_mcp_reply(Err("Could not load MCP server status.")),
+                    }
+                }
+            }
+            PendingCall::SessionDiff { generation } => {
+                if generation == self.generation {
+                    match &result {
+                        Ok(body) => self.panels.apply_diff_reply(Ok(body)),
+                        Err(RequestError::Refused { status, tag, message }) => {
+                            self.panels.apply_diff_reply(Err(&format_refusal(*status, tag, message)));
+                        }
+                        Err(_) => self.panels.apply_diff_reply(Err("Could not load changed files.")),
+                    }
+                }
+            }
         }
     }
 
@@ -1280,6 +1364,8 @@ impl Chat {
                 self.loaded = true;
                 self.apply_session_info(&body);
                 self.outbox.session_ready();
+                let panel_actions = self.panels.on_session_created();
+                self.dispatch_panel_actions(panel_actions, effects);
                 self.dispatch_pending_sends(now, effects);
                 self.dispatch_pending_selections(effects);
             }
@@ -1404,6 +1490,7 @@ impl Chat {
         }
         if let Some(body) = &sync.messages_body {
             self.conversation.apply_newest_snapshot(body, generation, None);
+            self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
             self.loaded = true;
         }
         let delivered_ids = self.conversation.message_ids();
@@ -1451,6 +1538,8 @@ impl Chat {
         if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
             self.ensure_gap_poll_scheduled(now);
         }
+        let sync_panel_actions = self.panels.on_session_sync();
+        self.dispatch_panel_actions(sync_panel_actions, effects);
         self.dispatch_pending_sends(now, effects);
     }
 
@@ -1474,6 +1563,7 @@ impl Chat {
             self.notice =
                 Some("This session has a staged revert in OpenCode. Resolve it in OpenCode before sending.".to_owned());
         }
+        self.panels.apply_session_info(body, &self.conversation, self.model.as_ref());
         // Intentionally NEVER inspect `time.busy`: it stays stale after a server crash (contract §11).
     }
 
@@ -1688,6 +1778,32 @@ impl Chat {
             Command::StartServer => {
                 effects.push(Effect::StartServer);
             }
+            Command::RefreshDiff => {
+                if self.connected && self.session.is_some() {
+                    let actions = PanelActions { fetch_diff: true, ..PanelActions::default() };
+                    self.dispatch_panel_actions(actions, effects);
+                }
+            }
+            Command::RefreshMcp => {
+                if self.connected {
+                    let actions = PanelActions { fetch_mcp: true, ..PanelActions::default() };
+                    self.dispatch_panel_actions(actions, effects);
+                }
+            }
+            Command::RefreshMagicContext => {
+                if self.connected && self.session.is_some() {
+                    let seq = self.panels.request_magic_sidebar();
+                    let actions = PanelActions { fetch_magic_sidebar: Some(seq), ..PanelActions::default() };
+                    self.dispatch_panel_actions(actions, effects);
+                }
+            }
+            Command::OpenMagicContextDetail => {
+                if self.connected && self.session.is_some() {
+                    let seq = self.panels.request_magic_detail();
+                    let actions = PanelActions { fetch_magic_detail: Some(seq), ..PanelActions::default() };
+                    self.dispatch_panel_actions(actions, effects);
+                }
+            }
         }
     }
 
@@ -1763,6 +1879,10 @@ impl Chat {
                 self.dispatch_pending_sends(now, effects);
             }
         }
+
+        // 6. Coalesced side-panel refreshes (MCP, diff, Magic Context).
+        let panel_actions = self.panels.on_tick(now, self.session.is_some());
+        self.dispatch_panel_actions(panel_actions, effects);
     }
 
     fn note_ask_rejected(&mut self, err: StartAnswerError) {
@@ -1941,6 +2061,7 @@ impl Chat {
             loaded: self.loaded,
             notice: self.notice.clone(),
             acknowledged_operation: self.acknowledged_operation,
+            panels: self.panels.snapshot(),
         }
     }
 
@@ -1955,6 +2076,7 @@ impl Chat {
             self.planned_probe_retry_at,
             self.asks.next_deadline(),
             self.outbox.next_deadline(),
+            self.panels.next_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1990,6 +2112,7 @@ impl Machine for Chat {
             Input::Command(cmd) => self.handle_command(now, cmd, &mut effects),
             Input::Tick => self.handle_tick(now, &mut effects),
             Input::Resync => self.handle_resync(),
+            Input::MagicContextReply { seq, reply } => self.panels.apply_magic_reply(seq, reply),
         }
         let oldest_snapshot = self
             .pending_calls

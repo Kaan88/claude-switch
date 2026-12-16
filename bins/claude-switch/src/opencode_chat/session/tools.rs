@@ -35,7 +35,7 @@ const COMPACT_THRESHOLD: usize = 10;
 pub(super) const MAX_TOOL_ROWS: usize = 48;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct InnerCall {
+pub(crate) struct InnerCall {
     pub tool: String,
     pub status: String,
     pub input: Option<Value>,
@@ -49,7 +49,7 @@ impl InnerCall {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct FilePatch {
+pub(crate) struct FilePatch {
     pub file: String,
     pub patch: String,
     pub additions: Option<usize>,
@@ -58,7 +58,7 @@ pub(super) struct FilePatch {
 
 /// Wire-level state of one tool call inside an assistant message.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct ToolPart {
+pub(crate) struct ToolPart {
     pub id: String,
     pub raw_name: String,
     /// Partial JSON text streamed before `session.tool.called`.
@@ -70,13 +70,14 @@ pub(super) struct ToolPart {
     pub metadata_error: bool,
     pub files: Vec<FilePatch>,
     pub inner_calls: Vec<InnerCall>,
+    pub metadata_todos: Option<Vec<crate::opencode_chat::panels::TodoItem>>,
     pub created_ms: Option<i64>,
     pub ran_ms: Option<i64>,
     pub completed_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum WireToolStatus {
+pub(crate) enum WireToolStatus {
     #[default]
     Streaming,
     Running,
@@ -122,6 +123,11 @@ impl ToolPart {
             if !parsed.is_empty() {
                 self.files = parsed;
             }
+        }
+        if let Some(todos_val) = meta.get("todos")
+            && let Some(todos) = crate::opencode_chat::panels::parse_todos(todos_val)
+        {
+            self.metadata_todos = Some(todos);
         }
     }
 
@@ -658,6 +664,11 @@ fn counts_and_preview_from_hunks(hunks: &[Hunk]) -> (usize, usize, Vec<String>) 
 /// Parses a standard unified diff (such as OpenCode's `metadata.files[].patch`) into bounded
 /// Switch `Hunk`s. Never panics on malformed input.
 pub(super) fn parse_unified_patch(raw: &str) -> Vec<Hunk> {
+    parse_unified_patch_with_limit(raw, MAX_PATCH_LINES)
+}
+
+/// Parses a standard unified diff with a caller-chosen line cap (reused by the diff viewer).
+pub(crate) fn parse_unified_patch_with_limit(raw: &str, max_lines: usize) -> Vec<Hunk> {
     let mut out: Vec<Hunk> = Vec::new();
     let mut kept = 0usize;
     let mut current: Option<(usize, usize, Vec<String>)> = None;
@@ -667,7 +678,7 @@ pub(super) fn parse_unified_patch(raw: &str) -> Vec<Hunk> {
         if lines.is_empty() {
             return;
         }
-        let room = MAX_PATCH_LINES.saturating_sub(*kept);
+        let room = max_lines.saturating_sub(*kept);
         if room == 0 {
             if let Some(last) = out.last_mut() {
                 last.more = last.more.saturating_add(lines.len());

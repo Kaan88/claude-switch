@@ -74,6 +74,7 @@ impl Harness {
                 Effect::StartServer => {
                     self.start_servers += 1;
                 }
+                Effect::MagicContext { .. } => {}
             }
         }
         self.assert_invariants();
@@ -121,6 +122,9 @@ impl Harness {
                 Request::Models { .. } => Ok(
                     json!({"data": [{"id": "stub-alpha", "providerID": "stub", "name": "Stub Alpha", "enabled": true, "variants": []}]}),
                 ),
+                Request::Mcp { .. } => Ok(json!({"data": {}})),
+                Request::SessionDiff { .. } => Ok(json!({"data": [], "more": false})),
+                Request::ChildrenPage { .. } => Ok(json!({"data": []})),
                 other => {
                     self.pending.push((ticket, other));
                     continue;
@@ -769,10 +773,11 @@ fn property_answer_before_and_after_event() {
 fn send_creates_session_first_with_agent_model_and_keeps_order_of_multiple_messages() {
     let mut h = Harness::new(attach_fresh());
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
-    // Sessionless Connected only asks for Agents and Models.
-    assert_eq!(h.pending.len(), 2);
+    // Sessionless Connected asks for Agents, Models, and directory-scoped MCP status.
+    assert_eq!(h.pending.len(), 3);
     assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Agents { .. })));
     assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Models { .. })));
+    assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Mcp { .. })));
     h.reply_all_sync_empty("");
 
     // Select agent & model before session exists -> must go into CreateSession.

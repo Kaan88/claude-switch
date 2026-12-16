@@ -521,6 +521,30 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
                 body: None,
             })
         }
+        Request::ChildrenPage { parent, cursor } => {
+            validate_id(parent)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Get,
+                path_and_query: format!(
+                    "/api/session?parentID={}&cursor={}",
+                    percent_encode(parent),
+                    percent_encode(cursor)
+                ),
+                body: None,
+            })
+        }
+        Request::Mcp { folder } => {
+            let dir = path_utf8(folder)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Get,
+                path_and_query: format!("/api/mcp?location%5Bdirectory%5D={}", percent_encode(dir)),
+                body: None,
+            })
+        }
+        Request::SessionDiff { session } => {
+            let s = encode_segment(session)?;
+            Ok(EncodedRequest { method: HttpMethod::Get, path_and_query: format!("/api/session/{s}/diff"), body: None })
+        }
     }
 }
 

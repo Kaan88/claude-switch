@@ -4,6 +4,7 @@
 
 mod asks;
 mod composer;
+mod panel;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +37,7 @@ use crate::view::working::Footer;
 
 use self::asks::{AskEvent, Asks};
 use self::composer::{Composer, ComposerAction};
+use self::panel::{PanelEvent, SidePanel};
 
 /// Height of the quiet one-line `Status.notice` strip under the composer box.
 const NOTICE_LINE_H: f32 = 20.0;
@@ -141,6 +143,7 @@ pub struct OpenCodePane {
     defer_checkpoint: bool,
     composer: Composer,
     asks: Asks,
+    panel: SidePanel,
     layout: PaneLayout,
     outgoing_hits: Vec<(Rect, OutgoingHit)>,
     outgoing_hover: Option<OutgoingHit>,
@@ -209,6 +212,7 @@ impl OpenCodePane {
             defer_checkpoint: false,
             composer: Composer::new(draft),
             asks: Asks::default(),
+            panel: SidePanel::default(),
             layout: PaneLayout::default(),
             outgoing_hits: Vec::new(),
             outgoing_hover: None,
@@ -565,6 +569,7 @@ impl OpenCodePane {
             self.ui.find_deadline(),
             self.composer.deadline(),
             self.asks.deadline(),
+            self.panel.deadline(),
             self.find_input.deadline(),
             self.working_deadline,
             self.anim_deadline,
@@ -602,6 +607,7 @@ impl OpenCodePane {
         }
         if self.ui.scroll_deadline().is_some_and(|due| now >= due)
             || self.ui.find_deadline().is_some_and(|due| now >= due)
+            || self.panel.deadline().is_some_and(|due| now >= due)
         {
             changed = true;
         }
@@ -678,6 +684,7 @@ impl OpenCodePane {
         changed |= self.find_input.cancel();
         self.ui.pointer_lost();
         changed |= self.asks.lost().is_some();
+        changed |= self.panel.cancel();
         changed
     }
 
@@ -688,6 +695,7 @@ impl OpenCodePane {
         self.composer.pointer_left();
         self.ui.pointer_left();
         self.asks.pointer_move(-1.0, -1.0, Instant::now());
+        self.panel.pointer_left();
         true
     }
 
@@ -704,8 +712,13 @@ impl OpenCodePane {
         self.ui.set_terminal_colours(scheme);
         self.sync_working(now);
 
-        let column = self.ui.column_for(area.x, area.w);
-        let (_, box_w) = Composer::column_box(area, column);
+        let side_w = self.panel.width_for(area, &self.status.panels);
+        let main_area = Rect::new(area.x, area.y, (area.w - side_w).max(0.0), area.h);
+        let side_area =
+            if side_w > 0.0 { Rect::new(main_area.right(), area.y, side_w, area.h) } else { Rect::default() };
+
+        let column = self.ui.column_for(main_area.x, main_area.w);
+        let (_, box_w) = Composer::column_box(main_area, column);
 
         let (notice_text, notice_warn) = if let Some(msg) = self.composer.limit_notice() {
             (Some(msg.to_owned()), true)
@@ -714,10 +727,11 @@ impl OpenCodePane {
         };
         let notice_line_h = if notice_text.is_some() { NOTICE_LINE_H } else { 0.0 };
 
-        let composer_layout = self.composer.measure(p, area, column, &self.status, (area.h - notice_line_h).max(0.0));
+        let composer_layout =
+            self.composer.measure(p, main_area, column, &self.status, (main_area.h - notice_line_h).max(0.0));
         // The pane starts below the title, tabs and banners. Keep the whole card in the space
         // above the composer so its scroll viewport and input bounds are actually on screen.
-        let available_asks_h = (area.h - composer_layout.total_h - notice_line_h - 6.0).max(0.0);
+        let available_asks_h = (main_area.h - composer_layout.total_h - notice_line_h - 6.0).max(0.0);
         let asks_h = self.asks.height(box_w, p).clamp(0.0, available_asks_h);
         let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
 
@@ -727,43 +741,55 @@ impl OpenCodePane {
 
         let empty_welcome = self.is_welcome();
         let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap;
-        let max_outgoing_h = (area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
+        let max_outgoing_h = (main_area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
         let outgoing_h = raw_outgoing_h.min(max_outgoing_h);
 
         let (conv_rect, welcome_rect, outgoing_rect, asks_rect, composer_top, notice_line_rect) = if empty_welcome {
             let group_h = WELCOME_H + composer_layout.total_h + notice_line_h;
-            let top = if area.h >= group_h + 24.0 {
-                area.y + ((area.h - group_h) * 0.44).round()
+            let top = if main_area.h >= group_h + 24.0 {
+                main_area.y + ((main_area.h - group_h) * 0.44).round()
             } else {
-                area.y + (area.h - composer_layout.total_h - notice_line_h).max(0.0) - WELCOME_H
+                main_area.y + (main_area.h - composer_layout.total_h - notice_line_h).max(0.0) - WELCOME_H
             };
-            let welcome =
-                Rect::new(column.0, top.max(area.y), column.1, WELCOME_H.min((top.max(area.y) - area.y) + WELCOME_H));
-            let comp_top = (welcome.bottom()).min(area.bottom() - composer_layout.total_h - notice_line_h).max(area.y);
+            let welcome = Rect::new(
+                column.0,
+                top.max(main_area.y),
+                column.1,
+                WELCOME_H.min((top.max(main_area.y) - main_area.y) + WELCOME_H),
+            );
+            let comp_top =
+                (welcome.bottom()).min(main_area.bottom() - composer_layout.total_h - notice_line_h).max(main_area.y);
             let notice_r = Rect::new(
                 composer_layout.box_frame.x + 8.0,
                 comp_top + composer_layout.total_h - 6.0,
                 (composer_layout.box_frame.w - 16.0).max(0.0),
                 notice_line_h,
             );
-            (Rect::new(area.x, area.y, area.w, 0.0), welcome, Rect::default(), Rect::default(), comp_top, notice_r)
+            (
+                Rect::new(main_area.x, main_area.y, main_area.w, 0.0),
+                welcome,
+                Rect::default(),
+                Rect::default(),
+                comp_top,
+                notice_r,
+            )
         } else {
-            let notice_y = area.bottom() - notice_line_h;
-            let comp_top = (notice_y - composer_layout.total_h).max(area.y);
+            let notice_y = main_area.bottom() - notice_line_h;
+            let comp_top = (notice_y - composer_layout.total_h).max(main_area.y);
             let asks_r = if asks_h > 0.0 {
-                let (bx, bw) = Composer::column_box(area, column);
-                Rect::new(bx, (comp_top - asks_gap - asks_h).max(area.y), bw, asks_h)
+                let (bx, bw) = Composer::column_box(main_area, column);
+                Rect::new(bx, (comp_top - asks_gap - asks_h).max(main_area.y), bw, asks_h)
             } else {
                 Rect::default()
             };
             let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
             let out_r = if outgoing_h > 0.0 {
-                Rect::new(column.0, (above_asks - outgoing_h).max(area.y), column.1, outgoing_h)
+                Rect::new(column.0, (above_asks - outgoing_h).max(main_area.y), column.1, outgoing_h)
             } else {
                 Rect::default()
             };
             let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_asks };
-            let conv_r = Rect::new(area.x, area.y, area.w, (conv_bottom - area.y).max(0.0));
+            let conv_r = Rect::new(main_area.x, main_area.y, main_area.w, (conv_bottom - main_area.y).max(0.0));
             let notice_r = Rect::new(
                 composer_layout.box_frame.x + 8.0,
                 notice_y - 2.0,
@@ -819,7 +845,27 @@ impl OpenCodePane {
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
         self.asks.draw(p, asks_rect, pal, focused && !self.popup_open());
 
-        // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu.
+        // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
+        let composer_box = Rect::new(
+            composer_layout.box_frame.x,
+            composer_top + composer_layout.box_frame.y,
+            composer_layout.box_frame.w,
+            composer_layout.box_frame.h,
+        );
+        self.panel.draw_rail(
+            p,
+            pal,
+            main_area,
+            side_area,
+            composer_box,
+            &self.status.panels,
+            diff,
+            bg_mouse,
+            now,
+            motion,
+        );
+
+        // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu, panel modals.
         if let Some(menu) = &mut self.conv_menu {
             menu.draw_in(p, pal, area);
         }
@@ -827,6 +873,7 @@ impl OpenCodePane {
             self.find_input.draw_menu(p, pal, area);
         }
         self.composer.draw_overlays(p, pal, area);
+        self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
         self.anim_deadline = self.anim.end_frame();
     }
 
@@ -1202,7 +1249,11 @@ impl OpenCodePane {
     }
 
     fn popup_open(&self) -> bool {
-        self.conv_menu.is_some() || self.find_input.menu_open() || self.composer.popup_open() || self.asks.menu_open()
+        self.conv_menu.is_some()
+            || self.find_input.menu_open()
+            || self.composer.popup_open()
+            || self.asks.menu_open()
+            || self.panel.overlay_open()
     }
 
     fn find_focused(&self) -> bool {
@@ -1290,6 +1341,17 @@ impl OpenCodePane {
         }
     }
 
+    fn handle_panel_event(&mut self, event: PanelEvent) -> Option<PaneEvent> {
+        match event {
+            PanelEvent::None => None,
+            PanelEvent::Redraw => Some(PaneEvent::Redraw),
+            PanelEvent::Command(cmd) => {
+                let _ = self.port.send(cmd);
+                Some(PaneEvent::Redraw)
+            }
+        }
+    }
+
     fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {
         self.outgoing_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
     }
@@ -1299,6 +1361,11 @@ impl OpenCodePane {
     }
 
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
+        if self.panel.overlay_open()
+            && let Some(c) = self.panel.cursor(x, y)
+        {
+            return c;
+        }
         if self.conv_menu.is_some() || self.find_input.menu_open() || self.asks.menu_open() {
             return Cursor::Default;
         }
@@ -1306,6 +1373,9 @@ impl OpenCodePane {
             return c;
         }
         if let Some(c) = self.composer.cursor(x, y) {
+            return c;
+        }
+        if let Some(c) = self.panel.cursor(x, y) {
             return c;
         }
         if let Some(ctrl) = self.hit_find(x, y) {
@@ -1326,6 +1396,10 @@ impl OpenCodePane {
 
     pub fn pointer_move(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
         self.mouse = (x, y);
+        if self.panel.overlay_open() {
+            let ev = self.panel.pointer_move(x, y);
+            return self.handle_panel_event(ev);
+        }
         if let Some(menu) = &mut self.conv_menu {
             return menu.pointer(x, y).then_some(PaneEvent::Redraw);
         }
@@ -1375,6 +1449,11 @@ impl OpenCodePane {
             return ev.or(redraw.then_some(PaneEvent::Redraw));
         }
 
+        let panel_ev = self.panel.pointer_move(x, y);
+        if panel_ev != PanelEvent::None {
+            return self.handle_panel_event(panel_ev).or(redraw.then_some(PaneEvent::Redraw));
+        }
+
         if self.ui.moved(x, y) {
             redraw = true;
         }
@@ -1406,6 +1485,11 @@ impl OpenCodePane {
         now: Instant,
     ) -> Option<PaneEvent> {
         self.mouse = (x, y);
+        // 0. Panel modal overlays (diff viewer / Magic Context detail popup).
+        if self.panel.overlay_open() {
+            let ev = self.panel.pointer_press(x, y, button).unwrap_or(PanelEvent::Redraw);
+            return self.handle_panel_event(ev);
+        }
         // 1. Conversation context menu.
         if let Some(mut menu) = self.conv_menu.take() {
             if button == Button::Left && menu.contains(x, y) {
@@ -1514,6 +1598,13 @@ impl OpenCodePane {
             return self.handle_composer_action(act);
         }
 
+        // 7b. Side panel rail or collapsed toggle chip.
+        if let Some(ev) = self.panel.pointer_press(x, y, button) {
+            self.conv_focused = false;
+            self.ui.blur();
+            return self.handle_panel_event(ev);
+        }
+
         // 8. Conversation area.
         if self.layout.conv.contains(x, y) {
             self.conv_focused = true;
@@ -1543,6 +1634,9 @@ impl OpenCodePane {
 
     fn pointer_release_inner(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
         self.mouse = (x, y);
+        if let Some(ev) = self.panel.pointer_release(x, y, button, &self.status.panels) {
+            return self.handle_panel_event(ev);
+        }
         if self.find_input.is_dragging() {
             let area = self.find_field_area();
             if let Some(find) = self.ui.find_mut() {
@@ -1621,6 +1715,9 @@ impl OpenCodePane {
     }
 
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, _now: Instant) -> Option<PaneEvent> {
+        if let Some(ev) = self.panel.wheel(x, y, dy) {
+            return self.handle_panel_event(ev);
+        }
         if let Some(menu) = &mut self.conv_menu {
             return menu.scroll_by(-dy).then_some(PaneEvent::Redraw);
         }
@@ -1668,6 +1765,11 @@ impl OpenCodePane {
         repeat: bool,
         now: Instant,
     ) -> Option<PaneEvent> {
+        // 0. Panel modal overlays (Esc/arrows/Refresh).
+        if let Some(ev) = self.panel.key(name, mods, &self.status.panels) {
+            return self.handle_panel_event(ev);
+        }
+
         // 1. Conversation context menu.
         if let Some(mut menu) = self.conv_menu.take() {
             if let Some(name) = name {
@@ -1815,7 +1917,7 @@ impl OpenCodePane {
     }
 
     pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() {
+        if text.is_empty() || self.panel.overlay_open() {
             return None;
         }
         if self.find_focused()
@@ -1836,7 +1938,7 @@ impl OpenCodePane {
     }
 
     pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() {
+        if text.is_empty() || self.panel.overlay_open() {
             return None;
         }
         if self.find_focused()
@@ -1857,6 +1959,9 @@ impl OpenCodePane {
 
     #[cfg(test)]
     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
+        if self.panel.overlay_open() {
+            return None;
+        }
         if self.find_focused()
             && let Some(find) = self.ui.find_mut()
         {
@@ -2158,5 +2263,25 @@ impl OpenCodePane {
 
     fn paste_into_composer(&mut self, plain: String, html: Option<String>, as_plain: bool) -> bool {
         self.composer.paste_text(plain, html, as_plain)
+    }
+
+    pub fn set_panel_open(&mut self, open: bool) {
+        self.panel.set_open(open);
+    }
+
+    pub fn open_diff_overlay(&mut self, index: usize) {
+        self.panel.open_diff(index);
+    }
+
+    pub fn open_magic_popup(&mut self) {
+        self.panel.open_magic_popup();
+    }
+
+    pub fn panel_is_open(&self) -> bool {
+        self.panel.is_open()
+    }
+
+    pub fn panel_overlay_open(&self) -> bool {
+        self.panel.overlay_open()
     }
 }

@@ -72,6 +72,7 @@ fn live_hub_config(reg_path: PathBuf) -> HubConfig {
         reg_check_interval: Duration::from_millis(150),
         start_grace: Duration::from_secs(2),
         wake_interval: Duration::from_millis(17),
+        magic_context: super::magic_context::Storage::Disabled,
         ..HubConfig::default()
     }
 }
@@ -1228,4 +1229,44 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
             .count();
         assert_eq!(count, 1, "server must hold strictly one copy of {msg_id}");
     }
+}
+
+#[test]
+#[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
+fn live_13_panels_context_mcp_and_diff() {
+    use crate::opencode_chat::panels::{DiffLoadState, MagicContextSidebarState, McpLoadState};
+
+    let main_reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let main_ws = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let alt_reg = require_temp_path("OPENCODE_LIVE_ALT_SERVICE_JSON");
+    let alt_ws = require_temp_path("OPENCODE_LIVE_ALT_WORKSPACE");
+    let main_is_codemode = std::env::var("OPENCODE_LIVE_MAIN_CODEMODE").as_deref() == Ok("1");
+
+    let (direct_reg, direct_ws) = if main_is_codemode { (alt_reg, alt_ws) } else { (main_reg, main_ws) };
+
+    let hub = Hub::with_config(live_hub_config(direct_reg));
+    let mut win = WindowChat::open(&hub, Attach { folder: direct_ws, ..Attach::default() });
+    win.wait_ready();
+
+    // MCP status must load cleanly from real GET /api/mcp (even if empty in isolated env).
+    win.wait_until(TIMEOUT, "MCP status ready on connect", |w| matches!(w.status.panels.mcp, McpLoadState::Ready(_)));
+    assert_eq!(
+        win.status.panels.magic_sidebar,
+        MagicContextSidebarState::Hidden,
+        "isolated live test must never probe a running Magic Context instance"
+    );
+
+    // Run a real turn with direct tools (including an edit) so context usage and session diff populate.
+    win.send_text("[SCENARIO:direct-tools] Run direct tools for side panel check.");
+    win.wait_until(TIMEOUT, "direct tools turn idle with panel context and diff ready", |w| {
+        w.status.run == RunState::Idle
+            && w.assistant_texts().iter().any(|t| t.contains("All direct tools completed."))
+            && w.status.panels.context.tokens.unwrap_or(0) > 0
+            && matches!(w.status.panels.diff, DiffLoadState::Ready(_))
+    });
+
+    let ctx = &win.status.panels.context;
+    assert!(ctx.tokens.unwrap_or(0) > 0, "expected non-zero context tokens, got {ctx:?}");
+    assert_eq!(ctx.limit, Some(128_000), "expected stub-alpha 128k context limit, got {ctx:?}");
+    assert!(ctx.percent.is_some(), "expected context percent, got {ctx:?}");
 }

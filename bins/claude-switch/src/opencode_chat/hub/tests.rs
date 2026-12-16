@@ -39,6 +39,7 @@ fn test_hub_config(reg_path: PathBuf) -> HubConfig {
         max_sse_queue: 128,
         max_pending_normal: 32,
         max_pending_urgent: 16,
+        magic_context: crate::opencode_chat::magic_context::Storage::Disabled,
     }
 }
 

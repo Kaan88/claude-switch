@@ -3,8 +3,9 @@
 //! One lazily constructed [`Hub`] is shared across all OpenCode chat tabs in the application:
 //! - One connection/SSE worker for the current OpenCode server.
 //! - One coordinator thread owning each chat's [`Machine`] and executing its [`Effect`]s in order.
-//! - Two small bounded request pools (normal + reserved urgent) so Stop and permission/form replies
-//!   never wait behind slow reads or ordered chat mutations.
+//! - Three small bounded request pools: normal (snapshots & ordered chat mutations), reserved
+//!   urgent (Stop and permission/form replies), and a single dedicated Magic Context worker so
+//!   slow/stale plugin RPC probes can never stall prompts or OpenCode requests.
 //! - Non-blocking [`Port`] handles for the window thread with ~60 Hz coalesced wakes and bounded
 //!   queues that force a fresh generation rather than silently dropping events.
 
@@ -26,6 +27,8 @@ use crate::opencode_chat::link::{
     CancelHandle, HttpClient, LinkConfig, ProbeOutcome, Registration, RegistrationError, SseError, SseStream,
     probe_server, service,
 };
+use crate::opencode_chat::magic_context;
+use crate::opencode_chat::panels::{MagicContextReply, MagicContextRequest};
 use crate::opencode_chat::types::{
     Attach, Command, Effect, Input, LinkState, Machine, Port, Request, RequestError, Update,
 };
@@ -37,6 +40,7 @@ type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 const MAX_PENDING_COMMANDS_PER_CHAT: usize = 128;
 const MAX_PENDING_MUTATIONS_PER_CHAT: usize = 64;
+const MAX_PENDING_MAGIC: usize = 16;
 
 /// Tuning parameters for [`Hub`]. Production uses [`HubConfig::default`]; tests inject short
 /// timeouts and isolated registration paths.
@@ -55,6 +59,7 @@ pub struct HubConfig {
     pub max_sse_queue: usize,
     pub max_pending_normal: usize,
     pub max_pending_urgent: usize,
+    pub magic_context: magic_context::Storage,
 }
 
 impl Default for HubConfig {
@@ -72,6 +77,7 @@ impl Default for HubConfig {
             max_sse_queue: 256,
             max_pending_normal: 64,
             max_pending_urgent: 32,
+            magic_context: magic_context::Storage::System,
         }
     }
 }
@@ -256,6 +262,12 @@ struct CallDone {
     result: Result<Value, RequestError>,
 }
 
+struct MagicDone {
+    chat_id: ChatId,
+    seq: u64,
+    reply: MagicContextReply,
+}
+
 enum ConnSignal {
     NoServer { attempt_id: u64 },
     InvalidRegistration { attempt_id: u64, why: String },
@@ -282,6 +294,7 @@ struct CoordInbox {
     drained: Vec<ChatId>,
     commands: VecDeque<(ChatId, Command)>,
     replies: VecDeque<CallDone>,
+    magic_replies: VecDeque<MagicDone>,
     conn_signals: VecDeque<ConnSignal>,
     sse_events: VecDeque<(u64, Value)>,
     start_signals: VecDeque<StartSignal>,
@@ -296,6 +309,7 @@ impl CoordInbox {
             || !self.drained.is_empty()
             || !self.commands.is_empty()
             || !self.replies.is_empty()
+            || !self.magic_replies.is_empty()
             || !self.conn_signals.is_empty()
             || !self.sse_events.is_empty()
             || !self.start_signals.is_empty()
@@ -381,6 +395,9 @@ struct Coordinator {
     inbox: Arc<(Mutex<CoordInbox>, Condvar)>,
     normal_pool: WorkerPool,
     urgent_pool: WorkerPool,
+    magic_pool: WorkerPool,
+    magic_cache: Arc<Mutex<magic_context::EndpointCache>>,
+    magic_cancel: CancelHandle,
     chats: HashMap<ChatId, ChatEntry>,
     local_inputs: VecDeque<(ChatId, Input)>,
     next_generation: u64,
@@ -404,11 +421,15 @@ impl Coordinator {
     fn new(config: HubConfig, inbox: Arc<(Mutex<CoordInbox>, Condvar)>) -> Self {
         let normal_pool = WorkerPool::new("opencode-http", config.normal_workers, config.max_pending_normal);
         let urgent_pool = WorkerPool::new("opencode-urgent", config.urgent_workers, config.max_pending_urgent);
+        let magic_pool = WorkerPool::new("opencode-magic", 1, MAX_PENDING_MAGIC);
         Self {
             config,
             inbox,
             normal_pool,
             urgent_pool,
+            magic_pool,
+            magic_cache: Arc::new(Mutex::new(magic_context::EndpointCache::default())),
+            magic_cancel: CancelHandle::new(),
             chats: HashMap::new(),
             local_inputs: VecDeque::new(),
             next_generation: 0,
@@ -436,7 +457,18 @@ impl Coordinator {
 
     fn run(mut self) {
         loop {
-            let (shutdown, attaches, detaches, drained, commands, replies, conn_signals, sse_events, start_signals) = {
+            let (
+                shutdown,
+                attaches,
+                detaches,
+                drained,
+                commands,
+                replies,
+                magic_replies,
+                conn_signals,
+                sse_events,
+                start_signals,
+            ) = {
                 let (lock, cv) = &*self.inbox;
                 let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 while !guard.has_work() {
@@ -460,6 +492,7 @@ impl Coordinator {
                     std::mem::take(&mut guard.drained),
                     std::mem::take(&mut guard.commands),
                     std::mem::take(&mut guard.replies),
+                    std::mem::take(&mut guard.magic_replies),
                     std::mem::take(&mut guard.conn_signals),
                     std::mem::take(&mut guard.sse_events),
                     std::mem::take(&mut guard.start_signals),
@@ -491,6 +524,10 @@ impl Coordinator {
             for reply in replies {
                 self.handle_reply(reply, now);
             }
+            for done in magic_replies {
+                self.deliver_input(done.chat_id, Input::MagicContextReply { seq: done.seq, reply: done.reply }, now);
+                self.drain_local_inputs(now);
+            }
             for (chat_id, cmd) in commands {
                 self.deliver_input(chat_id, Input::Command(cmd), now);
                 self.drain_local_inputs(now);
@@ -518,6 +555,7 @@ impl Coordinator {
         if let Some(cancel) = self.start_cancel.take() {
             cancel.cancel();
         }
+        self.magic_cancel.cancel();
         for handle in self.sse_threads.drain(..) {
             let _ = handle.join();
         }
@@ -595,6 +633,10 @@ impl Coordinator {
             if let Some(cancel) = self.start_cancel.take() {
                 cancel.cancel();
             }
+            self.magic_cancel.cancel();
+            self.magic_cancel = CancelHandle::new();
+            // A retired worker may still hold the old cache during a cancelled RPC.
+            self.magic_cache = Arc::new(Mutex::new(magic_context::EndpointCache::default()));
             self.starting_server = false;
             self.start_grace_until = None;
             self.last_start_error = None;
@@ -1018,6 +1060,9 @@ impl Coordinator {
                 Effect::Call { ticket, request } => {
                     self.dispatch_call(chat_id, ticket, request);
                 }
+                Effect::MagicContext { seq, request } => {
+                    self.dispatch_magic_context(chat_id, seq, request);
+                }
             }
         }
     }
@@ -1094,6 +1139,49 @@ impl Coordinator {
                     self.local_inputs.push_back((chat_id, Input::Resync));
                 }
             }
+        }
+    }
+
+    fn dispatch_magic_context(&mut self, chat_id: ChatId, seq: u64, request: MagicContextRequest) {
+        let storage = self.config.magic_context.clone();
+        let is_detail = matches!(request, MagicContextRequest::StatusDetail { .. });
+        if matches!(storage, magic_context::Storage::Disabled) {
+            let reply = if is_detail {
+                MagicContextReply::StatusDetail(magic_context::DetailOutcome::NotPresent)
+            } else {
+                MagicContextReply::Sidebar(magic_context::SidebarOutcome::NotPresent)
+            };
+            self.local_inputs.push_back((chat_id, Input::MagicContextReply { seq, reply }));
+            return;
+        }
+        let cancel = self.magic_cancel.clone();
+        let cache = Arc::clone(&self.magic_cache);
+        let inbox = Arc::clone(&self.inbox);
+        let submitted = self.magic_pool.try_submit(move || {
+            let mut cache_guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let reply = match request {
+                MagicContextRequest::Sidebar { folder, session } => MagicContextReply::Sidebar(
+                    magic_context::fetch_sidebar_cached(&storage, &mut cache_guard, &folder, &session, &cancel),
+                ),
+                MagicContextRequest::StatusDetail { folder, session, model_key } => {
+                    MagicContextReply::StatusDetail(magic_context::fetch_status_detail_cached(
+                        &storage,
+                        &mut cache_guard,
+                        &folder,
+                        &session,
+                        model_key.as_deref(),
+                        &cancel,
+                    ))
+                }
+            };
+            drop(cache_guard);
+            notify_inbox(&inbox, |g| g.magic_replies.push_back(MagicDone { chat_id, seq, reply }));
+        });
+        if !submitted {
+            self.local_inputs.push_back((
+                chat_id,
+                Input::MagicContextReply { seq, reply: MagicContextReply::Dropped { detail: is_detail } },
+            ));
         }
     }
 
