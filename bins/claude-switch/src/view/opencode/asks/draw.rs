@@ -332,7 +332,7 @@ impl Asks {
                 p.fill(Rect::new(rect.x + 8.0, top, (rect.w - 16.0).max(0.0), p.px()), sep_color);
             }
             let cy = top + WELL_LINE / 2.0;
-            p.text(Face::Mono, MONO_SIZE, text_x, cy, &line.text, pal.text, text_w);
+            p.text(Face::Mono, MONO_SIZE, text_x, cy, line.ink_text(), pal.text, text_w);
         }
         p.restore(clip);
 

@@ -176,8 +176,8 @@ fn permission_shows_always_allow_only_when_save_is_non_empty_and_displays_projec
     // With save patterns: Always allow appears and shows exact patterns for this project.
     let perm_with_save = sample_permission("p2", vec!["cargo test *", "git status"]);
     let scope = layout::save_scope_text(&["cargo test *".into(), "git status".into()]);
-    assert!(scope.contains(r#""cargo\x20test\x20*""#));
-    assert!(scope.contains(r#""git\x20status""#));
+    assert!(scope.contains(r#""cargo test *""#));
+    assert!(scope.contains(r#""git status""#));
     assert!(scope.to_ascii_lowercase().contains("this project"));
 
     asks.set(&[perm_with_save]);
@@ -1140,8 +1140,7 @@ fn permission_scope_preserves_hard_breaks_and_fits_the_actual_glyph_width() {
     let path = "資料目錄".repeat(40);
     let (wide, complete) = layout::wrap_resources(std::slice::from_ref(&path), width, &mut p);
     assert!(complete);
-    let encoded_path = r"\u{8CC7}\u{6599}\u{76EE}\u{9304}".repeat(40);
-    assert_eq!(wide.iter().map(|row| row.text.as_str()).collect::<String>(), format!("\"{encoded_path}\""));
+    assert_eq!(wide.iter().map(|row| row.text.as_str()).collect::<String>(), format!("\"{path}\""));
     assert!(wide.iter().all(|row| p.measure(Face::Mono, layout::MONO_SIZE, &row.text) <= width));
 
     let mut asks = Asks::default();
@@ -1361,43 +1360,57 @@ fn a_tall_form_field_starts_at_its_heading_and_requires_contiguous_review() {
 }
 
 #[test]
-fn scopes_delimit_empty_values_and_show_every_space_without_collisions() {
-    let raw = [
-        "report.txt",
-        "report.txt ",
-        " report.txt",
-        "report  file",
-        "report file",
-        r"report.txt\x20",
-        r#""report.txt""#,
-        "",
-        " ",
-        "  ",
-        "café",
-        "cafe\u{0301}",
-        "f\u{0430}ke",
-        "fake",
+fn scopes_delimit_empty_values_and_mark_only_ambiguous_spaces() {
+    let cases = [
+        ("report.txt", r#""report.txt""#),
+        ("report.txt ", r#""report.txt␠""#),
+        (" report.txt", r#""␠report.txt""#),
+        ("report  file", r#""report␠␠file""#),
+        ("report file", r#""report file""#),
+        ("report.txt␠", r#""report.txt\u{2420}""#),
+        (r"report.txt\u{2420}", r#""report.txt\\u{2420}""#),
+        (r#""report.txt""#, r#""\"report.txt\"""#),
+        ("", r#""""#),
+        (" ", r#""␠""#),
+        ("  ", r#""␠␠""#),
+        ("a \tb", r#""a␠\tb""#),
     ];
-    let rendered: Vec<_> = raw.iter().map(|value| layout::scope_literal(value)).collect();
-    assert_eq!(rendered[1], r#""report.txt\x20""#);
-    assert_eq!(rendered[2], r#""\x20report.txt""#);
-    assert_eq!(rendered[3], r#""report\x20\x20file""#);
-    assert_eq!(rendered[7], r#""""#);
-    assert_eq!(rendered[10], r#""caf\u{00E9}""#);
-    assert_eq!(rendered[11], r#""cafe\u{0301}""#);
-    assert_eq!(rendered[12], r#""f\u{0430}ke""#);
-    assert_eq!(rendered.iter().collect::<std::collections::HashSet<_>>().len(), raw.len());
-    let raw: Vec<_> = raw.into_iter().map(str::to_owned).collect();
+    for (raw, shown) in cases {
+        assert_eq!(layout::scope_literal(raw), shown);
+    }
+}
+
+#[test]
+fn resources_and_saved_patterns_keep_readable_text_and_escape_ascii_lookalikes() {
+    let cases = [
+        ("cargo test", r#""cargo test""#),
+        (r"C:\Users\kağan\şirket\ödev.txt", r#""C:\\Users\\kağan\\şirket\\ödev.txt""#),
+        ("資料目錄", r#""資料目錄""#),
+        ("café", r#""café""#),
+        ("cafe\u{0301}", r#""cafe\u{0301}""#),
+        ("fake", r#""fake""#),
+        ("f\u{0430}ke", r#""f\u{0430}ke""#),
+        ("g\u{03BF}", r#""g\u{03BF}""#),
+        ("\u{0430}.txt", r#""\u{0430}.txt""#),
+        ("file-\u{FF21}", r#""file-\u{FF21}""#),
+    ];
+    let raw: Vec<_> = cases.iter().map(|&(value, _)| value.to_owned()).collect();
+    let expected: Vec<_> = cases.iter().map(|&(_, shown)| shown).collect();
     let mut bmp = Bitmap::new(1, 1);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-    let (lines, complete) = layout::wrap_resources(&raw, 300.0, &mut p);
+    let (lines, complete) = layout::wrap_resources(&raw, 500.0, &mut p);
     assert!(complete);
-    assert_eq!(lines.into_iter().map(|line| line.text).collect::<Vec<_>>(), rendered);
+    assert_eq!(lines.into_iter().map(|line| line.text).collect::<Vec<_>>(), expected);
     assert_eq!(
         layout::save_scope_text(&raw).lines().skip(1).map(|line| line.strip_prefix("• ").unwrap()).collect::<Vec<_>>(),
-        rendered
+        expected
     );
+
+    let (wrapped, complete) = layout::wrap_resources(&raw[..1], 49.0, &mut p);
+    assert!(complete);
+    assert!(wrapped.len() > 1);
+    assert_eq!(wrapped.into_iter().map(|line| line.text).collect::<String>(), expected[0]);
 }
 
 #[test]

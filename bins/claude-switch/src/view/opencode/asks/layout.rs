@@ -5,9 +5,14 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::theme::Palette;
+use regex_automata::meta::Regex;
+use unicode_normalization::{char::is_combining_mark, is_nfc, is_nfkc};
+use unicode_security::skeleton;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::opencode_chat::types::{Ask, AskKey, Field, FieldKind, FormAsk, PermissionAsk};
 use crate::view::look;
@@ -56,26 +61,70 @@ pub(super) const TERMINAL_ONLY_TEXT: &str = "This question can only be answered 
 /// Warning shown on a permission card when its scope was truncated or had unreadable entries.
 pub(super) const INCOMPLETE_SCOPE_TEXT: &str = "The full permission scope could not be shown here. Approval is disabled; reject it or review in OpenCode's terminal.";
 
-/// Encode exact scope text without invisible characters or Unicode lookalikes.
+static LATIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Latin}").expect("Latin script"));
+static NONPRINTING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\p{Cc}\p{Cf}\p{Cn}\p{Default_Ignorable_Code_Point}\p{Z}\u{2420}\u{2800}]")
+        .expect("scope escape character class")
+});
+
+/// Preserve readable scope text while marking characters whose appearance could hide a change.
 pub(super) fn escape_visible(text: &str) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            ' ' => out.push_str("\\x20"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '!'..='~' => out.push(ch),
-            _ => {
-                let _ = write!(out, "\\u{{{:04X}}}", ch as u32);
+    // A value may mix scripts across punctuation, for example in a filename and its extension.
+    let contains_latin = !text.is_ascii() && LATIN.is_match(text);
+    let mut before = None;
+    let mut following = text.chars().skip(1);
+    let non_space = |ch: char| !ch.is_whitespace();
+
+    for cluster in text.graphemes(true) {
+        // Keep canonically equivalent spellings distinct without normalizing any resource.
+        let non_canonical = !is_nfc(cluster);
+        let mut has_visible_base = false;
+        for ch in cluster.chars() {
+            let after = following.next();
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                ' ' if !(before.is_some_and(non_space) && after.is_some_and(non_space)) => out.push('␠'),
+                ' '..='~' => {
+                    has_visible_base = non_space(ch);
+                    out.push(ch);
+                }
+                _ => {
+                    let mut utf8 = [0; 4];
+                    let scalar: &str = ch.encode_utf8(&mut utf8);
+                    let mark = is_combining_mark(ch);
+                    if non_canonical
+                        || (mark && !has_visible_base)
+                        || NONPRINTING.is_match(scalar)
+                        || (contains_latin && looks_like_ascii(scalar))
+                    {
+                        let _ = write!(out, "\\u{{{:04X}}}", ch as u32);
+                    } else {
+                        has_visible_base |= !mark;
+                        out.push(ch);
+                    }
+                }
             }
+            before = Some(ch);
         }
     }
     out
+}
+
+fn looks_like_ascii(scalar: &str) -> bool {
+    // Ordinary Latin letters are expected in the same scope as ASCII. Check compatibility
+    // forms too, such as fullwidth Latin, along with letters from other scripts.
+    if LATIN.is_match(scalar) && is_nfkc(scalar) {
+        return false;
+    }
+    let mut ascii = skeleton(scalar);
+    ascii.next().is_some_and(|ch| ch.is_ascii_graphic()) && ascii.all(|ch| ch.is_ascii_graphic())
 }
 
 /// Delimit every resource and pattern, including empty values.
@@ -168,6 +217,14 @@ pub(super) struct WellLine {
     pub item_start: bool,
 }
 
+impl WellLine {
+    pub(super) fn ink_text(&self) -> &str {
+        // A plain interword space may end up at a soft wrap. Keep it in the text but
+        // don't let its advance trigger ellipsis for the glyphs that are visible.
+        self.text.trim_end_matches(' ')
+    }
+}
+
 /// Use the painter's cluster-aware wrapping, then check the width of the lines as drawn.
 pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool) {
     let mut lines = Vec::new();
@@ -180,8 +237,9 @@ pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) 
             complete &= line.range.start == next;
             next = line.range.end;
             let text = &escaped[line.range];
-            complete &= p.measure(Face::Mono, MONO_SIZE, text) <= width;
-            lines.push(WellLine { text: text.to_owned(), item_start });
+            let line = WellLine { text: text.to_owned(), item_start };
+            complete &= p.measure(Face::Mono, MONO_SIZE, line.ink_text()) <= width;
+            lines.push(line);
         }
         complete &= next == escaped.len();
     }
