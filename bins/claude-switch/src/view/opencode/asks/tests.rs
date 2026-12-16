@@ -1316,6 +1316,142 @@ fn visible_permission_row_cannot_approve_an_offscreen_resource() {
     assert!(asks.focus_stops().contains(&FocusTarget::Reject));
 }
 
+fn six_files() -> Ask {
+    let Ask::Permission(mut request) = sample_permission("files", vec!["src/**"]) else { unreachable!() };
+    request.resources = (1..=6).map(|i| format!("src/module_{i}.rs")).collect();
+    request.message = None;
+    Ask::Permission(request)
+}
+
+#[test]
+fn fractional_permission_scroll_keeps_review_at_odd_offsets() {
+    let start = Instant::now();
+    let mut gfx = Gfx::new();
+    for scale in [1.0, 1.5, 2.0] {
+        let mut asks = Asks::default();
+        asks.set(&[six_files()]);
+        let mut bmp = Bitmap::new((800.0 * scale) as u32, (400.0 * scale) as u32);
+        let mut area = Rect::new(17.0, 103.0, 731.0, 203.0);
+        let mut paint = |asks: &mut Asks, area| {
+            let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+            asks.test_clock = Some(start);
+            asks.draw(&mut p, area, &DARK, true);
+        };
+        paint(&mut asks, area);
+        assert!(!asks.visible_hit(Hit::AllowOnce));
+        for i in 0..24 {
+            let before = asks.card_scroll;
+            let through = asks.permission_review.resources.0.clone();
+            let delta = [4.8, 0.37, 13.1][i % 3];
+            asks.wheel(area.cx(), area.cy(), -delta);
+            assert!((asks.card_scroll - before - delta).abs() < 0.001);
+            if i == 8 {
+                area.y += 17.0;
+            }
+            paint(&mut asks, area);
+            assert!(
+                through.iter().all(|span| asks
+                    .permission_review
+                    .resources
+                    .0
+                    .iter()
+                    .any(|seen| seen.start <= span.start && seen.end >= span.end)),
+                "{scale}x step {i}"
+            );
+        }
+        assert!(asks.visible_hit(Hit::AllowOnce));
+        let action = hit_rect(&asks, Hit::AllowOnce);
+        assert!(matches!(
+            click(&mut asks, action, start + ARM_DELAY),
+            Some(AskEvent::Command(Command::Permission { decision: Decision::Once, .. }))
+        ));
+    }
+}
+
+#[test]
+fn escape_rejects_an_armed_permission_with_both_reject_targets_offscreen() {
+    let mut asks = Asks::default();
+    asks.set(&[six_files()]);
+    let area = Rect::new(12.0, 32.0, 723.0, 265.0);
+    let start = Instant::now();
+    paint_asks(&mut asks, area, start);
+    asks.wheel(area.cx(), area.cy(), -48.0);
+    paint_asks(&mut asks, area, start);
+    assert!(asks.visible_hit(Hit::AllowOnce));
+    assert!(!asks.visible_hit(Hit::Close) && !asks.visible_hit(Hit::Reject));
+    assert!(asks.enter_focus(true));
+    let escape = key(KeyName::Escape);
+    assert!(!matches!(asks.key(&escape, start), Some(AskEvent::Command(_))));
+    let ready = start + ARM_DELAY;
+    assert_eq!(
+        asks.key(&escape, ready),
+        Some(AskEvent::Command(Command::Permission {
+            key: ask_key("files"),
+            decision: Decision::Reject,
+            message: None,
+        }))
+    );
+    assert!(asks.key(&escape, ready).is_none());
+    let Ask::Permission(mut changed) = six_files() else { unreachable!() };
+    changed.key.revision += 1;
+    asks.set(&[Ask::Permission(changed)]);
+    assert!(!matches!(asks.key(&escape, ready), Some(AskEvent::Command(_))));
+}
+
+#[test]
+fn permission_paging_reaches_always_allow_in_both_directions() {
+    let mut asks = Asks::default();
+    asks.set(&[six_files()]);
+    let area = Rect::new(13.0, 37.0, 720.0, 182.0);
+    let now = Instant::now();
+    paint_asks(&mut asks, area, now);
+    assert!(asks.enter_focus(true));
+    let ready = now + ARM_DELAY;
+    for direction in [KeyName::PageDown, KeyName::PageUp] {
+        let mut seen = false;
+        for _ in 0..12 {
+            let prev = asks.card_scroll;
+            asks.key(&key(direction.clone()), ready);
+            paint_asks(&mut asks, area, ready);
+            seen |= asks.focus_stops().contains(&FocusTarget::AlwaysAllow);
+            if prev == asks.card_scroll {
+                break;
+            }
+        }
+        assert!(seen, "{direction:?}");
+    }
+}
+
+#[test]
+fn permission_review_requires_contiguous_uncovered_paints_of_this_scope() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    let Ask::Permission(mut request) = sample_permission("review", vec!["src/*"]) else { unreachable!() };
+    request.resources = (0..24).map(|i| format!("src/file{i}.rs")).collect();
+    asks.set(&[Ask::Permission(request.clone())]);
+    let area = Rect::new(0.0, 0.0, 640.0, 200.0);
+    paint_asks(&mut asks, area, now);
+    let scope_end = asks.painted.well_rect.unwrap().bottom();
+    let at_action = scope_end - 40.0;
+    asks.card_scroll = at_action;
+    paint_asks(&mut asks, area, now);
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+    for uncovered in [false, true] {
+        asks.card_scroll = 0.0;
+        while asks.card_scroll < at_action {
+            paint_asks_with_visibility(&mut asks, area, now, uncovered);
+            asks.card_scroll = (asks.card_scroll + 80.0).min(at_action);
+        }
+        paint_asks(&mut asks, area, now);
+        assert_eq!(asks.visible_hit(Hit::AllowOnce), uncovered);
+    }
+    request.resources[0] = "src/other.rs".into();
+    asks.set(&[Ask::Permission(request)]);
+    asks.card_scroll = at_action;
+    paint_asks(&mut asks, area, now);
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+}
+
 #[test]
 fn a_tall_form_field_starts_at_its_heading_and_requires_contiguous_review() {
     let now = Instant::now();

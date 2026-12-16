@@ -15,7 +15,7 @@
 //! impl Default for Asks
 //! impl Asks {
 //!     pub fn set(&mut self, asks: &[Ask]);
-//!     pub fn height(&self, width: f32, p: &mut Painter) -> f32;
+//!     pub fn heights(&self, width: f32, p: &mut Painter) -> (f32, f32);
 //!     pub fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette, uncovered: bool);
 //!     pub fn key(&mut self, k: &KeyPress, now: Instant) -> Option<AskEvent>;
 //!     pub fn text(&mut self, text: &str, now: Instant) -> Option<AskEvent>;
@@ -41,6 +41,7 @@ mod shots;
 mod tests;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -371,6 +372,8 @@ pub(super) struct PaintedLayout {
     pub(super) card_scroll: f32,
     pub(super) well_scroll: f32,
     pub(super) permission_scope_complete: bool,
+    pub(super) approval_at_top: bool,
+    approval_pages: Vec<f32>,
     pub(super) well_over: f32,
     pub(super) hits: Vec<(Rect, Hit)>,
     pub(super) focus_spans: Vec<(FocusTarget, f32, f32)>,
@@ -492,6 +495,40 @@ impl AnswerHistory {
     }
 }
 
+/// Disjoint content ranges seen in full lines. Keep gaps until actually
+/// painted, even when scrolling backwards or rewrapping a long command.
+#[derive(Default)]
+struct SeenRanges(Vec<Range<usize>>);
+
+impl SeenRanges {
+    fn record(&mut self, mut span: Range<usize>) {
+        if span.is_empty() {
+            return;
+        }
+        let start = self.0.partition_point(|r| r.end < span.start);
+        let end = self.0.partition_point(|r| r.start <= span.end);
+        if start < end {
+            span.start = span.start.min(self.0[start].start);
+            span.end = span.end.max(self.0[end - 1].end);
+        }
+        self.0.splice(start..end, [span]);
+    }
+
+    fn covers(&self, len: usize) -> bool {
+        len == 0 || self.0.first().is_some_and(|r| r.start == 0 && r.end >= len)
+    }
+}
+
+/// Owned by the front permission. set() clears it on any key, revision
+/// or content change. No viewport or scroll coordinates are retained.
+#[derive(Default)]
+struct PermissionReview {
+    heading: bool,
+    subagent: bool,
+    message: SeenRanges,
+    resources: SeenRanges,
+}
+
 #[derive(Default)]
 pub struct Asks {
     history: AnswerHistory,
@@ -516,6 +553,7 @@ pub struct Asks {
     review_geometry: Option<(f32, f32)>,
     reviewed_through: Vec<f32>,
     reviewed_intro: f32,
+    permission_review: PermissionReview,
     #[cfg(test)]
     test_clock: Option<Instant>,
 }
@@ -667,6 +705,7 @@ impl Asks {
         let prev_front_dkey = self.asks.first().map(draft_key);
         let next_front_dkey = asks.first().map(draft_key);
 
+        let changed_scope = matches!(asks.first(), Some(Ask::Permission(_))) && asks.first() != self.asks.first();
         self.asks = asks.to_vec();
         for ask in &self.asks {
             match ask {
@@ -689,7 +728,8 @@ impl Asks {
             self.slow_at = None;
         }
 
-        if prev_front_key != next_front_key {
+        if prev_front_key != next_front_key || changed_scope {
+            self.permission_review = PermissionReview::default();
             self.reviewed_through.clear();
             self.reviewed_intro = 0.0;
             self.card_gen = self.card_gen.wrapping_add(1);
@@ -698,7 +738,7 @@ impl Asks {
             self.pressed = None;
             self.painted.key = None;
             self.armed_at = None;
-            if prev_front_dkey != next_front_dkey {
+            if prev_front_dkey != next_front_dkey || changed_scope {
                 self.hover = None;
                 self.focus = None;
                 self.notice = None;
@@ -771,14 +811,20 @@ impl Asks {
     }
 
     /// The card's wanted height, including a read-only recovery notice.
+    #[cfg(test)]
     pub fn height(&self, width: f32, p: &mut Painter) -> f32 {
+        self.heights(width, p).0
+    }
+
+    pub fn heights(&self, width: f32, p: &mut Painter) -> (f32, f32) {
         let Some(front) = self.asks.first() else {
-            return if self.retained_notice().is_some() { 56.0 } else { 0.0 };
+            return if self.retained_notice().is_some() { (56.0, 56.0) } else { (0.0, 0.0) };
         };
         let status = self.status_line();
         let draft = self.drafts.get(&draft_key(front));
-        let (_, capped) = layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
-        capped
+        let (_, capped, minimum) =
+            layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
+        (capped, minimum)
     }
 
     /// Paints the oldest pending ask inside `area`, plus any open text-field edit menu on top.
@@ -1027,15 +1073,20 @@ impl Asks {
             return None;
         }
         // Wheel sign follows winit / Event::Wheel: negative dy scrolls down (increases offset).
-        let delta = if dy.abs() < 1.0 { if dy < 0.0 { layout::WHEEL_STEP } else { -layout::WHEEL_STEP } } else { -dy };
+        let delta = if dy.abs() < 1.0 && !matches!(self.asks.first(), Some(Ask::Permission(_))) {
+            if dy < 0.0 { layout::WHEEL_STEP } else { -layout::WHEEL_STEP }
+        } else {
+            -dy
+        };
 
         // Scroll the resource well first when the pointer is over it and it can move in that direction.
         if let Some(well) = self.painted.well_rect
             && well.contains(x, y)
             && self.painted.well_over > 0.5
         {
-            let next = (self.well_scroll + delta).clamp(0.0, self.painted.well_over);
-            if (next - self.well_scroll).abs() > 0.25 {
+            let limit = (well.h - layout::WELL_BAR_H - 2.0 * layout::WELL_PAD_Y - layout::WELL_LINE).max(1.0);
+            let next = (self.well_scroll + delta.clamp(-limit, limit)).clamp(0.0, self.painted.well_over);
+            if next != self.well_scroll {
                 self.well_scroll = next;
                 self.pressed = None;
                 return Some(AskEvent::Redraw);
@@ -1045,7 +1096,7 @@ impl Asks {
         if self.painted.card_over > 0.5 {
             let delta = self.body_scroll_step(delta);
             let next = (self.card_scroll + delta).clamp(0.0, self.painted.card_over);
-            if (next - self.card_scroll).abs() > 0.25 {
+            if next != self.card_scroll {
                 self.card_scroll = next;
                 self.pressed = None;
                 return Some(AskEvent::Redraw);
@@ -1130,13 +1181,13 @@ impl Asks {
                 if k.repeat {
                     return Some(AskEvent::Redraw);
                 }
-                let hit = if self.visible_hit(Hit::Close) {
-                    Hit::Close
-                } else if matches!(self.asks.first(), Some(Ask::Permission(_))) {
-                    Hit::Reject
-                } else {
-                    Hit::Dismiss
-                };
+                // Escape belongs to the armed request, even when both mouse
+                // targets have scrolled away. The generation, key and pending
+                // checks above apply to this shortcut as well.
+                if matches!(self.asks.first(), Some(Ask::Permission(_))) {
+                    return self.send_permission(painted_key, Decision::Reject, None, now);
+                }
+                let hit = if self.visible_hit(Hit::Close) { Hit::Close } else { Hit::Dismiss };
                 self.activate_hit(painted_key, hit, now)
             }
             KeyName::Tab if !k.mods.ctrl && !k.mods.alt => {
@@ -1157,10 +1208,10 @@ impl Asks {
             }
             KeyName::PageDown | KeyName::PageUp if k.mods.none() => {
                 let sign = if *name == KeyName::PageDown { 1.0 } else { -1.0 };
-                let step = sign * (layout::WELL_COLLAPSED_H * 0.8);
+                let step = sign * (layout::WELL_COLLAPSED_H - 2.0 * layout::WELL_PAD_Y - layout::WELL_LINE);
                 if self.painted.well_over > 0.5 {
                     let next = (self.well_scroll + step).clamp(0.0, self.painted.well_over);
-                    if (next - self.well_scroll).abs() > 0.25 {
+                    if next != self.well_scroll {
                         self.well_scroll = next;
                         self.pressed = None;
                         return Some(AskEvent::Redraw);
@@ -1168,8 +1219,17 @@ impl Asks {
                 }
                 if self.painted.card_over > 0.5 {
                     let step = self.body_scroll_step(step);
-                    let next = (self.card_scroll + step).clamp(0.0, self.painted.card_over);
-                    if (next - self.card_scroll).abs() > 0.25 {
+                    let mut next = (self.card_scroll + step).clamp(0.0, self.painted.card_over);
+                    // Stop on the first approval crossed in either direction.
+                    // Always allow can be much taller than the other choices.
+                    for &page in &self.painted.approval_pages {
+                        if step > 0.0 && page > self.card_scroll {
+                            next = next.min(page);
+                        } else if step < 0.0 && page < self.card_scroll {
+                            next = next.max(page);
+                        }
+                    }
+                    if next != self.card_scroll {
                         self.card_scroll = next;
                         self.pressed = None;
                         return Some(AskEvent::Redraw);
@@ -1660,7 +1720,19 @@ impl Asks {
     }
 
     fn body_scroll_step(&self, delta: f32) -> f32 {
-        let height = self.painted.body_rect.h;
+        let mut height = self.painted.body_rect.h;
+        if matches!(self.asks.first(), Some(Ask::Permission(_))) {
+            // A small clip at the bottom can be resolved by just scrolling
+            // away the top padding. Do not skip the only simultaneous view.
+            if self.painted.approval_at_top
+                && ((self.card_scroll < layout::TOP_PAD && self.card_scroll + delta > layout::TOP_PAD)
+                    || (self.card_scroll > layout::TOP_PAD && self.card_scroll + delta < layout::TOP_PAD))
+            {
+                return layout::TOP_PAD - self.card_scroll;
+            }
+            // Keep enough overlap to land on a whole approval row, even on Page Down.
+            height = (height - layout::CHOICE_MIN_H).max(1.0);
+        }
         delta.clamp(-height, height)
     }
 
@@ -1714,7 +1786,10 @@ impl Asks {
             } else if entering_field {
                 self.card_scroll = heading.clamp(0.0, self.painted.card_over);
                 return;
-            } else if !self.field_reviewed(field) {
+            } else if !self.field_reviewed(field)
+                && !(matches!(target, FocusTarget::FieldOption(..)) && top <= self.card_scroll + view_h + 0.25)
+            {
+                // Follow adjacent options, never jump across unseen instructions.
                 return;
             }
         }

@@ -262,6 +262,9 @@ pub(super) fn save_scope_text(save: &[String], width: f32, scale: f32) -> (Strin
 /// One wrapped line inside the monospace resource/command well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WellLine {
+    /// Position in the concatenated quoted literals. A wrap-edge space marker
+    /// replaces one character, so character offsets survive rewrapping.
+    pub content: Range<usize>,
     pub text: String,
     /// True when this line begins a new resource after the first, for a subtle row separator.
     pub item_start: bool,
@@ -272,6 +275,7 @@ pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) 
     let mut lines = Vec::new();
     let mut complete = width > 0.0;
     let marker_w = p.measure(Face::Mono, MONO_SIZE, "␠");
+    let mut offset = 0;
     for (index, resource) in resources.iter().enumerate() {
         let escaped = scope_literal(resource);
         let (wrapped, fitted) = scope_lines(&escaped, width, marker_w, |wrap_w| {
@@ -283,7 +287,9 @@ pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) 
         complete &= fitted;
         for (i, text) in wrapped.into_iter().enumerate() {
             complete &= p.measure(Face::Mono, MONO_SIZE, &text) <= width;
-            lines.push(WellLine { text, item_start: index != 0 && i == 0 });
+            let end = offset + text.chars().count();
+            lines.push(WellLine { content: offset..end, text, item_start: index != 0 && i == 0 });
+            offset = end;
         }
     }
     (lines, complete)
@@ -427,7 +433,7 @@ pub(super) fn action_buttons_height(primary: &str, secondary: &str, inner_w: f32
     if pw + sw + BUTTON_GAP <= inner_w { BUTTON_H } else { BUTTON_H * 2.0 + BUTTON_GAP }
 }
 
-/// Computes the natural (uncapped) height and the capped height for `ask`.
+/// Returns natural height, capped height and room for a usable decision.
 pub(super) fn measure_card_height(
     ask: &Ask,
     draft: Option<&FormDraft>,
@@ -435,7 +441,8 @@ pub(super) fn measure_card_height(
     status: Option<&(String, bool)>,
     width: f32,
     p: &mut Painter,
-) -> (f32, f32) {
+) -> (f32, f32, f32) {
+    let minimum;
     let inner_w = (width - 2.0 * INSET).max(40.0);
     let scale = p.scale;
     let mut h = TOP_PAD + HEAD_H + HEAD_GAP;
@@ -460,21 +467,25 @@ pub(super) fn measure_card_height(
             }
             h += text_height("Do you want to allow this?", scale, inner_w, CHOICE_SIZE, true) + 8.0;
             let choices = permission_choice_rows(perm, inner_w, scale);
+            // Approval requires the entire scope and the first action on screen together.
+            let approval_bottom = h + choices.rows[0].2.row_h;
             h += choices.rows.iter().map(|(_, _, m)| m.row_h).sum::<f32>() + 10.0;
             h += FIELD_H + 10.0;
+            let footer_start = h;
             if let Some((text, _)) = status {
                 h += text_height(text, scale, inner_w, NOTE_SIZE, false).max(STATUS_H) + 4.0;
             }
             h += FOOT_H + BOTTOM_PAD;
+            minimum = approval_bottom + 6.0 + (h - footer_start);
         }
         Ask::Form(form) => {
-            h += measure_form_body_height(form, draft, inner_w, scale);
-            h += measure_form_footer_height(form, status, inner_w, p);
-            h += BOTTOM_PAD;
+            let footer = measure_form_footer_height(form, status, inner_w, p) + BOTTOM_PAD;
+            minimum = h + 10.0 + CHOICE_MIN_H * 2.0 + footer;
+            h += measure_form_body_height(form, draft, inner_w, scale) + footer;
         }
     }
     let natural = h.ceil();
-    (natural, natural.min(MAX_CARD_H))
+    (natural, natural.min(MAX_CARD_H), minimum.ceil().min(natural))
 }
 
 pub(super) fn form_intro(form: &FormAsk) -> impl Iterator<Item = (&str, f32, bool)> {

@@ -29,6 +29,8 @@ use crate::view::look;
 use super::slash::{SlashDispatch, SlashMenu, SlashOutcome};
 
 pub(super) const LINE: f32 = 21.0;
+const EDITOR_PAD: f32 = 8.0;
+pub(super) const MIN_HEIGHT: f32 = 30.0 + EDITOR_PAD + LINE;
 pub(super) const TEXT_SIZE: f32 = 15.0;
 pub(super) const MIN_LINES: usize = 3;
 pub(super) const MAX_SHARE: f32 = 0.4;
@@ -150,9 +152,17 @@ pub(super) struct BoxLayout {
     pub total_h: f32,
 }
 
+impl BoxLayout {
+    pub(super) fn has_line(self) -> bool {
+        self.editor.h >= EDITOR_PAD + LINE && self.editor.w >= 24.0
+    }
+}
+
 pub(super) struct Composer {
     editor: TextArea,
     area: Option<Area>,
+    hidden: bool,
+    deferred_draft: Option<String>,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
     hover: Option<ToolbarHit>,
@@ -195,6 +205,8 @@ impl Composer {
         Self {
             editor,
             area: None,
+            hidden: false,
+            deferred_draft: None,
             layout: BoxLayout {
                 box_frame: Rect::default(),
                 editor: Rect::default(),
@@ -221,7 +233,7 @@ impl Composer {
     }
 
     pub fn text(&self) -> &str {
-        self.editor.text()
+        self.deferred_draft.as_deref().unwrap_or_else(|| self.editor.text())
     }
 
     pub fn limit_notice(&self) -> Option<&str> {
@@ -233,6 +245,7 @@ impl Composer {
     }
 
     pub fn clear_draft(&mut self) {
+        self.deferred_draft = None;
         self.limit_notice = None;
         self.slash.close();
         self.editor.set_text("");
@@ -260,6 +273,9 @@ impl Composer {
 
     /// Inserts taken-back text without losing any draft already in the box.
     pub fn complete_cut(&mut self, copied: &str) -> bool {
+        if self.hidden {
+            return false;
+        }
         if copied.is_empty() || self.editor.selected_text() != copied {
             return false;
         }
@@ -271,6 +287,16 @@ impl Composer {
     pub fn put_back(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
+        }
+        // A Take back already in flight may finish while the pane is collapsed.
+        // Preserve it for draft persistence without changing the invisible editor.
+        if self.hidden {
+            let draft = self.deferred_draft.get_or_insert_with(|| self.editor.text().to_owned());
+            if !draft.is_empty() {
+                draft.push_str("\n\n");
+            }
+            draft.push_str(text);
+            return true;
         }
         let existing = self.editor.text();
         if existing.is_empty() {
@@ -415,6 +441,10 @@ impl Composer {
         let notice_h = bar.as_ref().map_or(0.0, |b| b.height(p, (inner_w - 4.0).max(0.0)).ceil() + 4.0);
         self.notice_bar = bar;
 
+        // When a decision needs the space, keep a single-line draft instead
+        // of placing a clipped toolbar over the card.
+        let toolbar_h = if available_h < MIN_HEIGHT + toolbar_h + notice_h { 0.0 } else { toolbar_h };
+        let notice_h = notice_h.min((available_h - MIN_HEIGHT).max(0.0));
         let chrome = 30.0 + toolbar_h + notice_h;
         let max_box_h = (available_h * MAX_SHARE + 16.0).max(chrome + COMPACT_EDITOR);
         let max_editor_h = (max_box_h - chrome).max(COMPACT_EDITOR);
@@ -481,6 +511,20 @@ impl Composer {
         layout.toolbar.y += top_y;
         self.layout = layout;
         self.hits.clear();
+        self.hidden = !layout.has_line();
+        if self.hidden {
+            self.cancel();
+            self.editor.close_menu();
+            self.picker = None;
+            self.slash.close();
+            self.area = None;
+            self.caret = None;
+            self.clear_all_preedits();
+            return;
+        }
+        if let Some(draft) = self.deferred_draft.take() {
+            self.editor.set_text(&draft);
+        }
 
         let box_clip = p.clip(Rect::new(
             layout.box_frame.x - 4.0,
@@ -493,9 +537,9 @@ impl Composer {
         // Editor area with Claude's Chat padding (10 px horizontal, 8 px top so first line aligns).
         let text_rect = Rect::new(
             layout.editor.x + 10.0,
-            layout.editor.y + 8.0,
+            layout.editor.y + EDITOR_PAD,
             (layout.editor.w - 10.0).max(0.0),
-            (layout.editor.h - 8.0).max(0.0),
+            (layout.editor.h - EDITOR_PAD).max(0.0),
         );
         self.editor.set_placeholder(placeholder_for(status));
         let area = Area::new(text_rect, Face::Ui, TEXT_SIZE, p.scale);
@@ -523,7 +567,9 @@ impl Composer {
             );
         }
 
-        self.draw_toolbar(p, pal, status);
+        if layout.toolbar.h > 0.0 {
+            self.draw_toolbar(p, pal, status);
+        }
         p.restore(box_clip);
     }
 
@@ -938,6 +984,9 @@ impl Composer {
         now: Instant,
         status: &Status,
     ) -> ComposerAction {
+        if self.hidden {
+            return ComposerAction::Taken;
+        }
         let (x, y) = at;
         if self.picker.is_some() {
             return self.picker_press(x, y, button, mods, now);
@@ -1178,6 +1227,9 @@ impl Composer {
         status: &Status,
         outgoing_count: usize,
     ) -> ComposerAction {
+        if self.hidden {
+            return ComposerAction::Taken;
+        }
         if self.picker.is_some() {
             return self.picker_key(name, mods, text, repeat);
         }
@@ -1248,6 +1300,9 @@ impl Composer {
     }
 
     pub fn menu_key(&mut self) -> ComposerAction {
+        if self.hidden {
+            return ComposerAction::Taken;
+        }
         let shift = Mods { shift: true, ..Mods::default() };
         if self.picker.is_some() {
             return self.picker_key(Some(&KeyName::F(10)), shift, None, false);
@@ -1317,6 +1372,9 @@ impl Composer {
     }
 
     pub fn text_input(&mut self, text: &str) -> ComposerAction {
+        if self.hidden {
+            return ComposerAction::Taken;
+        }
         if let Some(picker) = &mut self.picker {
             if let Some(root) = picker.cascade.menu_mut(0)
                 && root.has_filter()
@@ -1342,6 +1400,9 @@ impl Composer {
 
     #[cfg(test)]
     pub fn preedit_input(&mut self, preedit: Option<Preedit>) -> ComposerAction {
+        if self.hidden {
+            return ComposerAction::Taken;
+        }
         if let Some(picker) = &mut self.picker {
             if let Some(root) = picker.cascade.menu_mut(0)
                 && root.has_filter()
@@ -1396,6 +1457,9 @@ impl Composer {
 
     /// Pastes text into the box; used both for clipboard paste and in tests.
     pub fn paste_text(&mut self, plain: String, html: Option<String>, as_plain: bool) -> bool {
+        if self.hidden {
+            return false;
+        }
         if plain.is_empty() {
             return false;
         }
@@ -1494,6 +1558,9 @@ impl Composer {
     }
 
     pub(super) fn try_send(&mut self, status: &Status, outgoing_count: usize) -> ComposerAction {
+        if self.hidden {
+            return ComposerAction::Taken;
+        }
         let text = self.editor.text().to_owned();
         if text.trim().is_empty() {
             return ComposerAction::Taken;

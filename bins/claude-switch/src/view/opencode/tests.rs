@@ -1632,13 +1632,8 @@ fn host_text_commit_updates_the_saved_composer_draft() {
     assert_eq!(crate::opencode_chat_tab::ChatPane::draft(&pane).as_deref(), Some("café"));
 }
 
-#[test]
-fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
-    use super::asks::{FocusTarget, Hit};
+fn tall_form_status() -> Status {
     use crate::opencode_chat::types::{AskKey, Choice, Field, FieldKind};
-    use mdshared_ui::host::KeyPress;
-
-    let port = FakePort::new();
     let mut status = ready_status();
     let mut fields = vec![Field {
         key: "optional".into(),
@@ -1666,6 +1661,490 @@ fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
         description: String::new(),
         fields: Some(fields),
     }));
+    status
+}
+
+#[test]
+fn outgoing_room_rejects_a_partly_clipped_button() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(400, 100);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let clip = Rect::new(0.0, 0.0, 400.0, super::OUTGOING_BTN_H - 0.5);
+    let button = (OutgoingHit::TakeBack("hidden".into()), "Take back", 80.0);
+    pane.draw_outgoing_buttons(&mut p, &dark_pal(), clip, 0.0, &[button], (360.0, 10.0));
+    assert!(pane.hit_outgoing(360.0, 10.0).is_none());
+}
+
+fn small_queue(status: Status, count: usize) -> (OpenCodePane, FakePort) {
+    let port = FakePort::new();
+    let mut status = status;
+    status.run = RunState::Running;
+    status.outgoing = (1..=count)
+        .map(|i| Outgoing {
+            id: i.to_string(),
+            text: format!("Review follow-up {i}\nAdditional context"),
+            state: SendState::Queued,
+        })
+        .collect();
+    port.push_status(status);
+    (OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new()), port)
+}
+
+fn queue_key(pane: &mut OpenCodePane, key: KeyName, now: Instant) {
+    pane.key(Some(&key), Mods::default(), None, false, now);
+}
+
+fn queue_frame(pane: &mut OpenCodePane, scale: f32, now: Instant, shot: &str) {
+    let bmp = draw_frame(pane, &dark_pal(), 760.0, 362.0, scale, now);
+    if !shot.is_empty()
+        && let Some(dir) = std::env::var_os("SWITCH_OUTGOING_SHOTS")
+    {
+        bmp.write_png(&PathBuf::from(dir).join(format!("{shot}-{}pct.png", scale * 100.0))).unwrap();
+    }
+}
+
+fn scope_status(kind: &str) -> Status {
+    let mut status = ready_status();
+    let resources = match kind {
+        "wrapped" => vec![format!("cargo test {}", "--package workspace-crate ".repeat(40))],
+        _ => (1..=if kind == "six" { 6 } else { 3 }).map(|i| format!("src/module_{i}.rs")).collect(),
+    };
+    status.asks = vec![Ask::Permission(PermissionAsk {
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "scope".into(), revision: 1 },
+        subagent: None,
+        action: if kind == "wrapped" { "shell" } else { "edit" }.into(),
+        resources,
+        save: vec!["src/**".into()],
+        message: None,
+        incomplete: false,
+    })];
+    status
+}
+
+#[test]
+fn outgoing_room_permission_review_survives_layout_changes_without_crediting_hidden_files() {
+    use super::asks::Hit;
+    let mut gfx = Gfx::new();
+    let pal = dark_pal();
+    let shots = std::env::var_os("SWITCH_OUTGOING_SHOTS").map(PathBuf::from);
+    for scale in [1.0, 1.5, 2.0] {
+        for mode in ["take-back", "grow", "shrink"] {
+            let mut status = scope_status("six");
+            let Ask::Permission(request) = &mut status.asks[0] else { unreachable!() };
+            request.resources = (1..=24).map(|i| format!("src/module_{i}.rs")).collect();
+            let (mut pane, port) = small_queue(status, 1);
+            let mut frame = |pane: &mut OpenCodePane, h: f32, stage: &str| {
+                let mut bmp = Bitmap::new((760.0 * scale) as u32, (h * scale) as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                pane.draw(&mut p, &pal, Rect::new(0.0, 0.0, 760.0, h), Instant::now(), false, true);
+                if !stage.is_empty()
+                    && let Some(dir) = &shots
+                {
+                    bmp.write_png(&dir.join(format!("review-{mode}-{stage}-{}pct.png", scale * 100.0))).unwrap();
+                }
+            };
+            let no_approval = |pane: &OpenCodePane| {
+                assert!(
+                    !pane.asks.painted.hits.iter().any(|(_, h)| matches!(h, Hit::AllowOnce | Hit::AlwaysAllow)),
+                    "{mode} {scale}"
+                );
+            };
+            let shrink = mode == "shrink";
+            frame(&mut pane, if shrink { 480.0 } else { 440.0 }, "before");
+            assert_eq!(pane.asks.painted.well_over > 0.0, shrink);
+            no_approval(&pane);
+            if mode == "take-back" {
+                let r = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).unwrap();
+                click(&mut pane, r, Instant::now() + Duration::from_secs(1));
+                assert!(matches!(&port.take_commands()[..], [Command::TakeBack { .. }]));
+                port.push(Update::PutBack { id: "1".into(), text: "Review follow-up".into() });
+                pane.drain();
+            }
+            let height = if mode == "grow" { 480.0 } else { 440.0 };
+            frame(&mut pane, height, "after");
+            assert_eq!(pane.asks.painted.well_over > 0.0, !shrink);
+            no_approval(&pane);
+            // Expose both action rows without reading the remaining resources.
+            if !shrink {
+                let card = pane.layout.asks;
+                pane.wheel(card.cx(), card.bottom() - 8.0, 0.0, -90.0, Instant::now());
+                frame(&mut pane, height, "blocked");
+                no_approval(&pane);
+                pane.wheel(card.cx(), card.bottom() - 8.0, 0.0, 90.0, Instant::now());
+                frame(&mut pane, height, "");
+            }
+            let mut once = false;
+            for _ in 0..18 {
+                let body = pane.asks.painted.body_rect;
+                let well = pane.asks.painted.well_rect.unwrap();
+                let y = if !shrink && pane.asks.painted.well_scroll < pane.asks.painted.well_over {
+                    well.cy()
+                } else {
+                    body.cy()
+                };
+                pane.wheel(body.cx(), y, 0.0, -48.0, Instant::now());
+                frame(&mut pane, height, "");
+                once |= pane.asks.painted.hits.iter().any(|(_, h)| *h == Hit::AllowOnce);
+                if let Some(&(r, _)) = pane.asks.painted.hits.iter().find(|(_, h)| *h == Hit::AlwaysAllow) {
+                    frame(&mut pane, height, "reviewed");
+                    click(&mut pane, r, Instant::now() + Duration::from_secs(1));
+                    break;
+                }
+            }
+            assert!(once, "{mode} {scale}");
+            assert!(
+                matches!(&port.take_commands()[..], [Command::Permission { decision: Decision::Always, .. }]),
+                "{mode} {scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn outgoing_room_saved_patterns_require_their_own_review() {
+    use super::asks::Hit;
+    for scale in [1.0, 1.5, 2.0] {
+        let mut status = scope_status("six");
+        let Ask::Permission(request) = &mut status.asks[0] else { unreachable!() };
+        request.save = vec!["src/**".into(), "tests/**".into(), "other-project/**".into()];
+        let (mut pane, port) = small_queue(status, 1);
+        let now = Instant::now() + Duration::from_secs(2);
+        let mut once_only = false;
+        for _ in 0..16 {
+            queue_frame(&mut pane, scale, now, "");
+            let action = |hit| pane.asks.painted.hits.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r);
+            if let Some(r) = action(Hit::AlwaysAllow) {
+                assert!(once_only);
+                queue_frame(&mut pane, scale, now, "review-all-patterns");
+                click(&mut pane, r, now + Duration::from_secs(1));
+                break;
+            }
+            if action(Hit::AllowOnce).is_some() && !once_only {
+                once_only = true;
+                queue_frame(&mut pane, scale, now, "review-once-only");
+            }
+            let body = pane.asks.painted.body_rect;
+            pane.wheel(body.cx(), body.cy(), 0.0, -32.0, now);
+        }
+        assert!(
+            matches!(&port.take_commands()[..], [Command::Permission { decision: Decision::Always, .. }]),
+            "{scale}"
+        );
+    }
+}
+
+#[test]
+fn outgoing_room_review_long_permissions_and_edit_draft() {
+    use super::asks::Hit;
+    let mut gfx = Gfx::new();
+    let pal = dark_pal();
+    let shots = std::env::var_os("SWITCH_OUTGOING_SHOTS").map(PathBuf::from);
+    for scale in [1.0, 1.5, 2.0] {
+        for height in [300.0, 362.0] {
+            let area = Rect::new(0.0, 0.0, 760.0, height);
+            let mut bmp = Bitmap::new((area.w * scale) as u32, (height * scale) as u32);
+            for kind in ["three", "six", "wrapped"] {
+                for count in [0, 1, 3] {
+                    let (mut pane, port) = small_queue(scope_status(kind), count);
+                    let now = Instant::now() + Duration::from_secs(5);
+                    let mut frame = |pane: &mut OpenCodePane, stage: &str| {
+                        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                        pane.draw(&mut p, &pal, area, now, false, true);
+                        let editor = pane.composer.layout.editor;
+                        assert!(editor.h >= 8.0 + super::composer::LINE && editor.bottom() <= area.bottom());
+                        assert!(editor.y >= pane.layout.asks.bottom());
+                        if !stage.is_empty()
+                            && let Some(dir) = &shots
+                        {
+                            bmp.write_png(
+                                &dir.join(format!("scope-{kind}-{height}-{count}-{stage}-{}pct.png", scale * 100.0)),
+                            )
+                            .unwrap();
+                        }
+                    };
+                    frame(&mut pane, "");
+                    pane.text("Check the result", now);
+                    assert_eq!(pane.draft(), "Check the result");
+                    frame(&mut pane, "start");
+                    let target = if count == 1 { Hit::AlwaysAllow } else { Hit::AllowOnce };
+                    for step in 0..24 {
+                        if let Some(&(r, _)) = pane.asks.painted.hits.iter().find(|(_, h)| *h == target) {
+                            if step > 0 {
+                                frame(&mut pane, "reviewed");
+                            }
+                            click(&mut pane, r, now);
+                            break;
+                        }
+                        let body = pane.asks.painted.body_rect;
+                        pane.wheel(body.cx(), body.cy(), 0.0, -48.0, now);
+                        frame(&mut pane, "");
+                    }
+                    let expected = if target == Hit::AlwaysAllow { Decision::Always } else { Decision::Once };
+                    assert!(
+                        matches!(&port.take_commands()[..],[Command::Permission{decision,..}] if *decision==expected),
+                        "{kind} height {height} count {count} scale {scale}"
+                    );
+                    if count > 0 {
+                        let take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).unwrap();
+                        click(&mut pane, take, now);
+                        assert!(matches!(&port.take_commands()[..], [Command::TakeBack { .. }]));
+                        port.push(Update::PutBack { id: "1".into(), text: "Returned draft".into() });
+                        pane.drain();
+                        frame(&mut pane, "");
+                        assert!(pane.draft().ends_with("Returned draft"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn outgoing_room_no_hidden_input_or_send_and_reject_survives() {
+    use super::asks::Hit;
+    let (mut pane, port) = small_queue(scope_status("six"), 1);
+    let pal = dark_pal();
+    let now = Instant::now() + Duration::from_secs(2);
+    draw_frame(&mut pane, &pal, 760.0, 300.0, 1.0, now);
+    pane.text("Draft", now);
+    let take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).unwrap();
+    click(&mut pane, take, now);
+    assert!(matches!(&port.take_commands()[..], [Command::TakeBack { .. }]));
+    draw_frame(&mut pane, &pal, 760.0, 45.0, 1.0, now);
+    assert!(pane.asks.painted.hits.iter().any(|(_, h)| *h == Hit::Reject));
+    port.push(Update::PutBack { id: "1".into(), text: "Returned".into() });
+    pane.drain();
+    pane.text("hidden", now);
+    pane.paste("hidden", None, now);
+    queue_key(&mut pane, KeyName::Enter, now);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "Draft\n\nReturned");
+    draw_frame(&mut pane, &pal, 760.0, 145.0, 1.0, now);
+    assert_eq!(pane.draft(), "Draft\n\nReturned");
+    let reject = pane.asks.painted.hits.iter().find(|(_, h)| *h == Hit::Reject).unwrap().0;
+    click(&mut pane, reject, now);
+    assert!(matches!(&port.take_commands()[..], [Command::Permission { decision: Decision::Reject, .. }]));
+}
+
+#[test]
+fn outgoing_room_permission_and_strip_controls() {
+    use super::asks::{FocusTarget, Hit};
+    for scale in [1.0, 1.5, 2.0] {
+        for count in [1, 3] {
+            for keyboard in [false, true] {
+                let mut st = ready_status();
+                st.asks = vec![Ask::Permission(PermissionAsk {
+                    key: crate::opencode_chat::types::AskKey {
+                        session: "ses_01".into(),
+                        id: "edit".into(),
+                        revision: 1,
+                    },
+                    subagent: None,
+                    action: "edit".into(),
+                    resources: vec!["src/main.rs".into()],
+                    save: vec!["src/**".into()],
+                    message: None,
+                    incomplete: false,
+                })];
+                let (mut pane, port) = small_queue(st, count);
+                let start = Instant::now();
+                draw_frame(&mut pane, &dark_pal(), 760.0, 300.0, scale, start);
+                assert!(pane.asks.painted.hits.iter().any(|(_, h)| *h == Hit::AllowOnce));
+                assert!(pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).is_some());
+                queue_frame(&mut pane, scale, start, "");
+                let now = Instant::now() + Duration::from_secs(1);
+                queue_frame(&mut pane, scale, now, &format!("permission-{count}"));
+                let allow = pane
+                    .asks
+                    .painted
+                    .hits
+                    .iter()
+                    .find(|(_, h)| *h == Hit::AllowOnce)
+                    .expect("visible scope and Allow once")
+                    .0;
+                assert!(pane.outgoing_hit_rect(&OutgoingHit::TakeBack("1".into())).is_some());
+                if keyboard {
+                    for _ in 0..6 {
+                        queue_key(&mut pane, KeyName::Tab, now);
+                        if pane.asks.focus == Some(FocusTarget::AllowOnce) {
+                            break;
+                        }
+                    }
+                    assert_eq!(pane.asks.focus, Some(FocusTarget::AllowOnce));
+                    queue_key(&mut pane, KeyName::Enter, now);
+                } else {
+                    click(&mut pane, allow, now);
+                }
+                assert!(matches!(&port.take_commands()[..], [Command::Permission { decision: Decision::Once, .. }]));
+            }
+        }
+        let (mut pane, port) = small_queue(tall_form_status(), 3);
+        let now = Instant::now();
+        queue_frame(&mut pane, scale, now, "");
+        let band = pane.layout.outgoing;
+        for _ in 0..7 {
+            pane.wheel(band.cx(), band.cy(), 0.0, -4.0, now);
+        }
+        assert_eq!(pane.outgoing_first, 0);
+        pane.wheel(band.cx(), band.cy(), 0.0, -4.0, now);
+        assert_eq!(pane.outgoing_first, 1);
+        for (hit, index) in [(OutgoingHit::Next, 2), (OutgoingHit::Previous, 1)] {
+            queue_frame(&mut pane, scale, now, "");
+            let r = pane.outgoing_hit_rect(&hit).unwrap();
+            click(&mut pane, r, now);
+            assert_eq!(pane.outgoing_first, index);
+        }
+        queue_frame(&mut pane, scale, now, "");
+        queue_key(&mut pane, KeyName::Tab, now);
+        queue_key(&mut pane, KeyName::Space, now);
+        assert_eq!(pane.outgoing_first, 0);
+        queue_frame(&mut pane, scale, now, "");
+        queue_key(&mut pane, KeyName::Tab, now);
+        queue_key(&mut pane, KeyName::Enter, now);
+        assert_eq!(pane.outgoing_first, 1);
+        queue_frame(&mut pane, scale, now, "");
+        queue_key(&mut pane, KeyName::Tab, now);
+        queue_key(&mut pane, KeyName::Enter, now);
+        assert_eq!(port.take_commands(), vec![Command::TakeBack { operation: 1, id: "2".into() }]);
+    }
+}
+
+#[test]
+fn outgoing_room_all_six_options_before_and_after_validation() {
+    use super::asks::{FieldDraft, Hit};
+    use crate::opencode_chat::types::FieldKind;
+    for scale in [1.0, 1.5, 2.0] {
+        for validate in [false, true] {
+            let mut status = tall_form_status();
+            let Ask::Form(form) = &mut status.asks[0] else { unreachable!() };
+            let fields = form.fields.as_mut().unwrap();
+            fields.truncate(1);
+            fields[0].required = true;
+            let FieldKind::Many { options, .. } = &mut fields[0].kind else { unreachable!() };
+            options.truncate(6);
+            let (mut keyboard, _) = small_queue(status.clone(), 3);
+            queue_frame(&mut keyboard, scale, Instant::now(), "");
+            let armed = Instant::now() + Duration::from_secs(1);
+            queue_key(&mut keyboard, KeyName::Up, armed);
+            if validate {
+                keyboard.key(Some(&KeyName::Enter), Mods { ctrl: true, ..Mods::default() }, None, false, armed);
+                assert!(keyboard.asks.notice.is_some());
+            } else {
+                queue_key(&mut keyboard, KeyName::Tab, armed);
+            }
+            for i in 0..6 {
+                if i > 0 {
+                    queue_key(&mut keyboard, KeyName::Down, armed);
+                }
+                queue_frame(&mut keyboard, scale, armed, "");
+                queue_key(&mut keyboard, KeyName::Space, armed);
+                let FieldDraft::Many { checked, .. } = &keyboard.asks.drafts.values().next().unwrap().fields[0] else {
+                    unreachable!()
+                };
+                assert!(checked[i], "option {i} keyboard, validation {validate}");
+            }
+            let (mut pane, _) = small_queue(status, 3);
+            queue_frame(&mut pane, scale, Instant::now(), "");
+            let now = Instant::now() + Duration::from_secs(1);
+            queue_frame(&mut pane, scale, now, "");
+            for i in 0..6 {
+                if validate {
+                    let send = pane.asks.painted.hits.iter().find(|(_, h)| *h == Hit::SendAnswer).unwrap().0;
+                    click(&mut pane, send, now);
+                    assert!(pane.asks.notice.is_some());
+                }
+                for step in 0..12 {
+                    queue_frame(
+                        &mut pane,
+                        scale,
+                        now,
+                        if validate && i == 0 && step == 0 { "validation-3" } else { "" },
+                    );
+                    let body = pane.asks.painted.body_rect;
+                    assert!(body.h >= 38.0);
+                    if let Some(&(r, _)) = pane.asks.painted.hits.iter().find(|(_, h)| *h == Hit::FieldOption(0, i)) {
+                        assert!(r.y >= body.y && r.bottom() <= body.bottom());
+                        click(&mut pane, r, now);
+                        let FieldDraft::Many { checked, .. } = &pane.asks.drafts.values().next().unwrap().fields[0]
+                        else {
+                            unreachable!()
+                        };
+                        assert!(checked[i]);
+                        click(&mut pane, r, now);
+                        break;
+                    }
+                    assert!(step < 11, "missing option {i}");
+                    pane.wheel(body.cx(), body.cy(), 0.0, -48.0, now);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn outgoing_room_keeps_each_take_back_reachable() {
+    let now = Instant::now();
+    let pal = dark_pal();
+    let shots = std::env::var_os("SWITCH_OUTGOING_SHOTS").map(PathBuf::from);
+    for scale in [1.0, 1.5, 2.0] {
+        for (card, count) in [(true, 1), (true, 3), (false, 6)] {
+            let port = FakePort::new();
+            let mut status = if card { tall_form_status() } else { ready_status() };
+            status.outgoing = (1..=count)
+                .map(|i| Outgoing {
+                    id: i.to_string(),
+                    text: format!("Review follow-up {i}"),
+                    state: SendState::Queued,
+                })
+                .collect();
+            port.push_status(status);
+            let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+            let mut gfx = Gfx::new();
+            let mut bmp = Bitmap::new((760.0 * scale) as u32, (362.0 * scale) as u32);
+            let frame = Rect::new(0.0, 0.0, 760.0, 362.0);
+            for i in 1..=count {
+                let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                pane.draw(&mut p, &pal, frame, now, false, true);
+                let band = pane.layout.outgoing;
+                assert!(pane.panel.toggle_chip_rect().is_none());
+                if card {
+                    assert_eq!(pane.asks.height(pane.layout.asks.w, &mut p), 480.0);
+                    assert!(pane.asks.painted.card_over > 0.0);
+                    assert!(band.bottom() <= pane.layout.asks.y);
+                    assert_eq!(pane.outgoing_hits.len(), if count == 1 { 1 } else { 3 });
+                    if let Some(dir) = &shots {
+                        bmp.write_png(&dir.join(format!("queue-{count}-row-{i}-{}pct.png", scale * 100.0))).unwrap();
+                    }
+                }
+                for (r, _) in &pane.outgoing_hits {
+                    assert!(r.y >= band.y && r.bottom() <= band.bottom());
+                    assert!(r.x >= band.x && r.right() <= band.right());
+                }
+                let id = i.to_string();
+                let r = pane.outgoing_hit_rect(&OutgoingHit::TakeBack(id.clone())).unwrap();
+                click(&mut pane, r, now);
+                assert_eq!(port.take_commands(), vec![Command::TakeBack { operation: i as _, id }]);
+                if i < count && pane.outgoing_first < pane.outgoing_last_start {
+                    assert!(matches!(pane.wheel(band.cx(), band.cy(), 0.0, -40.0, now), Some(PaneEvent::Redraw)));
+                }
+            }
+            if count > 1 {
+                let band = pane.layout.outgoing;
+                assert!(matches!(pane.wheel(band.cx(), band.cy(), 0.0, 40.0, now), Some(PaneEvent::Redraw)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
+    use super::asks::{FocusTarget, Hit};
+    use mdshared_ui::host::KeyPress;
+
+    let port = FakePort::new();
+    let status = tall_form_status();
     port.push_status(status);
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
