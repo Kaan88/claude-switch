@@ -185,28 +185,28 @@ fn compose_grid(pal: &Palette, items: &[(&str, (Bitmap, f32, f32))]) -> Bitmap {
 }
 
 fn permission_shell_ask() -> Vec<Ask> {
+    use crate::opencode_chat::types::AskKey;
     vec![
         Ask::Permission(PermissionAsk {
-            id: "per_001".into(),
-            session: "ses_child".into(),
+            key: AskKey { session: "ses_child".into(), id: "per_001".into(), revision: 1 },
             subagent: Some("general".into()),
             action: "shell".into(),
             resources: vec!["cargo bench -p tiles --bench eviction".into()],
             save: vec!["cargo bench *".into()],
             message: Some("Run the eviction benchmark".into()),
+            incomplete: false,
         }),
         Ask::Permission(PermissionAsk {
-            id: "per_002".into(),
-            session: "ses_1".into(),
+            key: AskKey { session: "ses_1".into(), id: "per_002".into(), revision: 1 },
             subagent: None,
             action: "edit".into(),
             resources: vec!["src/lib.rs".into()],
             save: vec![],
             message: None,
+            incomplete: false,
         }),
         Ask::Form(FormAsk {
-            id: "frm_003".into(),
-            session: "ses_1".into(),
+            key: AskKey { session: "ses_1".into(), id: "frm_003".into(), revision: 1 },
             subagent: None,
             title: "Follow-up".into(),
             fields: None,
@@ -215,21 +215,22 @@ fn permission_shell_ask() -> Vec<Ask> {
 }
 
 fn permission_200_resources() -> Ask {
+    use crate::opencode_chat::types::AskKey;
     Ask::Permission(PermissionAsk {
-        id: "per_200".into(),
-        session: "ses_1".into(),
+        key: AskKey { session: "ses_1".into(), id: "per_200".into(), revision: 1 },
         subagent: None,
         action: "edit".into(),
         resources: (1..=200).map(|i| format!("crates/core/src/module_{i:03}/handler.rs")).collect(),
         save: vec!["crates/core/src/**/*.rs".into()],
         message: Some("Update module headers across the workspace.".into()),
+        incomplete: false,
     })
 }
 
 fn permission_no_save_long_cmd() -> Ask {
+    use crate::opencode_chat::types::AskKey;
     Ask::Permission(PermissionAsk {
-        id: "per_long".into(),
-        session: "ses_1".into(),
+        key: AskKey { session: "ses_1".into(), id: "per_long".into(), revision: 1 },
         subagent: None,
         action: "shell".into(),
         resources: vec![
@@ -238,13 +239,14 @@ fn permission_no_save_long_cmd() -> Ask {
         ],
         save: vec![],
         message: None,
+        incomplete: false,
     })
 }
 
 fn question_rich_form() -> Ask {
+    use crate::opencode_chat::types::AskKey;
     Ask::Form(FormAsk {
-        id: "frm_rich".into(),
-        session: "ses_1".into(),
+        key: AskKey { session: "ses_1".into(), id: "frm_rich".into(), revision: 1 },
         subagent: None,
         title: "Where should the elevation tiles be cached?".into(),
         fields: Some(vec![
@@ -299,9 +301,9 @@ fn question_rich_form() -> Ask {
 }
 
 fn form_validation_and_text() -> Ask {
+    use crate::opencode_chat::types::AskKey;
     Ask::Form(FormAsk {
-        id: "frm_err".into(),
-        session: "ses_1".into(),
+        key: AskKey { session: "ses_1".into(), id: "frm_err".into(), revision: 1 },
         subagent: None,
         title: "Tag release".into(),
         fields: Some(vec![
@@ -324,9 +326,9 @@ fn form_validation_and_text() -> Ask {
 }
 
 fn form_terminal_only() -> Ask {
+    use crate::opencode_chat::types::AskKey;
     Ask::Form(FormAsk {
-        id: "frm_term".into(),
-        session: "ses_child".into(),
+        key: AskKey { session: "ses_child".into(), id: "frm_term".into(), revision: 1 },
         subagent: Some("explore".into()),
         title: "Authenticate with external provider".into(),
         fields: None,

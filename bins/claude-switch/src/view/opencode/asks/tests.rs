@@ -73,22 +73,25 @@ fn click(asks: &mut Asks, r: Rect, now: Instant) -> Option<AskEvent> {
     asks.pointer_release(r.cx(), r.cy(), Button::Left, now)
 }
 
+fn ask_key(id: &str) -> crate::opencode_chat::types::AskKey {
+    crate::opencode_chat::types::AskKey { session: "ses_1".into(), id: id.into(), revision: 1 }
+}
+
 fn sample_permission(id: &str, save: Vec<&str>) -> Ask {
     Ask::Permission(PermissionAsk {
-        id: id.into(),
-        session: "ses_1".into(),
+        key: ask_key(id),
         subagent: None,
         action: "shell".into(),
         resources: vec!["cargo test -p claude-switch".into()],
         save: save.into_iter().map(Into::into).collect(),
         message: Some("Run the crate test suite.".into()),
+        incomplete: false,
     })
 }
 
 fn sample_form(id: &str) -> Ask {
     Ask::Form(FormAsk {
-        id: id.into(),
-        session: "ses_1".into(),
+        key: ask_key(id),
         subagent: None,
         title: "Configure build".into(),
         fields: Some(vec![
@@ -179,7 +182,7 @@ fn permission_shows_always_allow_only_when_save_is_non_empty_and_displays_projec
     let always = hit_rect(&asks, Hit::AlwaysAllow);
     assert_eq!(
         click(&mut asks, always, t1),
-        Some(AskEvent::Command(Command::Permission { id: "p2".into(), decision: Decision::Always, message: None }))
+        Some(AskEvent::Command(Command::Permission { key: ask_key("p2"), decision: Decision::Always, message: None }))
     );
 }
 
@@ -219,7 +222,7 @@ fn cooldown_blocks_clicks_and_keys_on_new_and_moved_cards() {
     let t_ready = t_moved + ARM_DELAY + Duration::from_millis(50);
     assert_eq!(
         click(&mut asks, moved_once, t_ready),
-        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once, message: None }))
+        Some(AskEvent::Command(Command::Permission { key: ask_key("p1"), decision: Decision::Once, message: None }))
     );
 }
 
@@ -262,7 +265,7 @@ fn buttons_disable_after_answer_and_recover_after_timeout_or_when_ask_leaves() {
     let once = hit_rect(&asks, Hit::AllowOnce);
     assert_eq!(
         click(&mut asks, once, t1),
-        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once, message: None }))
+        Some(AskEvent::Command(Command::Permission { key: ask_key("p1"), decision: Decision::Once, message: None }))
     );
     assert!(asks.deadline().is_some(), "pending timeout deadline is reported");
 
@@ -278,7 +281,7 @@ fn buttons_disable_after_answer_and_recover_after_timeout_or_when_ask_leaves() {
     let once_again = hit_rect(&asks, Hit::AllowOnce);
     assert_eq!(
         click(&mut asks, once_again, t_recover),
-        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once, message: None }))
+        Some(AskEvent::Command(Command::Permission { key: ask_key("p1"), decision: Decision::Once, message: None }))
     );
 
     // When the ask leaves the list, pending clears immediately.
@@ -310,7 +313,7 @@ fn enter_never_approves_permission_without_explicit_user_focus() {
 
     assert_eq!(
         asks.key(&key(KeyName::Enter), t1),
-        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once, message: None }))
+        Some(AskEvent::Command(Command::Permission { key: ask_key("p1"), decision: Decision::Once, message: None }))
     );
 }
 
@@ -367,7 +370,10 @@ fn form_validates_required_fields_and_emits_typed_answers() {
     });
     assert_eq!(
         event,
-        Some(AskEvent::Command(Command::FormReply { id: "f1".into(), answer: expected.as_object().unwrap().clone() }))
+        Some(AskEvent::Command(Command::FormReply {
+            key: ask_key("f1"),
+            answer: expected.as_object().unwrap().clone(),
+        }))
     );
 }
 
@@ -376,8 +382,7 @@ fn single_choice_custom_text_overrides_option_selection() {
     let t0 = Instant::now();
     let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
     let form = Ask::Form(FormAsk {
-        id: "f_one".into(),
-        session: "ses_1".into(),
+        key: ask_key("f_one"),
         subagent: None,
         title: "Pick a colour".into(),
         fields: Some(vec![Field {
@@ -410,7 +415,7 @@ fn single_choice_custom_text_overrides_option_selection() {
     assert_eq!(
         ev,
         Some(AskEvent::Command(Command::FormReply {
-            id: "f_one".into(),
+            key: ask_key("f_one"),
             answer: expected.as_object().unwrap().clone(),
         }))
     );
@@ -421,8 +426,7 @@ fn terminal_only_form_offers_open_in_terminal_and_dismiss() {
     let t0 = Instant::now();
     let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
     let form = Ask::Form(FormAsk {
-        id: "f_term".into(),
-        session: "ses_1".into(),
+        key: ask_key("f_term"),
         subagent: Some("explore".into()),
         title: "Sign in to provider".into(),
         fields: None,
@@ -437,7 +441,7 @@ fn terminal_only_form_offers_open_in_terminal_and_dismiss() {
     assert!(asks.pending.is_none(), "opening terminal does not lock Dismiss");
 
     let dismiss = hit_rect(&asks, Hit::Dismiss);
-    assert_eq!(click(&mut asks, dismiss, t1), Some(AskEvent::Command(Command::FormCancel { id: "f_term".into() })));
+    assert_eq!(click(&mut asks, dismiss, t1), Some(AskEvent::Command(Command::FormCancel { key: ask_key("f_term") })));
 }
 
 #[test]
@@ -476,8 +480,7 @@ fn full_keyboard_navigation_works_for_form_and_permission() {
 
     // Form with YesNo only: Tab -> Yes, Space -> selects Yes, Tab -> No, Tab -> Dismiss, Tab -> Send answer, Enter -> sends true.
     let form = Ask::Form(FormAsk {
-        id: "f_kb".into(),
-        session: "ses_1".into(),
+        key: ask_key("f_kb"),
         subagent: None,
         title: "Continue?".into(),
         fields: Some(vec![Field {
@@ -508,7 +511,7 @@ fn full_keyboard_navigation_works_for_form_and_permission() {
     assert_eq!(
         asks.key(&key(KeyName::Enter), t1),
         Some(AskEvent::Command(Command::FormReply {
-            id: "f_kb".into(),
+            key: ask_key("f_kb"),
             answer: expected.as_object().unwrap().clone(),
         }))
     );
@@ -520,7 +523,11 @@ fn full_keyboard_navigation_works_for_form_and_permission() {
     let t2 = t1 + ARM_DELAY + Duration::from_millis(50);
     assert_eq!(
         asks.key(&key(KeyName::Escape), t2),
-        Some(AskEvent::Command(Command::Permission { id: "p_esc".into(), decision: Decision::Reject, message: None }))
+        Some(AskEvent::Command(Command::Permission {
+            key: ask_key("p_esc"),
+            decision: Decision::Reject,
+            message: None,
+        }))
     );
 }
 
@@ -556,7 +563,7 @@ fn permission_reject_reason_field_ignores_empty_and_sends_reason() {
     assert_eq!(
         asks.key(&key(KeyName::Enter), t1),
         Some(AskEvent::Command(Command::Permission {
-            id: "p_reason".into(),
+            key: ask_key("p_reason"),
             decision: Decision::Reject,
             message: Some("Run only unit tests instead".into()),
         }))
@@ -575,7 +582,7 @@ fn permission_reject_reason_field_ignores_empty_and_sends_reason() {
     assert_eq!(
         click(&mut asks, btn2, t2),
         Some(AskEvent::Command(Command::Permission {
-            id: "p_reason2".into(),
+            key: ask_key("p_reason2"),
             decision: Decision::Reject,
             message: Some("Use cargo check".into()),
         }))
@@ -587,8 +594,7 @@ fn text_field_supports_drag_double_click_triple_click_menu_undo_ime_and_lost_pre
     let t0 = Instant::now();
     let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
     let form = Ask::Form(FormAsk {
-        id: "f_txt".into(),
-        session: "ses_1".into(),
+        key: ask_key("f_txt"),
         subagent: None,
         title: "Text field test".into(),
         fields: Some(vec![Field {
@@ -698,13 +704,13 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
     let resources: Vec<String> =
         (1..=200).map(|i| format!("crates/module_{i:03}/src/very_long_file_name_{i:03}.rs")).collect();
     let ask_200 = Ask::Permission(PermissionAsk {
-        id: "p200".into(),
-        session: "ses_1".into(),
+        key: ask_key("p200"),
         subagent: None,
         action: "edit".into(),
         resources: resources.clone(),
         save: vec!["crates/**/*.rs".into()],
         message: None,
+        incomplete: false,
     });
     let mut asks = Asks::default();
     asks.set(&[ask_200]);
@@ -742,13 +748,13 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
     // Very long unbroken command at narrow width wraps every character without truncation.
     let long_cmd = format!("curl -sSL https://example.com/{} --output result.json", "segment/".repeat(45));
     let ask_cmd = Ask::Permission(PermissionAsk {
-        id: "pcmd".into(),
-        session: "ses_1".into(),
+        key: ask_key("pcmd"),
         subagent: None,
         action: "shell".into(),
         resources: vec![long_cmd.clone()],
         save: vec![],
         message: None,
+        incomplete: false,
     });
     asks.set(&[ask_cmd]);
     let hn = measure_height(&asks, 300.0);
@@ -766,8 +772,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
 #[test]
 fn narrow_width_with_long_options_renders_cleanly_in_light_and_dark() {
     let form = Ask::Form(FormAsk {
-        id: "f_narrow".into(),
-        session: "ses_1".into(),
+        key: ask_key("f_narrow"),
         subagent: Some("code-reviewer-subagent".into()),
         title: "Choose how the migration should handle existing configuration files in nested workspaces".into(),
         fields: Some(vec![Field {

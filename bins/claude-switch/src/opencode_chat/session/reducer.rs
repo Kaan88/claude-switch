@@ -20,8 +20,11 @@ const PART_BLOCK_STRIDE: usize = 64;
 
 /// Maximum resident conversation bytes per chat (~32 MiB).
 pub(super) const CHAT_MEMORY_BUDGET: usize = 32 * 1024 * 1024;
+/// Maximum parts retained inside any single assistant message.
+pub(super) const MAX_PARTS_PER_MESSAGE: usize = 256;
 const MAX_PART_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const PART_TRUNCATED_SUFFIX: &str = "\n… (message truncated)";
+const PARTS_TRUNCATED_NOTICE: &str = "Earlier parts of this response were trimmed to stay within the memory limit.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PartKey {
@@ -128,6 +131,8 @@ pub(super) struct AssistantMessage {
     pub next_slot: usize,
     pub finished: bool,
     pub error: Option<StepError>,
+    /// True when parts were trimmed from this message to stay within per-message part or memory limits.
+    pub parts_truncated: bool,
 }
 
 impl AssistantMessage {
@@ -193,15 +198,18 @@ impl AssistantMessage {
     }
 
     fn approx_bytes(&self) -> usize {
-        self.parts
-            .iter()
-            .map(|p| match &p.kind {
-                AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => t.text.len() + 64,
-                AssistantPartKind::Tool(tool) => tool.approx_bytes(),
-            })
-            .sum::<usize>()
+        self.parts.iter().map(AssistantPart::approx_bytes).sum::<usize>()
             + self.error.as_ref().map_or(0, |e| e.message.len())
             + 64
+    }
+}
+
+impl AssistantPart {
+    fn approx_bytes(&self) -> usize {
+        match &self.kind {
+            AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => t.text.len() + 64,
+            AssistantPartKind::Tool(tool) => tool.approx_bytes(),
+        }
     }
 }
 
@@ -233,6 +241,9 @@ pub(super) struct StoredMessage {
     pub offset: u64,
     pub created_ms: Option<i64>,
     pub body: MessageBody,
+    /// Monotonic local mutation sequence when this message was last added or advanced by a live
+    /// event or single-message fetch (0 for initial/sync snapshot rows).
+    pub mutated_at: u64,
 }
 
 impl StoredMessage {
@@ -274,9 +285,26 @@ pub(super) struct Conversation {
     total_bytes: usize,
     /// Set when oldest messages had to be evicted to stay within `CHAT_MEMORY_BUDGET`.
     pub evicted_for_budget: bool,
+    /// Monotonic sequence incremented on every live message addition or mutation so delayed
+    /// history snapshots never erase or roll back newer rows.
+    mutation_seq: u64,
 }
 
 impl Conversation {
+    pub(super) fn mutation_seq(&self) -> u64 {
+        self.mutation_seq
+    }
+
+    pub(super) fn request_full_resync(&mut self) {
+        self.force_reset = true;
+        self.dirty = true;
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.mutation_seq = self.mutation_seq.saturating_add(1);
+        self.mutation_seq
+    }
+
     pub(super) fn has_message(&self, id: &str) -> bool {
         self.index.contains_key(id)
     }
@@ -331,8 +359,10 @@ impl Conversation {
 
     /// Inserts or updates a delivered user prompt message from `session.inbox.delivered`.
     pub(super) fn upsert_user_message(&mut self, id: String, text: String, created_ms: Option<i64>) {
+        let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(&id) {
             let msg = &mut self.messages[idx];
+            msg.mutated_at = seq;
             if let MessageBody::User { text: existing } = &mut msg.body
                 && !text.is_empty()
                 && *existing != text
@@ -347,7 +377,7 @@ impl Conversation {
             return;
         }
         let offset = self.next_append_offset();
-        self.push_message(StoredMessage { id, offset, created_ms, body: MessageBody::User { text } });
+        self.push_message(StoredMessage { id, offset, created_ms, body: MessageBody::User { text }, mutated_at: seq });
     }
 
     /// Inserts a delivered synthetic inbox message (e.g. subagent completion).
@@ -356,8 +386,15 @@ impl Conversation {
         if self.index.contains_key(&id) {
             return;
         }
+        let seq = self.bump_seq();
         let offset = self.next_append_offset();
-        self.push_message(StoredMessage { id, offset, created_ms, body: MessageBody::Synthetic { kind, text } });
+        self.push_message(StoredMessage {
+            id,
+            offset,
+            created_ms,
+            body: MessageBody::Synthetic { kind, text },
+            mutated_at: seq,
+        });
     }
 
     /// Inserts a compaction notice from an SSE event if not already recorded.
@@ -365,8 +402,15 @@ impl Conversation {
         if self.index.contains_key(&id) {
             return;
         }
+        let seq = self.bump_seq();
         let offset = self.next_append_offset();
-        self.push_message(StoredMessage { id, offset, created_ms, body: MessageBody::Compaction { text } });
+        self.push_message(StoredMessage {
+            id,
+            offset,
+            created_ms,
+            body: MessageBody::Compaction { text },
+            mutated_at: seq,
+        });
     }
 
     /// Records a standalone execution error/interruption notice only when no preceding assistant
@@ -381,20 +425,24 @@ impl Conversation {
         if outcome == "succeeded" || self.latest_turn_already_errored_or_idle() || self.index.contains_key(&id) {
             return;
         }
+        let seq = self.bump_seq();
         let offset = self.next_append_offset();
         self.push_message(StoredMessage {
             id,
             offset,
             created_ms,
             body: MessageBody::Idle { outcome: outcome.to_owned(), error },
+            mutated_at: seq,
         });
     }
 
     // ---- Live SSE step / part events -----------------------------------------------------------
 
     pub(super) fn on_step_started(&mut self, assistant_id: &str, created_ms: Option<i64>) {
+        let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(assistant_id) {
             let msg = &mut self.messages[idx];
+            msg.mutated_at = seq;
             if msg.created_ms.is_none() {
                 msg.created_ms = created_ms;
             }
@@ -412,10 +460,16 @@ impl Conversation {
             offset,
             created_ms,
             body: MessageBody::Assistant(AssistantMessage::default()),
+            mutated_at: seq,
         });
     }
 
     pub(super) fn on_step_ended(&mut self, assistant_id: &str) {
+        if self.index.contains_key(assistant_id) {
+            let seq = self.bump_seq();
+            let idx = self.index[assistant_id];
+            self.messages[idx].mutated_at = seq;
+        }
         if let Some(a) = self.assistant_mut(assistant_id) {
             a.finished = true;
             for part in &mut a.parts {
@@ -446,6 +500,7 @@ impl Conversation {
             }
         }
         self.dirty = true;
+        self.recompute_bytes_and_trim();
     }
 
     pub(super) fn on_text_started(
@@ -467,6 +522,7 @@ impl Conversation {
             part.text.clear();
             self.dirty = true;
         }
+        self.recompute_bytes_and_trim();
     }
 
     pub(super) fn on_text_delta(
@@ -486,8 +542,8 @@ impl Conversation {
         let gapped = part.gapped;
         if changed {
             self.dirty = true;
-            self.recompute_bytes_and_trim();
         }
+        self.recompute_bytes_and_trim();
         gapped
     }
 
@@ -504,8 +560,8 @@ impl Conversation {
         let part = a.ensure_text_part(key, is_reasoning, None);
         if part.set_ended(full_text) {
             self.dirty = true;
-            self.recompute_bytes_and_trim();
         }
+        self.recompute_bytes_and_trim();
     }
 
     pub(super) fn on_tool_input_started(
@@ -524,6 +580,7 @@ impl Conversation {
             tool.status = WireToolStatus::Streaming;
         }
         self.dirty = true;
+        self.recompute_bytes_and_trim();
     }
 
     pub(super) fn on_tool_input_delta(&mut self, assistant_id: &str, call_id: &str, delta: &str) {
@@ -533,6 +590,7 @@ impl Conversation {
             tool.input_text.push_str(&truncate_bytes(delta, 8192 - tool.input_text.len()));
             self.dirty = true;
         }
+        self.recompute_bytes_and_trim();
     }
 
     pub(super) fn on_tool_input_ended(&mut self, assistant_id: &str, call_id: &str, text: &str) {
@@ -546,6 +604,7 @@ impl Conversation {
             tool.input = Some(parsed);
         }
         self.dirty = true;
+        self.recompute_bytes_and_trim();
     }
 
     pub(super) fn on_tool_called(
@@ -569,6 +628,7 @@ impl Conversation {
             tool.status = WireToolStatus::Running;
         }
         self.dirty = true;
+        self.recompute_bytes_and_trim();
     }
 
     pub(super) fn on_tool_progress(&mut self, assistant_id: &str, call_id: &str, metadata: Option<&Value>) {
@@ -640,12 +700,15 @@ impl Conversation {
         let raw = body.get("data").filter(|v| v.is_object()).unwrap_or(body);
         let parsed = parse_wire_message(raw)?;
         let id = parsed.id.clone();
+        let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(&id) {
             merge_wire_into_stored(&mut self.messages[idx], parsed, current_gen);
+            self.messages[idx].mutated_at = seq;
             self.dirty = true;
         } else {
             let offset = self.next_append_offset();
-            let stored = wire_to_stored(parsed, offset, current_gen);
+            let mut stored = wire_to_stored(parsed, offset, current_gen);
+            stored.mutated_at = seq;
             self.push_message(stored);
         }
         self.recompute_bytes_and_trim();
@@ -655,7 +718,10 @@ impl Conversation {
     /// Merges the newest page (`cursor == None`) from `GET /api/session/{id}/message?order=desc`.
     /// Preserves existing `ItemId`s whenever server order is compatible; only emits `reset: true`
     /// if no integer offset space remains or previously assigned offsets inverted.
-    pub(super) fn apply_newest_snapshot(&mut self, body: &Value, current_gen: u64) {
+    ///
+    /// When `min_preserve_seq` is `Some(seq)` (a live refresh requested at `seq`), any row added
+    /// or advanced after `seq` is preserved rather than erased or rolled back by a delayed reply.
+    pub(super) fn apply_newest_snapshot(&mut self, body: &Value, current_gen: u64, min_preserve_seq: Option<u64>) {
         let Some(arr) = body.get("data").and_then(Value::as_array) else { return };
         let next_cursor = body
             .get("cursor")
@@ -673,12 +739,22 @@ impl Conversation {
 
         if parsed.is_empty() {
             if !self.messages.is_empty() {
-                // Empty server history after having messages: clear cleanly.
-                self.messages.clear();
-                self.index.clear();
-                self.force_reset = true;
-                self.dirty = true;
-                self.total_bytes = 0;
+                if let Some(seq) = min_preserve_seq {
+                    let before = self.messages.len();
+                    self.messages.retain(|m| m.mutated_at > seq);
+                    if self.messages.len() != before {
+                        self.rebuild_index();
+                        self.dirty = true;
+                        self.recompute_bytes_and_trim();
+                    }
+                } else {
+                    // Authoritative empty server history after having messages: clear cleanly.
+                    self.messages.clear();
+                    self.index.clear();
+                    self.force_reset = true;
+                    self.dirty = true;
+                    self.total_bytes = 0;
+                }
             }
             return;
         }
@@ -699,21 +775,30 @@ impl Conversation {
         // Reconcile newest snapshot against existing conversation:
         // Find the earliest existing message that appears in `parsed`, and preserve any older
         // paged-in messages strictly before that overlap point.
+        let parsed_ids: HashSet<&str> = parsed.iter().map(|p| p.id.as_str()).collect();
         let mut old_by_id: HashMap<String, StoredMessage> = HashMap::with_capacity(self.messages.len());
-        let first_overlap_in_existing = self.messages.iter().position(|m| parsed.iter().any(|p| p.id == m.id));
+        let mut preserved_live: Vec<StoredMessage> = Vec::new();
+        let first_overlap_in_existing = self.messages.iter().position(|m| parsed_ids.contains(m.id.as_str()));
 
         let prefix: Vec<StoredMessage> = if let Some(cut) = first_overlap_in_existing {
             let tail = self.messages.split_off(cut);
             for m in tail {
-                old_by_id.insert(m.id.clone(), m);
+                if !parsed_ids.contains(m.id.as_str()) && min_preserve_seq.is_some_and(|seq| m.mutated_at > seq) {
+                    preserved_live.push(m);
+                } else {
+                    old_by_id.insert(m.id.clone(), m);
+                }
             }
             std::mem::take(&mut self.messages)
         } else {
             // No overlap at all with existing messages (e.g. >100 new messages arrived while
-            // offline, or synthetic live-only IDs). Keep existing prefix if its last offset < new
-            // offsets, otherwise rebuild.
+            // offline, or live-only rows added after the refresh started).
             for m in self.messages.drain(..) {
-                old_by_id.insert(m.id.clone(), m);
+                if min_preserve_seq.is_some_and(|seq| m.mutated_at > seq) {
+                    preserved_live.push(m);
+                } else {
+                    old_by_id.insert(m.id.clone(), m);
+                }
             }
             Vec::new()
         };
@@ -744,11 +829,23 @@ impl Conversation {
             for (wire, offset) in parsed.into_iter().zip(offsets) {
                 if let Some(mut existing) = old_by_id.remove(&wire.id) {
                     existing.offset = offset;
-                    merge_wire_into_stored(&mut existing, wire, current_gen);
+                    // Do not roll back a row that was advanced by live events after the read began.
+                    if !min_preserve_seq.is_some_and(|seq| existing.mutated_at > seq) {
+                        merge_wire_into_stored(&mut existing, wire, current_gen);
+                    }
                     merged.push(existing);
                 } else {
                     merged.push(wire_to_stored(wire, offset, current_gen));
                 }
+            }
+            for mut live in preserved_live {
+                if let Some(last) = merged.last()
+                    && live.offset <= last.offset
+                {
+                    live.offset = last.offset.saturating_add(OFFSET_STRIDE);
+                    self.force_reset = true;
+                }
+                merged.push(live);
             }
             self.messages = merged;
             self.rebuild_index();
@@ -764,11 +861,19 @@ impl Conversation {
                 next_offset = next_offset.saturating_add(OFFSET_STRIDE);
                 if let Some(mut existing) = old_by_id.remove(&wire.id) {
                     existing.offset = offset;
-                    merge_wire_into_stored(&mut existing, wire, current_gen);
+                    if !min_preserve_seq.is_some_and(|seq| existing.mutated_at > seq) {
+                        merge_wire_into_stored(&mut existing, wire, current_gen);
+                    }
                     merged.push(existing);
                 } else {
                     merged.push(wire_to_stored(wire, offset, current_gen));
                 }
+            }
+            for mut live in preserved_live {
+                let offset = next_offset;
+                next_offset = next_offset.saturating_add(OFFSET_STRIDE);
+                live.offset = offset;
+                merged.push(live);
             }
             // If `prefix` itself wasn't strictly before `merged`, renumber everything cleanly.
             min_bound = None;
@@ -931,6 +1036,18 @@ impl Conversation {
                 }
                 MessageBody::Assistant(a) => {
                     prev_assistant_had_error = a.error.is_some();
+                    if a.parts_truncated {
+                        out.insert(
+                            ItemId { offset: msg.offset, block: 0 },
+                            Item {
+                                timestamp: ts.clone(),
+                                kind: ItemKind::Notice {
+                                    kind: NoticeKind::Info,
+                                    text: PARTS_TRUNCATED_NOTICE.to_owned(),
+                                },
+                            },
+                        );
+                    }
                     for part in &a.parts {
                         let base = part.slot * PART_BLOCK_STRIDE;
                         match &part.kind {
@@ -1027,6 +1144,7 @@ impl Conversation {
     }
 
     fn ensure_assistant(&mut self, id: &str, created_ms: Option<i64>) -> &mut AssistantMessage {
+        let seq = self.bump_seq();
         if !self.index.contains_key(id) {
             let offset = self.next_append_offset();
             self.push_message(StoredMessage {
@@ -1034,9 +1152,11 @@ impl Conversation {
                 offset,
                 created_ms,
                 body: MessageBody::Assistant(AssistantMessage::default()),
+                mutated_at: seq,
             });
         }
         let idx = self.index[id];
+        self.messages[idx].mutated_at = seq;
         if self.messages[idx].created_ms.is_none() {
             self.messages[idx].created_ms = created_ms;
         }
@@ -1057,6 +1177,20 @@ impl Conversation {
     }
 
     fn recompute_bytes_and_trim(&mut self) {
+        // 1. Bound part count inside every assistant message so one turn cannot accumulate
+        // unbounded parts or projection work.
+        for msg in &mut self.messages {
+            if let MessageBody::Assistant(a) = &mut msg.body
+                && a.parts.len() > MAX_PARTS_PER_MESSAGE
+            {
+                let drop_count = a.parts.len() - MAX_PARTS_PER_MESSAGE;
+                a.parts.drain(0..drop_count);
+                a.parts_truncated = true;
+                self.dirty = true;
+            }
+        }
+
+        // 2. Evict oldest whole messages while total bytes exceed the chat budget.
         let mut total: usize = self.messages.iter().map(StoredMessage::approx_bytes).sum();
         let mut evicted = 0usize;
         while total > CHAT_MEMORY_BUDGET && self.messages.len().saturating_sub(evicted) > 1 {
@@ -1068,6 +1202,28 @@ impl Conversation {
             self.rebuild_index();
             self.evicted_for_budget = true;
             self.dirty = true;
+        }
+
+        // 3. Enforce aggregate byte budget even on the newest/sole remaining message.
+        if total > CHAT_MEMORY_BUDGET
+            && let Some(last) = self.messages.last_mut()
+            && let MessageBody::Assistant(a) = &mut last.body
+        {
+            while total > CHAT_MEMORY_BUDGET && a.parts.len() > 1 {
+                let removed = a.parts.remove(0);
+                total = total.saturating_sub(removed.approx_bytes());
+                a.parts_truncated = true;
+                self.evicted_for_budget = true;
+                self.dirty = true;
+            }
+            if a.parts_truncated && a.parts.first().is_some_and(|p| p.slot == 0) {
+                for p in &mut a.parts {
+                    p.slot = p.slot.saturating_add(1);
+                }
+                a.next_slot = a.next_slot.saturating_add(1);
+                self.dirty = true;
+            }
+            total = self.messages.iter().map(StoredMessage::approx_bytes).sum();
         }
         self.total_bytes = total;
     }
@@ -1253,8 +1409,13 @@ fn parse_wire_message(value: &Value) -> Option<ParsedWireMessage> {
 }
 
 fn wire_to_stored(wire: ParsedWireMessage, offset: u64, current_gen: u64) -> StoredMessage {
-    let mut msg =
-        StoredMessage { id: wire.id.clone(), offset, created_ms: wire.created_ms, body: MessageBody::Control };
+    let mut msg = StoredMessage {
+        id: wire.id.clone(),
+        offset,
+        created_ms: wire.created_ms,
+        body: MessageBody::Control,
+        mutated_at: 0,
+    };
     merge_wire_into_stored(&mut msg, wire, current_gen);
     msg
 }
@@ -1279,13 +1440,19 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
         ParsedWireBody::Control => {
             stored.body = MessageBody::Control;
         }
-        ParsedWireBody::Assistant { parts, finished, error } => {
+        ParsedWireBody::Assistant { mut parts, finished, error } => {
             if !matches!(stored.body, MessageBody::Assistant(_)) {
                 stored.body = MessageBody::Assistant(AssistantMessage::default());
             }
             let MessageBody::Assistant(a) = &mut stored.body else { unreachable!() };
             a.finished = finished;
             a.error = error;
+            if parts.len() > MAX_PARTS_PER_MESSAGE {
+                let drop_count = parts.len() - MAX_PARTS_PER_MESSAGE;
+                parts.drain(0..drop_count);
+                a.parts_truncated = true;
+            }
+            let min_slot = usize::from(a.parts_truncated);
 
             // Preserve existing part slots whenever snapshot parts appear in the same relative
             // order; otherwise rebuild slots for this assistant message only (no full reset).
@@ -1296,7 +1463,7 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
             let mut candidate_slots = Vec::with_capacity(parts.len());
             for (key, _) in &parts {
                 if let Some(old) = old_parts.get(key) {
-                    if prev_slot.is_some_and(|p| old.slot <= p) {
+                    if old.slot < min_slot || prev_slot.is_some_and(|p| old.slot <= p) {
                         slots_ok = false;
                     }
                     prev_slot = Some(old.slot);
@@ -1306,7 +1473,7 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
                 }
             }
             if slots_ok {
-                let mut next_slot = a.next_slot;
+                let mut next_slot = a.next_slot.max(min_slot);
                 // Ensure any new part placed *between* existing slots doesn't violate order;
                 // if a new part sits before an already-assigned higher slot, just renumber this
                 // message's slots cleanly.
@@ -1321,7 +1488,7 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
                         needs_renumber = true;
                         break;
                     } else {
-                        let s = next_slot.max(last_assigned.map_or(0, |l| l + 1));
+                        let s = next_slot.max(last_assigned.map_or(min_slot, |l| l + 1));
                         next_slot = s + 1;
                         resolved.push(s);
                         last_assigned = Some(s);
@@ -1337,8 +1504,9 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
                 }
             }
             // Fallback: renumber slots for this single assistant message cleanly.
-            a.next_slot = parts.len();
-            for (slot, (key, wpart)) in parts.into_iter().enumerate() {
+            a.next_slot = min_slot + parts.len();
+            for (i, (key, wpart)) in parts.into_iter().enumerate() {
+                let slot = min_slot + i;
                 let part = merge_wire_part(old_parts.remove(&key), key, slot, wpart, finished, current_gen);
                 a.parts.push(part);
             }

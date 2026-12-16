@@ -48,6 +48,32 @@ impl Secret {
         header.set_sensitive(true);
         Ok(header)
     }
+
+    /// Returns `true` if `text` contains the raw password or its HTTP Basic token (`base64("opencode:<pw>")`).
+    /// Temporary encoded buffers are wiped before returning.
+    pub fn appears_in(&self, text: &str) -> bool {
+        if text.is_empty() || self.0.is_empty() {
+            return false;
+        }
+        if let Ok(pw) = std::str::from_utf8(&self.0)
+            && !pw.is_empty()
+            && text.contains(pw)
+        {
+            return true;
+        }
+        let mut raw = Vec::with_capacity("opencode:".len() + self.0.len());
+        raw.extend_from_slice(b"opencode:");
+        raw.extend_from_slice(&self.0);
+
+        let mut b64 = String::with_capacity(raw.len().div_ceil(3) * 4);
+        base64::engine::general_purpose::STANDARD.encode_string(&raw, &mut b64);
+        wipe(&mut raw);
+
+        let leaked = !b64.is_empty() && text.contains(&b64);
+        let mut b64_bytes = b64.into_bytes();
+        wipe(&mut b64_bytes);
+        leaked
+    }
 }
 
 impl fmt::Debug for Secret {

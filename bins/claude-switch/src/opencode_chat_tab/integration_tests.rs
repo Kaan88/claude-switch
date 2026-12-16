@@ -203,8 +203,13 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
 
     // Now test the remaining rich pane interactions directly on an OpenCodePane attached to the
     // same session & Hub so we can inspect Model items, Status, asks cards, and button rects.
-    let attach_existing =
-        Attach { folder, session: Some(session_id.clone()), project: Some("proj_1".into()), unsent: Vec::new() };
+    let attach_existing = Attach {
+        folder,
+        session: Some(session_id.clone()),
+        planned_session: None,
+        project: Some("proj_1".into()),
+        unsent: Vec::new(),
+    };
     stored_messages.lock().unwrap().push(json!({
         "id": first_msg_id,
         "type": "user",
@@ -539,6 +544,7 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
     let initial = Attach {
         folder: folder.clone(),
         session: Some("ses_saved".into()),
+        planned_session: None,
         project: Some("proj_1".into()),
         unsent: vec![Unsent { id: "msg_unsent_1".into(), text: "Did this reach OpenCode?".into() }],
     };
