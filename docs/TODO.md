@@ -120,6 +120,51 @@ Paths are relative to `bins/claude-switch/src/`.
   the edge of a sent message during its 130 ms entrance uses the settled geometry, so its menu can
   act on the neighbouring message. Needs a right-click within the six-pixel rise in that window.
   (found 2026-12-16 in the chat-motion re-check)
+- **High, theoretical** — `resume_tabs.rs:2581–2589`, `opencode_tab.rs:41–46, 89–97`. A legacy
+  folder-only OpenCode tab restored against a server with no matching session starts fresh with
+  `Start::Fresh`, which skips the server-replacement confirm. A real replacement also needs a
+  version mismatch with the installed CLI.
+  (found 2026-12-16 in the v0.1.25 release review)
+- **High, theoretical** — `opencode_chat/session.rs:743–751`, `opencode_chat/session/tools.rs:956–965`,
+  `view/opencode/mod.rs:945–951`. Retry notices show the provider's error text word for word, so a
+  credential would show if a provider or gateway ever put one in an error message.
+  (found 2026-12-16 in the v0.1.25 release review)
+- **Medium** — `opencode_chat_tab.rs:565–571`, `app.rs:421–445`, `termfind.rs:448–457, 537–558`.
+  With terminal Find focused, switching the tab to Chat leaves Find taking the typing and Enter
+  while hidden. Needs a switch to Chat without closing Find first.
+  (found 2026-12-16 in the v0.1.25 release review)
+- **Medium** — `app.rs:890–894`, `termapp.rs:331–346`, `view/mod.rs:936–939, 1024–1028`. Ctrl+Tab
+  while dragging the terminal/transcript divider skips the release, so the shared divider stays
+  grabbed and later pointer movement resizes it. Needs a tab switch mid-drag.
+  (found 2026-12-16 in the mouse-release review)
+- **Medium** — `app.rs:895–899`, `fieldmouse.rs:296–311`, `view/chat/input.rs:837–849`. Selecting a
+  card's answer text, switching tabs by keyboard and releasing over a matching card field in
+  another Claude tab carries the drag into that field. Needs two such cards and a mid-press switch.
+  (found 2026-12-16 in the mouse-release review)
+- **Medium** — `term.rs:124, 345–359`, `termapp.rs:798, 863–874`. Terminal mouse reporting tracks
+  one held button: pressing a second button before releasing the first can make a TUI miss a
+  release. Predates v0.1.25.
+  (found 2026-12-16 in the mouse-release review)
+- **Medium** — `opencode_chat/hub.rs:630–641, 1259–1276`. Reads from tabs closed while loading
+  share the connection's cancel handle, so on a slow server they can keep using workers. The queue
+  stays bounded.
+  (found 2026-12-16 in the history-retry review)
+- **Medium** — `opencode_chat/session.rs:517–542, 572–580`, `view/opencode/mod.rs:1066–1085`. After
+  a disconnect during a turn, a reconnect whose history keeps failing leaves the old Working state
+  (and its pulse) on, as the end event waits for the sync.
+  (found 2026-12-16 in the history-retry review)
+- **Medium** — `opencode_chat/session.rs:1095–1110`. Any HTTP 404 on an established session is
+  taken as "deleted", even without OpenCode's error tag; Retry recovers. Switch talks to a verified
+  loopback server with proxies off, so a stray 404 is unlikely.
+  (found 2026-12-16 in the history-retry re-check)
+- **Medium** — `tabcontrols.rs:104–105`, `opencode_chat_tab.rs:837–845, 875–885`. Open in terminal
+  from a background tab whose session was deleted starts a fresh terminal without showing the
+  explanation, which sits in the unseen chat.
+  (found 2026-12-16 in the history-retry re-check)
+- **Medium, theoretical** — `opencode_chat/session.rs:1308–1315`, `opencode_chat/session/reducer.rs:788–813`.
+  The first sync checks that history has readable messages; later refreshes do not, so a
+  malformed non-empty reply could clear the shown history.
+  (found 2026-12-16 in the history-retry re-check)
 
 ## Owner's live checks (released in 0.1.17, not yet seen)
 
