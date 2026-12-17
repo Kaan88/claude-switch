@@ -450,10 +450,11 @@ mod tests {
         model.agents.push(stopped.clone());
         model.set_agent_parent(Parent::Running(start));
         assert_eq!(model.agent_status(&stopped).state, State::Running, "its call is unanswered");
-        assert!(model.set_listed([(stopped.id.clone(), Listed::Stopped)].into()));
+        let seen = start + 90_000;
+        assert!(model.set_listed_at([(stopped.id.clone(), Listed::Stopped)].into(), seen));
         assert_eq!(model.agent_status(&stopped).state, State::Stopped);
         // Its row cleared ("x to clear"): the list no longer names it.
-        assert!(model.set_listed(Default::default()));
+        assert!(model.set_listed_at(Default::default(), seen + 1_000));
         let status = model.agent_status(&stopped);
         assert_eq!((status.state, status.word), (State::Stopped, "Stopped"), "{}", status.why);
         assert!(status.why.contains("showed it stopped"), "{}", status.why);
@@ -487,15 +488,47 @@ mod tests {
             let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
             model.agents.push(stopped.clone());
             model.set_agent_parent(Parent::Running(start));
-            model.set_listed([(stopped.id.clone(), Listed::Stopped)].into());
+            let seen = start + 90_000;
+            model.set_listed_at([(stopped.id.clone(), Listed::Stopped)].into(), seen);
             if cleared {
-                model.set_listed(Default::default());
+                model.set_listed_at(Default::default(), seen + 1_000);
             }
             assert_eq!(model.agent_status(&stopped).state, State::Stopped);
             for agent in &resumed {
                 assert_eq!(model.agent_status(agent).state, State::Running, "cleared {cleared}: {agent:?}");
             }
+            // Re-check of a2bc7d4c: a reader that idled while the list showed the stop catches up
+            // with a call and a record written before it was seen: no resumption.
+            let late = Subagent {
+                request_ms: Some(seen - 5_000),
+                last_activity_at: Some("2026-12-16T09:01:20.000Z".into()),
+                ..stopped.clone()
+            };
+            assert_eq!(model.agent_status(&late).state, State::Stopped, "cleared {cleared}");
         }
+    }
+
+    /// Re-check of a2bc7d4c (2026-12-17): an end is told by its record, not its kind alone. A
+    /// resumed agent's Running row is first read while its earlier completion is still recorded;
+    /// the reader clears that end, and the agent completes again the same way while the list is
+    /// covered: that second completion, after newer records, outranks the row.
+    #[test]
+    fn a_second_end_of_the_same_kind_outranks_a_running_row() {
+        use crate::view::model::{Model, Source};
+        let start = claude_switch_core::transcript::timestamp_ms("2026-12-16T09:00:00.000Z").unwrap();
+        let done = Some((AgentEnd::Finished, EndSource::Notification));
+        let first = Subagent { end: done, last_activity_at: Some("2026-12-16T09:01:00.000Z".into()), ..agent(None) };
+        let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+        model.agents.push(first.clone());
+        model.set_agent_parent(Parent::Running(start));
+        model.set_listed_at([(first.id.clone(), Listed::Running)].into(), start + 120_000);
+        assert_eq!(model.agent_status(&first).state, State::Running, "the row is newer than the old end");
+        let working =
+            Subagent { end: None, last_activity_at: Some("2026-12-16T09:02:30.000Z".into()), ..first.clone() };
+        assert_eq!(model.agent_status(&working).state, State::Running);
+        let again = Subagent { end: done, last_activity_at: Some("2026-12-16T09:04:00.000Z".into()), ..first.clone() };
+        assert_eq!(model.agent_status(&again).state, State::Finished);
+        assert!(!model.agent_holds(&again));
     }
 
     #[test]

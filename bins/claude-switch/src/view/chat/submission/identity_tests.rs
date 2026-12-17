@@ -755,6 +755,37 @@ fn a_resume_cuts_only_older_model_calls_and_keeps_the_stops_seen() {
     assert_eq!(pane.model.agent_status(&scout).state, State::Stopped, "the stop seen in B stands");
 }
 
+/// Re-check of a2bc7d4c (2026-12-17): another tab's identity check re-identifies this tab from
+/// the merged records, where this tab's record is still the one read before it moved on. That
+/// old read does not move the time the move to another session is dated from, so a model call
+/// this process made after the read, before the move was found, still counts.
+#[test]
+fn an_old_read_of_the_record_does_not_move_the_resume_cutoff() {
+    use crate::view::agent_status::State;
+    use claude_switch_core::transcript::Subagent;
+    let mut f = Fixture::new("resume-stale", |root| model::Source::File(handover_transcript(root, root, A)));
+    let root = f.root.clone();
+    f.transcript(A, &root);
+    f.transcript(B, &root);
+    f.tab().term.started_ms = claude_switch_core::usage::now_ms() as i64 - 20 * 60_000;
+    f.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    let read = claude_switch_core::usage::now_ms() as i64;
+    assert!(f.tab().apply_live_identity_seen(Some(A), Some(read)));
+    pause();
+    let sent = claude_switch_core::usage::now_ms() as i64;
+    pause();
+    f.tab().apply_live_identity_seen(Some(A), Some(read));
+    pause();
+    f.tab().apply_live_identity_seen(Some(B), Some(claude_switch_core::usage::now_ms() as i64));
+    let tab = f.tab();
+    let pane = tab.pane.as_mut().unwrap();
+    assert_eq!(pane.pinned_id(), Some(B));
+    pane.sync_parent(&tab.term);
+    let scout = Subagent { id: "scout".into(), request_ms: Some(sent), ..Default::default() };
+    assert_eq!(pane.model.agent_status(&scout).state, State::Running);
+}
+
 /// Verification round 2, V2-N2: a new chat whose first verified read comes after its first turn
 /// was written takes its session from the start, not from the file's length then.
 #[test]

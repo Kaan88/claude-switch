@@ -1285,6 +1285,7 @@ impl AppState {
     ) -> Result<Launch, Refusal> {
         // A first look, without waiting: the deciding check is the reservation's, under its lock.
         self.running = self.source.running_now(&self.config);
+        self.note_running_seen(None, claude_switch_core::usage::now_ms() as i64);
         self.index_running();
         self.rebuild_view();
         self.source.resume_checked(&self.config, session, account, app, &self.running, moved, |account| {
@@ -1519,9 +1520,11 @@ impl AppState {
                 continue;
             }
             // Unix has no shim: the tab's own process is matched alone, and no list is needed.
-            let found =
-                live_id(&self.running, account, cwd, |pid| pid == own || list.is_some_and(|p| p.wraps(own, pid)));
-            changed |= apply_live_identity(tab, found);
+            let matches = |pid: u32| pid == own || list.is_some_and(|p| p.wraps(own, pid));
+            let found = live_id(&self.running, account, cwd, matches);
+            // When this tab's own record was read: a scan of another process does not refresh it.
+            let seen = found.and_then(|id| live_seen(&self.running, &self.running_seen, id, matches));
+            changed |= apply_live_identity(tab, found, seen);
             let known = saved_id(tab, true).is_some();
             if !known
                 && tab.pane.is_some()
@@ -1735,6 +1738,7 @@ impl AppState {
                 return None;
             }
             merge_running(&mut self.running, &pids, found);
+            self.note_running_seen(Some(&pids), claude_switch_core::usage::now_ms() as i64);
             self.index_running();
         }
         self.tabs.get(tab).filter(|t| self.source.is_demo() || t.term.running())?.resume_id.clone()
@@ -1766,6 +1770,7 @@ impl AppState {
                 return Err(Refusal::Invalid("The current terminal sessions could not be verified.".into()));
             }
             self.running = running;
+            self.note_running_seen(None, claude_switch_core::usage::now_ms() as i64);
             self.identify_tabs();
         }
         // Beside the open tabs, as in the saves while the window runs: an offer not yet answered
@@ -2895,8 +2900,18 @@ fn merge_running(running: &mut Vec<Running>, pids: &[u32], found: Vec<Running>) 
     running.sort_by(|a, b| a.account.cmp(&b.account).then(a.pid.cmp(&b.pid)));
 }
 
-fn apply_live_identity(tab: &mut crate::tabs::Tab, found: Option<&str>) -> bool {
-    tab.apply_live_identity(found)
+fn apply_live_identity(tab: &mut crate::tabs::Tab, found: Option<&str>, seen: Option<i64>) -> bool {
+    tab.apply_live_identity_seen(found, seen)
+}
+
+/// When the newest record naming `id` for a process `matches` takes was read (`running_seen`).
+fn live_seen(
+    running: &[Running],
+    seen: &std::collections::HashMap<u32, i64>,
+    id: &str,
+    matches: impl Fn(u32) -> bool,
+) -> Option<i64> {
+    running.iter().filter(|r| r.session_id == id && matches(r.pid)).filter_map(|r| seen.get(&r.pid)).max().copied()
 }
 
 impl Restore {

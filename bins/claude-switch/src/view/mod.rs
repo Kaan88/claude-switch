@@ -118,8 +118,8 @@ pub struct Pane {
     /// call was another process's, which will never answer it (`Model::request_floor`). A
     /// `/resume` away and back keeps the first time.
     attached_ms: std::collections::HashMap<String, i64>,
-    /// When the live record was last seen naming the session this pane reads (Unix ms): at an
-    /// identity check, or a running poll that found the records unchanged (`note_named`).
+    /// When the live record was last seen naming the session this pane reads (Unix ms): when that
+    /// tab's own record was read, by an identity check or a running poll (`note_named`).
     named_ms: Option<i64>,
     /// Per session (lowercase id), the agent stops the terminal's list showed there
     /// (`Model::take_stops`), kept while the pane reads another session.
@@ -429,9 +429,6 @@ impl Pane {
                 None => at,
             };
         }
-        if found.is_some() && !refused {
-            self.note_named(claude_switch_core::usage::now_ms() as i64);
-        }
         let changed = followed
             || self.chat.identity_unverified != unverified
             || self.chat.awaiting_transcript != awaiting
@@ -468,9 +465,10 @@ impl Pane {
         self.model.set_agent_parent(parent) | floor
     }
 
-    /// The live record still names the session this pane reads, as at `now` (Unix ms).
-    pub(crate) fn note_named(&mut self, now: i64) {
-        self.named_ms = Some(now);
+    /// The live record still named the session this pane reads when it was read at `at` (Unix
+    /// ms): the newest such read counts.
+    pub(crate) fn note_named(&mut self, at: i64) {
+        self.named_ms = Some(self.named_ms.map_or(at, |was| was.max(at)));
     }
 
     /// See [`Pane::attached_at`]: `None` until the session is verified.

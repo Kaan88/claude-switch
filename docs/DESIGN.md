@@ -1079,12 +1079,14 @@ running, "stopped …" stopped). A row counts only when it is the list's
 only one with its type and description and the transcript knows exactly one such agent. The input
 with no list under it clears what the list said; a screen that covers the input keeps it. A row
 is compared with the agent as it was when the row took its state, not when the list was last
-redrawn (other output redraws it): a Running row gives way to an end recorded since, and a
-stopped row to any newer record or model call; a row that changes state is new evidence again
-(an agent resumed). After a stop the input's hint row offers "↓ to resume subagent" over the
+redrawn (other output redraws it), and by record times, not by the order the reader delivered
+them (a reader that idled with Session view hidden catches up later): a Running row gives way
+to an end recorded since (another kind, or the same kind after newer records of the agent's), and
+a stopped row to a record or model call dated after the stop was seen; a row that changes state
+is new evidence again (an agent resumed). After a stop the input's hint row offers "↓ to resume subagent" over the
 same list: its rows are read, never driven. A stop the list showed stands once its row is
-cleared, until the agent records something newer (a record or a model call) or its end is
-recorded: a stop may leave no mark, and a call it left unanswered must not make it Running
+cleared, until the agent records something dated after it (a record or a model call) or its end
+is recorded: a stop may leave no mark, and a call it left unanswered must not make it Running
 again. Those stops are kept per session for the tab's process, across a `/resume` away and back.
 The list is read with Chat on and off (Session view shows the same agents), and parsed again
 only when the terminal drew something or the agents changed, never for a session with no agents.
@@ -1097,8 +1099,8 @@ use id, so one result doesn't close other calls in the same batch. A model call 
 yet (an `api-request` record, which Claude Code writes as it sends each call, with no assistant
 or user record after it) shows the agent as Running the same way: the model may think for
 minutes without a write. For a session the process moved into with `/resume`, a model call
-counts only from the last time the live record was seen naming the session before (the move came
-after that; a `/resume` away and back keeps the first time), so a call another process left open
+counts only from the last read of that tab's own live record that still named the session before
+(the move came after that read; a scan of another tab's records does not count as one; a `/resume` away and back keeps the first time), so a call another process left open
 there does not read as live. Only model calls are cut there: the background work a `/resume`
 carries into the session (monitors, MCP tasks) keeps the process's start. Otherwise a
 write to the agent's transcript in the past two minutes suggests it is still running. A background

@@ -180,3 +180,30 @@ fn merged_records_replace_those_of_the_same_processes_in_a_scans_order() {
     super::merge_running(&mut running, &[5], Vec::new());
     assert!(!running.iter().any(|r| r.pid == 5), "a record that is gone is let go");
 }
+
+/// Re-check of a2bc7d4c (2026-12-17): rereading one tab's records (a rename or an identity check
+/// in that tab) leaves when every other process's record was read as it was, so re-identifying
+/// the other tabs from the merged records does not make their stale identity look fresh.
+#[test]
+fn a_record_read_for_another_process_leaves_this_ones_read_time() {
+    let at = |id: &str, pid| Running {
+        session_id: id.into(),
+        pid,
+        app: App::Cli,
+        account: "main".into(),
+        cwd: Default::default(),
+        version: None,
+    };
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.running = vec![at("a", 5), at("b", 9)];
+    app.note_running_seen(None, 100);
+    super::merge_running(&mut app.running, &[9], vec![at("b2", 9)]);
+    app.note_running_seen(Some(&[9]), 200);
+    let seen = |id, pid: u32| super::live_seen(&app.running, &app.running_seen, id, |p| p == pid);
+    assert_eq!(seen("a", 5), Some(100), "the other tab's record keeps its read time");
+    assert_eq!(seen("b2", 9), Some(200));
+    assert_eq!(seen("a", 9), None, "another process's record says nothing of this tab");
+    super::merge_running(&mut app.running, &[5], Vec::new());
+    app.note_running_seen(Some(&[5]), 300);
+    assert!(!app.running_seen.contains_key(&5), "a record that is gone is let go");
+}

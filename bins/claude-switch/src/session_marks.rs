@@ -77,15 +77,17 @@ impl AppState {
     ) -> bool {
         let running_changed = self.running != running;
         self.running = running;
+        let seen = self.take_running_scan_ms();
+        self.note_running_seen(None, seen);
         if running_changed {
             self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
         } else {
-            // The records are as when each tab was last identified: its session is still named,
-            // and a later move to another session (`/resume`) comes after now.
-            let now = claude_switch_core::usage::now_ms() as i64;
+            // Every record was read by this scan and is as when each tab was last identified: its
+            // session was still named then, and a later move to another session (`/resume`)
+            // comes after the scan.
             for pane in self.tabs.list.iter_mut().filter_map(|tab| tab.pane.as_mut()) {
                 if pane.pinned_id().is_some_and(|id| self.running_ids.iter().any(|r| r.eq_ignore_ascii_case(id))) {
-                    pane.note_named(now);
+                    pane.note_named(seen);
                 }
             }
         }

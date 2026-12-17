@@ -356,23 +356,36 @@ impl RunningCounts {
     }
 }
 
-/// An agent as it was when the terminal's list showed its row in a state: its recorded end, its
-/// newest record's time and its unanswered model call. What differs since is newer evidence.
+/// An agent as it was when the terminal's list showed its row in a state: its recorded end and
+/// its newest record's time then, and when the row was seen so (Unix ms). Record times, not the
+/// order the reader delivered them in, tell what is newer: a reader that idled catches up later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSeen {
     end: Option<(AgentEnd, EndSource)>,
-    activity: Option<String>,
-    request: Option<i64>,
+    activity: Option<i64>,
+    at: i64,
+}
+
+fn activity_ms(agent: &Subagent) -> Option<i64> {
+    agent.last_activity_at.as_deref().and_then(claude_switch_core::transcript::timestamp_ms)
 }
 
 impl AgentSeen {
-    fn of(agent: &Subagent) -> Self {
-        Self { end: agent.end, activity: agent.last_activity_at.clone(), request: agent.request_ms }
+    fn of(agent: &Subagent, at: i64) -> Self {
+        Self { end: agent.end, activity: activity_ms(agent), at }
     }
 
-    /// The agent recorded something since: a newer record or another model call.
+    /// An end recorded since the row turned Running: another kind, or the same kind once the
+    /// agent wrote newer records (it ran again and ended again).
+    fn ended_since(&self, agent: &Subagent) -> bool {
+        agent.end.is_some()
+            && (agent.end != self.end || activity_ms(agent).is_some_and(|at| self.activity.is_none_or(|was| at > was)))
+    }
+
+    /// The agent recorded something after the stop was seen: a record or a model call dated
+    /// later (one written before it and read late is no resumption).
     fn active_since(&self, agent: &Subagent) -> bool {
-        self.activity != agent.last_activity_at || self.request != agent.request_ms
+        activity_ms(agent).is_some_and(|at| at > self.at) || agent.request_ms.is_some_and(|at| at > self.at)
     }
 }
 
@@ -774,13 +787,13 @@ impl Model {
     }
 
     /// What the terminal's agent list says about `agent`, as far as it still holds: a Running row
-    /// gives way to an end recorded since the row took that state, a stopped row to any newer
-    /// record or model call (the list may not be readable again, as under a question), and a
-    /// stopped row since cleared stays a stop until such newer activity.
+    /// gives way to an end recorded since the row took that state, a stopped row to a record or
+    /// model call dated after the stop was seen (the list may not be readable again, as under a
+    /// question), and a stopped row since cleared stays a stop until such newer activity.
     pub fn listed_state(&self, agent: &Subagent) -> Option<Listed> {
         let seen = self.listed_seen.get(&agent.id).and_then(Option::as_ref);
         match self.listed.get(&agent.id) {
-            Some(Listed::Running) if agent.end.is_some() && seen.is_some_and(|seen| seen.end != agent.end) => None,
+            Some(Listed::Running) if seen.is_some_and(|seen| seen.ended_since(agent)) => None,
             Some(Listed::Stopped) if seen.is_some_and(|seen| seen.active_since(agent)) => None,
             Some(&state) => Some(state),
             None if agent.end.is_none()
@@ -883,6 +896,11 @@ impl Model {
 
     /// The terminal's agent list as just read; true when that changed what Chat shows.
     pub fn set_listed(&mut self, listed: BTreeMap<String, Listed>) -> bool {
+        self.set_listed_at(listed, claude_switch_core::usage::now_ms() as i64)
+    }
+
+    /// `set_listed`, the list read at `now` (Unix ms).
+    pub(super) fn set_listed_at(&mut self, listed: BTreeMap<String, Listed>, now: i64) -> bool {
         let mut seen = BTreeMap::new();
         let mut stopped = self.stopped_seen.clone();
         for (id, state) in &listed {
@@ -890,7 +908,7 @@ impl Model {
             let kept = self.listed.get(id).filter(|&old| old == state).and_then(|_| self.listed_seen.get(id).cloned());
             let now = match kept {
                 Some(Some(kept)) => Some(kept),
-                _ => self.agents.iter().find(|a| &a.id == id).map(AgentSeen::of),
+                _ => self.agents.iter().find(|a| &a.id == id).map(|a| AgentSeen::of(a, now)),
             };
             match (state, &now) {
                 (Listed::Stopped, Some(now)) => {
