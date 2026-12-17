@@ -1,4 +1,5 @@
 mod mouse;
+mod send_now;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -2443,6 +2444,8 @@ fn outgoing_room_permission_and_strip_controls() {
         queue_key(&mut pane, KeyName::Enter, now);
         assert_eq!(pane.outgoing_first, 1);
         queue_frame(&mut pane, scale, now, "");
+        queue_key(&mut pane, KeyName::Tab, now);
+        assert_eq!(pane.outgoing_focus, Some(OutgoingHit::SendNow("2".into())));
         queue_key(&mut pane, KeyName::Tab, now);
         queue_key(&mut pane, KeyName::Enter, now);
         assert_eq!(port.take_commands(), vec![Command::TakeBack { operation: 1, id: "2".into() }]);

@@ -9,6 +9,7 @@ mod children;
 pub(crate) mod listing;
 pub(crate) mod reducer;
 mod send;
+mod send_now;
 pub(crate) mod tools;
 
 #[cfg(test)]
@@ -87,6 +88,7 @@ enum PendingCall {
     Prompt { id: String },
     CancelInbox { id: String },
     Interrupt,
+    SendNow,
     SetAgent { agent: String },
     SetModel { model: ModelRef },
     Answer { seq: u64, kind: AskKind, session: String, id: String, decision: Option<Decision>, success: RequestOutcome },
@@ -270,6 +272,8 @@ pub struct Chat {
     successful_answers: VecDeque<u64>,
     acknowledged_operation: u64,
     handover_id: Option<String>,
+    /// A "Stop and send now" on its way.
+    send_now: Option<send_now::SendNow>,
 }
 
 impl Chat {
@@ -346,6 +350,7 @@ impl Chat {
             successful_answers: VecDeque::new(),
             acknowledged_operation: 0,
             handover_id: None,
+            send_now: None,
         }
     }
 
@@ -616,6 +621,9 @@ impl Chat {
             self.scheduled_wake = None;
             self.asks.on_disconnected();
             self.outbox.on_disconnected();
+            // Its answer comes from a connection that is gone. What became of the messages is
+            // read again on reconnect, as for any queued message.
+            self.send_now = None;
             self.panels.on_disconnected();
             let disc = self.actions.on_disconnected();
             if let Some(msg) = disc.notice {
@@ -1662,29 +1670,26 @@ impl Chat {
                 let actions = self.outbox.on_cancel_reply(&id, ticket, result.as_ref(), already, self.connected);
                 self.apply_outbox_actions(actions, effects);
             }
-            PendingCall::Interrupt => match result {
-                Ok(body) => {
-                    if body.get("interrupted").and_then(Value::as_bool) == Some(false) && self.connected {
-                        let generation = self.generation;
-                        self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+            PendingCall::Interrupt => self.interrupt_answered(&result, effects),
+            PendingCall::SendNow => {
+                if let Some(send_now) = &mut self.send_now {
+                    match &result {
+                        Ok(_) => send_now.answered(now, false),
+                        Err(RequestError::Lost | RequestError::Unreadable(_)) => send_now.answered(now, true),
+                        Err(RequestError::NotSent | RequestError::Refused { .. }) => {
+                            // Nothing happened on the server: the turn goes on, the messages wait.
+                            self.send_now = None;
+                            if self.run == RunState::Stopping {
+                                self.run = RunState::Running;
+                            }
+                            if matches!(result, Err(RequestError::NotSent)) {
+                                self.notice = Some(send_now::NOT_SENT.to_owned());
+                            }
+                        }
                     }
                 }
-                Err(RequestError::Refused { status, tag, message }) => {
-                    self.notice = Some(format_refusal(status, &tag, &message));
-                    if self.connected {
-                        let generation = self.generation;
-                        self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
-                    } else {
-                        self.run = RunState::Idle;
-                    }
-                }
-                Err(_) => {
-                    if self.connected {
-                        let generation = self.generation;
-                        self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
-                    }
-                }
-            },
+                self.interrupt_answered(&result, effects);
+            }
             PendingCall::SetAgent { agent } => {
                 self.in_flight_agent = None;
                 match result {
@@ -2225,6 +2230,66 @@ impl Chat {
         self.refresh_child_asks(&id, effects);
         self.read_children(id, None, effects);
     }
+
+    /// What Stop's and Send now's interrupt answers have in common: the run state is read again
+    /// when the answer leaves it open.
+    fn interrupt_answered(&mut self, result: &Result<Value, RequestError>, effects: &mut Vec<Effect>) {
+        let refresh = match result {
+            Ok(body) => body.get("interrupted").and_then(Value::as_bool) == Some(false),
+            Err(RequestError::Refused { status, tag, message }) => {
+                self.notice = Some(format_refusal(*status, tag, message));
+                if !self.connected {
+                    self.run = RunState::Idle;
+                }
+                true
+            }
+            Err(_) => true,
+        };
+        if refresh && self.connected {
+            let generation = self.generation;
+            self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+        }
+    }
+
+    /// "Stop and send now": cut off the current step and let OpenCode start the next turn with
+    /// every waiting message (`send_now` says why this is the whole of it).
+    fn send_now(&mut self, id: String, effects: &mut Vec<Effect>) {
+        if self.send_now.is_some() || !self.connected {
+            return;
+        }
+        // Only a message OpenCode holds in its inbox goes in this way.
+        let queued = |e: &send::OutboxEntry| matches!(e.phase, send::OutPhase::Queued { .. }) && e.wish.is_none();
+        if !self.outbox.entries.iter().any(|e| e.id == id && queued(e)) {
+            return;
+        }
+        let Some(session) = self.session.clone() else { return };
+        if self.run != RunState::Running {
+            self.notice = Some(send_now::NOTHING_RUNS.to_owned());
+            return;
+        }
+        if let Some(reason) = self.sending_blocked_reason() {
+            self.notice = Some(reason);
+            return;
+        }
+        let ids = self.outbox.entries.iter().filter(|e| queued(e)).map(|e| e.id.clone()).collect();
+        self.send_now = Some(send_now::SendNow::new(ids));
+        self.run = RunState::Stopping;
+        self.call(effects, Request::InterruptResume { session }, PendingCall::SendNow);
+    }
+
+    fn settle_send_now(&mut self, now: Instant) {
+        let Some(send_now) = &mut self.send_now else { return };
+        let outbox = &self.outbox;
+        match send_now.settle(now, |id| outbox.entries.iter().any(|e| e.id == id)) {
+            send_now::Settled::Waiting => {}
+            send_now::Settled::Done => self.send_now = None,
+            send_now::Settled::GaveUp(why) => {
+                self.send_now = None;
+                self.notice = Some(why.to_owned());
+            }
+        }
+    }
+
     fn apply_active_snapshot(&mut self, body: &Value, effects: &mut Vec<Effect>) {
         let Some(session) = self.session.clone() else { return };
         let active_map = body.get("data").and_then(Value::as_object).or_else(|| body.as_object());
@@ -2472,6 +2537,7 @@ impl Chat {
                     self.call(effects, Request::Interrupt { session }, PendingCall::Interrupt);
                 }
             }
+            Command::SendNow { id } => self.send_now(id, effects),
 
             Command::ViewChild(id) => {
                 if let Some(id) = id {
@@ -3215,6 +3281,7 @@ impl Chat {
                     _ => None,
                 }))
                 .collect(),
+            sending_now: self.send_now.is_some(),
             answers: AnswerProgress {
                 processed: self.answer_commands,
                 succeeded: self.successful_answers.clone(),
@@ -3277,6 +3344,7 @@ impl Chat {
             self.outbox.next_deadline(),
             self.panels.next_deadline(),
             self.actions.next_deadline(),
+            self.send_now.as_ref().and_then(send_now::SendNow::deadline),
         ]
         .into_iter()
         .flatten()
@@ -3367,6 +3435,7 @@ impl Machine for Chat {
             .chain(self.sync.as_ref().and_then(|sync| sync.inbox_snapshot.as_ref().map(|(sequence, _, _)| *sequence)))
             .min();
         self.outbox.prune_inbox_changes(oldest_snapshot);
+        self.settle_send_now(now);
         self.drain_child_reads(&mut effects);
         self.flush_updates(&mut effects);
         effects

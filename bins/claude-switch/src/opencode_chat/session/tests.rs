@@ -11,6 +11,8 @@ use crate::opencode_chat::types::{
     RunState, SendState, Status, Unsent, Update,
 };
 
+mod send_now;
+
 // ---- Test harness & Pane mirror ----------------------------------------------------------------
 
 struct Harness {

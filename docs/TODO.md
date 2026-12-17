@@ -71,6 +71,22 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   background, without stopping anything. OpenCode has no such call, so its Send now could only stop the current step
   (like Stop) and start a new turn with the message: say so on the button, never promise Claude's behaviour. First
   check on a live OpenCode 2.5.1 that an interrupted turn delivers the waiting inbox item at once and drops nothing.
+- **Typing "3" shows a wrong glyph in the message box** (owner, 2026-12-17, later). In a Claude tab, and also in an
+  OpenCode chat, typing `3` showed a character like Devanagari/Gujarati (२/ર) instead of "3". Both message boxes
+  share the editor and text drawing, so look there: font fallback or glyph lookup for that character (maybe only the
+  first character typed). First check other digits and letters, both themes and scales.
+- **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17): branch
+  `fix/opencode-hide-magic-tags` (10fd4098) hides them in the renderer; its review still found likely gaps (a
+  `[dropped` prefix flashing while streaming, tags left in later table cells by the renderer's sparse source marks,
+  the fence-after-indented-line case) and unlikely ones (selection Copy of an unfinished tag, a tag cut by the 2 MiB
+  truncation). Finish there.
+- **A message queued before Stop never goes in by itself** (2026-12-17, found while building Send now).
+  Seen on OpenCode 2.5.1 (`live_04` asserts it): send during a running tool, press Stop; the run ends
+  and the message stays in OpenCode's inbox, undelivered, until the next prompt sends it ahead of
+  that one. The row still says "Queued: goes in after the current step" and Stop and send now is
+  greyed out (nothing runs). Say what is true there, and offer a way to send it (an
+  `interrupt?resume=true` on an idle session, or Take back and send); check on a live server first
+  what `resume=true` does on an idle session.
 - **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
   (`bins/claude-switch/src/run.rs:598`) failed once on #108's head 550cc5ae in the local Windows release tests: running
   `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
@@ -502,6 +518,19 @@ Memory, CPU, sessions, first checks:
   Copy and selections all come from that one decision, and a copy reads as Markdown the way the drawing does (a tag
   glued to `~~~` leaves no fence behind). What is stored and sent is unchanged.
 
+- **Send now in the OpenCode chat** (owner, 2026-12-17). A queued row has **Stop and send now**
+  beside Take back: `interrupt?resume=true` cuts off the step as Stop does, and OpenCode starts the
+  next turn with every waiting message. Checked first on a live OpenCode 2.5.1 with the stub model:
+  after Stop (`resume=false`) a waiting message stays in the inbox, undelivered for the 10 s watched,
+  until the next prompt (then once, ahead of it); with `resume=true` each waiting message went in once,
+  in order, about 250 ms after the call, during a running tool and during streamed text. So the
+  messages stay in OpenCode's inbox throughout: nothing is taken back and sent again, nothing is
+  held by Switch, and Take back keeps working. Greyed out unless a step runs; Tab and Enter reach it;
+  a tooltip says it cuts off the step as Stop does. Tests: `session/tests/send_now.rs` (accepted,
+  not sent, refused, no answer then lost, connection lost, turn ending by itself, no next turn,
+  Take back during it with pictures and paste cards, Take back losing the race, not running),
+  `view/opencode/tests/send_now.rs`, `live_27`. A turn that OpenCode does not resume is reported
+  after 5 s and the message stays queued; that case was only seen in unit tests.
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.

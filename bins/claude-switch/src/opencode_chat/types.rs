@@ -657,6 +657,9 @@ pub struct Status {
     pub revert: Option<RevertInfo>,
     pub revert_busy: Option<RevertBusy>,
     pub outgoing: Vec<Outgoing>,
+    /// A "Stop and send now" is on its way: the step is being cut off so that the waiting
+    /// messages go in as the next turn.
+    pub sending_now: bool,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
@@ -750,6 +753,12 @@ pub enum Command {
         id: String,
     },
     Stop,
+    /// "Stop and send now" on queued message `id`: cuts off the current step as Stop does, and
+    /// OpenCode then starts the next turn with every waiting message. OpenCode has no way to hand
+    /// a message to a step that is still running (Claude Code's `chat:sendNow`).
+    SendNow {
+        id: String,
+    },
     Earlier,
     Agent(String),
     Model(ModelRef),
@@ -864,6 +873,11 @@ pub enum Request {
     Interrupt {
         session: String,
     },
+    /// Interrupt with `resume=true`: the step ends as with [`Request::Interrupt`] and OpenCode
+    /// starts the next turn with what waits in the inbox, each item delivered once.
+    InterruptResume {
+        session: String,
+    },
     Agents {
         folder: PathBuf,
     },
@@ -964,9 +978,10 @@ impl Request {
     pub(crate) fn revert_precondition(&self) -> Option<(&str, RevertPrecondition<'_>)> {
         match self {
             Self::RevertStage { session, .. } => Some((session, RevertPrecondition::Stage)),
-            Self::Prompt { session, .. } | Self::RunCommand { session, .. } | Self::Compact { session } => {
-                Some((session, RevertPrecondition::Unstaged))
-            }
+            Self::Prompt { session, .. }
+            | Self::RunCommand { session, .. }
+            | Self::Compact { session }
+            | Self::InterruptResume { session } => Some((session, RevertPrecondition::Unstaged)),
             Self::CommitRevertPrompt { session, expected, .. } | Self::RevertClear { session, expected } => {
                 Some((session, RevertPrecondition::Confirmed(expected)))
             }

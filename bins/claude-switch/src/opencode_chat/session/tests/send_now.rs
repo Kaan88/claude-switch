@@ -1,0 +1,257 @@
+//! "Stop and send now": one `interrupt?resume=true`, the messages staying in OpenCode's inbox
+//! until delivered, so each goes in once and none is lost whatever the answer.
+
+use super::*;
+use crate::opencode_chat::session::send_now::{NOT_SENT, NOTHING_RUNS, SETTLE, STILL_QUEUED, UNCONFIRMED};
+
+fn event(h: &mut Harness, id: &str, kind: &str, data: Value) -> Vec<Effect> {
+    h.feed(Input::Event { generation: 1, event: json!({"id": id, "type": kind, "data": data}) })
+}
+
+fn execution(h: &mut Harness, id: &str, kind: &str) {
+    event(h, id, &format!("session.execution.{kind}"), json!({"sessionID": "ses_001"}));
+}
+
+fn delivered(h: &mut Harness, id: &str) {
+    event(h, &format!("del_{id}"), "session.inbox.delivered", json!({"sessionID": "ses_001", "inboxID": id}));
+}
+
+/// A running turn with `texts` queued in OpenCode's inbox. Returns their ids.
+fn running_with_queued(texts: &[PromptText]) -> (Harness, Vec<String>) {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    execution(&mut h, "start", "started");
+    let mut ids = Vec::new();
+    for text in texts {
+        let id = new_message_id();
+        h.feed(Input::Command(Command::Send { operation: 1, id: id.clone(), text: text.clone() }));
+        let (ticket, _) = h.take_call(|r| matches!(r, Request::Prompt { id: p, .. } if *p == id)).expect("prompt");
+        h.reply(ticket, Ok(json!({"data": {"id": id}})));
+        ids.push(id);
+    }
+    assert_eq!(h.status.run, RunState::Running);
+    assert!(h.status.outgoing.iter().all(|o| o.state == SendState::Queued));
+    (h, ids)
+}
+
+fn send_now(h: &mut Harness, id: &str) -> Option<u64> {
+    h.feed(Input::Command(Command::SendNow { id: id.to_owned() }));
+    h.take_call(|r| matches!(r, Request::InterruptResume { session } if session == "ses_001")).map(|(t, _)| t)
+}
+
+fn interrupts(h: &Harness) -> usize {
+    h.all_calls.iter().filter(|r| matches!(r, Request::InterruptResume { .. } | Request::Interrupt { .. })).count()
+}
+
+/// The prompt shows in the conversation this many times.
+fn shown(h: &Harness, text: &str) -> usize {
+    h.items.values().filter(|i| matches!(&i.kind, ItemKind::Prompt { text: t, .. } if t == text)).count()
+}
+
+fn tick_after(h: &mut Harness, wait: Duration) {
+    h.advance(wait);
+    h.feed(Input::Tick);
+}
+
+#[test]
+fn an_accepted_send_now_cuts_the_step_and_every_waiting_message_goes_in_once() {
+    let (mut h, ids) = running_with_queued(&["first".into(), "second".into()]);
+    let ticket = send_now(&mut h, &ids[1]).expect("interrupt with resume");
+    assert!(h.status.sending_now);
+    assert_eq!(h.status.run, RunState::Stopping);
+    assert_eq!(h.cancel_count(), 0, "the messages stay in OpenCode's inbox");
+
+    // A second Send now while the first is on its way does nothing.
+    assert!(send_now(&mut h, &ids[0]).is_none());
+    assert!(send_now(&mut h, &ids[1]).is_none());
+    assert_eq!(interrupts(&h), 1);
+
+    h.reply(ticket, Ok(json!({"interrupted": true})));
+    assert!(h.status.sending_now, "waits for the messages to go in");
+    execution(&mut h, "stopped", "interrupted");
+    execution(&mut h, "next", "started");
+    assert_eq!(h.status.run, RunState::Running);
+    delivered(&mut h, &ids[0]);
+    assert!(h.status.sending_now, "one message still waits");
+    delivered(&mut h, &ids[1]);
+    assert!(!h.status.sending_now);
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!((shown(&h, "first"), shown(&h, "second")), (1, 1));
+    assert_eq!(h.prompt_count(), 2, "each message was posted once, by its own Send");
+    assert!(h.put_backs.is_empty());
+    assert_eq!(h.status.notice, None);
+
+    // Nothing is left to time out.
+    tick_after(&mut h, SETTLE * 2);
+    assert_eq!(h.status.notice, None);
+}
+
+#[test]
+fn a_send_now_that_never_left_this_computer_leaves_the_turn_and_the_queue_as_they_were() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.reply(ticket, Err(RequestError::NotSent));
+    assert!(!h.status.sending_now);
+    assert_eq!(h.status.run, RunState::Running);
+    assert_eq!(h.status.notice.as_deref(), Some(NOT_SENT));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert!(h.put_backs.is_empty() && h.prompt_count() == 1 && h.cancel_count() == 0);
+    assert!(h.take_call(|r| matches!(r, Request::Active)).is_some(), "the run state is read again");
+
+    // It can be asked again.
+    assert!(send_now(&mut h, &ids[0]).is_some());
+}
+
+#[test]
+fn a_refused_send_now_says_why_and_keeps_the_message_queued() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.reply(ticket, Err(RequestError::Refused { status: 500, tag: "Boom".into(), message: "secret".into() }));
+    assert!(!h.status.sending_now);
+    assert_eq!(h.status.run, RunState::Running);
+    let notice = h.status.notice.clone().unwrap();
+    assert!(notice.contains("HTTP 500") && !notice.contains("secret"), "{notice}");
+    assert_eq!(h.status.outgoing.len(), 1);
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert!(h.put_backs.is_empty() && h.prompt_count() == 1);
+}
+
+#[test]
+fn while_the_server_does_not_answer_nothing_is_sent_twice_or_lost() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    // No answer and no event for a long time: still on its way, nothing repeated.
+    for _ in 0..6 {
+        tick_after(&mut h, Duration::from_secs(10));
+    }
+    assert!(h.status.sending_now);
+    assert_eq!(h.status.run, RunState::Stopping);
+    assert_eq!(h.status.outgoing.len(), 1);
+    assert_eq!((interrupts(&h), h.prompt_count(), h.cancel_count()), (1, 1, 0));
+    assert!(h.put_backs.is_empty());
+
+    // The link gives up on the call: it may or may not have reached OpenCode.
+    h.reply(ticket, Err(RequestError::Lost));
+    assert!(h.status.sending_now);
+    assert!(h.take_call(|r| matches!(r, Request::Active)).is_some());
+    tick_after(&mut h, SETTLE);
+    assert!(!h.status.sending_now);
+    assert_eq!(h.status.notice.as_deref(), Some(UNCONFIRMED));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued, "still there to take back");
+    assert_eq!((interrupts(&h), h.prompt_count(), h.cancel_count()), (1, 1, 0));
+}
+
+#[test]
+fn a_lost_connection_ends_the_send_now_and_keeps_the_message() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    send_now(&mut h, &ids[0]).unwrap();
+    h.feed(Input::Link(LinkState::Connecting));
+    assert!(!h.status.sending_now);
+    assert_eq!(h.status.outgoing.len(), 1);
+    assert!(h.put_backs.is_empty() && h.prompt_count() == 1);
+}
+
+#[test]
+fn a_turn_that_ends_by_itself_before_the_interrupt_lands_delivers_each_message_once() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    // The step ended on its own: OpenCode steered the message in and the turn finished.
+    delivered(&mut h, &ids[0]);
+    assert!(!h.status.sending_now, "the message went in");
+    execution(&mut h, "done", "succeeded");
+    h.reply(ticket, Ok(json!({"interrupted": false})));
+    assert!(h.take_call(|r| matches!(r, Request::Active)).is_some(), "run state read again");
+    assert_eq!(h.status.run, RunState::Idle);
+    assert_eq!(shown(&h, "waiting"), 1);
+    assert_eq!((h.prompt_count(), h.cancel_count()), (1, 0));
+    assert_eq!(h.status.notice, None);
+    tick_after(&mut h, SETTLE * 2);
+    assert_eq!(h.status.notice, None);
+}
+
+#[test]
+fn opencode_not_starting_the_next_turn_is_said_and_the_message_stays_queued() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.reply(ticket, Ok(json!({"interrupted": true})));
+    execution(&mut h, "stopped", "interrupted");
+    assert_eq!(h.status.run, RunState::Idle);
+    tick_after(&mut h, SETTLE - Duration::from_millis(1));
+    assert!(h.status.sending_now);
+    assert!(h.wakes.iter().any(|&at| at <= h.now + Duration::from_millis(1)), "a wake is asked for");
+    tick_after(&mut h, Duration::from_millis(1));
+    assert!(!h.status.sending_now);
+    assert_eq!(h.status.notice.as_deref(), Some(STILL_QUEUED));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert_eq!((h.prompt_count(), h.cancel_count()), (1, 0));
+}
+
+#[test]
+fn take_back_during_send_now_returns_the_text_once_with_its_pictures_and_pastes() {
+    let picture = claude_switch_core::transcript::Picture::inline("image/png", vec![7; 64]);
+    let full = "see [Pasted text #1 +3 lines]".to_owned();
+    let original = PromptText {
+        pastes: std::iter::once(4..full.len()).collect(),
+        full,
+        pictures: vec![picture].into(),
+        ..Default::default()
+    };
+    let (mut h, ids) = running_with_queued(std::slice::from_ref(&original));
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: ids[0].clone() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).expect("cancel");
+    let effects = h.reply(cancel, Ok(json!(null)));
+    let back: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Update(Update::PutBack { text, .. }) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(back, vec![original]);
+    assert!(!h.status.sending_now, "nothing is left to send now");
+    h.reply(ticket, Ok(json!({"interrupted": true})));
+    execution(&mut h, "stopped", "interrupted");
+    tick_after(&mut h, SETTLE * 2);
+    assert_eq!(h.put_backs.len(), 1);
+    assert_eq!(shown(&h, &back[0].full), 0);
+    assert_eq!(h.status.notice, None);
+}
+
+#[test]
+fn take_back_that_loses_the_race_to_send_now_says_it_was_delivered() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: ids[0].clone() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    h.reply(ticket, Ok(json!({"interrupted": true})));
+    execution(&mut h, "stopped", "interrupted");
+    execution(&mut h, "next", "started");
+    delivered(&mut h, &ids[0]);
+    h.reply(cancel, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: String::new() }));
+    assert!(h.put_backs.is_empty(), "delivered, so not put back as well");
+    assert_eq!(shown(&h, "waiting"), 1);
+    assert!(!h.status.sending_now);
+    assert!(h.status.notice.as_deref().unwrap_or_default().contains("already delivered"));
+}
+
+#[test]
+fn send_now_needs_a_running_step_and_a_queued_message() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    // An id that is not queued does nothing.
+    assert!(send_now(&mut h, "msg_unknown").is_none());
+    assert_eq!(h.status.notice, None);
+
+    execution(&mut h, "end", "succeeded");
+    assert_eq!(h.status.run, RunState::Idle);
+    assert!(send_now(&mut h, &ids[0]).is_none());
+    assert_eq!(h.status.notice.as_deref(), Some(NOTHING_RUNS));
+    assert!(!h.status.sending_now);
+
+    // While Stop is on its way, Send now waits for nothing: it is not taken.
+    execution(&mut h, "again", "started");
+    h.feed(Input::Command(Command::Stop));
+    assert!(send_now(&mut h, &ids[0]).is_none());
+    assert_eq!(interrupts(&h), 1);
+}

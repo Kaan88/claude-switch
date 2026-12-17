@@ -1683,3 +1683,76 @@ fn live_25_paste_card() {
 fn live_26_pictures() {
     ui::pictures();
 }
+
+#[test]
+#[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
+fn live_27_stop_and_send_now_cuts_the_step_and_each_waiting_message_goes_in_once() {
+    let (reg, workspace) = guard::server("main");
+    let raw = raw_client(&reg);
+    let hub = Hub::with_config(live_hub_config(reg));
+    let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
+    win.wait_ready();
+
+    // Once during a 15 s tool, once during slowly streamed text.
+    for (label, scenario) in [("tool", "slow-tool"), ("text", "slow-answer")] {
+        win.send_text(&format!("[SCENARIO:{scenario}] Send now {label} turn."));
+        win.wait_until(TIMEOUT, "step running", |w| {
+            w.status.run == RunState::Running
+                && (!w.tool_items().is_empty() || w.assistant_texts().iter().any(|t| t.contains("chunk-02")))
+        });
+        let first = format!("[SCENARIO:plain] Send now {label} first.");
+        let second = format!("[SCENARIO:plain] Send now {label} second.");
+        let first_id = win.send_text(&first);
+        win.send_text(&second);
+        win.wait_until(TIMEOUT, "both queued", |w| {
+            w.status.outgoing.iter().filter(|o| o.state == SendState::Queued).count() == 2
+        });
+
+        let asked = Instant::now();
+        win.send(Command::SendNow { id: first_id });
+        win.wait_until(TIMEOUT, "both delivered as the next turn and that turn done", |w| {
+            w.status.outgoing.is_empty()
+                && !w.status.sending_now
+                && w.status.run == RunState::Idle
+                && w.count_prompt(&first) == 1
+                && w.count_prompt(&second) == 1
+        });
+        assert!(asked.elapsed() < Duration::from_secs(8), "it did not wait for the step: {:?}", asked.elapsed());
+        assert_eq!(win.count_assistant("Slow tool ended."), 0, "the step was cut off");
+        assert!(win.put_backs.is_empty(), "nothing came back to the box: {:?}", win.put_backs);
+        assert_eq!(win.status.notice, None);
+        let prompts = win.prompt_texts();
+        let at = |needle: &str| prompts.iter().position(|t| t.contains(needle)).unwrap();
+        assert!(at(&format!("{label} turn.")) < at(&first) && at(&first) < at(&second), "{prompts:?}");
+
+        // OpenCode holds nothing more and has each message once.
+        let session = win.status.session.clone().unwrap();
+        let inbox = raw.call(&Request::Inbox { session: session.clone() }, &CancelHandle::new()).expect("inbox");
+        assert_eq!(inbox["data"], json!([]), "{inbox}");
+        let history = raw.call(&Request::Messages { session, cursor: None }, &CancelHandle::new()).expect("history");
+        let user = |needle: &str| {
+            history["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["type"] == "user" && m.to_string().contains(needle))
+                .count()
+        };
+        assert_eq!((user(&first), user(&second)), (1, 1));
+    }
+
+    // With nothing running there is nothing to stop: the message stays queued.
+    win.send_text("[SCENARIO:slow-tool] Send now after Stop.");
+    win.wait_until(TIMEOUT, "tool running", |w| w.status.run == RunState::Running && !w.tool_items().is_empty());
+    let waiting = win.send_text("[SCENARIO:plain] Send now waits for nothing.");
+    win.wait_until(TIMEOUT, "queued", |w| w.status.outgoing.iter().any(|o| o.state == SendState::Queued));
+    win.send(Command::Stop);
+    win.wait_until(TIMEOUT, "stopped", |w| w.status.run == RunState::Idle);
+    win.send(Command::SendNow { id: waiting.clone() });
+    win.wait_until(TIMEOUT, "refused with a notice", |w| w.status.notice.is_some());
+    assert!(!win.status.sending_now);
+    assert_eq!(win.status.outgoing[0].state, SendState::Queued);
+    win.send(Command::TakeBack { operation: 2, id: waiting });
+    win.wait_until(TIMEOUT, "taken back", |w| w.status.outgoing.is_empty());
+    assert_eq!(win.count_prompt("Send now waits for nothing."), 0);
+}

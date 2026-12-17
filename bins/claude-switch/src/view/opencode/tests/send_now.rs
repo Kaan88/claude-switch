@@ -1,0 +1,107 @@
+//! "Stop and send now" on a queued row: what it says, when it can be used, the keyboard and its tip.
+use super::*;
+use crate::view::opencode::{SEND_NOW_LABEL, SEND_NOW_NOTE, SEND_NOW_TIP};
+
+fn queued(run: RunState, sending_now: bool) -> Status {
+    let mut st = ready_status();
+    st.run = run;
+    st.sending_now = sending_now;
+    st.outgoing = vec![
+        Outgoing { id: "q1".into(), text: "waiting next step".into(), state: SendState::Queued },
+        Outgoing { id: "q2".into(), text: "and this".into(), state: SendState::Queued },
+    ];
+    st
+}
+
+fn pane_with(st: Status, now: Instant) -> (OpenCodePane, FakePort) {
+    let port = FakePort::new();
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    (pane, port)
+}
+
+fn send_now(id: &str) -> OutgoingHit {
+    OutgoingHit::SendNow(id.into())
+}
+
+fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {
+    pane.outgoing_tips.iter().find(|(_, h)| *h == send_now(id)).map(|(r, _)| *r).expect("Send now drawn")
+}
+
+#[test]
+fn the_button_says_it_stops_the_step_and_never_promises_claudes_send_now() {
+    assert_eq!(SEND_NOW_LABEL, "Stop and send now");
+    assert!(SEND_NOW_TIP.contains("Cuts off") && SEND_NOW_TIP.contains("as Stop does"), "{SEND_NOW_TIP}");
+    assert!(!SEND_NOW_TIP.contains("background"), "OpenCode moves nothing to the background");
+}
+
+#[test]
+fn a_queued_row_offers_stop_and_send_now_only_while_a_step_runs() {
+    let now = Instant::now();
+    for (run, sending_now) in
+        [(RunState::Idle, false), (RunState::Stopping, false), (RunState::Broken, false), (RunState::Running, true)]
+    {
+        let (mut pane, port) = pane_with(queued(run.clone(), sending_now), now);
+        // Shown, but takes no click and no keyboard focus.
+        let r = tip_rect(&pane, "q1");
+        assert!(pane.outgoing_hit_rect(&send_now("q1")).is_none(), "{run:?} {sending_now}");
+        click(&mut pane, r, now);
+        assert!(port.take_commands().is_empty(), "{run:?} {sending_now}");
+        // Take back still works.
+        let take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("q1".into())).expect("Take back");
+        click(&mut pane, take, now);
+        assert!(matches!(&port.take_commands()[..], [Command::TakeBack { id, .. }] if id == "q1"));
+    }
+
+    let (mut pane, port) = pane_with(queued(RunState::Running, false), now);
+    let r = pane.outgoing_hit_rect(&send_now("q2")).expect("enabled while running");
+    click(&mut pane, r, now);
+    assert_eq!(port.take_commands(), vec![Command::SendNow { id: "q2".into() }]);
+}
+
+#[test]
+fn while_it_goes_the_rows_say_so() {
+    let now = Instant::now();
+    let (pane, _) = pane_with(queued(RunState::Stopping, true), now);
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let rows = pane.measure_outgoing(&mut p, 600.0);
+    assert!(rows.iter().all(|r| r.note == SEND_NOW_NOTE));
+    let (pane, _) = pane_with(queued(RunState::Running, false), now);
+    let rows = pane.measure_outgoing(&mut p, 600.0);
+    assert!(rows.iter().all(|r| r.note.starts_with("Queued")));
+}
+
+#[test]
+fn the_keyboard_reaches_it_and_stays_on_the_row_afterwards() {
+    let now = Instant::now();
+    let (mut pane, port) = pane_with(queued(RunState::Running, false), now);
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, now);
+    assert_eq!(pane.outgoing_focus, Some(send_now("q1")), "Tab goes to the first queued row's first button");
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::SendNow { id: "q1".into() }]);
+    assert_eq!(pane.outgoing_focus, Some(OutgoingHit::TakeBack("q1".into())));
+}
+
+#[test]
+fn its_tip_shows_after_the_delay_enabled_or_not_and_a_press_hides_it() {
+    let now = Instant::now();
+    for run in [RunState::Running, RunState::Idle] {
+        let (mut pane, _) = pane_with(queued(run, false), now);
+        let r = tip_rect(&pane, "q1");
+        pane.pointer_move(r.cx(), r.cy(), now);
+        assert!(pane.tip.shown().is_none());
+        let due = pane.next_deadline().expect("the tip waits");
+        assert!(pane.tick(due));
+        assert_eq!(pane.tip.shown().map(|o| o.text.as_str()), Some(SEND_NOW_TIP));
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, due);
+        pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), due);
+        assert!(pane.tip.shown().is_none());
+        // Elsewhere: none.
+        pane.pointer_move(5.0, 5.0, due);
+        assert!(pane.tip.waiting().is_none());
+    }
+}

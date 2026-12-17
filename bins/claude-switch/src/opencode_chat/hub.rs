@@ -1600,6 +1600,7 @@ fn is_urgent(request: &Request) -> bool {
     matches!(
         request,
         Request::Interrupt { .. }
+            | Request::InterruptResume { .. }
             | Request::PermissionReply { .. }
             | Request::FormReply { .. }
             | Request::FormCancel { .. }

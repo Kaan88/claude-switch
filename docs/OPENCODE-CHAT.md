@@ -214,6 +214,11 @@ through `tools/opencode-record/live.py` only.
 5. A message keeps one id for its whole life and is never sent again by itself. When the answer to a
    send is lost, look for the id in the messages and the inbox; if it is in neither, say so and let
    the user send it again. A resend can bring back a cancelled message.
+6. **Stop and send now** on a queued message is `interrupt?resume=true`: the step is cut off as Stop cuts
+   it off (`resume=false`), and OpenCode then starts the next turn with every message in the inbox. The
+   messages stay in OpenCode's inbox until delivered, so Switch holds no text meanwhile and Take back
+   still works. The button says it stops: OpenCode has no way to hand a message to a running step, as
+   Claude Code's `chat:sendNow` does (owner, 2026-12-17). Offered only while a step runs.
 
 ## Cut from the full plan (kept there)
 

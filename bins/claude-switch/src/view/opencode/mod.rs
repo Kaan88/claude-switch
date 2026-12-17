@@ -29,6 +29,7 @@ use mdshared_ui::termview::Scheme;
 use mdshared_ui::textfield::Preedit;
 use mdshared_ui::textfield::{EditLabels, FieldArea, FieldColors, FieldHit, FieldInput, FieldOutcome};
 use mdshared_ui::theme::Palette;
+use mdshared_ui::tooltip::{Over, Tooltip};
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
@@ -64,6 +65,14 @@ const OUTGOING_BTN_H: f32 = 22.0;
 const WELCOME_H: f32 = 112.0;
 /// Minimum conversation height before shrinking the outgoing band.
 const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
+/// A queued message's "Stop and send now". OpenCode cannot hand a message to a running step as
+/// Claude Code's Send now does, so the button says what it does: it stops the step (owner).
+const SEND_NOW_LABEL: &str = "Stop and send now";
+const SEND_NOW_TIP: &str = "Cuts off OpenCode's current step, as Stop does, and starts the next turn with the waiting \
+                            messages. Only while OpenCode is working.";
+const SEND_NOW_NOTE: &str = "Stopping the step to send it now…";
+/// Widest a wrapped tooltip gets.
+const TIP_W: f32 = 320.0;
 
 /// What `OpenCodePane` asks its host (tab/window) to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +93,8 @@ enum OutgoingHit {
     Next,
     Resend(String),
     TakeBack(String),
+    /// "Stop and send now" on a queued message.
+    SendNow(String),
 }
 
 const STRIP_H: f32 = 32.0;
@@ -200,6 +211,9 @@ pub struct OpenCodePane {
     outgoing_first: usize,
     outgoing_last_start: usize,
     outgoing_hits: Vec<(Rect, OutgoingHit)>,
+    /// Drawn outgoing buttons with a tooltip, enabled or not.
+    outgoing_tips: Vec<(Rect, OutgoingHit)>,
+    tip: Tooltip<OutgoingHit>,
     outgoing_hover: Option<OutgoingHit>,
     outgoing_pressed: Option<OutgoingHit>,
     conv_menu: Option<Menu<u32>>,
@@ -290,6 +304,8 @@ impl OpenCodePane {
             outgoing_first: 0,
             outgoing_last_start: 0,
             outgoing_hits: Vec::new(),
+            outgoing_tips: Vec::new(),
+            tip: Tooltip::new(),
             outgoing_hover: None,
             outgoing_pressed: None,
             conv_menu: None,
@@ -675,6 +691,7 @@ impl OpenCodePane {
             self.find_input.deadline(),
             self.working_deadline,
             self.anim_deadline,
+            self.tip.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -728,6 +745,7 @@ impl OpenCodePane {
         }
         changed |= self.ui.scroll_tick(now);
         changed |= self.panel.scroll_tick(now);
+        changed |= self.tip.tick(now);
         changed
     }
 
@@ -802,6 +820,7 @@ impl OpenCodePane {
         if !focused {
             self.ui.suspend_motion();
             self.working_deadline = None;
+            self.tip.hide();
             return self.lost_press() | self.revert.close() | changed;
         }
         changed
@@ -822,6 +841,7 @@ impl OpenCodePane {
     pub fn pointer_left(&mut self) -> bool {
         self.mouse = (-1.0, -1.0);
         self.outgoing_hover = None;
+        self.tip.hide();
         self.find_hover = None;
         self.composer.pointer_left();
         self.revert.pointer_left();
@@ -1133,7 +1153,23 @@ impl OpenCodePane {
         }
         self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
         self.ui.draw_overlay(p, pal, area, &self.model, self.mouse, 10.);
+        self.draw_tip(p, pal, area);
         self.anim_deadline = self.anim.end_frame();
+    }
+
+    /// The tip of the button under the pointer, or of the one the keyboard is on, where it is now.
+    fn draw_tip(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
+        let key = self.tip.shown().map(|o| o.key.clone()).or_else(|| {
+            let focused = self.outgoing_focus.clone().filter(|_| self.window_focused);
+            focused.filter(|f| self.outgoing_hits.iter().any(|(_, h)| h == f))
+        });
+        let Some(key) = key else { return };
+        let Some(&(anchor, _)) = self.outgoing_tips.iter().find(|(_, h)| *h == key) else {
+            self.tip.hide();
+            return;
+        };
+        mdshared_ui::overlay::Bubble::tip_wrapped(p, SEND_NOW_TIP, anchor, area.right(), area.bottom(), TIP_W)
+            .draw(p, pal);
     }
 
     fn is_welcome(&self) -> bool {
@@ -1277,9 +1313,13 @@ impl OpenCodePane {
             let (note, warn, buttons) = match effective_state {
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
                 SendState::Queued => (
-                    "Queued: goes in after the current step".to_owned(),
+                    if self.status.sending_now { SEND_NOW_NOTE } else { "Queued: goes in after the current step" }
+                        .to_owned(),
                     false,
-                    vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")],
+                    vec![
+                        (OutgoingHit::SendNow(item.id.clone()), SEND_NOW_LABEL),
+                        (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
+                    ],
                 ),
                 SendState::Cancelling => ("Taking back…".to_owned(), false, Vec::new()),
                 SendState::CancelUnconfirmed => (
@@ -1368,6 +1408,7 @@ impl OpenCodePane {
         mouse: (f32, f32),
     ) {
         self.outgoing_hits.clear();
+        self.outgoing_tips.clear();
         self.outgoing_last_start = if area.h <= STRIP_H { rows.len().saturating_sub(1) } else { 0 };
         self.outgoing_first = self.outgoing_first.min(self.outgoing_last_start);
         if self.outgoing_last_start == 0 {
@@ -1508,6 +1549,17 @@ impl OpenCodePane {
                 || r.y < clip_area.y
                 || r.bottom() > clip_area.bottom()
             {
+                x -= 6.0;
+                continue;
+            }
+            let enabled = self.outgoing_enabled(hit);
+            if matches!(hit, OutgoingHit::SendNow(_)) {
+                self.outgoing_tips.push((r, hit.clone()));
+            }
+            if !enabled {
+                // Shown so the choice is known, but it takes no click and no keyboard focus.
+                p.frame(r, OUTGOING_BTN_H / 2.0, pal.page, edge);
+                p.text_center(Face::Semibold, 11.5, r, label, pal.faint);
                 x -= 6.0;
                 continue;
             }
@@ -2000,6 +2052,19 @@ impl OpenCodePane {
                     }
                 }
             }
+            OutgoingHit::SendNow(id) => {
+                if !self.outgoing_enabled(&OutgoingHit::SendNow(id.clone())) {
+                    return;
+                }
+                if self.port.send(Command::SendNow { id: id.clone() }) {
+                    // It is disabled now: keep the keyboard on the same row.
+                    if self.outgoing_focus.as_ref().is_some_and(|f| matches!(f, OutgoingHit::SendNow(_))) {
+                        self.outgoing_focus = Some(OutgoingHit::TakeBack(id));
+                    }
+                } else {
+                    self.composer.set_notice("Could not send Stop and send now right now — try again.");
+                }
+            }
             OutgoingHit::TakeBack(id) => {
                 if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
                     && !self.has_pending_or_staged_take_back(&id)
@@ -2013,6 +2078,27 @@ impl OpenCodePane {
                 }
             }
         }
+    }
+
+    /// Whether an outgoing button can be used now. "Stop and send now" needs a step to stop, and
+    /// waits for one already on its way.
+    fn outgoing_enabled(&self, hit: &OutgoingHit) -> bool {
+        match hit {
+            OutgoingHit::SendNow(id) => {
+                matches!(self.status.link, LinkState::Ready { .. })
+                    && self.status.run == RunState::Running
+                    && !self.status.sending_now
+                    && !self.has_pending_or_staged_take_back(id)
+                    && self.status.outgoing.iter().any(|o| o.id == *id && o.state == SendState::Queued)
+            }
+            _ => true,
+        }
+    }
+
+    /// The tooltip anchor of a drawn button, enabled or not.
+    fn tip_under(&self, x: f32, y: f32) -> Option<Over<OutgoingHit>> {
+        let (anchor, key) = self.outgoing_tips.iter().rev().find(|(r, _)| r.contains(x, y))?;
+        Some(Over { key: key.clone(), text: SEND_NOW_TIP.to_owned(), anchor: *anchor })
     }
 
     fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {
@@ -2064,6 +2150,20 @@ impl OpenCodePane {
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
+        let ev = self.pointer_move_inner(x, y, now);
+        // Over a popup or the side panel's overlay the buttons below show no tip.
+        let covered = self.ui.overlay_open()
+            || self.panel.overlay_open()
+            || self.conv_menu.is_some()
+            || self.find_input.menu_open()
+            || self.asks.menu_open()
+            || self.composer.popup_open();
+        let over = if covered { None } else { self.tip_under(x, y) };
+        let tip = self.tip.hover_at(now, over, (x, y));
+        ev.or(tip.then_some(PaneEvent::Redraw))
+    }
+
+    fn pointer_move_inner(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
         self.mouse = (x, y);
         if self.ui.overlay_open() {
             return self.ui.moved(x, y).then_some(PaneEvent::Redraw);
@@ -2152,6 +2252,7 @@ impl OpenCodePane {
         now: Instant,
     ) -> Option<PaneEvent> {
         let had_preedit = self.has_preedit();
+        self.tip.press(self.tip_under(x, y).map(|o| o.key));
         let ev = self.pointer_press_inner(x, y, button, clicks, mods, now);
         self.sync_ime_surface(had_preedit);
         ev
@@ -2441,6 +2542,7 @@ impl OpenCodePane {
     }
 
     fn wheel_input(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant, precise: bool) -> Option<PaneEvent> {
+        self.tip.hide();
         if self.ui.overlay_open() {
             return Some(PaneEvent::Redraw);
         }
@@ -2499,6 +2601,7 @@ impl OpenCodePane {
         now: Instant,
     ) -> Option<PaneEvent> {
         let had_preedit = self.has_preedit();
+        self.tip.hide();
         let ev = self.key_inner(name, mods, text, repeat, now);
         self.sync_ime_surface(had_preedit);
         ev
