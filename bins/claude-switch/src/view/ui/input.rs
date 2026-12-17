@@ -367,6 +367,7 @@ impl Ui {
             Action::Attach => {}
             Action::Earlier => {
                 self.navigate();
+                self.motion.cancel_follow();
                 self.offset = 0.0;
                 self.follow.scrolled(0.0, self.max.max(2.0));
                 m.earlier();

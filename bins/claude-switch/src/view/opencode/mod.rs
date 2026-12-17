@@ -2538,8 +2538,14 @@ impl OpenCodePane {
             }
         }
 
-        // 6. Conversation selection copy/select-all/escape when conversation owns it.
+        // 6. The editor consumes navigation even when its caret cannot move.
         if let Some(name) = name {
+            if self.conv_focused
+                && matches!(name, KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End)
+                && self.ui.key(name, mods)
+            {
+                return Some(PaneEvent::Redraw);
+            }
             if matches!(name, KeyName::Char('c' | 'C'))
                 && mods.ctrl
                 && !mods.alt

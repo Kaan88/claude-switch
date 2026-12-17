@@ -681,6 +681,101 @@ fn model_agent_and_terminal_toolbar_controls_work_including_search_and_variants(
     );
 }
 
+fn navigation_pane(port: &FakePort, now: Instant) -> OpenCodePane {
+    port.push(Update::Items {
+        message_ids: Arc::new((1..=50).map(|i| (i, format!("m{i}"))).collect()),
+        reset: true,
+        upsert: (1..=50).map(|offset| (ItemId { offset, block: 0 }, prompt_item("A transcript message"))).collect(),
+        remove: vec![],
+    });
+    port.push_status(Status { has_earlier: true, ..ready_status() });
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "abc\ndef\nghi".into());
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    pane
+}
+
+#[test]
+fn navigation_keys_follow_focus_during_history_restore() {
+    use crate::opencode_chat_tab::ChatPane;
+    let now = Instant::now();
+    let mut source = navigation_pane(&FakePort::new(), now);
+    source.wheel(300., 200., 0., 1000., now);
+    for name in [KeyName::PageUp, KeyName::PageDown, KeyName::Home, KeyName::End] {
+        for conversation in [true, false] {
+            let port = FakePort::new();
+            let mut pane = navigation_pane(&port, now);
+            // Start away from both edges, without generating user input in the new pane.
+            pane.ui.restore_anchor(source.anchor().unwrap());
+            draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+            let before = pane.ui.offset();
+            let mut pending = source.anchor();
+            pending.as_mut().unwrap().message = Some("older".into());
+            pane.restore_anchor(&mut pending);
+            assert_eq!(port.take_commands(), vec![Command::Earlier]);
+            let conv = pane.layout.conv;
+            click(&mut pane, conv, now);
+            if !conversation {
+                let editor = pane.composer.layout.editor;
+                click(&mut pane, Rect::new(editor.x + 10., editor.cy(), 1., 1.), now);
+            }
+            assert_eq!(pane.conv_focused, conversation);
+            pane.key(Some(&name), Mods::default(), None, false, now);
+            pane.restore_anchor(&mut pending);
+            assert_eq!(pending.is_none(), conversation, "{name:?}");
+            if conversation {
+                let up = matches!(name, KeyName::PageUp | KeyName::Home);
+                assert!(if up { pane.ui.offset() < before } else { pane.ui.offset() > before }, "{name:?}");
+                assert_eq!(pane.draft(), "abc\ndef\nghi");
+            } else {
+                assert_eq!(pane.ui.offset(), before);
+                pane.text("!", now);
+                let at = pane.draft().find('!').unwrap();
+                assert!(
+                    match name {
+                        KeyName::Home => at == 4,
+                        KeyName::End => at == 7,
+                        KeyName::PageUp => at < 4,
+                        KeyName::PageDown => at > 7,
+                        _ => unreachable!(),
+                    },
+                    "{name:?}: {:?}",
+                    pane.draft()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn load_earlier_stops_a_wheel_glide() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    let now = Instant::now();
+    let mut pane = navigation_pane(&port, now);
+    let mut bmp = Bitmap::new(900, 700);
+    let mut gfx = Gfx::new();
+    let mut paint = |pane: &mut OpenCodePane, ms| {
+        pane.draw(
+            &mut Painter::new(&mut bmp, &mut gfx, 1.),
+            &dark_pal(),
+            Rect::new(0., 0., 900., 700.),
+            now + Duration::from_millis(ms),
+            true,
+            true,
+        )
+    };
+    paint(&mut pane, 0);
+    assert!(ChatPane::wheel(&mut pane, now, 300., 200., 0., 120., false));
+    paint(&mut pane, 1);
+    paint(&mut pane, 20);
+    assert!(pane.animating());
+    let earlier = pane.ui.test_earlier_rect().unwrap();
+    click(&mut pane, earlier, now + Duration::from_millis(25));
+    assert_eq!(port.take_commands(), vec![Command::Earlier]);
+    paint(&mut pane, 40);
+    assert_eq!(pane.ui.offset(), 0.);
+}
+
 #[test]
 fn load_earlier_sends_command_earlier_without_affecting_claude() {
     let port = FakePort::new();
