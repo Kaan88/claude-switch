@@ -94,6 +94,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 - `actions.rs:1109–1139`, `delete.rs:886–897,932–945` — The pre-existing “Open a copy, then delete the original…” flow can delete the original without checking that the copy contains the full conversation.
 - `view/chat/clipboard.rs:186–188`, `opencode_chat/types.rs:135–153`, `opencode_chat/link/sse.rs:19–20,106–107`, `opencode_chat/hub.rs:1564–1569` — Six pictures of about 17 MiB each pass both size checks, but their base64 echo exceeds the 128 MiB SSE frame limit and disconnects the shared OpenCode connection.
 - `opencode_chat/session/reducer.rs:255–264,1367–1397`, `crates/core/src/transcript.rs:121–159` — Loading many pictures can accumulate spill files without a combined limit on disk space or open handles.
+- `view/opencode/composer/pictures.rs:199–202,295–300` — If the preview queue fills between clipboard decoding and PNG
+  preparation, the accepted picture fails for good and must be pasted again (the restored-thumbnail retry does not cover it).
+- `view/opencode/composer.rs:1615`, `view/opencode/mod.rs:1829–1831`, `opencode_chat/session.rs:2336–2339` — Sending a paste
+  card of only whitespace clears it from the box, and the worker acknowledges it without sending or returning it.
+- `opencode_chat/session/ancestry.rs:45,67–73,79–80,117–118` — Leaving a child conversation before its nested child's lookup
+  completes, then reopening it, can keep an unverified cached edge and bring back a blank "Subagent" row.
 
 OpenCode panel review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
 
