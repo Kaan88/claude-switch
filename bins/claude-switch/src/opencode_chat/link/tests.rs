@@ -368,7 +368,8 @@ fn history_halves_pages_then_keeps_the_caption_and_cursor_of_an_oversized_messag
     server.on("GET", path, move |_| ResponseAction::Json { status: 200, body: large.clone() });
     let result = client.call(&request, &CancelHandle::new()).unwrap();
     let text = result["data"][0]["text"].as_str().unwrap();
-    assert!(text.contains("keep me") && text.contains("Pictures unavailable"));
+    assert_eq!(text, "keep me");
+    assert_eq!(result["data"][0]["picturesUnavailable"], true);
     assert_eq!(result["cursor"]["next"], "earlier");
     let queries: Vec<_> = server.requests().into_iter().map(|r| r.query).collect();
     assert_eq!(queries, [100, 50, 25, 12, 6, 3, 1].map(|n| format!("cursor=old%2Bpage&limit={n}")));
@@ -945,8 +946,12 @@ fn all_folders_stalled_page_has_one_deadline() {
 fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
     use crate::opencode_chat::types::PromptText;
     let full = "Ç: a\nb\nc\nd 🐈".to_owned();
-    let text =
-        PromptText { pictures: Default::default(), full: full.clone(), pastes: std::iter::once(4..11).collect() };
+    let text = PromptText {
+        unavailable: false,
+        pictures: Default::default(),
+        full: full.clone(),
+        pastes: std::iter::once(4..11).collect(),
+    };
     let request = Request::Prompt { session: "ses_001".into(), id: "msg_001".into(), text: text.clone() };
     let body = encode_request(&request).unwrap().body.unwrap();
     assert_eq!(body["id"], "msg_001");
@@ -959,8 +964,12 @@ fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
 #[test]
 fn paste_card_metadata_is_all_or_nothing() {
     use crate::opencode_chat::types::{MAX_PROMPT_BYTES, PromptText};
-    let text =
-        PromptText { pictures: Default::default(), full: "a\nb\nc\ndÇe\nf\ng\nh".into(), pastes: vec![0..7, 9..16] };
+    let text = PromptText {
+        unavailable: false,
+        pictures: Default::default(),
+        full: "a\nb\nc\ndÇe\nf\ng\nh".into(),
+        pastes: vec![0..7, 9..16],
+    };
     let mut body = text.payload("msg_001");
     assert_eq!(PromptText::read(&body), text);
     for bad in [

@@ -484,11 +484,7 @@ impl Conversation {
     }
 
     /// Inserts or updates a delivered user prompt message from `session.inbox.delivered`.
-    pub(super) fn upsert_user_message(&mut self, id: String, mut text: PromptText, created_ms: Option<i64>) {
-        // Local delivery can bypass the wire decoder.
-        if text.picture_bytes() > super::super::types::HISTORY_PICTURES {
-            text.omit_pictures();
-        }
+    pub(super) fn upsert_user_message(&mut self, id: String, text: PromptText, created_ms: Option<i64>) {
         let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(&id) {
             let msg = &mut self.messages[idx];
@@ -1176,7 +1172,7 @@ impl Conversation {
                         Item {
                             timestamp: ts,
                             kind: ItemKind::Prompt {
-                                text: text.full.clone(),
+                                text: text.display_text(),
                                 uuid: Some(msg.id.clone()),
                                 pastes: text.pastes.clone(),
                                 pictures: text.pictures.to_vec(),
@@ -1368,8 +1364,33 @@ impl Conversation {
             }
         }
 
-        // 2. Evict oldest whole messages while total bytes exceed the chat budget.
+        // Release the oldest picture buffers before evicting any rows. A
+        // server page can be the entire history and have no earlier cursor.
         let mut total: usize = self.messages.iter().map(StoredMessage::approx_bytes).sum();
+        for msg in &mut self.messages {
+            if total <= CHAT_MEMORY_BUDGET {
+                break;
+            }
+            let MessageBody::User { text } = &mut msg.body else { continue };
+            if text.picture_bytes() == 0 {
+                continue;
+            }
+            for picture in std::sync::Arc::make_mut(&mut text.pictures) {
+                if total <= CHAT_MEMORY_BUDGET {
+                    break;
+                }
+                let Some(size) = picture.bytes().map(<[u8]>::len) else { continue };
+                if tempfile::tempfile().and_then(|file| picture.spill(file)).is_err() {
+                    // No space for recovery. Keep the caption and make the loss
+                    // visible instead of turning a warning into user input.
+                    total -= text.picture_bytes();
+                    text.omit_pictures();
+                    break;
+                }
+                total -= size;
+                self.dirty = true;
+            }
+        }
         let mut evicted = 0usize;
         while total > CHAT_MEMORY_BUDGET && self.messages.len().saturating_sub(evicted) > 1 {
             total = total.saturating_sub(self.messages[evicted].approx_bytes());

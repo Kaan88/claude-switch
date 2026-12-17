@@ -64,7 +64,7 @@ impl Snapshot {
     fn append(&self, draft: &mut PromptText, text: &str, range: Range<usize>) {
         let (full, pastes) = pasted::expand(text, &self.marks, range, MARK);
         if draft.is_empty() {
-            *draft = PromptText { full, pastes, pictures: Default::default() };
+            *draft = PromptText { full, pastes, ..Default::default() };
             return;
         }
         let offset = draft.len();
@@ -210,7 +210,8 @@ impl Composer {
             .filter_map(|p| p.picture())
             .chain(self.deferred_returns.iter().flat_map(|p| p.pictures.iter()))
             .cloned()
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         for returned in &self.deferred_returns {
             if !draft.prompt.full.is_empty() {
                 draft.prompt.full.push_str("\n\n");

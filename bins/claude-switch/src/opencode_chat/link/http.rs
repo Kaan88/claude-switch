@@ -870,10 +870,8 @@ fn read_single_history(mut reader: impl Read, limit: usize) -> Result<Value, Req
     if row.r#type != "user" || row.text.len() > limit {
         return Err(RequestError::Unreadable(TOO_LARGE.into()));
     }
-    let mut prompt = crate::opencode_chat::types::PromptText::from(row.text);
-    prompt.omit_pictures();
     Ok(
-        serde_json::json!({"data":[{"id":row.id,"type":"user","time":row.time,"text":prompt.full}],"cursor":page.cursor}),
+        serde_json::json!({"data":[{"id":row.id,"type":"user","time":row.time,"text":row.text,"picturesUnavailable":true}],"cursor":page.cursor}),
     )
 }
 

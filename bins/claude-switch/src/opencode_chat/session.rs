@@ -2705,7 +2705,13 @@ impl Chat {
                     self.notice = Some("No active session to undo.".to_owned());
                     return;
                 };
-                let restore_text = self.conversation.user_message_text(&message_id).cloned();
+                let Ok(restore_text) =
+                    self.conversation.user_message_text(&message_id).map(PromptText::recover).transpose()
+                else {
+                    self.notice =
+                        Some("Could not recover the pictures. Reopen the chat before undoing this message.".into());
+                    return;
+                };
                 if matches!(self.run, RunState::Running | RunState::Stopping) || self.actions.compaction.is_active() {
                     self.actions.revert_busy = Some(RevertBusy::Interrupting { message_id: message_id.clone() });
                     self.actions.pending_revert_stage = Some(PendingRevertStage {

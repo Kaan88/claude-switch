@@ -31,8 +31,10 @@ use std::time::{Duration, Instant};
 use claude_switch_core::Refusal;
 use mdshared_ui::infobar::{InfoBar, Severity};
 
+#[cfg(test)]
+use super::encode;
 use super::side::{Left, Side};
-use super::{Entry, RestoreTabs, UNREAD_TITLE, encode, path, rows, saved_id};
+use super::{Entry, RestoreTabs, UNREAD_TITLE, encode_with, path, pictures::Files, rows, saved_id};
 use crate::save_queue::{self, Poll, Ticket};
 use crate::state::AppState;
 
@@ -53,6 +55,7 @@ pub(crate) const BLOCKED_TITLE: &str = "Terminal tabs are not being saved";
 
 /// One file's write as planned on the UI thread and done on the writer's.
 struct Planned {
+    pictures: Files,
     file: PathBuf,
     text: String,
     /// The saved tabs: replaced only if the file still holds this (`None`: no file).
@@ -63,6 +66,7 @@ type Outcome = Option<(String, Result<(), Refusal>)>;
 
 #[derive(Default)]
 pub(crate) struct Done {
+    pictures: Files,
     tabs: Outcome,
     window: Outcome,
     /// A second window's own file.
@@ -205,12 +209,13 @@ fn claim_channel() -> Option<Option<crate::handover_pipe::Listener>> {
 
 fn run(tabs: Option<Planned>, window: Option<Planned>, side: Option<Planned>) -> Done {
     Done {
+        pictures: tabs.as_ref().map(|p| p.pictures.clone()).unwrap_or_default(),
         side: side.map(|p| {
-            let result = super::disk::write(&p.file, &p.text, None);
+            let result = super::disk::write(&p.file, &p.text, None, &p.pictures);
             (p.text, result)
         }),
         tabs: tabs.map(|p| {
-            let result = super::disk::write(&p.file, &p.text, Some(p.baseline.as_deref()));
+            let result = super::disk::write(&p.file, &p.text, Some(p.baseline.as_deref()), &p.pictures);
             (p.text, result)
         }),
         window: window.map(|p| {
@@ -502,6 +507,7 @@ impl AppState {
         match done.tabs {
             Some((text, Ok(()))) => {
                 self.restore.set_baseline(text);
+                self.restore.pictures = done.pictures;
                 self.autosave.tabs_retry.succeeded();
                 // What was taken in from other windows' files is in that text (`tabs_to_save`).
                 self.autosave.saved_adopted();
@@ -657,7 +663,7 @@ impl AppState {
     }
 
     /// The saved tabs as they would be written now; `None` when this window must not write them.
-    fn tabs_to_save(&self) -> Option<String> {
+    fn tabs_to_save(&self, pictures: &mut Files) -> Option<String> {
         // A second window never replaces the first window's tabs; an unreadable file is kept. A
         // close that stopped at a failed save (`save_failed` alone) does not end these saves: the
         // window may go on being used.
@@ -665,11 +671,11 @@ impl AppState {
             return None;
         }
         if self.win_file.restore_tabs == RestoreTabs::Never && !self.restore.after_update {
-            return Some(encode(self.update_retry_rows()));
+            return Some(encode_with(self.update_retry_rows(), pictures));
         }
         // Offered and not yet answered, or being reopened: what is still to come stays saved
         // beside the tabs open now, so neither the offer nor a new tab is lost.
-        Some(encode(self.rows_to_save(rows(&self.tabs, true))))
+        Some(encode_with(self.rows_to_save(rows(&self.tabs, true)), pictures))
     }
 
     fn tabs_plan(&mut self, now: Instant) -> Option<Planned> {
@@ -691,7 +697,8 @@ impl AppState {
             return None;
         }
         let file = path(&self.source)?;
-        let text = self.autosave.stamp(self.tabs_to_save()?, &file, self.restore.baseline.as_deref());
+        let mut pictures = Files::new();
+        let text = self.autosave.stamp(self.tabs_to_save(&mut pictures)?, &file, self.restore.baseline.as_deref());
         let baseline = self.restore.baseline.clone();
         let unchanged = match &baseline {
             Some(baseline) => *baseline == text,
@@ -704,7 +711,7 @@ impl AppState {
             // windows' files and is still to reopen.
             self.autosave.saved_adopted();
         }
-        (!unchanged || needs_checkpoint).then_some(Planned { file, text, baseline })
+        (!unchanged || needs_checkpoint).then_some(Planned { file, text, baseline, pictures })
     }
 
     /// The tabs of a window that does not write the saved tabs (a second window, or one whose
@@ -726,7 +733,8 @@ impl AppState {
         if self.autosave.tabs_retry.waiting(now) {
             return None;
         }
-        let text = self.side_text(&tabs_file);
+        let mut pictures = Files::new();
+        let text = self.side_text(&tabs_file, &mut pictures);
         if self.autosave.side.is_none() {
             // No tabs yet: no file either.
             if text == "[]" {
@@ -742,24 +750,25 @@ impl AppState {
         }
         let side = self.autosave.side.as_ref()?;
         (side.written.as_deref() != Some(text.as_str()) || !self.autosave.pending_opencode.is_empty())
-            .then(|| Planned { file: side.file.clone(), text, baseline: None })
+            .then(|| Planned { file: side.file.clone(), text, baseline: None, pictures })
     }
 
     /// Include everything a receipt claims this private file has replaced.
-    fn side_text(&self, file: &std::path::Path) -> String {
+    fn side_text(&self, file: &std::path::Path, pictures: &mut Files) -> String {
         // A conflict leaves the shared snapshot to its new owner; the local tabs are ours.
         let own = rows(&self.tabs, true);
         let rows = if self.autosave.unread || self.autosave.blocked { self.rows_to_save(own) } else { own };
-        self.autosave.stamp(encode(rows), file, None)
+        self.autosave.stamp(encode_with(rows, pictures), file, None)
     }
 
     pub(crate) fn flush_private_tabs(&mut self) -> Result<(), Refusal> {
         self.autosave_drain();
         let Some(file) = path(&self.source) else { return Ok(()) };
+        let mut pictures = Files::new();
         let text = if self.restore.second_window {
-            encode(rows(&self.tabs, true).into_iter().filter(Entry::has_saved_draft))
+            encode_with(rows(&self.tabs, true).into_iter().filter(Entry::has_saved_draft), &mut pictures)
         } else {
-            self.side_text(&file)
+            self.side_text(&file, &mut pictures)
         };
         self.autosave.leave_private = text != "[]";
         if self.restore.second_window && !self.autosave.leave_private {
@@ -773,7 +782,7 @@ impl AppState {
         }
         let side =
             self.autosave.side.as_mut().ok_or_else(|| Refusal::Io("Could not claim a private tabs file.".into()))?;
-        super::disk::write(&side.file, &text, None)?;
+        super::disk::write(&side.file, &text, None, &pictures)?;
         side.written = Some(text);
         Ok(())
     }
@@ -800,7 +809,12 @@ impl AppState {
         }
         let file = self.source.window_file()?;
         let text = self.window_text();
-        (self.autosave.window.as_ref() != Some(&text)).then_some(Planned { file, text, baseline: None })
+        (self.autosave.window.as_ref() != Some(&text)).then_some(Planned {
+            file,
+            text,
+            baseline: None,
+            pictures: Files::new(),
+        })
     }
 
     /// Plans and writes the saved tabs now, on this thread. True when written.

@@ -123,7 +123,8 @@ pub const MAX_PASTES: usize = 64;
 pub struct PromptText {
     pub full: String,
     pub pastes: Vec<Range<usize>>,
-    pub pictures: std::sync::Arc<[Picture]>,
+    pub pictures: std::sync::Arc<Vec<Picture>>,
+    pub unavailable: bool,
 }
 
 pub fn image_support(model: Option<&ModelRef>, models: &[ModelInfo]) -> Option<bool> {
@@ -132,11 +133,11 @@ pub fn image_support(model: Option<&ModelRef>, models: &[ModelInfo]) -> Option<b
 }
 
 const PICTURE_LIMIT: usize = 20 * 1024 * 1024;
-pub(super) const HISTORY_PICTURES: usize = 24 * 1024 * 1024;
+const HISTORY_PICTURES: usize = 256 * 1024 * 1024;
 
 impl PromptText {
     pub fn is_empty(&self) -> bool {
-        self.full.is_empty() && self.pictures.is_empty()
+        self.full.is_empty() && self.pictures.is_empty() && !self.unavailable
     }
 
     pub fn picture_error(&self, model: Option<&ModelRef>, models: &[ModelInfo]) -> Option<&'static str> {
@@ -211,10 +212,31 @@ impl PromptText {
 
     pub(super) fn omit_pictures(&mut self) {
         self.pictures = Default::default();
-        if !self.full.is_empty() {
-            self.full.push('\n');
+        self.unavailable = true;
+    }
+
+    /// Only the projected row gets a placeholder. An Undo must either
+    /// recover the real attachment or leave the conversation untouched.
+    pub(super) fn display_text(&self) -> String {
+        if !self.unavailable {
+            return self.full.clone();
         }
-        self.full.push_str("[Pictures unavailable or too large to show]");
+        format!(
+            "{}{}[Pictures unavailable or too large to show]",
+            self.full,
+            if self.full.is_empty() { "" } else { "\n" }
+        )
+    }
+
+    pub(super) fn recover(&self) -> std::io::Result<Self> {
+        if self.unavailable {
+            return Err(std::io::Error::other("Pictures unavailable"));
+        }
+        let mut prompt = self.clone();
+        if self.pictures.iter().any(|p| p.bytes().is_none()) {
+            prompt.pictures = self.pictures.iter().map(Picture::resident).collect::<std::io::Result<Vec<_>>>()?.into();
+        }
+        Ok(prompt)
     }
 
     pub(super) fn picture_bytes(&self) -> usize {
@@ -264,12 +286,13 @@ impl PromptText {
     pub fn read(value: &Value) -> Self {
         let mut prompt = Self::from_parts(value["text"].as_str().unwrap_or_default(), &value["metadata"]);
         prompt.load_files(&value["files"], false);
+        prompt.unavailable |= value["picturesUnavailable"] == true;
         prompt
     }
 
     pub fn from_parts(text: &str, metadata: &Value) -> Self {
         let pastes = Self::read_pastes(text, metadata).unwrap_or_default();
-        Self { full: text.to_owned(), pastes, pictures: Default::default() }
+        Self { full: text.to_owned(), pastes, ..Default::default() }
     }
 
     pub fn metadata(&self) -> Option<Value> {

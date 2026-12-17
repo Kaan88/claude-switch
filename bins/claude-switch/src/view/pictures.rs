@@ -1,9 +1,6 @@
 //! Worker-side previews and explicit export for the system picture viewer.
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use claude_switch_core::transcript::{Picture, Reader};
 use mdshared_text::image::{self, Image, Limits};
@@ -72,19 +69,7 @@ pub(super) fn open_bytes(bytes: &[u8], inline: bool) -> io::Result<()> {
         image::Format::Jpeg => ("jpg", &["jpg"]),
         _ => return Err(io::Error::other("Unsupported picture format")),
     };
-    let dir = std::env::temp_dir().join("claude-switch").join("pictures");
-    fs::create_dir_all(&dir)?;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("picture-{}-{time}-{seq}.{ext}", std::process::id()));
-    let mut file = File::create_new(&path)?;
-    let written = file.write_all(bytes);
-    drop(file);
-    if let Err(error) = written {
-        let _ = fs::remove_file(&path);
-        return Err(error);
-    }
+    let path = super::attach::export_picture(bytes, ext)?;
     crate::shell_open::open_temp_file("Could not open the exported picture", path, allowed)
         .map(|_| ())
         .map_err(|e| io::Error::other(format!("Could not open the exported picture ({e})")))

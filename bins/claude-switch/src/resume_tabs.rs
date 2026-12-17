@@ -86,13 +86,13 @@ fn clean_oc_unsent(items: &[crate::opencode_chat::types::Unsent]) -> Vec<crate::
     out
 }
 
-fn decode_oc_unsent(v: &Value) -> Vec<crate::opencode_chat::types::Unsent> {
+fn decode_oc_unsent(v: &Value, files: &pictures::Files) -> Vec<crate::opencode_chat::types::Unsent> {
     let mut out: Vec<crate::opencode_chat::types::Unsent> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
     for item in v.as_array().into_iter().flatten() {
         let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
         let mut text = PromptText::from_parts(item["text"].as_str().unwrap_or_default(), &item["metadata"]);
-        text.load_files(&item["files"], true);
+        pictures::resolve(&mut text, &item["files"], files);
         if text.is_empty() {
             continue;
         }
@@ -407,6 +407,7 @@ pub struct Restore {
     pub(crate) private_save_failed: bool,
     pub window_save_failed: bool,
     baseline: Option<String>,
+    pictures: pictures::Files,
     pending: VecDeque<Entry>,
     /// Explicit choice for OpenCode sessions in this reopen batch, including across pauses.
     opencode_choice: Option<bool>,
@@ -652,7 +653,7 @@ fn parked_row(
     }
 }
 
-fn read_chat(row: &Value) -> OpenCodeChatRow {
+fn read_chat(row: &Value, files: &pictures::Files) -> OpenCodeChatRow {
     let session = row["sessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
     let planned_session = if session.is_some() {
         None
@@ -662,7 +663,7 @@ fn read_chat(row: &Value) -> OpenCodeChatRow {
     let project = row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
     let draft = row["draft"].as_str().and_then(|s| {
         let mut prompt = PromptText::from_parts(s, &row["draftMetadata"]);
-        prompt.load_files(&row["draftFiles"], true);
+        pictures::resolve(&mut prompt, &row["draftFiles"], files);
         if prompt.is_empty() {
             return None;
         }
@@ -673,7 +674,7 @@ fn read_chat(row: &Value) -> OpenCodeChatRow {
             .unwrap_or_default();
         Some(DraftText { prompt, shown })
     });
-    let unsent = decode_oc_unsent(&row["unsent"]);
+    let unsent = decode_oc_unsent(&row["unsent"], files);
     let requests = row["requests"]
         .as_array()
         .into_iter()
@@ -685,7 +686,7 @@ fn read_chat(row: &Value) -> OpenCodeChatRow {
         .collect();
     OpenCodeChatRow { requests, session, planned_session, project, draft, unsent }
 }
-fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
+fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files) {
     if !oc.requests.is_empty() {
         obj["requests"] = Value::Array(
             oc.requests
@@ -705,7 +706,7 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
     if let Some(text) = oc.draft.as_ref().filter(|s| !s.is_empty()) {
         obj["draft"] = json!(text.prompt.full);
         if !text.prompt.pictures.is_empty() {
-            obj["draftFiles"] = text.prompt.files();
+            obj["draftFiles"] = pictures::references(&text.prompt.pictures, files);
         }
         if let Some(metadata) = text.prompt.metadata() {
             obj["draftMetadata"] = metadata;
@@ -720,7 +721,13 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
             unsent
                 .into_iter()
                 .map(|u| {
-                    let mut item = u.text.payload(&u.id);
+                    let mut item = json!({"id":u.id,"text":u.text.full});
+                    if let Some(metadata) = u.text.metadata() {
+                        item["metadata"] = metadata;
+                    }
+                    if !u.text.pictures.is_empty() {
+                        item["files"] = pictures::references(&u.text.pictures, files);
+                    }
                     if u.cancelling {
                         item["cancelling"] = json!(true);
                     }
@@ -730,7 +737,12 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
         );
     }
 }
+#[cfg(test)]
 fn decode(text: &str) -> VecDeque<Entry> {
+    decode_with(text, &pictures::Files::new())
+}
+
+fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
     let Ok(Value::Array(rows)) = serde_json::from_str(text) else { return VecDeque::new() };
     let mut ids = HashSet::new();
     let mut oc_sessions = HashSet::new();
@@ -741,7 +753,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                 continue;
             };
             let Some(active) = row["active"].as_bool() else { continue };
-            let oc = read_chat(&row);
+            let oc = read_chat(&row, files);
             let entry = Entry::opencode_chat(cwd, active, oc, offered_of(&row));
             if entry.saved_opencode_id().is_none() || oc_sessions.insert(offer::key(&entry)) {
                 out.push_back(entry);
@@ -763,7 +775,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                 return Some(Entry {
                     opencode_companion,
                     chat: (row["parkedChat"].is_object() && row["chatPicker"] == true).then_some(true),
-                    parked_chat: row["parkedChat"].is_object().then(|| read_chat(&row["parkedChat"])),
+                    parked_chat: row["parkedChat"].is_object().then(|| read_chat(&row["parkedChat"], files)),
                     panes: panes_of(&row),
                     offered: offered_of(&row),
                     ..Entry::opencode(cwd, active)
@@ -834,6 +846,10 @@ fn decode(text: &str) -> VecDeque<Entry> {
 
 /// The saved tabs' text. Storage chooses inline or staged rows after encoding.
 fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
+    encode_with(rows, &mut pictures::Files::new())
+}
+
+fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::Files) -> String {
     Value::Array(
         rows.into_iter()
             .filter_map(|row| {
@@ -845,7 +861,7 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                         "folder": row.cwd.to_str()?,
                         "active": row.active,
                     });
-                    write_chat(&mut obj, oc);
+                    write_chat(&mut obj, oc,files);
                     obj
                 } else if row.opencode {
                     if let Some(sid) =
@@ -876,7 +892,7 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                         v["chatPicker"] = json!(true);
                     }
                     v["parkedChat"] = json!({});
-                    write_chat(&mut v["parkedChat"], parked);
+                    write_chat(&mut v["parkedChat"], parked,files);
                 }
                 if let Some(panes) = row.panes {
                     v["panes"] = panes;
@@ -1594,7 +1610,7 @@ impl AppState {
             if let Some(text) = self.restore.baseline.as_deref() {
                 let retry = self
                     .restore
-                    .without_paused(decode(text).into())
+                    .without_paused(decode_with(text, &self.restore.pictures).into())
                     .into_iter()
                     .filter(|row| row.offered == offer::UPDATE_RETRY)
                     .collect();
@@ -1638,22 +1654,25 @@ impl AppState {
         {
             // Without the rows that were offered and ignored often enough, and at most so many.
             let answered = std::mem::take(&mut self.restore.answered_unread);
-            let rows = decode(text).into_iter().filter(|r| !answered.contains(&r.answer_key())).collect();
+            let rows = decode_with(text, &self.restore.pictures)
+                .into_iter()
+                .filter(|r| !answered.contains(&r.answer_key()))
+                .collect();
             self.restore.pending = autosave::union(rows, std::mem::take(&mut self.restore.pending)).into();
         }
         let orphans: Vec<_> = file.iter().flat_map(|file| side::orphans(file)).collect();
         let mut retired = self.restore.baseline.as_deref().map(disk::receipts).unwrap_or_default();
-        for (text, _) in &orphans {
+        for ((text, _), _) in &orphans {
             self.autosave.absorbed.extend(disk::receipts(text));
         }
         retired.extend(self.autosave.absorbed.iter().cloned());
-        for (text, left) in orphans {
+        for ((text, pictures), left) in orphans {
             if retired.contains(left.name()) {
                 left.remove();
                 continue;
             }
             self.restore.pending =
-                autosave::union(std::mem::take(&mut self.restore.pending).into(), decode(&text)).into();
+                autosave::union(std::mem::take(&mut self.restore.pending).into(), decode_with(&text, &pictures)).into();
             self.autosave.adopt(left);
         }
         let pending = std::mem::take(&mut self.restore.pending);
@@ -1758,8 +1777,9 @@ impl AppState {
 
     fn commit_tab_rows(&mut self, file: &Path, rows: Vec<Entry>) -> Result<(), Refusal> {
         self.autosave.retire_own_side();
-        let text = self.autosave.stamp(encode(rows), file, self.restore.baseline.as_deref());
-        self.restore.write(file, text)?;
+        let mut pictures = pictures::Files::new();
+        let text = self.autosave.stamp(encode_with(rows, &mut pictures), file, self.restore.baseline.as_deref());
+        self.restore.write(file, text, pictures)?;
         self.autosave.saved_adopted();
         Ok(())
     }
@@ -2901,9 +2921,9 @@ impl Restore {
         if READ_FAILS.with(|n| n.get().checked_sub(1).inspect(|left| n.set(*left)).is_some()) {
             return Err(io::Error::other("held by another program"));
         }
-        self.baseline = match disk::read(file) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        (self.baseline, self.pictures) = match disk::load(file) {
+            Ok((text, pictures)) => (Some(text), pictures),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, Default::default()),
             Err(error) => return Err(error),
         };
         Ok(())
@@ -2911,14 +2931,16 @@ impl Restore {
 
     #[cfg(test)]
     fn save_snapshot(&mut self, file: &Path, rows: Vec<Entry>) -> Result<(), Refusal> {
-        self.write(file, encode(rows))
+        let mut pictures = pictures::Files::new();
+        self.write(file, encode_with(rows, &mut pictures), pictures)
     }
 
     /// Replaces the file only if it still holds what this window last read or wrote (another
     /// window's newer snapshot is refused, not overwritten); the written text is then the
     /// baseline for the next write. The write goes through a temporary file and a rename.
-    fn write(&mut self, file: &Path, text: String) -> Result<(), Refusal> {
-        disk::write(file, &text, Some(self.baseline.as_deref()))?;
+    fn write(&mut self, file: &Path, text: String, pictures: pictures::Files) -> Result<(), Refusal> {
+        disk::write(file, &text, Some(self.baseline.as_deref()), &pictures)?;
+        self.pictures = pictures;
         self.baseline = Some(text);
         Ok(())
     }
@@ -5273,11 +5295,12 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn round_trip_opencode_draft(draft: DraftText) -> DraftText {
-    let mut row = read_chat(&json!({}));
+    let mut pictures = pictures::Files::new();
+    let mut row = read_chat(&json!({}), &pictures);
     row.draft = Some(draft);
     let mut value = json!({});
-    write_chat(&mut value, &row);
-    read_chat(&value).draft.unwrap()
+    write_chat(&mut value, &row, &mut pictures);
+    read_chat(&value, &pictures).draft.unwrap()
 }
 
 #[cfg(test)]
@@ -5323,14 +5346,18 @@ fn paste_card_saved_draft_and_terminal_round_trip_keep_original_bytes() {
     assert_eq!(expected.prompt.pastes.len(), 1);
     assert_eq!(&expected[expected.prompt.pastes[0].clone()], body);
 
-    let saved = decode(&encode(snapshot(&app.tabs)));
+    let mut pictures = pictures::Files::new();
+    let text = encode_with(snapshot(&app.tabs), &mut pictures);
+    assert!(!text.contains("base64") && text.contains("pictureSha256"));
+    let saved = decode_with(&text, &pictures);
     let (saved_attach, draft) = saved[0].saved_chat().unwrap();
     let restored = OpenCodePane::with_attach(Box::new(Quiet), saved_attach, draft.unwrap());
     assert_eq!(crate::opencode_chat_tab::ChatPane::draft(&restored).as_ref(), Some(&expected));
     app.flip_opencode(id);
     crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
     assert!(!app.tabs.shown().unwrap().is_opencode_chat());
-    assert_eq!(decode(&encode(snapshot(&app.tabs)))[0].parked(), Some((attach, Some(expected.clone()))));
+    let text = encode_with(snapshot(&app.tabs), &mut pictures);
+    assert_eq!(decode_with(&text, &pictures)[0].parked(), Some((attach, Some(expected.clone()))));
     app.flip_opencode(id);
     app.apply_opencode_actions(
         id,

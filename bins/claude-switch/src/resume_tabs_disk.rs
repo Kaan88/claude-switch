@@ -54,10 +54,16 @@ fn expand(file: &Path, head: String) -> io::Result<String> {
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
+#[cfg(test)]
 pub(super) fn read(file: &Path) -> io::Result<String> {
+    load(file).map(|(text, _)| text)
+}
+
+pub(super) fn load(file: &Path) -> io::Result<(String, super::pictures::Files)> {
     let text = expand(file, raw(file)?)?;
     validate(&text)?;
-    super::pictures::restore(file, text)
+    let pictures = super::pictures::restore(file, &text)?;
+    Ok((text, pictures))
 }
 
 pub(super) fn remove_parts(file: &Path) {
@@ -103,7 +109,12 @@ pub(super) fn with_receipts(mut text: String, names: &BTreeSet<String>) -> Strin
     text
 }
 
-pub(super) fn write(file: &Path, text: &str, compare: Option<Option<&str>>) -> Result<(), Refusal> {
+pub(super) fn write(
+    file: &Path,
+    text: &str,
+    compare: Option<Option<&str>>,
+    pictures: &super::pictures::Files,
+) -> Result<(), Refusal> {
     // A private file already has its lifetime lock. For the main file hold the
     // same lock as older builds across comparison, staging, commit and cleanup.
     let _guard = compare.map(|_| claude_switch_core::lock_app_file(file)).transpose()?;
@@ -115,16 +126,15 @@ pub(super) fn write(file: &Path, text: &str, compare: Option<Option<&str>>) -> R
     };
     let old = head.as_deref().map(slot).transpose().map_err(err)?.flatten();
     if let Some(expected) = compare {
-        let current = head.map(|head| super::pictures::restore(file, expand(file, head)?)).transpose().map_err(err)?;
+        let current = head.map(|head| expand(file, head)).transpose().map_err(err)?;
         if current.as_deref() != expected {
             return Err(Refusal::Invalid("Saved tabs changed in another window; the newer snapshot was kept.".into()));
         }
     }
-    let mut keep = BTreeSet::new();
-    let text = super::pictures::stage(file, text, &mut keep)?;
     if text.len() > LARGE_LIMIT {
         return Err(Refusal::Io("The saved tabs exceed 128 MiB. The previous save was kept.".into()));
     }
+    let keep = super::pictures::stage(file, text, pictures)?;
     if text.len() > APP_FILE_LIMIT {
         let n = old.map_or(0, |(n, _)| 1 - n);
         let rev = getrandom::u64().map_err(|e| Refusal::Io(e.to_string()))?;

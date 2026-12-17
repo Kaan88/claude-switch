@@ -94,29 +94,56 @@ fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 
 /// Saves a PNG as a new file in Switch's own temporary folder and returns its path.
 pub fn save_picture(png: &[u8]) -> std::io::Result<PathBuf> {
-    save_picture_in(&pictures_dir(), png)
+    save_picture_in(&pictures_dir(), png, "png")
 }
 
-fn save_picture_in(dir: &std::path::Path, png: &[u8]) -> std::io::Result<PathBuf> {
+/// The viewer may open the file asynchronously, so expire it on a later
+/// launch or export instead of deleting it when the shell call returns.
+pub(super) fn export_picture(bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {
+    clean_old_pictures();
+    save_picture_in(&pictures_dir(), bytes, extension)
+}
+
+fn save_picture_in(dir: &std::path::Path, bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     #[cfg(unix)]
     private_dir(dir)?;
     #[cfg(not(unix))]
-    std::fs::create_dir_all(dir)?;
+    {
+        std::fs::create_dir_all(dir)?;
+        if !std::fs::symlink_metadata(dir)?.is_dir() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let path = dir.join(format!("picture-{}-{stamp}-{}.png", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let path = dir.join(format!(
+        "picture-{}-{stamp}-{}.{extension}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut file = std::fs::OpenOptions::new();
     file.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-    std::io::Write::write_all(&mut file.open(&path)?, png)?;
+    let mut file = file.open(&path)?;
+    if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
     Ok(path)
 }
 
-/// Removes saved pictures older than a day: only `picture-*.png` plain files in that folder.
+/// Expire only Switch's own temporary pictures, including older viewer exports.
 pub fn clean_old_pictures() {
-    let _ = clean_pictures_in(&pictures_dir(), std::time::SystemTime::now(), std::time::Duration::from_secs(24 * 3600));
+    let now = std::time::SystemTime::now();
+    let age = std::time::Duration::from_secs(24 * 3600);
+    let _ = clean_pictures_in(&pictures_dir(), now, age);
+    let legacy = std::env::temp_dir().join("claude-switch");
+    if std::fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir()) {
+        let _ = clean_pictures_in(&legacy.join("pictures"), now, age);
+    }
 }
 
 fn clean_pictures_in(
@@ -124,13 +151,35 @@ fn clean_pictures_in(
     now: std::time::SystemTime,
     age: std::time::Duration,
 ) -> std::io::Result<usize> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Ok(0);
+    }
     let mut removed = 0;
     for entry in std::fs::read_dir(dir)?.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Ok(meta) = entry.metadata() else { continue };
+        let Some((stem, "png" | "jpg" | "gif" | "webp")) =
+            name.strip_prefix("picture-").and_then(|n| n.rsplit_once('.'))
+        else {
+            continue;
+        };
+        let mut parts = stem.split('-');
+        if !(0..3).all(|_| parts.next().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+            || parts.next().is_some()
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                continue;
+            }
+        }
         let old = meta.modified().is_ok_and(|at| now.duration_since(at).is_ok_and(|d| d >= age));
-        if name.starts_with("picture-") && name.ends_with(".png") && meta.is_file() && old {
+        if meta.is_file() && old {
             removed += usize::from(std::fs::remove_file(entry.path()).is_ok());
         }
     }
@@ -220,20 +269,35 @@ mod tests {
         // Made too open (another program's umask): tightened before the first picture.
         std::fs::create_dir(&pictures).unwrap();
         std::fs::set_permissions(&pictures, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let saved = save_picture_in(&pictures, b"png").unwrap();
+        let saved = save_picture_in(&pictures, b"png", "png").unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&pictures), mode(&saved)), (0o700, 0o600));
         let link = dir.join("link");
         std::os::unix::fs::symlink(&pictures, &link).unwrap();
-        assert!(save_picture_in(&link, b"png").is_err());
+        assert!(save_picture_in(&link, b"png", "png").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_exports_expire_after_one_day_without_removing_other_files() {
+        let dir = crate::testing::Scratch::created("cs-viewer-expiry");
+        let folder = dir.join("pictures");
+        for ext in ["jpg", "png", "gif", "webp"] {
+            save_picture_in(&folder, b"sample", ext).unwrap();
+        }
+        std::fs::write(folder.join("picture-family.png"), b"keep").unwrap();
+        let now = std::time::SystemTime::now();
+        let day = std::time::Duration::from_secs(86400);
+        assert_eq!(clean_pictures_in(&folder, now, day).unwrap(), 0);
+        assert_eq!(clean_pictures_in(&folder, now + day, day).unwrap(), 4);
+        assert!(folder.join("picture-family.png").exists());
     }
 
     #[test]
     fn saved_pictures_are_cleaned_only_when_old_and_only_by_name() {
         let dir = std::env::temp_dir().join(format!("cs-pictures-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let saved = save_picture_in(&dir, b"png").unwrap();
+        let saved = save_picture_in(&dir, b"png", "png").unwrap();
         std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
         let now = std::time::SystemTime::now();
         assert_eq!(clean_pictures_in(&dir, now, std::time::Duration::from_secs(3600)).unwrap(), 0);

@@ -4663,21 +4663,64 @@ fn a_failed_model_catalog_allows_pictures_but_a_model_change_still_blocks() {
 }
 
 #[test]
-fn history_preflights_count_file_and_total_limits_and_evicts_picture_bytes() {
+fn history_refusals_are_display_only() {
     let file = |blocks| json!({"mime":"image/png","data":"AAAA".repeat(blocks)});
-    for files in [vec![file(1); 21], vec![file(20 * 1024 * 1024 / 3 + 1)], vec![file(5 * 1024 * 1024); 2]] {
+    for files in [vec![file(1); 21], vec![file(20 * 1024 * 1024 / 3 + 1)]] {
         let mut row = json!({"text":"caption"});
         row["files"] = Value::Array(files);
         let text = PromptText::read(&row);
         assert!(text.pictures.is_empty());
-        assert!(text.full.starts_with("caption\n[Pictures unavailable"));
+        assert_eq!(text.full, "caption");
+        assert!(text.display_text().starts_with("caption\n[Pictures unavailable"));
+        assert!(text.recover().is_err());
     }
+}
+
+fn large_picture_prompt(mib: usize, count: usize) -> PromptText {
+    let pictures = (0..count)
+        .map(|i| claude_switch_core::transcript::Picture::inline("image/png", vec![i as u8; mib * 1024 * 1024]))
+        .collect::<Vec<_>>();
+    PromptText { full: "caption".into(), pictures: pictures.into(), ..Default::default() }
+}
+
+#[test]
+fn undo_recovers_two_thirteen_mib_pictures_after_delivery() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    let original = large_picture_prompt(13, 2);
+    let delivered = PromptText::read(&original.payload("msg_001"));
+    assert_eq!(delivered, original);
+    h.chat.conversation.upsert_user_message("msg_001".into(), delivered, None);
+    h.feed(Input::Command(Command::RevertStage { message_id: "msg_001".into(), files: false }));
+    let effects = h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id":"evt_rs", "type":"session.revert.staged",
+            "data":{"sessionID":"ses_001","revert":{"messageID":"msg_001","files":[]}}}),
+    });
+    assert!(effects.iter().any(|e| matches!(e, Effect::Update(Update::PutBack { text, .. }) if *text == original)));
+}
+
+#[test]
+fn a_complete_history_keeps_older_turns_and_can_reload_evicted_pictures() {
     let mut conversation = reducer::Conversation::default();
-    let image = claude_switch_core::transcript::Picture::inline("image/png", vec![0; 17 * 1024 * 1024]);
-    let prompt = PromptText { pictures: vec![image].into(), ..Default::default() };
-    conversation.upsert_user_message("old".into(), prompt.clone(), None);
-    assert!(conversation.total_bytes() >= 17 * 1024 * 1024);
-    conversation.upsert_user_message("new".into(), prompt, None);
-    assert!(conversation.has_message("new") && !conversation.has_message("old"));
+    let prompt = large_picture_prompt(17, 1);
+    let mut rows = Vec::new();
+    for id in ["new", "old"] {
+        let mut row = prompt.payload(id);
+        row["type"] = json!("user");
+        rows.push(row);
+    }
+    rows.push(json!({"id":"first","type":"user","text":"first turn"}));
+    let mut body = json!({});
+    body["data"] = Value::Array(rows);
+    conversation.apply_newest_snapshot(&body, 1, None);
+    assert!(conversation.earlier_cursor.is_none());
+    assert!(conversation.has_message("new") && conversation.has_message("old") && conversation.has_message("first"));
     assert!(conversation.total_bytes() <= reducer::CHAT_MEMORY_BUDGET);
+    let old = conversation.user_message_text("old").unwrap();
+    assert!(old.pictures[0].bytes().is_none());
+    assert_eq!(old.recover().unwrap(), prompt);
+    assert_eq!(old.pictures[0].resident().unwrap().bytes(), prompt.pictures[0].bytes());
+    assert_eq!(old.picture_bytes(), 0);
 }

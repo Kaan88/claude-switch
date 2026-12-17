@@ -969,10 +969,13 @@ impl Model {
         if !self.requested.contains(&key) && !self.inline_previews.contains_key(&key) && !self.failed.contains_key(&key)
         {
             let pic = self.reference(id, index)?.clone();
-            if pic.bytes().is_some() {
+            if pic.digest().is_some() {
                 use super::chat::clipboard::worker::{Lane, Task};
                 match Task::start(Lane::Preview, self.picture_wake.clone(), move || {
-                    super::pictures::inline(pic.bytes().unwrap(), super::pictures::preview_side(large))
+                    pic.resident()
+                        .and_then(|pic| {
+                            super::pictures::inline(pic.bytes().unwrap(), super::pictures::preview_side(large))
+                        })
                         .map(Arc::new)
                         .map_err(|err| super::pictures::reason(&err))
                 }) {
@@ -992,11 +995,11 @@ impl Model {
     }
     pub fn open_picture(&self, id: ItemId, index: usize) {
         if let Some(pic) = self.reference(id, index) {
-            if pic.bytes().is_some() {
+            if pic.digest().is_some() {
                 let pic = pic.clone();
                 let _ = std::thread::Builder::new()
                     .name("open-picture".into())
-                    .spawn(move || super::pictures::open_bytes(pic.bytes().unwrap(), true));
+                    .spawn(move || super::pictures::open_bytes(pic.resident()?.bytes().unwrap(), true));
             } else {
                 let _ = self.tx.send(Command::Open(self.generation, pic.clone()));
             }

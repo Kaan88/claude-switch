@@ -59,6 +59,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
   passed (3,840). The message was not kept. Find out which error `run_unseen` returned (exit code, the 30 s handoff
   limit, or a ConPTY spawn failure under load); don't loosen the test.
+- **Orphaned picture files from a crashed secondary window** (2026-12-17). Kill a second window
+  after it writes a picture and before it commits its first tabs manifest. The next launch reclaims
+  the abandoned lock but leaves the picture file behind. Clean those files when reclaiming the lock
+  in `resume_tabs_side.rs`.
+
 - **Windows test that once timed out in a full run** (2026-12-17): `state::tests::paste_writer_retries_after_a_contended_file_without_holding_the_ui_lock`
   (`bins/claude-switch/src/state/tests.rs:210`) failed once with "pending writes should be retried" during the full
   Windows release tests on #100's head 837c0634; it passed 20/20 alone and the full re-run passed. The writer retries
