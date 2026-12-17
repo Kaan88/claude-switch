@@ -1113,6 +1113,7 @@ impl OpenCodePane {
 
     fn is_welcome(&self) -> bool {
         self.status.session.is_none()
+            && self.ui.viewer().is_none()
             && self.model.items.is_empty()
             && self.status.outgoing.is_empty()
             && self.staged_sends.is_empty()

@@ -1136,7 +1136,11 @@ impl Rows<'_> {
                 // Each long paste Switch recorded is a card above what was typed (owner,
                 // 2026-12-13), wherever it stands; a message with no record shows as text.
                 let pastes = if self.actions.inline_pastes {
-                    claude_switch_core::pastes::valid(text, pastes)
+                    if crate::opencode_chat::types::PromptText::valid_pastes(text, pastes) {
+                        pastes.clone()
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     self.actions.recorded(&id, text)
                 };

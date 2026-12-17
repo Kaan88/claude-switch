@@ -408,10 +408,18 @@ impl Ui {
     }
 
     #[cfg(test)]
-    pub(super) fn test_paste(&self) -> Option<(Rect, &str)> {
+    pub(super) fn test_paste(&self) -> Option<(Rect, &str, usize)> {
         let (rect, _) = self.hits.iter().find(|(_, a)| matches!(a, Action::Pasted(..)))?;
         let row = self.rows.iter().find(|r| !r.pastes.is_empty())?;
-        Some((*rect, row.copy_source()?))
+        Some((*rect, row.copy_source()?, row.pastes.len()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_paste_viewer_copy(&self) -> Option<&str> {
+        self.hits.iter().find_map(|(_, action)| match action {
+            Action::CopyPaste(text) => Some(text.as_ref()),
+            _ => None,
+        })
     }
 
     #[cfg(test)]

@@ -141,7 +141,7 @@ impl ComposerAction {
 
 /// Maximum message/draft size accepted on typing, pasting, or sending (1 MiB).
 /// Saved rows and merged/restored text are never clipped silently; limits are refused up front.
-pub const MAX_DRAFT_BYTES: usize = 1024 * 1024;
+pub const MAX_DRAFT_BYTES: usize = crate::opencode_chat::types::MAX_PROMPT_BYTES;
 /// Maximum unresolved outgoing prompts allowed before refusing a new send.
 pub const MAX_OUTGOING_UNSENT: usize = 32;
 
@@ -172,7 +172,7 @@ pub(super) struct Composer {
     editor: TextArea,
     area: Option<Area>,
     hidden: bool,
-    deferred_draft: Option<PromptText>,
+    deferred_returns: Vec<PromptText>,
     cards: Cards,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
@@ -218,7 +218,7 @@ impl Composer {
             editor,
             area: None,
             hidden: false,
-            deferred_draft: None,
+            deferred_returns: Vec::new(),
             cards: Cards::default(),
             layout: BoxLayout::default(),
             hits: Vec::new(),
@@ -247,7 +247,7 @@ impl Composer {
     }
 
     pub fn clear_draft(&mut self) {
-        self.deferred_draft = None;
+        self.deferred_returns.clear();
         self.limit_notice = None;
         self.slash.close();
         self.editor.set_text("");
@@ -498,9 +498,8 @@ impl Composer {
             self.hide();
             return;
         }
-        if let Some(draft) = self.deferred_draft.take() {
-            self.clear_draft();
-            self.put_back(&draft);
+        for returned in std::mem::take(&mut self.deferred_returns) {
+            self.put_back(&returned);
         }
 
         let box_clip = p.clip(Rect::new(

@@ -5,26 +5,12 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Claude Code's own size for its `[Pasted text #n +m lines]` marker (2.1.346, measured): more
-/// than 800 characters (UTF-16 units) or more than two line breaks.
-const MAX_CHARS: usize = 800;
-const MAX_BREAKS: usize = 2;
+pub(super) use claude_switch_core::pastes::{line_breaks, long};
+
 /// A display slot. The same character in user text remains ordinary text.
 pub(in crate::view) const SLOT: &str = "\u{fffc}";
 /// What the message box draws for a mark: a small pill in the text.
 pub(in crate::view) const MARK_LABEL: &str = "Pasted text";
-
-/// A paste that becomes a card: one Claude Code would show as its marker. The line breaks around
-/// it are not counted: Claude Code's own measure leaves them out.
-pub(in crate::view) fn long(text: &str) -> bool {
-    let text = text.trim_matches(['\n', '\r']);
-    text.encode_utf16().count() > MAX_CHARS || line_breaks(text) > MAX_BREAKS
-}
-
-/// CRLF counts as one break. Lone CR and LF each count as one as well.
-pub(in crate::view) fn line_breaks(text: &str) -> usize {
-    text.match_indices(['\r', '\n']).filter(|&(at, ending)| ending == "\n" || !text[at + 1..].starts_with('\n')).count()
-}
 
 /// First nonblank line and line count, shared by drafts and sent cards.
 pub(in crate::view) fn paste_summary(text: &str) -> (&str, usize) {
@@ -73,7 +59,7 @@ pub(super) fn command(text: &str) -> bool {
 }
 
 /// Shift surviving cards after a replacement in display coordinates.
-pub(super) fn replace(pastes: &mut Pastes, range: Range<usize>, len: usize) {
+pub(super) fn replace<T>(pastes: &mut BTreeMap<usize, T>, range: Range<usize>, len: usize) {
     let mut affected = pastes.split_off(&range.start);
     let after = affected.split_off(&range.end);
     pastes.extend(after.into_iter().map(|(at, paste)| (at - range.end + range.start + len, paste)));

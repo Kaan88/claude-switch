@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use crate::opencode_chat::types::{Outgoing, PromptText, RequestError, SendState, Unsent};
 
-pub(super) const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub(super) const RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(super) const MAX_CONNECTED_RETRIES: u8 = 3;
 const MAX_EXTERNAL_INBOX: usize = 256;

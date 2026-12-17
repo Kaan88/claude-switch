@@ -1,6 +1,7 @@
 //! What the parts of the OpenCode chat say to each other. Change this file only together with
 //! every part that uses it.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -111,37 +112,66 @@ pub struct Attach {
     pub unsent: Vec<Unsent>,
 }
 
+pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+pub const MAX_PASTES: usize = 64;
+
 /// The TUI expands its editor marks before submission. Keep the same single text
 /// field and remember our card boundaries in optional user metadata (UTF-8 bytes).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptText {
     pub full: String,
-    pub pastes: Vec<std::ops::Range<usize>>,
+    pub pastes: Vec<Range<usize>>,
 }
 
 impl PromptText {
+    /// Other clients can edit the text without replacing our metadata. Bind the
+    /// entire range list to the original bytes, including the surrounding text.
+    fn paste_hash(text: &str) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+        STANDARD.encode(&hash.as_ref()[..16])
+    }
+
+    pub fn valid_pastes(text: &str, ranges: &[Range<usize>]) -> bool {
+        if ranges.is_empty() || ranges.len() > MAX_PASTES || text.len() > MAX_PROMPT_BYTES {
+            return false;
+        }
+        let mut end = 0;
+        ranges.iter().all(|r| {
+            let valid = r.start >= end && text.get(r.clone()).is_some_and(claude_switch_core::pastes::long);
+            end = r.end;
+            valid
+        })
+    }
+
+    fn read_pastes(text: &str, metadata: &Value) -> Option<Vec<Range<usize>>> {
+        let pairs = metadata["claudeSwitchPastes"].as_array()?;
+        if pairs.is_empty() || pairs.len() > MAX_PASTES || text.len() > MAX_PROMPT_BYTES {
+            return None;
+        }
+        let mut ranges = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let [a, b] = pair.as_array()?.as_slice() else { return None };
+            ranges.push(usize::try_from(a.as_u64()?).ok()?..usize::try_from(b.as_u64()?).ok()?);
+        }
+        (Self::valid_pastes(text, &ranges) && metadata["claudeSwitchPasteHash"].as_str()? == Self::paste_hash(text))
+            .then_some(ranges)
+    }
+
     pub fn read(value: &Value) -> Self {
         let full = value["text"].as_str().unwrap_or_default().to_owned();
-        let pairs = value["metadata"]["claudeSwitchPastes"].as_array().into_iter().flatten();
-        let mut end = 0;
-        let mut pastes = Vec::new();
-        for pair in pairs {
-            let Some([a, b]) = pair.as_array().map(Vec::as_slice) else { continue };
-            let (Some(a), Some(b)) = (a.as_u64(), b.as_u64()) else { continue };
-            let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b)) else { continue };
-            if a >= end && a < b && full.get(a..b).is_some() {
-                pastes.push(a..b);
-                end = b;
-            }
-        }
+        let pastes = Self::read_pastes(&full, &value["metadata"]).unwrap_or_default();
         Self { full, pastes }
     }
 
     pub fn payload(&self, id: &str) -> Value {
         let mut body = serde_json::json!({ "id": id, "text": self.full });
-        if !self.pastes.is_empty() {
+        if Self::valid_pastes(&self.full, &self.pastes) {
             let pairs: Vec<_> = self.pastes.iter().map(|r| [r.start, r.end]).collect();
-            body["metadata"] = serde_json::json!({ "claudeSwitchPastes": pairs });
+            body["metadata"] = serde_json::json!({
+                "claudeSwitchPastes": pairs,
+                "claudeSwitchPasteHash": Self::paste_hash(&self.full),
+            });
         }
         body
     }

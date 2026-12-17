@@ -3416,13 +3416,77 @@ fn paste_card_plain_lines_and_utf16_threshold() {
 }
 
 #[test]
+fn paste_card_viewer_draws_before_the_first_send() {
+    for scale in [1., 1.5] {
+        let port = FakePort::new();
+        port.push_status(Status { session: None, ..ready_status() });
+        let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), String::new());
+        let now = Instant::now();
+        let body = "first\nsecond\nthird\nfourth";
+        pane.paste(body, None, now);
+        draw_frame(&mut pane, &dark_pal(), 900., 700., scale, now);
+        assert!(pane.is_welcome());
+        let card = pane.composer.hit_rect(ToolbarHit::OpenPaste(0)).unwrap();
+        click(&mut pane, Rect::new(card.x, card.y, 24., 20.), now);
+        draw_frame(&mut pane, &dark_pal(), 900., 700., scale, now);
+        assert_eq!(pane.ui.test_paste_viewer_copy(), Some(body));
+    }
+}
+
+#[test]
+fn paste_card_undo_after_hidden_take_back_keeps_draft_and_history() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "Draft ".into());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    pane.paste("a\nb\nc\nd", None, now);
+    let draft = pane.composer.prompt();
+    pane.composer.hide();
+    port.push(Update::PutBack { id: "1".into(), text: draft.clone() });
+    pane.drain();
+    let merged = pane.composer.prompt();
+    assert_eq!(merged.full, format!("{}\n\n{}", draft.full, draft.full));
+    assert_eq!(merged.pastes.len(), 2);
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    assert_eq!(pane.composer.prompt(), merged);
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    assert_eq!(pane.composer.prompt(), draft);
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    assert_eq!(pane.draft(), "Draft ");
+}
+
+#[test]
+fn paste_card_reveal_and_send_preserves_original_bytes_and_other_cards() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    let body = "one\r\ntwo\u{1b}\r\nthree\u{7}\r\nfour";
+    let other = "a\nb\nc\nd";
+    pane.paste(body, None, now);
+    pane.paste(other, None, now);
+    assert_eq!(pane.composer.prompt().pastes.len(), 2);
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let link = pane.composer.hit_rect(ToolbarHit::Unpaste(0)).unwrap();
+    click(&mut pane, link, now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let Command::Send { text, .. } = port.take_commands().pop().unwrap() else { panic!() };
+    assert_eq!(text.full, format!("{body}{other}"));
+    assert_eq!(text.pastes.len(), 1);
+    assert_eq!(&text[text.pastes[0].clone()], other);
+}
+
+#[test]
 fn paste_card_in_conversation_copies_the_whole_message_and_opens_viewer() {
     let port = FakePort::new();
     port.push_status(ready_status());
-    let full = "Review this: First line\nSecond line\nThird line\nFourth line please.";
+    let full = "Review this: First line\nSecond line\nThird line\nFourth line and a\nb\nc\nd please.";
     let mut item = prompt_item(full);
     let ItemKind::Prompt { pastes, .. } = &mut item.kind else { unreachable!() };
     pastes.push(13..58);
+    pastes.push(63..70);
     port.push(Update::Items {
         message_ids: Default::default(),
         reset: true,
@@ -3432,7 +3496,8 @@ fn paste_card_in_conversation_copies_the_whole_message_and_opens_viewer() {
     let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
     draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
-    let (card, source) = pane.ui.test_paste().expect("rendered paste card");
+    let (card, source, count) = pane.ui.test_paste().expect("rendered paste card");
+    assert_eq!(count, 2);
     assert_eq!(source, full);
     click(&mut pane, card, now);
     assert!(pane.ui.viewer().is_some());

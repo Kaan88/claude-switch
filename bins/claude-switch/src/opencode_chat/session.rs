@@ -16,7 +16,7 @@ mod actions_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::opencode_chat::types::PromptText;
+use crate::opencode_chat::types::{MAX_PROMPT_BYTES, PromptText};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -32,8 +32,7 @@ use self::asks::{
 };
 use self::reducer::Conversation;
 use self::send::{
-    CreatingSession, MAX_CONNECTED_RETRIES, MAX_PROMPT_BYTES, Outbox, OutboxActions, RETRY_DELAY, format_refusal,
-    generate_id,
+    CreatingSession, MAX_CONNECTED_RETRIES, Outbox, OutboxActions, RETRY_DELAY, format_refusal, generate_id,
 };
 use crate::opencode_chat::panels::{
     MagicContextRequest, PanelActions, PanelTracker, parse_cost_nanos, parse_token_breakdown,
