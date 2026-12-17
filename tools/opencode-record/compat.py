@@ -21,8 +21,28 @@ from live import build_tests
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 CACHE = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".cache") / "claude-switch-opencode-compat"
-RELEASES = "https://api.github.com/repos/anomalyco/opencode/releases/"
+RELEASES = "https://api.github.com/repos/anomalyco/opencode/releases"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?"
+STABLE = r"v[0-9]+\.[0-9]+\.[0-9]+"
+# Set only by the workflow, so shared runners stay under GitHub's API rate limit. Read once and taken out of the
+# environment, so no child process sees it; sent only to api.github.com and never along a redirect.
+GITHUB_TOKEN = os.environ.pop("OPENCODE_COMPAT_GITHUB_TOKEN", "")
+
+
+def api(path):
+    request = urllib.request.Request(RELEASES + path, headers={"Accept": "application/vnd.github+json"})
+    if GITHUB_TOKEN:
+        request.add_unredirected_header("Authorization", f"Bearer {GITHUB_TOKEN}")
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def newest_stable():
+    # The repository also publishes other packages (process-daemon-v*, cli-rs-v*), so releases/latest can name one.
+    for release in api("?per_page=50"):
+        if not release["draft"] and not release["prerelease"] and re.fullmatch(STABLE, release["tag_name"]):
+            return release
+    raise ValueError("No stable OpenCode release among the newest 50")
 
 
 def cli_version(binary):
@@ -40,8 +60,7 @@ def download(want, run):
         want = cli_version("opencode")
     if want != "latest" and not re.fullmatch(VERSION, want):
         raise ValueError("Expected latest, installed or a release number")
-    with urllib.request.urlopen(RELEASES + ("latest" if want == "latest" else "tags/v" + want), timeout=30) as response:
-        release = json.load(response)
+    release = newest_stable() if want == "latest" else api("/tags/v" + want)
     version = release["tag_name"].removeprefix("v")
     if not re.fullmatch(VERSION, version) or want not in ("latest", version):
         raise ValueError("Unexpected OpenCode release tag")
