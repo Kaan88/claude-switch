@@ -214,6 +214,8 @@ pub struct OpenCodePane {
     window_focused: bool,
     usage_open: bool,
     conv_focused: bool,
+    root_position: Option<(ui::ChatPosition, bool)>,
+    focus_before_press: bool,
     earlier_pending: bool,
     ime_surface: ImeSurface,
     ime_cancel_needed: bool,
@@ -299,6 +301,8 @@ impl OpenCodePane {
             window_focused: true,
             usage_open: false,
             conv_focused: false,
+            root_position: None,
+            focus_before_press: false,
             earlier_pending: false,
             ime_surface: ImeSurface::Composer,
             ime_cancel_needed: false,
@@ -359,10 +363,17 @@ impl OpenCodePane {
                     {
                         if self.model.agent != st.panels.viewing {
                             self.lost_press();
-                            self.ui.switch_chat_transcript();
+                            if st.panels.viewing.is_some() {
+                                self.composer.hide();
+                                let pos = self.ui.switch_chat_transcript(None);
+                                self.root_position.get_or_insert((pos, self.conv_focused));
+                                self.conv_focused = true;
+                            } else if let Some((pos, focus)) = self.root_position.take() {
+                                self.ui.switch_chat_transcript(Some(pos));
+                                self.conv_focused = focus;
+                            }
                             self.conv_menu = None;
                             self.outgoing_focus = None;
-                            self.conv_focused = true;
                         }
                         self.model.compact = Some(st.panels.children.clone());
                         self.model.agent.clone_from(&st.panels.viewing);
@@ -855,10 +866,11 @@ impl OpenCodePane {
         } else {
             remaining
         };
-        let mut composer_layout = self.composer.measure(p, main_area, column, &self.status, composer_room);
-        if self.model.agent.is_some() {
-            composer_layout.total_h = 0.;
-        }
+        let composer_layout = if self.model.agent.is_some() {
+            composer::BoxLayout::default()
+        } else {
+            self.composer.measure(p, main_area, column, &self.status, composer_room)
+        };
         // The pane starts below the title, tabs and banners. Keep the whole card in the space
         // above the composer so its scroll viewport and input bounds are actually on screen.
         let available_card_h = (remaining - composer_layout.total_h).max(0.0);
@@ -965,11 +977,7 @@ impl OpenCodePane {
             self.draw_find_bar(p, pal, conv_rect, focused);
         }
 
-        if self.window_focused
-            && side_w > 0.
-            && (self.status.panels.children.iter().any(|c| c.state.active())
-                || self.status.panels.shells.iter().any(|s| s.state.active()))
-        {
+        if self.window_focused && side_w > 0. && self.panel.timer_visible(&self.status.panels) {
             self.working_deadline = Some(now + Duration::from_secs(1));
         } else if !self.ui.working_visible {
             self.working_deadline = None;
@@ -1018,7 +1026,7 @@ impl OpenCodePane {
             );
         } // A terminal opens a new chat with the picker. Wait for both
         // a live link and the toolbar anchor, and never interrupt a draft begun meanwhile.
-        if self.browse_on_ready && matches!(self.status.link, LinkState::Ready { .. }) {
+        if self.model.agent.is_none() && self.browse_on_ready && matches!(self.status.link, LinkState::Ready { .. }) {
             self.browse_on_ready = false;
             if !self.popup_open()
                 && (self.status.wrong_location || (self.draft().is_empty() && self.status.session.is_none()))
@@ -1083,7 +1091,9 @@ impl OpenCodePane {
         if self.find_input.menu_open() {
             self.find_input.draw_menu(p, pal, area);
         }
-        self.composer.draw_overlays(p, pal, area, &self.status);
+        if self.model.agent.is_none() {
+            self.composer.draw_overlays(p, pal, area, &self.status);
+        }
         self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
         self.anim_deadline = self.anim.end_frame();
     }
@@ -1791,6 +1801,9 @@ impl OpenCodePane {
             PanelEvent::None => None,
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
             PanelEvent::Command(cmd) => {
+                if matches!(cmd, Command::ViewChild(Some(_))) {
+                    self.conv_focused = self.focus_before_press;
+                }
                 let _ = self.port.send(cmd);
                 Some(PaneEvent::Redraw)
             }
@@ -2203,6 +2216,7 @@ impl OpenCodePane {
             return self.handle_composer_action(act, now);
         }
 
+        self.focus_before_press = self.conv_focused;
         // 7b. Side panel rail or collapsed toggle chip.
         if let Some(ev) = self.panel.pointer_press(x, y, button) {
             self.conv_focused = false;
@@ -2520,7 +2534,7 @@ impl OpenCodePane {
                 && mods.ctrl
                 && !mods.alt
                 && !mods.shift
-                && !self.composer.has_selection()
+                && (self.model.agent.is_some() || !self.composer.has_selection())
                 && let Some(sel) = self.ui.selected_text()
             {
                 return Some(PaneEvent::Copy(sel));
@@ -2592,6 +2606,9 @@ impl OpenCodePane {
             };
             let ev = self.asks.key(&kp, now);
             return self.handle_ask_event(ev);
+        }
+        if self.model.agent.is_some() {
+            return None;
         }
         let act = self.composer.menu_key();
         self.handle_composer_action(act, now)
@@ -2894,7 +2911,7 @@ impl ChatPane for OpenCodePane {
     }
 
     fn complete_cut(&mut self, text: &str) -> bool {
-        self.composer.complete_cut(text)
+        self.model.agent.is_none() && self.composer.complete_cut(text)
     }
 
     fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome {

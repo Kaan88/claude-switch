@@ -472,7 +472,6 @@ pub(crate) struct PanelTracker {
     root_cost_nanos: u64,
     descendant_costs: HashMap<String, u64>,
     known_descendants: HashSet<String>,
-    walked: HashSet<String>,
     children_pages_loaded: usize,
     revert_message_id: Option<String>,
 
@@ -523,7 +522,6 @@ impl PanelTracker {
         self.magic_sidebar_in_flight = false;
         self.magic_detail_in_flight = false;
         self.children_pages_loaded = 0;
-        self.walked.clear();
         PanelActions { fetch_mcp: true, ..PanelActions::default() }
     }
 
@@ -576,15 +574,10 @@ impl PanelTracker {
         let (rows, next_cursor) = parse_children_costs(body, parent);
         let mut actions = PanelActions::default();
         for (cid, cost) in rows {
-            if self.known_descendants.len() < MAX_DESCENDANTS {
+            if self.known_descendants.contains(&cid) || self.known_descendants.len() < MAX_DESCENDANTS {
                 self.known_descendants.insert(cid.clone());
-                let is_new = self.walked.insert(cid.clone());
                 if let Some(c) = cost {
                     self.descendant_costs.insert(cid.clone(), c);
-                }
-                if is_new {
-                    // Fetch grandchildren too so multi-level subagent spend is counted.
-                    actions.fetch_children.push((cid, None));
                 }
             }
         }

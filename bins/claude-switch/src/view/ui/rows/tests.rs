@@ -1039,3 +1039,53 @@ fn the_typed_text_is_what_stands_around_the_pastes() {
     assert_eq!(typed_text("abc", &one(1..9)), "abc");
     assert_eq!(typed_text("abc", &one(std::ops::Range { start: 2, end: 1 })), "abc");
 }
+
+fn compact_titles(items: Vec<Item>) -> Vec<String> {
+    let mut model = Model::in_memory();
+    model.compact = Some(vec![]);
+    model.set_items(items.into_iter().enumerate().map(|(i, item)| (id(i as u64), item)));
+    let open = BTreeSet::new();
+    let tools = BTreeSet::new();
+    let pal = &mdshared_ui::theme::DARK;
+    let mut rows = Rows {
+        list: vec![],
+        previous: BTreeMap::new(),
+        end: 0.0,
+        width: 700.0,
+        scale: 1.0,
+        pal,
+        chat: true,
+        offer: None,
+        awaiting: None,
+        actions: Default::default(),
+        cells: cells(),
+    };
+    rows.conversation(&model, &open, &tools, None);
+
+    rows.list.into_iter().map(|r| r.title).collect()
+}
+#[test]
+fn compact_recorded_error_and_interrupt_remain_visible() {
+    let mut items = crate::opencode_chat::session::tests::recorded_error_items();
+    items.push(item(ItemKind::Notice { kind: NoticeKind::Interrupted, text: "Stopped".into() }));
+    let titles = compact_titles(items);
+    for name in ["API error", "Interrupted"] {
+        assert!(titles.iter().any(|s| s == name), "{titles:?}");
+    }
+}
+#[test]
+fn compact_counts_distinct_edits_and_live_commands() {
+    let mut edit = tool("Edit", ToolState::Ok, None);
+    if let ItemKind::Tool { file_path, .. } = &mut edit.kind {
+        *file_path = Some("src/mod.rs".into());
+    }
+    assert_eq!(
+        compact_titles(vec![
+            edit.clone(),
+            edit,
+            tool("Bash", ToolState::Ok, None),
+            tool("Bash", ToolState::Running, None)
+        ]),
+        ["Edited mod.rs · Ran 1 command · Running 1 command"]
+    );
+}

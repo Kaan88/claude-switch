@@ -17,6 +17,7 @@ fn class(item: &Item) -> Class {
         ItemKind::Tool { .. }
         | ItemKind::Notice { kind: NoticeKind::Thought, .. }
         | ItemKind::Assistant { thought: true, .. } => Class::Activity,
+        ItemKind::Notice { kind: NoticeKind::ApiError | NoticeKind::Interrupted, .. } => Class::Message,
         ItemKind::Notice { .. } => Class::Notice,
         _ => Class::Message,
     }
@@ -109,9 +110,11 @@ fn count(n: usize, word: &str) -> String {
 }
 fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
     let mut counts = [0usize; 6];
+    let mut paths = BTreeSet::new();
     let mut names = vec![];
+    let mut running = [0usize; 6];
     let mut failed = String::new();
-    let mut add = |name: &str, n: usize| {
+    let mut add = |name: &str, n: usize, live: bool| {
         let i = match words(name).kind {
             Kind::Edit => 0,
             Kind::Command => 1,
@@ -120,7 +123,11 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
             Kind::Thought => 5,
             _ => 2,
         };
-        counts[i] += n.min(512);
+        if live {
+            running[i] += n.min(512);
+        } else {
+            counts[i] += n.min(512);
+        }
     };
     let mut thinking = false;
     for (i, (_, item)) in run.iter().enumerate() {
@@ -137,7 +144,7 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
             {
                 for part in rest.trim_end_matches(')').split(", ") {
                     let (kind, n) = part.split_once(" ×").map_or((part, 1), |(k, n)| (k, n.parse().unwrap_or(1)));
-                    add(kind, n);
+                    add(kind, n, *state == ToolState::Running);
                 }
                 continue;
             }
@@ -157,14 +164,21 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
         } else {
             1
         };
-        add(name, times);
-        if words(name).kind == Kind::Edit
+        let live = *state == ToolState::Running;
+        if !live
+            && words(name).kind == Kind::Edit
             && let Some(path) = file_path.as_deref().or(match card {
                 Some(ToolCard::Edit { path, .. }) => Some(path.as_str()),
                 _ => None,
             })
         {
+            if !paths.insert(path) {
+                continue;
+            }
+            add(name, 1, false);
             names.push(path.rsplit(['/', char::from(92)]).next().unwrap_or(path));
+        } else {
+            add(name, times, live);
         }
     }
     let [edits, commands, other, reads, searches, _] = counts;
@@ -190,6 +204,18 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
             details.push(count(searches, "search"));
         }
         parts.push(("Read".into(), details.join(", ")));
+    }
+    for (n, (verb, object)) in running.into_iter().zip([
+        ("Editing", "file"),
+        ("Running", "command"),
+        ("Using", "tool"),
+        ("Reading", "file"),
+        ("Running", "search"),
+        ("Thinking", "step"),
+    ]) {
+        if n > 0 {
+            parts.push((verb.into(), count(n, object)));
+        }
     }
     if thinking {
         parts.push(("Thinking".into(), String::new()));

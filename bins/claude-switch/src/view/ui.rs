@@ -81,6 +81,13 @@ enum Action {
     JumpEarlier,
 }
 
+pub(super) struct ChatPosition {
+    offset: f32,
+    follow: Follow,
+    expanded: BTreeSet<ItemId>,
+    tools: BTreeSet<ItemId>,
+}
+
 #[derive(Default)]
 pub struct Ui {
     pub(super) motion: motion::ChatMotion,
@@ -344,11 +351,22 @@ impl Ui {
         None
     }
 
-    pub(super) fn switch_chat_transcript(&mut self) {
+    pub(super) fn switch_chat_transcript(&mut self, restore: Option<ChatPosition>) -> ChatPosition {
+        let saved = ChatPosition {
+            offset: self.offset,
+            follow: self.follow,
+            expanded: std::mem::take(&mut self.expanded),
+            tools: std::mem::take(&mut self.tool_expanded),
+        };
         self.show(Page::Conversation);
-        self.expanded.clear();
-        self.tool_expanded.clear();
         self.find_close();
+        if let Some(pos) = restore {
+            self.offset = pos.offset;
+            self.follow = pos.follow;
+            self.expanded = pos.expanded;
+            self.tool_expanded = pos.tools;
+        }
+        saved
     }
     /// Draws the conversation alone, for the Sessions details: no heading, no Attach, no pages.
     pub fn set_embedded(&mut self) {

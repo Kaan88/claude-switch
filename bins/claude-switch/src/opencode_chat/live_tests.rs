@@ -772,6 +772,18 @@ fn live_05_permissions_once_always_reject_and_subagent() {
     });
     assert_eq!(win.count_prompt("Spawn subagent."), 0);
     win.send(Command::Permission { key: child_perm_key, decision: Decision::Once, message: None });
+    win.wait_until(TIMEOUT, "child starts streaming", |w| w.assistant_texts().iter().any(|t| t.contains("Child ")));
+    win.send(Command::ViewChild(None));
+    win.wait_until(TIMEOUT, "return to root", |w| w.status.panels.viewing.is_none());
+    win.send(Command::ViewChild(Some(child.clone())));
+    win.wait_until(TIMEOUT, "reopen mid-stream", |w| {
+        w.status.loaded
+            && w.status.panels.viewing.as_ref() == Some(&child)
+            && w.assistant_texts().iter().any(|t| t.trim() == "Child")
+    });
+    win.wait_until(TIMEOUT, "child history grows before the last chunk", |w| {
+        w.assistant_texts().iter().any(|t| t.contains("Child shell") && !t.contains("succeeded"))
+    });
     win.wait_until(TIMEOUT, "live child result", |w| {
         w.assistant_texts().iter().any(|t| t.contains("Child shell check succeeded"))
             && w.status.panels.children.iter().any(|r| r.id == child && r.state == super::panels::ChildState::Finished)

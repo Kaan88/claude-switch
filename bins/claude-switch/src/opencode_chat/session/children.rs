@@ -6,7 +6,13 @@ use crate::opencode_chat::panels::{Child, ChildState as State};
 #[derive(Default)]
 pub(super) struct Children {
     pub rows: Vec<Child>,
-    active: HashSet<String>,
+    // A terminal SSE event may precede the child's parentID lookup. Only
+    // track unconfirmed IDs already present in the bounded active snapshot.
+    active: HashMap<String, (State, Option<i64>)>,
+    updated: HashMap<String, i64>,
+    empty_leaves: HashSet<String>,
+    reusable: HashSet<String>,
+    queried: HashSet<String>,
     facts: Vec<(String, String, i64, State)>,
     pub open: Option<Reader>,
 }
@@ -14,6 +20,7 @@ pub(super) struct Children {
 pub(super) struct Reader {
     pub id: String,
     pub conversation: Conversation,
+    pub poll_at: Option<Instant>,
     pub loaded: bool,
     pub error: bool,
 }
@@ -28,19 +35,80 @@ fn state(s: &Value) -> State {
     }
 }
 impl Children {
-    pub fn active_snapshot(&mut self, map: &serde_json::Map<String, Value>) {
+    // Only reuse a complete, unchanged leaf with no pending requests.
+    // Branches still need a lookup: a grandchild can change independently.
+    pub fn reconnecting(&mut self, asks: &AsksState) {
+        self.queried.clear();
+        self.reusable.retain(|id| self.empty_leaves.contains(id));
+        let pending = asks.snapshot();
+        for row in &self.rows {
+            let id = &row.id;
+            if row.state.active() || pending.iter().any(|a| a.key().session == *id) {
+                self.reusable.remove(id);
+            } else if self.empty_leaves.contains(id)
+                && asks.lists.permissions.get(id).is_some_and(|l| l.ids.is_empty())
+                && asks.lists.forms.get(id).is_some_and(|l| l.ids.is_empty())
+            {
+                self.reusable.insert(id.clone());
+            }
+        }
+    }
+    pub fn read_page(&mut self, parent: &str, first: bool, body: &Value, confirmed: &[String]) -> Vec<String> {
+        let mut refresh = vec![];
+        let Some(data) = body["data"].as_array() else { return refresh };
+        if first && data.is_empty() && !body["cursor"]["next"].is_string() && self.rows.iter().any(|r| r.id == parent) {
+            self.empty_leaves.insert(parent.into());
+        } else {
+            self.empty_leaves.remove(parent);
+        }
+        for child in data.iter().take(64) {
+            let Some(id) = child["id"].as_str() else { continue };
+            if child["parentID"] != parent || !confirmed.iter().any(|c| c == id) {
+                continue;
+            }
+            self.confirm(id, parent, child, None);
+            if !self.queried.insert(id.to_owned()) {
+                continue;
+            }
+            let unchanged = if let Some(t) = child["time"]["updated"].as_i64() {
+                self.updated.insert(id.into(), t) == Some(t)
+            } else {
+                false
+            };
+            if !unchanged || !self.reusable.contains(id) || self.is_active(id) {
+                refresh.push(id.to_owned());
+                self.reusable.remove(id);
+                self.empty_leaves.remove(id);
+            }
+        }
+        refresh
+    }
+    fn is_active(&self, id: &str) -> bool {
+        self.active.get(id).is_some_and(|(s, _)| s.active())
+    }
+    pub fn active_snapshot(&mut self, map: &serde_json::Map<String, Value>) -> Vec<String> {
+        let mut refresh = vec![];
         self.active = map
             .iter()
             .filter(|(_, v)| matches!(v["type"].as_str(), Some("running" | "retry")))
             .take(128)
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| (id.clone(), (State::Running, None)))
             .collect();
+        // Busy timestamps and old launch records survive a server crash.
+        self.facts.retain(|(_, _, _, s)| !s.active());
         for row in &mut self.rows {
-            if self.active.contains(&row.id) {
+            if self.active.contains_key(&row.id) {
+                if self.reusable.remove(&row.id) && self.queried.contains(&row.id) {
+                    self.empty_leaves.remove(&row.id);
+                    refresh.push(row.id.clone());
+                }
                 row.state = State::Running;
                 row.ended = None;
+            } else if row.state.active() {
+                row.state = State::Unknown;
             }
         }
+        refresh
     }
     pub fn confirm(&mut self, id: &str, parent: &str, v: &Value, created: Option<i64>) {
         if self.rows.iter().any(|r| r.id == id) {
@@ -60,14 +128,12 @@ impl Children {
             row.state = *s;
             row.ended = (!s.active()).then_some(*time);
         }
-        if self.active.contains(id) {
-            row.state = State::Running;
-            row.ended = None;
+        if let Some(&(state, ended)) = self.active.get(id) {
+            row.state = state;
+            row.ended = ended;
         }
+        self.empty_leaves.remove(parent);
         self.rows.push(row);
-        if let Some(t) = v["time"]["busy"].as_i64() {
-            self.record(parent, id, t, State::Running)
-        }
     }
     fn record(&mut self, parent: &str, id: &str, time: i64, state: State) {
         if id.is_empty() || id.len() > 512 || state == State::Unknown {
@@ -111,7 +177,10 @@ impl Children {
             }
             for part in m["content"].as_array().into_iter().flatten() {
                 if part["name"] == "subagent" {
-                    self.launch(parent, &part["state"]["metadata"], time)
+                    let meta = &part["state"]["metadata"];
+                    if !state(&meta["status"]).active() {
+                        self.launch(parent, meta, time);
+                    }
                 }
             }
         }
@@ -120,24 +189,30 @@ impl Children {
         match ty {
             "session.tool.progress" | "session.tool.success" => self.launch(sid, &d["metadata"], time),
             "session.inbox.enqueued" if d["item"]["type"] == "synthetic" => {
-                self.result(sid, &d["item"]["payload"]["metadata"], time)
+                let meta = &d["item"]["payload"]["metadata"];
+                if meta["source"] == "subagent"
+                    && let Some(id) = meta["childID"].as_str()
+                    && matches!(state(&meta["state"]), State::Stopped | State::Finished | State::Failed)
+                {
+                    self.active.remove(id);
+                }
+                self.result(sid, meta, time)
             }
             "session.execution.started"
             | "session.execution.succeeded"
             | "session.execution.failed"
             | "session.execution.interrupted" => {
+                let state = match ty {
+                    "session.execution.started" => State::Running,
+                    "session.execution.succeeded" => State::Finished,
+                    "session.execution.failed" => State::Failed,
+                    _ => State::Stopped,
+                };
+                if let Some(entry) = self.active.get_mut(sid) {
+                    *entry = (state, (!state.active()).then_some(time));
+                }
                 if let Some(parent) = self.rows.iter().find(|r| r.id == sid).map(|r| r.parent.clone()) {
-                    self.record(
-                        &parent,
-                        sid,
-                        time,
-                        match ty {
-                            "session.execution.started" => State::Running,
-                            "session.execution.succeeded" => State::Finished,
-                            "session.execution.failed" => State::Failed,
-                            _ => State::Stopped,
-                        },
-                    );
+                    self.record(&parent, sid, time, state);
                 }
             }
             _ => {}

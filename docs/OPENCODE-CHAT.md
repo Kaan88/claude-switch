@@ -8,8 +8,10 @@ this file wins.
 
 Click an activity summary to see the calls behind it. Edits, commands, reads, searches,
 thinking and other tools start folded. Code Mode contributes its inner actions. A failed
-script keeps a failure badge on the summary. Notices fold together. Assistant commentary
-and subagents have their own rows.
+script keeps a failure badge on the summary. Running calls use the present tense.
+Repeated edits to a known path count as one file. Notices fold together, except for
+provider errors and interruptions, which stay visible. Assistant commentary and
+subagents have their own rows.
 
 The side panel uses the same tabs and count badges as Claude chat. Tasks shows
 OpenCode to-dos, Files opens the latest turn's diffs, and Shells lists recent commands
@@ -20,10 +22,15 @@ cost, Magic Context and MCP remain below the selected tab.
 The Agents tab lists up to 64 confirmed descendants, including nested agents. Switch
 checks parent links on creation and walks paginated child lists on attach and reconnect.
 A completed launch can still mean the child is running. Its execution events, pending
-requests and the parent's synthetic background result update its state.
+requests and the parent's synthetic background result update its state. After reconnect,
+a running child absent from the active list becomes Unknown. A saved busy timestamp
+or launch record cannot restart the timer. Switch retries reads rejected by a full queue
+and reuses completed lookups for unchanged leaf sessions with no pending requests.
 
 Click an agent in the panel or timeline to read its messages and live updates. Back returns
-to the root conversation. Only the selected child's history is loaded. The root keeps
+to the same reading position, expanded calls and focus in the root conversation.
+Only the selected child's history is loaded. If a live reply started before the reader
+opened, Switch refreshes the partial text until the stream catches up. The root keeps
 its draft and queue, and permission and question replies still go to the asking session.
 Children stay out of Sessions and Ctrl+K.
 

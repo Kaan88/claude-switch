@@ -823,6 +823,14 @@ impl SidePanel {
         }
     }
 
+    pub fn timer_visible(&self, panels: &PanelSnapshot) -> bool {
+        match self.selected(panels) {
+            Side::Agents => panels.children.iter().any(|c| c.state.active() && c.started > 0),
+            Side::Shells => panels.shells.iter().any(|s| s.state.active() && s.started.is_some()),
+            _ => false,
+        }
+    }
+
     fn selected(&self, panels: &PanelSnapshot) -> Side {
         self.side.unwrap_or_else(|| {
             if !panels.children.is_empty() {

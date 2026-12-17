@@ -70,6 +70,16 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 Paths are relative to `bins/claude-switch/src/`.
 
+- **High, unlikely** — `opencode_chat/session.rs` and `opencode_chat/session/asks.rs`.
+  Keep a child transcript open and reconnect to a replacement database that reuses
+  both the root and child IDs but changes their parent relationship. The reader
+  can request history using the previous connection's confirmed ancestry. Reconfirm
+  the chain before resuming the reader or routing requests on a replacement server.
+- **Medium** — `view/ui/rows/compact.rs` and `opencode_chat/session/reducer.rs`.
+  Open history with a synthetic subagent result on the newest page and its launch
+  on an older page. Compact suppresses the result even though the agent row is
+  missing. Preserve the child ID through projection to suppress only matched results.
+
 - **High** — `view/chat/question/stream_card.rs:276–297`, `view/chat/question.rs:1078–1089`.
   A JSON question first drawn from the request remaps selections when the transcript arrives,
   but keyboard focus keeps its numeric index. Enter can choose a different option only if the
@@ -298,6 +308,11 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **Medium, OpenCode delayed child confirmation** — a child finishing after the
+  active snapshot but before the parent lookup could appear Running again. The
+  session reducer now retains the intervening execution outcome or synthetic
+  result until confirmation. Covered by `child_finish_before_lookup_supersedes_active_snapshot`.
 
 - **Astra review fixes, five branches** (merged 2026-12-15, PRs #77 to #81; from the two `gpt-6.3-astra` high
   reviews of 2026-12-14, the batch #61 to #76 and the broad one). #81 delete safety, by the owner's rule of
