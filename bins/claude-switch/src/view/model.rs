@@ -266,6 +266,14 @@ enum Command {
     HeadScan,
 }
 
+/// How far a transcript was read: where its whole records end, and how far its file was looked at
+/// (past a record still being written).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Read {
+    to: u64,
+    through: u64,
+}
+
 #[derive(Default)]
 struct Update {
     monitors_inherited: bool,
@@ -290,15 +298,15 @@ struct Update {
     workflows: Option<Vec<WorkflowRun>>,
     /// The writes of turns a rewind replaced, with their files, whenever the items are shown afresh.
     replaced: Option<Vec<(ItemId, Item, Files)>>,
-    /// Where the root transcript's records read so far end (`Reader::read_to`); `None` while a
-    /// subagent's conversation is shown.
-    read_to: Option<u64>,
+    /// How far the root transcript was read (`Read`); `None` while a subagent's conversation is
+    /// shown.
+    read_to: Option<Read>,
 }
 
 enum Event {
     AwaitingTranscript(Vec<BackgroundShell>),
     /// The reader went on through records that change nothing shown: only how far it read.
-    ReadTo(u64, Option<u64>),
+    ReadTo(u64, Option<Read>),
     Update(Box<Update>),
     Picture(u64, Key, io::Result<Arc<Image>>),
     Markdown(u64, u64, io::Result<Document>),
@@ -372,7 +380,7 @@ pub struct Model {
     pub generation: u64,
     /// Where the root transcript's records read so far end; `None` in memory and while a
     /// subagent's conversation is shown. Not a change to draw: it moves without a revision.
-    read_to: Option<u64>,
+    read_to: Option<Read>,
     pub chat: claude_switch_core::transcript::ChatInfo,
     pub files: BTreeMap<ItemId, Files>,
     /// The root conversation's shell rows while a subagent is selected (`Update::root_shells`).
@@ -811,7 +819,13 @@ impl Model {
     /// Where the root transcript's records read so far end (`Reader::read_to`): `None` in memory
     /// and while a subagent's conversation is shown.
     pub(crate) fn read_to(&self) -> Option<u64> {
-        self.read_to
+        self.read_to.map(|r| r.to)
+    }
+
+    /// How far the root transcript's file was looked at, a record still being written included
+    /// (`Reader::read_through`); `None` as for [`Model::read_to`].
+    pub(crate) fn read_through(&self) -> Option<u64> {
+        self.read_to.map(|r| r.through)
     }
 
     /// Whether this model is fed from memory rather than a Claude transcript worker.
@@ -1164,7 +1178,7 @@ struct Worker {
     watched: BTreeSet<String>,
     shell_logs: ShellLogs,
     /// How far the root reader had read when the window was last told.
-    read_to: Option<u64>,
+    read_to: Option<Read>,
 }
 
 fn refs(item: &Item) -> &[Picture] {
@@ -1363,7 +1377,7 @@ impl Worker {
             session: self.session.clone(),
             generation: self.generation,
             chat: root.chat(),
-            read_to: self.child.is_none().then(|| root.read_to()),
+            read_to: self.child.is_none().then(|| Read { to: root.read_to(), through: root.read_through() }),
             ..Update::default()
         };
         let read_moved = std::mem::replace(&mut self.read_to, u.read_to) != u.read_to;

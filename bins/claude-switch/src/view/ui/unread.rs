@@ -8,7 +8,7 @@
 //! back names the range from there to where the conversation ends at that moment; the first
 //! layout that holds a row of that range puts the line above it, once, and keeps it on that row.
 
-use claude_switch_core::transcript::{Item, ItemId, ItemKind, timestamp_ms};
+use claude_switch_core::transcript::{ItemId, timestamp_ms};
 use mdshared_app::fmt::Civil;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::theme::Palette;
@@ -20,8 +20,6 @@ use crate::view::model::Model;
 pub(super) const UNREAD_H: f32 = 32.0;
 /// Room left above the line when a tab opens scrolled to it.
 const ABOVE: f32 = 12.0;
-/// The most of an entry's text kept to know it again.
-const KNOWN: usize = 64;
 
 /// What the last layout of the conversation showed: entries from `from` on were not in it.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,36 +39,6 @@ struct Left {
     at: i64,
 }
 
-/// What the entry the line is above was, to know it again under the same id: a call's id, or
-/// the start of a text (which only grows while it streams).
-#[derive(Clone, Debug, PartialEq)]
-enum Known {
-    Call(String),
-    Text(u8, String),
-}
-
-impl Known {
-    fn of(item: &Item) -> Self {
-        let text = |kind, text: &str| Known::Text(kind, text.chars().take(KNOWN).collect());
-        match &item.kind {
-            ItemKind::Tool { id, .. } => Known::Call(id.clone()),
-            ItemKind::Assistant { markdown, thought } => text(u8::from(*thought), markdown),
-            ItemKind::Notice { kind, text: t } => text(2 + *kind as u8, t),
-            ItemKind::Prompt { text: t, .. } => text(255, t),
-        }
-    }
-
-    /// The same entry: an OpenCode message whose parts were numbered again can put another
-    /// entry under the id.
-    fn matches(&self, item: &Item) -> bool {
-        match (self, Known::of(item)) {
-            (Known::Call(a), Known::Call(b)) => *a == b,
-            (Known::Text(k, a), Known::Text(l, b)) => *k == l && (b.starts_with(a.as_str()) || a.starts_with(&b)),
-            _ => false,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 enum State {
     #[default]
@@ -79,13 +47,13 @@ enum State {
     /// own gets the line. What a Claude tab's reader had not read yet when the tab was shown
     /// comes with its next poll; until a row of the range is laid out nothing is placed.
     Pending { seen: Seen, before: ItemId, scroll: bool, at: i64 },
-    /// Above this row until the tab is left, or dropped when the row or its entry is gone.
+    /// Above this row until the tab is left, or dropped when the row is gone. An OpenCode chat
+    /// whose message parts are numbered again is read afresh (a reset): the line goes with it.
     Placed {
         generation: u64,
         agent: Option<String>,
         before: ItemId,
         row: ItemId,
-        known: Known,
         /// The entry's time (Unix seconds), its words, and until when they hold (the next local
         /// midnight, when "20:41" has to say its date).
         secs: i64,
@@ -161,13 +129,14 @@ pub(super) struct Unread {
 }
 
 impl Unread {
-    /// A layout showed the conversation: what it holds was seen. Nothing while it is still being
-    /// read in, nor when an empty view has earlier history to load (its entries would read as new).
+    /// A layout showed the conversation: what it holds was seen. While it is being read in again
+    /// (a reconnect) what was seen before stands; nothing is noted while it is read in, nor when
+    /// an empty view has earlier history to load (its entries would read as new).
     fn drawn(&mut self, m: &Model) {
-        self.seen = None;
         if !self.ready.unwrap_or(m.loaded) {
             return;
         }
+        self.seen = None;
         let from = match (m.read_to(), m.items.keys().next_back()) {
             (Some(offset), _) => ItemId { offset, block: 0 },
             (None, Some(id)) => ItemId { offset: id.offset, block: id.block + 1 },
@@ -219,16 +188,13 @@ impl Unread {
     }
 
     /// Where the next layout of the conversation puts the line. Off (and dropped) once the
-    /// conversation is another one (read afresh, a subagent's) or the entry under the line's row
-    /// is not the one it was placed above.
+    /// conversation is another one (read afresh, a subagent's) or the line's row is gone.
     fn place(&mut self, m: &Model, shown: bool) -> Place {
         let place = match &self.state {
             State::Off => return Place::Off,
             State::Pending { seen, .. } if seen.generation != m.generation || seen.agent != m.agent => None,
-            State::Placed { generation, agent, row, known, .. }
-                if *generation != m.generation
-                    || *agent != m.agent
-                    || !m.items.get(row).is_some_and(|item| known.matches(item)) =>
+            State::Placed { generation, agent, row, .. }
+                if *generation != m.generation || *agent != m.agent || !m.items.contains_key(row) =>
             {
                 None
             }
@@ -258,7 +224,6 @@ impl Unread {
                     agent: seen.agent.take(),
                     before: *before,
                     row,
-                    known: Known::of(item),
                     secs,
                     label,
                     until,
@@ -283,11 +248,12 @@ impl Unread {
         }
     }
 
-    /// The reading the switch began has caught up: a Claude tab's reader has gone past where the
-    /// transcript ended then (a tab hidden is read only now and then). In memory, at once.
+    /// The reading the switch began has caught up: a Claude tab's reader has looked at the
+    /// transcript as far as it went then (a tab hidden is read only now and then), a record still
+    /// being written included, which may never end. In memory, at once.
     fn caught_up(&self, m: &Model) -> bool {
         match &self.state {
-            State::Placed { before, .. } => m.read_to().is_none_or(|at| at >= before.offset),
+            State::Placed { before, .. } => m.read_through().is_none_or(|at| at >= before.offset),
             _ => true,
         }
     }
@@ -324,9 +290,28 @@ impl Unread {
 /// "Unread since 20:41" for an entry at `secs`, and until when that holds: the next local
 /// midnight after `now`, from which it says the date too.
 fn words(secs: i64, now: i64) -> (String, i64) {
-    let today = crate::local_clock::at(now);
-    let into = i64::from(today.hour) * 3600 + i64::from(today.minute) * 60 + i64::from(today.second);
-    (label(crate::local_clock::at(secs), today), now - into + 86_400)
+    (label(crate::local_clock::at(secs), crate::local_clock::at(now)), next_day(now, crate::local_clock::at))
+}
+
+/// The first second after `now` that is on another local date, by the zone's own rules (a day of
+/// daylight saving's change has 23 or 25 hours): the date changes once within 26 hours, so it is
+/// found by halving.
+fn next_day(now: i64, local: impl Fn(i64) -> Civil) -> i64 {
+    let date = |t| {
+        let c = local(t);
+        (c.year, c.month, c.day)
+    };
+    let today = date(now);
+    let (mut lo, mut hi) = (now, now + 26 * 3600);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if date(mid) == today {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
 }
 
 /// "Unread since 20:41", in the time format of the messages' own times (the date too when it is
@@ -372,10 +357,11 @@ impl super::Ui {
 
     /// Whether the conversation is read in, in the host's words (an OpenCode chat's history).
     pub(in crate::view) fn set_unread_ready(&mut self, ready: bool) {
-        self.unread.ready = Some(ready);
-        if !ready {
-            self.unread.seen = None;
+        // Read in again: the next layout notes what the view shows now, changed or not.
+        if ready && self.unread.ready == Some(false) {
+            self.relayout = true;
         }
+        self.unread.ready = Some(ready);
     }
 
     pub(super) fn cancel_unread_scroll(&mut self) {

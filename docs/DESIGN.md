@@ -1002,13 +1002,14 @@ strip come into view as the conversation reaches its end, where it follows again
 **Unread since** (owner, 2026-12-17; `view/ui/unread.rs`). A chat tab (a Claude tab's Chat, the
 OpenCode chat) that got new entries while another tab was shown draws a line, "Unread since 20:41",
 above the first of them when the owner comes back: the time that entry was recorded, in the format of
-the messages' own times (with the date when it is not today, said again after midnight; the time the
+the messages' own times (with the date when it is not today, said again at the zone's next midnight; the time the
 tab was left if the entry has none). Entries are the answers and the other rows the conversation
 shows (a run of calls, a notice), each counted once, by the row it first appeared as; never the user's
 own messages (a message queued before leaving and taken while away is not unread), and never the
 steps of a run, open or folded: a run on screen before that grew while away is not new, and a new run
 has its own line. A tab that followed the end opens with the line near the top of the view, unless
-the end shows it once everything that arrived is read in; scrolling before that cancels it. A tab
+the end shows it once the reader has read as far as the transcript went at the switch (a record
+still being written included); scrolling before that cancels it. A tab
 scrolled back keeps its place and the line is where it falls. The line stays until the tab is left,
 and the next visit decides afresh.
 Decided on the switch, not per frame: each frame compares the shown tab with the last one, and only a
@@ -1025,8 +1026,10 @@ subagent's conversation; none for a tab not shown since it opened (one restored 
 in the background); none for what a view showed while its history was still loading, nor for history
 loaded with Load earlier; none after a tab shown and left again between two frames. A conversation
 read afresh drops it rather than guess: a new reader (a `/clear`, another session) for a Claude tab,
-OpenCode's reload that numbers the entries again; and a line whose row is gone (a rewind took it) or
-holds another entry (OpenCode numbered a message's parts again) goes, rather than move. Each window
+OpenCode's reload that numbers the entries again (also when a snapshot puts a missing part before a
+message's others: their ids would name other parts, so the session sends the items afresh); and a line
+whose row is gone (a rewind took it) goes, rather than move. A reconnect that loads the same history
+keeps what was seen. Each window
 keeps its own: a session open in a second window counts there as that window's tabs show it.
 Chat also has **jump lines** (owner, 2026-12-02, as ChatGPT has them; `view/ui/jump_lines.rs`): in
 the window's margin right of the conversation, a short mark for each message the user sent (not

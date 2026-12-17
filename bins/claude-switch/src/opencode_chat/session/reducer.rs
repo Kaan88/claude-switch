@@ -848,7 +848,8 @@ impl Conversation {
         let id = parsed.id.clone();
         let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(&id) {
-            merge_wire_into_stored(&mut self.messages[idx], parsed, current_gen);
+            // Parts numbered again break the promise that an id names one part (`Update::Items`).
+            self.force_reset |= merge_wire_into_stored(&mut self.messages[idx], parsed, current_gen);
             self.messages[idx].mutated_at = seq;
             self.dirty = true;
         } else {
@@ -977,7 +978,7 @@ impl Conversation {
                 if let Some(mut existing) = old_by_id.remove(&wire.id) {
                     existing.offset = offset;
                     // Do not roll back a row that was advanced by live events after the read began.
-                    merge_snapshot_row(&mut existing, wire, current_gen, min_preserve_seq);
+                    self.force_reset |= merge_snapshot_row(&mut existing, wire, current_gen, min_preserve_seq);
                     merged.push(existing);
                 } else {
                     merged.push(wire_to_stored(wire, offset, current_gen));
@@ -1009,7 +1010,7 @@ impl Conversation {
                 next_offset = next_offset.saturating_add(OFFSET_STRIDE);
                 if let Some(mut existing) = old_by_id.remove(&wire.id) {
                     existing.offset = offset;
-                    merge_snapshot_row(&mut existing, wire, current_gen, min_preserve_seq);
+                    self.force_reset |= merge_snapshot_row(&mut existing, wire, current_gen, min_preserve_seq);
                     merged.push(existing);
                 } else {
                     merged.push(wire_to_stored(wire, offset, current_gen));
@@ -1652,20 +1653,25 @@ fn wire_to_stored(wire: ParsedWireMessage, offset: u64, current_gen: u64) -> Sto
     msg
 }
 
-fn merge_snapshot_row(stored: &mut StoredMessage, wire: ParsedWireMessage, generation: u64, preserve: Option<u64>) {
+/// True when the message's parts were numbered again ([`merge_wire_into_stored`]).
+fn merge_snapshot_row(
+    stored: &mut StoredMessage,
+    wire: ParsedWireMessage,
+    generation: u64,
+    preserve: Option<u64>,
+) -> bool {
     if !preserve.is_some_and(|seq| stored.mutated_at > seq) {
-        merge_wire_into_stored(stored, wire, generation);
-        return;
+        return merge_wire_into_stored(stored, wire, generation);
     }
     // A different part (for instance a tool) advanced during this read.
     // Fill only open gaps without rolling back those newer parts or an end event.
     let (MessageBody::Assistant(local), ParsedWireBody::Assistant { parts, finished, .. }) =
         (&mut stored.body, wire.body)
     else {
-        return;
+        return false;
     };
     if !local.has_gapped_open_part() {
-        return;
+        return false;
     }
     for (key, part) in parts {
         let Some(existing) = local.parts.iter_mut().find(|p| p.key == key) else { continue };
@@ -1681,9 +1687,13 @@ fn merge_snapshot_row(stored: &mut StoredMessage, wire: ParsedWireMessage, gener
             ParsedWirePart::Tool(_) => continue,
         };
     }
+    false
 }
 
-fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, current_gen: u64) {
+/// Merges `wire` into `stored`. True when an assistant message's existing parts had to be
+/// numbered again (a part the snapshot holds before them was missing): their ids now name other
+/// parts, which the window must not take for the same ones.
+fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, current_gen: u64) -> bool {
     if wire.created_ms.is_some() {
         stored.created_ms = wire.created_ms;
     }
@@ -1772,18 +1782,23 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
                         let part = merge_wire_part(old_parts.remove(&key), key, slot, wpart, finished, current_gen);
                         a.parts.push(part);
                     }
-                    return;
+                    return false;
                 }
             }
             // Fallback: renumber slots for this single assistant message cleanly.
             a.next_slot = min_slot + parts.len();
+            let mut moved = false;
             for (i, (key, wpart)) in parts.into_iter().enumerate() {
                 let slot = min_slot + i;
-                let part = merge_wire_part(old_parts.remove(&key), key, slot, wpart, finished, current_gen);
+                let old = old_parts.remove(&key);
+                moved |= old.as_ref().is_some_and(|old| old.slot != slot);
+                let part = merge_wire_part(old, key, slot, wpart, finished, current_gen);
                 a.parts.push(part);
             }
+            return moved;
         }
     }
+    false
 }
 
 fn merge_wire_part(

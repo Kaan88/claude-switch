@@ -555,24 +555,6 @@ fn what_came_after_the_last_frame_is_unread() {
 }
 
 #[test]
-fn another_entry_under_the_lines_id_drops_it() {
-    // Review 5: OpenCode numbers a message's parts again without a reset.
-    let mut m = conversation(1);
-    let mut ui = chat();
-    draw(&mut ui, &mut m);
-    ui.tab_left(0);
-    let part = ItemId { offset: id(3).offset, block: 1 };
-    m.upsert_item(id(3), answer("First part.", 20));
-    m.upsert_item(part, answer("Second part.", 21));
-    ui.tab_shown(&m, Some(ItemId { offset: id(3).offset, block: 2 }));
-    draw(&mut ui, &mut m);
-    assert!(ui.unread_label().is_some());
-    m.upsert_item(id(3), answer("A part that was missing.", 20));
-    draw(&mut ui, &mut m);
-    assert_eq!(ui.unread_label(), None);
-}
-
-#[test]
 fn a_subagents_conversation_gets_no_line() {
     // Review 6.
     let mut m = conversation(1);
@@ -630,7 +612,6 @@ fn the_line_says_its_date_after_midnight() {
             agent: None,
             before: id(2),
             row: id(1),
-            known: Known::Call(String::new()),
             secs,
             label: today.clone(),
             until: midnight,
@@ -642,4 +623,62 @@ fn the_line_says_its_date_after_midnight() {
     assert_eq!(unread.label(midnight - 1), Some(today.as_str()));
     let next = unread.label(midnight).unwrap().to_owned();
     assert!(next.starts_with("Unread since ") && next.contains('-'), "{next}");
+}
+
+#[test]
+fn a_reconnect_that_changes_nothing_keeps_what_was_seen() {
+    // Re-check 3: a status-only reconnect, the same history after it.
+    let mut m = conversation(1);
+    let mut ui = chat();
+    ui.set_unread_ready(true);
+    draw(&mut ui, &mut m);
+    ui.set_unread_ready(false);
+    draw(&mut ui, &mut m);
+    ui.set_unread_ready(true);
+    draw(&mut ui, &mut m);
+    ui.tab_left(0);
+    m.upsert_item(id(3), answer("After the reconnect.", 33));
+    ui.tab_shown(&m, end(&m));
+    draw(&mut ui, &mut m);
+    assert_eq!(ui.unread_label(), Some(expected_label(33).as_str()));
+}
+
+#[test]
+fn a_record_still_being_written_at_the_switch_does_not_keep_the_jump_waiting() {
+    // Re-check 4: the transcript ended inside a record when the tab was shown, and its writer
+    // stalls there.
+    let mut c = Claude::new("cs-unread-stalled", &(record("user", "Go on.", 0) + &record("assistant", "On it.", 1)));
+    c.read(2);
+    c.draw();
+    c.pane.unread_left(0);
+    c.append(&record("assistant", "Short.", 30));
+    let partial = record("assistant", "Half written", 31);
+    c.append(&partial[..partial.len() / 2]);
+    c.pane.unread_shown();
+    c.read(3);
+    c.draw();
+    assert!(c.pane.ui.unread_label().is_some());
+    let until = Instant::now() + std::time::Duration::from_secs(5);
+    while c.pane.model.read_through() != Some(std::fs::metadata(&c.file).unwrap().len()) {
+        c.pane.model.poll();
+        c.pane.model.collect();
+        assert!(Instant::now() < until, "the partial record was not looked at");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    c.draw();
+    assert!(!c.pane.ui.unread.scroll, "the end shows the line and all that was there is read");
+}
+
+#[test]
+fn the_next_day_starts_at_the_zones_own_midnight() {
+    // Re-check 5: a day of 23 hours (+01:00 to +02:00 at 01:00 UTC) and one of 25.
+    let at = |s: &str| timestamp_ms(s).unwrap() / 1000;
+    let spring = at("2026-03-29T01:00:00Z");
+    let zone = |t: i64| Civil::from_unix(t, if t < spring { 60 } else { 120 });
+    assert_eq!(next_day(at("2026-03-29T00:30:00Z"), zone), at("2026-03-29T22:00:00Z"));
+    let autumn = at("2026-10-25T01:00:00Z");
+    let zone = |t: i64| Civil::from_unix(t, if t < autumn { 120 } else { 60 });
+    assert_eq!(next_day(at("2026-10-24T22:30:00Z"), zone), at("2026-10-25T23:00:00Z"));
+    let plain = |t: i64| Civil::from_unix(t, 0);
+    assert_eq!(next_day(at("2026-12-17T20:41:00Z"), plain), at("2026-12-18T00:00:00Z"));
 }
