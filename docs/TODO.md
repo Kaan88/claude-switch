@@ -543,6 +543,13 @@ Memory, CPU, sessions, first checks:
   in after all; rows carry their Send now state from measurement into drawing. A failed step is
   not held: checked live with a new stub scenario `slow-error` (OpenCode sends the waiting message
   on), now part of `live_27`, whose waits are scoped to the current turn.
+  Re-check of ce87ce2e, fixed the same way: a Send now waiting in the hub is checked again right
+  before it goes (no question, no open Take back, its messages still waiting, the same run) and
+  dropped with a notice otherwise; any answer to its interrupt settles Stopping, even after the
+  Send now is gone; held comes back when a run-starting call is known not to have started a run
+  (a lost send found absent, a refused slash command); a run-state read older than a run start or
+  end is not applied; asking again clears the earlier warning; an idle Send now says it is
+  sending, not stopping; buttons move into the frame's hit lists instead of being copied.
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.

@@ -26,7 +26,9 @@ fn send_now(id: &str) -> OutgoingHit {
 }
 
 fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {
-    pane.outgoing_tips.iter().find(|(_, h, _)| *h == send_now(id)).map(|(r, _, _)| *r).expect("Send now drawn")
+    let hit = send_now(id);
+    let drawn = pane.outgoing_hits.iter().chain(&pane.outgoing_disabled).find(|(_, h)| *h == hit);
+    drawn.map(|(r, _)| *r).expect("Send now drawn")
 }
 
 #[test]
@@ -143,7 +145,8 @@ fn a_message_held_after_stop_says_so_and_offers_send_now_while_idle() {
 }
 
 fn tip_of(pane: &OpenCodePane, id: &str) -> &'static str {
-    pane.outgoing_tips.iter().find(|(_, h, _)| *h == send_now(id)).map(|(_, _, t)| *t).unwrap()
+    let at = tip_rect(pane, id);
+    pane.outgoing_tips.iter().find(|(r, _)| *r == at).map(|(_, t)| *t).unwrap()
 }
 
 #[test]
@@ -187,4 +190,17 @@ fn a_held_row_waits_for_a_message_on_its_way() {
     let (pane, _) = pane_with(st, now);
     assert!(pane.outgoing_hit_rect(&send_now("q1")).is_none());
     assert_eq!(tip_of(&pane, "q1"), ON_ITS_WAY);
+}
+
+#[test]
+fn an_idle_send_now_says_it_is_sending_not_stopping() {
+    use crate::view::opencode::HELD_SENDING_NOTE;
+    let now = Instant::now();
+    let mut st = queued(RunState::Idle, true);
+    st.outgoing[0].state = SendState::Held;
+    let (pane, _) = pane_with(st, now);
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    assert_eq!(pane.measure_outgoing(&mut p, 600.0)[0].note, HELD_SENDING_NOTE);
 }

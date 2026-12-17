@@ -506,3 +506,132 @@ fn a_failed_step_holds_nothing_as_opencode_sends_the_waiting_message_on() {
     execution(&mut h, "failed", "failed");
     assert_eq!(h.status.outgoing[0].state, SendState::Queued);
 }
+
+// ---- Re-check of ce87ce2e -------------------------------------------------------------------
+
+fn interrupt_resume() -> Request {
+    Request::InterruptResume { session: "ses_001".into() }
+}
+
+#[test]
+fn a_send_now_that_became_unsafe_while_queued_in_the_hub_is_dropped_before_dispatch() {
+    // A permission arrives while the interrupt waits behind an earlier write.
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    assert!(h.chat.validate_dispatch(&interrupt_resume()).is_ok());
+    ask_permission(&mut h);
+    let refused = h.chat.validate_dispatch(&interrupt_resume()).expect_err("must not go now");
+    h.reply(ticket, Err(refused));
+    assert!(!h.status.sending_now);
+    assert_eq!(h.status.run, RunState::Running);
+    assert!(h.status.notice.as_deref().unwrap_or_default().contains("permission"), "{:?}", h.status.notice);
+
+    // The step it was to stop ended meanwhile.
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    send_now(&mut h, &ids[0]).unwrap();
+    execution(&mut h, "done", "succeeded");
+    assert!(h.chat.validate_dispatch(&interrupt_resume()).is_err());
+
+    // An idle Send now, and a turn started meanwhile.
+    let (mut h, ids) = stopped_with_waiting(&["held".into()]);
+    send_now(&mut h, &ids[0]).unwrap();
+    execution(&mut h, "other", "started");
+    assert!(h.chat.validate_dispatch(&interrupt_resume()).is_err(), "it would cut off that turn");
+
+    // Its messages were all taken back meanwhile.
+    let (mut h, ids) = stopped_with_waiting(&["held".into()]);
+    send_now(&mut h, &ids[0]).unwrap();
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: ids[0].clone() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    h.reply(cancel, Ok(json!(null)));
+    assert!(h.chat.validate_dispatch(&interrupt_resume()).is_err());
+}
+
+#[test]
+fn an_interrupt_answer_settles_stopping_even_after_its_send_now_is_gone() {
+    for answer in [
+        Err(RequestError::Lost),
+        Err(RequestError::Refused { status: 500, tag: String::new(), message: String::new() }),
+    ] {
+        let (mut h, ids) = running_with_queued(&["only".into()]);
+        let ticket = send_now(&mut h, &ids[0]).unwrap();
+        h.feed(Input::Command(Command::TakeBack { operation: 2, id: ids[0].clone() }));
+        let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+        h.reply(cancel, Ok(json!(null)));
+        assert!(!h.status.sending_now, "nothing left to send");
+        h.reply(ticket, answer);
+        assert_eq!(h.status.run, RunState::Running, "Stop must be usable again");
+    }
+}
+
+#[test]
+fn a_lost_send_found_absent_leaves_the_held_message_held() {
+    let (mut h, ids) = stopped_with_waiting(&["held".into()]);
+    let new = new_message_id();
+    h.feed(Input::Command(Command::Send { operation: 2, id: new.clone(), text: "new".into() }));
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(ticket, Err(RequestError::Lost));
+    // OpenCode's inbox holds only the held message, and its history neither.
+    let message = loop {
+        if let Some((ticket, _)) = h.take_call(|r| matches!(r, Request::Message { id, .. } if *id == new)) {
+            break ticket;
+        }
+        let (ticket, request) = h
+            .take_call(|r| matches!(r, Request::Inbox { .. } | Request::Messages { .. }))
+            .expect("the inbox and history are read before the message");
+        let body = match request {
+            Request::Inbox { .. } => json!({"data": [{"id": ids[0], "type": "user", "payload": {"text": "held"}}]}),
+            _ => json!({"data": []}),
+        };
+        h.reply(ticket, Ok(body));
+    };
+    h.reply(message, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: String::new() }));
+    let held = h.status.outgoing.iter().find(|o| o.id == ids[0]).unwrap();
+    assert_eq!(held.state, SendState::Held, "the new message never reached OpenCode, so nothing started");
+}
+
+#[test]
+fn a_refused_slash_command_leaves_the_held_message_held() {
+    let (mut h, ids) = stopped_with_waiting(&["held".into()]);
+    h.feed(Input::Command(Command::Slash {
+        operation: 2,
+        id: "cmd_1".into(),
+        name: "review".into(),
+        text: String::new(),
+        raw: "/review".into(),
+    }));
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::RunCommand { .. })).expect("command");
+    h.reply(ticket, Err(RequestError::Refused { status: 500, tag: String::new(), message: String::new() }));
+    assert_eq!(h.status.outgoing.iter().find(|o| o.id == ids[0]).unwrap().state, SendState::Held);
+}
+
+#[test]
+fn a_stale_run_state_read_does_not_undo_a_newer_run() {
+    let (mut h, ids) = stopped_with_waiting(&["held".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.reply(ticket, Ok(json!({"interrupted": false})));
+    let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+    // The turn starts after the read was sent; the read still says idle.
+    execution(&mut h, "next", "started");
+    h.reply(active, Ok(json!({"data": {}})));
+    assert_eq!(h.status.run, RunState::Running);
+}
+
+#[test]
+fn asking_again_after_a_warning_clears_it() {
+    let (mut h, ids) = stopped_with_waiting(&["held".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.reply(ticket, Ok(json!({"interrupted": false})));
+    tick_after(&mut h, SETTLE);
+    assert_eq!(h.status.notice.as_deref(), Some(STILL_QUEUED));
+    assert!(send_now(&mut h, &ids[0]).is_some());
+    assert_eq!(h.status.notice, None);
+}
+
+#[test]
+fn an_idle_send_now_keeps_its_rows_held_so_they_say_nothing_is_stopped() {
+    let (mut h, ids) = stopped_with_waiting(&["held".into()]);
+    send_now(&mut h, &ids[0]).unwrap();
+    assert!(h.status.sending_now);
+    assert_eq!(h.status.outgoing[0].state, SendState::Held);
+}

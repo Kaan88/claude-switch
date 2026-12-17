@@ -74,7 +74,7 @@ enum PendingCall {
     RefreshSession { generation: u64, revert_revision: u64 },
     RefreshMessages { generation: u64, snapshot_seq: u64 },
     RefreshInbox { generation: u64, sequence: u64 },
-    RefreshActive { generation: u64 },
+    RefreshActive { generation: u64, run_events: u64 },
     EarlierMessages { generation: u64 },
     FetchMessage { generation: u64, id: String, for_outbox_check: bool },
     ChildHistory { generation: u64, id: String, earlier: bool, seq: u64 },
@@ -281,6 +281,12 @@ pub struct Chat {
     stalled: bool,
     /// The notice a Send now gave up with, and the messages it was about: it goes once they do.
     send_now_warning: Option<(&'static str, Vec<String>)>,
+    /// The interrupt of a Send now that set Stopping: its answer settles the run state even when
+    /// the Send now itself is gone.
+    send_now_stop: Option<u64>,
+    /// Counts the main session's run starts and ends, so a run-state read older than one is not
+    /// applied over it.
+    run_events: u64,
 }
 
 impl Chat {
@@ -360,6 +366,8 @@ impl Chat {
             send_now: None,
             stalled: false,
             send_now_warning: None,
+            send_now_stop: None,
+            run_events: 0,
         }
     }
 
@@ -397,8 +405,13 @@ impl Chat {
 
     /// A call that would have started a run did not reach OpenCode.
     fn wake_failed(&mut self, result: &Result<Value, RequestError>) {
+        // Another call on its way may still start a run.
+        let other_wake = self.outbox.has_in_flight_prompt()
+            || self.send_now.is_some()
+            || self.actions.pending_command.as_ref().is_some_and(|c| c.in_flight);
         if matches!(result, Err(RequestError::NotSent | RequestError::Refused { .. }))
             && matches!(self.run, RunState::Idle | RunState::Broken)
+            && !other_wake
         {
             self.stalled = true;
         }
@@ -662,6 +675,7 @@ impl Chat {
             if self.run == RunState::Stopping {
                 self.run = RunState::Running;
             }
+            self.send_now_stop = None;
             self.panels.on_disconnected();
             let disc = self.actions.on_disconnected();
             if let Some(msg) = disc.notice {
@@ -855,6 +869,7 @@ impl Chat {
             }
             "session.execution.started" => {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.run_events += 1;
                     if self.run == RunState::Broken {
                         self.notice = None;
                     }
@@ -870,6 +885,7 @@ impl Chat {
                     self.fetch_child(false, effects);
                 }
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.run_events += 1;
                     self.run = RunState::Idle;
                     self.gap_poll_at = None;
                     // A run cut off leaves the inbox waiting. After a failed step OpenCode goes on
@@ -1513,11 +1529,13 @@ impl Chat {
                     }
                 }
             }
-            PendingCall::RefreshActive { generation } => {
+            PendingCall::RefreshActive { generation, run_events } => {
                 if generation == self.generation
                     && let Ok(body) = result
                 {
-                    self.apply_active_snapshot(&body, effects);
+                    // A run that started or ended after the read went out is newer than it.
+                    let current = run_events == self.run_events;
+                    self.apply_active_snapshot(&body, current, effects);
                 }
             }
             PendingCall::EarlierMessages { generation } => {
@@ -1567,6 +1585,9 @@ impl Chat {
                     Err(RequestError::Refused { status: 404, .. }) if for_outbox_check => {
                         let actions = self.outbox.on_message_absent(&id, ticket);
                         self.apply_outbox_actions(actions, effects);
+                        // Neither in the inbox nor the history: it never reached OpenCode, so it
+                        // started no run either.
+                        self.wake_failed(&Err(RequestError::NotSent));
                         self.dispatch_pending_sends(now, effects);
                     }
                     Err(_) if for_outbox_check => {
@@ -1718,25 +1739,35 @@ impl Chat {
             }
             PendingCall::Interrupt => self.interrupt_answered(&result, effects),
             PendingCall::SendNow => {
+                // Dropped before dispatch (`validate_dispatch`): say why, as things stand now.
+                let why = match &result {
+                    Err(RequestError::NotSent) if self.send_now.as_ref().is_some_and(|s| s.ticket() == ticket) => {
+                        self.send_now_unsafe().err().flatten()
+                    }
+                    _ => None,
+                };
+                // Any answer but "interrupted" leaves the turn as it was, or unknown: Stop must be
+                // usable while it runs, even if the Send now itself is gone meanwhile.
+                if self.send_now_stop == Some(ticket) {
+                    self.send_now_stop = None;
+                    let interrupted =
+                        matches!(&result, Ok(body) if body.get("interrupted").and_then(Value::as_bool) != Some(false));
+                    if !interrupted && self.run == RunState::Stopping {
+                        self.run = RunState::Running;
+                    }
+                }
                 // Only the answer to the Send now on its way settles it.
                 if let Some(send_now) = self.send_now.as_mut().filter(|s| s.ticket() == ticket) {
                     match &result {
                         Ok(_) => send_now.answered(now, false),
-                        Err(RequestError::Lost | RequestError::Unreadable(_)) => {
-                            send_now.answered(now, true);
-                            // Whether it landed is unknown: Stop stays usable while the turn runs.
-                            if self.run == RunState::Stopping {
-                                self.run = RunState::Running;
-                            }
-                        }
+                        Err(RequestError::Lost | RequestError::Unreadable(_)) => send_now.answered(now, true),
                         Err(RequestError::NotSent | RequestError::Refused { .. }) => {
                             // Nothing happened on the server: the turn goes on, the messages wait.
                             self.send_now = None;
-                            if self.run == RunState::Stopping {
-                                self.run = RunState::Running;
-                            }
                             self.wake_failed(&result);
-                            if matches!(result, Err(RequestError::NotSent)) {
+                            if let Some(why) = why {
+                                self.notice = Some(why.to_owned());
+                            } else if matches!(result, Err(RequestError::NotSent)) {
                                 self.notice = Some(send_now::NOT_SENT.to_owned());
                             }
                         }
@@ -1830,10 +1861,12 @@ impl Chat {
                     Err(RequestError::NotSent) => {
                         self.notice = Some(format!("Could not send /{name} to OpenCode."));
                         self.return_prompt(id, raw, effects);
+                        self.wake_failed(&Err(RequestError::NotSent));
                     }
                     Err(RequestError::Refused { status, tag, message }) => {
                         self.notice = Some(format_refusal(status, &tag, &message));
                         self.return_prompt(id, raw, effects);
+                        self.wake_failed(&Err(RequestError::NotSent));
                     }
                     Err(RequestError::Lost | RequestError::Unreadable(_)) => {
                         self.notice = Some(format!(
@@ -2150,7 +2183,7 @@ impl Chat {
             self.apply_outbox_actions(actions, effects);
         }
         if let Some(body) = &sync.active_body {
-            self.apply_active_snapshot(body, effects);
+            self.apply_active_snapshot(body, true, effects);
         }
         if let Some(body) = &sync.permissions_body
             && let Some(session) = self.session.as_deref()
@@ -2182,7 +2215,7 @@ impl Chat {
                 Request::Messages { session: session.clone(), cursor: None },
                 PendingCall::RefreshMessages { generation, snapshot_seq },
             );
-            self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+            self.refresh_active(effects);
         }
 
         if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
@@ -2301,8 +2334,7 @@ impl Chat {
             Err(_) => true,
         };
         if refresh && self.connected {
-            let generation = self.generation;
-            self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+            self.refresh_active(effects);
         }
     }
 
@@ -2333,14 +2365,40 @@ impl Chat {
             return;
         }
         let ids = self.outbox.entries.iter().filter(|e| send::is_waiting(e)).map(|e| e.id.clone()).collect();
-        if self.run == RunState::Running {
+        let running = self.run == RunState::Running;
+        if running {
             self.run = RunState::Stopping;
         }
         // On an idle session the same call starts a turn with what waits (checked on 2.5.1). The
         // hub keeps later prompts behind it, so it never cuts off a turn they start.
         let ticket = self.call(effects, Request::InterruptResume { session }, PendingCall::SendNow);
-        self.send_now = Some(send_now::SendNow::new(ids, ticket));
-        self.send_now_warning = None;
+        self.send_now_stop = running.then_some(ticket);
+        self.send_now = Some(send_now::SendNow::new(ids, ticket, !running, self.run_events));
+        if let Some((text, _)) = self.send_now_warning.take()
+            && self.notice.as_deref() == Some(text)
+        {
+            self.notice = None;
+        }
+    }
+
+    /// Whether the Send now on its way may still go, checked again right before the hub sends it:
+    /// it may have waited behind an earlier write. `Err(None)`: drop it quietly (nothing is left
+    /// to send); `Err(Some(why))`: drop it and say why.
+    fn send_now_unsafe(&self) -> Result<(), Option<&'static str>> {
+        let Some(send_now) = &self.send_now else { return Err(None) };
+        if !self.outbox.entries.iter().any(|e| send::is_waiting(e) && send_now.covers(&e.id)) {
+            return Err(None);
+        }
+        if let Some(why) = self.send_now_blocked(send_now.idle()) {
+            return Err(Some(why));
+        }
+        // The same run as when it was asked: a step still being cut off, or still nothing running.
+        let same_run = send_now.run_events() == self.run_events;
+        let fits = if send_now.idle() { self.run != RunState::Running } else { self.run == RunState::Stopping };
+        if !same_run || !fits {
+            return Err(Some(send_now::RUN_CHANGED));
+        }
+        Ok(())
     }
 
     /// Why Send now must wait, beyond a step to stop: OpenCode resumes its whole inbox, and
@@ -2388,14 +2446,19 @@ impl Chat {
                     self.stalled = true;
                 }
                 if self.connected {
-                    let generation = self.generation;
-                    self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+                    self.refresh_active(effects);
                 }
             }
         }
     }
 
-    fn apply_active_snapshot(&mut self, body: &Value, effects: &mut Vec<Effect>) {
+    /// Asks whether the session runs; the answer is applied only if no run started or ended since.
+    fn refresh_active(&mut self, effects: &mut Vec<Effect>) {
+        let (generation, run_events) = (self.generation, self.run_events);
+        self.call(effects, Request::Active, PendingCall::RefreshActive { generation, run_events });
+    }
+
+    fn apply_active_snapshot(&mut self, body: &Value, current: bool, effects: &mut Vec<Effect>) {
         let Some(session) = self.session.clone() else { return };
         let active_map = body.get("data").and_then(Value::as_object).or_else(|| body.as_object());
         if let Some(map) = active_map {
@@ -2408,6 +2471,9 @@ impl Chat {
             .and_then(|entry| entry.get("type").and_then(Value::as_str))
             .is_some_and(|t| matches!(t, "running" | "retry"));
 
+        if !current {
+            return;
+        }
         if is_active {
             if self.run == RunState::Broken {
                 self.notice = None;
@@ -2636,6 +2702,8 @@ impl Chat {
                 self.dispatch_pending_sends(now, effects);
             }
             Command::Stop => {
+                // Stop owns Stopping from here.
+                self.send_now_stop = None;
                 if let Some(session) = self.session.clone()
                     && self.connected
                     && self.run != RunState::Stopping
@@ -3325,8 +3393,7 @@ impl Chat {
         }
         self.session_metadata_unknown = true;
         self.refresh_after_revert_change(effects, true);
-        let generation = self.generation;
-        self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+        self.refresh_active(effects);
     }
 
     fn note_revert_write_block(&mut self, result: &Result<Value, RequestError>, effects: &mut Vec<Effect>) {
@@ -3375,10 +3442,12 @@ impl Chat {
                 .snapshot()
                 .into_iter()
                 .map(|mut o| {
-                    // Not while a Send now goes: its rows say so, and OpenCode is taking them.
+                    // While a Send now goes its rows say so: held ones still, when nothing runs (an idle
+                    // Send now stops nothing).
+                    let idle_send_now =
+                        self.send_now.as_ref().is_some_and(send_now::SendNow::idle) && self.run != RunState::Running;
                     if o.state == crate::opencode_chat::types::SendState::Queued
-                        && self.holding()
-                        && self.send_now.is_none()
+                        && ((self.holding() && self.send_now.is_none()) || idle_send_now)
                     {
                         o.state = crate::opencode_chat::types::SendState::Held;
                     }
@@ -3508,6 +3577,9 @@ impl Machine for Chat {
     fn validate_dispatch(&self, request: &Request) -> Result<(), RequestError> {
         if self.wrong_location {
             return Err(RevertWriteBlock::Unverified.error());
+        }
+        if matches!(request, Request::InterruptResume { .. }) && self.send_now_unsafe().is_err() {
+            return Err(RequestError::NotSent);
         }
         let Some((session, precondition)) = request.revert_precondition() else { return Ok(()) };
         if self.session_sync_pending()

@@ -243,9 +243,12 @@ pub struct OpenCodePane {
     outgoing_first: usize,
     outgoing_last_start: usize,
     outgoing_hits: Vec<(Rect, OutgoingHit)>,
-    /// Drawn outgoing buttons with a tooltip, enabled or not, and the tip.
-    outgoing_tips: Vec<(Rect, OutgoingHit, &'static str)>,
-    tip: Tooltip<OutgoingHit>,
+    /// Drawn outgoing buttons that are shown but cannot be used now.
+    outgoing_disabled: Vec<(Rect, OutgoingHit)>,
+    /// Drawn outgoing buttons with a tooltip, enabled or not, and the tip. The tooltip names one
+    /// by its place in this list.
+    outgoing_tips: Vec<(Rect, &'static str)>,
+    tip: Tooltip<usize>,
     outgoing_hover: Option<OutgoingHit>,
     outgoing_pressed: Option<OutgoingHit>,
     conv_menu: Option<Menu<u32>>,
@@ -336,6 +339,7 @@ impl OpenCodePane {
             outgoing_first: 0,
             outgoing_last_start: 0,
             outgoing_hits: Vec::new(),
+            outgoing_disabled: Vec::new(),
             outgoing_tips: Vec::new(),
             tip: Tooltip::new(),
             outgoing_hover: None,
@@ -932,7 +936,7 @@ impl OpenCodePane {
         let notices = self.notice_lines();
         let notice_line_h = NOTICE_LINE_H * notices.len() as f32;
 
-        let outgoing_rows = if self.model.agent.is_some() { vec![] } else { self.measure_outgoing(p, column.1) };
+        let mut outgoing_rows = if self.model.agent.is_some() { vec![] } else { self.measure_outgoing(p, column.1) };
         let raw_outgoing_h: f32 =
             outgoing_rows.iter().map(|r| r.total_h).sum::<f32>() + if outgoing_rows.is_empty() { 0.0 } else { 8.0 };
 
@@ -1073,9 +1077,11 @@ impl OpenCodePane {
 
         // 2. Outgoing messages directly under the conversation.
         if composer_layout.has_line() {
-            self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
+            self.draw_outgoing(p, pal, outgoing_rect, &mut outgoing_rows, bg_mouse);
         } else {
             self.outgoing_hits.clear();
+            self.outgoing_disabled.clear();
+            self.outgoing_tips.clear();
             if self.model.agent.is_none() && !has_permission {
                 p.text(
                     Face::Ui,
@@ -1191,12 +1197,15 @@ impl OpenCodePane {
 
     /// The tip of the button under the pointer, or of the one the keyboard is on, where it is now.
     fn draw_tip(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
-        let key = self.tip.shown().map(|o| o.key.clone()).or_else(|| {
-            let focused = self.outgoing_focus.clone().filter(|_| self.window_focused);
-            focused.filter(|f| self.outgoing_hits.iter().any(|(_, h)| h == f))
-        });
-        let Some(key) = key else { return };
-        let Some(&(anchor, _, text)) = self.outgoing_tips.iter().find(|(_, h, _)| *h == key) else {
+        let tip = match self.tip.shown() {
+            Some(shown) => self.outgoing_tips.get(shown.key).copied(),
+            None => {
+                let focused = self.outgoing_focus.as_ref().filter(|_| self.window_focused);
+                let at = focused.and_then(|f| self.outgoing_hits.iter().find(|(_, h)| h == f)).map(|(r, _)| *r);
+                at.and_then(|at| self.outgoing_tips.iter().find(|(r, _)| *r == at).copied())
+            }
+        };
+        let Some((anchor, text)) = tip else {
             self.tip.hide();
             return;
         };
@@ -1451,10 +1460,11 @@ impl OpenCodePane {
         p: &mut Painter,
         pal: &Palette,
         area: Rect,
-        rows: &[OutgoingRowLayout],
+        rows: &mut [OutgoingRowLayout],
         mouse: (f32, f32),
     ) {
         self.outgoing_hits.clear();
+        self.outgoing_disabled.clear();
         self.outgoing_tips.clear();
         self.outgoing_last_start = if area.h <= STRIP_H { rows.len().saturating_sub(1) } else { 0 };
         self.outgoing_first = self.outgoing_first.min(self.outgoing_last_start);
@@ -1468,15 +1478,17 @@ impl OpenCodePane {
         let clip = p.clip(area);
         let edge = look::edge(pal);
         if area.h <= STRIP_H {
-            let row = &rows[self.outgoing_first];
+            let count_rows = rows.len();
+            let row = &mut rows[self.outgoing_first];
             let mut buttons = Vec::new();
-            if rows.len() > 1 {
+            if count_rows > 1 {
                 buttons.push(OutButton::new(OutgoingHit::Previous, "Previous", 70.0));
                 buttons.push(OutButton::new(OutgoingHit::Next, "Next", 48.0));
             }
-            buttons.extend_from_slice(&row.buttons);
+            buttons.append(&mut row.buttons);
+            let row = &*row;
             let label = row.strip_label.unwrap_or(&row.note);
-            let count = format!("{label} {} of {}", self.outgoing_first + 1, rows.len());
+            let count = format!("{label} {} of {}", self.outgoing_first + 1, count_rows);
             let count_w = p.measure(Face::Semibold, 12.0, &count).ceil();
             let space = area.w - buttons.iter().map(|b| b.w + 6.0).sum::<f32>();
             p.rbox(area, 8.0, pal.field);
@@ -1491,24 +1503,28 @@ impl OpenCodePane {
             );
             let preview = Rect::new(area.x + 18.0 + count_w, area.y, (space - count_w - 20.0).max(0.0), area.h);
             let entrance =
-                if self.outgoing_first + 1 == rows.len() { self.ui.motion.outgoing() } else { Default::default() };
+                if self.outgoing_first + 1 == count_rows { self.ui.motion.outgoing() } else { Default::default() };
             entrance.draw(p, preview, |p| {
                 p.text(Face::Ui, 12.5, preview.x, preview.cy(), &row.first_line, pal.muted, preview.w);
             });
-            self.draw_outgoing_buttons(p, pal, area, area.cy() - OUTGOING_BTN_H / 2.0, &buttons, mouse);
+            self.draw_outgoing_buttons(p, pal, area, area.cy() - OUTGOING_BTN_H / 2.0, buttons, mouse);
             p.restore(clip);
             return;
         }
         let max_bubble_w = (area.w * 0.78).floor().max(80.0).min(area.w);
         let mut y = area.y + 4.0;
-        for (i, row) in rows.iter().enumerate().skip(self.outgoing_first) {
+        let count_rows = rows.len();
+        for (i, row) in rows.iter_mut().enumerate().skip(self.outgoing_first) {
+            // Its buttons go into this frame's hit lists.
+            let buttons = std::mem::take(&mut row.buttons);
+            let row = &*row;
             if y + OUTGOING_BUBBLE_H > area.bottom() {
                 break;
             }
             let bw = (p.measure(Face::Ui, 13.5, &row.bubble_text) + 32.0).clamp(80.0_f32.min(area.w), max_bubble_w);
             let bubble = Rect::new(area.right() - bw, y, bw, OUTGOING_BUBBLE_H);
             let border = if row.warn { mix(edge, pal.warn, 0.55) } else { edge };
-            let entrance = if i + 1 == rows.len() { self.ui.motion.outgoing() } else { Default::default() };
+            let entrance = if i + 1 == count_rows { self.ui.motion.outgoing() } else { Default::default() };
             entrance.draw(p, bubble, |p| {
                 p.frame(bubble, (OUTGOING_BUBBLE_H / 2.0).min(16.0), pal.page, border);
                 p.text(
@@ -1540,17 +1556,17 @@ impl OpenCodePane {
                     note_ink,
                 );
                 let btn_y = note_top + row.note_h + 4.0;
-                self.draw_outgoing_buttons(p, pal, area, btn_y, &row.buttons, mouse);
+                self.draw_outgoing_buttons(p, pal, area, btn_y, buttons, mouse);
             } else {
                 let btns_w: f32 =
-                    row.buttons.iter().map(|b| b.w).sum::<f32>() + 6.0 * row.buttons.len().saturating_sub(1) as f32;
-                let gap = if row.buttons.is_empty() { 0.0 } else { 10.0 };
+                    buttons.iter().map(|b| b.w).sum::<f32>() + 6.0 * buttons.len().saturating_sub(1) as f32;
+                let gap = if buttons.is_empty() { 0.0 } else { 10.0 };
                 let nw = p.measure(Face::Ui, 11.5, &row.note);
                 let avail_note = (area.w - btns_w - gap - 18.0).max(0.0);
                 let shown_nw = nw.min(avail_note);
                 let cy = note_top + OUTGOING_BTN_H / 2.0;
 
-                if nw > avail_note && row.buttons.is_empty() {
+                if nw > avail_note && buttons.is_empty() {
                     let start_x = area.x;
                     p.icon(icon, 11.5, start_x + 6.0, note_top + 8.0, note_ink);
                     p.paragraph(
@@ -1568,8 +1584,8 @@ impl OpenCodePane {
                     p.icon(icon, 11.5, text_x - 10.0, cy, note_ink);
                     p.text(Face::Ui, 11.5, text_x, cy, &row.note, note_ink, shown_nw + 2.0);
                 }
-                if !row.buttons.is_empty() {
-                    self.draw_outgoing_buttons(p, pal, area, note_top, &row.buttons, mouse);
+                if !buttons.is_empty() {
+                    self.draw_outgoing_buttons(p, pal, area, note_top, buttons, mouse);
                 }
             }
             y += row.total_h;
@@ -1583,14 +1599,14 @@ impl OpenCodePane {
         pal: &Palette,
         clip_area: Rect,
         y: f32,
-        buttons: &[OutButton],
+        buttons: Vec<OutButton>,
         mouse: (f32, f32),
     ) {
         let edge = look::edge(pal);
         let mut x = clip_area.right();
-        for OutButton { hit, label, w, enabled, tip } in buttons.iter().rev() {
-            x -= *w;
-            let r = Rect::new(x, y, *w, OUTGOING_BTN_H);
+        for OutButton { hit, label, w, enabled, tip } in buttons.into_iter().rev() {
+            x -= w;
+            let r = Rect::new(x, y, w, OUTGOING_BTN_H);
             if r.x < clip_area.x
                 || r.right() > clip_area.right()
                 || r.y < clip_area.y
@@ -1600,17 +1616,18 @@ impl OpenCodePane {
                 continue;
             }
             if let Some(tip) = tip {
-                self.outgoing_tips.push((r, hit.clone(), tip));
+                self.outgoing_tips.push((r, tip));
             }
             if !enabled {
                 // Shown so the choice is known, but it takes no click and no keyboard focus.
                 p.frame(r, OUTGOING_BTN_H / 2.0, pal.page, edge);
                 p.text_center(Face::Semibold, 11.5, r, label, pal.faint);
+                self.outgoing_disabled.push((r, hit));
                 x -= 6.0;
                 continue;
             }
             let hot = r.contains(mouse.0, mouse.1);
-            let pressed = hot && self.outgoing_pressed.as_ref() == Some(hit);
+            let pressed = hot && self.outgoing_pressed.as_ref() == Some(&hit);
             let primary = matches!(hit, OutgoingHit::Resend(_));
             let fill = if pressed {
                 pal.press
@@ -1619,7 +1636,7 @@ impl OpenCodePane {
             } else {
                 pal.page
             };
-            let border = if self.outgoing_focus.as_ref() == Some(hit) {
+            let border = if self.outgoing_focus.as_ref() == Some(&hit) {
                 pal.accent
             } else if primary && !pressed {
                 mix(edge, pal.accent, 0.45)
@@ -1629,7 +1646,7 @@ impl OpenCodePane {
             let ink = if hot || primary { pal.text } else { pal.muted };
             p.frame(r, OUTGOING_BTN_H / 2.0, fill, border);
             p.text_center(Face::Semibold, 11.5, r, label, ink);
-            self.outgoing_hits.push((r, hit.clone()));
+            self.outgoing_hits.push((r, hit));
             x -= 6.0;
         }
     }
@@ -2154,9 +2171,10 @@ impl OpenCodePane {
     }
 
     /// The tooltip anchor of a drawn button, enabled or not.
-    fn tip_under(&self, x: f32, y: f32) -> Option<Over<OutgoingHit>> {
-        let (anchor, key, text) = self.outgoing_tips.iter().rev().find(|(r, _, _)| r.contains(x, y))?;
-        Some(Over { key: key.clone(), text: (*text).to_owned(), anchor: *anchor })
+    fn tip_under(&self, x: f32, y: f32) -> Option<Over<usize>> {
+        let key = self.outgoing_tips.iter().rposition(|(r, _)| r.contains(x, y))?;
+        let (anchor, text) = self.outgoing_tips[key];
+        Some(Over { key, text: text.to_owned(), anchor })
     }
 
     fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {

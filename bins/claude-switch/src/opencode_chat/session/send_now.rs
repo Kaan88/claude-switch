@@ -25,6 +25,7 @@ pub(super) const STILL_QUEUED: &str = "OpenCode has not taken the waiting messag
 pub(crate) const ASKS_WAIT: &str =
     "Answer the waiting permission or question first: stopping the step now would cancel it.";
 pub(crate) const TAKE_BACK_WAIT: &str = "Wait for Take back to finish: OpenCode would send everything still waiting.";
+pub(super) const RUN_CHANGED: &str = "The turn changed before Stop and send now went, so nothing was stopped.";
 pub(crate) const ON_ITS_WAY: &str = "Your message on its way starts the turn and sends the waiting ones first.";
 
 #[derive(Debug)]
@@ -33,6 +34,10 @@ pub(super) struct SendNow {
     ids: Vec<String>,
     /// Its interrupt call: only that call's answer settles it.
     ticket: u64,
+    /// Asked while nothing ran: it stops nothing.
+    idle: bool,
+    /// The chat's run-event count when asked: a run that started or ended since makes it stale.
+    run_events: u64,
     /// When the answer to the interrupt came; `None` while it is awaited.
     answered: Option<Instant>,
     /// The answer left it uncertain whether the interrupt reached OpenCode.
@@ -51,8 +56,20 @@ pub(super) enum Settled {
 }
 
 impl SendNow {
-    pub(super) fn new(ids: Vec<String>, ticket: u64) -> Self {
-        Self { ids, ticket, answered: None, uncertain: false }
+    pub(super) fn new(ids: Vec<String>, ticket: u64, idle: bool, run_events: u64) -> Self {
+        Self { ids, ticket, idle, run_events, answered: None, uncertain: false }
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.idle
+    }
+
+    pub(super) fn run_events(&self) -> u64 {
+        self.run_events
+    }
+
+    pub(super) fn covers(&self, id: &str) -> bool {
+        self.ids.iter().any(|i| i == id)
     }
 
     pub(super) fn ticket(&self) -> u64 {
