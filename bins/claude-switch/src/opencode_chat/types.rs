@@ -425,6 +425,7 @@ pub enum Update {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    ViewChild(Option<String>),
     RetryHistory,
     CheckSession {
         request: u64,

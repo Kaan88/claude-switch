@@ -764,7 +764,19 @@ fn live_05_permissions_once_always_reject_and_subagent() {
             _ => None,
         })
         .unwrap();
+    let child = child_perm_key.session.clone();
+    assert!(win.status.panels.children.iter().any(|r| r.id == child));
+    win.send(Command::ViewChild(Some(child.clone())));
+    win.wait_until(TIMEOUT, "opened child", |w| {
+        w.status.panels.viewing.as_ref() == Some(&child) && w.status.loaded && !w.prompt_texts().is_empty()
+    });
+    assert_eq!(win.count_prompt("Spawn subagent."), 0);
     win.send(Command::Permission { key: child_perm_key, decision: Decision::Once, message: None });
+    win.wait_until(TIMEOUT, "live child result", |w| {
+        w.assistant_texts().iter().any(|t| t.contains("Child shell check succeeded"))
+            && w.status.panels.children.iter().any(|r| r.id == child && r.state == super::panels::ChildState::Finished)
+    });
+    win.send(Command::ViewChild(None));
     win.wait_until(TIMEOUT, "parent received subagent result", |w| {
         w.status.run == RunState::Idle
             && w.status.asks.is_empty()

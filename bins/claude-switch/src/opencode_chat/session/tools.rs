@@ -36,6 +36,7 @@ pub(super) const MAX_TOOL_ROWS: usize = 48;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InnerCall {
+    pub child: Option<String>,
     pub tool: String,
     pub status: String,
     pub input: Option<Value>,
@@ -44,7 +45,12 @@ pub(crate) struct InnerCall {
 
 impl InnerCall {
     pub(super) fn approx_bytes(&self) -> usize {
-        self.tool.len() + self.status.len() + self.input.as_ref().map_or(0, json_approx_bytes) + self.output.len() + 64
+        self.child.as_ref().map_or(0, String::len)
+            + self.tool.len()
+            + self.status.len()
+            + self.input.as_ref().map_or(0, json_approx_bytes)
+            + self.output.len()
+            + 64
     }
 }
 
@@ -61,6 +67,7 @@ pub(crate) struct FilePatch {
 pub(crate) struct ToolPart {
     pub id: String,
     pub raw_name: String,
+    pub child: Option<String>,
     /// Partial JSON text streamed before `session.tool.called`.
     pub input_text: String,
     pub input: Option<Value>,
@@ -112,6 +119,9 @@ impl ToolPart {
     /// progress frames carry only `{"background": true}`).
     pub(super) fn apply_metadata(&mut self, metadata: Option<&Value>) {
         let Some(meta) = metadata.and_then(Value::as_object) else { return };
+        if let Some(id) = meta.get("sessionID").and_then(Value::as_str).filter(|id| id.len() <= 512) {
+            self.child = Some(id.into());
+        }
         if let Some(err) = meta.get("error").and_then(Value::as_bool) {
             self.metadata_error = err;
         }
@@ -222,7 +232,7 @@ impl ToolPart {
                 state,
                 duration_ms: self.duration_ms(),
                 pictures: Vec::new(),
-                subagent: None,
+                subagent: self.child.clone(),
                 card,
                 denial: None,
             },
@@ -289,7 +299,16 @@ impl ToolPart {
                 let matching_files = matching_files_for_inner(&mapped, input, &self.files);
                 let (summary, file_path, card) =
                     build_tool_view(&mapped, input, "", &call.output, state, &matching_files);
-                InnerRow { id: format!("{}:{idx}", self.id), name: mapped, summary, file_path, state, card, count: 1 }
+                InnerRow {
+                    child: call.child.clone(),
+                    id: format!("{}:{idx}", self.id),
+                    name: mapped,
+                    summary,
+                    file_path,
+                    state,
+                    card,
+                    count: 1,
+                }
             })
             .collect();
 
@@ -319,7 +338,7 @@ impl ToolPart {
                         state: r.state,
                         duration_ms: duration,
                         pictures: Vec::new(),
-                        subagent: None,
+                        subagent: r.child,
                         card: r.card,
                         denial: None,
                     },
@@ -331,6 +350,7 @@ impl ToolPart {
 
 #[derive(Clone, Debug)]
 struct InnerRow {
+    child: Option<String>,
     id: String,
     name: String,
     summary: String,
@@ -347,7 +367,8 @@ fn compact_inner_rows(rows: Vec<InnerRow>, parent_id: &str) -> Vec<InnerRow> {
     // Pass 1: collapse consecutive equal Ok calls (never collapse Running or Failed).
     let mut collapsed: Vec<InnerRow> = Vec::with_capacity(rows.len());
     for row in rows {
-        let same_as_prev = row.state == ToolState::Ok
+        let same_as_prev = row.name != "Agent"
+            && row.state == ToolState::Ok
             && collapsed.last().is_some_and(|prev| {
                 prev.state == ToolState::Ok
                     && prev.name == row.name
@@ -372,7 +393,7 @@ fn compact_inner_rows(rows: Vec<InnerRow>, parent_id: &str) -> Vec<InnerRow> {
     let mut deduped: Vec<InnerRow> = Vec::with_capacity(collapsed.len());
     let mut ok_index: BTreeMap<(String, String), usize> = BTreeMap::new();
     for row in collapsed {
-        if row.state == ToolState::Ok && row.card.is_none() {
+        if row.name != "Agent" && row.state == ToolState::Ok && row.card.is_none() {
             let key = (row.name.clone(), row.summary.clone());
             if let Some(&pos) = ok_index.get(&key) {
                 deduped[pos].count += row.count;
@@ -396,7 +417,7 @@ fn compact_inner_rows(rows: Vec<InnerRow>, parent_id: &str) -> Vec<InnerRow> {
     let mut rolled_total = 0usize;
     let mut rolled_by_tool: BTreeMap<String, usize> = BTreeMap::new();
     for row in deduped {
-        if row.state != ToolState::Ok {
+        if row.name == "Agent" || row.state != ToolState::Ok {
             out.push(row);
         } else if ok_kept < ok_budget {
             ok_kept += 1;
@@ -410,6 +431,7 @@ fn compact_inner_rows(rows: Vec<InnerRow>, parent_id: &str) -> Vec<InnerRow> {
         let breakdown: Vec<String> =
             rolled_by_tool.into_iter().map(|(name, n)| if n > 1 { format!("{name} ×{n}") } else { name }).collect();
         out.push(InnerRow {
+            child: None,
             id: format!("{parent_id}:more"),
             name: "Script".to_owned(),
             summary: format!("{rolled_total} more calls ({})", breakdown.join(", ")),
@@ -858,7 +880,8 @@ fn parse_inner_calls(calls: &[Value]) -> Vec<InnerCall> {
                 String::new()
             };
             rem_total = rem_total.saturating_sub(output.len());
-            Some(InnerCall { tool, status, input, output })
+            let child = v["metadata"]["sessionID"].as_str().filter(|id| id.len() <= 512).map(str::to_owned);
+            Some(InnerCall { child, tool, status, input, output })
         })
         .collect()
 }

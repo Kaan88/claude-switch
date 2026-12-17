@@ -523,6 +523,7 @@ pub(super) fn typed_text(text: &str, pastes: &[std::ops::Range<usize>]) -> Strin
 }
 
 pub(super) struct Row {
+    pub compact: Vec<(String, String)>,
     pub id: Id,
     pub style: Style,
     pub geo: Geometry,
@@ -787,6 +788,7 @@ pub(super) fn answer_actions(items: &BTreeMap<ItemId, Item>) -> (BTreeSet<ItemId
     (set, newest)
 }
 
+mod compact;
 impl Rows<'_> {
     fn shape(&mut self, id: &Id, raw: &str, width: f32, kind: BodyKind, files: Option<&Files>) -> Body {
         if let Some(body) = self.previous.remove(id)
@@ -868,6 +870,7 @@ impl Rows<'_> {
             top: self.end,
             h: 0.0,
             title: String::new(),
+            compact: vec![],
             stamp: String::new(),
             body: None,
             pastes: Vec::new(),
@@ -957,6 +960,9 @@ impl Rows<'_> {
         tool_expanded: &BTreeSet<ItemId>,
         hidden: Option<[ItemId; 2]>,
     ) {
+        if let Some(children) = &m.compact {
+            return self.compact(m, children, expanded, tool_expanded);
+        }
         let hidden = hidden.filter(|_| self.chat && m.agent.is_none());
         let mut writes = TurnFiles::default();
         let backgrounds = m.shells.iter().map(|shell| shell.tool).collect::<BTreeSet<_>>();

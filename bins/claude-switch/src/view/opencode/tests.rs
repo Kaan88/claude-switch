@@ -772,6 +772,11 @@ fn long_conversation_scroll_copy_links_expand_and_find_work() {
     let link_r = Rect::new(link_pt.0 - 1.0, link_pt.1 - 1.0, 2.0, 2.0);
     assert_eq!(click(&mut pane, link_r, now), Some(PaneEvent::OpenLink("https://example.com/issues/42".into())));
 
+    // Compact starts folded. Open the run before testing the individual edit disclosure.
+    assert!(pane.ui.test_edit_card_rect().is_none());
+    let activity = pane.ui.test_activity_rect().expect("activity group");
+    click(&mut pane, activity, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
     // Expanding a collapsed Edit card changes the conversation layout.
     let edit_r = pane.ui.test_edit_card_rect().expect("collapsed edit card");
     let total_before = pane.ui.test_content_height();
@@ -2208,6 +2213,9 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     let port = FakePort::new();
     let mut st = ready_status();
     st.panels = PanelSnapshot {
+        children: vec![],
+        viewing: None,
+        child_error: false,
         context: ContextUsage {
             tokens: Some(48_000),
             limit: Some(200_000),

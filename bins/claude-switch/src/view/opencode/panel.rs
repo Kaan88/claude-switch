@@ -63,6 +63,7 @@ pub(super) struct CategorySegment {
 pub(super) enum Section {
     Context,
     MagicContext,
+    Agents,
     Todos,
     Files,
     Mcp,
@@ -80,6 +81,7 @@ enum PanelHit {
     ToggleChip,
     CloseRail,
     Fold(Section),
+    Child(usize),
     Todo(usize),
     File(usize),
     RefreshDiff,
@@ -315,6 +317,9 @@ impl SidePanel {
                 }
                 Some(PanelEvent::Redraw)
             }
+            PanelHit::Child(idx) => {
+                Some(PanelEvent::Command(Command::ViewChild(Some(panels.children.get(idx)?.id.clone()))))
+            }
             PanelHit::Todo(idx) => {
                 if !self.expanded_todos.remove(&idx) {
                     self.expanded_todos.insert(idx);
@@ -398,7 +403,8 @@ impl SidePanel {
             self.body_rect = Rect::default();
             // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip).
             if main_area.w >= 600.0 && main_area.h >= 60.0 {
-                let label = context_chip_label(&panels.context);
+                let n = panels.children.iter().filter(|c| c.state.active()).count();
+                let label = if n > 0 { format!("Agents · {n}") } else { context_chip_label(&panels.context) };
                 let w = (p.measure(Face::Semibold, 11.5, &label) + 28.0).ceil().clamp(72.0, 180.0);
                 let chip = if composer_frame.w > 0.0 && main_area.right() - composer_frame.right() >= w + 22.0 {
                     // Fits cleanly in the right gutter beside the composer.
@@ -546,6 +552,35 @@ impl SidePanel {
                         p.frame(ref_r, 5.0, if ref_hot { pal.hover } else { pal.bar }, look::edge(pal));
                         p.text_center(Face::Semibold, 11.0, ref_r, ref_label, pal.muted);
                     }
+                }
+                RailRow::Child(i) => {
+                    let c = &panels.children[*i];
+                    let hot = add_hit(r, PanelHit::Child(*i));
+                    if hot || panels.viewing.as_ref() == Some(&c.id) {
+                        p.rbox(r, 5., if hot { pal.hover } else { pal.on });
+                    }
+                    let color = if c.state.active() {
+                        pal.accent
+                    } else if c.state == crate::opencode_chat::panels::ChildState::Failed {
+                        pal.danger
+                    } else {
+                        pal.muted
+                    };
+                    let age = if c.started > 0 && (c.state.active() || c.ended.is_some()) {
+                        format!(
+                            "  {}",
+                            super::format_elapsed(
+                                (c.ended.unwrap_or(now_ms).saturating_sub(c.started).max(0) / 1000) as u64
+                            )
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let w =
+                        p.text_right(Face::Ui, 11.5, r.right() - 6., r.y + 12., &format!("{:?}{age}", c.state), color);
+                    p.rbox(Rect::new(r.x + 5., r.y + 6., 3., 29.), 1.5, color);
+                    p.text(Face::Semibold, 12., r.x + 14., r.y + 12., &c.name, pal.text, (r.w - w - 24.).max(0.));
+                    p.text(Face::Ui, 11.5, r.x + 14., r.y + 29., first_line(&c.title), pal.muted, r.w - 20.);
                 }
                 RailRow::Todo { index, label, status, expanded } => {
                     let row_r = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
@@ -710,6 +745,19 @@ impl SidePanel {
             !folded
         };
 
+        let active = panels.children.iter().filter(|c| c.state.active()).count();
+        if !panels.children.is_empty()
+            && push_section(
+                &mut out,
+                Section::Agents,
+                "Agents",
+                if active > 0 { format!("{active} active") } else { panels.children.len().to_string() },
+            )
+        {
+            for i in 0..panels.children.len() {
+                out.push(41., RailRow::Child(i));
+            }
+        }
         // 1. Context section
         let ctx = &panels.context;
         let ctx_note = match ctx.percent {
@@ -1147,6 +1195,7 @@ enum RailRow {
     MagicBar(Vec<CategorySegment>),
     MagicCategory { color: Rgb, label: &'static str, value: String },
     MagicActions,
+    Child(usize),
     Todo { index: usize, label: String, status: TodoStatus, expanded: bool },
     File { index: usize, name: String, status: FileDiffStatus, added: usize, removed: usize },
     Mcp { name: String, status_label: String, dot_tone: McpDotTone },

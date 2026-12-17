@@ -203,6 +203,7 @@ pub struct Ui {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Release {
+    ViewChild(Option<String>),
     Miss,
     Handled,
     ClipboardError(&'static str),
@@ -309,6 +310,10 @@ impl Ui {
     }
 
     #[cfg(test)]
+    pub(super) fn test_activity_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, a)| matches!(a, Action::Group(_)).then_some(*r))
+    }
+    #[cfg(test)]
     pub(super) fn test_edit_card_rect(&self) -> Option<Rect> {
         self.hits.iter().rev().find_map(|(r, a)| matches!(a, Action::Tool(_)).then_some(*r))
     }
@@ -339,6 +344,12 @@ impl Ui {
         None
     }
 
+    pub(super) fn switch_chat_transcript(&mut self) {
+        self.show(Page::Conversation);
+        self.expanded.clear();
+        self.tool_expanded.clear();
+        self.find_close();
+    }
     /// Draws the conversation alone, for the Sessions details: no heading, no Attach, no pages.
     pub fn set_embedded(&mut self) {
         self.embedded = true;
@@ -592,9 +603,12 @@ impl Ui {
             let shown = m.agents.iter().find(|a| a.id == *agent);
             // An agent of a workflow run is named by its label there, and its state is the run's.
             let flow = shown.is_none().then(|| super::chat::side::agent_header(m, agent)).flatten();
+            let child = m.compact.as_ref().and_then(|rows| rows.iter().find(|r| r.id == *agent));
+            let label = child.map(|r| format!("{} · {} · {:?} · Read only", r.name, r.title, r.state));
             let title = shown
                 .and_then(|a| a.description.as_deref())
                 .or(flow.as_ref().map(|(label, ..)| label.as_str()))
+                .or(label.as_deref())
                 .unwrap_or(agent);
             // The agent's state after its task, in the same words as Details and the Agents page.
             let state = shown
@@ -862,6 +876,11 @@ impl Ui {
             && body.h > 0.0
             && cy >= body.y
             && cy <= body.bottom();
+        if m.compact.is_some() && work.label == "Waiting for subagents" {
+            p.text(Face::Ui, 13., body.x + 4., cy, &work.label, pal.muted, room);
+            p.restore(clip);
+            return;
+        }
         let pulse = self.working_visible && !super::chat::question::waits_for_user(&work.label);
         let alpha = if pulse { self.motion.working() } else { 1.0 };
         let bounds = Rect::new(body.x, cy - 13.0, room, 26.0);

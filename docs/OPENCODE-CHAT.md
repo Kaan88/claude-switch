@@ -4,6 +4,23 @@ Switch opens new OpenCode tabs in native chat by default. An explicit choice in 
 The full plan this was cut from is [OPENCODE-CHAT-PLAN.md](OPENCODE-CHAT-PLAN.md); where the two differ,
 this file wins.
 
+## Compact timeline and Agents
+
+Click an activity summary to see the calls behind it. Edits, commands, reads, searches,
+thinking and other tools start folded. Code Mode contributes its inner actions. A failed
+script keeps a failure badge on the summary. Notices fold together. Assistant commentary
+and subagents have their own rows.
+
+The Agents rail lists up to 64 confirmed descendants, including nested agents. Switch
+checks parent links on creation and walks paginated child lists on attach and reconnect.
+A completed launch can still mean the child is running. Its execution events, pending
+requests and the parent's synthetic background result update its state.
+
+Click an agent in the rail or timeline to read its messages and live updates. Back returns
+to the root conversation. Only the selected child's history is loaded. The root keeps
+its draft and queue, and permission and question replies still go to the asking session.
+Children stay out of Sessions and Ctrl+K.
+
 ## What it is (owner, 2026-12-16)
 
 A plain chat view over OpenCode's own server API, in our GUI: new chats and the tab's own session
