@@ -535,6 +535,32 @@ fn tab_activity_tracks_running_and_stopping_only() {
 }
 
 #[test]
+fn tab_activity_requires_a_live_loaded_session() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let live = Status { run: RunState::Running, ..ready_status() };
+    for stale in [
+        Status { link: LinkState::Lost, ..live.clone() },
+        Status { session_sync_pending: true, ..live.clone() },
+        Status { loaded: false, ..live.clone() },
+        Status { history_failed: true, ..live.clone() },
+        Status { wrong_location: true, ..live.clone() },
+        Status { session_missing: true, ..live.clone() },
+        Status { deleted: true, ..live.clone() },
+        Status { session: None, ..live.clone() },
+        Status { session: Some(String::new()), ..live.clone() },
+    ] {
+        port.push_status(live.clone());
+        assert!(ChatPane::drain(&mut pane, Instant::now()).strip);
+        assert!(pane.running());
+        port.push_status(stale);
+        assert!(ChatPane::drain(&mut pane, Instant::now()).strip);
+        assert!(!pane.running());
+    }
+}
+
+#[test]
 fn send_and_stop_buttons_follow_running_and_draft_rules() {
     let port = FakePort::new();
     let mut st = ready_status();

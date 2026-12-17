@@ -48,7 +48,6 @@ impl AppState {
 
     pub(super) fn strip_uncovered(&self) -> bool {
         self.pointer_layer() == Layer::Base
-            && self.tip.shown().is_none()
             && !self.oc_history.pending()
             && self.toasts.is_empty()
             && self.undo_hide.is_none()

@@ -836,6 +836,47 @@ fn a_silent_turn_with_nothing_chat_can_read_opens_the_terminal() {
 const RESTORED: &str = "Count from 1 to 50 slowly, one number per line. No tools.";
 
 #[test]
+fn tab_activity_stops_on_restored_input_even_without_a_new_transcript_record() {
+    let mut f = Live::new();
+    f.turn();
+    f.show(PLAIN_WORKING_TYPED);
+    f.pass(SECOND);
+    f.tab().attention.working = true;
+    let now = f.now;
+    f.tab().settle_activity(now);
+    assert!(f.tab().working(false));
+    f.show(PLAIN_RESTORED);
+    f.pass(SECOND);
+    let now = f.now;
+    f.tab().settle_activity(now);
+    assert!(!f.tab().working(false));
+    assert!(!f.tab().working(true));
+    // A stale busy title still protects the send gate, but not the activity mark.
+    f.tab().program_title = "Claude Code — Working".into();
+    assert_eq!(f.pass(SECOND).0, Gate::Running);
+    assert!(!f.tab().working(true));
+    // A late transcript sample must not restart the terminal spinner.
+    f.chat().enabled = false;
+    f.tab().attention.working = true;
+    f.tab().settle_activity(now);
+    assert!(!f.tab().working(true));
+}
+
+#[test]
+fn tab_activity_off_polls_only_verified_running_terminals() {
+    use claude_switch_core::config::Attention;
+    let mut f = Live::new();
+    let tab = f.tab();
+    tab.term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    assert!(tab.watch_file(Attention::Off, false).is_none());
+    let path = std::path::PathBuf::from("verified.jsonl");
+    tab.pane.as_mut().unwrap().verified_path = Some(path.clone());
+    assert_eq!(tab.watch_file(Attention::Off, false), Some(path.as_path()));
+    tab.term.program = None;
+    assert!(tab.watch_file(Attention::Off, false).is_none());
+}
+
+#[test]
 fn a_message_the_cli_puts_back_after_an_early_stop_returns_to_the_message_box() {
     let mut f = Live::new();
     f.show(PLAIN_IDLE);

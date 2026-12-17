@@ -84,10 +84,24 @@ pub(crate) fn frame_onto(
     gfx: &mut Gfx,
     bmp: &mut Bitmap,
 ) {
+    frame_clipped(st, anim, now, size, gfx, bmp, Rect::new(0., 0., size.w, size.h));
+}
+
+pub(crate) fn frame_clipped(
+    st: &mut AppState,
+    anim: &mut Animator,
+    now: Instant,
+    size: Size,
+    gfx: &mut Gfx,
+    bmp: &mut Bitmap,
+    damage: Rect,
+) {
     let Size { w, h, scale } = size;
     let window = Rect::new(0.0, 0.0, w, h);
     let mut p = Painter::new(bmp, gfx, scale);
+    p.clip(damage);
     anim.begin_frame(now);
+    anim.group("window");
     let pal = *st.pal();
     st.hits.clear();
     p.fill(window, pal.page);
@@ -118,6 +132,7 @@ pub(crate) fn frame_onto(
         crate::details::draw(st, &mut p, rects.2);
         splitter::draw(&mut p, &pal, rects, Axis::Horizontal, false);
     }
+    crate::windowlook::draw_tip(st, &mut p, window);
     dialogs::draw_with(st, anim, now, &mut p, window, 1.0);
     anim.end_frame();
 }

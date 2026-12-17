@@ -111,3 +111,11 @@ gif(out / "00-compare.gif", [overview(f"{i:02d}", "Tab activity") for i in range
 overview("12", "Tab activity").save(out / "00-compare.png")
 overview("still", "Reduced motion").save(out / "01-reduced-motion.png")
 overview("goals", "Goals and waiting badges").save(out / "02-goals.png")
+
+widths = [36, 40, 44, 56, 63, 64]
+sheet = Image.new("RGB", (1040, 48 * len(widths)), "#f8f8f8")
+for i, width in enumerate(widths):
+    ImageDraw.Draw(sheet).text((8, 48*i + 10), f"{width} px", font=ImageFont.truetype("segoeui.ttf", 15), fill="#202226")
+    for x, theme in [(64, "dark"), (550, "light")]:
+        sheet.paste(read(f"goals-{theme}", width), (x, 48*i))
+sheet.save(out / "03-goal-widths.png")

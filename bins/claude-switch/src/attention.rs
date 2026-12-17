@@ -312,9 +312,32 @@ pub(crate) fn screen_permission_prompt(screen: &mdshared_term::Screen) -> bool {
     rows.next().is_some_and(|row| row.starts_with("Do you want to ") || row.starts_with("Would you like to "))
 }
 
+impl Tab {
+    // A predicted path cannot supply activity or corroborate a bell. Stream tabs
+    // already have live turns, but may still need the transcript for their title.
+    pub(crate) fn watch_file(&self, mode: Attention, need_title: bool) -> Option<&std::path::Path> {
+        if mode == Attention::Off && self.stream.is_some() && !need_title {
+            return None;
+        }
+        let file = self.pane.as_ref()?.verified_transcript()?;
+        self.term.running().then_some(file)
+    }
+
+    pub(crate) fn settle_activity(&mut self, now: Instant) {
+        // On an early interrupt the last record can remain an unfinished prompt
+        // forever. The CLI may put the text back, so an empty input isn't required.
+        if self.attention.working
+            && self.stream.is_none()
+            && self.pane.as_ref().is_some_and(|pane| pane.chat.screen_resting(&self.term, now))
+        {
+            self.attention.working = false;
+        }
+    }
+}
+
 struct Watch {
     id: u64,
-    file: Option<PathBuf>,
+    file: PathBuf,
     stamp: u64,
     need_transcript: bool,
 }
@@ -607,8 +630,7 @@ impl AppState {
             }
             let held = if mode != Attention::Off
                 && !self.source.is_demo()
-                && tab.term.running()
-                && tab.pane.is_some()
+                && tab.watch_file(mode, false).is_some()
                 && !sampled_bells.contains(&tab.id)
             {
                 tab.attention.bell.take()
@@ -622,15 +644,7 @@ impl AppState {
             if held.is_some() {
                 tab.attention.bell = held;
             }
-            // Interrupted terminal turns may leave a prompt as their final record.
-            if tab.attention.working
-                && tab.stream.is_none()
-                && tab.pane.as_ref().is_some_and(|pane| {
-                    (!pane.chat.enabled || self.tabs.active != Some(tab.id)) && pane.chat.screen_idle(&tab.term, now)
-                })
-            {
-                tab.attention.working = false;
-            }
+            tab.settle_activity(now);
             changed |= before != tab.attention.marked;
             activity_changed |= was_working != tab.working(self.tabs.active == Some(tab.id));
         }
@@ -640,26 +654,21 @@ impl AppState {
         let due = self.notifications.next.is_none_or(|at| at <= now);
         let bell = self.tabs.list.iter().any(|tab| tab.attention.bell.is_some());
         // A new JSON session may not be in the list yet. Read its title even with notices off.
-        let watch_tab = |tab: &Tab| {
-            tab.term.running()
-                && tab.pane.is_some()
-                && (tab.stream.is_none()
-                    || mode != Attention::Off
-                    || tab.program_title.is_empty()
-                        && tab.attention.transcript.is_none()
-                        && tab.session.as_ref().is_some_and(|id| !self.by_id.contains_key(id)))
+        let need_title = |tab: &Tab| {
+            tab.program_title.is_empty()
+                && tab.attention.transcript.is_none()
+                && tab.session.as_ref().is_some_and(|id| !self.by_id.contains_key(id))
         };
-        let watching = self.tabs.list.iter().any(watch_tab);
+        let watching = self.tabs.list.iter().any(|tab| tab.watch_file(mode, need_title(tab)).is_some());
         if watching && self.notifications.job.is_none() && !self.source.is_demo() && (due || bell) {
             let watch = self
                 .tabs
                 .list
                 .iter()
-                .filter(|tab| watch_tab(tab))
                 .filter_map(|tab| {
                     Some(Watch {
                         id: tab.id,
-                        file: tab.pane.as_ref()?.verified_transcript().map(std::path::Path::to_owned),
+                        file: tab.watch_file(mode, need_title(tab))?.to_owned(),
                         stamp: tab.attention.stamp,
                         need_transcript: tab.attention.transcript.is_none()
                             && tab.session.as_ref().is_none_or(|id| !self.by_id.contains_key(id)),
@@ -674,7 +683,7 @@ impl AppState {
                     watch
                         .into_iter()
                         .filter_map(|w| {
-                            let file = w.file?;
+                            let file = w.file;
                             let stamp = claude_switch_core::modified_ms(&file);
                             if stamp == w.stamp {
                                 return None;

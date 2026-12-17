@@ -42,20 +42,31 @@ impl Activity {
         }
     }
 
-    pub(crate) fn repaint(&self, p: &mut Painter, pal: &Palette, damage: Rect) -> bool {
-        let Some((_, m)) = self.marks.iter().find(|(_, m)| {
-            let r = m.area();
-            let px = p.px();
-            (r.x - damage.x).abs() < px
-                && (r.y - damage.y).abs() < px
-                && (r.right() - damage.right()).abs() < px
-                && (r.bottom() - damage.bottom()).abs() < px
-        }) else {
+    // Marks are collected left to right on one row. Request a single host
+    // frame, then touch only the individual squares in its retained bitmap.
+    pub(super) fn bounds(&self) -> Option<Rect> {
+        let first = self.marks.first()?.1.area();
+        let last = self.marks.last()?.1.area();
+        Some(Rect::new(first.x, first.y, last.right() - first.x, first.h))
+    }
+
+    pub(crate) fn repaint(&self, p: &mut Painter, pal: &Palette, damage: Rect, overlay: impl Fn(&mut Painter)) -> bool {
+        let Some(r) = self.bounds() else { return false };
+        let px = p.px();
+        if (r.x - damage.x).abs() >= px
+            || (r.y - damage.y).abs() >= px
+            || (r.right() - damage.right()).abs() >= px
+            || (r.bottom() - damage.bottom()).abs() >= px
+        {
             return false;
-        };
-        let clip = p.clip(m.area());
-        m.paint(p, pal, self.phase(true));
-        p.restore(clip);
+        }
+        let phase = self.phase(true);
+        for (_, m) in &self.marks {
+            let clip = p.clip(m.area());
+            m.paint(p, pal, phase);
+            overlay(p);
+            p.restore(clip);
+        }
         true
     }
 }
@@ -77,14 +88,14 @@ impl Tabs {
         // Count from the tick, so waiting for presentation doesn't add to the period.
         self.activity.next = Some(cx.now() + STEP);
         self.activity.elapsed += STEP;
-        for (id, m) in &self.activity.marks {
-            if self.get(*id).is_some_and(|t| t.working(self.active == Some(*id))) {
-                cx.request_redraw(m.area());
-            } else {
-                // The idle logo can be taller than the animation clip.
-                cx.request_redraw(strip_rect(TITLE_H, cx.size().0));
-                break;
-            }
+        if let Some(bounds) = self.activity.bounds() {
+            let current = self
+                .activity
+                .marks
+                .iter()
+                .all(|(id, _)| self.get(*id).is_some_and(|t| t.working(self.active == Some(*id))));
+            // The idle logo can be taller than the animation clip.
+            cx.request_redraw(if current { bounds } else { strip_rect(TITLE_H, cx.size().0) });
         }
     }
 }

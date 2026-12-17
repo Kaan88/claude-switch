@@ -82,11 +82,6 @@ impl App for AppState {
         crate::keytrace::presented();
     }
 
-    // Independent marks must not invalidate the rectangle between them.
-    fn damage_regions(&self) -> bool {
-        true
-    }
-
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         self.tabs.activity_timer(cx, name);
     }
@@ -94,14 +89,9 @@ impl App for AppState {
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         crate::keytrace::begin_draw();
         let start = std::time::Instant::now();
-        // Keep the rest of the scene (including the hit map) intact. When
-        // overlays or other animations are present, compose through the host clip.
-        if !cx.anim().animating()
-            && cx.anim().animates()
-            && self.strip_uncovered()
-            && self.tabs.activity.repaint(p, self.pal(), damage)
-        {
-            cx.anim().keep_group(WINDOW);
+        let now = cx.now();
+        let (w, h) = cx.size();
+        if self.draw_activity(p, cx.anim(), now, Rect::new(0., 0., w, h), damage) {
             self.tabs.activity.schedule(cx);
             crate::keytrace::drawn(start.elapsed());
             return;
@@ -150,6 +140,27 @@ fn within(damage: Rect, field: Rect) -> bool {
 }
 
 impl AppState {
+    // The host joins simultaneous damage into one draw. A future blink
+    // deadline can wait. A due animation or wider damage needs the scene.
+    pub(crate) fn draw_activity(
+        &self,
+        p: &mut Painter,
+        anim: &mut mdshared_ui::anim::Animator,
+        now: Instant,
+        window: Rect,
+        damage: Rect,
+    ) -> bool {
+        if anim.animates()
+            && !anim.group_due(WINDOW, now)
+            && self.strip_uncovered()
+            && self.tabs.activity.repaint(p, self.pal(), damage, |p| windowlook::draw_tip(self, p, window))
+        {
+            anim.keep_group(WINDOW);
+            return true;
+        }
+        false
+    }
+
     fn handle_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         if self.oc_history.hold_input(&event) {
             cx.request_redraw_all();

@@ -75,10 +75,29 @@ fn render(
             if fixed(id) {
                 return None;
             }
-            Some(((r.x + if r.w < 64. { r.w / 2. } else { 19. }) * scale).round() as i32)
+            Some(((r.x + glyph_center(r.w)) * scale).round() as i32)
         })
         .collect();
     (bmp, centers)
+}
+
+#[test]
+fn tab_activity_goal_clears_waiting_badge_at_every_width() {
+    for quarter in 36 * 4..=220 * 4 {
+        let w = quarter as f32 / 4.;
+        let gx = glyph_center(w);
+        for waiting in [false, true] {
+            let ring = goal_ring(gx, w, waiting);
+            assert!(ring.x >= 1. && ring.right() <= w - 1., "{w}");
+            if waiting {
+                for offset in [0., 2.] {
+                    let badge = waiting_rect(gx + offset, 23. - offset);
+                    let distance = (ring.cx() - badge.cx()).hypot(ring.cy() - badge.cy());
+                    assert!(distance >= 4. + 5.5 + 1., "{w}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -117,8 +136,11 @@ fn tab_activity_repaints_only_working_marks_and_stops() {
     for (_, mark) in &tabs.activity.marks {
         let r = mark.area();
         assert_eq!((r.w, r.h), (16., 16.));
-        assert!(tabs.activity.repaint(&mut p, &DARK, r));
+        assert!(!tabs.activity.repaint(&mut p, &DARK, r, |_| {}));
     }
+    let batch = tabs.activity.bounds().unwrap();
+    assert_eq!((batch.w, batch.h), (216., 16.));
+    assert!(tabs.activity.repaint(&mut p, &DARK, batch, |_| {}));
     let (whole, _) = render(&mut tabs, &mut gfx, &DARK, 304., 2., &mut anim);
     assert!(first.pixels == whole.pixels);
     for tab in &mut tabs.list {
@@ -127,6 +149,31 @@ fn tab_activity_repaints_only_working_marks_and_stops() {
     }
     render(&mut tabs, &mut gfx, &DARK, 304., 2., &mut anim);
     assert_eq!(tabs.activity.deadline(now, true), None);
+}
+
+#[test]
+fn tab_activity_keeps_a_future_blink_and_yields_when_it_is_due() {
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+    st.tabs = samples();
+    let mut gfx = Gfx::new();
+    let mut anim = Animator::new();
+    let (mut bmp, _) = render(&mut st.tabs, &mut gfx, &DARK, 304., 1., &mut anim);
+    let window = strip_rect(0., 304.);
+    let damage = st.tabs.activity.bounds().unwrap();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+    let now = Instant::now();
+    let half = Duration::from_millis(500);
+    anim.begin_frame(now);
+    anim.group("window");
+    anim.blink("cursor", half, half);
+    let due = anim.end_frame().unwrap();
+    let tick = now + Duration::from_millis(50);
+    anim.begin_frame(tick);
+    assert!(!st.draw_activity(&mut p, &mut anim, tick, window, window));
+    assert!(st.draw_activity(&mut p, &mut anim, tick, window, damage));
+    assert_eq!(anim.end_frame(), Some(due));
+    anim.begin_frame(due);
+    assert!(!st.draw_activity(&mut p, &mut anim, due, window, damage));
 }
 
 #[test]
@@ -167,9 +214,7 @@ fn tab_activity_shots() {
                 for frame in 0..30 {
                     tabs.activity.elapsed = Duration::from_millis(50 * frame);
                     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-                    for (_, mark) in &tabs.activity.marks {
-                        assert!(tabs.activity.repaint(&mut p, pal, mark.area()));
-                    }
+                    assert!(tabs.activity.repaint(&mut p, pal, tabs.activity.bounds().unwrap(), |_| {}));
                     bmp.write_png(&dir.join(format!("{prefix}-{frame:02}.png"))).unwrap();
                 }
                 anim.set_policy(Policy::Never);
@@ -179,6 +224,14 @@ fn tab_activity_shots() {
                     .unwrap();
                 tabs.list[3].goal = claude_switch_core::goal::Goal::new("Check the design", "test", 0, 0);
                 tabs.list[4].goal = tabs.list[3].goal.clone();
+                if kind == "narrow" && percent == 100 {
+                    for width in [36, 40, 44, 56, 63, 64] {
+                        render(&mut tabs, &mut gfx, pal, (24 + 7 * width) as f32, scale, &mut anim)
+                            .0
+                            .write_png(&dir.join(format!("goals-{theme}-{width}.png")))
+                            .unwrap();
+                    }
+                }
                 render(&mut tabs, &mut gfx, pal, w, scale, &mut anim)
                     .0
                     .write_png(&dir.join(format!("{prefix}-goals.png")))
@@ -186,4 +239,80 @@ fn tab_activity_shots() {
             }
         }
     }
+}
+
+/// Replay the old tooltip fallback (one clipped scene per mark) and the
+/// batched path against the same retained bitmap. Excludes OS presentation.
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn tab_activity_cpu() {
+    use crate::view::chat::readme_shots::{Size, frame_clipped, frame_onto, window};
+    use mdshared_ui::tooltip::Over;
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentThread, GetThreadTimes},
+    };
+
+    fn cpu_ms() -> f64 {
+        let mut created = FILETIME::default();
+        let mut ended = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: the pseudo-handle is for this thread and all four outputs are live.
+        unsafe {
+            assert_ne!(GetThreadTimes(GetCurrentThread(), &mut created, &mut ended, &mut kernel, &mut user), 0);
+        }
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        (ticks(kernel) + ticks(user)) as f64 / 10_000.
+    }
+
+    let size = Size { w: 1180., h: 700., scale: 1. };
+    let rect = Rect::new(0., 0., size.w, size.h);
+    let mut st = window(true);
+    st.tabs = samples();
+    st.tabs.activate(SESSIONS);
+    let mut now = Instant::now();
+    st.tip.hover(
+        now,
+        Some(Over {
+            key: Target::Tab(st.tabs.list[0].id),
+            text: "OpenCode · parser (working)".into(),
+            anchor: Rect::new(130., 0., 150., 40.),
+        }),
+    );
+    now += Duration::from_secs(5);
+    st.tip.tick(now);
+    assert!(st.tip.shown().is_some());
+    let mut gfx = Gfx::new();
+    let mut anim = Animator::new();
+    let mut bmp = Bitmap::new(size.w as u32, size.h as u32);
+    frame_onto(&mut st, &mut anim, now, size, &mut gfx, &mut bmp);
+    let areas = st.tabs.activity.marks.iter().map(|(_, m)| m.area()).collect::<Vec<_>>();
+    assert_eq!(areas.len(), 3);
+    let ticks = 2400;
+    for batch in [false, true] {
+        let start = cpu_ms();
+        for _ in 0..ticks {
+            now += Duration::from_millis(50);
+            st.tabs.activity.elapsed += Duration::from_millis(50);
+            if batch {
+                anim.begin_frame(now);
+                let mut p = Painter::new(&mut bmp, &mut gfx, size.scale);
+                let damage = st.tabs.activity.bounds().unwrap();
+                p.clip(damage);
+                assert!(st.draw_activity(&mut p, &mut anim, now, rect, damage));
+                anim.end_frame();
+            } else {
+                for &damage in &areas {
+                    frame_clipped(&mut st, &mut anim, now, size, &mut gfx, &mut bmp, damage);
+                }
+            }
+        }
+        let ms = cpu_ms() - start;
+        println!("batch={batch} ticks={ticks} CPU={ms:.2} ms, {:.2} ms/s at 20 Hz", ms * 20. / ticks as f64);
+    }
+    let mut reference = Bitmap::new(size.w as u32, size.h as u32);
+    frame_onto(&mut st, &mut anim, now, size, &mut gfx, &mut reference);
+    assert!(bmp.pixels == reference.pixels);
 }

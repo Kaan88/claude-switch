@@ -681,9 +681,30 @@ fn fit_ended_title(title: &str, width: f32, mut measure: impl FnMut(&str) -> f32
     format!("{}…{ENDED_SUFFIX}", label[..end].trim_end()).into()
 }
 
+fn glyph_center(width: f32) -> f32 {
+    if width < 64. { width / 2. } else { 19. }
+}
+
+fn waiting_rect(gx: f32, gy: f32) -> Rect {
+    Rect::new(gx + 1.5, gy - 9.5, 8.0, 8.0)
+}
+
+fn goal_ring(gx: f32, right: f32, waiting: bool) -> Rect {
+    // Keep the ring beyond the badge including its halo. On the very
+    // narrowest tabs tuck it above the glyph, away from the next tab.
+    let dx = if !waiting {
+        13.
+    } else if gx + 22. <= right {
+        17.
+    } else {
+        -3.
+    };
+    Rect::new(gx + dx - 4., 6., 8., 8.)
+}
+
 fn waiting_badge(p: &mut Painter, pal: &Palette, under: Rgb, gx: f32, gy: f32) {
     let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
-    let badge = Rect::new(gx + 1.5, gy - 9.5, 8.0, 8.0);
+    let badge = waiting_rect(gx, gy);
     p.rbox(badge.inset(-1.5), 5.5, under);
     p.rbox(badge, 4.0, ink);
 }
@@ -773,7 +794,7 @@ pub fn draw(
         moving |= !s.active && fade != f32::from(u8::from(s.hovered));
         let under = if s.active { pal.bar } else { mix(pal.title, pal.hover, fade) };
         let tab = tabs.get(*id);
-        let gx = x + if tw < 64. { tw / 2. } else { 19. };
+        let gx = x + glyph_center(tw);
         let icon = activity::Icon::of(*id, tab);
         let waiting = tab.is_some_and(|t| {
             t.attention.marked
@@ -803,13 +824,13 @@ pub fn draw(
         }
         // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
         // is paused or met (the tooltip has the counter and the goal).
-        if tw >= 40.0
+        if tw >= 36.0
             && let Some(goal) = tabs.get(*id).and_then(|t| t.goal.as_ref())
         {
             let ink = if goal.active() { pal.accent } else { pal.muted };
             let ink = mdshared_ui::tokens::legible(ink, under, 3.0);
             // Keep a gap between the goal and the upper-right waiting badge.
-            let ring = Rect::new(x + if waiting { tw.min(41.) - 9. } else { 28. }, 6.0, 8.0, 8.0);
+            let ring = goal_ring(gx, x + tw, waiting);
             p.rbox(ring, 4.0, ink);
             p.rbox(ring.inset(1.5), 2.5, under);
             if goal.active() {
