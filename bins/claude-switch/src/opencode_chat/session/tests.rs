@@ -140,6 +140,20 @@ impl Harness {
         }
     }
 
+    fn pending_child_reads(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|(_, r)| match r {
+                Request::Children { parent: id }
+                | Request::ChildrenPage { parent: id, .. }
+                | Request::Session { session: id }
+                | Request::Forms { session: id }
+                | Request::Permissions { session: id } => Some(id) != self.status.session.as_ref(),
+                _ => false,
+            })
+            .count()
+    }
+
     fn prompt_count(&self) -> usize {
         self.all_calls.iter().filter(|r| matches!(r, Request::Prompt { .. })).count()
     }
@@ -3713,6 +3727,116 @@ pub(crate) fn recorded_error_items() -> Vec<Item> {
 }
 
 #[test]
+fn parallel_subagents_after_previous_children() {
+    use crate::opencode_chat::panels::ChildState;
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (tree, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    h.reply_all_sync_empty("ses_root");
+    let old = (0..64).map(|i| json!({"id":format!("ses_old_{i}"),"parentID":"ses_root"})).collect::<Vec<_>>();
+    h.reply(tree, Ok(json!({"data":old})));
+    h.reply_all_sync_empty("ses_root");
+
+    let event =
+        |ty: &str, data: Value| Input::Event { generation: 1, event: json!({"type":ty, "data":data, "created":123}) };
+    // Private 2.5.1 capture, trimmed to the fields used by Switch.
+    h.feed(event(
+        "session.created",
+        json!({
+            "sessionID":"ses_child", "parentID":"ses_root","title":"Check workflow 1","agent":"general"
+        }),
+    ));
+    h.feed(event(
+        "session.tool.progress",
+        json!({
+            "sessionID":"ses_root","assistantMessageID":"msg_launch","id":"call_stub_0014",
+            "metadata":{"sessionID":"ses_child","status":"running"}
+        }),
+    ));
+    let child =
+        h.status.panels.children.iter().find(|r| r.id == "ses_child").expect("new child after 64 previous sessions");
+    assert_eq!(child.state, ChildState::Running);
+    assert_eq!(child.title, "Check workflow 1");
+    h.feed(event("session.execution.failed", json!({"sessionID":"ses_child"})));
+    assert_eq!(h.status.panels.children.iter().find(|r| r.id == "ses_child").unwrap().state, ChildState::Failed);
+}
+
+#[test]
+fn active_child_after_unrelated_sessions_matches_history_in_either_reply_order() {
+    use crate::opencode_chat::panels::ChildState;
+    for active_first in [false, true] {
+        let mut h = Harness::new(attach_session("ses_root"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        let (tree, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+        let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+        let (history, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+        // The launch tool completes while the child continues (OpenCode 2.5.1).
+        h.reply(
+            history,
+            Ok(json!({"data":[{
+                "id":"msg_launch","type":"assistant","time":{"created":100},"content":[{
+                    "type":"tool","id":"call_stub_0014","name":"subagent","executed":false,
+                    "state":{"status":"completed","input":{"agent":"general","description":"Check workflow 1"},
+                      "metadata":{"sessionID":"ses_child","status":"running","truncated":false}}
+                }]
+            }]})),
+        );
+        let mut map = serde_json::Map::new();
+        for i in 0..128 {
+            map.insert(format!("ses_a{i}"), json!({"type":"running"}));
+        }
+        map.insert("ses_child".into(), json!({"type":"running"}));
+        h.reply(active, Ok(json!({"data":map})));
+        if active_first {
+            h.reply_all_sync_empty("ses_root");
+        }
+        h.reply(
+            tree,
+            Ok(json!({"data":[{
+                "id":"ses_child","parentID":"ses_root","agent":"general","title":"Check workflow 1",
+                "time":{"created":110,"updated":140,"busy":120}
+            }]})),
+        );
+        h.reply_all_sync_empty("ses_root");
+        let rows = &h.status.panels.children;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, ChildState::Running);
+        assert!(h.items.values().any(|i| matches!(&i.kind,ItemKind::Tool{subagent:Some(id),..} if id == &rows[0].id)));
+    }
+}
+
+#[test]
+fn later_child_page_restores_outcomes_and_prioritizes_the_active_child() {
+    use crate::opencode_chat::panels::ChildState;
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (tree, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+    h.reply_all_sync_empty("ses_root");
+    let previous = (0..64).map(|i| json!({"id":format!("ses_old_{i}"),"parentID":"ses_root"})).collect::<Vec<_>>();
+    h.reply(tree, Ok(json!({"data":previous,"cursor":{"next":"more"}})));
+    let (page, _) = h.take_call(|r| matches!(r, Request::ChildrenPage { .. })).unwrap();
+    let before = h.all_calls.len();
+    h.reply(
+        page,
+        Ok(json!({"data":[
+            {"id":"ses_ok","parentID":"ses_root","outcome":"succeeded","time":{"busy":10,"idle":30}},
+            {"id":"ses_err","parentID":"ses_root","outcome":"failed","time":{"busy":20,"idle":40}},
+            {"id":"ses_live","parentID":"ses_root","time":{"busy":50}}
+        ]})),
+    );
+    assert_eq!(h.all_calls.len(), before);
+    h.reply(active, Ok(json!({"data":{"ses_live":{"type":"running"}}})));
+    h.reply_all_sync_empty("ses_root");
+    let rows = &h.status.panels.children;
+    assert_eq!(rows[64].state, ChildState::Finished);
+    assert_eq!(rows[64].ended, Some(30));
+    assert_eq!(rows[65].state, ChildState::Failed);
+    assert_eq!(rows[66].state, ChildState::Running);
+    assert!(h.all_calls[before..].iter().any(|r| matches!(r, Request::Permissions {session} if session=="ses_live")));
+}
+
+#[test]
 fn child_crash_restart_clears_running_and_ignores_stale_launch() {
     use crate::opencode_chat::panels::ChildState;
     let mut h = Harness::new(attach_session("ses_root"));
@@ -3822,6 +3946,10 @@ fn reconnect_skips_unchanged_empty_leaves_but_rechecks_changed_children() {
         let rows=(0..64).map(|i|json!({"id":format!("ses_{i}"),"parentID":"ses_root","time":{"updated":if i==0 && generation==3{21}else{20}}})).collect::<Vec<_>>();
         let start = h.all_calls.len();
         h.reply(tree, Ok(json!({"data":rows})));
+        // Drain all batches before comparing the total number of real probes.
+        while h.pending.iter().any(|(_, r)| matches!(r, Request::Children { .. })) {
+            h.reply_all_sync_empty("ses_root");
+        }
         assert_eq!(
             h.all_calls.len() - start,
             match generation {
@@ -3938,4 +4066,526 @@ fn child_lists_in_flight_cannot_erase_newer_live_requests() {
         h.take_call(|r| matches!(r,Request::PermissionReply{session,id,..} if session=="ses_child" && id=="per_live"))
             .is_some()
     );
+}
+
+#[test]
+fn child_queue_reaches_a_late_branch_and_settles_its_grandchild_on_reconnect() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    for generation in 1..=2 {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (tree, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+        let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+        h.reply(
+            active,
+            Ok(if generation == 1 { json!({"data":{"ses_grand":{"type":"running"}}}) } else { json!({"data":{}}) }),
+        );
+        h.reply_all_sync_empty("ses_root");
+        let first = (0..64)
+            .map(|i| json!({"id":format!("ses_{i}"),"parentID":"ses_root","time":{"updated":20}}))
+            .collect::<Vec<_>>();
+        h.reply(tree, Ok(json!({"data":first,"cursor":{"next":"later"}})));
+        let (page, _) = h.take_call(|r| matches!(r, Request::ChildrenPage { .. })).unwrap();
+        h.reply(page, Ok(json!({"data":[{"id":"ses_branch","parentID":"ses_root","time":{"updated":20}}]})));
+        let mut reached = false;
+        while let Some((ticket, req)) =
+            h.take_call(|r| matches!(r, Request::Children { .. } | Request::Permissions { .. } | Request::Forms { .. }))
+        {
+            let body = match req {
+                Request::Children { parent } if parent == "ses_branch" => {
+                    reached = true;
+                    json!({"data":[{"id":"ses_grand","parentID":"ses_branch","cost":0.25}]})
+                }
+                Request::Permissions { session } if session == "ses_grand" && generation == 1 => {
+                    json!({"data":[{"id":"per_grand","sessionID":"ses_grand","action":"shell","resources":["pwd"],"save":[]}]})
+                }
+                _ => json!({"data":[]}),
+            };
+            h.reply(ticket, Ok(body));
+            assert!(h.pending_child_reads() <= 12);
+            if generation == 1 && reached && h.status.asks.is_empty() {
+                assert!(
+                    h.status
+                        .panels
+                        .children
+                        .iter()
+                        .any(|c| c.id == "ses_grand" && c.state == crate::opencode_chat::panels::ChildState::Running)
+                );
+            }
+        }
+        assert!(reached, "the 65th child was never probed");
+        assert_eq!(h.status.panels.context.descendant_cost_nanos, 250_000_000);
+        assert_eq!(h.status.asks.len(), if generation == 1 { 1 } else { 0 });
+        if generation == 1 {
+            assert_eq!(h.ask_key("per_grand").session, "ses_grand");
+            assert!(h.status.panels.children.iter().any(|c| c.id == "ses_grand" && c.state.active()));
+        }
+    }
+}
+
+#[test]
+fn child_queue_bounds_live_reads_and_evicts_only_unpinned_history() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (history, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+    h.reply(
+        history,
+        Ok(json!({"cursor":{"next":"earlier"},"data":[{"type":"assistant","id":"msg_launch","time":{"created":1},"content":[{
+            "type":"tool","id":"call_link","name":"subagent","state":{"status":"completed",
+            "input":{"agent":"general","description":"Linked"},"metadata":{"sessionID":"ses_2","status":"running"}}
+        }]}]})),
+    );
+    h.reply_all_sync_empty("ses_root");
+    let event = |ty: &str, data: Value, time: i64| Input::Event {
+        generation: 1,
+        event: json!({"type":ty,"data":data,"created":time}),
+    };
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::Session {session} if session=="ses_2")).unwrap();
+    h.reply(ticket, Ok(json!({"data":{"id":"ses_2","parentID":"ses_root","cost":0.25}})));
+    for i in 0..530 {
+        let id = format!("ses_{i}");
+        h.feed(event("session.created", json!({"sessionID":id,"parentID":"ses_root","cost":0.25}), i * 2));
+        if i == 1 {
+            h.feed(event(
+                "permission.asked",
+                json!({"sessionID":id,"id":"per_held","action":"shell","resources":["pwd"],"save":[]}),
+                i * 2,
+            ));
+        }
+        h.feed(event(
+            if i == 0 { "session.execution.started" } else { "session.execution.succeeded" },
+            json!({"sessionID":id}),
+            i * 2 + 1,
+        ));
+    }
+    assert_eq!(h.pending_child_reads(), 12);
+    assert_eq!(h.status.panels.children.len(), 530, "queued probes must finish before eviction");
+    while let Some((ticket, req)) =
+        h.take_call(|r| matches!(r, Request::Children { .. } | Request::Permissions { .. } | Request::Forms { .. }))
+    {
+        let body = match req {
+            Request::Permissions { session } if session == "ses_1" => {
+                json!({"data":[{"id":"per_held","sessionID":"ses_1","action":"shell","resources":["pwd"],"save":[]}]})
+            }
+            _ => json!({"data":[]}),
+        };
+        h.reply(ticket, Ok(body));
+        assert!(h.pending_child_reads() <= 12);
+    }
+    let rows = &h.status.panels.children;
+    assert_eq!(rows.len(), 515);
+    assert!(rows.iter().any(|r| r.id == "ses_0" && r.state.active()));
+    assert_eq!(h.ask_key("per_held").session, "ses_1");
+    assert!(rows.iter().any(|r| r.id == "ses_1"));
+    assert!(rows.iter().any(|r| r.id == "ses_529"));
+    let linked = h
+        .items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Tool { subagent: Some(id), .. } => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(linked, "ses_2");
+    assert!(rows.iter().any(|r| &r.id == linked && r.state == crate::opencode_chat::panels::ChildState::Finished));
+    assert!(!h.chat.asks.is_owned_session(Some("ses_root"), "ses_3"));
+    assert_eq!(h.status.panels.context.descendant_count, 530);
+    assert_eq!(h.status.panels.context.descendant_cost_nanos, 530 * 250_000_000);
+
+    // An execution event for a retired id must trigger a fresh parent check.
+    h.feed(event("session.execution.started", json!({"sessionID":"ses_3"}), 2000));
+    let (check, _) = h.take_call(|r| matches!(r, Request::Session { session } if session=="ses_3")).unwrap();
+    h.reply(check, Ok(json!({"data":{"id":"ses_3","parentID":"ses_root","cost":0.25}})));
+    assert!(h.status.panels.children.iter().any(|r| r.id == "ses_3" && r.state.active()));
+    assert_eq!(h.status.panels.context.descendant_cost_nanos, 530 * 250_000_000);
+    h.feed(event(
+        "permission.asked",
+        json!({"sessionID":"ses_3","id":"per_reused","action":"shell","resources":["pwd"],"save":[]}),
+        2001,
+    ));
+    assert_eq!(h.ask_key("per_reused").session, "ses_3");
+
+    // An ask from a retired id must not grant ownership on a different branch.
+    h.feed(event(
+        "permission.asked",
+        json!({"sessionID":"ses_4","id":"per_wrong","action":"shell","resources":["pwd"],"save":[]}),
+        2002,
+    ));
+    let (check, _) = h.take_call(|r| matches!(r, Request::Session { session } if session=="ses_4")).unwrap();
+    h.reply(check, Ok(json!({"data":{"id":"ses_4","parentID":"ses_other"}})));
+    assert!(!h.chat.asks.is_owned_session(Some("ses_root"), "ses_4"));
+    assert!(
+        h.take_call(|r| matches!(r, Request::Permissions { session } | Request::Session {session} if session=="ses_4"))
+            .is_none()
+    );
+
+    // Paging an old task back in restores its child even without an SSE event.
+    h.feed(Input::Command(Command::Earlier));
+    let (earlier, _) = h.take_call(|r| matches!(r, Request::Messages { cursor: Some(_), .. })).unwrap();
+    h.reply(
+        earlier,
+        Ok(json!({"data":[{"type":"assistant","id":"msg_old","content":[{
+            "type":"tool","id":"call_old","name":"subagent","state":{"status":"completed",
+            "input":{"agent":"general","description":"Older"},"metadata":{"sessionID":"ses_5","status":"completed"}}
+        }]}]})),
+    );
+    let (check, _) = h.take_call(|r| matches!(r, Request::Session { session } if session=="ses_5")).unwrap();
+    h.reply(
+        check,
+        Ok(json!({"data":{"id":"ses_5","parentID":"ses_root","cost":0.5,
+        "outcome":"succeeded","time":{"idle":30}}})),
+    );
+    assert_eq!(h.status.panels.context.descendant_cost_nanos, 531 * 250_000_000);
+    assert!(
+        h.status
+            .panels
+            .children
+            .iter()
+            .any(|r| r.id == "ses_5" && r.state == crate::opencode_chat::panels::ChildState::Finished)
+    );
+}
+
+#[test]
+fn child_queue_discovers_an_old_branch_beyond_the_history_limit() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (tree, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+    h.reply(active, Ok(json!({"data":{"ses_grand":{"type":"running"}}})));
+    h.reply_all_sync_empty("ses_root");
+    let mut page = tree;
+    for n in 0..8 {
+        let rows = (0..64)
+            .map(|i| {
+                json!({"id":format!("ses_{}",n*64+i),"parentID":"ses_root",
+            "time":{"busy":50,"idle":100},"outcome":"succeeded"})
+            })
+            .collect::<Vec<_>>();
+        h.reply(page, Ok(json!({"data":rows,"cursor":{"next":format!("page_{}",n+1)}})));
+        page = h.take_call(|r| matches!(r, Request::ChildrenPage { .. })).unwrap().0;
+    }
+    assert_eq!(h.pending_child_reads(), 12);
+    h.reply(
+        page,
+        Ok(json!({"data":[{"id":"ses_branch","parentID":"ses_root","outcome":"succeeded",
+        "time":{"busy":1,"idle":2}}]})),
+    );
+    while let Some((ticket, req)) =
+        h.take_call(|r| matches!(r, Request::Children { .. } | Request::Permissions { .. } | Request::Forms { .. }))
+    {
+        let body = match req {
+            Request::Children { parent } if parent == "ses_branch" => {
+                json!({"data":[{"id":"ses_grand","parentID":"ses_branch"}]})
+            }
+            Request::Permissions { session } if session == "ses_grand" => {
+                json!({"data":[{"id":"per_grand","sessionID":"ses_grand","action":"shell","resources":["pwd"],"save":[]}]})
+            }
+            _ => json!({"data":[]}),
+        };
+        h.reply(ticket, Ok(body));
+    }
+    assert_eq!(h.ask_key("per_grand").session, "ses_grand");
+    assert!(h.status.panels.children.iter().any(|r| r.id == "ses_branch"));
+    assert!(h.status.panels.children.iter().any(|r| r.id == "ses_grand" && r.state.active()));
+}
+
+#[test]
+fn child_queue_shares_the_list_and_unrelated_events_do_not_redraw() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type":"session.created","data":{"sessionID":"ses_child","parentID":"ses_root"}}),
+    });
+    let before = h.chat.current_status();
+    let effects = h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type":"session.text.delta","data":{"sessionID":"ses_other","delta":"outside"}}),
+    });
+    assert!(effects.is_empty());
+    let after = h.chat.current_status();
+    assert_eq!(before.panels.children.len(), 1);
+    assert!(std::ptr::eq(before.panels.children.as_slice(), after.panels.children.as_slice()));
+}
+
+#[test]
+fn child_queue_rotates_service_across_interrupted_syncs() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    let mut probed = HashSet::new();
+    for generation in 1..=6 {
+        h.pending.clear(); // The old connection and outstanding HTTP reads were lost.
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (tree, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+        h.reply_all_sync_empty("ses_root");
+        let children = (0..16).map(|i| json!({"id":format!("ses_{i}"),"parentID":"ses_root"})).collect::<Vec<_>>();
+        h.reply(tree, Ok(json!({"data":children,"cursor":{"next":"more"}})));
+        let (page, _) = h.take_call(|r| matches!(r, Request::ChildrenPage { .. })).unwrap();
+        h.reply(page, Ok(json!({"data":[{"id":"ses_last","parentID":"ses_root"}]})));
+        assert_eq!(h.pending_child_reads(), 12, "a reconnect must respect the read window");
+        let before = probed.len();
+        for (_, req) in &h.pending {
+            if let Request::Children { parent } = req {
+                probed.insert(parent.clone());
+            }
+        }
+        assert_eq!(probed.len() - before, (17 - before).min(4), "serve unprobed children first");
+    }
+    assert_eq!(probed.len(), 17);
+}
+
+#[test]
+fn a_reused_child_ignores_an_older_completion() {
+    use crate::opencode_chat::panels::ChildState;
+    let mut c = children::Children::default();
+    c.confirm("ses_child", "ses_root", &json!({}), Some(1));
+    let page = json!({"data":[{"type":"synthetic","time":{"created":20},
+        "metadata":{"source":"subagent","childID":"ses_child","state":"completed"}}]});
+    c.active_snapshot(json!({"ses_child":{"type":"running"}}).as_object().unwrap());
+    c.history("ses_root", &page);
+    assert_eq!(c.rows[0].state, ChildState::Running);
+    c.event("ses_child", "session.execution.succeeded", &Value::Null, 30);
+    c.event("ses_child", "session.execution.started", &Value::Null, 40);
+    c.history("ses_root", &page);
+    assert_eq!(c.rows[0].state, ChildState::Running);
+    assert_eq!(c.rows[0].started, 40);
+    c.event("ses_child", "session.execution.failed", &Value::Null, 50);
+    c.history("ses_root", &page);
+    assert_eq!(c.rows[0].state, ChildState::Failed);
+}
+
+#[test]
+fn child_queue_newer_busy_timestamp_invalidates_a_prior_completion() {
+    let mut c = children::Children::default();
+    c.history(
+        "ses_root",
+        &json!({"data":[{"type":"synthetic","time":{"created":20},
+        "metadata":{"source":"subagent","childID":"ses_child","state":"completed"}}]}),
+    );
+    c.read_page(
+        "ses_root",
+        true,
+        &json!({"data":[{"id":"ses_child","parentID":"ses_root",
+        "time":{"busy":30,"idle":19},"outcome":"succeeded"}]}),
+        &["ses_child".into()],
+    );
+    assert_eq!(c.rows[0].state, crate::opencode_chat::panels::ChildState::Unknown);
+    assert_eq!(c.rows[0].ended, None);
+}
+
+#[test]
+fn child_queue_cold_attach_checks_links_beyond_nine_pages() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (mut page, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    let (messages, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+    let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+    h.reply(active, Ok(json!({"data":{"ses_577":{"type":"running"}}})));
+    h.reply_all_sync_empty("ses_root");
+    for n in 0..9 {
+        let rows = (1..=64).map(|i| json!({"id":format!("ses_{}",n*64+i),"parentID":"ses_root"})).collect::<Vec<_>>();
+        h.reply(page, Ok(json!({"data":rows,"cursor":{"next":format!("page_{}",n+1)}})));
+        if n < 8 {
+            page = h.take_call(|r| matches!(r, Request::ChildrenPage { .. })).unwrap().0;
+        }
+    }
+    assert!(!h.pending.iter().any(|(_, r)| matches!(r, Request::ChildrenPage { .. })));
+    let calls = (577..=590)
+        .map(|i| {
+            json!({"type":"tool","id":format!("call_{i}"),"name":"subagent",
+        "state":{"status":"completed","metadata":{"sessionID":format!("ses_{i}"),"status":"running"}}})
+        })
+        .collect::<Vec<_>>();
+    h.reply(messages, Ok(json!({"data":[{"type":"assistant","id":"msg_launch","content":calls}]})));
+    let mut checked = false;
+    while let Some((ticket, req)) = h.take_call(|r| {
+        matches!(
+            r,
+            Request::Children { .. } | Request::Permissions { .. } | Request::Forms { .. } | Request::Session { .. }
+        )
+    }) {
+        assert!(h.pending_child_reads() < 12);
+        let body = match req {
+            Request::Session { session } if session == "ses_577" => {
+                json!({"data":{"id":session,"parentID":"ses_branch","agent":"general","title":"Late task"}})
+            }
+            Request::Session { session } if session == "ses_branch" => {
+                assert!(!h.chat.asks.is_owned_session(Some("ses_root"), "ses_577"));
+                checked = true;
+                json!({"data":{"id":session,"parentID":"ses_root"}})
+            }
+            Request::Session { session } if session == "ses_578" => {
+                json!({"data":{"id":session,"parentID":"ses_foreign"}})
+            }
+            Request::Session { session } => json!({"data":{"id":session}}),
+            _ => json!({"data":[]}),
+        };
+        h.reply(ticket, Ok(body));
+    }
+    assert!(checked);
+    assert!(h.status.panels.children.iter().any(|r| r.id == "ses_577" && r.state.active() && r.title == "Late task"));
+    assert!(!h.chat.asks.is_owned_session(Some("ses_root"), "ses_578"));
+    assert!(h.chat.children.wanted.is_empty());
+    assert_eq!(h.status.panels.children.len(), 514);
+}
+
+#[test]
+fn child_queue_no_end_timestamp_does_not_pin_old_generations() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    for generation in 1..=10 {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (tree, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+        h.reply_all_sync_empty("ses_root");
+        let rows = (0..64)
+            .map(|i| json!({"id":format!("ses_{generation}_{i}"),"parentID":"ses_root","cost":0.25}))
+            .collect::<Vec<_>>();
+        h.reply(tree, Ok(json!({"data":rows})));
+        while h.pending_child_reads() > 0 {
+            h.reply_all_sync_empty("ses_root");
+        }
+        assert_eq!(h.status.panels.children.len(), (generation as usize * 64).min(512));
+        assert_eq!(h.status.panels.context.descendant_cost_nanos, generation * 64 * 250_000_000);
+    }
+}
+
+#[test]
+fn child_queue_limits_recent_ancestry_and_cost_records() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    let empty = json!({"data":[]});
+    for i in 0..4609 {
+        let id = format!("ses_{i}");
+        h.chat.children.confirm(&id, "ses_root", &Value::Null, Some(i));
+        h.chat.children.read_page(&id, true, &empty, &[]);
+        h.chat.panels.register_child(&id, Some(10));
+    }
+    h.feed(Input::Tick);
+    assert_eq!(h.status.panels.children.len(), 512);
+    assert_eq!(h.chat.children.archived.len(), 4096);
+    assert!(!h.chat.children.archived.contains_key("ses_0"));
+    assert!(h.chat.children.archived.contains_key("ses_1"));
+    assert_eq!(h.status.panels.context.descendant_cost_nanos, 46090);
+    h.chat.panels.register_child("ses_1", Some(12));
+    assert_eq!(h.chat.panels.snapshot().context.descendant_cost_nanos, 46092);
+    // The oldest contribution remains in the aggregate, without a per-id record.
+    h.chat.panels.register_child("ses_0", Some(12));
+    assert_eq!(h.chat.panels.snapshot().context.descendant_cost_nanos, 46104);
+}
+
+#[test]
+fn child_queue_resumes_an_interrupted_child_missing_from_the_new_listing() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type":"session.created","data":{"sessionID":"ses_old","parentID":"ses_root"}}),
+    });
+    assert_eq!(h.pending_child_reads(), 3);
+    h.pending.clear();
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    assert_eq!(h.pending_child_reads(), 3);
+    let (ticket, _) = h.take_call(|r| matches!(r,Request::Permissions{session} if session=="ses_old")).unwrap();
+    h.reply(
+        ticket,
+        Ok(json!({"data":[{"id":"per_old","sessionID":"ses_old","action":"shell","resources":["pwd"],"save":[]}]})),
+    );
+    assert_eq!(h.ask_key("per_old").session, "ses_old");
+}
+
+fn linked_tasks(count: usize) -> Value {
+    let messages = (0..count.div_ceil(128))
+        .map(|n| {
+            let calls = (n * 128..count.min((n + 1) * 128))
+                .map(|i| {
+                    json!({
+                        "type":"tool","id":format!("call_{i}"),"name":"subagent","state":{"status":"completed",
+                        "metadata":{"sessionID":format!("ses_leaf_{i}"),"status":"running"}}
+                    })
+                })
+                .collect::<Vec<_>>();
+            json!({"type":"assistant","id":format!("msg_{n}"),"content":calls})
+        })
+        .collect::<Vec<_>>();
+    json!({"data":messages})
+}
+
+#[test]
+fn child_queue_shares_fifteen_ancestors_across_512_links() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (history, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+    h.reply_all_sync_empty("ses_root");
+    h.reply(history, Ok(linked_tasks(512)));
+    let mut fetched = HashSet::new();
+    let padding = "x".repeat(12 * 1024);
+    while let Some((ticket, req)) = h.take_call(|r| {
+        matches!(
+            r,
+            Request::Session { .. } | Request::Children { .. } | Request::Permissions { .. } | Request::Forms { .. }
+        )
+    }) {
+        assert!(h.pending_child_reads() < 12);
+        let (walks, staged, edges) = h.chat.child_reads.ancestry.counts();
+        assert!(walks <= 12 && staged <= 12 * 16 && edges <= 527);
+        let body = if let Request::Session { session } = req {
+            assert!(fetched.insert(session.clone()), "duplicate ancestry request for {session}");
+            let parent = match session.strip_prefix("ses_branch_").map(|n| n.parse::<usize>().unwrap()) {
+                Some(15) => "ses_root".to_owned(),
+                Some(i) => format!("ses_branch_{}", i + 1),
+                None => "ses_branch_1".to_owned(),
+            };
+            json!({"data":{"id":session,"parentID":parent,"agent":"general","title":session,
+                "cost":0.25,"outcome":"succeeded","time":{"busy":1,"idle":2},"extra":padding}})
+        } else {
+            json!({"data":[]})
+        };
+        h.reply(ticket, Ok(body));
+    }
+    assert_eq!(fetched.len(), 527);
+    assert_eq!(h.chat.child_reads.ancestry.counts(), (0, 0, 527));
+    let rows = &h.status.panels.children;
+    assert_eq!(rows.len(), 527);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.id.starts_with("ses_leaf_")
+                && r.title == r.id
+                && r.state == crate::opencode_chat::panels::ChildState::Finished)
+            .count(),
+        512
+    );
+    assert_eq!(h.status.panels.context.descendant_cost_nanos, 527 * 250_000_000);
+}
+
+#[test]
+fn child_queue_caches_unreachable_and_foreign_ancestry_until_next_sync() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    for generation in 1..=2 {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (history, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+        assert_eq!(h.pending_child_reads(), 0, "do not walk the previous transcript during sync");
+        h.reply_all_sync_empty("ses_root");
+        h.reply(history, Ok(linked_tasks(48)));
+        let mut seen = HashSet::new();
+        while let Some((ticket, Request::Session { session })) = h.take_call(|r| matches!(r, Request::Session { .. })) {
+            assert!(seen.insert(session.clone()));
+            let reply = match session.as_str() {
+                "ses_lost" => Err(RequestError::Lost),
+                "ses_foreign" => Ok(json!({"data":{"id":session}})),
+                _ => {
+                    let index = session.trim_start_matches("ses_leaf_").parse::<usize>().unwrap();
+                    let parent = if index % 2 == 0 { "ses_lost" } else { "ses_foreign" };
+                    Ok(json!({"data":{"id":session,"parentID":parent,"cost":1}}))
+                }
+            };
+            h.reply(ticket, reply);
+        }
+        assert_eq!(seen.len(), 50);
+        assert!(h.chat.read_retries.is_empty());
+        assert_eq!(h.chat.child_reads.ancestry.counts(), (0, 0, 50));
+        assert_eq!(h.pending_child_reads(), 0);
+        assert!(h.status.panels.children.is_empty());
+        assert_eq!(h.status.panels.context.descendant_cost_nanos, 0);
+    }
 }

@@ -2452,7 +2452,7 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     let mut st = ready_status();
     st.panels = PanelSnapshot {
         shells: vec![],
-        children: vec![],
+        children: Default::default(),
         viewing: None,
         child_error: false,
         context: ContextUsage {
@@ -2941,7 +2941,7 @@ mod history {
                     }
                     server.on_next(
                         "GET",
-                        format!("/api/session?parentID={parent}"),
+                        format!("/api/session?parentID={parent}&limit=64"),
                         ResponseAction::Json { status: 200, body: json!({"data":rows}) },
                     );
                 }
@@ -3138,7 +3138,11 @@ fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
         let port = FakePort::new();
         let mut pane = navigation_pane(&port, now);
         let mut st = ready_status();
-        st.panels.children.push(Child { id: "ses_child".into(), name: "general".into(), ..Default::default() });
+        Arc::make_mut(&mut st.panels.children).push(Child {
+            id: "ses_child".into(),
+            name: "general".into(),
+            ..Default::default()
+        });
         port.push_status(st.clone());
         pane.drain();
         draw(&mut pane);
@@ -3185,7 +3189,7 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     use crate::view::chat::Side;
     let port = FakePort::new();
     let mut st = ready_status();
-    st.panels.children.push(Child {
+    Arc::make_mut(&mut st.panels.children).push(Child {
         id: "ses_child".into(),
         name: "general".into(),
         started: 1,
@@ -3239,7 +3243,7 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     assert_eq!(port.take_commands(), vec![Command::ViewChild(None)]);
 
     st.panels.viewing = None;
-    st.panels.children[0].state = ChildState::Unknown;
+    Arc::make_mut(&mut st.panels.children)[0].state = ChildState::Unknown;
     port.push(Update::Items { message_ids: ids, reset: true, upsert: root, remove: vec![] });
     port.push_status(st);
     pane.drain();

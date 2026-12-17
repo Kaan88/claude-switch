@@ -389,7 +389,7 @@ pub struct Model {
     markdown_ticket: u64,
     markdown: Option<io::Result<Document>>,
     /// True when items are pushed in memory instead of read from a Claude transcript file.
-    pub(super) compact: Option<Vec<crate::opencode_chat::panels::Child>>,
+    pub(super) compact: Option<std::sync::Arc<Vec<crate::opencode_chat::panels::Child>>>,
     in_memory: bool,
     /// Set by `earlier()` on an in-memory model for its host (e.g. `OpenCodePane`) to take.
     earlier_requested: AtomicBool,

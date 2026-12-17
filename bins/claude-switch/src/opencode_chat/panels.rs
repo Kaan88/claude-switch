@@ -5,7 +5,7 @@
 //! 4. Latest-turn changed files (`GET /api/session/{id}/diff`, invalidated on step/execution/revert).
 //! 5. Magic Context sidebar & status detail popup (via standalone [`super::magic_context`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ const MAX_MCP_SERVERS: usize = 128;
 const MAX_TODOS: usize = 256;
 const MAX_DIFF_FILES: usize = 256;
 const MAX_PATCH_BYTES: usize = 512 * 1024;
-const MAX_DESCENDANTS: usize = 64;
+pub(super) const MAX_CHILDREN_PER_PAGE: usize = 64;
 const MAX_CHILD_PAGES: usize = 8;
 
 /// Coalescing debounce for bursty `mcp.status.changed` events at server startup.
@@ -210,7 +210,7 @@ pub enum MagicContextDetailState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSnapshot {
     pub shells: Vec<Shell>,
-    pub children: Vec<Child>,
+    pub children: std::sync::Arc<Vec<Child>>,
     pub viewing: Option<String>,
     pub child_error: bool,
     pub context: ContextUsage,
@@ -435,9 +435,11 @@ pub fn parse_children_costs(body: &Value, expected_parent: &str) -> (Vec<(String
         return (Vec::new(), None);
     };
     let mut rows = Vec::new();
-    for item in arr.iter().take(MAX_DESCENDANTS) {
+    for item in arr.iter().take(MAX_CHILDREN_PER_PAGE) {
         let Some(obj) = item.as_object() else { continue };
-        let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+        let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 512) else {
+            continue;
+        };
         if obj.get("parentID").and_then(Value::as_str) != Some(expected_parent) {
             continue;
         }
@@ -471,8 +473,9 @@ pub(crate) struct PanelTracker {
     model_limits: HashMap<(String, String), u64>,
     root_cost_nanos: u64,
     descendant_costs: HashMap<String, u64>,
-    known_descendants: HashSet<String>,
-    children_pages_loaded: usize,
+    descendant_total: u128,
+    expired_count: usize,
+    children_pages_loaded: HashMap<String, usize>,
     revert_message_id: Option<String>,
 
     context: ContextUsage,
@@ -521,7 +524,7 @@ impl PanelTracker {
         self.magic_refresh_at = None;
         self.magic_sidebar_in_flight = false;
         self.magic_detail_in_flight = false;
-        self.children_pages_loaded = 0;
+        self.children_pages_loaded.clear();
         PanelActions { fetch_mcp: true, ..PanelActions::default() }
     }
 
@@ -574,31 +577,41 @@ impl PanelTracker {
         let (rows, next_cursor) = parse_children_costs(body, parent);
         let mut actions = PanelActions::default();
         for (cid, cost) in rows {
-            if self.known_descendants.contains(&cid) || self.known_descendants.len() < MAX_DESCENDANTS {
-                self.known_descendants.insert(cid.clone());
-                if let Some(c) = cost {
-                    self.descendant_costs.insert(cid.clone(), c);
-                }
-            }
+            self.register_child(&cid, cost);
         }
         if let Some(cursor) = next_cursor
-            && self.children_pages_loaded < MAX_CHILD_PAGES
-            && self.known_descendants.len() < MAX_DESCENDANTS
+            && self.children_pages_loaded.get(parent).copied().unwrap_or(0) < MAX_CHILD_PAGES
         {
-            self.children_pages_loaded += 1;
+            *self.children_pages_loaded.entry(parent.into()).or_default() += 1;
             actions.fetch_children.push((parent.to_owned(), Some(cursor)));
         }
         self.sync_costs();
         actions
     }
 
+    pub fn forget_child(&mut self, id: &str) {
+        // Costs belong to the whole tree, including rows no longer in memory.
+        self.children_pages_loaded.remove(id);
+    }
+
+    // The contribution stays in descendant_total. Once the recent eviction
+    // window expires we can no longer deduplicate this session on rediscovery.
+    pub fn expire_child(&mut self, id: &str) {
+        if self.descendant_costs.remove(id).is_some() {
+            self.expired_count = self.expired_count.saturating_add(1);
+        }
+    }
+
     pub fn register_child(&mut self, child_id: &str, cost: Option<u64>) {
-        if child_id.is_empty() || self.known_descendants.len() >= MAX_DESCENDANTS {
+        if child_id.is_empty() {
             return;
         }
-        self.known_descendants.insert(child_id.to_owned());
-        if let Some(c) = cost {
-            self.descendant_costs.insert(child_id.to_owned(), c);
+        // Session costs are cumulative. Replace the last contribution on
+        // rediscovery, preserving it when a page omits the cost field.
+        let previous = self.descendant_costs.entry(child_id.to_owned()).or_default();
+        if let Some(cost) = cost {
+            self.descendant_total = self.descendant_total - u128::from(*previous) + u128::from(cost);
+            *previous = cost;
         }
         self.sync_costs();
     }
@@ -697,9 +710,8 @@ impl PanelTracker {
                     if root_session == Some(sid) {
                         self.root_cost_nanos = cost;
                         self.sync_costs();
-                    } else if self.known_descendants.contains(sid) {
-                        self.descendant_costs.insert(sid.to_owned(), cost);
-                        self.sync_costs();
+                    } else if self.descendant_costs.contains_key(sid) {
+                        self.register_child(sid, Some(cost));
                     }
                 }
             }
@@ -878,7 +890,7 @@ impl PanelTracker {
     pub fn snapshot(&self) -> PanelSnapshot {
         PanelSnapshot {
             shells: vec![],
-            children: Vec::new(),
+            children: Default::default(),
             viewing: None,
             child_error: false,
             context: self.context.clone(),
@@ -891,10 +903,10 @@ impl PanelTracker {
     }
 
     fn sync_costs(&mut self) {
-        let desc_sum: u64 = self.descendant_costs.values().copied().fold(0u64, u64::saturating_add);
+        let desc_sum: u64 = u64::try_from(self.descendant_total).unwrap_or(u64::MAX);
         self.context.root_cost_nanos = self.root_cost_nanos;
         self.context.descendant_cost_nanos = desc_sum;
-        self.context.descendant_count = self.known_descendants.len();
+        self.context.descendant_count = self.expired_count.saturating_add(self.descendant_costs.len());
         self.context.total_cost_nanos = self.root_cost_nanos.saturating_add(desc_sum);
     }
 

@@ -153,12 +153,12 @@ pub(super) struct SidePanel {
     magic_popup: MagicContextPopup,
 }
 
-fn status(s: ChildState) -> agent_status::Status {
+fn status(s: ChildState, finished: &'static str) -> agent_status::Status {
     use agent_status::State;
     let (state, word) = match s {
         ChildState::Running => (State::Running, "Running"),
         ChildState::Waiting => (State::Waiting, "Waiting"),
-        ChildState::Finished => (State::Finished, "Finished"),
+        ChildState::Finished => (State::Finished, finished),
         ChildState::Failed => (State::Stopped, "Failed"),
         ChildState::Stopped => (State::Stopped, "Stopped"),
         ChildState::Unknown => (State::Unknown, "Unknown"),
@@ -775,16 +775,21 @@ impl SidePanel {
                             None => m.id.clone(),
                         })
                         .unwrap_or_default();
-                    let identity = format!("Subagent · {}", c.id);
-                    let detail = [first_line(&model), first_line(&c.title), &identity]
+                    // Give the task the full card width, clear of the running timer.
+                    let label = if c.title.is_empty() {
+                        c.name.clone()
+                    } else {
+                        format!("{} · {}", c.name, first_line(&c.title))
+                    };
+                    let detail = [first_line(&label), first_line(&model), &c.id]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join("\n");
                     let card = Card::from_session(
-                        c.name.clone(),
+                        "Subagent".into(),
                         detail,
-                        status(c.state),
+                        status(c.state, "Completed"),
                         (c.started > 0).then_some(c.started),
                         c.ended,
                     );
@@ -795,7 +800,7 @@ impl SidePanel {
                     let card = Card::from_session(
                         if shell.script { "Script" } else { "Shell" }.into(),
                         shell.title.clone(),
-                        status(shell.state),
+                        status(shell.state, "Finished"),
                         shell.started,
                         shell.ended,
                     );

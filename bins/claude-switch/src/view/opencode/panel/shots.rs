@@ -234,7 +234,7 @@ fn sample_diff_files() -> Vec<FileDiffItem> {
 fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
     PanelSnapshot {
         shells: vec![],
-        children: vec![],
+        children: Default::default(),
         viewing: None,
         child_error: false,
         context: ContextUsage {
@@ -422,15 +422,17 @@ fn busy_panel() -> OpenCodePane {
     pane.set_panel_open(true);
     pane.panel.side = Some(Side::Agents);
 
-    pane.status.panels.children = (0..20)
-        .map(|i| Child {
-            id: format!("child_{i}"),
-            name: "explore".into(),
-            title: format!("Review workspace package {}", i + 1),
-            state: ChildState::Running,
-            ..Default::default()
-        })
-        .collect();
+    pane.status.panels.children = Arc::new(
+        (0..20)
+            .map(|i| Child {
+                id: format!("child_{i}"),
+                name: "explore".into(),
+                title: format!("Review workspace package {}", i + 1),
+                state: ChildState::Running,
+                ..Default::default()
+            })
+            .collect(),
+    );
     pane
 }
 
@@ -475,7 +477,7 @@ fn agent_scroll_range_ends_at_the_last_card_edge() {
     assert_eq!(hit_y(&pane, PanelHit::Child(19)), viewport.y);
     assert_eq!(pane.panel.child_rect().unwrap().h, super::CHILD_H);
 
-    pane.status.panels.children.truncate(1);
+    Arc::make_mut(&mut pane.status.panels.children).truncate(1);
     render_at(&mut pane, true, H, 1.);
     assert_eq!(pane.panel.cards.viewport.h, super::CHILD_H);
     assert_eq!(pane.panel.cards.max, 0.);
@@ -772,7 +774,8 @@ fn opencode_compact_shots() {
                     ended: (i == 1).then_some(now - 7000),
                     ..Default::default()
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
         pane.model.compact = Some(pane.status.panels.children.clone());
         pane.model.set_items(items);
         use crate::opencode_chat::panels::Shell;

@@ -2,7 +2,9 @@
 //! of its own.
 
 pub(crate) mod actions;
+mod ancestry;
 mod asks;
+mod child_reads;
 mod children;
 pub(crate) mod listing;
 pub(crate) mod reducer;
@@ -75,6 +77,7 @@ enum PendingCall {
     EarlierMessages { generation: u64 },
     FetchMessage { generation: u64, id: String, for_outbox_check: bool },
     ChildHistory { generation: u64, id: String, earlier: bool, seq: u64 },
+    RecheckChild { generation: u64, session: String },
     Children { generation: u64, parent: String, cursor: Option<String> },
     RefreshPermissions { generation: u64, session: String, snapshot_seq: u64 },
     RefreshForms { generation: u64, session: String, snapshot_seq: u64 },
@@ -111,6 +114,9 @@ impl PendingCall {
             }
             Self::SyncForms { generation, .. } if *generation == current => {
                 Some(Request::Forms { session: root?.to_owned() })
+            }
+            Self::RecheckChild { generation, session } if *generation == current => {
+                Some(Request::Session { session: session.clone() })
             }
             Self::Children { generation, parent, cursor } if *generation == current => {
                 Some(children_request(parent, cursor.clone()))
@@ -237,6 +243,7 @@ pub struct Chat {
     notice: Option<String>,
 
     children: children::Children,
+    child_reads: child_reads::ChildReads,
     read_retries: Vec<(Instant, u32, Request, PendingCall)>,
     read_attempts: HashMap<u64, u32>,
     conversation: Conversation,
@@ -315,6 +322,7 @@ impl Chat {
             loaded,
             notice: None,
             children: Default::default(),
+            child_reads: Default::default(),
             read_retries: vec![],
             read_attempts: HashMap::new(),
             conversation: Conversation::default(),
@@ -462,6 +470,7 @@ impl Chat {
         self.models_retry_at = None;
         self.probing_planned_session = false;
         self.planned_probe_retry_at = None;
+        self.reset_child_reads();
         self.read_retries.clear();
         self.read_attempts.clear();
         self.children.reconnecting(&self.asks);
@@ -523,6 +532,8 @@ impl Chat {
 
     // Discard replies from the previous attempt even when Retry uses the same connection.
     fn abandon_snapshot(&mut self) {
+        self.reset_child_reads();
+        self.children.reconnecting(&self.asks);
         self.read_retries.clear();
         self.read_attempts.clear();
         self.sync = None;
@@ -629,6 +640,35 @@ impl Chat {
         self.outbox.mark_inbox_check_in_flight(ticket);
     }
 
+    // The stream is server-wide. During sync keep arrival order: creation
+    // and parent lookup can still make a buffered event relevant.
+    fn unrelated_event(&self, event: &Value) -> bool {
+        if self.sync.is_some() {
+            return false;
+        }
+        let ty = event["type"].as_str().unwrap_or_default();
+        let data = &event["data"];
+        let sid = match ty {
+            "form.created" => &data["form"]["sessionID"],
+            ty if ty.starts_with("session.") || ty.starts_with("permission.") || ty.starts_with("form.") => {
+                &data["sessionID"]
+            }
+            _ => return false,
+        };
+        let owned = |id| self.asks.is_owned_session(self.session.as_deref(), id);
+        let Some(sid) = sid.as_str() else { return false };
+        if owned(sid) || self.children.archived.contains_key(sid) {
+            return false;
+        }
+        match ty {
+            "session.created" => {
+                !data["parentID"].as_str().is_some_and(|id| owned(id) || self.children.archived.contains_key(id))
+            }
+            ty if ty.starts_with("session.execution.") => !self.children.tracks(sid),
+            _ => true,
+        }
+    }
+
     fn handle_event(&mut self, now: Instant, generation: u64, event: Value, effects: &mut Vec<Effect>) {
         if self.session_missing || !self.connected || generation != self.generation {
             return;
@@ -678,6 +718,13 @@ impl Chat {
         let data = obj.get("data").unwrap_or(&Value::Null);
 
         let sid = data["sessionID"].as_str().unwrap_or_default();
+        if ev_type == "form.created" {
+            self.children.request_path(data["form"]["sessionID"].as_str().unwrap_or_default());
+        } else if ev_type == "session.created" {
+            self.children.request_path(data["parentID"].as_str().unwrap_or_default());
+        } else {
+            self.children.request_path(sid);
+        }
         if ev_type.starts_with("session.execution.") || self.asks.is_owned_session(self.session.as_deref(), sid) {
             self.children.event(sid, ev_type, data, created_ms.unwrap_or_default());
         }
@@ -718,7 +765,7 @@ impl Chat {
                     if self.asks.register_child(self.session.as_deref(), sid, parent, label) && self.connected {
                         self.children.confirm(sid, parent, data, created_ms);
                         self.panels.register_child(sid, data.get("cost").and_then(parse_cost_nanos));
-                        self.refresh_child_asks(sid, effects);
+                        self.refresh_child(sid.to_owned(), effects);
                     }
                 } else if self.session.as_deref() == Some(sid) {
                     if let Some(proj) = data.get("projectID").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -1151,6 +1198,7 @@ impl Chat {
         effects: &mut Vec<Effect>,
     ) {
         let Some(call) = self.pending_calls.remove(&ticket) else { return };
+        self.child_reads.review_history |= call.child_read().is_some();
         let attempt = self.read_attempts.remove(&ticket).unwrap_or_default();
         // A failed root ask list stays unconfirmed without holding up history.
         // Only retry these initial lists if the request never left the queue.
@@ -1161,6 +1209,10 @@ impl Chat {
             && self.connected
             && !self.session_missing
             && (matches!(error, RequestError::NotSent) || (attempt + 1 < HISTORY_ATTEMPTS && !initial_asks))
+            // Only retry an ancestry GET if it never left the local queue.
+            && (!matches!(call, PendingCall::RecheckChild { .. }) ||
+                (matches!(error, RequestError::NotSent) && attempt + 1 < HISTORY_ATTEMPTS))
+            && self.can_read_child(&call)
             && let Some(request) = call.retry_read(self.generation, self.session.as_deref())
         {
             let delay = Duration::from_millis(500) * (1 << attempt.min(3));
@@ -1499,15 +1551,26 @@ impl Chat {
                     }
                 }
             }
+            PendingCall::RecheckChild { generation, session } => {
+                if generation == self.generation {
+                    self.finish_ancestry_lookup(session, result.as_ref().ok(), effects);
+                }
+            }
             PendingCall::Children { generation, parent, cursor } => {
                 if generation != self.generation {
                     return;
                 }
-                if let Ok(body) = result {
+                if let Ok(body) = result
+                    && self.asks.is_owned_session(self.session.as_deref(), &parent)
+                {
                     let child_ids = self.asks.apply_children_snapshot(self.session.as_deref(), &parent, &body);
                     let panel_actions = self.panels.apply_children_page(&parent, &body);
+                    let mut refresh = self.children.read_page(&parent, cursor.is_none(), &body, &child_ids);
+                    if self.is_main_session(Some(&parent)) && panel_actions.fetch_children.is_empty() {
+                        refresh.extend(self.children.unfinished(&self.asks));
+                    }
                     self.dispatch_panel_actions(panel_actions, effects);
-                    for id in self.children.read_page(&parent, cursor.is_none(), &body, &child_ids) {
+                    for id in refresh {
                         self.refresh_child(id, effects);
                     }
                 }
@@ -1949,10 +2012,10 @@ impl Chat {
                 if matches!(decision, Some(Decision::Always | Decision::Reject)) && self.connected {
                     let generation = self.generation;
                     let snapshot_seq = self.asks.next_refresh_seq();
-                    self.call(
+                    self.enqueue_read(
                         effects,
-                        Request::Permissions { session: session.to_owned() },
                         PendingCall::RefreshPermissions { generation, session: session.to_owned(), snapshot_seq },
+                        0,
                     );
                 }
             }
@@ -1975,21 +2038,21 @@ impl Chat {
                     let snapshot_seq = self.asks.next_refresh_seq();
                     match kind {
                         AskKind::Permission => {
-                            self.call(
+                            self.enqueue_read(
                                 effects,
-                                Request::Permissions { session: session.to_owned() },
                                 PendingCall::RefreshPermissions {
                                     generation,
                                     session: session.to_owned(),
                                     snapshot_seq,
                                 },
+                                0,
                             );
                         }
                         AskKind::Form => {
-                            self.call(
+                            self.enqueue_read(
                                 effects,
-                                Request::Forms { session: session.to_owned() },
                                 PendingCall::RefreshForms { generation, session: session.to_owned(), snapshot_seq },
+                                0,
                             );
                         }
                     }
@@ -2140,25 +2203,25 @@ impl Chat {
     }
 
     fn read_children(&mut self, parent: String, cursor: Option<String>, effects: &mut Vec<Effect>) {
-        let request = children_request(&parent, cursor.clone());
-        self.call(effects, request, PendingCall::Children { generation: self.generation, parent, cursor });
+        self.enqueue_read(effects, PendingCall::Children { generation: self.generation, parent, cursor }, 0);
     }
     fn refresh_child_asks(&mut self, sid: &str, effects: &mut Vec<Effect>) {
         let generation = self.generation;
         let perm_seq = self.asks.next_refresh_seq();
         let form_seq = self.asks.next_refresh_seq();
-        self.call(
+        self.enqueue_read(
             effects,
-            Request::Permissions { session: sid.to_owned() },
             PendingCall::RefreshPermissions { generation, session: sid.to_owned(), snapshot_seq: perm_seq },
+            0,
         );
-        self.call(
+        self.enqueue_read(
             effects,
-            Request::Forms { session: sid.to_owned() },
             PendingCall::RefreshForms { generation, session: sid.to_owned(), snapshot_seq: form_seq },
+            0,
         );
     }
     fn refresh_child(&mut self, id: String, effects: &mut Vec<Effect>) {
+        self.children.rediscover(&id);
         self.refresh_child_asks(&id, effects);
         self.read_children(id, None, effects);
     }
@@ -2420,6 +2483,7 @@ impl Chat {
                 } else {
                     self.children.open = None;
                 }
+                self.conversation.links_changed = true;
                 self.visible().request_full_resync();
             }
             Command::Earlier if self.children.open.is_some() => self.fetch_child(true, effects),
@@ -2690,8 +2754,7 @@ impl Chat {
 
         for (at, attempt, request, call) in std::mem::take(&mut self.read_retries) {
             if now >= at {
-                let ticket = self.call(effects, request, call);
-                self.read_attempts.insert(ticket, attempt);
+                self.enqueue_read(effects, call, attempt);
             } else {
                 self.read_retries.push((at, attempt, request, call));
             }
@@ -2750,18 +2813,14 @@ impl Chat {
             let snapshot_seq = self.asks.next_refresh_seq();
             match kind {
                 AskKind::Permission => {
-                    self.call(
+                    self.enqueue_read(
                         effects,
-                        Request::Permissions { session: session.clone() },
                         PendingCall::RefreshPermissions { generation, session, snapshot_seq },
+                        0,
                     );
                 }
                 AskKind::Form => {
-                    self.call(
-                        effects,
-                        Request::Forms { session: session.clone() },
-                        PendingCall::RefreshForms { generation, session, snapshot_seq },
-                    );
+                    self.enqueue_read(effects, PendingCall::RefreshForms { generation, session, snapshot_seq }, 0);
                 }
             }
         }
@@ -3084,7 +3143,7 @@ impl Chat {
         }
     }
 
-    fn current_status(&self) -> Status {
+    fn current_status(&mut self) -> Status {
         let revert = self.actions.revert.as_ref().map(|r| {
             let mut copy = r.clone();
             copy.hidden_messages = self.conversation.count_reverted_user_messages(&r.message_id);
@@ -3157,7 +3216,7 @@ impl Chat {
                 panel.viewing = self.children.open.as_ref().map(|r| r.id.clone());
                 panel.child_error = self.children.open.as_ref().is_some_and(|r| r.error);
                 if !self.wrong_location {
-                    panel.children = self.children.rows.clone();
+                    panel.children = self.children.snapshot(&self.asks);
                     panel.shells = self.conversation.shells();
                     // Interrupted history can retain the last running part indefinitely.
                     if self.run == RunState::Broken {
@@ -3165,12 +3224,6 @@ impl Chat {
                             if shell.state.active() {
                                 shell.state = super::panels::ChildState::Stopped;
                             }
-                        }
-                    }
-                    let asks = self.asks.snapshot();
-                    for row in &mut panel.children {
-                        if asks.iter().any(|a| a.key().session == row.id) {
-                            row.state = super::panels::ChildState::Waiting;
                         }
                     }
                 }
@@ -3259,7 +3312,12 @@ impl Machine for Chat {
         match input {
             Input::Connected { generation, version } => self.handle_connected(now, generation, version, &mut effects),
             Input::Link(link) => self.handle_link(link, &mut effects),
-            Input::Event { generation, event } => self.handle_event(now, generation, event, &mut effects),
+            Input::Event { generation, event } => {
+                if self.unrelated_event(&event) {
+                    return effects;
+                }
+                self.handle_event(now, generation, event, &mut effects);
+            }
             Input::Reply { ticket, result } => self.handle_reply(now, ticket, result, &mut effects),
             Input::Command(cmd) => self.handle_command(now, cmd, &mut effects),
             Input::Tick => self.handle_tick(now, &mut effects),
@@ -3281,6 +3339,7 @@ impl Machine for Chat {
             .chain(self.sync.as_ref().and_then(|sync| sync.inbox_snapshot.as_ref().map(|(sequence, _, _)| *sequence)))
             .min();
         self.outbox.prune_inbox_changes(oldest_snapshot);
+        self.drain_child_reads(&mut effects);
         self.flush_updates(&mut effects);
         effects
     }

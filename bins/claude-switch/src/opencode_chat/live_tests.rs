@@ -231,6 +231,16 @@ fn seed_session_with_permissions(reg_path: &Path, folder: &Path, permissions: Va
 }
 
 fn seed_named(reg_path: &Path, folder: &Path, permissions: Value, title: Option<&str>) -> String {
+    seed_session(reg_path, folder, permissions, title, None)
+}
+
+fn seed_session(
+    reg_path: &Path,
+    folder: &Path,
+    permissions: Value,
+    title: Option<&str>,
+    parent: Option<&str>,
+) -> String {
     let reg = read_temp_registration(reg_path);
     let url = reg.url.endpoint("/api/session");
     let auth = reg.password.basic_auth_header().unwrap();
@@ -245,6 +255,9 @@ fn seed_named(reg_path: &Path, folder: &Path, permissions: Value, title: Option<
         "location": { "directory": folder.to_str().unwrap() },
         "permissions": permissions,
     });
+    if let Some(parent) = parent {
+        body["parentID"] = json!(parent);
+    }
     if let Some(title) = title {
         body["title"] = json!(title);
     }
@@ -1651,4 +1664,10 @@ fn live_22_menus_and_picker() {
 #[ignore = "run through tools/opencode-record/live.py"]
 fn live_23_history() {
     ui::history();
+}
+
+#[test]
+#[ignore = "run through tools/opencode-record/live.py"]
+fn live_24_parallel_subagents() {
+    ui::parallel_subagents();
 }

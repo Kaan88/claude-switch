@@ -129,10 +129,20 @@ Paths are relative to `bins/claude-switch/src/`.
   older, empty list reply lands: the worker keeps the request but publishes the stale absence, so the view
   settles the draft as closed and recreates an empty field. The answer stays in Review unfinished work, but
   editing is interrupted. Needs a slow list reply.
-- **Unlikely** — `opencode_chat/session/children.rs`. With more than 128 sessions
-  active on one server, the global active snapshot cache can fill before it
-  reaches this root's children. A running child can appear Unknown, including
-  when ancestry is confirmed after the snapshot.
+- **Unlikely** — `opencode_chat/session/ancestry.rs`. Open a task outside the
+  listed child pages and lose its session lookup. If the transcript link
+  stays unchanged, the row can show Unknown until another listing confirms
+  it or the next sync retries it. Failed lookups are shared for one sync.
+- **Unlikely** — `opencode_chat/session/ancestry.rs:94–96`. One sync allows at
+  most 8,192 ancestry lookups; past that, further unverified task links wait
+  for another listing or the next sync and show Unknown meanwhile.
+- **Unlikely** — `opencode_chat/session/child_reads.rs`. Open a tree with more
+  than 512 settled children while every root history request fails. Trimming
+  waits for sync to finish so buffered events and unseen task links stay safe.
+  The tab can keep extra history until a successful sync.
+- **Unlikely** — `opencode_chat/session/child_reads.rs`. Disconnect repeatedly
+  before the next root page arrives. Each sync starts with the first page,
+  so later branches may never be discovered on a persistently unstable link.
 - **Unlikely** — `opencode_chat/session/children.rs`. If a previously empty child
   gains a grandchild while disconnected without a change in `time.updated`,
   reconnect can reuse the old empty lookup and miss the new descendant.
@@ -140,7 +150,8 @@ Paths are relative to `bins/claude-switch/src/`.
 - **High, unlikely** — `opencode_chat/session.rs` and `opencode_chat/session/asks.rs`.
   Keep a child transcript open and reconnect to a replacement database that reuses
   both the root and child IDs but changes their parent relationship. The reader
-  can request history using the previous connection's confirmed ancestry. Reconfirm
+  can request history using the previous connection's confirmed ancestry. The same
+  retained membership can route a new permission or question to the old tab. Reconfirm
   the chain before resuming the reader or routing requests on a replacement server.
 - **Medium** — `view/ui/rows/compact.rs` and `opencode_chat/session/reducer.rs`.
   Open history with a synthetic subagent result on the newest page and its launch
@@ -375,6 +386,21 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **OpenCode child lookups in long chats.** Permission, question and descendant
+  reads now drain in batches, including children beyond the first 64. Active
+  children and unanswered requests stay visible when older history drops out.
+  Switch checks missing task links beyond the ninth page by following their
+  parents. Up to 12 links share each ancestry lookup in a batch. Later
+  batches reuse the same parent records for the rest of the sync.
+  Switch finishes discovery before dropping inactive rows, even without
+  an end time. The total includes older costs and Switch can deduplicate the
+  most recent 4,096 evictions. Rediscovering an older child can count it again.
+  An earlier result no longer ends a reused child's current run.
+
+- **OpenCode subagents shown as Unknown.** Switch now matches confirmed children
+  beyond the first 64 and checks the full active snapshot, even when the child
+  list arrives later. Tested with 13 parallel subagents on OpenCode 2.5.1.
 
 - **OpenCode Back from a child** restores the root message and offset within it
   using the same session and message anchor as Chat ⇄ Terminal. An offscreen test

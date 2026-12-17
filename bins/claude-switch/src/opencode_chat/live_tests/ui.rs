@@ -362,3 +362,58 @@ pub(super) fn history() {
     assert_eq!(ui.app.tabs.list.len(), 2);
     ui.shot("palette-open");
 }
+
+pub(super) fn parallel_subagents() {
+    use crate::opencode_chat::panels::ChildState;
+
+    let mut live = Ui::new();
+    let session = seed_session_with_permissions(
+        &live.reg,
+        &live.folder,
+        json!([
+            {"action":"subagent","resource":"*","effect":"allow"}
+        ]),
+    );
+    // Fill the old membership limit before launching any of this turn's agents.
+    for i in 0..64 {
+        seed_session(&live.reg, &live.folder, json!([]), Some(&format!("Previous session {i}")), Some(&session));
+    }
+    let attach = Attach { folder: live.folder.clone(), session: Some(session), ..Default::default() };
+    live.app.open_opencode_chat_tab(attach.clone(), None).unwrap();
+    live.wait("previous sessions", |_, v| v.status.panels.children.len() == 64 && v.status.loaded);
+    live.send("[SCENARIO:parallel] Start 13 subagents.");
+
+    // Match each timeline item to its own panel row, even if the parent is already idle.
+    let all_in = |v: &Snapshot, state: ChildState| {
+        let agents = &v.status.panels.children;
+        let mut ids = std::collections::HashSet::new();
+        for item in v.items.values() {
+            if let ItemKind::Tool { name, subagent, summary, .. } = &item.kind
+                && name == "Agent"
+            {
+                let Some(id) = subagent else { return false };
+                if !ids.insert(id)
+                    || !agents.iter().any(|c| {
+                        &c.id == id
+                            && c.state == state
+                            && c.name == "general"
+                            && *summary == format!("general: {}", c.title)
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        ids.len() == 13
+    };
+    live.wait("13 live agents", |_, v| all_in(v, ChildState::Running));
+    live.shot("subagents-live");
+    let mut reopened = Ui::new();
+    reopened.app.open_opencode_chat_tab(attach, None).unwrap();
+    reopened.wait("13 agents in history", |_, v| all_in(v, ChildState::Running));
+    reopened.shot("subagents-reopened");
+    for ui in [&mut live, &mut reopened] {
+        ui.wait("13 completed agents", |_, v| all_in(v, ChildState::Finished));
+    }
+    reopened.shot("subagents-completed");
+}

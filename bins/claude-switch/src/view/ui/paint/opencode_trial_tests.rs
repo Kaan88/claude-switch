@@ -1079,7 +1079,7 @@ fn added_lines_have_continuous_backgrounds_in_both_chats() {
 fn review_compact_reopened_turn_footers() {
     let sample = opencode_model();
     let mut model = Model::in_memory();
-    model.compact = Some(vec![]);
+    model.compact = Some(Default::default());
     let mut items = vec![];
     for (i, key) in [ID_PROMPT, ID_ANSWER, ID_SHELL, ID_ANSWER, ID_PROMPT, ID_ANSWER].into_iter().enumerate() {
         items.push((ItemId { offset: i as u64, block: 0 }, sample.items[&key].clone()));
@@ -1103,7 +1103,7 @@ fn review_compact_reopened_turn_footers() {
 #[test]
 fn review_compact_failed_launch_discloses_error() {
     let mut model = opencode_model();
-    model.compact = Some(vec![]);
+    model.compact = Some(Default::default());
     let mut launch = model.items[&ID_SHELL].clone();
     let ItemKind::Tool { name, state, card, .. } = &mut launch.kind else { unreachable!() };
     *name = "Agent".into();
@@ -1122,7 +1122,7 @@ fn review_compact_failed_launch_discloses_error() {
 #[test]
 fn review_compact_restore_inside_older_tool() {
     let mut model = opencode_model();
-    model.compact = Some(vec![]);
+    model.compact = Some(Default::default());
     let mut ui = new_chat_ui(&DARK);
     draw_ui(&mut ui, &mut model, &DARK, 860., 1800., 1.);
     for action in [Action::Group(ID_SHELL), Action::Tool(ID_EDIT)] {
