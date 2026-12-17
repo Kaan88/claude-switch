@@ -1252,8 +1252,71 @@ fn quote_reply_keeps_a_leading_bang_as_text_outside_shell_mode() {
     assert!(!chat.shell_mode, "the quote does not turn shell mode on");
     let whole = format!("!example{}", crate::view::quote::addition("!example", &selection));
     assert_eq!(chat.editor.text, whole, "the draft's `!` stays");
-    assert!(chat.editor.undo());
-    assert_eq!((chat.editor.text.as_str(), chat.shell_mode), ("!example", false), "one undo step");
+
+    // Undo and redo, by key and from the edit menu, through the handlers those use: the draft
+    // comes back as it was, text and mode, and redo still has the quote.
+    let draft = |app: &mut crate::state::AppState| {
+        let chat = pane_chat(app);
+        (chat.editor.text.clone(), chat.shell_mode)
+    };
+    let (undo, redo) = (ctrl_key('z', false), ctrl_key('y', false));
+    for by_menu in [false, true] {
+        if by_menu {
+            app.chat_edit_menu_chosen(super::shortcuts::UNDO);
+        } else {
+            assert!(!app.chat_box_key(&undo));
+        }
+        assert_eq!(draft(&mut app), ("!example".into(), false), "one undo step, by menu: {by_menu}");
+        if by_menu {
+            app.chat_edit_menu_chosen(super::shortcuts::REDO);
+        } else {
+            assert!(!app.chat_box_key(&redo));
+        }
+        assert_eq!(draft(&mut app), (whole.clone(), false), "redo, by menu: {by_menu}");
+    }
+}
+
+#[test]
+fn undo_and_redo_never_turn_a_restored_bang_draft_into_shell_mode() {
+    use mdshared_ui::keys::KeyName;
+    let (mut app, _, _) = quote_app(false);
+    let key =
+        |name| mdshared_ui::host::KeyPress { name: Some(name), mods: Default::default(), text: None, repeat: false };
+    let draft = |app: &mut crate::state::AppState| {
+        let chat = pane_chat(app);
+        (chat.editor.text.clone(), chat.shell_mode)
+    };
+    for by_menu in [false, true] {
+        // In shell mode "!example" is typed (its `!` is text there), then deleted, and Backspace
+        // in the empty box leaves shell mode.
+        let chat = pane_chat(&mut app);
+        chat.shell_mode = true;
+        chat.editor.set("!example".into());
+        assert!(!app.chat_box_key(&ctrl_key('a', false)));
+        assert!(!app.chat_box_key(&key(KeyName::Backspace)));
+        assert_eq!(draft(&mut app), (String::new(), true));
+        assert!(!app.chat_box_key(&key(KeyName::Backspace)));
+        assert_eq!(draft(&mut app), (String::new(), false), "shell mode left");
+
+        // Undo brings "!example" back as text, outside shell mode; redo still works.
+        if by_menu {
+            app.chat_edit_menu_chosen(super::shortcuts::UNDO);
+        } else {
+            assert!(!app.chat_box_key(&ctrl_key('z', false)));
+        }
+        assert_eq!(draft(&mut app), ("!example".into(), false), "by menu: {by_menu}");
+        if by_menu {
+            app.chat_edit_menu_chosen(super::shortcuts::REDO);
+        } else {
+            assert!(!app.chat_box_key(&ctrl_key('z', true)), "Ctrl+Shift+Z");
+        }
+        assert_eq!(draft(&mut app), (String::new(), false), "the redo history was kept, by menu: {by_menu}");
+    }
+}
+
+fn ctrl_key(c: char, shift: bool) -> mdshared_ui::host::KeyPress {
+    let mods = mdshared_ui::keys::Mods { ctrl: true, shift, ..Default::default() };
+    mdshared_ui::host::KeyPress { name: Some(mdshared_ui::keys::KeyName::Char(c)), mods, text: None, repeat: false }
 }
 
 #[test]

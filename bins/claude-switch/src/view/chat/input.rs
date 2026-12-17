@@ -144,6 +144,9 @@ pub(super) enum BoxKey {
     Send,
     /// The field's own key; whether the draft changed. The field alone is drawn.
     Field(bool),
+    /// Undo or redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z); whether the draft changed. The draft comes
+    /// back as it was, so a `!` at its start stays text (`AppState::chat_box_key`).
+    Restored(bool),
     /// Shell mode left, or a held Enter's repeat that does nothing.
     Other,
 }
@@ -788,26 +791,32 @@ impl AppState {
         {
             return true;
         }
+        if self.chat_box_key(k) {
+            self.chat_control(cx, Control::Send);
+        }
+        true
+    }
+
+    /// A key for the message box itself (`Chat::box_key`) and what follows a change of the draft.
+    /// True when it is Enter to send, which the caller does. Undo and redo bring a draft back as
+    /// it was: one that starts with `!` keeps it as text and shell mode stays as it is.
+    pub(super) fn chat_box_key(&mut self, k: &KeyPress) -> bool {
         self.clear_session_text_focus();
-        let Some(tab) = self.tabs.shown_mut() else { return true };
-        let pane = tab.pane.as_mut().expect("Chat pane");
-        let changed = match pane.chat.box_key(&pane.model, k) {
-            BoxKey::Send => {
-                self.chat_control(cx, Control::Send);
-                false
-            }
-            BoxKey::Field(changed) => {
+        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return false };
+        let (changed, shell) = match pane.chat.box_key(&pane.model, k) {
+            BoxKey::Send => return true,
+            BoxKey::Other => (false, true),
+            key @ (BoxKey::Field(changed) | BoxKey::Restored(changed)) => {
                 // Typing, deleting, moving the caret or the selection: the field alone is drawn
                 // when that is all that changed (`typing::KeyFrame::Field`).
                 self.typing.frame = crate::typing::KeyFrame::Field;
-                changed
+                (changed, matches!(key, BoxKey::Field(_)))
             }
-            BoxKey::Other => false,
         };
         if changed {
-            self.chat_editor_changed();
+            self.chat_draft_changed(shell);
         }
-        true
+        false
     }
 
     /// Ctrl+Shift+F (Command+F on a Mac) while the conversation has the keyboard: search in the
@@ -1505,7 +1514,12 @@ impl Chat {
                     BoxKey::Send
                 }
             }
-            name => BoxKey::Field(self.editor_key(model, name, mods, k.text.as_deref())),
+            name => {
+                // The same keys `editor_key` undoes and redoes with.
+                let restore = mods.ctrl && !mods.alt && matches!(name, Some(KeyName::Char('z' | 'Z' | 'y' | 'Y')));
+                let changed = self.editor_key(model, name, mods, k.text.as_deref());
+                if restore { BoxKey::Restored(changed) } else { BoxKey::Field(changed) }
+            }
         }
     }
 
