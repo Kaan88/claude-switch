@@ -2,12 +2,18 @@
 
 ## Unreleased
 
-- Fixed thin horizontal gaps between added or removed lines in expanded file edits in Claude and OpenCode chats.
-- **OpenCode chat** groups tools and notices into expandable Compact summaries. Open a subagent from its timeline row or the Agents tab to follow its live, read-only transcript and return with Back. The side panel also has Tasks, Shells and Files tabs, with running counts for agents and shells.
-- Both chats now glide between mouse wheel notches at the display cadence. Touchpad scrolling stays under your fingers.
-- OpenCode chat tabs now use the same waiting marks and notification settings as Claude for permissions, questions, finished or failed turns and deleted sessions. OpenCode terminal tabs respond to bells.
-- Both chats give the Working line a slightly stronger pulse with a hint of the theme accent. Reduced motion keeps it still.
-- Returning to either chat shows new text and cards immediately, at the bottom or where you were reading. Only updates that arrive in view glide or fade in.
+## 0.1.26 (2026-12-17)
+
+- **Subagents in the OpenCode chat.** The side panel is now the one Claude tabs have, with Tasks, Agents, Shells and Files tabs and running counts. Agents lists the session's subagents with their state and time, and a click opens a subagent's conversation read-only inside the tab, live while it runs, with Back to where you were. Its permission and question cards are answered from there as before.
+- **A compact OpenCode timeline.** Between answers, each stretch of activity is one line you can expand, such as "Edited 7 files · Ran 6 commands · Read 7 files", with a mark when a script failed. Notices fold into "N Notices", errors and interruptions always show on their own, and each subagent has its own Updated or Completed row.
+- **OpenCode tabs ask for your attention.** Permissions, questions, finished or failed turns and deleted sessions give OpenCode chat tabs the same waiting mark, taskbar signal and notification as Claude tabs, with the same settings; OpenCode terminal tabs respond to bells. A request you have seen stays quiet after a restart.
+- **Smoother scrolling.** The mouse wheel now glides at the display's frame rate in both chats instead of jumping about ten times a second; touchpad scrolling stays under your fingers.
+- **Both chats keep your place.** Switching between Chat and Terminal, or coming back from a subagent, returns to the message you were reading, loading earlier history if needed, and a chat you return to shows new text already in place instead of scrolling down to it.
+- In a Claude tab, a focused terminal drawer gets every key again, Ctrl+C included, after you clicked into the conversation.
+- Earlier answers in the OpenCode chat keep their Copy button and time.
+- The Working line pulses a little more visibly, with a hint of the theme's accent; reduced motion keeps it still.
+- Page Up, Page Down, Home and End scroll an OpenCode conversation you clicked into, and typing moves to the message box; shortcuts like Ctrl+F leave focus where it is.
+- Thin lines between the rows of an expanded file edit are gone, in both chats.
 
 ## 0.1.25 (2026-12-17)
 

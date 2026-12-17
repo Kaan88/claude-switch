@@ -4,7 +4,7 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## State
 
-- **Last release:** 0.1.25 (tag `v0.1.25`, 2026-12-17): the OpenCode chat by default, its sessions and the
+- **Last release:** 0.1.26 (tag `v0.1.26`, 2026-12-17): OpenCode subagents, the compact timeline, attention for OpenCode tabs, smooth wheel scrolling and reading anchors (#99 to #102). Its release review was a broad review of v0.1.25..main by `gpt-6.3-astra` (high) and Gemini Neon, read-only; their likely findings were fixed in #102 and re-checked by both. 0.1.25 (tag `v0.1.25`, 2026-12-17): the OpenCode chat by default, its sessions and the
   Chat ⇄ Terminal switch, #85 to #98. Its release review was a broad review of v0.1.24..main by `gpt-6.3-astra`
   (high) and Gemini Neon, both read-only; Astra's two blockers were fixed in #96 and #97, each reviewed again.
   Published on the owner's word without trying the build first (owner, 2026-12-17). 0.1.24 (tag `v0.1.24`,
@@ -73,6 +73,19 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   terminal's agent list did not show this background agent as running (chat view in that tab?).
 
 ## Logged review findings (not blocking)
+
+v0.1.26 release re-check, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
+
+- **Unlikely (high)** — `view/opencode/mod.rs:2194–2209,369–385,2527–2532`, `view/opencode/revert.rs:558–570`. Open Undo in the
+  root conversation, then open a subagent from the Agents panel: the panel's press now runs before Undo's outside-click
+  dismissal, so the confirmation stays up, and after its delay pressing `1` can still restore the parent's files from the
+  child view. The confirmation stays visible; the sequence is uncommon. (Astra and Neon.)
+- **Unlikely (medium)** — `view/chat/input.rs:701–719,986–1023`, `view/chat/question.rs:3068–3102`. In a mixed Claude question
+  form, focus an editable answer field, then select text in another question's preview: the preview press keeps the
+  field's focus, which takes Ctrl+C before the preview copy. (Astra.)
+- **Unlikely (medium)** — `opencode_chat/session.rs:763–778,3161–3169`, `session/reducer.rs:311–325`. A shell left "running" in
+  interrupted history shows as stopped while the session is broken, but starting another turn removes that override and
+  the stale shell can show as running again until the server corrects its record. (Astra.)
 
 Second re-check, 2026-12-17. Line numbers refer to the reviewed revision.
 
