@@ -669,6 +669,20 @@ fn send_now_never_overrides_a_live_permission_question() {
 }
 
 #[test]
+fn tab_activity_uses_the_visible_chat_gate_and_background_transcript() {
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    running(tab, Instant::now());
+    tab.pane.as_mut().unwrap().chat.enabled = true;
+    assert!(tab.working(true));
+    assert!(!tab.working(false));
+    tab.attention.working = true;
+    tab.pane.as_mut().unwrap().chat.last_gate = Some(Gate::Ready);
+    assert!(!tab.working(true));
+    assert!(tab.working(false));
+}
+
+#[test]
 fn send_anyway_from_a_stale_check_does_not_send_into_a_running_turn() {
     use crate::state::AppState;
     let mut app = demo();

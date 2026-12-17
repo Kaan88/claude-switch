@@ -14,16 +14,14 @@ const PULSE: Duration = Duration::from_millis(2400);
 pub(crate) fn draw_chat_frame(
     cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>,
     draw: impl FnOnce(bool) -> (Option<Instant>, Option<Rect>),
-) {
+) -> Option<Rect> {
     let visible = !cx.hidden() && cx.window().is_minimized() != Some(true);
     let focused = cx.focused();
     let (deadline, moving) = chat_frame(cx.anim(), focused, visible, draw);
     if let Some(at) = deadline {
         cx.wake_at(at);
     }
-    if let Some(r) = moving {
-        cx.animating(r);
-    }
+    moving
 }
 
 /// The host takes damage from Cx::animating but its next frame from

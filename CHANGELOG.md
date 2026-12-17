@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Tabs show when Claude or OpenCode chat is working. Claude’s star keeps the account colour, and Reduce motion keeps the marks still. Sessions, Workers and Codex keep their icons even on narrow tabs.
 - OpenCode keeps Context, Magic Context and MCP above the side panel tabs while you scroll through cards.
 - OpenCode subagents keep their names and status in the timeline and Agents panel in long sessions and when you open a chat mid-run.
 - Paste, drop or attach pictures in OpenCode chat.

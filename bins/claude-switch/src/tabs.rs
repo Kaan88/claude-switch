@@ -16,6 +16,10 @@ use mdshared_ui::theme::Palette;
 use crate::state::Target;
 use crate::term::Term;
 
+pub(crate) mod activity;
+#[cfg(test)]
+mod shots;
+
 /// The strip's height: as tall as the title row, whose tabs `draw_tab` draws.
 pub const STRIP_H: f32 = TITLE_H;
 /// The Sessions tab's id in [`Target::Tab`]; terminal tabs count from 1.
@@ -185,6 +189,27 @@ impl OpenCodeWork {
 }
 
 impl Tab {
+    pub(crate) fn working(&self, shown: bool) -> bool {
+        if self.codex || self.signing_in || self.memory.asleep().is_some() {
+            return false;
+        }
+        if let Some(chat) = &self.opencode_chat {
+            return chat.running();
+        }
+        // A parked chat or --session hint does not follow the terminal.
+        if self.opencode.is_some() || self.term.ended.is_some() {
+            return false;
+        }
+        if let Some(stream) = &self.stream {
+            return !stream.ended && stream.session.turn().is_some();
+        }
+        // Background terminal-backed Chat tabs do not continuously tick their gate.
+        if shown && let Some(pane) = self.pane.as_ref().filter(|p| p.chat.enabled) {
+            return pane.chat.turn_running();
+        }
+        self.attention.working
+    }
+
     pub fn flip_label(&self) -> &'static str {
         if self.is_opencode_chat() { "Switch to terminal" } else { "Switch to chat" }
     }
@@ -383,6 +408,7 @@ pub struct NewTab {
 
 #[derive(Default)]
 pub struct Tabs {
+    pub(crate) activity: activity::Activity,
     pub list: Vec<Tab>,
     /// The terminal tab shown: `None` is the Sessions tab, or the Workers tab with `workers`.
     pub active: Option<u64>,
@@ -655,25 +681,56 @@ fn fit_ended_title(title: &str, width: f32, mut measure: impl FnMut(&str) -> f32
     format!("{}…{ENDED_SUFFIX}", label[..end].trim_end()).into()
 }
 
+fn glyph_center(width: f32) -> f32 {
+    if width < 64. { width / 2. } else { 19. }
+}
+
+fn waiting_rect(gx: f32, gy: f32) -> Rect {
+    Rect::new(gx + 1.5, gy - 9.5, 8.0, 8.0)
+}
+
+fn goal_ring(gx: f32, right: f32, waiting: bool) -> Rect {
+    // Keep the ring beyond the badge including its halo. On the very
+    // narrowest tabs tuck it above the glyph, away from the next tab.
+    let dx = if !waiting {
+        13.
+    } else if gx + 22. <= right {
+        17.
+    } else {
+        -3.
+    };
+    Rect::new(gx + dx - 4., 6., 8., 8.)
+}
+
+fn waiting_badge(p: &mut Painter, pal: &Palette, under: Rgb, gx: f32, gy: f32) {
+    let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
+    let badge = waiting_rect(gx, gy);
+    p.rbox(badge.inset(-1.5), 5.5, under);
+    p.rbox(badge, 4.0, ink);
+}
+
 /// Draws the strip at `top` and records its hits. The tabs are the toolkit's title-row tabs
 /// drawn with the painter moved down; each one's document glyph is covered by the glyph of the
-/// Sessions tab or the account's colour.
+/// Sessions tab, the terminal glyph or the agent's activity mark.
 pub fn draw(
     p: &mut Painter,
     pal: &Palette,
     anim: &mut Animator,
-    (tabs, marks): (&Tabs, &claude_switch_core::marks::Marks),
+    (tabs, marks): (&mut Tabs, &claude_switch_core::marks::Marks),
     strip: Rect,
     look: &Look,
     hits: &mut Vec<(Rect, Target)>,
 ) -> bool {
     let (top, w) = (strip.y, strip.w);
     let mut moving = false;
+    let mut animated = std::mem::take(&mut tabs.activity.marks);
+    animated.clear();
+    let phase = tabs.activity.phase(anim.animates());
     p.fill(strip, pal.title);
     p.fill(Rect::new(0.0, strip.bottom() - p.px(), w, p.px()), pal.line);
-    let mut labels: Vec<_> = vec![(SESSIONS, Cow::Borrowed("Sessions"), None, false)];
+    let mut labels: Vec<_> = vec![(SESSIONS, Cow::Borrowed("Sessions"), false)];
     if tabs.workers_tab {
-        labels.push((WORKERS, Cow::Borrowed("Workers"), None, false));
+        labels.push((WORKERS, Cow::Borrowed("Workers"), false));
     }
     labels.extend(tabs.list.iter().map(|t| {
         let ended = t.term.ended.is_some();
@@ -685,9 +742,9 @@ pub fn draw(
         let handed = t.session.as_deref().is_some_and(|id| marks.handed_over_to(id).is_some());
         let title = if handed { format!("{title}{HANDED_OVER}").into() } else { title };
         let title = if t.memory.asleep().is_some() { format!("{title}{ASLEEP}").into() } else { title };
-        (t.id, title, Some(t.color), ended)
+        (t.id, title, ended)
     }));
-    let natural: Vec<f32> = labels.iter().map(|(_, l, _, _)| chrome::tab_natural_width(p, l)).collect();
+    let natural: Vec<f32> = labels.iter().map(|(_, l, _)| chrome::tab_natural_width(p, l)).collect();
     let oc = tabs.shown().filter(|t| t.opencode.is_some());
     let chat_reserve = if oc.is_some() {
         146.0
@@ -703,9 +760,9 @@ pub fn draw(
     let origin = p.offset(0.0, top);
     let clip = p.clip(Rect::new(0.0, 0.0, w, STRIP_H));
     let mut x = LEFT;
-    for (k, (id, label, color, ended)) in labels.iter().enumerate() {
+    for (k, (id, label, ended)) in labels.iter().enumerate() {
         let tw = widths[k];
-        let next_quiet = labels.get(k + 1).is_some_and(|(n, _, _, _)| *n != active && !hovered(*n));
+        let next_quiet = labels.get(k + 1).is_some_and(|(n, _, _)| *n != active && !hovered(*n));
         let s = TabState {
             active: *id == active,
             hovered: hovered(*id),
@@ -736,20 +793,28 @@ pub fn draw(
         let fade = anim.get::<f32>(hover_id.with("hover")).unwrap_or(f32::from(u8::from(s.hovered)));
         moving |= !s.active && fade != f32::from(u8::from(s.hovered));
         let under = if s.active { pal.bar } else { mix(pal.title, pal.hover, fade) };
-        // The glyph: the list's for the Sessions tab, the account's colour for a terminal.
-        if tw >= 64.0 {
-            let (gx, gy) = (x + 19.0, 23.0);
-            p.fill(Rect::new(gx - 8.0, gy - 8.0, 16.0, 16.0), under);
-            match color {
-                None if *id == WORKERS => {
-                    p.icon(crate::opencode_tab::GLYPH, 13.0, gx, gy, if s.active { pal.accent } else { pal.muted });
-                }
-                None => p.icon(glyph::OUTLINE, 13.0, gx, gy, if s.active { pal.accent } else { pal.muted }),
-                Some(_) if tabs.get(*id).is_some_and(|t| t.opencode.is_some() || t.codex) => {
-                    p.icon(crate::opencode_tab::GLYPH, 13.0, gx, gy, if s.active { pal.accent } else { pal.muted });
-                }
-                Some(c) => p.rbox(Rect::new(gx - 4.5, gy - 4.5, 9.0, 9.0), 4.5, *c),
-            }
+        let tab = tabs.get(*id);
+        let gx = x + glyph_center(tw);
+        let icon = activity::Icon::of(*id, tab);
+        let waiting = tab.is_some_and(|t| {
+            t.attention.marked
+                || t.cli_rename_status.is_some()
+                || t.handover_waiting().is_some()
+                || t.auto.waiting_status(t.resume_id.as_deref()).is_some()
+        });
+        let glyph = activity::Mark {
+            icon,
+            x: gx,
+            y: 23.,
+            under,
+            waiting,
+            working: tab.is_some_and(|t| t.working(s.active)),
+            ink: if s.active { pal.accent } else { pal.muted },
+        };
+        glyph.paint(p, pal, phase);
+        // The tab floor can push a mark behind the right-hand mode buttons.
+        if glyph.working && anim.animates() && gx + 8. <= avail + 2. * LEFT - 5. {
+            animated.push((*id, activity::Mark { y: top + 23., ..glyph }));
         }
         let mark = anim.toggle(("tab-mark", id), s.active, document::HOVER);
         moving |= mark != f32::from(u8::from(s.active));
@@ -757,31 +822,15 @@ pub fn draw(
             let color = if s.active { pal.accent } else { mdshared_ui::tokens::legible(pal.accent, under, 3.0) };
             p.rbox_a(Rect::new(x + 12.0, TITLE_H - 5.0, 16.0, 2.0), 1.0, color, mark);
         }
-        // Waiting for you, or something of Switch's own in progress (a rename, a handover, a
-        // background wait): one badge on the upper right of the tab's colour dot, ringed in the
-        // tab's colour, instead of two loose dots above it (owner, 2026-12-01).
-        if tw >= 28.0
-            && tabs.get(*id).is_some_and(|t| {
-                t.attention.marked
-                    || t.cli_rename_status.is_some()
-                    || t.handover_waiting().is_some()
-                    || t.auto.waiting_status(t.resume_id.as_deref()).is_some()
-            })
-        {
-            let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
-            let (gx, gy) = (x + 19.0, 23.0);
-            let badge = Rect::new(gx + 1.5, gy - 9.5, 8.0, 8.0);
-            p.rbox(badge.inset(-1.5), 5.5, under);
-            p.rbox(badge, 4.0, ink);
-        }
         // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
         // is paused or met (the tooltip has the counter and the goal).
-        if tw >= 40.0
+        if tw >= 36.0
             && let Some(goal) = tabs.get(*id).and_then(|t| t.goal.as_ref())
         {
             let ink = if goal.active() { pal.accent } else { pal.muted };
             let ink = mdshared_ui::tokens::legible(ink, under, 3.0);
-            let ring = Rect::new(x + 28.0, 6.0, 8.0, 8.0);
+            // Keep a gap between the goal and the upper-right waiting badge.
+            let ring = goal_ring(gx, x + tw, waiting);
             p.rbox(ring, 4.0, ink);
             p.rbox(ring.inset(1.5), 2.5, under);
             if goal.active() {
@@ -823,6 +872,7 @@ pub fn draw(
     } else if let Some(chat) = look.chat {
         crate::view::chat::strip_button(p, pal, strip, chat, look.hover, hits);
     }
+    tabs.activity.marks = animated;
     moving
 }
 

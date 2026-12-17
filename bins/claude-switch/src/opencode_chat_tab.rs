@@ -968,7 +968,7 @@ impl AppState {
     pub fn draw_opencode_chat(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, area: Rect, pal: &Palette) {
         self.opencode_chat_area = area;
         let now = cx.now();
-        crate::view::draw_chat_frame(cx, |motion| {
+        let damage = crate::view::draw_chat_frame(cx, |motion| {
             let ctx = DrawCtx {
                 now,
                 mouse: self.background_pointer(),
@@ -985,6 +985,7 @@ impl AppState {
             let moving = pane.draw(p, pal, area, ctx);
             (pane.deadline(), (motion && moving).then_some(area))
         });
+        self.animation.regions.extend(damage);
     }
 
     pub fn opencode_chat_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {

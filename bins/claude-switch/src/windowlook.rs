@@ -39,7 +39,7 @@ fn popup<T: Clone + PartialEq>(
     menu: &mut Menu<T>,
     style: (Look, bool),
     (id, switches): (impl AsId, &[(T, bool)]),
-) {
+) -> Rect {
     let id = Id::new(id);
     let (look, hc) = style;
     menu.set_look(look);
@@ -50,11 +50,11 @@ fn popup<T: Clone + PartialEq>(
             m.draw_in(p, pal, window);
             menu_switches(p, pal, m, switches);
         });
-        cx.animating(menu.presence_bounds());
+        menu.presence_bounds()
     } else {
         menu.draw_in_animated(p, pal, window, cx.anim(), id);
         menu_switches(p, pal, menu, switches);
-        cx.animating(menu.drawn_bounds());
+        menu.drawn_bounds()
     }
 }
 
@@ -149,17 +149,19 @@ pub fn draw_overlays(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, w
     let cards = Cards::for_frame(st, p);
     let style = (cards.menu(look), st.high_contrast);
     if let Some(menu) = st.accounts_dd.menu_mut() {
-        popup(cx, p, window, &pal, menu, style, ("accounts-menu", &[]));
+        let bounds = popup(cx, p, window, &pal, menu, style, ("accounts-menu", &[]));
+        st.animation.moving_overlay(bounds);
     }
     // A field's menu over a dialog belongs above it.
     let over_dialog = st.dialog.is_some();
     let switches = matches!(st.menu, Some((crate::state::MenuKind::Row, _))).then(|| st.row_switches());
     let switches = switches.as_ref().map_or(&[][..], |rows| rows.as_slice());
     if !over_dialog && let Some((kind, menu)) = &mut st.menu {
-        popup(cx, p, window, &pal, menu, style, (("popup", *kind), switches));
+        let bounds = popup(cx, p, window, &pal, menu, style, (("popup", *kind), switches));
+        st.animation.moving_overlay(bounds);
     }
     let t = if st.dialog.is_some() {
-        cx.animating(window);
+        st.animation.regions.push(window);
         cx.anim().value_from("dialog-enter", 0.0_f32, 1.0, document::DIALOG.enter)
     } else {
         1.0
@@ -170,24 +172,27 @@ pub fn draw_overlays(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, w
         draw_tip(st, p, window);
     }
     if over_dialog && let Some((kind, menu)) = &mut st.menu {
-        popup(cx, p, window, &pal, menu, style, (("popup", *kind), switches));
+        let bounds = popup(cx, p, window, &pal, menu, style, (("popup", *kind), switches));
+        st.animation.moving_overlay(bounds);
     }
     if let Some(palette) = &mut st.palette {
         let t = cx.anim().value_from("palette-enter", 0.0_f32, 1.0, document::MENU.enter);
         if palette.edit_menu_open() {
             // The field's popup can extend beyond the palette card (even on a translucent terminal).
             palette.draw_presence(p, &pal, window, TITLE_H, true, t);
-            if t < 1.0 {
-                cx.animating(palette.presence_bounds());
+            if let Some(bounds) = palette.edit_menu_bounds() {
+                st.animation.overlay(bounds);
             }
-            return;
+        } else {
+            let r = palette.layout(window, TITLE_H);
+            mdshared_ui::anim::pop(p, r.inset(-18.0), t, (0.0, -mdshared_ui::menu::MENU_DROP), |p| {
+                cards.draw(p, r, pal.popup_line, |p| palette.draw(p, &pal, window, TITLE_H, true));
+            });
         }
-        let r = palette.layout(window, TITLE_H);
-        mdshared_ui::anim::pop(p, r.inset(-18.0), t, (0.0, -mdshared_ui::menu::MENU_DROP), |p| {
-            cards.draw(p, r, pal.popup_line, |p| palette.draw(p, &pal, window, TITLE_H, true));
-        });
         if t < 1.0 {
-            cx.animating(palette.presence_bounds());
+            st.animation.moving_overlay(palette.presence_bounds());
+        } else {
+            st.animation.overlay(palette.rect().inset(-18.));
         }
     }
 }

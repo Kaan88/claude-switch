@@ -556,7 +556,10 @@ impl AppState {
             let tool = decision.1 == Some(super::Reason::Tool) && chat.reason != Some(super::Reason::Tool);
             chat.set_selection(pane.ui.has_selection());
             let reacted = chat.react_at(decision.1, now);
+            let running = chat.turn_running();
+            chat.resting_at_gate = decision.0 == super::Gate::Running && chat.screen_resting(&tab.term, now);
             let changed = card | reacted | (chat.last_gate.replace(decision.0) != Some(decision.0));
+            let changed = changed || running != chat.turn_running();
             let changed = changed
                 | super::screen_context::observe(chat, &pane.model, &tab.term.screen)
                 | super::terminal_card::observe(chat, &tab.term.screen);

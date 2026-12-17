@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use claude_switch_core::config::Attention;
 use claude_switch_core::sessions::{TurnActivity, turn_activity};
-use mdshared_app::job::Job;
+use mdshared_app::pool::Pool;
 use mdshared_ui::host::Cx;
 
 use crate::state::{AppState, Msg, POLL};
@@ -37,11 +37,12 @@ pub struct TabAttention {
     /// A pending terminal signal; true means the user already saw the tab.
     bell: Option<bool>,
     permission_visible: bool,
+    pub(crate) working: bool,
     prompt: Option<u64>,
     consumed: bool,
     started: u64,
     transcript: Option<claude_switch_core::Session>,
-    stamp: u64,
+    stamp: Option<FileStamp>,
 }
 
 impl Default for TabAttention {
@@ -51,11 +52,12 @@ impl Default for TabAttention {
             marked: false,
             bell: None,
             permission_visible: false,
+            working: false,
             prompt: None,
             consumed: false,
             started: claude_switch_core::usage::now_ms(),
             transcript: None,
-            stamp: 0,
+            stamp: None,
         }
     }
 }
@@ -162,10 +164,11 @@ impl TabAttention {
 
     pub fn clear_transcript(&mut self) {
         self.marked = false;
+        self.working = false;
         self.prompt = None;
         self.consumed = false;
         self.transcript = None;
-        self.stamp = 0;
+        self.stamp = None;
     }
 
     fn observe(&mut self, sample: Option<(u64, TurnActivity)>, visible: bool, mode: Attention) -> bool {
@@ -180,8 +183,9 @@ impl TabAttention {
                 self.prompt = turn.prompt;
             }
             let fresh = turn.waiting_since.map_or(stamp >= self.started, |at| at >= (self.started / 1000) as i64);
+            // An old unfinished prompt in a resumed conversation is not a live turn.
+            self.working = stamp >= self.started && turn.prompt.is_some() && !turn.waiting;
             waiting = turn.waiting && fresh;
-            self.stamp = stamp;
         }
         if let Some(old) = &mut self.opencode {
             self.marked |= std::mem::take(&mut old.restore_mark);
@@ -307,17 +311,73 @@ pub(crate) fn screen_permission_prompt(screen: &mdshared_term::Screen) -> bool {
     rows.next().is_some_and(|row| row.starts_with("Do you want to ") || row.starts_with("Would you like to "))
 }
 
+impl Tab {
+    // A predicted path cannot supply activity or corroborate a bell. Stream tabs
+    // already have live turns, but may still need the transcript for their title.
+    pub(crate) fn watch_file(&self, mode: Attention, need_title: bool) -> Option<&std::path::Path> {
+        if mode == Attention::Off && self.stream.is_some() && !need_title {
+            return None;
+        }
+        let file = self.pane.as_ref()?.verified_transcript()?;
+        self.term.running().then_some(file)
+    }
+
+    pub(crate) fn settle_activity(&mut self, now: Instant) {
+        // On an early interrupt the last record can remain an unfinished prompt
+        // forever. The CLI may put the text back, so an empty input isn't required.
+        if self.attention.working
+            && self.stream.is_none()
+            && self.pane.as_ref().is_some_and(|pane| pane.chat.screen_resting(&self.term, now))
+        {
+            self.attention.working = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    size: u64,
+}
+
+impl FileStamp {
+    fn of(path: &std::path::Path) -> Option<Self> {
+        let meta = path.metadata().ok()?;
+        Some(Self { modified: meta.modified().ok()?, size: meta.len() })
+    }
+
+    fn millis(self) -> u64 {
+        self.modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    }
+}
+
 struct Watch {
     id: u64,
-    file: Option<PathBuf>,
-    stamp: u64,
+    file: PathBuf,
+    stamp: Option<FileStamp>,
     need_transcript: bool,
+}
+
+impl Watch {
+    fn sample(self, read: impl FnOnce(&std::path::Path) -> Option<TurnActivity>) -> Option<Sample> {
+        let Self { id, file, stamp: previous, need_transcript } = self;
+        let stamp = FileStamp::of(&file);
+        if stamp == previous {
+            return None;
+        }
+        // Clear stale activity on disappearance or read failure. Leaving the
+        // stamp empty retries a failed read on the next poll of an existing file.
+        let turn = stamp.and_then(|_| read(&file));
+        let transcript =
+            (need_transcript && turn.is_some()).then(|| claude_switch_core::sessions::read_transcript(&file)).flatten();
+        Some(Sample { id, file, stamp: turn.and(stamp), activity: turn.unwrap_or_default(), transcript })
+    }
 }
 
 struct Sample {
     id: u64,
     file: PathBuf,
-    stamp: u64,
+    stamp: Option<FileStamp>,
     activity: TurnActivity,
     transcript: Option<claude_switch_core::Session>,
 }
@@ -328,8 +388,10 @@ pub struct Notifications {
     pub hidden: bool,
     pub demo: bool,
     next: Option<Instant>,
-    job: Option<Job<Vec<Sample>>>,
-    watched_bells: Vec<u64>,
+    // One batch at a time. Reuse the worker for the five-second metadata checks.
+    poller: Option<Pool<(), Vec<Sample>>>,
+    // Some (possibly empty) until the outstanding batch has been drained.
+    watched_bells: Option<Vec<u64>>,
 }
 
 pub(crate) fn tab_name(st: &AppState, tab: &Tab) -> String {
@@ -568,15 +630,23 @@ impl AppState {
         let present = cx.focused() && !self.notifications.hidden && cx.window().is_minimized() != Some(true);
         let mut samples = Vec::new();
         let mut sampled_bells = Vec::new();
-        if self.notifications.job.as_ref().is_some_and(|job| !job.running()) {
-            samples = self.notifications.job.take().and_then(|job| job.take()).unwrap_or_default();
-            sampled_bells = std::mem::take(&mut self.notifications.watched_bells);
+        if self.notifications.watched_bells.is_some()
+            && let Some(pool) = &self.notifications.poller
+            && pool.is_idle()
+        {
+            samples = pool.drain().pop().map(|(_, batch)| batch).unwrap_or_default();
+            sampled_bells = self.notifications.watched_bells.take().unwrap_or_default();
         }
         let mut notices = Vec::new();
         let mut save_seen = false;
         let mut changed = false;
+        let mut activity_changed = false;
         for tab in &mut self.tabs.list {
             let visible = present && self.tabs.active == Some(tab.id);
+            let was_working = tab.working(self.tabs.active == Some(tab.id));
+            if tab.pane.as_ref().and_then(|pane| pane.verified_transcript()).is_none() {
+                tab.attention.working = false;
+            }
             let sample = samples.iter().position(|s| s.id == tab.id).and_then(|i| {
                 let sample = samples.swap_remove(i);
                 if tab.pane.as_ref()?.verified_transcript() != Some(sample.file.as_path()) {
@@ -585,7 +655,8 @@ impl AppState {
                 if let Some(transcript) = sample.transcript {
                     tab.attention.transcript = Some(transcript);
                 }
-                Some((sample.stamp, sample.activity))
+                tab.attention.stamp = sample.stamp;
+                Some((sample.stamp.map_or(0, FileStamp::millis), sample.activity))
             });
             let before = tab.attention.marked;
             if tab.opencode.is_some() && !tab.is_opencode_chat() {
@@ -597,8 +668,7 @@ impl AppState {
             }
             let held = if mode != Attention::Off
                 && !self.source.is_demo()
-                && tab.term.running()
-                && tab.pane.is_some()
+                && tab.watch_file(mode, false).is_some()
                 && !sampled_bells.contains(&tab.id)
             {
                 tab.attention.bell.take()
@@ -612,7 +682,9 @@ impl AppState {
             if held.is_some() {
                 tab.attention.bell = held;
             }
+            tab.settle_activity(now);
             changed |= before != tab.attention.marked;
+            activity_changed |= was_working != tab.working(self.tabs.active == Some(tab.id));
         }
         if save_seen {
             self.autosave_soon(now);
@@ -620,26 +692,21 @@ impl AppState {
         let due = self.notifications.next.is_none_or(|at| at <= now);
         let bell = self.tabs.list.iter().any(|tab| tab.attention.bell.is_some());
         // A new JSON session may not be in the list yet. Read its title even with notices off.
-        let watch_tab = |tab: &Tab| {
-            tab.term.running()
-                && tab.pane.is_some()
-                && (mode != Attention::Off
-                    || tab.stream.is_some()
-                        && tab.program_title.is_empty()
-                        && tab.attention.transcript.is_none()
-                        && tab.session.as_ref().is_some_and(|id| !self.by_id.contains_key(id)))
+        let need_title = |tab: &Tab| {
+            tab.program_title.is_empty()
+                && tab.attention.transcript.is_none()
+                && tab.session.as_ref().is_some_and(|id| !self.by_id.contains_key(id))
         };
-        let watching = self.tabs.list.iter().any(watch_tab);
-        if watching && self.notifications.job.is_none() && !self.source.is_demo() && (due || bell) {
+        let watching = self.tabs.list.iter().any(|tab| tab.watch_file(mode, need_title(tab)).is_some());
+        if watching && self.notifications.watched_bells.is_none() && !self.source.is_demo() && (due || bell) {
             let watch = self
                 .tabs
                 .list
                 .iter()
-                .filter(|tab| watch_tab(tab))
                 .filter_map(|tab| {
                     Some(Watch {
                         id: tab.id,
-                        file: tab.pane.as_ref()?.verified_transcript().map(std::path::Path::to_owned),
+                        file: tab.watch_file(mode, need_title(tab))?.to_owned(),
                         stamp: tab.attention.stamp,
                         need_transcript: tab.attention.transcript.is_none()
                             && tab.session.as_ref().is_none_or(|id| !self.by_id.contains_key(id)),
@@ -648,30 +715,17 @@ impl AppState {
                 .collect::<Vec<_>>();
             if !watch.is_empty() {
                 self.notifications.next = Some(now + POLL);
-                self.notifications.watched_bells =
-                    watch.iter().filter_map(|w| self.tabs.get(w.id)?.attention.bell.map(|_| w.id)).collect();
-                self.notifications.job = Job::start(self.wake_fn(), move |_, _| {
-                    watch
-                        .into_iter()
-                        .filter_map(|w| {
-                            let file = w.file?;
-                            let stamp = claude_switch_core::modified_ms(&file);
-                            if stamp == 0 || stamp == w.stamp {
-                                return None;
-                            }
-                            let activity = turn_activity(&file)?;
-                            let transcript = w
-                                .need_transcript
-                                .then(|| claude_switch_core::sessions::read_transcript(&file))
-                                .flatten();
-                            Some(Sample { id: w.id, activity, file, stamp, transcript })
-                        })
-                        .collect()
-                })
-                .ok();
-                if self.notifications.job.is_none() {
+                let bells = watch.iter().filter_map(|w| self.tabs.get(w.id)?.attention.bell.map(|_| w.id)).collect();
+                let wake = self.wake_fn();
+                let pool = self.notifications.poller.get_or_insert_with(|| Pool::new(1, wake));
+                if pool
+                    .submit((), 0, 0, move |_| watch.into_iter().filter_map(|w| w.sample(turn_activity)).collect())
+                    .is_ok()
+                {
+                    self.notifications.watched_bells = Some(bells);
+                } else {
                     // A thread creation failure must not lose a terminal signal.
-                    for id in self.notifications.watched_bells.drain(..) {
+                    for id in bells {
                         let visible = present && self.tabs.active == Some(id);
                         if let Some(tab) = self.tabs.get_mut(id) {
                             let before = tab.attention.marked;
@@ -686,6 +740,8 @@ impl AppState {
         }
         if changed {
             cx.request_redraw_all();
+        } else if activity_changed {
+            cx.request_redraw(crate::tabs::strip_rect(mdshared_ui::chrome::TITLE_H, cx.size().0));
         }
         for id in notices {
             let Some(tab) = self.tabs.get(id) else { continue };
@@ -834,6 +890,23 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_transcript_skips_activity_and_title_reads() {
+        let file = crate::testing::unique("activity.jsonl");
+        std::fs::write(&file, b"{}").unwrap();
+        let stamp = FileStamp::of(&file).unwrap();
+        let watch = |stamp| Watch { id: 1, file: file.clone(), stamp: Some(stamp), need_transcript: true };
+        assert!(watch(stamp).sample(|_| panic!("read unchanged transcript")).is_none());
+        // A change to either field is enough, including growth at the same mtime.
+        for old in [FileStamp { size: 1, ..stamp }, FileStamp { modified: std::time::UNIX_EPOCH, ..stamp }] {
+            let sample = watch(old).sample(|_| Some(TurnActivity::default())).unwrap();
+            assert!(sample.stamp == Some(stamp));
+        }
+        std::fs::remove_file(&file).unwrap();
+        let missing = watch(stamp).sample(|_| panic!("read missing transcript")).unwrap();
+        assert!(missing.stamp.is_none() && missing.activity == TurnActivity::default());
+    }
+
+    #[test]
     fn opencode_attention_terminal_uses_only_bells_and_clears_when_seen() {
         let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
         let id = st.tabs.open(
@@ -854,6 +927,25 @@ mod tests {
         assert!(a.marked);
         assert!(!a.observe(None, true, Attention::ToastAndMark));
         assert!(!a.marked);
+    }
+
+    #[test]
+    fn activity_is_independent_of_notifications_and_resets_on_identity_change() {
+        let mut tab = TabAttention { started: 10, ..Default::default() };
+        let turn = TurnActivity { prompt: Some(1), ..Default::default() };
+        tab.observe(Some((9, turn)), false, Attention::Off);
+        assert!(!tab.working);
+        tab.observe(Some((11, turn)), true, Attention::Off);
+        assert!(tab.working);
+        tab.observe(None, false, Attention::Off);
+        assert!(tab.working);
+        tab.observe(waiting(1), false, Attention::Off);
+        assert!(!tab.working);
+        tab.observe(Some((12, turn)), false, Attention::Off);
+        tab.clear_transcript();
+        assert!(!tab.working);
+        tab.observe(Some((13, TurnActivity::default())), false, Attention::Off);
+        assert!(!tab.working);
     }
 
     #[test]

@@ -175,6 +175,7 @@ pub fn draw_toasts(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, win
                 }
             })
         });
-        cx.animating(b.presence_bounds().inset(-8.0));
+        let bounds = b.presence_bounds().inset(-8.0);
+        st.animation.moving_overlay(bounds);
     }
 }

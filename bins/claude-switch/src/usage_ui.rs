@@ -283,6 +283,7 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
     let content = limit_height + breakdown_height(rows);
     let view_h = content.min((window.h - field.bottom() - 108.0 - extra).max(ROW));
     let card = popup_card(window, field, 90.0 + view_h + extra);
+    st.animation.overlay(card);
     let x = card.x + 14.0;
     let w = card.w - 28.0;
     p.frame(

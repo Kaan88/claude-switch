@@ -8,6 +8,31 @@ use crate::state::{AppState, Focus, Msg, Target};
 use crate::topbar::{self, Bar};
 use crate::{details, list, windowlook};
 
+/// Like the hit map, these bounds belong to the last scene composition.
+/// The host forgets them on every draw, including a mark-only frame.
+#[derive(Default)]
+pub(crate) struct AnimationDamage {
+    pub(crate) regions: Vec<Rect>,
+    pub(crate) strip_covered: bool,
+}
+
+impl AnimationDamage {
+    pub(crate) fn reset(&mut self) {
+        self.regions.clear();
+        self.strip_covered = false;
+    }
+
+    pub(crate) fn moving_overlay(&mut self, bounds: Rect) {
+        self.overlay(bounds);
+        self.regions.push(bounds);
+    }
+
+    pub(crate) fn overlay(&mut self, bounds: Rect) {
+        let strip = crate::tabs::strip_rect(mdshared_ui::chrome::TITLE_H, 0.);
+        self.strip_covered |= bounds.y < strip.bottom() && bounds.bottom() > strip.y;
+    }
+}
+
 pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     st.sync_usage_setting();
     st.mask_covered_hover(cx.now());
@@ -15,6 +40,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     let (w, h) = cx.size();
     let window = Rect::new(0.0, 0.0, w, h);
     st.hits.clear();
+    st.animation.reset();
     p.fill(window, pal.page);
 
     let search_focus = cx.focused()
@@ -25,7 +51,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         && !st.tabs.workers_shown();
     let caret_on = st.search.blink_caret(cx.anim(), "search", st.blink, search_focus);
     if search_focus && st.blink.is_some() && cx.anim().animates() {
-        cx.animating(Bar::layout(w).search);
+        st.animation.regions.push(Bar::layout(w).search);
     }
     let max = topbar::draw(st, p, w, cx.maximized(), search_focus, caret_on);
     cx.frost(p, Bar::layout(w).row);
@@ -47,10 +73,10 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         } else if st.chat_active() {
             st.draw_chat(cx, p, area, &pal);
             if term_area.h > 0.0 {
-                st.draw_terminal(cx, p, term_area);
+                st.draw_terminal(cx.anim(), p, term_area);
             }
         } else {
-            st.draw_terminal(cx, p, term_area);
+            st.draw_terminal(cx.anim(), p, term_area);
             st.draw_session_view(cx, p, area, &pal);
         }
     } else if st.tabs.workers_shown() {
@@ -85,6 +111,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     windowlook::draw_overlays(st, cx, p, window);
     if st.oc_history.pending() {
         let notice = Rect::new(window.cx() - 196., window.cy() - 22., 392., 44.);
+        st.animation.overlay(notice);
         p.frame(notice, 8., pal.bar, pal.line);
         p.text_center(
             mdshared_ui::gfx::Face::Semibold,

@@ -82,9 +82,23 @@ impl App for AppState {
         crate::keytrace::presented();
     }
 
+    fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        self.tabs.activity_timer(cx, name);
+    }
+
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         crate::keytrace::begin_draw();
         let start = std::time::Instant::now();
+        let now = cx.now();
+        let (w, h) = cx.size();
+        if let Some(regions) = self.draw_activity(p, cx.anim(), now, Rect::new(0., 0., w, h), damage) {
+            for &r in regions {
+                cx.animating(r);
+            }
+            self.tabs.activity.schedule(cx);
+            crate::keytrace::drawn(start.elapsed());
+            return;
+        }
         // A key that only changed the message box's text: its field alone, when nothing else
         // asked for a frame meanwhile and the box is as the last full frame left it (`typing`).
         let field = self.typing.field.take().filter(|field| within(damage, *field));
@@ -104,6 +118,15 @@ impl App for AppState {
         // Everything a whole frame asks of the animator, in one group a field-only frame keeps.
         cx.anim().group(WINDOW);
         crate::app_draw::draw(self, cx, p);
+        for &r in &self.animation.regions {
+            cx.animating(r);
+        }
+        // Popup bounds are known only after placement. On entry, paint the
+        // reduced-motion working shapes once underneath the overlay.
+        if self.sync_activity_visibility() {
+            cx.request_redraw(crate::tabs::strip_rect(mdshared_ui::chrome::TITLE_H, w));
+        }
+        self.tabs.activity.schedule(cx);
         if field.is_some() {
             // This frame shows only the field's pixels: the box changed more than its text.
             cx.request_redraw_all();
@@ -129,6 +152,32 @@ fn within(damage: Rect, field: Rect) -> bool {
 }
 
 impl AppState {
+    // The host joins simultaneous damage into one draw. A future blink
+    // deadline can wait. A due animation or wider damage needs the scene.
+    pub(crate) fn draw_activity(
+        &self,
+        p: &mut Painter,
+        anim: &mut mdshared_ui::anim::Animator,
+        now: Instant,
+        window: Rect,
+        damage: Rect,
+    ) -> Option<&[Rect]> {
+        if anim.animates()
+            && !anim.group_due(WINDOW, now)
+            && !self.tabs.activity.paused
+            && self.tabs.activity.repaint(p, self.pal(), damage, |p| windowlook::draw_tip(self, p, window))
+        {
+            anim.keep_group(WINDOW);
+            return Some(&self.animation.regions);
+        }
+        None
+    }
+
+    pub(crate) fn sync_activity_visibility(&mut self) -> bool {
+        let covered = self.animation.strip_covered || self.dialog.is_some() && !self.settings_peeking();
+        self.tabs.activity.pause(covered)
+    }
+
     fn handle_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         if self.oc_history.hold_input(&event) {
             cx.request_redraw_all();

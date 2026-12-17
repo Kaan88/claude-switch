@@ -490,7 +490,7 @@ pub(crate) fn fit(sizes: &[(f32, f32)], room: f32, gap: f32) -> Vec<f32> {
 pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, window: Rect, t: f32) {
     let now = cx.now();
     if draw_with(st, cx.anim(), now, p, window, t) {
-        cx.animating(window);
+        st.animation.moving_overlay(window);
     }
 }
 
@@ -624,9 +624,18 @@ pub fn draw_with(
             d.footer(p, footer, &[(ok, true, OK), ("Cancel", false, CANCEL)]);
         }
         Dialog::About => {
-            let card = dialog_card(ABOUT_W, 200.0, w, h);
+            let card = dialog_card(ABOUT_W, 228.0, w, h);
             let footer = d.card(p, card);
             d.title(p, card, "Claude Switch");
+            p.text(
+                Face::Ui,
+                12.0,
+                card.x + DIALOG_PAD,
+                footer.y - 16.,
+                "OpenCode logo © 2025 opencode · MIT · THIRD-PARTY-NOTICES",
+                pal.muted,
+                card.w - 2. * DIALOG_PAD,
+            );
             let x = card.x + DIALOG_PAD;
             let tw = card.w - 2.0 * DIALOG_PAD;
             p.text(Face::Ui, 13.0, x, card.y + 62.0, concat!("Version ", env!("CARGO_PKG_VERSION")), pal.muted, tw);

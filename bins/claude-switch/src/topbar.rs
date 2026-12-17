@@ -207,7 +207,7 @@ fn icon_button(st: &mut AppState, p: &mut Painter, r: Rect, icon: &str, t: Targe
 pub fn draw_below_title(st: &mut AppState, cx: &mut mdshared_ui::host::Cx<'_, Msg>, p: &mut Painter, w: f32) -> f32 {
     let (top, strip) = draw_below_title_with(st, cx.anim(), p, w);
     if let Some(strip) = strip {
-        cx.animating(strip);
+        st.animation.regions.push(strip);
     }
     top
 }
@@ -237,10 +237,12 @@ pub fn draw_below_title_with(
             chat: st.tabs.shown().and_then(|t| t.pane.as_ref()).map(|pane| pane.chat.enabled),
         };
         let strip = tabs::strip_rect(top, w);
-        if tabs::draw(p, &pal, anim, (&st.tabs, &st.marks), strip, &look, &mut st.hits) {
+        if tabs::draw(p, &pal, anim, (&mut st.tabs, &st.marks), strip, &look, &mut st.hits) {
             moving = Some(strip);
         }
         top += tabs::STRIP_H;
+    } else {
+        st.tabs.activity = Default::default();
     }
     let recovery = st.config_damaged.then(|| {
         mdshared_ui::infobar::InfoBar::new(

@@ -3213,7 +3213,13 @@ impl ChatPane for OpenCodePane {
     }
 
     fn running(&self) -> bool {
-        matches!(self.status.run, RunState::Running | RunState::Stopping)
+        // A lost link leaves the last run state in place until the next sync.
+        self.attached()
+            && !self.status.deleted
+            && !self.status.session_missing
+            && !self.status.history_failed
+            && self.status.session.as_deref().is_some_and(crate::opencode_chat_tab::valid_id)
+            && matches!(self.status.run, RunState::Running | RunState::Stopping)
     }
 
     fn awaiting_checkpoint(&self) -> bool {

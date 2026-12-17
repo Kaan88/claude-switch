@@ -786,6 +786,7 @@ impl AppState {
         let mut hits = Vec::new();
         let diff = look::Diff::from_ansi(&self.term_colours.0.ansi);
         let scheme = self.term_colours.0;
+        let mut details_motion = None;
         if let Some(pane) = self.shown_pane(area.w) {
             pane.ui.set_find_hidden(true);
             pane.ui.set_diff_colours(diff);
@@ -818,7 +819,7 @@ impl AppState {
                 if let Some(deadline) = pane.chat.details.visibility.deadline() {
                     cx.wake_at(deadline);
                     if motion {
-                        cx.animating(area);
+                        details_motion = Some(area);
                     }
                 }
             } else {
@@ -827,17 +828,21 @@ impl AppState {
                 pane.chat.details.visible_workflows.clear();
             }
             if pane.ui.animating() && motion {
-                cx.animating(rects.2);
+                self.animation.regions.push(rects.2);
             }
             splitter::draw(p, pal, rects, AXIS, hot);
             self.hits.push((rects.1, Target::Splitter));
         }
+        self.animation.regions.extend(details_motion);
         if details_active {
             self.hits.extend(hits);
         }
     }
 
     pub fn draw_session_overlay(&mut self, p: &mut Painter, pal: &Palette, window: Rect) {
+        if self.picture_overlay() {
+            self.animation.overlay(ui::Ui::overlay_bounds(window));
+        }
         let mouse = self.picture_pointer();
         let radius = crate::windowlook::Cards::for_frame(self, p).decoration(10.0);
         if let Some(reader) = self.shown_reader() {

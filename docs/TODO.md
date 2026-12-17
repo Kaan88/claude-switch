@@ -100,6 +100,14 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   card of only whitespace clears it from the box, and the worker acknowledges it without sending or returning it.
 - `opencode_chat/session/ancestry.rs:45,67–73,79–80,117–118` — Leaving a child conversation before its nested child's lookup
   completes, then reopening it, can keep an unverified cached edge and bring back a blank "Subagent" row.
+Tab activity marks review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
+
+- **Unlikely (low)** — `app/events.rs:176–178`, `dialogs/settings/peek.rs:58–60`, `dialogs/settings/pages.rs:298–299`.
+  Holding Space in Settings (Peek) with a working tab under the pill: once the fade settles Peek counts as uncovered,
+  and mark-only draws paint over the pill (y 50–82 vs marks 55–71). Include the pill's bounds in overlay coverage.
+- **Unlikely (low)** — `app/events.rs:165–171`, `termapp/paint.rs:52–62`. A mark-only frame delivered just after a
+  cursor blink deadline composes inside the mark clip, so that blink does not reach the cursor pixels. Re-request the
+  retained animation regions when it happens.
 
 OpenCode panel review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
 

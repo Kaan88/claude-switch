@@ -498,6 +498,8 @@ pub struct Chat {
     /// A message or command Chat submitted: the output it was written after, and when.
     sent: Option<(u64, Instant)>,
     last_gate: Option<Gate>,
+    // A stale busy title can still block submission after the turn has stopped.
+    resting_at_gate: bool,
     /// The tick's gate decision, made once by the tick (`progress_chat_tabs`) and reused by the
     /// submission's steps of the same tick while nothing they did could change it
     /// (`advance_submission_in_tab`); `None` outside that.
@@ -803,7 +805,7 @@ impl Chat {
 
     /// The screen shows the CLI's input idle: a visibly empty prompt under the cursor, no working
     /// line, no menu or permission prompt, quiet since the last output and input.
-    pub(super) fn screen_idle(&self, term: &crate::term::Term, now: Instant) -> bool {
+    pub(crate) fn screen_idle(&self, term: &crate::term::Term, now: Instant) -> bool {
         !self.demo
             && self.settled(now)
             && !term.screen.modes().alt_screen
@@ -813,7 +815,7 @@ impl Chat {
 
     /// The screen shows the CLI's input at rest, empty or holding text: under the cursor, quiet
     /// since the last output and input, with no working line.
-    pub(in crate::view) fn screen_resting(&self, term: &crate::term::Term, now: Instant) -> bool {
+    pub(crate) fn screen_resting(&self, term: &crate::term::Term, now: Instant) -> bool {
         !self.demo
             && self.settled(now)
             && self.quiet(now)
@@ -1187,6 +1189,10 @@ impl Chat {
             _ => {}
         }
         back || before != (self.drawer, self.reason)
+    }
+
+    pub(crate) fn turn_running(&self) -> bool {
+        self.last_gate == Some(Gate::Running) && !self.resting_at_gate
     }
 
     /// The transcript's pending call runs: the screen shows the CLI's working line, and the call
