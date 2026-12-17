@@ -100,6 +100,13 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   every 250 ms (`state.rs` `paste_writer`), so 5 s without a save means every retry failed: worth checking whether
   `write_private`'s replace can fail on Windows while the test's 10 ms `Records::load` polling holds the file open
   (a sharing violation), which would also hit a second window reading the file. Investigate; don't loosen the test.
+  It failed again in three more full Windows runs on 2026-12-17 (on `fix/agent-waiting-on-model`'s df60b8be,
+  `feature/opencode-send-now`'s 77fe8c6d and `fix/opencode-hide-magic-tags`'s 04c3b62e, none of which touch the
+  writer), each time passing on the re-run, while several builders shared the machine.
+- **Windows test that once failed in a full run** (2026-12-17): `view::opencode::tests::ten_tabs_recover_from_history_queue_overflow`
+  (`bins/claude-switch/src/view/opencode/tests.rs:3242`) failed once in a full Windows run while several builders
+  shared the machine; the re-run passed. Not yet read: find what it waits on and whether that wait can end before the
+  overflowed queue is drained. Don't loosen the test.
 
 ## Logged review findings (not blocking)
 
