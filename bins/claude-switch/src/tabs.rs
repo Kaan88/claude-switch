@@ -16,6 +16,9 @@ use mdshared_ui::theme::Palette;
 use crate::state::Target;
 use crate::term::Term;
 
+#[cfg(test)]
+mod shots;
+
 /// The strip's height: as tall as the title row, whose tabs `draw_tab` draws.
 pub const STRIP_H: f32 = TITLE_H;
 /// The Sessions tab's id in [`Target::Tab`]; terminal tabs count from 1.
@@ -655,6 +658,13 @@ fn fit_ended_title(title: &str, width: f32, mut measure: impl FnMut(&str) -> f32
     format!("{}…{ENDED_SUFFIX}", label[..end].trim_end()).into()
 }
 
+fn waiting_badge(p: &mut Painter, pal: &Palette, under: Rgb, gx: f32, gy: f32) {
+    let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
+    let badge = Rect::new(gx + 1.5, gy - 9.5, 8.0, 8.0);
+    p.rbox(badge.inset(-1.5), 5.5, under);
+    p.rbox(badge, 4.0, ink);
+}
+
 /// Draws the strip at `top` and records its hits. The tabs are the toolkit's title-row tabs
 /// drawn with the painter moved down; each one's document glyph is covered by the glyph of the
 /// Sessions tab or the account's colour.
@@ -768,11 +778,7 @@ pub fn draw(
                     || t.auto.waiting_status(t.resume_id.as_deref()).is_some()
             })
         {
-            let ink = mdshared_ui::tokens::legible(pal.warn, under, 3.0);
-            let (gx, gy) = (x + 19.0, 23.0);
-            let badge = Rect::new(gx + 1.5, gy - 9.5, 8.0, 8.0);
-            p.rbox(badge.inset(-1.5), 5.5, under);
-            p.rbox(badge, 4.0, ink);
+            waiting_badge(p, pal, under, x + 19.0, 23.0);
         }
         // A goal Switch keeps for the tab's session: a ring while it runs, a faint one while it
         // is paused or met (the tooltip has the counter and the goal).
