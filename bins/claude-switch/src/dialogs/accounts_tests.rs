@@ -120,7 +120,7 @@ fn abouts_three_buttons_fit_with_the_longest_update_label() {
     let mut gfx = Gfx::new();
     let mut bitmap = Bitmap::new(800, 600);
     let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-    let card = dialog_card(ABOUT_W, 228.0, 800.0, 600.0);
+    let card = dialog_card(ABOUT_W, ABOUT_H, 800.0, 600.0);
     let footer = Rect::new(card.x, card.bottom() - DIALOG_FOOTER, card.w, DIALOG_FOOTER);
     for label in ["Check for updates", "Checking…", "Preparing update…", "Restart to update"] {
         let buttons = [("Close", true, CANCEL), (label, false, APP_UPDATE), ("Welcome…", false, WELCOME)];

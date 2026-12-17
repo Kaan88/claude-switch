@@ -57,6 +57,8 @@ const APP_UPDATE: u32 = 6;
 const WELCOME: u32 = 9;
 /// About's width: its three footer buttons fit at their natural width with the longest label.
 pub(crate) const ABOUT_W: f32 = 480.0;
+/// About's height: the version, two lines of text and the footer.
+pub(crate) const ABOUT_H: f32 = 200.0;
 const ACT_LOGIN: u32 = 0;
 const ACT_DESKTOP: u32 = 1;
 const ACT_RENAME: u32 = 2;
@@ -624,7 +626,7 @@ pub fn draw_with(
             d.footer(p, footer, &[(ok, true, OK), ("Cancel", false, CANCEL)]);
         }
         Dialog::About => {
-            let card = dialog_card(ABOUT_W, 228.0, w, h);
+            let card = dialog_card(ABOUT_W, ABOUT_H, w, h);
             let footer = d.card(p, card);
             d.title(p, card, "Claude Switch");
             let x = card.x + DIALOG_PAD;
