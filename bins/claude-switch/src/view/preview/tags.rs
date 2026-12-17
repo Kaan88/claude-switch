@@ -109,7 +109,8 @@ fn strip(
         let left = out.ends_with(' ') && may_take(tag.start - 1);
         let trim_left = tag.start > from
             && left
-            && (after.is_empty() || after.starts_with(['\n', '\r', '.', ',', ':', ';', '!', '?']));
+            // Before a closing mark too, so `**bold §1§**` keeps its closing mark against the word.
+            && (after.is_empty() || after.starts_with(['\n', '\r', '.', ',', ':', ';', '!', '?', '*', '_', '~', ']', ')']));
         if trim_left {
             out.pop();
         }
@@ -295,7 +296,8 @@ thread_local! {
 /// The length of a character reference (`&amp;`, `&#167;`, `&#xA7;`) at the start of `s`.
 fn entity(s: &str) -> Option<usize> {
     let body = s.strip_prefix('&')?;
-    let end = body.find(';')?;
+    // The longest reference is `&#x` and six digits, or a name of 32: look no further for its `;`.
+    let end = body.bytes().take(34).position(|b| b == b';')?;
     let name = &body[..end];
     let ok = match name.strip_prefix('#') {
         Some(n) => match n.strip_prefix(['x', 'X']) {
@@ -312,14 +314,26 @@ fn entity(s: &str) -> Option<usize> {
 }
 
 /// The end of the bracketed or parenthesised part opening at the start of `s` (`[…]`, `(…)`).
+/// In a link's `(…)`, an address in `<…>` and a quoted title may hold any bracket, and an escaped
+/// one never counts.
 fn closing(s: &str) -> Option<usize> {
     let (open, close) = if s.starts_with('(') { ('(', ')') } else { ('[', ']') };
     let mut depth = 0;
     let mut escaped = false;
+    // The `>` or quote that ends the address or title being read, in a link's `(…)`.
+    let mut until: Option<char> = None;
     for (i, c) in s.char_indices() {
         match c {
             _ if escaped => escaped = false,
             '\\' => escaped = true,
+            '\n' if until == Some('>') => return None,
+            _ if until.is_some() => {
+                if until == Some(c) {
+                    until = None;
+                }
+            }
+            '<' if open == '(' && depth == 1 && s[1..i].trim().is_empty() => until = Some('>'),
+            '"' | '\'' if open == '(' && depth == 1 && s[..i].ends_with(char::is_whitespace) => until = Some(c),
             _ if c == open => depth += 1,
             _ if c == close => {
                 depth -= 1;
@@ -359,7 +373,7 @@ fn markup(s: &str, c: char) -> Option<usize> {
         }
         ':' if !c.is_ascii() => {
             // An emoji shortcode.
-            let end = s[1..].find(':')? + 2;
+            let end = s[1..].bytes().take(64).position(|b| b == b':')? + 2;
             s[1..end - 1].chars().all(|x| x.is_ascii_alphanumeric() || "_+-".contains(x)).then_some(end)?
         }
         _ => return None,
@@ -431,8 +445,13 @@ fn walk(source: &str, mut s: usize, text: &str, mut t: usize, wanted: &[usize], 
         }
         match markup(&source[s..], c) {
             Some(n) if sc == ':' => {
+                // Exactly the emoji the shortcode became, nothing drawn after it.
+                let emoji = mdview_core::emoji::replace(&source[s..s + n]);
+                if emoji == source[s..s + n] || !text[t..].starts_with(&*emoji) {
+                    break;
+                }
                 s += n;
-                t += text[t..].len() - text[t..].trim_start_matches(|x: char| !x.is_ascii()).len();
+                t += emoji.len();
             }
             Some(n) => s += n,
             None => break,
@@ -517,6 +536,22 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
         .collect();
     wanted.sort_unstable();
     let places = written_at(doc, source, &wanted);
+    let mut links: Vec<Range<usize>> = doc
+        .spans
+        .iter()
+        .filter(|s| matches!(s.kind, SpanKind::Link(_)))
+        .map(|s| s.start as usize..s.end as usize)
+        .collect();
+    links.sort_unstable_by_key(|r| r.start);
+    // The labels of the reference definitions (`[label]: address`).
+    let keys: Vec<&str> = source
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("   ").or(line.strip_prefix("  ")).or(line.strip_prefix(' ')).unwrap_or(line);
+            let (key, _) = line.strip_prefix('[')?.split_once("]:")?;
+            Some(key)
+        })
+        .collect();
     let mut taken = vec![false; written.len()];
     let mut drawn = Vec::new();
     for (a, b, tags) in &runs {
@@ -529,8 +564,13 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
             if open_drawn.is_some_and(|end| at.start < end && at.end >= end) {
                 return open.map(|_| written.len() - 1);
             }
+            let tag = text[at.clone()].trim_end();
+            // A reference link's label is its key too: taking the tag out would part it from its
+            // definition, so it stays, drawn and copied.
+            if meets(&links, &at) && keys.iter().any(|key| key.contains(tag)) {
+                return None;
+            }
             let place = places[wanted.binary_search(&at.start).ok()?]?;
-            let tag = text[at].trim_end();
             let w = written.binary_search_by_key(&place, |w| w.start).ok()?;
             source[place..].starts_with(tag).then_some(w)
         };
@@ -573,7 +613,8 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
 /// start a block the drawing does not have, so they get a backslash; the line after a dropped
 /// first line of a paragraph takes that line's indentation, so it does not become code.
 fn copied(source: &str, written: &[Range<usize>], taken: &[bool], firsts: &[u32]) -> Vec<(u32, Option<String>)> {
-    let mut removed = strip(source, written, |i| taken[i], |_| true).into_iter().peekable();
+    let removed = strip(source, written, |i| taken[i], |_| true);
+    let mut removed = without_empty_marks(source, removed).into_iter().peekable();
     let mut out = Vec::new();
     // The quote marks and indentation of a paragraph's first line that only held tags.
     let mut carry: Option<String> = None;
@@ -627,6 +668,33 @@ fn copied(source: &str, written: &[Range<usize>], taken: &[bool], firsts: &[u32]
         if kept != source[line_start..end] {
             out.push((n, Some(kept)));
         }
+    }
+    out
+}
+
+/// `removed`, each widened by the emphasis or strike marks left around it with nothing inside
+/// (`**§1§**`) and a space beside them, as [`strip`] takes one beside a tag.
+fn without_empty_marks(source: &str, removed: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    const MARKS: [char; 3] = ['*', '_', '~'];
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(removed.len());
+    for mut r in removed {
+        let floor = out.last().map_or(0, |p| p.end);
+        let before = &source[floor..r.start];
+        let after = &source[r.end..];
+        let open = &before[before.trim_end_matches(MARKS).len()..];
+        let close = &after[..after.len() - after.trim_start_matches(MARKS).len()];
+        if !open.is_empty() && open.len() == close.len() && open.chars().rev().eq(close.chars()) {
+            r = r.start - open.len()..r.end + close.len();
+            let (before, after) = (&source[floor..r.start], &source[r.end..]);
+            if before.ends_with(' ')
+                && (after.is_empty() || after.starts_with(['\n', '\r', '.', ',', ':', ';', '!', '?']))
+            {
+                r.start -= 1;
+            } else if (before.is_empty() || before.ends_with(char::is_whitespace)) && after.starts_with(' ') {
+                r.end += 1;
+            }
+        }
+        out.push(r);
     }
     out
 }
@@ -925,6 +993,62 @@ mod tests {
         decide(&doc, &line, false).unwrap();
         assert!(walked() - before <= line.len(), "{} steps for {} bytes", walked() - before, line.len());
         assert!(!read(&line, false).0.text.contains('§'));
+    }
+
+    #[test]
+    fn empty_emphasis_around_a_tag_goes_from_copy() {
+        for (raw, copy) in [
+            ("Please **§1§** retry", "Please retry"),
+            ("Done ~~§1§~~.", "Done."),
+            ("**_§1§_** next", "next"),
+            ("Keep **§1§ bold**", "Keep **bold**"),
+            ("a *§1§* b *§2§*", "a b"),
+        ] {
+            let (doc, copied) = read(raw, false);
+            assert_eq!(copied, copy, "{raw:?}");
+            assert_eq!(safe_document(&copied).text, doc.text, "{raw:?}: copy reads as drawn");
+        }
+    }
+
+    #[test]
+    fn a_bracket_inside_an_address_or_title_does_not_end_it() {
+        for raw in ["See [x](<https://e.test/a)§1§>) done §1§", "See [x](https://e.test \"t)§1§\") done §1§"] {
+            let (doc, copy) = read(raw, false);
+            assert_eq!(doc.text.trim_end(), "See x done", "{raw:?}");
+            assert_eq!(copy, raw.strip_suffix(" §1§").unwrap(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_shortcode_stands_for_its_emoji_only() {
+        for (raw, drawn, copy) in
+            [(":smile:§1§done", "😄done", ":smile:done"), (":smile: 日本§1§語", "😄 日本語", ":smile: 日本語")]
+        {
+            let (doc, copied) = read(raw, false);
+            assert_eq!((doc.text.trim_end(), copied.as_str()), (drawn, copy), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_reference_label_keeps_its_tag() {
+        let raw = "[Docs §1§] and §2§ more\n\n[Docs §1§]: https://example.org";
+        let (doc, copy) = read(raw, false);
+        assert!(doc.text.contains("Docs §1§") && !doc.text.contains("§2§"), "{:?}", doc.text);
+        assert_eq!(copy, raw.replace(" §2§", ""));
+        // An inline link's label is only text.
+        assert_eq!(copied("[Docs §1§](https://e.test)"), "[Docs](https://e.test)");
+    }
+
+    #[test]
+    fn a_long_run_of_ampersands_is_read_once() {
+        assert_eq!(entity("&amp; x"), Some(5));
+        assert_eq!(entity(&format!("&{};", "a".repeat(40))), None);
+        // Every tag is walked to past ampersands with no `;` anywhere after them.
+        let raw = "&&&& §1§ ".repeat(60_000);
+        let start = std::time::Instant::now();
+        let (doc, _) = read(&raw, false);
+        assert!(!doc.text.contains('§'));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
     }
 
     #[test]
