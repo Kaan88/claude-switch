@@ -185,16 +185,18 @@ fn picture_metadata(path: &Path) -> io::Result<fs::Metadata> {
 
 /// Startup only. A viewer or a running command can still need yesterday's
 /// file when the user exports another picture.
-pub fn clean_old_pictures() {
-    clean_at_startup(&pictures_dir(), SystemTime::now());
+pub fn clean_old_pictures(primary: bool) {
+    clean_at_startup(&pictures_dir(), SystemTime::now(), primary);
 }
 
-fn clean_at_startup(handoffs: &Path, now: SystemTime) {
+fn clean_at_startup(handoffs: &Path, now: SystemTime, primary: bool) {
     // Keep Claude's original PNG handoff lifetime separate from viewer exports.
     let _ = clean_pictures_in(handoffs, now, |name, _| {
         name.strip_prefix("picture-").and_then(|s| s.strip_suffix(".png")).is_some_and(valid_id)
     });
-    let _ = clean_pictures_in(&handoffs.with_extension("viewer"), now, recorded_export);
+    if primary {
+        let _ = clean_pictures_in(&handoffs.with_extension("viewer"), now, recorded_export);
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -333,11 +335,24 @@ mod tests {
         let renamed = changed.with_extension("jpg");
         fs::write(&renamed, b"original").unwrap();
         let now = SystemTime::now();
-        clean_at_startup(&handoffs, now);
+        clean_at_startup(&handoffs, now, true);
         assert!(exports.iter().all(|p| p.exists()));
-        clean_at_startup(&handoffs, now + Duration::from_secs(25 * 3600));
+        clean_at_startup(&handoffs, now + Duration::from_secs(25 * 3600), true);
         assert!(exports.iter().all(|p| !p.exists()));
         assert!(unrelated.exists() && changed.exists() && renamed.exists());
+    }
+
+    #[test]
+    fn secondary_startup_expires_handoffs_but_preserves_viewer_exports() {
+        let dir = crate::testing::Scratch::created("cs-viewer-secondary");
+        let handoffs = dir.join("pictures");
+        let png = save_picture_in(&handoffs, b"handoff").unwrap();
+        let export = export_in(&handoffs, b"image", "png").unwrap();
+        let tomorrow = SystemTime::now() + Duration::from_secs(25 * 3600);
+        clean_at_startup(&handoffs, tomorrow, false);
+        assert!(!png.exists() && export.exists());
+        clean_at_startup(&handoffs, tomorrow, true);
+        assert!(!export.exists());
     }
 
     #[test]
@@ -354,7 +369,7 @@ mod tests {
         }
         let new = export_in(&handoffs, b"next", "png").unwrap();
         assert!(png.exists() && export.exists());
-        clean_at_startup(&handoffs, SystemTime::now());
+        clean_at_startup(&handoffs, SystemTime::now(), true);
         assert!(!png.exists(), "Claude handoffs still expire at startup");
         assert!(!export.exists() && new.exists() && copy.exists());
     }

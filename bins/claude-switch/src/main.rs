@@ -203,7 +203,6 @@ fn main() {
     if !demo {
         // Background handover jobs a process never read (it died first); off the startup path.
         std::thread::spawn(compact_cli::clean_old_jobs);
-        std::thread::spawn(view::attach::clean_old_pictures);
     }
     let mut win_file = winfile::load(source.window_file().as_deref());
     if demo && demo_offscreen {
@@ -235,6 +234,11 @@ fn main() {
     }
     state.restore.restarted = restarted && !demo;
     startup_claim(&mut state, claim, demo);
+    if !demo {
+        // A pending update can make this window give up an initially successful claim.
+        let primary = state.compact.listener.is_some();
+        std::thread::spawn(move || view::attach::clean_old_pictures(primary));
+    }
     state.restore.after_update = restarted && !demo && !state.restore.second_window;
     state.compact.startup = startup;
     state.compact.startup_ack = handoff_ack;
