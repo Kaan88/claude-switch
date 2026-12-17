@@ -932,9 +932,16 @@ fn paste_card_metadata_is_all_or_nothing() {
         json!([[0, 7], null]),
         json!([[0, 7], [-1, 16]]),
     ] {
+        if let Ok(pairs) = serde_json::from_value::<Vec<[usize; 2]>>(bad.clone()) {
+            let ranges: Vec<_> = pairs.into_iter().map(|[a, b]| a..b).collect();
+            body["metadata"]["claudeSwitchPasteHash"] = json!(PromptText::paste_hash(&text.full, &ranges));
+        }
         body["metadata"]["claudeSwitchPastes"] = bad;
         assert_eq!(PromptText::read(&body), PromptText::from(text.full.clone()));
     }
+    let mut stale = text.payload("msg_001");
+    stale["metadata"]["claudeSwitchPastes"] = json!([[0, 9], [9, 16]]);
+    assert!(PromptText::read(&stale).pastes.is_empty());
     let mut stale = text.payload("msg_001");
     stale["text"] = json!(text.full.replace('e', "x"));
     assert_eq!(PromptText::read(&stale), PromptText::from(stale["text"].as_str().unwrap()));
@@ -944,10 +951,10 @@ fn paste_card_metadata_is_all_or_nothing() {
 
     for (count, padding) in [(4096, 0), (2, MAX_PROMPT_BYTES)] {
         let full = "a\nb\nc\nd".repeat(count) + &" ".repeat(padding);
-        let hash = ring::digest::digest(&ring::digest::SHA256, full.as_bytes());
         let pairs: Vec<_> = (0..count).map(|i| [7 * i, 7 * i + 7]).collect();
+        let ranges: Vec<_> = pairs.iter().map(|&[a, b]| a..b).collect();
         let body = json!({"text":full,"metadata":{"claudeSwitchPastes":pairs,
-            "claudeSwitchPasteHash":base64::engine::general_purpose::STANDARD.encode(&hash.as_ref()[..16])}});
+            "claudeSwitchPasteHash":PromptText::paste_hash(&full,&ranges)}});
         assert_eq!(PromptText::read(&body), PromptText::from(full));
     }
 }

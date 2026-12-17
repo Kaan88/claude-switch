@@ -41,6 +41,12 @@ mod welcome;
 
 pub(in crate::view) use super::pasted::{line_breaks, paste_summary};
 pub(crate) use clipboard::copy_text;
+
+/// OpenCode also needs the original line endings before deciding whether to
+/// make a card. Its composer chooses separately when to use clipboard HTML.
+pub(crate) fn clipboard_plain() -> Option<String> {
+    clipboard::text(false).ok().flatten()
+}
 pub(crate) use commands::handover_plugin_installed;
 pub(crate) use commands::valid_name as valid_command_name;
 pub(crate) use drawer_panes::shell_grid;

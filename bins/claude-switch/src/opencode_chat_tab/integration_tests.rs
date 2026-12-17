@@ -574,7 +574,7 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
     st.opencode_pane_factory = Some(Box::new(move |attach, draft, wake| {
         let folder = attach.folder.clone();
         let port = hub_clone.open(attach.clone(), Box::new(Chat::new(attach)), move || wake());
-        Box::new(OpenCodePane::new(port, folder, draft.unwrap_or_default()))
+        Box::new(OpenCodePane::new(port, folder, draft.unwrap_or_default().full))
     }));
     let initial = Attach {
         folder: folder.clone(),
@@ -633,7 +633,7 @@ fn sessions_picker_follows_recorded_cursors_filters_and_opens_without_posting() 
     }));
     let attach = Attach { folder: folder.clone(), ..Attach::default() };
     let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
-    let mut pane = OpenCodePane::with_attach(port, attach.clone(), String::new());
+    let mut pane = OpenCodePane::with_attach(port, attach.clone(), Default::default());
     drain_pane_until(&mut pane, TEST_TIMEOUT, |p| matches!(p.status().link, LinkState::Ready { .. }));
     let source = st.open_opencode_chat_tab(attach, Some("unsent draft".into())).unwrap();
 

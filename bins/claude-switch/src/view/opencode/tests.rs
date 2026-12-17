@@ -2747,7 +2747,7 @@ mod history {
     fn open(hub: &Hub, folder: &Scratch, session: &str) -> OpenCodePane {
         let attach = Attach { folder: folder.to_path_buf(), session: Some(session.into()), ..Default::default() };
         let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
-        let mut pane = OpenCodePane::with_attach(port, attach, String::new());
+        let mut pane = OpenCodePane::with_attach(port, attach, Default::default());
         assert!(!pane.is_welcome());
         pane.text("keep this draft", Instant::now());
         pane
@@ -3470,7 +3470,12 @@ fn paste_card_reveal_and_send_preserves_original_bytes_and_other_cards() {
     assert_eq!(pane.composer.prompt().pastes.len(), 2);
     draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
     let link = pane.composer.hit_rect(ToolbarHit::Unpaste(0)).unwrap();
-    click(&mut pane, link, now);
+    let (x, y) = (link.cx(), link.cy());
+    pane.pointer_move(x, y, now);
+    pane.pointer_press(x, y, Button::Left, 1, Mods::default(), now);
+    let result =
+        crate::opencode_chat_tab::ChatPane::pointer_release(&mut pane, now, x, y, Button::Left, Mods::default());
+    assert!(result.save, "revealing a card changes the saved draft even when its bytes stay the same");
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     let Command::Send { text, .. } = port.take_commands().pop().unwrap() else { panic!() };
     assert_eq!(text.full, format!("{body}{other}"));

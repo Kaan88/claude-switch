@@ -518,7 +518,7 @@ fn review_opencode_terminal_round_trip() {
         app.apply_scan(crate::demo::scan(&app.config));
         let folder = app.sessions[0].cwd.clone();
         app.opencode_pane_factory = Some(Box::new(move |a, _, _| {
-            let mut pane = OpenCodePane::with_attach(Box::new(ShotPort::default()), a, String::new());
+            let mut pane = OpenCodePane::with_attach(Box::new(ShotPort::default()), a, Default::default());
             pane.status = base_status();
             pane.status.loaded = true;
             pane.message_ids = Arc::new((0..20).map(|i| (i, format!("m{i}"))).collect());

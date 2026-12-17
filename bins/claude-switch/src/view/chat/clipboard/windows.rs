@@ -745,6 +745,15 @@ mod tests {
     }
 
     #[test]
+    fn windows_clipboard_decodes_a_long_paste_verbatim_before_card_creation() {
+        let text = "🍎\r\nsecond\u{7}\r\nthird\tline\r\nfourth";
+        let block: Vec<_> = text.encode_utf16().chain([0, 42]).collect();
+        let decoded = super::decode_text(&block);
+        assert_eq!(decoded.as_bytes(), text.as_bytes());
+        assert!(claude_switch_core::pastes::long(&decoded));
+    }
+
+    #[test]
     fn unicode_clipboard_text_keeps_crlf_tabs_and_private_use() {
         let text = "\r\n\u{e000}\t\r\n";
         let block: Vec<_> = text.encode_utf16().chain([0, 42]).collect();

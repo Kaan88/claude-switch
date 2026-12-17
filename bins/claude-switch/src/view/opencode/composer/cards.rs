@@ -74,20 +74,35 @@ impl Snapshot {
     }
 }
 
+/// Each joined typing or deletion run remains one contiguous replacement.
+/// The editor owns its bytes. We only need the coordinates to replay it.
+#[derive(Default)]
+struct Step {
+    snapshot: Snapshot,
+    at: usize,
+    removed: usize,
+    inserted: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Cards {
     current: Snapshot,
-    history: BTreeMap<StepId, Snapshot>,
-    // The editor retains its own inserted and removed bytes until Dropped,
-    // even if we have already retired the corresponding card snapshot.
-    edits: BTreeMap<StepId, usize>,
+    history: BTreeMap<StepId, Step>,
     estimated_bytes: usize,
-    expanded: OnceCell<PromptText>,
+    expanded: OnceCell<Arc<PromptText>>,
     page: usize,
 }
 
 impl Cards {
-    fn charge(&mut self, bytes: usize) {
+    pub(super) fn restore(editor: &mut TextArea, draft: &PromptText) -> Self {
+        let (display, current) = Snapshot::display(draft, 0, MAX_PASTES);
+        editor.set_text(&display);
+        editor.set_caret(display.len());
+        let estimated_bytes = current.bodies().map(|p| p.text.len()).sum();
+        Self { current, estimated_bytes, ..Self::default() }
+    }
+
+    fn charge(&mut self, editor: &mut TextArea, bytes: usize) {
         // A cheap upper bound most of the time. Only walk snapshots to account
         // for shared and dropped bodies when we might have run out of room.
         self.estimated_bytes += bytes;
@@ -100,16 +115,75 @@ impl Cards {
         let mut cost = |snapshot: &Snapshot| {
             snapshot.bodies().filter(|p| seen.insert(Arc::as_ptr(p))).map(|p| p.text.len()).sum::<usize>()
         };
-        let mut used = self.edits.values().sum::<usize>() + cost(&self.current);
-        for (&id, snapshot) in self.history.iter().rev() {
-            let extra = cost(snapshot);
-            if used + extra > MAX_UNDO_BYTES {
-                self.history.retain(|&step, _| step > id);
+        let mut used = cost(&self.current);
+        let mut keep = 0;
+        for step in self.history.values().rev() {
+            let extra = step.removed + step.inserted + cost(&step.snapshot);
+            if keep > 0 && used + extra > MAX_UNDO_BYTES {
                 break;
             }
             used += extra;
+            keep += 1;
+        }
+        if keep < self.history.len() {
+            used += self.retain_newest(editor, keep);
         }
         self.estimated_bytes = used;
+        if used > MAX_UNDO_BYTES && self.history.len() > 1 {
+            // Widening a replacement to a grapheme can cost extra bytes.
+            self.charge(editor, 0);
+        }
+    }
+
+    /// TextArea only exposes a full history reset. On overflow, unwind the
+    /// surviving suffix and replay its edits against the new oldest state.
+    /// Only called after a fresh edit, when the redo stack is already empty.
+    fn retain_newest(&mut self, editor: &mut TextArea, keep: usize) -> usize {
+        let mut replay = Vec::with_capacity(keep);
+        for _ in 0..keep {
+            let (id, step) = self.history.pop_last().unwrap();
+            debug_assert_eq!(editor.undo_head(), Some(id));
+            let text = editor.text()[step.at..step.at + step.inserted].to_owned();
+            editor.undo();
+            replay.push((step, text, editor.selection()));
+        }
+        self.history.clear();
+        let base = editor.text().to_owned();
+        editor.set_text(&base);
+        let mut extra = 0;
+        for (mut step, mut text, selection) in replay.into_iter().rev() {
+            let end = step.at + step.removed;
+            editor.select_range(step.at..end);
+            let selected = editor.selection();
+            // A caret can be inside a newly joined grapheme. Keep the extra
+            // bytes when select_range rounds the endpoints down.
+            if selected.start < step.at {
+                text.insert_str(0, &editor.text()[selected.start..step.at]);
+                step.at = selected.start;
+            }
+            if selected.end < end {
+                let next = selected.end + editor.text()[selected.end..].graphemes(true).next().unwrap().len();
+                text.push_str(&editor.text()[end..next]);
+                editor.select_range(step.at..next);
+            }
+            extra += 2 * (text.len() - step.inserted);
+            step.removed = editor.selection().len();
+            step.inserted = text.len();
+            let range = editor.selection();
+            if selection == range || editor.selected_text() == text {
+                editor.insert(&text);
+            } else {
+                editor.select_range(selection);
+                editor.replace_range(range, &text);
+            }
+            self.history.insert(editor.undo_head().unwrap(), step);
+        }
+        for event in editor.take_undo_events() {
+            if let UndoEvent::Dropped(id, _) = event {
+                self.history.remove(&id);
+            }
+        }
+        extra
     }
 }
 
@@ -128,11 +202,17 @@ impl Composer {
         draft
     }
 
+    /// Compare both display mode and bytes for autosave. A tick or redraw
+    /// without an edit can share the same expanded draft.
+    pub(in crate::view::opencode) fn saved_draft(&self) -> &Arc<PromptText> {
+        self.cards.expanded.get_or_init(|| Arc::new(self.prompt()))
+    }
+
     pub fn text(&self) -> &str {
         if self.deferred_returns.is_empty() && self.cards.current.bodies().next().is_none() {
             return self.editor.text();
         }
-        self.cards.expanded.get_or_init(|| self.prompt())
+        self.saved_draft()
     }
 
     pub(super) fn selected(&self) -> String {
@@ -159,22 +239,17 @@ impl Composer {
         for event in self.editor.take_undo_events() {
             match event {
                 UndoEvent::Started(id) => {
-                    self.cards.history.insert(id, self.cards.current.clone());
+                    self.cards
+                        .history
+                        .insert(id, Step { snapshot: self.cards.current.clone(), at: start, ..Default::default() });
                 }
                 UndoEvent::Undone(id) | UndoEvent::Redone(id) => {
-                    let Some(saved) = self.cards.history.get_mut(&id) else {
-                        // TextArea has no per-step eviction. Stop keyboard and
-                        // menu undo at our earlier limit, never expose bare slots.
-                        self.editor.redo();
-                        self.editor.take_undo_events();
-                        return Outcome::Redraw;
-                    };
-                    std::mem::swap(&mut self.cards.current, saved);
+                    let step = self.cards.history.get_mut(&id).expect("editor and cards share undo steps");
+                    std::mem::swap(&mut self.cards.current, &mut step.snapshot);
                     restored = true;
                 }
                 UndoEvent::Dropped(id, _) => {
                     self.cards.history.remove(&id);
-                    self.cards.edits.remove(&id);
                 }
                 _ => {}
             }
@@ -188,8 +263,11 @@ impl Composer {
                 self.cards.current.replace(at..old_end, end - at);
                 if let Some(id) = self.editor.undo_head() {
                     let bytes = old_end - at + end - at;
-                    *self.cards.edits.entry(id).or_default() += bytes;
-                    self.cards.charge(bytes);
+                    let step = self.cards.history.get_mut(&id).unwrap();
+                    step.at = step.at.min(at);
+                    step.removed += old_end - at;
+                    step.inserted += end - at;
+                    self.cards.charge(&mut self.editor, bytes);
                 }
             }
         }
@@ -231,7 +309,7 @@ impl Composer {
         let bytes = inserted.bodies().map(|p| p.text.len()).sum();
         self.cards.current.marks.extend(inserted.marks);
         self.cards.current.shown.extend(inserted.shown);
-        self.cards.charge(bytes);
+        self.cards.charge(&mut self.editor, bytes);
         true
     }
 
@@ -246,12 +324,18 @@ impl Composer {
             return true;
         }
         let end = self.editor.text().len();
+        let (display, returned) = Snapshot::display(text, end, MAX_PASTES - self.cards.current.marks.len());
+        self.editor.set_caret(end);
+        self.insert_snapshot(&display, returned)
+    }
+}
+
+impl Snapshot {
+    fn display(text: &PromptText, end: usize, room: usize) -> (String, Self) {
         let mut display = if end == 0 { String::new() } else { "\n\n".to_owned() };
         let mut returned = Snapshot::default();
         let mut from = 0;
-        let ranges = if self.cards.current.marks.len() + text.pastes.len() <= MAX_PASTES
-            && PromptText::valid_pastes(text, &text.pastes)
-        {
+        let ranges = if text.pastes.len() <= room && PromptText::valid_pastes(text, &text.pastes) {
             text.pastes.as_slice()
         } else {
             &[]
@@ -263,10 +347,11 @@ impl Composer {
             from = r.end;
         }
         returned.push_plain(&mut display, end, &text[from..]);
-        self.editor.set_caret(end);
-        self.insert_snapshot(&display, returned)
+        (display, returned)
     }
+}
 
+impl Composer {
     pub(super) fn activate_card(&mut self, at: usize, hit: ToolbarHit) -> ComposerAction {
         let Some(paste) = self.cards.current.marks.get(&at).cloned() else { return ComposerAction::Redraw };
         if hit == ToolbarHit::OpenPaste(at) {
@@ -352,7 +437,7 @@ mod tests {
 
     #[test]
     fn paste_card_count_limit_keeps_the_rest_verbatim() {
-        let mut c = Composer::new(String::new());
+        let mut c = Composer::new(Default::default());
         let body = "a\r\nb\r\nc\r\nd";
         for _ in 0..=MAX_PASTES {
             c.insert_text(body, true);
@@ -365,7 +450,7 @@ mod tests {
 
     #[test]
     fn paste_card_removal_leaves_combining_character_in_place() {
-        let mut c = Composer::new(String::new());
+        let mut c = Composer::new(Default::default());
         c.insert_text("a\nb\nc\nd", true);
         c.insert_text("\u{301}tail", false);
         c.activate_card(0, ToolbarHit::RemovePaste(0));
@@ -379,7 +464,7 @@ mod tests {
 
     #[test]
     fn paste_card_revealed_bytes_follow_outside_edits_and_undo() {
-        let mut c = Composer::new(String::new());
+        let mut c = Composer::new(Default::default());
         let original = "a\r\nb\u{7}\r\nc\r\nd";
         c.insert_text(original, true);
         c.activate_card(0, ToolbarHit::Unpaste(0));
@@ -396,8 +481,33 @@ mod tests {
     }
 
     #[test]
+    fn paste_card_sixteenth_megabyte_reveal_keeps_newest_undo() {
+        let mut c = Composer::new(Default::default());
+        for i in 0..16 {
+            c.editor.select_all();
+            let body = char::from(b'a' + i).to_string().repeat(1024 * 1024);
+            c.insert_text(&body, true);
+            c.activate_card(0, ToolbarHit::Unpaste(0));
+            assert_eq!(c.editor.text(), body);
+        }
+        assert!(c.cards.estimated_bytes <= MAX_UNDO_BYTES);
+        assert_eq!(c.editor.undo_steps(), c.cards.history.len());
+        assert!((2..32).contains(&c.editor.undo_steps()));
+        assert_eq!(undo(&mut c), Outcome::Edited);
+        assert_eq!(c.editor.text(), MARK);
+        assert_eq!(c.cards.current.marks[&0].text.as_ref(), "p".repeat(1024 * 1024));
+        assert_eq!(undo(&mut c), Outcome::Edited);
+        assert_eq!(c.editor.text(), "o".repeat(1024 * 1024));
+        assert!(c.cards.current.marks.is_empty());
+        for _ in 0..2 {
+            assert_eq!(c.edit(|e| if e.redo() { Outcome::Edited } else { Outcome::Unused }), Outcome::Edited);
+        }
+        assert_eq!(c.editor.text(), "p".repeat(1024 * 1024));
+    }
+
+    #[test]
     fn paste_card_undo_and_redo_share_a_bounded_history() {
-        let mut c = Composer::new(String::new());
+        let mut c = Composer::new(Default::default());
         let body = "a".repeat(1024 * 1024);
         for _ in 0..40 {
             c.editor.select_all();
@@ -408,11 +518,11 @@ mod tests {
         for _ in 0..steps {
             assert_eq!(undo(&mut c), Outcome::Edited);
         }
-        assert_eq!(undo(&mut c), Outcome::Redraw);
+        assert_eq!(undo(&mut c), Outcome::Unused);
         assert_eq!(c.text(), body);
         assert_eq!(c.cards.current.marks.len(), 1);
-        let retained: usize = c.cards.history.values().flat_map(Snapshot::bodies).map(|p| p.text.len()).sum();
-        assert!(retained + c.cards.edits.values().sum::<usize>() <= MAX_UNDO_BYTES);
+        assert!(c.cards.estimated_bytes <= MAX_UNDO_BYTES);
+        assert!(!c.editor.can_undo());
         for _ in 0..steps {
             assert_eq!(c.edit(|e| if e.redo() { Outcome::Edited } else { Outcome::Unused }), Outcome::Edited);
         }

@@ -47,10 +47,10 @@ struct SpyPane {
 }
 
 impl SpyPane {
-    fn new(attach: Attach, draft: Option<String>, log: Rc<RefCell<SpyLog>>) -> Self {
+    fn new(attach: Attach, draft: Option<PromptText>, log: Rc<RefCell<SpyLog>>) -> Self {
         Self {
             attach,
-            draft: draft.unwrap_or_default(),
+            draft: draft.unwrap_or_default().full,
             title: None,
             running: false,
             deadline: None,
@@ -159,8 +159,8 @@ impl ChatPane for SpyPane {
         self.title.as_deref()
     }
 
-    fn draft(&self) -> Option<String> {
-        (!self.draft.is_empty()).then(|| self.draft.clone())
+    fn draft(&self) -> Option<PromptText> {
+        (!self.draft.is_empty()).then(|| self.draft.clone().into())
     }
 
     fn attach(&self) -> Attach {
@@ -327,7 +327,7 @@ fn new_opencode_tab_follows_setting_and_handover_follows_setting() {
     let handover_id = st.continue_in_opencode(&session, "## Goal\nCarry on", Path::new("h.md")).unwrap();
     let handover = st.tabs.get(handover_id).unwrap();
     assert!(handover.is_opencode_chat());
-    assert_eq!(handover.opencode_chat.as_ref().unwrap().draft().unwrap(), "## Goal\nCarry on");
+    assert_eq!(handover.opencode_chat.as_ref().unwrap().draft().unwrap().full, "## Goal\nCarry on");
     assert_eq!(handover.opencode.as_deref(), Some(session.cwd.as_path()));
 }
 
@@ -933,7 +933,7 @@ fn missing_session_work_can_be_reviewed_and_copied_without_attaching() {
     let expected = text.clone();
     dialogs::click(&mut app, now, dialogs::NEW_CHAT_DRAFT, 0.0);
     let new = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
-    assert_eq!(new.draft(), Some(expected));
+    assert_eq!(new.draft(), Some(expected.into()));
     assert!(new.attach().session.is_none() && new.attach().unsent.is_empty());
     assert!(app.tabs.get(other).unwrap().opencode_chat.as_ref().unwrap().draft().is_none());
     assert!(app.tabs.get(id).unwrap().opencode_work().parked);

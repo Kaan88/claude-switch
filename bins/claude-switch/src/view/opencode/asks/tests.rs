@@ -1777,7 +1777,7 @@ fn quiet_chat_app() -> crate::state::AppState {
     }
     let mut app = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
     app.opencode_pane_factory =
-        Some(Box::new(|attach, _, _| Box::new(OpenCodePane::with_attach(Box::new(Quiet), attach, String::new()))));
+        Some(Box::new(|attach, _, _| Box::new(OpenCodePane::with_attach(Box::new(Quiet), attach, Default::default()))));
 
     app.opencode_terminal_warned = true;
     app

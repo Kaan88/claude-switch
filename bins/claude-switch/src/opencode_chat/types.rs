@@ -126,10 +126,16 @@ pub struct PromptText {
 impl PromptText {
     /// Other clients can edit the text without replacing our metadata. Bind the
     /// entire range list to the original bytes, including the surrounding text.
-    fn paste_hash(text: &str) -> String {
+    pub(super) fn paste_hash(text: &str, ranges: &[Range<usize>]) -> String {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
-        STANDARD.encode(&hash.as_ref()[..16])
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(&(text.len() as u64).to_be_bytes());
+        hash.update(text.as_bytes());
+        for range in ranges {
+            hash.update(&(range.start as u64).to_be_bytes());
+            hash.update(&(range.end as u64).to_be_bytes());
+        }
+        STANDARD.encode(&hash.finish().as_ref()[..16])
     }
 
     pub fn valid_pastes(text: &str, ranges: &[Range<usize>]) -> bool {
@@ -154,24 +160,35 @@ impl PromptText {
             let [a, b] = pair.as_array()?.as_slice() else { return None };
             ranges.push(usize::try_from(a.as_u64()?).ok()?..usize::try_from(b.as_u64()?).ok()?);
         }
-        (Self::valid_pastes(text, &ranges) && metadata["claudeSwitchPasteHash"].as_str()? == Self::paste_hash(text))
-            .then_some(ranges)
+        (Self::valid_pastes(text, &ranges)
+            && metadata["claudeSwitchPasteHash"].as_str()? == Self::paste_hash(text, &ranges))
+        .then_some(ranges)
     }
 
     pub fn read(value: &Value) -> Self {
-        let full = value["text"].as_str().unwrap_or_default().to_owned();
-        let pastes = Self::read_pastes(&full, &value["metadata"]).unwrap_or_default();
-        Self { full, pastes }
+        Self::from_parts(value["text"].as_str().unwrap_or_default(), &value["metadata"])
+    }
+
+    pub fn from_parts(text: &str, metadata: &Value) -> Self {
+        let pastes = Self::read_pastes(text, metadata).unwrap_or_default();
+        Self { full: text.to_owned(), pastes }
+    }
+
+    pub fn metadata(&self) -> Option<Value> {
+        if Self::valid_pastes(&self.full, &self.pastes) {
+            let pairs: Vec<_> = self.pastes.iter().map(|r| [r.start, r.end]).collect();
+            return Some(serde_json::json!({
+                "claudeSwitchPastes": pairs,
+                "claudeSwitchPasteHash": Self::paste_hash(&self.full, &self.pastes),
+            }));
+        }
+        None
     }
 
     pub fn payload(&self, id: &str) -> Value {
         let mut body = serde_json::json!({ "id": id, "text": self.full });
-        if Self::valid_pastes(&self.full, &self.pastes) {
-            let pairs: Vec<_> = self.pastes.iter().map(|r| [r.start, r.end]).collect();
-            body["metadata"] = serde_json::json!({
-                "claudeSwitchPastes": pairs,
-                "claudeSwitchPasteHash": Self::paste_hash(&self.full),
-            });
+        if let Some(metadata) = self.metadata() {
+            body["metadata"] = metadata;
         }
         body
     }

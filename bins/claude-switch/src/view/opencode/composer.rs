@@ -193,7 +193,7 @@ pub(super) struct Composer {
 }
 
 impl Composer {
-    pub fn new(draft: String) -> Self {
+    pub fn new(draft: PromptText) -> Self {
         let mut editor = TextArea::new()
             .undo_reports(true)
             .line_height(LINE / TEXT_SIZE)
@@ -209,17 +209,13 @@ impl Composer {
         .report_edit(MenuAction::Cut, MENU_CUT, None)
         .report_edit(MenuAction::Paste, MENU_PASTE, None);
         editor.set_context_menu(Some(menu));
-        if !draft.is_empty() {
-            editor.set_text(&draft);
-            let end = editor.text().len();
-            editor.set_caret(end);
-        }
+        let cards = Cards::restore(&mut editor, &draft);
         Self {
             editor,
             area: None,
             hidden: false,
             deferred_returns: Vec::new(),
-            cards: Cards::default(),
+            cards,
             layout: BoxLayout::default(),
             hits: Vec::new(),
             hover: None,
@@ -1468,7 +1464,7 @@ impl Composer {
     }
 
     fn paste_clipboard(&mut self, as_plain: bool) -> ComposerAction {
-        let Some(plain) = platform::clipboard_text().filter(|t| !t.is_empty()) else {
+        let Some(plain) = crate::view::chat::clipboard_plain() else {
             return ComposerAction::Redraw;
         };
         self.paste_from(plain, platform::clipboard_html, as_plain)
