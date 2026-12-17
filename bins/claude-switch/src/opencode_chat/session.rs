@@ -3159,6 +3159,14 @@ impl Chat {
                 if !self.wrong_location {
                     panel.children = self.children.rows.clone();
                     panel.shells = self.conversation.shells();
+                    // Interrupted history can retain the last running part indefinitely.
+                    if self.run == RunState::Broken {
+                        for shell in &mut panel.shells {
+                            if shell.state.active() {
+                                shell.state = super::panels::ChildState::Stopped;
+                            }
+                        }
+                    }
                     let asks = self.asks.snapshot();
                     for row in &mut panel.children {
                         if asks.iter().any(|a| a.key().session == row.id) {

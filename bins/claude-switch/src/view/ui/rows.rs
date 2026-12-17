@@ -327,6 +327,7 @@ pub(super) struct MessageActions {
     pub rewind_all_prompts: bool,
     /// The newest answer: its buttons always show; the other answers' while the pointer is over them.
     pub newest: Option<ItemId>,
+    answers: BTreeSet<ItemId>,
     /// The messages a branch can be made at.
     pub branch: BTreeSet<ItemId>,
     /// The record of which parts of sent messages were pasted (`claude_switch_core::pastes`),
@@ -336,16 +337,19 @@ pub(super) struct MessageActions {
 
 impl MessageActions {
     pub fn of(m: &Model, chat: bool) -> Self {
-        if !chat || m.agent.is_some() {
+        if !chat {
             return Self::default();
         }
-        let (_, newest) = answer_actions(&m.items);
+        let (answers, newest) = answer_actions(&m.items);
+        if m.agent.is_some() {
+            return Self { answers, ..Self::default() };
+        }
         let (rewind, branch) = if m.is_memory() {
             (false, BTreeSet::new())
         } else {
             (true, super::super::model::branch_points(&m.items, &m.chat).map(|(id, _)| id).collect())
         };
-        Self { on: true, rewind, rewind_all_prompts: false, newest, branch, pastes: None }
+        Self { on: true, rewind, rewind_all_prompts: false, newest, answers, branch, pastes: None }
     }
 
     /// Opts an in-memory chat model into the under-prompt Rewind/Undo button without changing
@@ -779,7 +783,7 @@ pub(super) fn answer_actions(items: &BTreeMap<ItemId, Item>) -> (BTreeSet<ItemId
     for (&id, item) in items {
         match item.kind {
             ItemKind::Prompt { synthetic: false, .. } => set.extend(last.take()),
-            ItemKind::Assistant { .. } => last = Some(id),
+            ItemKind::Assistant { thought: false, .. } => last = Some(id),
             _ => {}
         }
     }
@@ -789,6 +793,7 @@ pub(super) fn answer_actions(items: &BTreeMap<ItemId, Item>) -> (BTreeSet<ItemId
 }
 
 mod compact;
+pub(super) use compact::group_start;
 impl Rows<'_> {
     fn shape(&mut self, id: &Id, raw: &str, width: f32, kind: BodyKind, files: Option<&Files>) -> Body {
         if let Some(body) = self.previous.remove(id)

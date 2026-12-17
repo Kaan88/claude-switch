@@ -199,7 +199,7 @@ impl ChatMotion {
     }
 
     pub(super) fn gliding(&self) -> bool {
-        self.glide.is_some()
+        self.glide.is_some() || self.wheel.is_some()
     }
 
     pub(super) fn notch(&mut self, offset: f32, max: f32, dy: f32) -> Option<bool> {

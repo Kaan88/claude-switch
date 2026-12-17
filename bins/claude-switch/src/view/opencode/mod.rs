@@ -1084,10 +1084,11 @@ impl OpenCodePane {
         self.panel.draw_rail(
             p,
             pal,
-            main_area,
+            // Without a composer, the bottom corner belongs to any open card.
+            if self.model.agent.is_some() { conv_rect } else { main_area },
             side_area,
             composer_box,
-            self.ui.motion.sending() || outgoing_rect.h > 0.0 || asks_rect.h > 0.0,
+            self.ui.motion.sending() || outgoing_rect.h > 0.0 || asks_rect.h > 0.0 || revert_rect.h > 0.0,
             &self.status.panels,
             diff,
             bg_mouse,
@@ -2190,6 +2191,14 @@ impl OpenCodePane {
         // Press elsewhere blurs find bar (keeps it open, matching Claude's Chat).
         self.blur_find();
 
+        self.focus_before_press = self.ui.focused;
+        // The rail and chip are painted above the cards.
+        if let Some(ev) = self.panel.pointer_press(x, y, button) {
+            self.asks.clear_focus();
+            self.ui.pointer_lost();
+            return self.handle_panel_event(ev);
+        }
+
         // 5b. Undo confirmation card.
         if self.revert.is_open() {
             if self.revert.contains(x, y) {
@@ -2232,13 +2241,6 @@ impl OpenCodePane {
             }
             let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
             return self.handle_composer_action(act, now);
-        }
-
-        self.focus_before_press = self.ui.focused;
-        // 7b. Side panel rail or collapsed toggle chip.
-        if let Some(ev) = self.panel.pointer_press(x, y, button) {
-            self.ui.pointer_lost();
-            return self.handle_panel_event(ev);
         }
 
         // 8. Conversation area.

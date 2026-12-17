@@ -37,6 +37,7 @@ use viewer::Overlay;
 pub(crate) struct ChatAnchor {
     pub session: String,
     row: Id,
+    tool_toggled: bool,
     pub(super) delta: f32,
     pub message: Option<String>,
     pub pages: u8,
@@ -330,6 +331,7 @@ impl Ui {
         Some(ChatAnchor {
             session: session.to_owned(),
             row: row.id.clone(),
+            tool_toggled: matches!(row.id, Id::Tool(id) if self.tool_expanded.contains(&id)),
             delta: self.offset - row.top,
             message: None,
             pages: 0,
@@ -371,6 +373,12 @@ impl Ui {
     }
 
     pub(in crate::view) fn restore_anchor(&mut self, anchor: ChatAnchor) {
+        if let Id::Tool(id) = anchor.row
+            && anchor.tool_toggled
+        {
+            self.tool_expanded.insert(id);
+        }
+        self.cache = None;
         self.restore_row = Some((anchor.row, anchor.delta));
         self.suspend_motion();
     }
@@ -935,6 +943,11 @@ impl Ui {
             };
             match self.page {
                 Page::Conversation => {
+                    if m.compact.is_some()
+                        && let Some((Id::Tool(id), _)) = self.restore_row
+                    {
+                        self.expanded.extend(rows::group_start(m, id));
+                    }
                     r.conversation(m, &self.expanded, &self.tool_expanded, self.cut.hidden);
                     if r.list.is_empty() && !self.chat && !self.embedded {
                         r.empty(
@@ -1178,6 +1191,7 @@ impl Ui {
         } else {
             self.tool_expanded.insert(id);
         }
+        self.motion.cancel_follow();
         self.tool_jump = Some((id, true));
         self.cache = None;
         self.selection = None;

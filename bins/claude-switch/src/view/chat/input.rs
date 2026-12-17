@@ -246,7 +246,7 @@ impl AppState {
         self.tabs
             .shown()
             .and_then(|tab| tab.pane.as_ref())
-            .is_some_and(|pane| pane.chat.enabled && !(pane.chat.drawer_focus && pane.chat.drawer != Drawer::Closed))
+            .is_some_and(|pane| pane.chat.enabled && !pane.chat.focused_drawer())
     }
 
     pub fn set_chat_layout(&mut self, enabled: bool) {
@@ -1019,6 +1019,7 @@ impl AppState {
             Some(Target::Chat(Control::CommandBackground)) => true,
             Some(Target::Chat(Control::Question(super::question::Hit::Preview(qi)))) => {
                 chat.question.previews.press_for(qi, x, y);
+                self.clear_session_text_focus();
                 true
             }
             // The answer field places its caret and selects as the app's other fields do.
@@ -1136,6 +1137,11 @@ impl AppState {
     }
 
     pub fn chat_control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
+        self.apply_chat_control(cx, control);
+        self.sync_drawer_focus();
+    }
+
+    fn apply_chat_control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
         match control {
             Control::Stop(generation, prompt) => {
                 self.stop_conversation(cx, Some(crate::view::working::Turn(generation, prompt)));

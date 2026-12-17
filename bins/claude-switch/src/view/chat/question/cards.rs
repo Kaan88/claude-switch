@@ -2831,6 +2831,27 @@ mod tests {
         assert!(hits.iter().any(|(_, h)| *h == Hit::CopyPreview(1)));
         assert_eq!(chat(&mut st, id).question.previews.copy_text_for(0, false).as_deref(), Some("cache/\n  tile.png"));
         assert_eq!(chat(&mut st, id).question.previews.copy_text_for(1, false).as_deref(), Some("[LIGHT PREVIEW]"));
+        // A preview selection must get Ctrl+C before a retained transcript selection.
+        st.session_view.text_focus = true;
+        st.tabs.get_mut(id).unwrap().pane.as_mut().unwrap().ui.focused = true;
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        assert!(st.session_key(900., &KeyName::Char('a'), ctrl));
+        assert!(st.tabs.get_mut(id).unwrap().pane.as_ref().unwrap().ui.selected_text().is_some());
+        let r = hits.iter().find(|(_, hit)| *hit == Hit::Preview(0)).unwrap().0;
+        assert!(st.chat_press_at(
+            Some(Target::Chat(Control::Question(Hit::Preview(0)))),
+            r.x + 1.,
+            r.y + 1.,
+            1,
+            Mods::default(),
+            now
+        ));
+        let previews = &mut chat(&mut st, id).question.previews;
+        assert!(previews.drag_to(r.right() - 1., r.bottom() - 1.));
+        assert!(previews.release(None));
+        assert!(previews.copy_text(true).is_some_and(|text| text.contains("cache")));
+        assert!(!st.session_view.text_focus);
+        assert!(!st.session_key(900., &KeyName::Char('c'), ctrl));
         chat(&mut st, id).question.previews.hover_for(1, 1);
         assert_eq!(chat(&mut st, id).question.previews.copy_text_for(0, false).as_deref(), Some("cache/\n  tile.png"));
         assert_eq!(chat(&mut st, id).question.previews.copy_text_for(1, false).as_deref(), Some("[DARK PREVIEW]"));

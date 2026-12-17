@@ -855,7 +855,15 @@ impl AppState {
                 && self.tabs.shown().and_then(|tab| tab.pane.as_ref()).is_some_and(|pane| pane.ui.overlay_open())
     }
 
+    fn sync_drawer_focus(&mut self) {
+        if self.session_view.text_focus && self.chat_active() && !self.chat_takes_input() {
+            self.clear_session_text_focus();
+        }
+    }
+
     pub fn session_key(&mut self, width: f32, name: &KeyName, mods: Mods) -> bool {
+        // Automatic drawer opens can also transfer focus between key events.
+        self.sync_drawer_focus();
         // The details conversation has the keys it was clicked for only while the Sessions page
         // keeps the keyboard there: once Tab, Ctrl+F or typing moved it, the reader lets go.
         let list = self.focus == crate::state::Focus::List;
