@@ -33,6 +33,7 @@ use scroll::{Drag, GUTTER, Scrollbar, Surface, Visibility};
 use viewer::Overlay;
 
 /// Kept by the tab across pane replacements. No anchor means follow the end.
+#[derive(Clone)]
 pub(crate) struct ChatAnchor {
     pub session: String,
     row: Id,
@@ -102,8 +103,8 @@ enum Action {
 }
 
 pub(super) struct ChatPosition {
-    offset: f32,
-    follow: Follow,
+    pub(super) anchor: Option<ChatAnchor>,
+    navigated: bool,
     expanded: BTreeSet<ItemId>,
     tools: BTreeSet<ItemId>,
 }
@@ -442,18 +443,26 @@ impl Ui {
         None
     }
 
-    pub(super) fn switch_chat_transcript(&mut self, restore: Option<ChatPosition>) -> ChatPosition {
+    pub(super) fn switch_chat_transcript(
+        &mut self,
+        anchor: Option<ChatAnchor>,
+        restore: Option<ChatPosition>,
+    ) -> ChatPosition {
         let saved = ChatPosition {
-            offset: self.offset,
-            follow: self.follow,
+            anchor,
+            navigated: std::mem::take(&mut self.navigated),
             expanded: std::mem::take(&mut self.expanded),
             tools: std::mem::take(&mut self.tool_expanded),
         };
+        self.restore_row = None;
+        self.suspend_motion();
         self.show(Page::Conversation);
         self.find_close();
         if let Some(pos) = restore {
-            self.offset = pos.offset;
-            self.follow = pos.follow;
+            self.navigated = pos.navigated;
+            if let Some(anchor) = pos.anchor {
+                self.restore_anchor(anchor);
+            }
             self.expanded = pos.expanded;
             self.tool_expanded = pos.tools;
         }

@@ -3028,7 +3028,10 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     port.push_status(st.clone());
     let mut root = sample_items();
     root.extend((1..30).map(|i| (ItemId { offset: 100 + i * 10, block: 0 }, assistant_item("A long conversation."))));
-    port.push(Update::Items { reset: true, upsert: root.clone(), remove: vec![] });
+    let ids = Arc::new(
+        root.iter().map(|(id, _)| (id.offset, format!("m{}", id.offset))).collect::<std::collections::BTreeMap<_, _>>(),
+    );
+    port.push(Update::Items { message_ids: ids.clone(), reset: true, upsert: root.clone(), remove: vec![] });
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "keep this".into());
     let now = Instant::now();
     for side in [Side::Shells, Side::Tasks, Side::Files, Side::Agents] {
@@ -3057,7 +3060,7 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     click(&mut pane, r, now);
     assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
     st.panels.viewing = Some("ses_child".into());
-    port.push(Update::Items { reset: true, upsert: vec![], remove: vec![] });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: vec![], remove: vec![] });
     port.push_status(st.clone());
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
@@ -3070,7 +3073,7 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
 
     st.panels.viewing = None;
     st.panels.children[0].state = ChildState::Unknown;
-    port.push(Update::Items { reset: true, upsert: root, remove: vec![] });
+    port.push(Update::Items { message_ids: ids, reset: true, upsert: root, remove: vec![] });
     port.push_status(st);
     pane.drain();
     draw(&mut pane);
@@ -3079,6 +3082,38 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     assert_eq!(pane.ui.test_content_height(), height);
     assert!(!pane.conv_focused);
     assert!(pane.working_deadline.is_none());
+}
+
+#[test]
+fn back_from_child_restores_root_message_after_prepend_and_resize() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    let now = Instant::now();
+    let mut pane = navigation_pane(&port, now);
+    pane.wheel(300., 200., 0., 1000., now);
+    let old = pane.anchor().unwrap();
+    let mut st = ready_status();
+    st.panels.viewing = Some("ses_child".into());
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: vec![], remove: vec![] });
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 750., 700., 1., now);
+    assert_eq!(pane.anchor().unwrap().message, old.message);
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::ViewChild(None)]);
+    st.panels.viewing = None;
+    port.push(Update::Items {
+        message_ids: Arc::new((-10i64..=50).map(|i| ((i + 100) as u64, format!("m{i}"))).collect()),
+        reset: true,
+        upsert: (90..=150).map(|offset| (ItemId { offset, block: 0 }, prompt_item("A transcript message"))).collect(),
+        remove: vec![],
+    });
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 750., 700., 1., now);
+    let restored = pane.anchor().unwrap();
+    assert_eq!(restored.message, old.message);
+    assert_eq!(restored.delta, old.delta);
 }
 
 #[test]
@@ -3098,7 +3133,7 @@ fn child_reader_disables_editor_menu_popup_ime_and_wheel() {
     assert!(pane.composer.popup_open());
     st.panels.viewing = Some("ses_child".into());
     let items = (1..60).map(|offset| (ItemId { offset, block: 0 }, assistant_item("Text"))).collect();
-    port.push(Update::Items { reset: true, upsert: items, remove: vec![] });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: vec![] });
     port.push_status(st);
     pane.drain();
     draw(&mut pane);

@@ -163,6 +163,9 @@ pub struct OpenCodePane {
     ui: Ui,
     status: Status,
     message_ids: std::sync::Arc<std::collections::BTreeMap<u64, String>>,
+    // Items can already belong to the child when Status switches the view.
+    // Anchor the rows on screen against the map that produced them.
+    painted_ids: std::sync::Arc<std::collections::BTreeMap<u64, String>>,
     /// Session ID generated before the first send on a new tab; persisted in `Attach.planned_session`
     /// until the core confirms a real `status.session`.
     planned_session: Option<String>,
@@ -260,6 +263,7 @@ impl OpenCodePane {
             ui,
             status,
             message_ids: Default::default(),
+            painted_ids: Default::default(),
             planned_session,
             pending_ops: Vec::new(),
             next_operation: 1,
@@ -368,11 +372,16 @@ impl OpenCodePane {
                             self.lost_press();
                             if st.panels.viewing.is_some() {
                                 self.composer.hide();
-                                let pos = self.ui.switch_chat_transcript(None);
+                                let pos = self.ui.switch_chat_transcript(self.anchor(), None);
                                 self.root_position.get_or_insert((pos, self.conv_focused));
                                 self.conv_focused = true;
-                            } else if let Some((pos, focus)) = self.root_position.take() {
-                                self.ui.switch_chat_transcript(Some(pos));
+                            } else if let Some((mut pos, focus)) = self.root_position.take() {
+                                if let Some(a) = &mut pos.anchor
+                                    && (st.session.as_ref() != Some(&a.session) || !self.locate_message(a))
+                                {
+                                    pos.anchor = None;
+                                }
+                                self.ui.switch_chat_transcript(None, Some(pos));
                                 self.conv_focused = focus;
                             }
                             self.conv_menu = None;
@@ -978,6 +987,7 @@ impl OpenCodePane {
         } else if conv_rect.h > 0.0 {
             self.ui.set_empty_line(self.empty_conversation_line());
             self.ui.draw(p, pal, conv_rect, &mut self.model, bg_mouse, now, motion);
+            self.painted_ids = self.message_ids.clone();
             self.flush_earlier();
             self.draw_find_bar(p, pal, conv_rect, focused);
         }
@@ -1618,6 +1628,13 @@ impl OpenCodePane {
             find.focused = false;
         }
         self.find_input.close_menu();
+    }
+
+    fn locate_message(&self, anchor: &mut crate::view::ChatAnchor) -> bool {
+        let Some(message) = &anchor.message else { return false };
+        let Some((&offset, _)) = self.message_ids.iter().find(|(_, id)| *id == message) else { return false };
+        anchor.item().offset = offset;
+        true
     }
 
     fn flush_earlier(&mut self) {
@@ -2850,19 +2867,23 @@ impl ChatPane for OpenCodePane {
     }
 
     fn anchor(&self) -> Option<crate::view::ChatAnchor> {
+        if let Some((root, _)) = &self.root_position {
+            return root.anchor.clone();
+        }
         let mut anchor = self.ui.anchor(self.status.session.as_deref()?)?;
-        anchor.message = Some(self.message_ids.get(&anchor.item().offset)?.clone());
+        anchor.message = Some(self.painted_ids.get(&anchor.item().offset)?.clone());
         Some(anchor)
     }
 
     fn restore_anchor(&mut self, pending: &mut Option<crate::view::ChatAnchor>) {
+        if self.model.agent.is_some() {
+            return;
+        }
         let Some(mut anchor) = pending.take() else { return };
         if self.ui.navigated() || self.status.session.as_ref() != Some(&anchor.session) {
             return;
         }
-        let Some(message) = anchor.message.as_ref() else { return };
-        if let Some((&offset, _)) = self.message_ids.iter().find(|(_, id)| *id == message) {
-            anchor.item().offset = offset;
+        if self.locate_message(&mut anchor) {
             self.ui.restore_anchor(anchor);
             return;
         }

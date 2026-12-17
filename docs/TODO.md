@@ -110,11 +110,6 @@ Paths are relative to `bins/claude-switch/src/`.
   older, empty list reply lands: the worker keeps the request but publishes the stale absence, so the view
   settles the draft as closed and recreates an empty field. The answer stays in Review unfinished work, but
   editing is interrupted. Needs a slow list reply.
-- **Unlikely** — `view/ui.rs`. Open a child while an earlier root page is loading,
-  or change the window width substantially while reading a child. Back restores
-  the root pixel offset, which can now point at a different message. After both
-  branches merge, reuse the tab-held message anchor from
-  `fix/opencode-attention-pulse` for Chat ⇄ Terminal.
 - **Unlikely** — `opencode_chat/session/children.rs`. With more than 128 sessions
   active on one server, the global active snapshot cache can fill before it
   reaches this root's children. A running child can appear Unknown, including
@@ -361,6 +356,10 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **OpenCode Back from a child** restores the root message and offset within it
+  using the same session and message anchor as Chat ⇄ Terminal. An offscreen test
+  covers prepended history, reassigned local offsets and a width change.
 
 - **Medium, OpenCode delayed child confirmation** — a child finishing after the
   active snapshot but before the parent lookup could appear Running again. The

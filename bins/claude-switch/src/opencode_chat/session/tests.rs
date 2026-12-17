@@ -3656,6 +3656,17 @@ fn paged_descendants_are_confirmed_before_reading_and_child_stream_is_isolated()
     h.feed(Input::Command(Command::ViewChild(Some("ses_three".into()))));
     let (history, _) = h.take_call(|r| matches!(r,Request::Messages{session,..} if session=="ses_three")).unwrap();
     h.reply(history, Ok(json!({"data":[]})));
+    let mut attention = crate::attention::TabAttention::default();
+    h.feed(event(
+        "permission.asked",
+        json!({"sessionID":"ses_two","id":"per_nested","action":"shell","resources":["ls"],"save":[]}),
+    ));
+    assert!(attention.observe_chat(&h.status, false));
+    assert!(attention.marked);
+    assert!(!attention.observe_chat(&h.status, false));
+    h.feed(event("permission.replied", json!({"sessionID":"ses_two","requestID":"per_nested","id":"per_nested"})));
+    assert!(!attention.observe_chat(&h.status, false));
+    assert!(!attention.marked);
     h.feed(event(
         "session.text.ended",
         json!({"sessionID":"ses_three","assistantMessageID":"msg_child","text":"private turn"}),

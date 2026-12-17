@@ -5,7 +5,6 @@
 - Fixed thin horizontal gaps between added or removed lines in expanded file edits in Claude and OpenCode chats.
 - **OpenCode chat** groups tools and notices into expandable Compact summaries. Open a subagent from its timeline row or the Agents tab to follow its live, read-only transcript and return with Back. The side panel also has Tasks, Shells and Files tabs, with running counts for agents and shells.
 - Both chats now glide between mouse wheel notches at the display cadence. Touchpad scrolling stays under your fingers.
-
 - OpenCode chat tabs now use the same waiting marks and notification settings as Claude for permissions, questions, finished or failed turns and deleted sessions. OpenCode terminal tabs respond to bells.
 - Both chats give the Working line a slightly stronger pulse with a hint of the theme accent. Reduced motion keeps it still.
 - Returning to either chat shows new text and cards immediately, at the bottom or where you were reading. Only updates that arrive in view glide or fade in.
