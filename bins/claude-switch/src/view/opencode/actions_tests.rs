@@ -168,7 +168,7 @@ fn slash_menu_opens_filters_fills_and_dispatches_server_and_unknown_commands() {
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     let cmds = port.take_commands();
     assert!(
-        matches!(cmds.as_slice(), [Command::Send { text, .. }] if text == "/not-registered foo"),
+        matches!(cmds.as_slice(), [Command::Send { text, .. }] if text.full == "/not-registered foo"),
         "unknown slash line must send as normal prompt, got: {cmds:?}"
     );
 
@@ -477,7 +477,7 @@ fn builtin_slash_commands_never_discard_trailing_text_or_existing_draft() {
         assert!(!pane.revert_confirm_open(), "must not open undo card for {line:?}");
         let cmds = port.take_commands();
         assert!(
-            matches!(cmds.as_slice(), [Command::Send { text, .. }] if text == line),
+            matches!(cmds.as_slice(), [Command::Send { text, .. }] if text.full == line),
             "built-in prefix with trailing text must send full draft intact for {line:?}, got: {cmds:?}"
         );
     }
@@ -671,13 +671,13 @@ fn sending_while_revert_staged_asks_before_committing_and_blocks_compact_and_sla
     assert_eq!(pane.draft(), "");
     assert!(outcome.checkpoint_send);
     assert!(port.take_commands().is_empty());
-    assert_eq!(pane.attach().unsent[0].text, "New branch prompt");
+    assert_eq!(pane.attach().unsent[0].text.full, "New branch prompt");
     pane.tag_staged_ops(1);
     assert!(!pane.dispatch_staged_ops(0));
     assert!(pane.dispatch_staged_ops(1));
     let cmds = port.take_commands();
     assert!(
-        matches!(cmds.as_slice(), [Command::SendCommitRevert { text, .. }] if text == "New branch prompt"),
+        matches!(cmds.as_slice(), [Command::SendCommitRevert { text, .. }] if text.full == "New branch prompt"),
         "confirmed send while staged must emit Command::SendCommitRevert, got: {cmds:?}"
     );
 }
@@ -747,7 +747,7 @@ fn slash_and_compact_wait_for_the_checkpoint_and_their_own_acknowledgement() {
     let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
     assert!(ChatPane::key(&mut pane, now, &enter).checkpoint_send);
     pane.tag_staged_ops(1);
-    assert_eq!(pane.attach().unsent[0].text, "/review src");
+    assert_eq!(pane.attach().unsent[0].text.full, "/review src");
     assert!(port.take_commands().is_empty());
     assert!(pane.dispatch_staged_ops(1));
     assert!(matches!(port.take_commands().as_slice(), [Command::Slash { operation: 1, .. }]));
@@ -763,7 +763,7 @@ fn slash_and_compact_wait_for_the_checkpoint_and_their_own_acknowledgement() {
     port.push(Update::Status(Box::new(Status { acknowledged_operation: 1, ..status.clone() })));
     assert!(pane.drain());
     assert_eq!(pane.attach().unsent.len(), 1);
-    assert_eq!(pane.attach().unsent[0].text, "/compact");
+    assert_eq!(pane.attach().unsent[0].text.full, "/compact");
     port.push(Update::Status(Box::new(Status { acknowledged_operation: 2, ..status })));
     assert!(pane.drain());
     assert!(pane.attach().unsent.is_empty());

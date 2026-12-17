@@ -11,6 +11,7 @@ pub(crate) mod look;
 pub(crate) mod model;
 pub mod opencode;
 mod outputs;
+mod pasted;
 mod pictures;
 mod preview;
 pub mod reader;

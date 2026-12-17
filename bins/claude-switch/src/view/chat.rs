@@ -39,6 +39,7 @@ mod terminal_card;
 mod undo;
 mod welcome;
 
+pub(in crate::view) use super::pasted::{line_breaks, paste_summary};
 pub(crate) use clipboard::copy_text;
 pub(crate) use commands::handover_plugin_installed;
 pub(crate) use commands::valid_name as valid_command_name;
@@ -48,8 +49,8 @@ pub use input::Control;
 pub use input::layout_shortcut;
 pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
+pub(in crate::view) use paint::button;
 pub use paint::strip_button;
-pub(in crate::view) use pasted::{line_breaks, paste_summary};
 pub(in crate::view) use queued::Each as QueuedEach;
 pub(in crate::view) use queued::Shown as QueuedShown;
 #[cfg(test)]

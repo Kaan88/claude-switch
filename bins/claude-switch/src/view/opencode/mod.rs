@@ -32,7 +32,8 @@ use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
-    Attach, Command, LinkState, Outgoing, Port, REVERT_CHANGED, RevertInfo, RunState, SendState, Status, Unsent, Update,
+    Attach, Command, LinkState, Outgoing, Port, PromptText, REVERT_CHANGED, RevertInfo, RunState, SendState, Status,
+    Unsent, Update,
 };
 use crate::opencode_chat_tab::{ChatPane, Drained, DrawCtx, HostAction, InputOutcome};
 use crate::termfind::{Bar as FindBar, FindControl};
@@ -561,10 +562,10 @@ impl OpenCodePane {
                     Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
                 }
                 StagedOpKind::Slash { name, text, .. } => {
-                    Command::Slash { operation, id, name, text, raw: record.text.clone() }
+                    Command::Slash { operation, id, name, text, raw: record.text.full.clone() }
                 }
                 StagedOpKind::Compact { .. } => {
-                    Command::Compact { operation, id, raw: restore_draft.then(|| record.text.clone()) }
+                    Command::Compact { operation, id, raw: restore_draft.then(|| record.text.full.clone()) }
                 }
                 StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
             };
@@ -1776,12 +1777,16 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::OpenPaste(paste) => {
+                self.ui.open_pasted(paste.detail().to_owned(), paste.text.clone());
+                Some(PaneEvent::Redraw)
+            }
             ComposerAction::Copy(text) => Some(PaneEvent::Copy(text)),
             ComposerAction::Cut(text) => Some(PaneEvent::Cut(text)),
         }
     }
 
-    fn stage_prompt(&mut self, text: String, handover: bool) {
+    fn stage_prompt(&mut self, text: PromptText, handover: bool) {
         if self.status.session.is_none() && self.planned_session.is_none() {
             self.planned_session = Some(crate::opencode_chat::new_session_id());
         }
@@ -1843,7 +1848,7 @@ impl OpenCodePane {
                     self.composer.set_notice(REVERT_CHANGED);
                     return Some(PaneEvent::Redraw);
                 }
-                if self.draft() != text {
+                if self.composer.prompt() != text {
                     self.composer.set_notice("The message changed. Send again to confirm the updated draft.");
                     return Some(PaneEvent::Redraw);
                 }

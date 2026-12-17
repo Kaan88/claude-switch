@@ -546,7 +546,7 @@ impl AppState {
     }
 }
 
-pub(super) fn button(p: &mut Painter, pal: &Palette, r: Rect, label: &str, hot: bool, selected: bool) {
+pub(in crate::view) fn button(p: &mut Painter, pal: &Palette, r: Rect, label: &str, hot: bool, selected: bool) {
     p.rbox(
         r,
         5.0,

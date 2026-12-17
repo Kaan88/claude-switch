@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::opencode_chat::types::{Outgoing, RequestError, SendState, Unsent};
+use crate::opencode_chat::types::{Outgoing, PromptText, RequestError, SendState, Unsent};
 
 pub(super) const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub(super) const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -60,7 +60,7 @@ pub(super) enum OutPhase {
 #[derive(Clone, Debug)]
 pub(super) struct OutboxEntry {
     pub id: String,
-    pub text: String,
+    pub text: PromptText,
     pub phase: OutPhase,
     /// Pending user wish while an HTTP call or verification check is still open.
     pub wish: Option<PendingWish>,
@@ -110,7 +110,7 @@ impl OutboxEntry {
 /// Result of resolving or mutating an outbox entry.
 #[derive(Default)]
 pub(super) struct OutboxActions {
-    pub put_back: Vec<(String, String)>,
+    pub put_back: Vec<(String, PromptText)>,
     pub notice: Option<String>,
     /// Prompts that should now be cancelled on the server (`CancelInbox`).
     pub cancel_on_server: Vec<String>,
@@ -320,7 +320,7 @@ impl Outbox {
         self.entries.iter().any(|e| matches!(e.phase, OutPhase::InFlight { .. }))
     }
 
-    pub(super) fn enqueue_new(&mut self, id: String, text: String, has_session: bool) {
+    pub(super) fn enqueue_new(&mut self, id: String, text: PromptText, has_session: bool) {
         let phase = if has_session {
             OutPhase::WaitingToSend { retry_at: None, retries: 0 }
         } else {
@@ -330,7 +330,13 @@ impl Outbox {
     }
 
     /// Records an explicit user-confirmed `SendCommitRevert` prompt already dispatched in flight.
-    pub(super) fn enqueue_commit_revert_in_flight(&mut self, id: String, text: String, ticket: u64, generation: u64) {
+    pub(super) fn enqueue_commit_revert_in_flight(
+        &mut self,
+        id: String,
+        text: PromptText,
+        ticket: u64,
+        generation: u64,
+    ) {
         self.entries.push(OutboxEntry {
             id,
             text,
@@ -368,7 +374,7 @@ impl Outbox {
     /// Returns the earliest pending `(id, text)` ready to send as `Request::Prompt`, preserving
     /// strict order: never dispatches while an earlier `Prompt` is `InFlight`, and never
     /// overtakes an earlier `WaitingToSend` whose retry deadline has not yet elapsed.
-    pub(super) fn next_to_send(&self, now: Instant) -> Option<(String, String)> {
+    pub(super) fn next_to_send(&self, now: Instant) -> Option<(String, PromptText)> {
         if self.has_in_flight_prompt() {
             return None;
         }
@@ -599,7 +605,7 @@ impl Outbox {
         if already_in_conversation || self.was_returned(inbox_id) {
             return actions;
         }
-        let text = item.get("payload").and_then(|p| p.get("text")).and_then(Value::as_str).unwrap_or("").to_owned();
+        let text = PromptText::read(&item["payload"]);
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == inbox_id) {
             if !text.is_empty() && entry.text.is_empty() {
                 entry.text = text;
@@ -631,7 +637,7 @@ impl Outbox {
     }
 
     /// Handles `session.inbox.delivered` SSE event. Returns `(delivered_user_text, synthetic_item, actions)`.
-    pub(super) fn on_inbox_delivered(&mut self, inbox_id: &str) -> (Option<String>, Option<Value>, OutboxActions) {
+    pub(super) fn on_inbox_delivered(&mut self, inbox_id: &str) -> (Option<PromptText>, Option<Value>, OutboxActions) {
         let mut actions = OutboxActions::default();
         if let Some(synth) = self.synthetic_inbox.remove(inbox_id) {
             return (None, Some(synth), actions);
@@ -712,7 +718,7 @@ impl Outbox {
             if in_conversation.contains(id) || self.was_returned(id) {
                 continue;
             }
-            let text = item.get("payload").and_then(|p| p.get("text")).and_then(Value::as_str).unwrap_or("").to_owned();
+            let text = PromptText::read(&item["payload"]);
             if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
                 live_user_ids.insert(id.to_owned());
                 self.inbox_changes.insert(id.to_owned(), sequence);

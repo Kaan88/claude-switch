@@ -1573,8 +1573,7 @@ impl Chat {
     /// A shell line or a command (`/model`, `!`) is pasted as copied: Markdown around it would
     /// run as command substitution or hide the slash (review of 2026-12-01, F13).
     pub(super) fn takes_plain_paste(&self) -> bool {
-        let draft = self.editor.text.trim_start();
-        self.shell_mode || draft.starts_with('/') || draft.starts_with('!')
+        self.shell_mode || crate::view::pasted::command(&self.editor.text)
     }
 
     pub(super) fn paste_from(
@@ -1713,16 +1712,13 @@ impl Chat {
 
     /// What the box's selection copies: its text, each card's paste in place of its mark.
     pub(super) fn selected_text(&self) -> String {
-        let range = self.editor.selection();
-        let mut out = String::new();
-        let mut start = range.start;
-        for (&at, paste) in self.editor.pastes.range(range.clone()) {
-            out.push_str(&self.editor.text[start..at]);
-            out.push_str(&paste.text);
-            start = at + super::pasted::SLOT.len();
-        }
-        out.push_str(&self.editor.text[start..range.end]);
-        out
+        crate::view::pasted::expand(
+            &self.editor.text,
+            &self.editor.pastes,
+            self.editor.selection(),
+            super::pasted::SLOT,
+        )
+        .0
     }
 
     pub(super) fn editor_point(&self, x: f32, y: f32) -> (f32, f32) {

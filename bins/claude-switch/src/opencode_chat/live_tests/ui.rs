@@ -111,9 +111,12 @@ impl Ui {
         self.input(None);
     }
     fn shot(&mut self, name: &str) {
+        self.shot_at(name, 1.0);
+    }
+    fn shot_at(&mut self, name: &str, scale: f32) {
         use crate::view::{Reading, look};
         let app = &mut self.app;
-        let size = readme_shots::Size { w: 1280., h: 800., scale: 1. };
+        let size = readme_shots::Size { w: 1280., h: 800., scale };
         let now = Instant::now();
         let mut bmp = readme_shots::frame_at(app, &mut Default::default(), now, size);
         let pal = *app.pal();
@@ -416,4 +419,37 @@ pub(super) fn parallel_subagents() {
         ui.wait("13 completed agents", |_, v| all_in(v, ChildState::Finished));
     }
     reopened.shot("subagents-completed");
+}
+
+pub(super) fn paste_card() {
+    let mut ui = Ui::new();
+    ui.app.open_opencode_chat_tab(Attach { folder: ui.folder.clone(), ..Default::default() }, None).unwrap();
+    ui.ready();
+    let prefix = "[SCENARIO:paste] Review this log: ";
+    let paste = (1..=8).map(|n| format!("Build step {n} completed")).collect::<Vec<_>>().join("\n");
+    let suffix = " Any missing steps?";
+    let full = format!("{prefix}{paste}{suffix}");
+    ui.input(Some(prefix));
+    ui.input(Some(&paste));
+    ui.input(Some(suffix));
+    ui.shot_at("draft-100", 1.);
+    ui.shot_at("draft-150", 1.5);
+    ui.input(None);
+    ui.wait("model reply", |_, v| v.replies() > 0 && v.status.run == RunState::Idle);
+    let check = |items: &BTreeMap<ItemId, Item>| {
+        assert!(items.values().any(|i| matches!(&i.kind,ItemKind::Prompt{text,pastes,..}
+            if text==&full && pastes.len()==1 && text.get(pastes[0].clone())==Some(paste.as_str()))));
+        assert!(
+            items.values().any(|i| matches!(&i.kind,ItemKind::Assistant{markdown,thought:false}
+            if markdown.contains(&full))),
+            "the model must echo the full message"
+        );
+    };
+    check(&ui.latest.lock().unwrap().lock().unwrap().items);
+    ui.shot_at("sent-100", 1.);
+    ui.shot_at("sent-150", 1.5);
+    let session = ui.app.tabs.shown().unwrap().opencode_chat_session();
+    let mut reopened = WindowChat::open(&ui.hub, Attach { folder: ui.folder.clone(), session, ..Default::default() });
+    reopened.wait_until(TIMEOUT, "reopened prompt", |w| w.count_prompt(&full) == 1);
+    check(&reopened.items);
 }

@@ -444,7 +444,7 @@ impl crate::tabs::Tab {
             }
             for message in attach.unsent {
                 let status = if message.cancelling { "Take Back pending" } else { "Delivery unconfirmed" };
-                parts.push(format!("{status}\n{}", message.text));
+                parts.push(format!("{status}\n{}", message.text.full));
             }
         }
         parts.extend(self.review_answers());

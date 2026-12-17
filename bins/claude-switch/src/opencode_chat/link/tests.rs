@@ -900,3 +900,14 @@ fn all_folders_stalled_page_has_one_deadline() {
     assert!(super::list_all(fast_config(reg), Duration::from_millis(250)).unwrap_err().contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(3));
 }
+
+#[test]
+fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
+    use crate::opencode_chat::types::PromptText;
+    let full = "Ç: a\nb\nc\nd 🐈".to_owned();
+    let text = PromptText { full: full.clone(), pastes: std::iter::once(4..11).collect() };
+    let request = Request::Prompt { session: "ses_001".into(), id: "msg_001".into(), text: text.clone() };
+    let body = encode_request(&request).unwrap().body.unwrap();
+    assert_eq!(body, json!({"id":"msg_001","text":full,"metadata":{"claudeSwitchPastes":[[4,11]]}}));
+    assert_eq!(PromptText::read(&body), text);
+}

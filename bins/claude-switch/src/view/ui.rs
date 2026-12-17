@@ -408,6 +408,13 @@ impl Ui {
     }
 
     #[cfg(test)]
+    pub(super) fn test_paste(&self) -> Option<(Rect, &str)> {
+        let (rect, _) = self.hits.iter().find(|(_, a)| matches!(a, Action::Pasted(..)))?;
+        let row = self.rows.iter().find(|r| !r.pastes.is_empty())?;
+        Some((*rect, row.copy_source()?))
+    }
+
+    #[cfg(test)]
     pub(super) fn test_back_rect(&self) -> Option<Rect> {
         self.hits.iter().find_map(|(r, a)| matches!(a, Action::Back).then_some(*r))
     }

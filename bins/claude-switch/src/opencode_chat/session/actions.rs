@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::opencode_chat::types::{CommandInfo, CompactionState, RevertBusy, RevertFile, RevertInfo};
+use crate::opencode_chat::types::{CommandInfo, CompactionState, PromptText, RevertBusy, RevertFile, RevertInfo};
 
 pub(super) const MAX_COMMAND_CATALOG_RETRIES: u8 = 2;
 pub(super) const REVERT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,7 +33,7 @@ pub(super) struct PendingSlashCommand {
 pub(super) struct PendingRevertStage {
     pub message_id: String,
     pub files: bool,
-    pub restore_text: Option<String>,
+    pub restore_text: Option<PromptText>,
     pub waiting_for_idle: bool,
     pub wait_deadline: Option<Instant>,
 }
@@ -54,7 +54,7 @@ pub(super) struct ActionsState {
     pub pending_revert_stage: Option<PendingRevertStage>,
     /// Tracks a `RevertStage` we initiated so `Update::PutBack` is emitted strictly once whether
     /// `session.revert.staged` or the HTTP 200 arrives first.
-    staged_put_back: Option<(String, String)>,
+    staged_put_back: Option<(String, PromptText)>,
 }
 
 /// Outcome of disconnecting while action state is active.
@@ -183,13 +183,13 @@ impl ActionsState {
         }
     }
 
-    pub(super) fn arm_put_back(&mut self, message_id: String, text: String) {
+    pub(super) fn arm_put_back(&mut self, message_id: String, text: PromptText) {
         if !text.is_empty() {
             self.staged_put_back = Some((message_id, text));
         }
     }
 
-    pub(super) fn take_put_back_for(&mut self, message_id: &str) -> Option<String> {
+    pub(super) fn take_put_back_for(&mut self, message_id: &str) -> Option<PromptText> {
         if self.staged_put_back.as_ref().is_some_and(|(id, _)| id == message_id) {
             self.staged_put_back.take().map(|(_, text)| text)
         } else {

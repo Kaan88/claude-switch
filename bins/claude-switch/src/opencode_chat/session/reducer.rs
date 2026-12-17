@@ -11,7 +11,7 @@ use super::tools::{
     ToolPart, WireToolStatus, extract_content_text, extract_error_text, truncate_bytes, truncate_output,
 };
 use crate::opencode_chat::panels::{TokenBreakdown, parse_cost_nanos, parse_token_breakdown};
-use crate::opencode_chat::types::{ModelRef, Update};
+use crate::opencode_chat::types::{ModelRef, PromptText, Update};
 
 /// Initial offset leaves ~1 billion messages of stride-1024 room in front for `Earlier` pages.
 const INITIAL_OFFSET_BASE: u64 = 1u64 << 40;
@@ -221,7 +221,7 @@ impl AssistantPart {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MessageBody {
     User {
-        text: String,
+        text: PromptText,
     },
     Synthetic {
         kind: NoticeKind,
@@ -257,9 +257,10 @@ impl StoredMessage {
         self.id.len()
             + 48
             + match &self.body {
-                MessageBody::User { text }
-                | MessageBody::Synthetic { text, .. }
-                | MessageBody::Compaction { text, .. } => text.len(),
+                MessageBody::User { text } => {
+                    text.len() + text.pastes.len() * std::mem::size_of::<std::ops::Range<usize>>()
+                }
+                MessageBody::Synthetic { text, .. } | MessageBody::Compaction { text, .. } => text.len(),
                 MessageBody::Assistant(a) => a.approx_bytes(),
                 MessageBody::Idle { outcome, error } => outcome.len() + error.as_ref().map_or(0, |e| e.message.len()),
                 MessageBody::Control => 0,
@@ -424,10 +425,10 @@ impl Conversation {
         }
     }
 
-    pub(super) fn user_message_text(&self, id: &str) -> Option<&str> {
+    pub(super) fn user_message_text(&self, id: &str) -> Option<&PromptText> {
         let &idx = self.index.get(id)?;
         match &self.messages[idx].body {
-            MessageBody::User { text } => Some(text.as_str()),
+            MessageBody::User { text } => Some(text),
             _ => None,
         }
     }
@@ -481,7 +482,7 @@ impl Conversation {
     }
 
     /// Inserts or updates a delivered user prompt message from `session.inbox.delivered`.
-    pub(super) fn upsert_user_message(&mut self, id: String, text: String, created_ms: Option<i64>) {
+    pub(super) fn upsert_user_message(&mut self, id: String, text: PromptText, created_ms: Option<i64>) {
         let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(&id) {
             let msg = &mut self.messages[idx];
@@ -1169,9 +1170,9 @@ impl Conversation {
                         Item {
                             timestamp: ts,
                             kind: ItemKind::Prompt {
-                                text: text.clone(),
+                                text: text.full.clone(),
                                 uuid: Some(msg.id.clone()),
-                                pastes: Vec::new(),
+                                pastes: text.pastes.clone(),
                                 pictures: Vec::new(),
                                 synthetic: false,
                                 queued: false,
@@ -1470,7 +1471,7 @@ fn assign_between_anchors(anchors: &[Option<u64>], min_bound: Option<u64>) -> Op
 
 enum ParsedWireBody {
     User {
-        text: String,
+        text: PromptText,
     },
     Synthetic {
         kind: NoticeKind,
@@ -1520,12 +1521,12 @@ fn parse_wire_message(value: &Value) -> Option<ParsedWireMessage> {
     let ty = obj.get("type").and_then(Value::as_str)?;
     let body = match ty {
         "user" => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .or_else(|| obj.get("payload").and_then(|p| p.get("text")).and_then(Value::as_str))
-                .unwrap_or("");
-            ParsedWireBody::User { text: bound_part_text(text) }
+            let mut text = PromptText::read(if value["text"].is_string() { value } else { &value["payload"] });
+            if text.len() > MAX_PART_TEXT_BYTES {
+                text.full = bound_part_text(&text);
+                text.pastes.clear();
+            }
+            ParsedWireBody::User { text }
         }
         "synthetic" => {
             let (kind, text) = format_synthetic_message(value);

@@ -13,7 +13,7 @@ use mdshared_ui::host::Button;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::Palette;
 
-use crate::opencode_chat::types::RevertInfo;
+use crate::opencode_chat::types::{PromptText, RevertInfo};
 use crate::view::look;
 
 /// How long a newly opened or repositioned confirmation card ignores confirming keys/clicks,
@@ -50,14 +50,14 @@ pub(super) enum RevertAction {
     Unused,
     Redraw,
     Stage { message_id: String, files: bool },
-    CommitAndSend { text: String, expected: RevertInfo },
+    CommitAndSend { text: PromptText, expected: RevertInfo },
     Redo { expected: RevertInfo },
 }
 
 #[derive(Clone, Debug)]
 enum CardKind {
     Undo { message_id: String, prompt: String, running: bool },
-    CommitSend { text: String, prompt_preview: String, expected: RevertInfo },
+    CommitSend { text: PromptText, prompt_preview: String, expected: RevertInfo },
     Redo { expected: RevertInfo },
 }
 
@@ -188,7 +188,7 @@ impl RevertCard {
         ));
     }
 
-    pub fn open_commit_send(&mut self, text: String, revert: &RevertInfo, now: Instant) {
+    pub fn open_commit_send(&mut self, text: PromptText, revert: &RevertInfo, now: Instant) {
         let prompt_preview = collapse_single_line(&text, 160);
         self.state =
             Some(ConfirmState::new(CardKind::CommitSend { text, prompt_preview, expected: revert.clone() }, now));

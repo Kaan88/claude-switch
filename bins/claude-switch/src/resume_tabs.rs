@@ -89,13 +89,17 @@ fn decode_oc_unsent(v: &Value) -> Vec<crate::opencode_chat::types::Unsent> {
     let mut by_id: HashMap<String, usize> = HashMap::new();
     for item in v.as_array().into_iter().flatten() {
         let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
-        let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let Some(_) = item["text"].as_str().filter(|s| !s.is_empty()) else { continue };
         let cancelling = item["cancelling"].as_bool() == Some(true);
         if let Some(&idx) = by_id.get(id) {
             out[idx].cancelling |= cancelling;
         } else {
             by_id.insert(id.to_owned(), out.len());
-            out.push(crate::opencode_chat::types::Unsent { id: id.to_owned(), text: text.to_owned(), cancelling });
+            out.push(crate::opencode_chat::types::Unsent {
+                id: id.to_owned(),
+                text: crate::opencode_chat::types::PromptText::read(item),
+                cancelling,
+            });
         }
     }
     out
@@ -682,7 +686,7 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
             unsent
                 .into_iter()
                 .map(|u| {
-                    let mut item = json!({"id": u.id, "text": u.text});
+                    let mut item = u.text.payload(&u.id);
                     if u.cancelling {
                         item["cancelling"] = json!(true);
                     }
@@ -3679,7 +3683,7 @@ mod tests {
         // Finding 2: saving and decoding must preserve existing oversized rows and text in full.
         let one_mib = 1024 * 1024;
         let mut unsent: Vec<Unsent> = (0..40).map(|i| Unsent::new(format!("msg_{i}"), format!("body {i}"))).collect();
-        unsent[0].text = "é".repeat(one_mib / 2 + 100);
+        unsent[0].text = "é".repeat(one_mib / 2 + 100).into();
         let long_unsent_len = unsent[0].text.len();
         let long_draft = "a".repeat(one_mib + 500);
         let long_draft_len = long_draft.len();
@@ -5207,6 +5211,6 @@ fn flip_preserves_slot_shell_draft_and_unsent_across_restore() {
     assert_eq!(app.tabs.list[1].folder.as_ref(), Some(&folder));
     let chat = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
     assert_eq!(chat.draft().as_deref(), Some("taken back"));
-    assert_eq!(chat.attach().unsent[0].text, "unsent");
+    assert_eq!(chat.attach().unsent[0].text.full, "unsent");
     assert!(decode(&encode(snapshot(&app.tabs)))[0].reopens_in_chat(None));
 }

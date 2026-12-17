@@ -111,18 +111,71 @@ pub struct Attach {
     pub unsent: Vec<Unsent>,
 }
 
+/// The TUI expands its editor marks before submission. Keep the same single text
+/// field and remember our card boundaries in optional user metadata (UTF-8 bytes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptText {
+    pub full: String,
+    pub pastes: Vec<std::ops::Range<usize>>,
+}
+
+impl PromptText {
+    pub fn read(value: &Value) -> Self {
+        let full = value["text"].as_str().unwrap_or_default().to_owned();
+        let pairs = value["metadata"]["claudeSwitchPastes"].as_array().into_iter().flatten();
+        let mut end = 0;
+        let mut pastes = Vec::new();
+        for pair in pairs {
+            let Some([a, b]) = pair.as_array().map(Vec::as_slice) else { continue };
+            let (Some(a), Some(b)) = (a.as_u64(), b.as_u64()) else { continue };
+            let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b)) else { continue };
+            if a >= end && a < b && full.get(a..b).is_some() {
+                pastes.push(a..b);
+                end = b;
+            }
+        }
+        Self { full, pastes }
+    }
+
+    pub fn payload(&self, id: &str) -> Value {
+        let mut body = serde_json::json!({ "id": id, "text": self.full });
+        if !self.pastes.is_empty() {
+            let pairs: Vec<_> = self.pastes.iter().map(|r| [r.start, r.end]).collect();
+            body["metadata"] = serde_json::json!({ "claudeSwitchPastes": pairs });
+        }
+        body
+    }
+}
+
+impl From<String> for PromptText {
+    fn from(full: String) -> Self {
+        Self { full, ..Self::default() }
+    }
+}
+impl From<&str> for PromptText {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+impl std::ops::Deref for PromptText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.full
+    }
+}
+
 /// A message with the id it keeps for life.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unsent {
     pub id: String,
-    pub text: String,
+    pub text: PromptText,
     /// True when the user asked to take back this prompt (cancel on the server or return to the
     /// box) before cancellation or delivery was confirmed.
     pub cancelling: bool,
 }
 
 impl Unsent {
-    pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
+    pub fn new(id: impl Into<String>, text: impl Into<PromptText>) -> Self {
         Self { id: id.into(), text: text.into(), cancelling: false }
     }
 }
@@ -193,7 +246,7 @@ impl SendState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outgoing {
     pub id: String,
-    pub text: String,
+    pub text: PromptText,
     pub state: SendState,
 }
 
@@ -427,7 +480,7 @@ pub enum Update {
     /// The text of a message taken back or refused: it goes into the message box.
     PutBack {
         id: String,
-        text: String,
+        text: PromptText,
     },
 }
 
@@ -447,20 +500,20 @@ pub enum Command {
     Send {
         operation: u64,
         id: String,
-        text: String,
+        text: PromptText,
     },
     /// Same send path, but a definite refusal returns the handover to the box.
     Handover {
         operation: u64,
         id: String,
-        text: String,
+        text: PromptText,
     },
     /// Sends a user's explicit new prompt after confirming it will commit a staged undo/revert.
     /// Never automatically retried if it fails before reaching the server.
     SendCommitRevert {
         operation: u64,
         id: String,
-        text: String,
+        text: PromptText,
         expected: RevertInfo,
     },
     /// Saved messages from another row of the same session. They enter the outbox under their own
@@ -587,7 +640,7 @@ pub enum Request {
     Prompt {
         session: String,
         id: String,
-        text: String,
+        text: PromptText,
     },
     CancelInbox {
         session: String,
@@ -667,7 +720,7 @@ pub enum Request {
     CommitRevertPrompt {
         session: String,
         id: String,
-        text: String,
+        text: PromptText,
         expected: RevertInfo,
     },
 }

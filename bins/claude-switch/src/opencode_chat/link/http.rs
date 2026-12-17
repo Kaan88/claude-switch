@@ -424,7 +424,7 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
             Ok(EncodedRequest {
                 method: HttpMethod::Post,
                 path_and_query: format!("/api/session/{s}/prompt"),
-                body: Some(serde_json::json!({ "id": id, "text": text })),
+                body: Some(text.payload(id)),
             })
         }
         Request::CancelInbox { session, id } => {

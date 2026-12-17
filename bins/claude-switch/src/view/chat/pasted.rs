@@ -4,7 +4,6 @@
 //!
 //! A display slot supplies one caret step. Only its recorded byte position identifies a card.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -15,68 +14,7 @@ use super::Chat;
 use super::submission::screen::PASTES_APART;
 use crate::view::model::Model;
 
-/// Claude Code's own size for its `[Pasted text #n +m lines]` marker (2.1.346, measured): more
-/// than 800 characters (UTF-16 units) or more than two line breaks.
-const MAX_CHARS: usize = 800;
-const MAX_BREAKS: usize = 2;
-/// A display slot. The same character in user text remains ordinary text.
-pub(super) const SLOT: &str = "\u{fffc}";
-/// What the message box draws for a mark: a small pill in the text.
-pub(super) const MARK_LABEL: &str = "Pasted text";
-
-/// A paste that becomes a card: one Claude Code would show as its marker. The line breaks around
-/// it are not counted: Claude Code's own measure leaves them out.
-pub(super) fn long(text: &str) -> bool {
-    let text = text.trim_matches(['\n', '\r']);
-    text.encode_utf16().count() > MAX_CHARS || line_breaks(text) > MAX_BREAKS
-}
-
-/// CRLF counts as one break. Lone CR and LF each count as one as well.
-pub(in crate::view) fn line_breaks(text: &str) -> usize {
-    text.match_indices(['\r', '\n']).filter(|&(at, ending)| ending == "\n" || !text[at + 1..].starts_with('\n')).count()
-}
-
-/// First nonblank line and line count, shared by drafts and sent cards.
-pub(in crate::view) fn paste_summary(text: &str) -> (&str, usize) {
-    let first = text.split(['\r', '\n']).map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
-    let lines = (line_breaks(text) + usize::from(!text.ends_with(['\r', '\n']))).max(1);
-    (first, lines)
-}
-
-/// A long paste kept as a card.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Paste {
-    pub text: Arc<str>,
-    /// The first line that is not blank, cut short for the card.
-    first: String,
-    /// Counted once, when the card is made: a big paste is not counted again on each redraw.
-    lines: usize,
-    /// "Pasted text · 40 lines".
-    detail: String,
-}
-
-impl Paste {
-    pub(super) fn new(text: impl Into<Arc<str>>) -> Self {
-        let text: Arc<str> = text.into();
-        let (first, lines) = paste_summary(&text);
-        let first = first.chars().take(80).collect();
-        let detail = if lines > 1 { format!("{MARK_LABEL} · {lines} lines") } else { MARK_LABEL.to_owned() };
-        Paste { text, first, lines, detail }
-    }
-
-    /// The card's first line and its number of lines.
-    pub fn summary(&self) -> (&str, usize) {
-        (&self.first, self.lines)
-    }
-
-    /// "Pasted text · 40 lines".
-    pub fn detail(&self) -> &str {
-        &self.detail
-    }
-}
-
-/// Card positions in a draft or undo snapshot, in byte order.
-pub(super) type Pastes = BTreeMap<usize, Arc<Paste>>;
+pub(super) use crate::view::pasted::{MARK_LABEL, Paste, Pastes, SLOT, long};
 
 /// A part of a draft in the order it is sent.
 #[derive(Clone, Copy, Debug)]

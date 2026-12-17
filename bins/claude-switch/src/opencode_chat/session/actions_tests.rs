@@ -79,7 +79,7 @@ impl Harness {
                     }
                 }
                 Effect::Update(Update::Status(st)) => self.status = *st,
-                Effect::Update(Update::PutBack { text, .. }) => self.put_backs.push(text),
+                Effect::Update(Update::PutBack { text, .. }) => self.put_backs.push(text.full),
                 Effect::WakeAt(_) | Effect::CancelWake | Effect::StartServer | Effect::MagicContext { .. } => {}
             }
         }
@@ -553,7 +553,7 @@ fn a_waiting_prompt_retries_only_after_all_buffered_revert_events_are_replayed()
     }}));
     h.settle_sync(two_turn_messages(), Value::Null, json!({"data": {}}));
     assert!(h.status.revert.is_some());
-    assert!(h.status.outgoing.iter().any(|item| item.text == "keep this draft"));
+    assert!(h.status.outgoing.iter().any(|item| item.text.full == "keep this draft"));
     assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
 
     h.event(json!({"id": "clear", "type": "session.revert.cleared", "data": {"sessionID": "ses_1"}}));
@@ -599,7 +599,7 @@ fn lost_slash_text_is_returned_once_even_if_disconnect_precedes_the_worker_reply
             raw: "/review keep these details".into(),
         }));
         assert_eq!(h.status.acknowledged_operation, 9);
-        assert_eq!(h.status.outgoing[0].text, "/review keep these details");
+        assert_eq!(h.status.outgoing[0].text.full, "/review keep these details");
         let (ticket, _) = h.take_call(|r| matches!(r, Request::RunCommand { .. })).unwrap();
         if disconnect_first {
             h.feed(Input::Link(LinkState::Lost));
@@ -907,7 +907,7 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
                         }
                     }
                     Update::Status(st) => status = *st,
-                    Update::PutBack { text: t, .. } => put_backs.push(t),
+                    Update::PutBack { text: t, .. } => put_backs.push(t.full),
                 }
             }
             if pred(&status, &items, &put_backs) {

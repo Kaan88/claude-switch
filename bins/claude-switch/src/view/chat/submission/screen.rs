@@ -753,7 +753,7 @@ pub(in crate::view::chat) fn as_shown(expected: &str) -> String {
             continue;
         }
         n += 1;
-        let breaks = super::super::pasted::line_breaks(part);
+        let breaks = crate::view::pasted::line_breaks(part);
         out.push('\n');
         out.push_str(&if breaks > 0 {
             format!("{PASTE_MARKER}{n} +{breaks} lines]")
