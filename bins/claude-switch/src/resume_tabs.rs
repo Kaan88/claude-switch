@@ -1284,8 +1284,9 @@ impl AppState {
         moved: bool,
     ) -> Result<Launch, Refusal> {
         // A first look, without waiting: the deciding check is the reservation's, under its lock.
-        self.running = self.source.running_now(&self.config);
-        self.note_running_seen(None, claude_switch_core::usage::now_ms() as i64);
+        let (running, at) = timed(|| self.source.running_now(&self.config));
+        self.running = running;
+        self.note_running_seen(None, at);
         self.index_running();
         self.rebuild_view();
         self.source.resume_checked(&self.config, session, account, app, &self.running, moved, |account| {
@@ -1733,12 +1734,13 @@ impl AppState {
                 let snapshot = self.restore.processes.as_ref().filter(|s| s.processes.read())?;
                 pids.extend(snapshot.processes.children(own));
             }
-            let (found, complete) = claude_switch_core::running::scan_pids_now(roots, &self.config, &pids);
+            let ((found, complete), at) =
+                timed(|| claude_switch_core::running::scan_pids_now(roots, &self.config, &pids));
             if !complete {
                 return None;
             }
             merge_running(&mut self.running, &pids, found);
-            self.note_running_seen(Some(&pids), claude_switch_core::usage::now_ms() as i64);
+            self.note_running_seen(Some(&pids), at);
             self.index_running();
         }
         self.tabs.get(tab).filter(|t| self.source.is_demo() || t.term.running())?.resume_id.clone()
@@ -1765,12 +1767,12 @@ impl AppState {
         if self.tabs.list.iter().any(|tab| tab.cwd.is_some())
             && let Source::Real(roots) = &self.source
         {
-            let (running, complete) = claude_switch_core::running::scan_checked(roots, &self.config);
+            let ((running, complete), at) = timed(|| claude_switch_core::running::scan_checked(roots, &self.config));
             if !complete {
                 return Err(Refusal::Invalid("The current terminal sessions could not be verified.".into()));
             }
             self.running = running;
-            self.note_running_seen(None, claude_switch_core::usage::now_ms() as i64);
+            self.note_running_seen(None, at);
             self.identify_tabs();
         }
         // Beside the open tabs, as in the saves while the window runs: an offer not yet answered
@@ -2911,7 +2913,31 @@ fn live_seen(
     id: &str,
     matches: impl Fn(u32) -> bool,
 ) -> Option<i64> {
-    running.iter().filter(|r| r.session_id == id && matches(r.pid)).filter_map(|r| seen.get(&r.pid)).max().copied()
+    let named = |r: &&Running| r.session_id.eq_ignore_ascii_case(id) && matches(r.pid);
+    running.iter().filter(named).filter_map(|r| seen.get(&r.pid)).max().copied()
+}
+
+/// A synchronous read of running records, and when it started (Unix ms): what it read is known
+/// as of then, not of when it returned.
+fn timed<T>(scan: impl FnOnce() -> T) -> (T, i64) {
+    let at = claude_switch_core::usage::now_ms() as i64;
+    (scan(), at)
+}
+
+impl AppState {
+    /// When the record of `tab`'s own process (or the child the shim wraps) that names the
+    /// session its pane reads was read; `None` without one.
+    pub(crate) fn own_record_seen(&self, tab: &crate::tabs::Tab) -> Option<i64> {
+        let own = tab.term.pty.as_ref()?.pid();
+        let id = tab.pane.as_ref()?.pinned_id()?;
+        let list = self
+            .restore
+            .processes
+            .as_ref()
+            .filter(|s| s.fresh(tab.term.started_ms, Instant::now()))
+            .map(|s| &s.processes);
+        live_seen(&self.running, &self.running_seen, id, |pid| pid == own || list.is_some_and(|p| p.wraps(own, pid)))
+    }
 }
 
 impl Restore {

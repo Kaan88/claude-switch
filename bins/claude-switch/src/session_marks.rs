@@ -82,12 +82,19 @@ impl AppState {
         if running_changed {
             self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
         } else {
-            // Every record was read by this scan and is as when each tab was last identified: its
-            // session was still named then, and a later move to another session (`/resume`)
-            // comes after the scan.
-            for pane in self.tabs.list.iter_mut().filter_map(|tab| tab.pane.as_mut()) {
-                if pane.pinned_id().is_some_and(|id| self.running_ids.iter().any(|r| r.eq_ignore_ascii_case(id))) {
-                    pane.note_named(seen);
+            // Every record was read by this scan and is as when each tab was last identified: a
+            // tab whose own process's record still names its session had it named at the scan,
+            // and a later move to another session (`/resume`) comes after it.
+            let named: Vec<(usize, i64)> = self
+                .tabs
+                .list
+                .iter()
+                .enumerate()
+                .filter_map(|(i, tab)| Some((i, self.own_record_seen(tab)?)))
+                .collect();
+            for (i, at) in named {
+                if let Some(pane) = self.tabs.list[i].pane.as_mut() {
+                    pane.note_named(at);
                 }
             }
         }

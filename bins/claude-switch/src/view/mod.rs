@@ -471,6 +471,12 @@ impl Pane {
         self.named_ms = Some(self.named_ms.map_or(at, |was| was.max(at)));
     }
 
+    /// Tests: see `named_ms`.
+    #[cfg(test)]
+    pub(crate) fn named_ms(&self) -> Option<i64> {
+        self.named_ms
+    }
+
     /// See [`Pane::attached_at`]: `None` until the session is verified.
     pub(crate) fn attached_at(&self) -> Option<u64> {
         self.attached_at

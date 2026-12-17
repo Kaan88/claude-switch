@@ -356,13 +356,15 @@ impl RunningCounts {
     }
 }
 
-/// An agent as it was when the terminal's list showed its row in a state: its recorded end and
-/// its newest record's time then, and when the row was seen so (Unix ms). Record times, not the
-/// order the reader delivered them in, tell what is newer: a reader that idled catches up later.
+/// An agent as it was when the terminal's list showed its row in a state: its recorded end, its
+/// newest record's time and its unanswered model call then, and when the row was seen so (Unix
+/// ms). Record times, not the order the reader delivered them in, tell what is newer: a reader
+/// that idled catches up later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSeen {
     end: Option<(AgentEnd, EndSource)>,
     activity: Option<i64>,
+    request: Option<i64>,
     at: i64,
 }
 
@@ -372,20 +374,26 @@ fn activity_ms(agent: &Subagent) -> Option<i64> {
 
 impl AgentSeen {
     fn of(agent: &Subagent, at: i64) -> Self {
-        Self { end: agent.end, activity: activity_ms(agent), at }
+        Self { end: agent.end, activity: activity_ms(agent), request: agent.request_ms, at }
     }
 
     /// An end recorded since the row turned Running: another kind, or the same kind once the
-    /// agent wrote newer records (it ran again and ended again).
+    /// agent wrote newer records (it ran again and ended again) and its own file shows no call or
+    /// model request open. An old end the files still hold (a sidecar's mark, with no newer
+    /// notification known) is no second end while the agent visibly works.
     fn ended_since(&self, agent: &Subagent) -> bool {
-        agent.end.is_some()
-            && (agent.end != self.end || activity_ms(agent).is_some_and(|at| self.activity.is_none_or(|was| at > was)))
+        let again = activity_ms(agent).is_some_and(|at| self.activity.is_none_or(|was| at > was))
+            && !agent.tool_pending
+            && agent.request_ms.is_none();
+        agent.end.is_some() && (agent.end != self.end || again)
     }
 
-    /// The agent recorded something after the stop was seen: a record or a model call dated
-    /// later (one written before it and read late is no resumption).
+    /// The agent recorded something after the stop was seen: a record or a model call that is
+    /// new since then and dated later (one written before it and read late is no resumption, and
+    /// one already there is none either, whatever its date says).
     fn active_since(&self, agent: &Subagent) -> bool {
-        activity_ms(agent).is_some_and(|at| at > self.at) || agent.request_ms.is_some_and(|at| at > self.at)
+        let later = |now: Option<i64>, was: Option<i64>| now.is_some_and(|at| at > self.at) && now != was;
+        later(activity_ms(agent), self.activity) || later(agent.request_ms, self.request)
     }
 }
 

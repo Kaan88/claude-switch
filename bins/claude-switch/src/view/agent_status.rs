@@ -531,6 +531,42 @@ mod tests {
         assert!(!model.agent_holds(&again));
     }
 
+    /// Re-check of 79b6a388 (2026-12-17): an old end the files still hold (a sidecar's finished
+    /// mark, the notification not read) is no second end while the agent's own newer records show
+    /// it working (a call or a model request open). And a call already there when the stop was
+    /// seen is no resumption, even dated after it (a clock set back).
+    #[test]
+    fn an_old_end_or_an_old_call_is_no_new_evidence() {
+        use crate::view::model::{Model, Source};
+        let start = claude_switch_core::transcript::timestamp_ms("2026-12-16T09:00:00.000Z").unwrap();
+        let old = Some((AgentEnd::Finished, EndSource::Sidecar));
+        let resumed = Subagent { end: old, last_activity_at: Some("2026-12-16T09:01:00.000Z".into()), ..agent(None) };
+        let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+        model.agents.push(resumed.clone());
+        model.set_agent_parent(Parent::Running(start));
+        model.set_listed_at([(resumed.id.clone(), Listed::Running)].into(), start + 120_000);
+        let newer = Some("2026-12-16T09:03:00.000Z".into());
+        for working in [
+            Subagent { last_activity_at: newer.clone(), request_ms: Some(start + 180_000), ..resumed.clone() },
+            Subagent { last_activity_at: newer.clone(), tool_pending: true, ..resumed.clone() },
+        ] {
+            assert_eq!(model.agent_status(&working).state, State::Running, "{working:?}");
+        }
+
+        let ahead = Subagent {
+            request_ms: Some(start + 300_000),
+            last_activity_at: Some("2026-12-16T09:05:00.000Z".into()),
+            ..agent(None)
+        };
+        let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+        model.agents.push(ahead.clone());
+        model.set_agent_parent(Parent::Running(start));
+        model.set_listed_at([(ahead.id.clone(), Listed::Stopped)].into(), start + 180_000);
+        assert_eq!(model.agent_status(&ahead).state, State::Stopped);
+        model.set_listed_at(Default::default(), start + 181_000);
+        assert_eq!(model.agent_status(&ahead).state, State::Stopped, "its row cleared");
+    }
+
     #[test]
     fn a_parent_exit_invalidates_the_display_even_with_a_pending_call_and_a_stale_list() {
         use crate::view::model::{Model, Source};
