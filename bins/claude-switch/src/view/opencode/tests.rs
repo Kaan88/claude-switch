@@ -695,6 +695,44 @@ fn navigation_pane(port: &FakePort, now: Instant) -> OpenCodePane {
 }
 
 #[test]
+fn typing_after_a_transcript_click_returns_navigation_to_the_draft() {
+    let now = Instant::now();
+    for input in ["key", "text", "paste", "ime"] {
+        let mut pane = navigation_pane(&FakePort::new(), now);
+        let before = pane.ui.offset();
+        let conv = pane.layout.conv;
+        click(&mut pane, conv, now);
+        assert!(pane.conv_focused);
+        match input {
+            "key" => {
+                pane.key(Some(&KeyName::Char('x')), Mods::default(), Some("x"), false, now);
+            }
+            "paste" => {
+                pane.paste("x", None, now);
+            }
+            "ime" => {
+                pane.preedit(Some(Preedit { text: "x".into(), cursor: None }));
+                assert!(!pane.conv_focused);
+                pane.preedit(None);
+                pane.text("x", now);
+            }
+            _ => {
+                pane.text("x", now);
+            }
+        }
+        assert_eq!(pane.draft(), "abc\ndef\nghix");
+        for (key, marker) in [(KeyName::Home, "<"), (KeyName::End, ">"), (KeyName::PageUp, "!")] {
+            draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+            pane.key(Some(&key), Mods::default(), None, false, now);
+            assert_eq!(pane.ui.offset(), before, "{input} then {key:?}");
+            pane.text(marker, now);
+        }
+        assert!(pane.draft().ends_with("\ndef\n<ghix>"), "{input}: {:?}", pane.draft());
+        assert!(pane.draft().find('!').unwrap() < 4);
+    }
+}
+
+#[test]
 fn navigation_keys_follow_focus_during_history_restore() {
     use crate::opencode_chat_tab::ChatPane;
     let now = Instant::now();

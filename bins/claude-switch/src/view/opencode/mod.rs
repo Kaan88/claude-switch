@@ -1597,6 +1597,10 @@ impl OpenCodePane {
     fn focus_revert(&mut self) {
         self.asks.clear_focus();
         self.blur_find();
+        self.blur_conversation();
+    }
+
+    fn blur_conversation(&mut self) {
         self.conv_focused = false;
         self.ui.blur();
     }
@@ -2215,8 +2219,7 @@ impl OpenCodePane {
 
         // 7. Composer box.
         if self.model.agent.is_none() && self.composer.contains(x, y) {
-            self.conv_focused = false;
-            self.ui.blur();
+            self.blur_conversation();
             let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
             return self.handle_composer_action(act, now);
         }
@@ -2455,6 +2458,7 @@ impl OpenCodePane {
 
         // 2. Composer popup (model/agent picker, slash menu, or editor context menu).
         if self.composer.popup_open() {
+            self.blur_conversation();
             let outgoing_count = self.outgoing_count();
             let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
             return self.handle_composer_action(act, now);
@@ -2583,6 +2587,7 @@ impl OpenCodePane {
         let outgoing_count = self.outgoing_count();
         let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
         if act.taken() {
+            self.blur_conversation();
             return self.handle_composer_action(act, now);
         }
 
@@ -2650,6 +2655,7 @@ impl OpenCodePane {
         if self.model.agent.is_some() {
             return None;
         }
+        self.blur_conversation();
         let act = self.composer.text_input(text);
         self.handle_composer_action(act, now)
     }
@@ -2674,6 +2680,7 @@ impl OpenCodePane {
         if self.model.agent.is_some() {
             return None;
         }
+        self.blur_conversation();
         if self.composer.picker_has_filter() {
             let act = self.composer.text_input(text);
             return self.handle_composer_action(act, now);
@@ -2698,6 +2705,9 @@ impl OpenCodePane {
         }
         if self.model.agent.is_some() {
             return None;
+        }
+        if preedit.is_some() {
+            self.blur_conversation();
         }
         let act = self.composer.preedit_input(preedit);
         self.handle_composer_action(act, Instant::now())
