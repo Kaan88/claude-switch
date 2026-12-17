@@ -1693,8 +1693,12 @@ mod tests {
         // the first job only asks whether either secret is set, and the scrub before the upload
         // gets both to take them out of the recordings.
         let scrub = with.iter().find(|s| s.contains("id: scrub")).expect("the scrub step");
+        let pr = with.iter().find(|s| s.contains("name: Open a review in Workers")).expect("Workers PR step");
+        assert!(pr.contains("GH_TOKEN: ${{ secrets.WORKERS_PR_TOKEN }}"));
+        assert_eq!(pr.matches("${{ secrets.").count(), 1);
+        assert!(!pr.contains("cargo ") && !pr.contains("claude.exe"));
         let secret_steps: Vec<&&str> =
-            with.iter().filter(|s| !s.contains("HAS_KEY") && !s.contains("id: scrub")).collect();
+            with.iter().filter(|s| !s.contains("HAS_KEY") && !s.contains("id: scrub") && *s != pr).collect();
         assert_eq!(secret_steps.len(), 2, "two recording steps have a secret");
         for step in &secret_steps {
             assert!(step.contains(token) && step.contains(key), "{step}");
@@ -1754,7 +1758,12 @@ mod tests {
         }
         // The marker records every check together; a JSON check that could not run blocks it.
         let overall = steps.iter().find(|s| s.contains("id: overall")).expect("an overall result");
-        for result in ["steps.run.outputs.result", "steps.names.outputs.result", "steps.json.outputs.result"] {
+        for result in [
+            "steps.run.outputs.result",
+            "steps.names.outputs.result",
+            "steps.json.outputs.result",
+            "steps.worker.outputs.result",
+        ] {
             assert!(overall.contains(result), "{result}");
         }
         assert!(text.contains("RESULT: ${{ needs.check.outputs.overall }}"), "the marker writes the overall result");
@@ -1795,6 +1804,27 @@ mod tests {
         outcome: &str,
         running: Option<&str>,
     ) -> (std::collections::BTreeMap<String, String>, String) {
+        overall_with_worker(screens, names, json, outcome, running, "ok")
+    }
+
+    #[test]
+    fn worker_mismatch_or_missing_result_blocks_the_pass() {
+        let mismatch = overall_with_worker("ok", "ok", "ok", "success", None, "mismatch").0;
+        assert_eq!(mismatch["result"], "mismatch");
+        assert_eq!(mismatch["issue"], "true");
+        let missing = overall_with_worker("ok", "ok", "ok", "success", None, "").0;
+        assert_eq!(missing["result"], "error");
+        assert_eq!(missing["unfinished"], "true");
+    }
+
+    fn overall_with_worker(
+        screens: &str,
+        names: &str,
+        json: &str,
+        outcome: &str,
+        running: Option<&str>,
+        worker: &str,
+    ) -> (std::collections::BTreeMap<String, String>, String) {
         let text = workflow();
         let steps = steps(&text);
         let overall = steps.iter().find(|s| s.contains("id: overall")).expect("an overall result");
@@ -1812,7 +1842,7 @@ mod tests {
             .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(&file)
             .env("SCREENS", screens)
-            .env("WORKER", "ok")
+            .env("WORKER", worker)
             .env("NAMES", names)
             .env("JSON", json)
             .env("JSON_OUTCOME", outcome)

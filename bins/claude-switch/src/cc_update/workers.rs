@@ -129,7 +129,21 @@ mod tests {
             .unwrap();
         fs::write(&exe, "old bridge").unwrap();
         assert!(target.check(record.as_bytes()).is_err());
+        // A normal Switch pass alone must never let the installer proceed.
+        let list = format!("claude-code-ok: 1\nok: 2.1.346\n{record}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let count = super::super::lookup::counting(
+            "https://example.com/updates".into(),
+            std::sync::Arc::new(move |_, _| Ok(list.as_bytes().to_vec())),
+            None,
+            vec![],
+            tx,
+            Some(Target::new(&roots, &[], target.version.clone())),
+        );
+        assert!(count().unwrap_err().contains("Update Claude Workers"));
+        assert_eq!(rx.try_recv().unwrap().passed[0].to_string(), target.version);
         fs::write(&exe, claude_cli_compat::MARKER).unwrap();
+        assert_eq!(count().unwrap()[0].to_string(), target.version);
         target.check(record.as_bytes()).unwrap();
         for bad in [record.repeat(2), record.replace("346", "347"), record.replace(id, &"0".repeat(64))] {
             assert!(target.check(bad.as_bytes()).is_err());
