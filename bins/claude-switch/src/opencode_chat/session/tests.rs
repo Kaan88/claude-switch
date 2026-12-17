@@ -17,6 +17,7 @@ struct Harness {
     chat: Chat,
     now: Instant,
     items: BTreeMap<ItemId, Item>,
+    message_ids: std::sync::Arc<BTreeMap<u64, String>>,
     status: Status,
     put_backs: Vec<String>,
     pending: Vec<(u64, Request)>,
@@ -32,6 +33,7 @@ impl Harness {
             chat: Chat::new(attach),
             now: Instant::now(),
             items: BTreeMap::new(),
+            message_ids: Default::default(),
             status: Status::default(),
             put_backs: Vec::new(),
             pending: Vec::new(),
@@ -50,7 +52,8 @@ impl Harness {
                     self.pending.push((*ticket, request.clone()));
                     self.all_calls.push(request.clone());
                 }
-                Effect::Update(Update::Items { reset, upsert, remove }) => {
+                Effect::Update(Update::Items { reset, upsert, remove, message_ids }) => {
+                    self.message_ids = message_ids.clone();
                     if *reset {
                         self.resets += 1;
                         self.items.clear();
@@ -1712,8 +1715,8 @@ fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
         })),
     );
     assert!(!h.status.has_earlier);
-    assert_eq!(h.status.message_ids[&m2_id_before.offset], "m2");
-    assert_eq!(h.status.message_ids[&h.items.keys().next().unwrap().offset], "m1");
+    assert_eq!(h.message_ids[&m2_id_before.offset], "m2");
+    assert_eq!(h.message_ids[&h.items.keys().next().unwrap().offset], "m1");
     assert_eq!(h.status.earlier_result, before + 1);
     assert_eq!(h.resets, 0, "Earlier must not trigger reset");
     let keys: Vec<ItemId> = h.items.keys().copied().collect();
@@ -1886,10 +1889,15 @@ fn all_tool_types_map_names_and_multi_hunk_diff_and_only_changed_items_emitted()
     h.feed(Input::Event { generation: 2, event: json!({"id": "s2", "type": "session.text.started", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_live", "ordinal": 0}}) });
     let effects = h.feed(Input::Event { generation: 2, event: json!({"id": "s3", "type": "session.text.delta", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_live", "ordinal": 0, "delta": "hi"}}) });
     let items_update = effects.iter().find_map(|e| match e {
-        Effect::Update(Update::Items { reset, upsert, remove }) => Some((*reset, upsert.len(), remove.len())),
+        Effect::Update(Update::Items { reset, upsert, remove, .. }) => Some((*reset, upsert.len(), remove.len())),
         _ => None,
     });
     assert_eq!(items_update, Some((false, 1, 0)), "only the single changed item should be emitted");
+    assert!(h.message_ids.values().any(|id| id == "msg_live"));
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::Update(Update::Status(_)))),
+        "message IDs must travel with the transcript without an extra status"
+    );
 }
 
 #[test]

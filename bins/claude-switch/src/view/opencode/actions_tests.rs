@@ -74,6 +74,7 @@ fn ready_status_with_commands() -> Status {
 
 fn seed_two_prompts(port: &TestPort) {
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: true,
         upsert: vec![
             (
@@ -309,6 +310,7 @@ fn slash_compact_and_toolbar_compact_chip_send_compact_command() {
         CompactionState::Running { reason: Some("manual".into()), preview: "Summarizing 12 turns...".into() };
     port.push(Update::Status(Box::new(compacting)));
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: false,
         upsert: vec![(
             ItemId { offset: 500, block: 0 },

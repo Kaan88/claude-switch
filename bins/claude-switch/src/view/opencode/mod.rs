@@ -162,6 +162,7 @@ pub struct OpenCodePane {
     model: Model,
     ui: Ui,
     status: Status,
+    message_ids: std::sync::Arc<std::collections::BTreeMap<u64, String>>,
     /// Session ID generated before the first send on a new tab; persisted in `Attach.planned_session`
     /// until the core confirms a real `status.session`.
     planned_session: Option<String>,
@@ -258,6 +259,7 @@ impl OpenCodePane {
             model: Model::in_memory(),
             ui,
             status,
+            message_ids: Default::default(),
             planned_session,
             pending_ops: Vec::new(),
             next_operation: 1,
@@ -326,7 +328,8 @@ impl OpenCodePane {
         let mut changed = false;
         for update in updates {
             match update {
-                Update::Items { reset, upsert, remove } => {
+                Update::Items { reset, upsert, remove, message_ids } => {
+                    self.message_ids = message_ids;
                     if reset {
                         self.ui.motion = Default::default();
                         self.model.set_items(upsert);
@@ -2831,7 +2834,7 @@ impl ChatPane for OpenCodePane {
 
     fn anchor(&self) -> Option<crate::view::ChatAnchor> {
         let mut anchor = self.ui.anchor(self.status.session.as_deref()?)?;
-        anchor.message = Some(self.status.message_ids.get(&anchor.item().offset)?.clone());
+        anchor.message = Some(self.message_ids.get(&anchor.item().offset)?.clone());
         Some(anchor)
     }
 
@@ -2843,7 +2846,7 @@ impl ChatPane for OpenCodePane {
             return;
         }
         let Some(message) = anchor.message.as_ref() else { return };
-        if let Some((&offset, _)) = self.status.message_ids.iter().find(|(_, id)| *id == message) {
+        if let Some((&offset, _)) = self.message_ids.iter().find(|(_, id)| *id == message) {
             anchor.item().offset = offset;
             self.ui.restore_anchor(anchor);
             return;

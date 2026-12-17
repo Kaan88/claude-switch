@@ -41,6 +41,7 @@ fn opencode() -> (AppState, Rect, Rect, FakePort) {
     let mut status = ready_status();
     status.run = RunState::Running;
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: true,
         upsert: vec![
             (ItemId { offset: 1, block: 0 }, prompt_item("hi")),

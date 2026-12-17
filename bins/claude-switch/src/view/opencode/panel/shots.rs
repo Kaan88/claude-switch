@@ -344,7 +344,7 @@ fn sample_pane(magic_unavailable: bool) -> OpenCodePane {
         ),
     ];
     let port = ShotPort::with_updates(vec![
-        Update::Items { reset: true, upsert: items, remove: Vec::new() },
+        Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: Vec::new() },
         Update::Status(Box::new(status)),
     ]);
     OpenCodePane::new(port, PathBuf::from(r"C:\work\claude-switch"), String::new())

@@ -393,8 +393,6 @@ pub struct Status {
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
     pub request_lists: std::sync::Arc<RequestLists>,
-    /// Local projection offsets can change when the newest page is loaded again.
-    pub message_ids: std::sync::Arc<std::collections::BTreeMap<u64, String>>,
     /// Changes on reconnect or a page reply, even if it contained no new items.
     pub earlier_result: u64,
     pub earlier_failed: bool,
@@ -419,6 +417,8 @@ pub enum Update {
     /// Changes to the conversation. With `reset`, everything shown before goes first. Ids stay the
     /// same for the same message part as long as there is no reset.
     Items {
+        /// Snapshot shared across deltas. A new attachment can assign new offsets.
+        message_ids: std::sync::Arc<std::collections::BTreeMap<u64, String>>,
         reset: bool,
         upsert: Vec<(ItemId, Item)>,
         remove: Vec<ItemId>,

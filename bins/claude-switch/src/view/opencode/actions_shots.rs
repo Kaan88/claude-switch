@@ -159,7 +159,7 @@ fn seed_conversation(port: &ShotPort, include_compaction: bool) {
             },
         },
     ));
-    port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: Vec::new() });
 }
 
 fn render_pane_at(pane: &mut OpenCodePane, pal: &Palette, now: Instant) -> Bitmap {
@@ -284,7 +284,7 @@ fn opencode_actions_shots() {
             });
             port.push(Update::Status(Box::new(st)));
             // Only the turn before the revert boundary is visible.
-            port.push(Update::Items {
+            port.push(Update::Items { message_ids:Default::default(),
                 reset: true,
                 upsert: vec![
                     (
@@ -411,13 +411,13 @@ fn anchor_pages_back_to_the_wire_message_after_reattaching() {
                 )
             })
             .collect();
-        port.push(Update::Items { reset: result == 0, upsert, remove: vec![] });
-        port.push(Update::Status(Box::new(Status {
+        port.push(Update::Items {
             message_ids: Arc::new((first..total).map(|i| (base + i, format!("m{i}"))).collect()),
-            has_earlier: first > 0,
-            earlier_result: result,
-            ..base_status()
-        })));
+            reset: result == 0,
+            upsert,
+            remove: vec![],
+        });
+        port.push(Update::Status(Box::new(Status { has_earlier: first > 0, earlier_result: result, ..base_status() })));
     }
     let port = ShotPort::default();
     let mut old = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
@@ -469,7 +469,7 @@ fn review_opencode_terminal_round_trip() {
             let mut pane = OpenCodePane::with_attach(Box::new(ShotPort::default()), a, String::new());
             pane.status = base_status();
             pane.status.loaded = true;
-            pane.status.message_ids = Arc::new((0..20).map(|i| (i, format!("m{i}"))).collect());
+            pane.message_ids = Arc::new((0..20).map(|i| (i, format!("m{i}"))).collect());
             crate::view::ui::motion::ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
             render_pane(&mut pane, &DARK);
             Box::new(pane)

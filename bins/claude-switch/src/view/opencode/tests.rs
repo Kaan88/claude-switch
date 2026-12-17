@@ -337,6 +337,7 @@ fn hidden_tab_drains_without_drawing_and_builds_attach_correctly() {
         Outgoing { id: "m4".into(), text: "failed msg".into(), state: SendState::Failed("timeout".into()) },
     ];
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: true,
         upsert: vec![
             (ItemId { offset: 1, block: 0 }, prompt_item("hi")),
@@ -363,6 +364,7 @@ fn hidden_tab_drains_without_drawing_and_builds_attach_correctly() {
 
     // Upsert + remove without ever calling draw().
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: false,
         upsert: vec![(ItemId { offset: 2, block: 0 }, assistant_item("hello updated"))],
         remove: vec![ItemId { offset: 1, block: 0 }],
@@ -510,7 +512,12 @@ fn connection_and_run_states_behave_and_offer_correct_actions() {
     }
 
     // Lost with existing conversation: conversation stays readable, draft stays, sending off.
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     st.link = LinkState::Lost;
     port.push_status(st.clone());
     pane.drain();
@@ -569,7 +576,12 @@ fn outgoing_messages_expose_expected_buttons_and_send_commands() {
     // Test at both wide and narrow widths so wrapping keeps every button clickable.
     for width in [900.0_f32, 460.0_f32] {
         let port = FakePort::new();
-        port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+        port.push(Update::Items {
+            message_ids: Default::default(),
+            reset: true,
+            upsert: sample_items(),
+            remove: Vec::new(),
+        });
         port.push_status(st.clone());
         let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
         draw_frame(&mut pane, &dark_pal(), width, 900.0, 1.0, now);
@@ -674,7 +686,12 @@ fn load_earlier_sends_command_earlier_without_affecting_claude() {
     let port = FakePort::new();
     let mut st = ready_status();
     st.has_earlier = true;
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(st);
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
@@ -707,7 +724,7 @@ fn growing_answer_keeps_scroll_position_and_selection() {
     }
     let live_id = ItemId { offset: 900, block: 0 };
     items.push((live_id, assistant_item("Streaming start…")));
-    port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: Vec::new() });
 
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
@@ -728,7 +745,12 @@ fn growing_answer_keeps_scroll_position_and_selection() {
     for k in 0..20 {
         grown.push_str(&format!("- Additional streamed bullet {k} that adds substantial height.\n"));
     }
-    port.push(Update::Items { reset: false, upsert: vec![(live_id, assistant_item(&grown))], remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: false,
+        upsert: vec![(live_id, assistant_item(&grown))],
+        remove: Vec::new(),
+    });
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 900.0, 620.0, 1.0, now);
 
@@ -752,7 +774,7 @@ fn long_conversation_scroll_copy_links_expand_and_find_work() {
             assistant_item(&format!("Long history entry {i} mentioning keyword needle_{i}.")),
         ));
     }
-    port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: Vec::new() });
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
     draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
@@ -827,7 +849,12 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
         message: None,
         incomplete: false,
     })];
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(st);
 
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
@@ -899,7 +926,12 @@ fn asks_keyboard_isolation_and_real_card_routing() {
         incomplete: false,
     });
     st.asks = vec![perm];
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(st.clone());
 
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
@@ -1050,7 +1082,12 @@ fn opencode_pane_pictures() {
                 text: "After the test passes, also check if any docs mention SystemTime.".into(),
                 state: SendState::Queued,
             }];
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
             pane.turn_started = Some(now - Duration::from_secs(12));
@@ -1071,7 +1108,12 @@ fn opencode_pane_pictures() {
                 state: SendState::Uncertain,
             }];
             st.notice = Some("Reconnected to OpenCode 1.4.2; one message needs your confirmation.".into());
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(
                 Box::new(port),
@@ -1104,7 +1146,12 @@ fn opencode_pane_pictures() {
             let port = FakePort::new();
             let mut st = ready_status();
             st.models = many_models();
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
             draw_frame(&mut pane, pal, w, h, scale, now);
@@ -1134,7 +1181,12 @@ fn opencode_pane_pictures() {
                 message: Some("Run the crate test suite to verify the changes.".into()),
                 incomplete: false,
             })];
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(
                 Box::new(port),
@@ -1188,7 +1240,12 @@ fn opencode_pane_pictures() {
                     },
                 ]),
             })];
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
             let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
@@ -1251,7 +1308,12 @@ fn composer_refuses_typing_pasting_and_sending_over_limits_with_visible_notice()
 #[test]
 fn internal_editor_switch_clears_preedit_and_requests_ime_cancel() {
     let port = FakePort::new();
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(ready_status());
     let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/proj"), String::new());
     let now = Instant::now();
@@ -1283,7 +1345,12 @@ fn running_pane_tick_clears_expired_working_deadline_and_draw_catches_up() {
     let port = FakePort::new();
     let mut st = ready_status();
     st.run = RunState::Running;
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(st);
     let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/proj"), String::new());
     let t0 = Instant::now();
@@ -1463,6 +1530,7 @@ fn staged_send_is_retired_only_by_operation_ack_never_by_equal_text() {
 
     // 1. An unrelated history prompt with identical wording must NOT retire our staged ID.
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: false,
         upsert: vec![(ItemId { offset: 1, block: 0 }, prompt_item("repeat me"))],
         remove: Vec::new(),

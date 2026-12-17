@@ -277,6 +277,7 @@ pub(crate) struct Conversation {
     index: HashMap<String, usize>,
     /// Currently emitted items on the pane side.
     emitted: BTreeMap<ItemId, Item>,
+    emitted_ids: std::sync::Arc<BTreeMap<u64, String>>,
     /// Set when structural offset reassignment could not be avoided.
     force_reset: bool,
     /// Set whenever `messages` changed since the last `take_update`.
@@ -1069,6 +1070,12 @@ impl Conversation {
 
     // ---- Incremental `Update::Items` diffing ---------------------------------------------------
 
+    // Keep the index in the same queue entry as the rows it describes.
+    // Streaming edits to a known message reuse the existing snapshot.
+    fn refresh_emitted_ids(&mut self) {
+        self.emitted_ids = std::sync::Arc::new(self.messages.iter().map(|m| (m.offset, m.id.clone())).collect());
+    }
+
     /// Computes and returns `Update::Items` with ONLY changed items and removals since the last
     /// call. Returns `None` when nothing visible changed.
     pub(super) fn take_update(&mut self) -> Option<Update> {
@@ -1081,7 +1088,13 @@ impl Conversation {
             self.force_reset = false;
             self.emitted = desired;
             let upsert = self.emitted.iter().map(|(&id, item)| (id, item.clone())).collect();
-            return Some(Update::Items { reset: true, upsert, remove: Vec::new() });
+            self.refresh_emitted_ids();
+            return Some(Update::Items {
+                message_ids: self.emitted_ids.clone(),
+                reset: true,
+                upsert,
+                remove: Vec::new(),
+            });
         }
 
         let mut remove = Vec::new();
@@ -1105,7 +1118,10 @@ impl Conversation {
         for (id, item) in &upsert {
             self.emitted.insert(*id, item.clone());
         }
-        Some(Update::Items { reset: false, upsert, remove })
+        if !remove.is_empty() || upsert.iter().any(|(id, _)| !self.emitted_ids.contains_key(&id.offset)) {
+            self.refresh_emitted_ids();
+        }
+        Some(Update::Items { message_ids: self.emitted_ids.clone(), reset: false, upsert, remove })
     }
 
     fn project_all(&self) -> BTreeMap<ItemId, Item> {

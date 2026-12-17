@@ -67,7 +67,7 @@ impl Harness {
         for eff in effects {
             match eff {
                 Effect::Call { ticket, request } => self.calls.push((ticket, request)),
-                Effect::Update(Update::Items { reset, upsert, remove }) => {
+                Effect::Update(Update::Items { reset, upsert, remove, .. }) => {
                     if reset {
                         self.items.clear();
                     }
@@ -895,7 +895,7 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
             let observed = *lock.lock().unwrap();
             for u in port.drain() {
                 match u {
-                    Update::Items { reset, upsert, remove } => {
+                    Update::Items { reset, upsert, remove, .. } => {
                         if reset {
                             items.clear();
                         }

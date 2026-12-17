@@ -43,7 +43,7 @@ impl Port for Tap {
         for u in &updates {
             match u {
                 Update::Status(s) => view.status = (**s).clone(),
-                Update::Items { reset, remove, upsert } => {
+                Update::Items { reset, remove, upsert, .. } => {
                     if *reset {
                         view.items.clear();
                     }

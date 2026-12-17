@@ -1647,9 +1647,10 @@ pub(crate) fn push_coalesced(queue: &mut VecDeque<Update>, update: Update, max_u
             false
         }
         (
-            Some(Update::Items { reset: prev_reset, upsert: prev_up, remove: prev_rem }),
-            Update::Items { reset: false, upsert, remove },
+            Some(Update::Items { reset: prev_reset, upsert: prev_up, remove: prev_rem, message_ids: prev_ids }),
+            Update::Items { reset: false, upsert, remove, message_ids },
         ) => {
+            *prev_ids = message_ids;
             merge_items(prev_up, prev_rem, upsert, remove);
             let _ = prev_reset;
             prev_up.len() + prev_rem.len() > max_merged_items
