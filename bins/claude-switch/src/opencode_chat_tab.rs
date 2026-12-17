@@ -1155,7 +1155,7 @@ impl AppState {
                 save |= tab.attention.chat_status(status, attended);
                 strip_changed |= marked != tab.attention.marked;
             }
-            advance.push(tab.id);
+            advance.push((tab.id, d.save && tab.flipping == Some(Transition::Picking)));
             if d.changed && active == Some(tab.id) {
                 shown_changed = true;
             }
@@ -1165,7 +1165,10 @@ impl AppState {
                 pending_actions.push((tab.id, d.actions));
             }
         }
-        for id in advance {
+        for (id, saved_while_picking) in advance {
+            if saved_while_picking {
+                self.start_draft_from_picker(id, now, false);
+            }
             self.advance_chat(id, now);
         }
         for (tab_id, actions) in pending_actions {
@@ -1178,13 +1181,12 @@ impl AppState {
         (shown_changed, strip_changed)
     }
 
-    pub(crate) fn finish_opencode_input(&mut self, mut tab_id: u64, now: Instant, out: InputOutcome) {
+    fn start_draft_from_picker(&mut self, mut tab_id: u64, now: Instant, checkpoint: bool) -> u64 {
         // Dismissing the picker and writing in its empty box starts a new chat.
         // Keep any earlier work in its own tab before the first checkpoint.
-        if (out.save || out.checkpoint_send)
-            && let Some(tab) = self.tabs.get(tab_id)
+        if let Some(tab) = self.tabs.get(tab_id)
             && tab.flipping == Some(Transition::Picking)
-            && (out.checkpoint_send || tab.opencode_chat.as_ref().is_some_and(|p| p.draft().is_some()))
+            && (checkpoint || tab.opencode_chat.as_ref().is_some_and(|p| p.draft().is_some()))
         {
             if tab.opencode_work().parked {
                 // Move the edited pane itself, including any staged send. Neither
@@ -1205,6 +1207,13 @@ impl AppState {
                 tab.flipping = Some(Transition::Attaching);
                 self.advance_chat(tab_id, now);
             }
+        }
+        tab_id
+    }
+
+    pub(crate) fn finish_opencode_input(&mut self, mut tab_id: u64, now: Instant, out: InputOutcome) {
+        if out.save || out.checkpoint_send {
+            tab_id = self.start_draft_from_picker(tab_id, now, out.checkpoint_send);
         }
         if out.checkpoint_send {
             // Persist the staged Send / TakeBack record to disk BEFORE dispatching it over the

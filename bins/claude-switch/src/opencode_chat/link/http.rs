@@ -4,7 +4,7 @@
 //! Basic auth with sensitive headers, bounded response bodies, and strict `NotSent` vs
 //! `Lost` classification by tracking whether any request byte was passed to the socket.
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -726,17 +726,30 @@ impl HttpClient {
             precondition.check(current.as_ref())?;
         }
         match request {
+            Request::Messages { .. } => {
+                let mut page = encoded;
+                let mut count = 100;
+                loop {
+                    let result = self.call_bounded(&page, cancel, self.max_response_bytes, count == 1);
+                    if count == 1 || !matches!(&result, Err(RequestError::Unreadable(s)) if s == TOO_LARGE) {
+                        return result;
+                    }
+                    count /= 2;
+                    // Preserve the opaque cursor and direction on every retry.
+                    let (query, _) = page.path_and_query.rsplit_once("&limit=").unwrap();
+                    page.path_and_query = format!("{query}&limit={count}");
+                }
+            }
             Request::Message { .. }
-            | Request::Messages { .. }
             | Request::Inbox { .. }
             | Request::Prompt { .. }
-            | Request::CommitRevertPrompt { .. } => self.call_bounded(&encoded, cancel, self.max_response_bytes),
+            | Request::CommitRevertPrompt { .. } => self.call_bounded(&encoded, cancel, self.max_response_bytes, false),
             _ => self.call_encoded(&encoded, cancel),
         }
     }
 
     pub(crate) fn call_encoded(&self, encoded: &EncodedRequest, cancel: &CancelHandle) -> Result<Value, RequestError> {
-        self.call_bounded(encoded, cancel, self.max_response_bytes.min(SMALL_RESPONSE_BYTES))
+        self.call_bounded(encoded, cancel, self.max_response_bytes.min(SMALL_RESPONSE_BYTES), false)
     }
 
     fn call_bounded(
@@ -744,6 +757,7 @@ impl HttpClient {
         encoded: &EncodedRequest,
         cancel: &CancelHandle,
         limit: usize,
+        single_history_row: bool,
     ) -> Result<Value, RequestError> {
         if cancel.is_cancelled() {
             return Err(RequestError::NotSent);
@@ -807,8 +821,11 @@ impl HttpClient {
             return Err(RequestError::Refused { status, tag, message });
         }
 
+        if single_history_row {
+            return read_single_history(response.body_mut().as_reader(), limit);
+        }
         let body = response.body_mut().with_config().limit(limit as u64).read_to_vec().map_err(|err| match err {
-            ureq::Error::BodyExceedsLimit(_) => RequestError::Unreadable("response exceeded size limit".into()),
+            ureq::Error::BodyExceedsLimit(_) => RequestError::Unreadable(TOO_LARGE.into()),
             _ => RequestError::Lost,
         })?;
 
@@ -817,6 +834,47 @@ impl HttpClient {
         }
         serde_json::from_slice(&body).map_err(|_| RequestError::Unreadable("invalid JSON response".into()))
     }
+}
+
+const TOO_LARGE: &str = "response exceeded size limit";
+
+/// Keep the full row if it fits. Otherwise stream past the files without
+/// allocating their base64 strings. The larger transport bound accommodates
+/// a whole 256 MiB draft, including base64 expansion.
+fn read_single_history(mut reader: impl Read, limit: usize) -> Result<Value, RequestError> {
+    let mut prefix = Vec::new();
+    reader.by_ref().take(limit as u64 + 1).read_to_end(&mut prefix).map_err(|_| RequestError::Lost)?;
+    let invalid = || RequestError::Unreadable("invalid history response".into());
+    if prefix.len() <= limit {
+        return serde_json::from_slice(&prefix).map_err(|_| invalid());
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Page {
+        data: [Row; 1],
+        #[serde(default)]
+        cursor: Value,
+    }
+    #[derive(serde::Deserialize)]
+    struct Row {
+        id: String,
+        r#type: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        time: Value,
+    }
+    let stream = io::Cursor::new(prefix).chain(reader).take(512 * 1024 * 1024);
+    let page: Page = serde_json::from_reader(io::BufReader::new(stream)).map_err(|_| invalid())?;
+    let [row] = page.data;
+    if row.r#type != "user" || row.text.len() > limit {
+        return Err(RequestError::Unreadable(TOO_LARGE.into()));
+    }
+    let mut prompt = crate::opencode_chat::types::PromptText::from(row.text);
+    prompt.omit_pictures();
+    Ok(
+        serde_json::json!({"data":[{"id":row.id,"type":"user","time":row.time,"text":prompt.full}],"cursor":page.cursor}),
+    )
 }
 
 /// Strict `NotSent` vs `Lost` mapping: `NotSent` ONLY when zero request bytes were handed to the
@@ -829,7 +887,7 @@ fn classify_transport_error(err: &ureq::Error, send_state: &SendState) -> Reques
         ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::Timeout(_) => {
             RequestError::NotSent
         }
-        ureq::Error::BodyExceedsLimit(_) => RequestError::Unreadable("response exceeded size limit".into()),
+        ureq::Error::BodyExceedsLimit(_) => RequestError::Unreadable(TOO_LARGE.into()),
         _ => RequestError::Unreadable("request could not be sent".into()),
     }
 }

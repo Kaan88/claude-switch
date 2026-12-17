@@ -92,14 +92,14 @@ fn ready_status() -> Status {
         ],
         models: vec![
             ModelInfo {
-                images: true,
+                images: Some(true),
                 provider: "anthropic".into(),
                 id: "claude-sonnet-4".into(),
                 name: "Claude Sonnet 4".into(),
                 variants: vec!["low".into(), "high".into()],
             },
             ModelInfo {
-                images: true,
+                images: Some(true),
                 provider: "openai".into(),
                 id: "gpt-5".into(),
                 name: "GPT-5".into(),
@@ -118,70 +118,70 @@ fn ready_status() -> Status {
 fn many_models() -> Vec<ModelInfo> {
     let mut out = vec![
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "anthropic".into(),
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: vec!["low".into(), "high".into(), "max".into()],
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "anthropic".into(),
             id: "claude-opus-4".into(),
             name: "Claude Opus 4".into(),
             variants: vec!["medium".into(), "high".into()],
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "anthropic".into(),
             id: "claude-haiku-4".into(),
             name: "Claude Haiku 4".into(),
             variants: Vec::new(),
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "openai".into(),
             id: "gpt-5".into(),
             name: "GPT-5".into(),
             variants: vec!["medium".into(), "high".into()],
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "openai".into(),
             id: "gpt-5-mini".into(),
             name: "GPT-5 Mini".into(),
             variants: Vec::new(),
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "openai".into(),
             id: "o3".into(),
             name: "o3".into(),
             variants: vec!["low".into(), "high".into()],
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "google".into(),
             id: "gemini-2.5-pro".into(),
             name: "Gemini 2.5 Pro".into(),
             variants: Vec::new(),
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "google".into(),
             id: "gemini-2.5-flash".into(),
             name: "Gemini 2.5 Flash".into(),
             variants: Vec::new(),
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "deepseek".into(),
             id: "deepseek-r1".into(),
             name: "DeepSeek R1".into(),
             variants: Vec::new(),
         },
         ModelInfo {
-            images: true,
+            images: Some(true),
             provider: "deepseek".into(),
             id: "deepseek-v3".into(),
             name: "DeepSeek V3".into(),
@@ -292,6 +292,28 @@ fn shell_tool_item() -> Item {
 fn sample_picture() -> claude_switch_core::transcript::Picture {
     let png = crate::view::chat::clipboard::Picture::sample_png(200).to_png().unwrap();
     claude_switch_core::transcript::Picture::inline("image/png", png)
+}
+
+#[test]
+fn undo_return_removes_only_its_pictures_and_redo_restores_them() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), "another draft".into());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let mut returned =
+        crate::opencode_chat::types::PromptText { pictures: vec![sample_picture()].into(), ..Default::default() };
+    pane.composer.put_back(&returned);
+    let original = pane.composer.prompt();
+    returned.full = "caption".into();
+    pane.composer.put_back(&returned);
+    let both = pane.composer.prompt();
+    assert_eq!(both.pictures.len(), 2);
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    assert_eq!(pane.composer.prompt(), original);
+    pane.key(Some(&KeyName::Char('y')), ctrl, None, false, now);
+    assert_eq!(pane.composer.prompt(), both);
 }
 
 #[test]

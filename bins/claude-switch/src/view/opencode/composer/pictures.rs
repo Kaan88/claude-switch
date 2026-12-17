@@ -18,6 +18,7 @@ const LOADING: &str = "Wait for the pictures to finish loading.";
 const FAILED: &str = "Remove or repaste the picture Chat couldn’t prepare.";
 
 pub(super) struct Chip {
+    pub(super) returned: Option<std::sync::Arc<()>>,
     bytes: usize,
     charge: Option<budget::Charge<'static>>,
     state: State,
@@ -75,7 +76,12 @@ fn load_file(path: &Path, size: usize) -> Result<(Picture, Thumbnail), &'static 
 impl Chip {
     pub(super) fn restored(pic: &Picture) -> Self {
         let bytes = pic.bytes().map_or(0, <[u8]>::len);
-        Self { bytes, charge: budget::DRAFT_PICTURES.reserve(bytes), state: State::Restored(pic.clone()) }
+        Self {
+            returned: None,
+            bytes,
+            charge: budget::DRAFT_PICTURES.reserve(bytes),
+            state: State::Restored(pic.clone()),
+        }
     }
 
     pub(super) fn picture(&self) -> Option<&Picture> {
@@ -174,7 +180,7 @@ impl Composer {
                 let charge = budget::DRAFT_PICTURES.reserve(bytes).ok_or(budget::APP_SIZE)?;
                 let path = path.clone();
                 let task = Task::start(Lane::Preview, self.wake.clone(), move || load_file(&path, bytes))?;
-                Ok(Chip { bytes, charge: Some(charge), state: State::Preparing(task) })
+                Ok(Chip { returned: None, bytes, charge: Some(charge), state: State::Preparing(task) })
             };
             match add() {
                 Ok(chip) => self.append_chip(chip),
@@ -197,9 +203,12 @@ impl Composer {
         read: impl FnOnce(usize) -> Result<Option<LoadingPicture>, &'static str>,
     ) -> ComposerAction {
         match draft_pictures::read(self.pictures.iter().map(|p| p.bytes), only, read, |p| p.bytes) {
-            Ok(Some(loading)) => {
-                self.append_chip(Chip { bytes: loading.bytes, charge: None, state: State::Clipboard(loading) })
-            }
+            Ok(Some(loading)) => self.append_chip(Chip {
+                returned: None,
+                bytes: loading.bytes,
+                charge: None,
+                state: State::Clipboard(loading),
+            }),
             Ok(None) => (),
             Err(error) => self.set_notice(error),
         }
@@ -286,14 +295,19 @@ mod tests {
                 id: "a".into(),
                 name: "A".into(),
                 variants: vec![],
-                images: false,
+                images: Some(false),
             }],
             ..Status::default()
         };
         assert_eq!(c.try_send(&status, 0), ComposerAction::Redraw);
         assert!(c.limit_notice().unwrap().contains("can’t take pictures"));
         assert_eq!(c.prompt(), prompt);
-        status.models[0].images = true;
+        status.models[0].images = None;
+        assert_eq!(c.try_send(&status, 0), ComposerAction::Send(prompt.clone()));
+        status.models[0].images = Some(true);
+        assert_eq!(c.try_send(&status, 0), ComposerAction::Send(prompt.clone()));
+        status.models.clear();
+        status.model = None;
         assert_eq!(c.try_send(&status, 0), ComposerAction::Send(prompt.clone()));
         c.clear_draft();
         assert!(c.put_back(&prompt));

@@ -45,6 +45,8 @@ mod identity_tests;
 mod offer;
 #[path = "resume_tabs_ownership.rs"]
 mod ownership;
+#[path = "resume_tabs_pictures.rs"]
+mod pictures;
 #[path = "resume_tabs_process.rs"]
 pub(crate) mod process;
 #[path = "resume_tabs_restart.rs"]
@@ -89,7 +91,8 @@ fn decode_oc_unsent(v: &Value) -> Vec<crate::opencode_chat::types::Unsent> {
     let mut by_id: HashMap<String, usize> = HashMap::new();
     for item in v.as_array().into_iter().flatten() {
         let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
-        let text = PromptText::read(item);
+        let mut text = PromptText::from_parts(item["text"].as_str().unwrap_or_default(), &item["metadata"]);
+        text.load_files(&item["files"], true);
         if text.is_empty() {
             continue;
         }
@@ -659,7 +662,7 @@ fn read_chat(row: &Value) -> OpenCodeChatRow {
     let project = row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
     let draft = row["draft"].as_str().and_then(|s| {
         let mut prompt = PromptText::from_parts(s, &row["draftMetadata"]);
-        prompt.pictures = PromptText::read_files(&row["draftFiles"]);
+        prompt.load_files(&row["draftFiles"], true);
         if prompt.is_empty() {
             return None;
         }

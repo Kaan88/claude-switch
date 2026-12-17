@@ -81,6 +81,8 @@ impl Snapshot {
 /// The editor owns its bytes. We only need the coordinates to replay it.
 #[derive(Default)]
 struct Step {
+    returned: Option<Arc<()>>,
+    held: Vec<(usize, super::pictures::Chip)>,
     snapshot: Snapshot,
     at: usize,
     removed: usize,
@@ -264,6 +266,21 @@ impl Composer {
                 UndoEvent::Undone(id) | UndoEvent::Redone(id) => {
                     let step = self.cards.history.get_mut(&id).expect("editor and cards share undo steps");
                     std::mem::swap(&mut self.cards.current, &mut step.snapshot);
+                    if let Some(group) = &step.returned {
+                        if matches!(event, UndoEvent::Undone(_)) {
+                            // Move only surviving chips from this return. Other
+                            // attachments can be removed or added independently.
+                            for i in (0..self.pictures.len()).rev() {
+                                if self.pictures[i].returned.as_ref().is_some_and(|g| Arc::ptr_eq(g, group)) {
+                                    step.held.push((i, self.pictures.remove(i)));
+                                }
+                            }
+                        } else {
+                            for (i, chip) in step.held.drain(..).rev() {
+                                self.pictures.insert(i.min(self.pictures.len()), chip);
+                            }
+                        }
+                    }
                     restored = true;
                 }
                 UndoEvent::Dropped(id, _) => {
@@ -341,18 +358,31 @@ impl Composer {
             self.cards.expanded.take();
             return true;
         }
-        if !text.pictures.is_empty() {
-            self.pictures.extend(text.pictures.iter().map(super::pictures::Chip::restored));
-            self.cards.invalidate();
-            self.last_page();
-            if text.full.is_empty() {
-                return true;
+        let mut group = None;
+        if !text.full.is_empty() {
+            let end = self.editor.text().len();
+            let (display, returned) = Snapshot::display(text, &[], end, MAX_PASTES - self.cards.current.marks.len());
+            self.editor.set_caret(end);
+            if !self.insert_snapshot(&display, returned) {
+                return false;
+            }
+            if !text.pictures.is_empty()
+                && let Some(step) = self.editor.undo_head().and_then(|id| self.cards.history.get_mut(&id))
+            {
+                group = Some(Arc::new(()));
+                step.returned = group.clone();
             }
         }
-        let end = self.editor.text().len();
-        let (display, returned) = Snapshot::display(text, &[], end, MAX_PASTES - self.cards.current.marks.len());
-        self.editor.set_caret(end);
-        self.insert_snapshot(&display, returned)
+        if !text.pictures.is_empty() {
+            for pic in &*text.pictures {
+                let mut chip = super::pictures::Chip::restored(pic);
+                chip.returned = group.clone();
+                self.pictures.push(chip);
+            }
+            self.cards.invalidate();
+            self.last_page();
+        }
+        true
     }
 }
 

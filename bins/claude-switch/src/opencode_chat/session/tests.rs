@@ -4640,3 +4640,44 @@ fn pictures_from_live_delivery_and_history_251() {
     });
     assert!(effects.iter().any(|e| matches!(e, Effect::Update(Update::PutBack { text, .. }) if *text == original)));
 }
+
+#[test]
+fn a_failed_model_catalog_allows_pictures_but_a_model_change_still_blocks() {
+    let models = parse_models(&json!({"data":[
+        {"providerID":"p","id":"a","enabled":true},
+        {"providerID":"p","id":"b","enabled":true,"capabilities":{"input":["text"]}},
+        {"providerID":"p","id":"c","enabled":true,"capabilities":{"input":["text","image"]}}
+    ]}));
+    assert_eq!(models.iter().map(|m| m.images).collect::<Vec<_>>(), [None, Some(false), Some(true)]);
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::Models { .. })).unwrap();
+    h.reply(ticket, Err(RequestError::Lost));
+    h.reply_all_sync_empty("ses_001");
+    let text = PromptText::read(&json!({"files":[{"mime":"image/png","data":"AQID"}]}));
+    assert!(h.status.models.is_empty());
+    h.feed(Input::Command(Command::Send { operation: 1, id: new_message_id(), text: text.clone() }));
+    assert_eq!(h.prompt_count(), 1);
+    h.chat.in_flight_model = Some(ModelRef { provider: "p".into(), id: "a".into(), variant: None });
+    assert!(h.chat.picture_error(&text).unwrap().contains("model change"));
+}
+
+#[test]
+fn history_preflights_count_file_and_total_limits_and_evicts_picture_bytes() {
+    let file = |blocks| json!({"mime":"image/png","data":"AAAA".repeat(blocks)});
+    for files in [vec![file(1); 21], vec![file(20 * 1024 * 1024 / 3 + 1)], vec![file(5 * 1024 * 1024); 2]] {
+        let mut row = json!({"text":"caption"});
+        row["files"] = Value::Array(files);
+        let text = PromptText::read(&row);
+        assert!(text.pictures.is_empty());
+        assert!(text.full.starts_with("caption\n[Pictures unavailable"));
+    }
+    let mut conversation = reducer::Conversation::default();
+    let image = claude_switch_core::transcript::Picture::inline("image/png", vec![0; 17 * 1024 * 1024]);
+    let prompt = PromptText { pictures: vec![image].into(), ..Default::default() };
+    conversation.upsert_user_message("old".into(), prompt.clone(), None);
+    assert!(conversation.total_bytes() >= 17 * 1024 * 1024);
+    conversation.upsert_user_message("new".into(), prompt, None);
+    assert!(conversation.has_message("new") && !conversation.has_message("old"));
+    assert!(conversation.total_bytes() <= reducer::CHAT_MEMORY_BUDGET);
+}

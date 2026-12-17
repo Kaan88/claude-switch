@@ -23,7 +23,7 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub variants: Vec<String>,
-    pub images: bool,
+    pub images: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +126,14 @@ pub struct PromptText {
     pub pictures: std::sync::Arc<[Picture]>,
 }
 
+pub fn image_support(model: Option<&ModelRef>, models: &[ModelInfo]) -> Option<bool> {
+    let m = model?;
+    models.iter().find(|info| info.provider == m.provider && info.id == m.id)?.images
+}
+
+const PICTURE_LIMIT: usize = 20 * 1024 * 1024;
+pub(super) const HISTORY_PICTURES: usize = 24 * 1024 * 1024;
+
 impl PromptText {
     pub fn is_empty(&self) -> bool {
         self.full.is_empty() && self.pictures.is_empty()
@@ -137,15 +145,11 @@ impl PromptText {
         }
         // OpenCode 2.5.1 SessionPrompt.materializeAttachment checks the
         // unencoded size before normalizing the picture.
-        if self.pictures.iter().any(|p| p.bytes().is_none_or(|b| b.len() > 20 * 1024 * 1024)) {
+        if self.pictures.iter().any(|p| p.bytes().is_none_or(|b| b.len() > PICTURE_LIMIT)) {
             return Some("OpenCode accepts up to 20 MiB per picture. Remove or resize the larger picture.");
         }
-        let selected = model.and_then(|m| models.iter().find(|info| info.provider == m.provider && info.id == m.id));
-        match selected {
-            Some(m) if m.images => None,
-            Some(_) => Some("This model can’t take pictures. Choose an image model or remove the pictures."),
-            None => Some("Choose a model that accepts pictures before sending."),
-        }
+        (image_support(model, models) == Some(false))
+            .then_some("This model can’t take pictures. Choose an image model or remove the pictures.")
     }
 
     pub fn files(&self) -> Value {
@@ -163,23 +167,58 @@ impl PromptText {
 
     // The request (also our checkpoint) has data URLs. Inbox events
     // and GET /message carry materialized bytes and a separate MIME.
-    pub fn read_files(files: &Value) -> std::sync::Arc<[Picture]> {
-        files
-            .as_array()
+    // Preflight the entire message before allocating decoded buffers.
+    // Local recovery can include multiple returned drafts.
+    pub fn load_files(&mut self, files: &Value, saved: bool) {
+        let mut room = if saved { 512 * 1024 * 1024 } else { HISTORY_PICTURES };
+        let mut parts = Vec::new();
+        for file in files.as_array().into_iter().flatten() {
+            let (mime, data) = if let Some(uri) = file["uri"].as_str() {
+                let Some(pair) = uri.strip_prefix("data:").and_then(|s| s.split_once(";base64,")) else { continue };
+                pair
+            } else {
+                (file["mime"].as_str().unwrap_or_default(), file["data"].as_str().unwrap_or_default())
+            };
+            if !mime.starts_with("image/") {
+                continue;
+            }
+            let bytes = (data.len() / 4 * 3).saturating_sub(if data.ends_with("==") {
+                2
+            } else {
+                usize::from(data.ends_with('='))
+            });
+            if mime.len() > 128
+                || bytes == 0
+                || !data.len().is_multiple_of(4)
+                || bytes > room
+                || (!saved && (parts.len() >= 20 || bytes > PICTURE_LIMIT))
+            {
+                self.omit_pictures();
+                return;
+            }
+            room -= bytes;
+            parts.push((mime, data));
+        }
+        let decoded: Result<Vec<_>, _> = parts
             .into_iter()
-            .flatten()
-            .filter_map(|file| {
-                let (mime, data) = if let Some(uri) = file["uri"].as_str() {
-                    uri.strip_prefix("data:")?.split_once(";base64,")?
-                } else {
-                    (file["mime"].as_str()?, file["data"].as_str()?)
-                };
-                if !mime.starts_with("image/") || mime.len() > 128 {
-                    return None;
-                }
-                Some(Picture::inline(mime, STANDARD.decode(data).ok()?))
-            })
-            .collect()
+            .map(|(mime, data)| STANDARD.decode(data).map(|bytes| Picture::inline(mime, bytes)))
+            .collect();
+        match decoded {
+            Ok(pictures) => self.pictures = pictures.into(),
+            Err(_) => self.omit_pictures(),
+        }
+    }
+
+    pub(super) fn omit_pictures(&mut self) {
+        self.pictures = Default::default();
+        if !self.full.is_empty() {
+            self.full.push('\n');
+        }
+        self.full.push_str("[Pictures unavailable or too large to show]");
+    }
+
+    pub(super) fn picture_bytes(&self) -> usize {
+        self.pictures.iter().filter_map(Picture::bytes).map(<[u8]>::len).sum()
     }
 
     /// Other clients can edit the text without replacing our metadata. Bind the
@@ -224,7 +263,7 @@ impl PromptText {
 
     pub fn read(value: &Value) -> Self {
         let mut prompt = Self::from_parts(value["text"].as_str().unwrap_or_default(), &value["metadata"]);
-        prompt.pictures = Self::read_files(&value["files"]);
+        prompt.load_files(&value["files"], false);
         prompt
     }
 

@@ -258,7 +258,9 @@ impl StoredMessage {
             + 48
             + match &self.body {
                 MessageBody::User { text } => {
-                    text.len() + text.pastes.len() * std::mem::size_of::<std::ops::Range<usize>>()
+                    text.len()
+                        + text.picture_bytes()
+                        + text.pastes.len() * std::mem::size_of::<std::ops::Range<usize>>()
                 }
                 MessageBody::Synthetic { text, .. } | MessageBody::Compaction { text, .. } => text.len(),
                 MessageBody::Assistant(a) => a.approx_bytes(),
@@ -482,7 +484,11 @@ impl Conversation {
     }
 
     /// Inserts or updates a delivered user prompt message from `session.inbox.delivered`.
-    pub(super) fn upsert_user_message(&mut self, id: String, text: PromptText, created_ms: Option<i64>) {
+    pub(super) fn upsert_user_message(&mut self, id: String, mut text: PromptText, created_ms: Option<i64>) {
+        // Local delivery can bypass the wire decoder.
+        if text.picture_bytes() > super::super::types::HISTORY_PICTURES {
+            text.omit_pictures();
+        }
         let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(&id) {
             let msg = &mut self.messages[idx];

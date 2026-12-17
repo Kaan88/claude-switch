@@ -831,6 +831,11 @@ impl OpenCodePane {
             && let Some(message) = self.composer.limit_notice()
         {
             lines.push((message.to_owned(), true));
+        } else if self.model.agent.is_none()
+            && !self.composer.saved_draft().prompt.pictures.is_empty()
+            && crate::opencode_chat::types::image_support(self.status.model.as_ref(), &self.status.models).is_none()
+        {
+            lines.push(("OpenCode hasn’t confirmed picture support for this model.".into(), false));
         }
         // Without a live request the recovery notice has its own card.
         if !self.asks.is_empty()

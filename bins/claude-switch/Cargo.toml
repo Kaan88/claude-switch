@@ -23,6 +23,7 @@ png = "0.18"
 # Whether two paths are one file (the native claude.exe, a running process's image).
 same-file = "1"
 getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Already in the build through syntect (fancy-regex), all these features on; the find bar's patterns.
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "meta", "unicode", "perf"] }

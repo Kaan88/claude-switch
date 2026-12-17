@@ -464,7 +464,7 @@ pub(super) fn pictures() {
         v.status.model.is_some()
             && v.replies() > 0
             && v.status.run == RunState::Idle
-            && v.status.models.iter().any(|m| m.id == "stub-alpha" && m.images)
+            && v.status.models.iter().any(|m| m.id == "stub-alpha" && m.images == Some(true))
     });
     let wire: Value = serde_json::from_str(
         include_str!("../../../../../crates/opencode/tests/fixtures/2.5.1/pictures.jsonl").lines().next().unwrap(),
