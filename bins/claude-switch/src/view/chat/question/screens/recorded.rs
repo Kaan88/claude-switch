@@ -61,6 +61,13 @@ fn fixture_modes_restore_the_recorded_buffer_and_cursor_visibility() {
 }
 pub(in crate::view::chat) const ASK_SINGLE_OTHER: &str = include_str!("../fixtures/ask_single_other.txt");
 pub(in crate::view::chat) const ASK_MULTI: &str = include_str!("../fixtures/ask_multi.txt");
+
+// Claude Code 2.1.346, Windows ConPTY, 2026-12-17, with a local AskUserQuestion
+// response. Rows above the question blanked. Down, Enter, then Down three times.
+pub(in crate::view::chat) const CC346_MULTI: &str = include_str!("../fixtures/cc346_ask_multi.txt");
+pub(in crate::view::chat) const CC346_MOVED: &str = include_str!("../fixtures/cc346_ask_moved.txt");
+pub(in crate::view::chat) const CC346_TICKED: &str = include_str!("../fixtures/cc346_ask_ticked.txt");
+pub(in crate::view::chat) const CC346_SUBMIT: &str = include_str!("../fixtures/cc346_ask_submit.txt");
 pub(in crate::view::chat) const ASK_TWO: &str = include_str!("../fixtures/ask_two.txt");
 pub(in crate::view::chat) const ASK_REVIEW: &str = include_str!("../fixtures/ask_review.txt");
 pub(in crate::view::chat) const FORM_MULTI: &str = include_str!("../fixtures/form_multi.txt");

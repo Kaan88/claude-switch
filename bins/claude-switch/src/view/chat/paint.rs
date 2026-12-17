@@ -331,7 +331,7 @@ impl AppState {
         pane.ui.set_offer(chat.question.background_inline());
         let queued = chat.queued_shown();
         let card = if chat.question.visible() {
-            Some(mdshared_ui::anim::Id::new(("question", chat.question.card_gen)))
+            Some(mdshared_ui::anim::Id::new(("question", chat.question.appearance_gen)))
         } else {
             chat.terminal_card.shown().then(|| mdshared_ui::anim::Id::new("terminal"))
         };
