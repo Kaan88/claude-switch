@@ -697,7 +697,10 @@ fn navigation_pane(port: &FakePort, now: Instant) -> OpenCodePane {
 #[test]
 fn transcript_keeps_page_navigation_after_shortcuts_and_arrows() {
     let now = Instant::now();
-    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let primary = Mods { ctrl: true, ..Mods::default() };
+    // Command+F opens Find on macOS. Exercise physical Control+F on every platform.
+    let control = if mdshared_ui::keys::MAC { Mods { control: true, ..Mods::default() } } else { primary };
+    assert!(!crate::termkeys::is_find(&KeyName::Char('f'), control));
     for key in [
         KeyName::Char('f'),
         KeyName::Char('c'),
@@ -712,10 +715,14 @@ fn transcript_keeps_page_navigation_after_shortcuts_and_arrows() {
         let conv = pane.layout.conv;
         click(&mut pane, conv, now);
         if matches!(key, KeyName::Char('c') | KeyName::Escape) {
-            pane.key(Some(&KeyName::Char('a')), ctrl, None, false, now);
+            pane.key(Some(&KeyName::Char('a')), primary, None, false, now);
             assert!(pane.ui.has_selection());
         }
-        let mods = if matches!(key, KeyName::Char(_)) { ctrl } else { Mods::default() };
+        let mods = match key {
+            KeyName::Char('f') => control,
+            KeyName::Char(_) => primary,
+            _ => Mods::default(),
+        };
         pane.key(Some(&key), mods, None, false, now);
         let before = pane.ui.offset();
         pane.key(Some(&KeyName::PageUp), Mods::default(), None, false, now);
