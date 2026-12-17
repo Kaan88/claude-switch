@@ -100,17 +100,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   every 250 ms (`state.rs` `paste_writer`), so 5 s without a save means every retry failed: worth checking whether
   `write_private`'s replace can fail on Windows while the test's 10 ms `Records::load` polling holds the file open
   (a sharing violation), which would also hit a second window reading the file. Investigate; don't loosen the test.
-- **A subagent waiting on the model shows "Unknown"** (owner, 2026-12-16, after v0.1.25). Seen in
-  a Sfera session: a background Opus subagent at high effort ("E2 fix+retime boxes 104-206") went
-  from Running to "? Unknown" while its timer kept counting. Its transcript ended with a tool
-  result and an `api-request` record with no answer after it: a model call in flight, silent for
-  over two minutes while Opus thought. `view/agent_status.rs` counts an agent with no recorded end
-  as running only when the terminal's agent list shows it, a tool call has no result, or the
-  transcript was written in the past two minutes; none of those holds then, and `api-request`
-  records are not read at all. Fix: read an `api-request` with no later answer, sent after the
-  tab's Claude Code started, as a call in flight (like `pending_call_ms`), so it shows Running
-  while the parent runs; keep the two-minute rule when no process is known. Also find out why the
-  terminal's agent list did not show this background agent as running (chat view in that tab?).
 
 ## Logged review findings (not blocking)
 
@@ -482,6 +471,12 @@ Memory, CPU, sessions, first checks:
   leaving. No line for the user's own messages, a tab never left since it opened, or a conversation read afresh;
   a line whose row is gone goes. Checked by unit tests per chat (in-memory and a real transcript file), the
   switch routing and an offscreen frame of the line; not yet seen in the running app.
+- **A subagent waiting on the model shows "Unknown"** (owner, 2026-12-16). An agent whose model
+  call is in flight (an `api-request` record with no later answer, sent since the tab's Claude Code
+  started) now reads Running while that process runs, however long the model thinks; with no
+  process known the two-minute rule stays. Session view (Chat off) now reads the terminal's agent
+  list as Chat does: before, an agent the list showed running read "Unknown" there once its
+  transcript went quiet.
 
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active

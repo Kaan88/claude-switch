@@ -6,8 +6,9 @@
 //! its sidecar, its own transcript's end). While the session runs in a tab, the terminal's list
 //! under the input can say it is still running: a row
 //! whose status starts with how long it has run is running, "stopped …" stopped. That list shows
-//! background agents only. A pending tool call and a live parent also show an agent is running;
-//! if neither tells, recent transcript writes suggest it. An exited parent rules out running.
+//! background agents only. A pending tool call or an unanswered model call, made since the tab's
+//! Claude Code started, also shows an agent is running while that process runs; if neither tells,
+//! recent transcript writes suggest it. An exited parent rules out running.
 
 use claude_switch_core::transcript::{AgentEnd, EndSource, Subagent, WaitSource};
 use mdshared_ui::gfx::Rgb;
@@ -133,9 +134,12 @@ impl Status {
         if parent == Parent::Exited {
             return Self { why: "Claude Code exited without recording how the agent ended.", ..recorded };
         }
-        let why = if matches!(parent, Parent::Running(start) if agent.pending_call_ms.is_some_and(|call| call >= start))
-        {
+        let since = |at: Option<i64>| matches!(parent, Parent::Running(start) if at.is_some_and(|at| at >= start));
+        let why = if since(agent.pending_call_ms) {
             "Its transcript shows a tool call without a result, and the tab's Claude Code process is still running."
+        } else if since(agent.request_ms) {
+            // The model may think for minutes before the answer's first write (Opus at high effort).
+            "Its transcript shows a model call with no answer yet, and the tab's Claude Code process is still running."
         } else if agent.recently_written {
             "Its transcript was written in the past two minutes, and no end is recorded."
         } else {
@@ -240,6 +244,67 @@ mod tests {
         let call = claude_switch_core::transcript::timestamp_ms("2020-01-01T00:00:00Z").unwrap();
         assert_eq!(Status::of(child, None, Parent::Running(call - 1)).state, State::Running);
         assert_eq!(Status::of(child, None, Parent::Running(call + 1)).state, State::Unknown);
+    }
+
+    /// An agent whose transcript ends with a tool result and a model call with no answer (Claude
+    /// Code's `api-request` record; its keys as 2.1.340 writes them, synthetic values), silent for
+    /// ten minutes while the model thinks (owner, 2026-12-16: it showed "? Unknown").
+    #[test]
+    fn a_model_call_in_flight_keeps_its_agent_running_while_its_claude_code_runs() {
+        use claude_switch_core::transcript::{Reader, timestamp_ms};
+        use std::{
+            fs,
+            time::{Duration, SystemTime},
+        };
+        const SENT: &str = "2026-12-16T10:00:00.000Z";
+        let call = r#"{"type":"assistant","timestamp":"2026-12-16T09:59:00.000Z","message":{"id":"m1","content":[{"type":"tool_use","name":"Bash","id":"t1","input":{}}]}}"#;
+        let result = r#"{"type":"user","timestamp":"2026-12-16T09:59:30.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#;
+        let request = r#"{"agentId":"scout","base":"b","cacheControl":[],"id":"0123abcd-001","keep":0,"params":{"betas":[],"context_management":{},"max_tokens":1,"model":"claude-opus","output_config":{},"thinking":{}},"querySource":"agent:builtin:general-purpose","requestDigest":"d","sessionId":"s","shapeHash":"h","tail":[],"timestamp":"2026-12-16T10:00:00.000Z","type":"api-request","version":"2.1.340"}"#;
+        let answer = r#"{"type":"assistant","timestamp":"2026-12-16T10:03:00.000Z","requestRef":"0123abcd-001","message":{"id":"m2","content":[{"type":"text","text":"Still at it."}]}}"#;
+        let finished = r#"{"type":"assistant","timestamp":"2026-12-16T10:03:00.000Z","requestRef":"0123abcd-001","message":{"id":"m2","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"}}"#;
+        let read = |records: &[&str], quiet: bool| {
+            let demo = crate::demo::Transcript::new_empty().unwrap();
+            let dir = demo.path().with_extension("").join("subagents");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("agent-scout.jsonl");
+            fs::write(&path, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            if quiet {
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
+            }
+            let reader = Reader::open(demo.path(), 4096).unwrap();
+            reader.subagents().next().unwrap().clone()
+        };
+        let sent = timestamp_ms(SENT).unwrap();
+        let before = Parent::Running(sent - 60_000);
+
+        // Past the two minutes, its parent running since before the call: running.
+        let thinking = read(&[call, result, request], true);
+        assert!(!thinking.recently_written && !thinking.tool_pending && thinking.end.is_none());
+        assert_eq!(thinking.request_ms, Some(sent));
+        let status = Status::of(&thinking, None, before);
+        assert_eq!((status.state, status.word), (State::Running, "Running"));
+        assert!(status.why.contains("model call"), "{}", status.why);
+        assert!(!Status::recorded(&thinking, None).running(), "display only, as a pending tool call");
+        // A call sent before the tab's Claude Code started was another process's: nothing answers it.
+        assert_eq!(Status::of(&thinking, None, Parent::Running(sent + 1)).state, State::Unknown);
+        assert_eq!(Status::of(&thinking, None, Parent::Exited).state, State::Unknown);
+        // No process known: only the two-minute rule.
+        assert_eq!(Status::of(&thinking, None, Parent::Unverified).state, State::Unknown);
+        let fresh = read(&[call, result, request], false);
+        assert!(fresh.recently_written);
+        assert_eq!(Status::of(&fresh, None, Parent::Unverified).state, State::Running);
+
+        // An answered call does not count.
+        let answered = read(&[call, result, request, answer], true);
+        assert_eq!(answered.request_ms, None);
+        assert_eq!(Status::of(&answered, None, before).state, State::Unknown);
+        // A finished agent stays finished.
+        let done = read(&[call, result, request, finished], true);
+        assert_eq!(done.end.map(|(end, _)| end), Some(AgentEnd::Finished));
+        assert_eq!(Status::of(&done, None, before).state, State::Finished);
+        let ended = Subagent { request_ms: Some(sent), ..agent(Some((AgentEnd::Finished, EndSource::Notification))) };
+        assert_eq!(Status::of(&ended, None, before).state, State::Finished);
     }
 
     #[test]

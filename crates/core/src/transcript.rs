@@ -292,6 +292,10 @@ pub struct Subagent {
     pub tool_pending: bool,
     /// Newest still-unmatched call's time (a known lower bound for an undated call).
     pub pending_call_ms: Option<i64>,
+    /// When its newest model call was sent, while no answer followed it (an `api-request`
+    /// record with no later assistant or user record): the model may think for minutes without
+    /// a write.
+    pub request_ms: Option<i64>,
     pub spawn_depth: Option<u64>,
     pub tool_use_id: Option<String>,
     /// It stopped with background work of its own still running (its shells, monitors or agents)
@@ -837,6 +841,7 @@ impl Reader {
             if appended {
                 agent.info.tool_pending = agent.calls.pending();
                 agent.info.pending_call_ms = agent.calls.newest_pending_ms();
+                agent.info.request_ms = agent.calls.request_ms();
             }
             agent.settle(&self.view, nested.get(id).copied());
             agent.info.recently_written = agent.info.end.is_none()

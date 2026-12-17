@@ -1146,6 +1146,33 @@ fn the_agent_list_tells_running_and_stopped_agents_by_their_transcript_ids() {
     assert!(!listed(&mut f, AGENTS_IDLE).unwrap().contains_key("a-First pinger"));
 }
 
+/// Session view (Chat off) shows the same agents: the terminal's list is read there too, so an
+/// agent it shows running does not read "Unknown" once its transcript goes quiet (owner,
+/// 2026-12-16).
+#[test]
+fn the_agent_list_is_read_with_chat_off_too() {
+    use crate::view::agent_status::State;
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    f.agent("First pinger");
+    f.agent("Second pinger");
+    f.chat().enabled = false;
+    let states = |f: &mut Fixture| {
+        let pane = f.tab().pane.as_ref().unwrap();
+        pane.model.agents.iter().map(|a| pane.model.agent_status(a).state).collect::<Vec<_>>()
+    };
+    assert_eq!(states(&mut f), [State::Unknown, State::Unknown], "quiet files alone tell nothing");
+    f.tab().term.screen = recorded(AGENTS_IDLE);
+    assert!(f.app.progress_chat_tabs(now, true), "the shown tab repaints");
+    assert_eq!(states(&mut f), [State::Running, State::Running]);
+    assert!(f.writes().is_empty(), "read only");
+    // The input with no list under it clears what the list said, as in Chat.
+    f.tab().term.screen = recorded(PROMPT_IDLE);
+    f.app.progress_chat_tabs(now + STEP, true);
+    assert_eq!(states(&mut f), [State::Unknown, State::Unknown]);
+}
+
 #[test]
 fn stop_agent_walks_the_list_one_checked_key_at_a_time() {
     use screens::recorded::*;

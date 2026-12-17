@@ -626,6 +626,67 @@ fn undated_appends_date_only_the_call_that_was_observed() {
     assert_eq!(newest(&reader), timestamp_ms(old));
 }
 
+/// A model call an agent sent: Claude Code's `api-request` record (its keys as 2.1.340 writes
+/// them, synthetic values), answered by the assistant record that names its `id` in `requestRef`.
+fn model_request(id: &str, timestamp: &str) -> String {
+    record(json!({"agentId":"abc","base":"b","cacheControl":[],"id":id,"keep":0,
+        "params":{"betas":[],"context_management":{},"max_tokens":1,"model":"claude-opus","output_config":{},"thinking":{}},
+        "querySource":"agent:builtin:general-purpose","requestDigest":"d","sessionId":"s","shapeHash":"h","tail":[],
+        "timestamp":timestamp,"type":"api-request","version":"2.1.340"}))
+}
+
+#[test]
+fn a_model_call_with_no_answer_is_read_until_one_comes() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let dir = path.with_extension("").join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&path, "").unwrap();
+    let child = dir.join("agent-abc.jsonl");
+    let call = record(json!({"type":"assistant","timestamp":"2026-12-16T09:59:00.000Z","message":{"id":"m1",
+        "content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}));
+    let result = record(json!({"type":"user","timestamp":"2026-12-16T09:59:30.000Z","message":{"content":
+        [{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}));
+    let sent = "2026-12-16T10:00:00.000Z";
+    fs::write(&child, call + &result + &model_request("0123abcd-001", sent)).unwrap();
+    let mut reader = Reader::open(&path, 4096).unwrap();
+    let request = |r: &Reader| r.subagents().next().unwrap().request_ms;
+    assert_eq!(request(&reader), timestamp_ms(sent));
+    assert!(!reader.subagents().next().unwrap().tool_pending, "the tool call has its result");
+    // Its blobs and shape records are not an answer.
+    append(
+        &child,
+        record(json!({"type":"api-request-blob","agentId":"abc","hash":"x","sessionId":"s",
+        "message":{"role":"user","content":"x"}})),
+    );
+    append(
+        &child,
+        record(json!({"type":"attachment","timestamp":"2026-12-16T10:00:01.000Z","attachment":{"type":"x"}})),
+    );
+    reader.poll().unwrap();
+    assert_eq!(request(&reader), timestamp_ms(sent));
+    append(
+        &child,
+        record(json!({"type":"assistant","timestamp":"2026-12-16T10:03:00.000Z","requestRef":"0123abcd-001",
+        "message":{"id":"m2","content":[{"type":"thinking","thinking":""}]}})),
+    );
+    reader.poll().unwrap();
+    assert_eq!(request(&reader), None, "answered");
+    // An Esc ends one with no answer; an undated one is dated no earlier than its poll.
+    let later = "2026-12-16T10:05:00.000Z";
+    append(&child, model_request("0123abcd-002", later));
+    reader.poll().unwrap();
+    assert_eq!(request(&reader), timestamp_ms(later));
+    append(&child, record(json!({"type":"user","message":{"content":"[Request interrupted by user]"}})));
+    reader.poll().unwrap();
+    assert_eq!(request(&reader), None);
+    let poll = SystemTime::now() + Duration::from_secs(5);
+    reader.refresh_agents(&mut Changes::default(), poll).unwrap();
+    append(&child, record(json!({"type":"api-request","id":"0123abcd-003"})));
+    reader.refresh_agents(&mut Changes::default(), poll + Duration::from_secs(1)).unwrap();
+    assert_eq!(request(&reader), epoch_ms(poll));
+}
+
 /// Each shape an agent's end comes in (Claude Code 2.1.332): the sidecar's marks (only ever
 /// `true`), a background agent's `<task-notification>` (a user record, or a `queued_command`
 /// attachment while a turn ran), a foreground call's result, and the agent's own transcript.

@@ -562,6 +562,11 @@ impl AppState {
                 // The tab shows the terminal: Chat does nothing more, but a goal still reads when
                 // the screen settles, so a turn end's bell is let go as in Chat (an idle input, or
                 // the next record after it was noted).
+                // Session view shows the same agents, so the terminal's agent list is read here too:
+                // without it an agent the list shows running read "Unknown" once its transcript went
+                // quiet (owner, 2026-12-16).
+                let listed = super::question::listed_agents(&pane.model, &tab.term.screen);
+                redraw |= listed.is_some_and(|listed| pane.model.set_listed(listed)) && shown;
                 if goal {
                     chat.settle_hidden(&pane.model.chat, &tab.term, &tab.program_title, now);
                 }

@@ -1077,13 +1077,17 @@ Code's "[Request interrupted by user]"). History paged in later can settle an ag
 agent list under the input outranks the files (a row whose status starts with its running time is
 running, "stopped …" stopped). A row counts only when it is the list's
 only one with its type and description and the transcript knows exactly one such agent. The input
-with no list under it clears what the list said; a screen that covers the input keeps it.
+with no list under it clears what the list said; a screen that covers the input keeps it. The
+list is read with Chat on and off (Session view shows the same agents).
 If neither the list nor a recorded end tells, an unfinished tool call in the agent's own transcript
 shows it as Running as long as the verified session's tab process is alive and the call dates
 from that process. Resuming a session doesn't restart a call left open by the previous process.
 For a call without a timestamp the reader uses file creation, or the last poll before the record
 was appended. A later write does not change a call's date. Calls are matched to results by tool
-use id, so one result doesn't close other calls in the same batch. Otherwise a
+use id, so one result doesn't close other calls in the same batch. A model call with no answer
+yet (an `api-request` record, which Claude Code writes as it sends each call, with no assistant
+or user record after it) shows the agent as Running the same way: the model may think for
+minutes without a write. Otherwise a
 write to the agent's transcript in the past two minutes suggests it is still running. A background
 launch alone cannot tell whether an agent survived a closed session. Once the tab's process exits,
 neither a pending call, a recent write, nor a stale Running row can keep the agent marked Running.
