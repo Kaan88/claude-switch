@@ -82,6 +82,15 @@ impl Entrance {
     }
 }
 
+/// Only allocated for discrete notches. The window animator schedules
+/// frames at the monitor rate. This per-pane animator samples the toolkit
+/// spring on those same frames, without sharing targets across tabs.
+#[derive(Default)]
+struct Wheel {
+    scroll: mdshared_ui::scroll::SmoothScroll,
+    anim: anim::Animator,
+}
+
 struct Glide {
     from: f32,
     to: f32,
@@ -111,6 +120,7 @@ pub(in crate::view) struct ChatMotion {
     last: Option<ItemId>,
     revision: Option<u64>,
     answer: Option<(Id, usize, usize)>,
+    wheel: Option<Box<Wheel>>,
     glide: Option<Glide>,
     bottom: Option<f32>,
     arrivals: Vec<Arrival>,
@@ -191,7 +201,40 @@ impl ChatMotion {
         self.glide.is_some()
     }
 
+    pub(super) fn notch(&mut self, offset: f32, max: f32, dy: f32) -> Option<bool> {
+        let now = self.now?;
+        let wheel = self.wheel.get_or_insert_with(|| {
+            let mut wheel = Box::<Wheel>::default();
+            wheel.anim.begin_frame(now);
+            wheel.scroll.jump_to(offset, max, 0.);
+            wheel.scroll.offset(&mut wheel.anim, "wheel", max, 0.);
+            wheel.anim.end_frame();
+            wheel
+        });
+        let changed = wheel.scroll.scroll_by(-dy, max, 0.);
+        if changed {
+            self.glide = None;
+            self.bottom = None;
+        }
+        Some(changed)
+    }
+
+    pub(super) fn wheel_offset(&mut self, max: f32) -> Option<(f32, bool)> {
+        let wheel = self.wheel.as_mut()?;
+        wheel.anim.begin_frame(self.now?);
+        let offset = wheel.scroll.offset(&mut wheel.anim, "wheel", max, 0.);
+        let done = wheel.scroll.at_rest(&wheel.anim, "wheel");
+        wheel.anim.end_frame();
+        if done {
+            self.wheel = None;
+        } else {
+            self.moving = true;
+        }
+        Some((offset, done))
+    }
+
     pub(super) fn cancel_follow(&mut self) {
+        self.wheel = None;
         self.glide = None;
         self.bottom = None;
     }
@@ -339,4 +382,4 @@ impl Layers {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(in crate::view) use tests::{check_frames, working_frames, working_prompt};
+pub(in crate::view) use tests::{check_frames, measure_scroll, working_frames, working_prompt};

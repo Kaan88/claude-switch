@@ -158,7 +158,7 @@ pub trait ChatPane {
         false
     }
 
-    fn wheel(&mut self, now: Instant, x: f32, y: f32, dx: f32, dy: f32, mods: Mods) -> bool;
+    fn wheel(&mut self, now: Instant, x: f32, y: f32, dx: f32, dy: f32, precise: bool) -> bool;
     fn focus(&mut self, now: Instant, focused: bool) -> bool;
 
     /// Cancels every held drag or press when the window loses focus or switches tabs.
@@ -340,7 +340,7 @@ impl ChatPane for StubPane {
         InputOutcome::ignored()
     }
 
-    fn wheel(&mut self, _now: Instant, _x: f32, _y: f32, _dx: f32, _dy: f32, _mods: Mods) -> bool {
+    fn wheel(&mut self, _now: Instant, _x: f32, _y: f32, _dx: f32, _dy: f32, _precise: bool) -> bool {
         true
     }
 
@@ -1001,9 +1001,20 @@ impl AppState {
         }
     }
 
-    pub fn opencode_chat_wheel(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        let (now, mods) = (cx.now(), cx.mods());
-        self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()).is_some_and(|p| p.wheel(now, x, y, dx, dy, mods))
+    pub fn opencode_chat_wheel(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        precise: bool,
+    ) -> bool {
+        let now = cx.now();
+        self.tabs
+            .shown_mut()
+            .and_then(|t| t.opencode_chat.as_mut())
+            .is_some_and(|p| p.wheel(now, x, y, dx, dy, precise))
     }
 
     pub fn opencode_chat_focus(&mut self, now: Instant, on: bool) {

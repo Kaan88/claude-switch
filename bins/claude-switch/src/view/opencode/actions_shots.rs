@@ -363,6 +363,18 @@ fn opencode_switch_shots() {
 }
 
 #[test]
+#[ignore = "release frame diagnostic"]
+fn opencode_scroll_pacing() {
+    let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
+    pane.status = base_status();
+    crate::view::ui::motion::measure_scroll("opencode", |p, area, now, input| {
+        input.apply(&mut pane.ui, &mut pane.model);
+        pane.draw(p, &DARK, area, now, true, true);
+        (pane.ui.offset(), pane.animating())
+    });
+}
+
+#[test]
 fn opencode_working_frames() {
     let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
     pane.status = base_status();

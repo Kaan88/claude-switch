@@ -953,8 +953,11 @@ impl OpenCodePane {
 
         self.layout = PaneLayout { conv: conv_rect, outgoing: outgoing_rect, asks: asks_rect, revert: revert_rect };
 
-        // Paint page background so gaps between conversation, outgoing band, asks and composer match.
-        p.fill(area, pal.page);
+        // Ui::draw clears the conversation. Avoid clearing that large surface twice.
+        p.fill(Rect::new(area.x, conv_rect.bottom(), area.w, area.h - conv_rect.h), pal.page);
+        if side_w > 0. {
+            p.fill(Rect::new(conv_rect.right(), area.y, side_w, conv_rect.h), pal.page);
+        }
 
         let popup = self.popup_open();
         self.ui.working_covered = self.usage_open || popup || self.revert.is_open();
@@ -2332,7 +2335,12 @@ impl OpenCodePane {
         None
     }
 
+    #[cfg(test)]
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant) -> Option<PaneEvent> {
+        self.wheel_input(x, y, dx, dy, now, true)
+    }
+
+    fn wheel_input(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant, precise: bool) -> Option<PaneEvent> {
         if let Some(ev) = self.panel.wheel(x, y, dy) {
             return self.handle_panel_event(ev);
         }
@@ -2374,7 +2382,7 @@ impl OpenCodePane {
             return None;
         }
         if self.layout.conv.contains(x, y) {
-            return self.ui.wheel(x, y, dy).then_some(PaneEvent::Redraw);
+            return self.ui.wheel_input(x, y, dy, precise).then_some(PaneEvent::Redraw);
         }
         None
     }
@@ -2950,8 +2958,8 @@ impl ChatPane for OpenCodePane {
         OpenCodePane::pointer_left(self)
     }
 
-    fn wheel(&mut self, now: Instant, x: f32, y: f32, dx: f32, dy: f32, _mods: Mods) -> bool {
-        OpenCodePane::wheel(self, x, y, dx, dy, now).is_some()
+    fn wheel(&mut self, now: Instant, x: f32, y: f32, dx: f32, dy: f32, precise: bool) -> bool {
+        self.wheel_input(x, y, dx, dy, now, precise).is_some()
     }
 
     fn focus(&mut self, _now: Instant, focused: bool) -> bool {

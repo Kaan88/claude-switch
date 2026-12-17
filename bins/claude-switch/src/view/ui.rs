@@ -800,8 +800,10 @@ impl Ui {
         let key = (m.revision, pastes_rev, self.body.w, scale, *pal);
         let resized = self.cache.is_some_and(|(_, _, w, s, _)| w != self.body.w || s != scale);
         if self.cache.as_ref() != Some(&key) {
-            let anchor =
-                self.rows.iter().find(|r| r.bottom() > self.offset).map(|r| (r.id.clone(), self.offset - r.top));
+            let anchor = self
+                .rows
+                .get(self.rows.partition_point(|r| r.bottom() <= self.offset))
+                .map(|r| (r.id.clone(), self.offset - r.top));
             let previous =
                 if self.cache.is_some_and(|(_, _, w, s, colors)| w == self.body.w && s == scale && colors == *pal) {
                     self.rows.drain(..).filter_map(|r| Some((r.id, r.body?))).collect()
@@ -858,6 +860,13 @@ impl Ui {
         {
             self.offset = (row.top - 12.0).max(0.0);
             *pending = false;
+        }
+        if let Some((offset, done)) = self.motion.wheel_offset(self.max) {
+            self.offset = offset;
+            if done {
+                self.follow.scrolled(offset, self.max);
+            }
+            return;
         }
         let following = self.page == Page::Conversation && self.follow.active();
         let end = if self.chat { self.motion.follow(self.max, following, resized) } else { self.max };

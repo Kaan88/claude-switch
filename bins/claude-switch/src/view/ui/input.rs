@@ -547,6 +547,24 @@ impl Ui {
         }
     }
 
+    /// Pixel deltas already track the fingers. Only interpolate whole notches.
+    pub(in crate::view) fn wheel_input(&mut self, x: f32, y: f32, dy: f32, precise: bool) -> bool {
+        if !precise
+            && self.chat
+            && self.page == Page::Conversation
+            && !self.overlay_open()
+            && self.body.w > 0.
+            && !self.markdown.as_ref().is_some_and(|p| p.bounds.contains(x, y))
+            && let Some(changed) = self.motion.notch(self.offset, self.max, dy)
+        {
+            if changed {
+                self.follow.pause();
+            }
+            return changed;
+        }
+        self.wheel(x, y, dy)
+    }
+
     /// Scrolls what is under the pointer: true when it moved.
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
         if self.overlay_open() {

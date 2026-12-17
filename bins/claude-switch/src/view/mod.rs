@@ -1084,13 +1084,13 @@ impl AppState {
         }
     }
 
-    pub fn session_wheel(&mut self, width: f32, x: f32, y: f32, dy: f32) -> bool {
+    pub fn session_wheel(&mut self, width: f32, x: f32, y: f32, dy: f32, precise: bool) -> bool {
         (self.picture_overlay() || self.session_view.pane_area.contains(x, y))
             && self.shown_pane(width).is_some_and(|pane| {
                 if pane.ui.detail_side().is_some() && !pane.ui.overlay_open() {
                     pane.chat.details.wheel(dy);
                 } else {
-                    pane.ui.wheel(x, y, dy);
+                    pane.ui.wheel_input(x, y, dy, precise);
                 }
                 true
             })

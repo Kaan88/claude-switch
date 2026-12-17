@@ -189,14 +189,16 @@ impl AppState {
                     MouseAction::Menu(kind, id) => self.host_menu(cx, kind, id),
                 }
             }
-            Event::Wheel { dx, dy, .. } if self.nothing_over() && self.terminal_shown() && !self.usage.popup.open => {
+            Event::Wheel { dx, dy, precise }
+                if self.nothing_over() && self.terminal_shown() && !self.usage.popup.open =>
+            {
                 let (x, y) = self.mouse;
                 if self.opencode_chat_active() {
-                    self.opencode_chat_wheel(cx, x, y, dx, dy);
+                    self.opencode_chat_wheel(cx, x, y, dx, dy, precise);
                 } else if !self.picture_overlay() && self.drawer_wheel_sideways(x, y, dx) {
                     // A shell in Chat's drawer, wider than the drawer, moved sideways.
                 } else if !(!self.picture_overlay() && self.chat_wheel(x, y, dy))
-                    && !self.session_wheel(cx.size().0, x, y, dy)
+                    && !self.session_wheel(cx.size().0, x, y, dy, precise)
                     && !self.wheel_other_pane(x, y, dy)
                     && self.term_area.contains(x, y)
                     && self.term_region.contains(x, y)

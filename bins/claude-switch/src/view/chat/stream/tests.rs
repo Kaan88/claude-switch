@@ -923,6 +923,20 @@ fn resting_app() -> (AppState, Arc<Fake>, u64) {
 }
 
 #[test]
+#[ignore = "release frame diagnostic"]
+fn claude_scroll_pacing() {
+    let (mut app, _fake, _) = resting_app();
+    tab(&mut app).pane.as_mut().unwrap().ui.set_chat(true);
+    crate::view::ui::motion::measure_scroll("claude", |p, area, now, input| {
+        let pane = tab(&mut app).pane.as_mut().unwrap();
+        input.apply(&mut pane.ui, &mut pane.model);
+        app.layout_chat(area);
+        let (_, moving) = app.draw_chat_with(p, area, &mdshared_ui::theme::DARK, now, true, true);
+        (tab(&mut app).pane.as_ref().unwrap().ui.offset(), moving.is_some())
+    });
+}
+
+#[test]
 fn claude_working_frames() {
     let (mut app, _fake, _) = resting_app();
     crate::view::ui::motion::working_prompt(&mut tab(&mut app).pane.as_mut().unwrap().model);
