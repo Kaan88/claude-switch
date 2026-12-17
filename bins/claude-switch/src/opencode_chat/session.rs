@@ -1256,7 +1256,7 @@ impl Chat {
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    transcript.on_tool_progress(mid, call_id, data.get("metadata"));
+                    transcript.on_tool_progress(mid, call_id, data.get("metadata"), created_ms);
                 }
             }
             "session.tool.success" => {

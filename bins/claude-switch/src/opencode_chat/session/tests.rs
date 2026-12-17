@@ -5520,6 +5520,57 @@ fn a_command_is_timed_from_its_shells_start_not_from_the_permission_wait() {
 }
 
 #[test]
+fn a_call_inside_a_script_is_timed_from_when_it_started_not_from_the_script() {
+    let steps = |h: &Harness| h.status.activity.steps.iter().map(|s| (s.title.clone(), s.started)).collect::<Vec<_>>();
+    let mut h = working("ses_001");
+    call(&mut h, "msg_1", "call_1", "execute", json!({"code": "x"}), 10_000);
+    let shell = json!({"tool": "shell", "status": "running", "input": {"command": "cargo test"}});
+    ended(&mut h, "session.tool.progress", "msg_1", "call_1", 11_000, json!({"toolCalls": [shell]}));
+    live(&mut h, "shell.created", 11_000, shell_job("sh_1", "call_1", "cargo test", 11_000));
+    // Another call's shell, started later than the script.
+    call(&mut h, "msg_1", "call_2", "shell", json!({"command": "gh run watch 1"}), 100_000);
+    live(&mut h, "shell.created", 100_000, shell_job("sh_2", "call_2", "gh run watch 1", 100_000));
+    // Eight minutes on, the script's command ends and it reads a file: the read has just started
+    // and is the newest thing running.
+    live(&mut h, "shell.exited", 491_000, json!({"id": "sh_1", "exit": 0, "status": "exited"}));
+    let done = json!({"tool": "shell", "status": "completed", "input": {"command": "cargo test"}});
+    let read = json!({"tool": "read", "status": "running", "input": {"path": "a.rs"}});
+    ended(&mut h, "session.tool.progress", "msg_1", "call_1", 491_000, json!({"toolCalls": [done, read]}));
+    let want = [("a.rs".to_owned(), Some(491_000)), ("gh run watch 1".to_owned(), Some(100_000))];
+    assert_eq!(steps(&h), want);
+    // The next list repeats the read: it keeps its start.
+    let grep = json!({"tool": "grep", "status": "running", "input": {"pattern": "fn main"}});
+    ended(&mut h, "session.tool.progress", "msg_1", "call_1", 500_000, json!({"toolCalls": [done, read, grep]}));
+    let want = [
+        ("fn main".to_owned(), Some(500_000)),
+        ("a.rs".to_owned(), Some(491_000)),
+        ("gh run watch 1".to_owned(), Some(100_000)),
+    ];
+    assert_eq!(steps(&h), want);
+
+    // A script first seen mid-run (read from the history): when its running read started is not
+    // known, and the read shows no time rather than the script's.
+    let mut c = reducer::Conversation::default();
+    let running = json!({"type": "tool", "id": "call_1", "name": "execute", "state": {"status": "running", "input": {"code": "x"}, "metadata": {"toolCalls": [read]}}, "time": {"created": 10_000, "ran": 10_000}});
+    let seq = c.mutation_seq();
+    c.apply_single_message(&history_with("msg_1", running.clone())["data"][0], 1, seq);
+    c.on_tool_progress("msg_1", "call_1", Some(&json!({"toolCalls": [read]})), Some(600_000));
+    let shown: Vec<_> =
+        c.activity(&super::jobs::Jobs::default()).steps.into_iter().map(|s| (s.title, s.started)).collect();
+    assert_eq!(shown, [("a.rs".to_owned(), None)]);
+    // The same when its first sign is a progress (the stream joined mid-call) and the history
+    // then names it.
+    let mut c = reducer::Conversation::default();
+    c.on_step_started("msg_1", None, Some(1));
+    c.on_tool_progress("msg_1", "call_1", Some(&json!({"toolCalls": [read]})), Some(600_000));
+    let seq = c.mutation_seq();
+    c.apply_single_message(&history_with("msg_1", running)["data"][0], 1, seq);
+    let shown: Vec<_> =
+        c.activity(&super::jobs::Jobs::default()).steps.into_iter().map(|s| (s.title, s.started)).collect();
+    assert_eq!(shown, [("a.rs".to_owned(), None)]);
+}
+
+#[test]
 fn an_end_missed_while_a_history_read_is_out_is_read_once_more() {
     let mut h = working("ses_001");
     call(&mut h, "msg_1", "call_1", "shell", json!({"command": "cargo test"}), 10);
@@ -5563,7 +5614,7 @@ fn a_gap_poll_taken_before_a_call_cannot_erase_its_live_start_and_end() {
     let call = c.tool_call("call_1").expect("the live call stays");
     assert!(call.is_settled());
     // A late progress frame then finds it ended and does not make it run again.
-    c.on_tool_progress("msg_1", "call_1", Some(&json!({"shellID": "sh_1"})));
+    c.on_tool_progress("msg_1", "call_1", Some(&json!({"shellID": "sh_1"})), None);
     assert!(!c.has_unsettled_tools(None));
     let text = c.messages().iter().find_map(|m| match &m.body {
         reducer::MessageBody::Assistant(a) => Some(a.parts.len()),

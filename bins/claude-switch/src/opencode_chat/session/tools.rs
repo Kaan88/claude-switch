@@ -41,6 +41,9 @@ pub(crate) struct InnerCall {
     pub status: String,
     pub input: Option<Value>,
     pub output: String,
+    /// When this call was first seen running in a live progress of a call already followed
+    /// (that progress's `created`); `None` when no reliable start is known.
+    pub started: Option<i64>,
 }
 
 impl InnerCall {
@@ -143,8 +146,9 @@ impl ToolPart {
 
     /// Merge metadata from a progress, terminal, or snapshot frame.
     /// Does NOT clear existing `inner_calls` or `files` when omitted (the first Code Mode
-    /// progress frames carry only `{"background": true}`).
-    pub(super) fn apply_metadata(&mut self, metadata: Option<&Value>) {
+    /// progress frames carry only `{"background": true}`). `seen_at` is when a call new to the
+    /// list started running, when that is known (see [`carry_inner_starts`]).
+    pub(super) fn apply_metadata(&mut self, metadata: Option<&Value>, seen_at: Option<i64>) {
         let Some(meta) = metadata.and_then(Value::as_object) else { return };
         if let Some(id) = meta.get("sessionID").and_then(Value::as_str).filter(|id| id.len() <= 512) {
             self.child = Some(id.into());
@@ -162,7 +166,9 @@ impl ToolPart {
             self.shell_id = Some(id.to_owned());
         }
         if let Some(calls) = meta.get("toolCalls").and_then(Value::as_array) {
-            self.inner_calls = parse_inner_calls(calls);
+            let mut calls = parse_inner_calls(calls);
+            carry_inner_starts(&mut calls, &self.inner_calls, seen_at);
+            self.inner_calls = calls;
         }
         if let Some(files) = meta.get("files").and_then(Value::as_array) {
             let parsed = parse_file_patches(files);
@@ -218,7 +224,7 @@ impl ToolPart {
         if let Some(err) = state.get("error") {
             tool.error = extract_error_text(err).map(|e| truncate_output(&e));
         }
-        tool.apply_metadata(state.get("metadata"));
+        tool.apply_metadata(state.get("metadata"), None);
         Some(tool)
     }
 
@@ -908,6 +914,20 @@ fn bound_json_inner(v: &Value, rem: &mut usize, depth: usize) -> Value {
     }
 }
 
+/// A script's list of inner calls comes whole with each frame and names no call by ID: a call
+/// at the same place with the same tool and input is the same call and keeps the start it had.
+/// A call new to the list, or that only now runs, started at `seen_at`; without one (a call
+/// first seen mid-run, or read from a snapshot) its start stays unknown.
+pub(super) fn carry_inner_starts(calls: &mut [InnerCall], old: &[InnerCall], seen_at: Option<i64>) {
+    for (i, call) in calls.iter_mut().enumerate() {
+        let prev = old.get(i).filter(|p| p.tool == call.tool && p.input == call.input);
+        call.started = prev.and_then(|p| p.started);
+        if call.started.is_none() && call.status == "running" && prev.is_none_or(|p| p.status != "running") {
+            call.started = seen_at;
+        }
+    }
+}
+
 fn parse_inner_calls(calls: &[Value]) -> Vec<InnerCall> {
     let mut rem_total = MAX_INNER_CALLS_TOTAL_BYTES;
     calls
@@ -932,7 +952,7 @@ fn parse_inner_calls(calls: &[Value]) -> Vec<InnerCall> {
             };
             rem_total = rem_total.saturating_sub(output.len());
             let child = v["metadata"]["sessionID"].as_str().filter(|id| id.len() <= 512).map(str::to_owned);
-            Some(InnerCall { child, tool, status, input, output })
+            Some(InnerCall { child, tool, status, input, output, started: None })
         })
         .collect()
 }

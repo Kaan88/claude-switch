@@ -505,11 +505,13 @@ impl Conversation {
                             .map(|j| j.id.as_str()),
                     );
                     for call in tool.inner_calls.iter().filter(|c| c.status == "running") {
-                        let mut inner = step(&call.tool, call.input.as_ref(), started);
+                        // Its own start, never the script's: a call that started later inside a
+                        // long script has not been running all that time.
+                        let mut inner = step(&call.tool, call.input.as_ref(), call.started);
                         if inner.kind == StepKind::Command
                             && let Some(job) = take_shell(jobs, &mut used, &tool.id, &inner.title)
                         {
-                            inner.started = job.started.or(started);
+                            inner.started = job.started.or(call.started);
                         }
                         steps.push(inner);
                     }
@@ -992,16 +994,25 @@ impl Conversation {
         self.recompute_bytes_and_trim();
     }
 
-    pub(super) fn on_tool_progress(&mut self, assistant_id: &str, call_id: &str, metadata: Option<&Value>) {
+    pub(super) fn on_tool_progress(
+        &mut self,
+        assistant_id: &str,
+        call_id: &str,
+        metadata: Option<&Value>,
+        created_ms: Option<i64>,
+    ) {
         self.links_changed = true;
         let a = self.ensure_assistant(assistant_id, None);
+        // A call first seen through this frame was running before it: the inner calls it lists
+        // have no known start. Once the call is followed, a call new to its list started now.
+        let followed = a.parts.iter().any(|p| matches!(&p.kind, AssistantPartKind::Tool(t) if t.id == call_id));
         let tool = a.ensure_tool_part(call_id, None, None);
         // A progress frame that arrives after the call's end is older than its final metadata:
         // applying it would bring back calls the end already settled.
         if tool.is_settled() {
             return;
         }
-        tool.apply_metadata(metadata);
+        tool.apply_metadata(metadata, created_ms.filter(|_| followed));
         if matches!(tool.status, WireToolStatus::Streaming) {
             tool.status = WireToolStatus::Running;
         }
@@ -1028,7 +1039,7 @@ impl Conversation {
                 tool.output = truncate_output(&text);
             }
         }
-        tool.apply_metadata(metadata);
+        tool.apply_metadata(metadata, None);
         self.touch(assistant_id);
         self.recompute_bytes_and_trim();
     }
@@ -1056,7 +1067,7 @@ impl Conversation {
         if let Some(err) = error.and_then(extract_error_text) {
             tool.error = Some(truncate_output(&err));
         }
-        tool.apply_metadata(metadata);
+        tool.apply_metadata(metadata, None);
         self.touch(assistant_id);
         self.recompute_bytes_and_trim();
     }
@@ -2125,6 +2136,8 @@ fn merge_wire_part(
                 // Preserve live inner_calls if a mid-stream snapshot somehow lacked them.
                 if tool.inner_calls.is_empty() && !prev.inner_calls.is_empty() && !tool.is_settled() {
                     tool.inner_calls = prev.inner_calls;
+                } else {
+                    super::tools::carry_inner_starts(&mut tool.inner_calls, &prev.inner_calls, None);
                 }
                 tool.shell_id = tool.shell_id.or(prev.shell_id);
                 tool.shell_gone = prev.shell_gone && !tool.is_settled();
