@@ -3013,6 +3013,113 @@ mod history {
 }
 
 #[test]
+fn temporary_controls_return_navigation_to_the_child_or_root_reader() {
+    let now = Instant::now();
+    for child in [true, false] {
+        for control in ["find", "card", "answer", "picker"] {
+            if child && control == "picker" {
+                continue;
+            }
+            let port = FakePort::new();
+            let mut pane = navigation_pane(&port, now);
+            let mut st = ready_status();
+            if child {
+                st.panels.viewing = Some("ses_child".into());
+            }
+            if matches!(control, "card" | "answer") {
+                st.asks.push(Ask::Permission(PermissionAsk {
+                    key: crate::opencode_chat::types::AskKey {
+                        session: "ses_01".into(),
+                        id: "ask".into(),
+                        revision: 1,
+                    },
+                    subagent: None,
+                    action: "edit".into(),
+                    resources: vec!["src/main.rs".into()],
+                    save: vec![],
+                    message: None,
+                    incomplete: false,
+                }));
+            }
+            port.push_status(st.clone());
+            pane.drain();
+            draw_frame(&mut pane, &dark_pal(), 1100., 760., 1., now);
+            if !child {
+                let conv = pane.layout.conv;
+                click(&mut pane, conv, now);
+            }
+            let armed = Instant::now() + Duration::from_secs(1);
+            let key = |p: &mut OpenCodePane, k, mods| {
+                p.key(Some(&k), mods, None, false, armed);
+            };
+            match control {
+                "find" => {
+                    key(
+                        &mut pane,
+                        KeyName::Char('f'),
+                        Mods { ctrl: true, shift: !mdshared_ui::keys::MAC, ..Default::default() },
+                    );
+                    assert!(pane.find_focused());
+                    key(&mut pane, KeyName::Escape, Mods::default());
+                    assert!(pane.ui.find().is_none());
+                }
+                "picker" => {
+                    let model = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+                    click(&mut pane, model, now);
+                    assert!(pane.popup_open());
+                    key(&mut pane, KeyName::Escape, Mods::default());
+                    assert!(!pane.popup_open());
+                }
+                _ => {
+                    key(&mut pane, KeyName::Tab, Mods::default());
+                    assert!(pane.asks.has_focus());
+                    if control == "answer" {
+                        key(&mut pane, KeyName::Enter, Mods::default());
+                        let commands = port.take_commands();
+                        assert!(
+                            matches!(commands.as_slice(), [Command::Permission { .. }]),
+                            "{commands:?}, child={child}"
+                        );
+                        st.asks.clear();
+                        port.push_status(st);
+                        pane.drain();
+                    } else {
+                        key(&mut pane, KeyName::Tab, Mods { shift: true, ..Default::default() });
+                    }
+                    assert!(!pane.asks.has_focus());
+                }
+            }
+            let bottom = pane.ui.offset();
+            key(&mut pane, KeyName::PageUp, Mods::default());
+            assert!(pane.ui.offset() < bottom && pane.ui.offset() > 0., "{control}, child={child}");
+            key(&mut pane, KeyName::Home, Mods::default());
+            assert_eq!(pane.ui.offset(), 0.);
+        }
+    }
+}
+
+#[test]
+fn find_returns_to_the_root_draft_when_opened_from_the_composer() {
+    let now = Instant::now();
+    let mut pane = navigation_pane(&FakePort::new(), now);
+    let bottom = pane.ui.offset();
+    pane.key(
+        Some(&KeyName::Char('f')),
+        Mods { ctrl: true, shift: !mdshared_ui::keys::MAC, ..Default::default() },
+        None,
+        false,
+        now,
+    );
+    assert!(pane.find_focused());
+    for name in [KeyName::Escape, KeyName::Home] {
+        pane.key(Some(&name), Mods::default(), None, false, now);
+    }
+    pane.text("!", now);
+    assert_eq!(pane.draft(), "abc\ndef\n!ghi");
+    assert_eq!(pane.ui.offset(), bottom);
+}
+
+#[test]
 fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
     use crate::opencode_chat::panels::Child;
     use crate::view::chat::Side;

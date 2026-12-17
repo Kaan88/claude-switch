@@ -867,7 +867,9 @@ impl AppState {
             return reader.key(name, mods);
         }
         (self.session_view.text_focus || self.picture_overlay())
-            && self.shown_pane(width).is_some_and(|pane| pane.ui.key(name, mods))
+            && self.shown_pane(width).is_some_and(|pane| {
+                (!pane.chat.control_has_keys() || pane.ui.overlay_open()) && pane.ui.key(name, mods)
+            })
     }
 
     pub fn clear_session_text_focus(&mut self) {

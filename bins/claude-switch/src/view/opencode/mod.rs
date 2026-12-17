@@ -1593,17 +1593,13 @@ impl OpenCodePane {
     }
 
     fn revert_owns_keys(&self) -> bool {
-        self.revert.is_open()
-            && !self.find_focused()
-            && !self.asks.has_focus()
-            && !self.ui.focused
-            && !self.popup_open()
+        self.revert.is_open() && !self.find_focused() && !self.asks.has_focus() && !self.popup_open()
     }
 
     fn focus_revert(&mut self) {
         self.asks.clear_focus();
         self.blur_find();
-        self.ui.blur();
+        self.ui.pointer_lost();
     }
 
     fn redo(&mut self, expected: RevertInfo, restore_files: bool) {
@@ -2162,7 +2158,7 @@ impl OpenCodePane {
         // 5. Find bar.
         if let Some(ctrl) = self.hit_find(x, y) {
             self.revert.close();
-            self.ui.blur();
+            self.ui.pointer_lost();
             self.asks.clear_focus();
             if let Some(find) = self.ui.find_mut() {
                 find.focused = true;
@@ -2210,7 +2206,7 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
-            self.ui.blur();
+            self.ui.pointer_lost();
             let ev = self.asks.pointer_press(x, y, button, mods, now);
             return self.handle_ask_event(ev).or(Some(PaneEvent::Redraw));
         }
@@ -2229,7 +2225,11 @@ impl OpenCodePane {
 
         // 7. Composer box.
         if self.model.agent.is_none() && self.composer.contains(x, y) {
-            self.ui.blur();
+            if button == Button::Left && self.composer.layout.editor.contains(x, y) {
+                self.ui.blur();
+            } else {
+                self.ui.pointer_lost();
+            }
             let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
             return self.handle_composer_action(act, now);
         }
@@ -2237,13 +2237,12 @@ impl OpenCodePane {
         self.focus_before_press = self.ui.focused;
         // 7b. Side panel rail or collapsed toggle chip.
         if let Some(ev) = self.panel.pointer_press(x, y, button) {
-            self.ui.blur();
+            self.ui.pointer_lost();
             return self.handle_panel_event(ev);
         }
 
         // 8. Conversation area.
         if self.layout.conv.contains(x, y) {
-            self.ui.focused = true;
             if button == Button::Right {
                 if let Some(mut items) = self.ui.context_menu(x, y) {
                     let is_user_prompt =
@@ -2424,6 +2423,11 @@ impl OpenCodePane {
         repeat: bool,
         now: Instant,
     ) -> Option<PaneEvent> {
+        // Temporary controls take keys first without changing the underlying
+        // transcript/editor focus. A read-only child has no editor to return to.
+        if self.model.agent.is_some() {
+            self.ui.focused = true;
+        }
         // 0. Panel modal overlays (Esc/arrows/Refresh).
         if let Some(ev) = self.panel.key(name, mods, &self.status.panels) {
             return self.handle_panel_event(ev);
@@ -2481,7 +2485,7 @@ impl OpenCodePane {
             self.asks.clear_focus();
             self.outgoing_focus = None;
             self.ui.find_open();
-            self.ui.blur();
+            self.ui.pointer_lost();
             return Some(PaneEvent::Redraw);
         }
 
@@ -2529,7 +2533,7 @@ impl OpenCodePane {
         if tab && (!mods.shift || self.asks.is_empty()) && !self.outgoing_hits.is_empty() {
             self.outgoing_focus =
                 if mods.shift { self.outgoing_hits.last() } else { self.outgoing_hits.first() }.map(|(_, h)| h.clone());
-            self.ui.blur();
+            self.ui.pointer_lost();
             return Some(PaneEvent::Redraw);
         }
         // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
@@ -2537,7 +2541,7 @@ impl OpenCodePane {
             && let Some(name) = name
         {
             if *name == KeyName::Tab && !mods.ctrl && !mods.alt && self.asks.enter_focus(!mods.shift) {
-                self.ui.blur();
+                self.ui.pointer_lost();
                 return Some(PaneEvent::Redraw);
             }
             if *name == KeyName::Up

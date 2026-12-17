@@ -695,7 +695,6 @@ impl AppState {
         if self.tabs.shown_mut().and_then(|t| t.pane.as_mut()).is_some_and(|pane| pane.chat.hold_shell_key()) {
             return true;
         }
-        self.clear_session_text_focus();
         if let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) {
             pane.chat.typed_at = Some(cx.now());
         }
@@ -752,6 +751,7 @@ impl AppState {
         {
             return true;
         }
+        self.clear_session_text_focus();
         let Some(tab) = self.tabs.shown_mut() else { return true };
         let pane = tab.pane.as_mut().expect("Chat pane");
         let chat = &mut pane.chat;

@@ -785,7 +785,15 @@ impl AppState {
         }
         if self.chat_press_at(hover, x, y, clicks, cx.mods, cx.now) {
             self.capture(Button::Left, PressOwner::Chat(self.tabs.active));
-            self.clear_session_text_focus();
+            use crate::view::chat::Control;
+            if !matches!(
+                hover,
+                Some(Target::Chat(
+                    Control::Question(_) | Control::Commands | Control::CommandBackground | Control::Popup(_)
+                ))
+            ) {
+                self.clear_session_text_focus();
+            }
             return MouseAction::Done;
         }
         if self.session_press(cx.size.0, cx.mods, x, y, clicks) {
