@@ -4755,3 +4755,25 @@ fn a_complete_history_keeps_older_turns_and_can_reload_evicted_pictures() {
     assert_eq!(old.pictures[0].resident().unwrap().bytes(), prompt.pictures[0].bytes());
     assert_eq!(old.picture_bytes(), 0);
 }
+
+#[test]
+fn parts_numbered_again_reset_the_items_so_no_id_names_another_part() {
+    let mut conversation = super::reducer::Conversation::default();
+    let snapshot = |content: Value| json!({"data":[{"id":"a1","type":"assistant","content":content}]});
+    conversation.apply_newest_snapshot(&snapshot(json!([{"type":"text","text":"The answer."}])), 1, None);
+    conversation.take_update();
+    // A part after the others keeps their ids.
+    conversation.apply_newest_snapshot(
+        &snapshot(json!([{"type":"text","text":"The answer."},{"type":"text","text":"And more."}])),
+        1,
+        None,
+    );
+    assert!(matches!(conversation.take_update(), Some(Update::Items { reset: false, .. })));
+    // A part that was missing comes before them: they are numbered again, and the window starts afresh.
+    conversation.apply_newest_snapshot(
+        &snapshot(json!([{"type":"reasoning","text":"Thinking."},{"type":"text","text":"The answer."},{"type":"text","text":"And more."}])),
+        1,
+        None,
+    );
+    assert!(matches!(conversation.take_update(), Some(Update::Items { reset: true, .. })));
+}

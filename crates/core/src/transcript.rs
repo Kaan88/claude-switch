@@ -665,6 +665,18 @@ impl Reader {
         self.tail.has_earlier()
     }
 
+    /// Where the records read so far end: every record that starts before it has been read
+    /// (or lies in the history before the tail), and none after it.
+    pub fn read_to(&self) -> u64 {
+        self.tail.complete_to()
+    }
+
+    /// How far the file has been looked at: past [`Reader::read_to`] by a record still being
+    /// written.
+    pub fn read_through(&self) -> u64 {
+        self.tail.offset()
+    }
+
     /// Prepend a page of visible conversation, or as much as fits in the history read budget.
     pub fn earlier(&mut self) -> io::Result<Changes> {
         let mut changes = Changes::default();

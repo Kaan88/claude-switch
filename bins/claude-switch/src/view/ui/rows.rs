@@ -784,6 +784,8 @@ pub(super) struct Rows<'a> {
     pub actions: MessageActions,
     /// The cells command output is drawn in ([`Grid`]).
     pub cells: Metrics,
+    /// Where the "Unread since" line goes (`unread`), and where it went.
+    pub unread: super::unread::Marker,
 }
 
 /// The answers that carry the buttons in Chat: the last answer before each prompt and the last of
@@ -923,6 +925,10 @@ impl Rows<'_> {
             (Some(last), false) if tool(last) => self.end += AFTER_TOOLS,
             _ => {}
         }
+        if let Some(id) = self.unread.here(&row) {
+            self.unread.at = Some((id, self.end));
+            self.end += super::unread::UNREAD_H;
+        }
         row.top = self.end;
         let pictures = row.pictures.len();
         if row.style == Style::Prompt {
@@ -1017,6 +1023,7 @@ impl Rows<'_> {
                             Part::Run(run) => (run, run.len() == 1),
                         };
                         let shown = alone || self.run(m, run, expanded);
+                        self.unread.in_run = !alone;
                         let last = run.len() - 1;
                         for (n, &id) in run.iter().enumerate().filter(|_| shown) {
                             let Some(item) = m.items.get(&id) else { continue };
@@ -1027,6 +1034,7 @@ impl Rows<'_> {
                             };
                             self.item(id, item, line, m.files.get(&id));
                         }
+                        self.unread.in_run = false;
                     }
                 }
             }

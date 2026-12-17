@@ -266,6 +266,14 @@ enum Command {
     HeadScan,
 }
 
+/// How far a transcript was read: where its whole records end, and how far its file was looked at
+/// (past a record still being written).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Read {
+    to: u64,
+    through: u64,
+}
+
 #[derive(Default)]
 struct Update {
     monitors_inherited: bool,
@@ -290,10 +298,15 @@ struct Update {
     workflows: Option<Vec<WorkflowRun>>,
     /// The writes of turns a rewind replaced, with their files, whenever the items are shown afresh.
     replaced: Option<Vec<(ItemId, Item, Files)>>,
+    /// How far the root transcript was read (`Read`); `None` while a subagent's conversation is
+    /// shown.
+    read_to: Option<Read>,
 }
 
 enum Event {
     AwaitingTranscript(Vec<BackgroundShell>),
+    /// The reader went on through records that change nothing shown: only how far it read.
+    ReadTo(u64, Option<Read>),
     Update(Box<Update>),
     Picture(u64, Key, io::Result<Arc<Image>>),
     Markdown(u64, u64, io::Result<Document>),
@@ -365,6 +378,9 @@ pub struct Model {
     pub(super) missing_notice: Option<String>,
     pub revision: u64,
     pub generation: u64,
+    /// Where the root transcript's records read so far end; `None` in memory and while a
+    /// subagent's conversation is shown. Not a change to draw: it moves without a revision.
+    read_to: Option<Read>,
     pub chat: claude_switch_core::transcript::ChatInfo,
     pub files: BTreeMap<ItemId, Files>,
     /// The root conversation's shell rows while a subagent is selected (`Update::root_shells`).
@@ -453,6 +469,7 @@ impl Model {
                 workflows: Default::default(),
                 watched: Default::default(),
                 shell_logs: worker_logs,
+                read_to: None,
             };
             let mut error = None;
             for command in commands {
@@ -541,6 +558,7 @@ impl Model {
             cache: MemoryCache::new(48 * 1024 * 1024),
             requested: Default::default(),
             failed: Default::default(),
+            read_to: None,
         }
     }
     pub fn poll(&self) {
@@ -574,8 +592,15 @@ impl Model {
                     self.refresh_running_shells();
                     self.revision += 1;
                 }
+                Event::ReadTo(g, at) => {
+                    if g == self.generation {
+                        self.read_to = at;
+                    }
+                    continue;
+                }
                 Event::Update(u) => {
                     self.loaded = true;
+                    self.read_to = u.read_to;
                     if u.monitors_inherited {
                         self.awaiting_monitors = false;
                     }
@@ -791,6 +816,18 @@ impl Model {
         self.session.as_deref()
     }
 
+    /// Where the root transcript's records read so far end (`Reader::read_to`): `None` in memory
+    /// and while a subagent's conversation is shown.
+    pub(crate) fn read_to(&self) -> Option<u64> {
+        self.read_to.map(|r| r.to)
+    }
+
+    /// How far the root transcript's file was looked at, a record still being written included
+    /// (`Reader::read_through`); `None` as for [`Model::read_to`].
+    pub(crate) fn read_through(&self) -> Option<u64> {
+        self.read_to.map(|r| r.through)
+    }
+
     /// Whether this model is fed from memory rather than a Claude transcript worker.
     pub fn is_memory(&self) -> bool {
         self.in_memory
@@ -848,6 +885,7 @@ impl Model {
             cache: MemoryCache::new(48 * 1024 * 1024),
             requested: Default::default(),
             failed: Default::default(),
+            read_to: None,
         }
     }
 
@@ -1139,6 +1177,8 @@ struct Worker {
     /// The runs the panel has expanded, as last asked.
     watched: BTreeSet<String>,
     shell_logs: ShellLogs,
+    /// How far the root reader had read when the window was last told.
+    read_to: Option<Read>,
 }
 
 fn refs(item: &Item) -> &[Picture] {
@@ -1337,8 +1377,10 @@ impl Worker {
             session: self.session.clone(),
             generation: self.generation,
             chat: root.chat(),
+            read_to: self.child.is_none().then(|| Read { to: root.read_to(), through: root.read_through() }),
             ..Update::default()
         };
+        let read_moved = std::mem::replace(&mut self.read_to, u.read_to) != u.read_to;
         let metadata_changed = self.chat != u.chat;
         self.chat.clone_from(&u.chat);
         if lists.reset || lists.tasks_changed {
@@ -1455,7 +1497,8 @@ impl Worker {
             || u.workflows.is_some()
             || u.tasks.is_some()
             || u.agents.is_some())
-        .then(|| Event::Update(Box::new(u))))
+        .then(|| Event::Update(Box::new(u)))
+        .or_else(|| read_moved.then_some(Event::ReadTo(self.generation, self.read_to))))
     }
 }
 
@@ -1901,6 +1944,7 @@ mod tests {
             workflows: Default::default(),
             watched: Default::default(),
             shell_logs: ShellLogs::new(&dir, &dir),
+            read_to: None,
         };
 
         // 1. An idle pane showing the bridge fallback picks up saved effort once another window writes it.

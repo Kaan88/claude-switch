@@ -104,6 +104,11 @@ impl Tail {
         self.cursor
     }
 
+    /// Where the whole records read so far end: a record still being written starts here.
+    pub(super) fn complete_to(&self) -> u64 {
+        self.pending_start
+    }
+
     pub(super) fn sample(&self) -> Option<(u64, std::time::SystemTime)> {
         self.modified.map(|time| (self.pending_start, time))
     }

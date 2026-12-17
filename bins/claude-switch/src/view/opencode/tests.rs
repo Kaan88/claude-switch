@@ -3814,3 +3814,66 @@ fn paste_card_in_conversation_copies_the_whole_message_and_opens_viewer() {
     click(&mut pane, card, now);
     assert!(pane.ui.viewer().is_some());
 }
+
+#[test]
+fn a_chat_left_while_its_history_loads_does_not_mark_that_history_unread() {
+    use crate::opencode_chat_tab::ChatPane;
+    let items = |upsert: Vec<(ItemId, Item)>| Update::Items {
+        message_ids: Default::default(),
+        reset: false,
+        upsert,
+        remove: Vec::new(),
+    };
+    let port = FakePort::new();
+    port.push_status(Status { loaded: false, ..ready_status() });
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
+    draw_frame(&mut pane, &dark_pal(), 900.0, 600.0, 1.0, Instant::now());
+    ChatPane::shown_changed(&mut pane, false, 0);
+    // The history comes in while another tab shows, without a reset.
+    port.push(items(vec![
+        (ItemId { offset: 1, block: 0 }, prompt_item("Old question")),
+        (ItemId { offset: 2, block: 0 }, assistant_item("Old answer")),
+    ]));
+    port.push_status(ready_status());
+    ChatPane::drain(&mut pane, Instant::now());
+    ChatPane::shown_changed(&mut pane, true, 0);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 600.0, 1.0, Instant::now());
+    assert_eq!(pane.ui.unread_label(), None);
+    // Loaded and seen: what comes next while away is unread.
+    ChatPane::shown_changed(&mut pane, false, 0);
+    port.push(items(vec![(ItemId { offset: 3, block: 0 }, assistant_item("New answer"))]));
+    ChatPane::drain(&mut pane, Instant::now());
+    ChatPane::shown_changed(&mut pane, true, 0);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 600.0, 1.0, Instant::now());
+    assert!(pane.ui.unread_label().is_some_and(|l| l.starts_with("Unread since ")));
+}
+
+#[test]
+fn a_chat_read_afresh_drops_its_unread_line() {
+    // Parts numbered again come as a reset (`reducer`): the line does not stay on another part.
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    let item = |offset, block, text: &str| (ItemId { offset, block }, assistant_item(text));
+    let items = |reset, upsert| Update::Items { message_ids: Default::default(), reset, upsert, remove: Vec::new() };
+    port.push(items(true, vec![(ItemId { offset: 1, block: 0 }, prompt_item("Question"))]));
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
+    draw_frame(&mut pane, &dark_pal(), 900.0, 600.0, 1.0, Instant::now());
+    ChatPane::shown_changed(&mut pane, false, 0);
+    port.push(items(false, vec![item(2, 0, "I")]));
+    ChatPane::drain(&mut pane, Instant::now());
+    ChatPane::shown_changed(&mut pane, true, 0);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 600.0, 1.0, Instant::now());
+    assert!(pane.ui.unread_label().is_some());
+    port.push(items(
+        true,
+        vec![
+            (ItemId { offset: 1, block: 0 }, prompt_item("Question")),
+            item(2, 0, "I'll check the cache."),
+            item(2, 64, "I"),
+        ],
+    ));
+    ChatPane::drain(&mut pane, Instant::now());
+    draw_frame(&mut pane, &dark_pal(), 900.0, 600.0, 1.0, Instant::now());
+    assert_eq!(pane.ui.unread_label(), None);
+}

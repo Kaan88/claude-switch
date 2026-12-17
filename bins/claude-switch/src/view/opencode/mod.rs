@@ -239,6 +239,8 @@ impl OpenCodePane {
         let mut ui = Ui::default();
         ui.set_chat(true);
         ui.set_memory_rewind(true);
+        // Nothing counts as seen before the first status says the history is in.
+        ui.set_unread_ready(false);
         let planned_session =
             if attach.session.is_some() { None } else { attach.planned_session.filter(|s| !s.is_empty()) };
         let seeded_outgoing: Vec<Outgoing> = attach
@@ -342,6 +344,8 @@ impl OpenCodePane {
                     self.message_ids = message_ids;
                     if reset {
                         self.ui.motion = Default::default();
+                        // The entries may be numbered afresh: what was seen cannot be told apart.
+                        self.ui.forget_unread();
                         self.model.set_items(upsert);
                         self.earlier_pending = false;
                     } else {
@@ -397,6 +401,8 @@ impl OpenCodePane {
                     }
                     self.model.has_earlier = st.has_earlier;
                     self.model.loaded = st.loaded;
+                    // Until the session's history is in, what the view shows is not what was seen.
+                    self.ui.set_unread_ready(st.loaded && !st.session_sync_pending);
                     let ack = st.acknowledged_operation;
                     self.staged_sends.retain(|s| s.operation > ack);
                     self.adopting_unsent.retain(|s| s.operation > ack);
@@ -3174,6 +3180,22 @@ impl ChatPane for OpenCodePane {
         self.composer.leave_tab(self.terminal_picker);
         if !self.terminal_picker {
             self.browse_on_ready = false;
+        }
+    }
+
+    fn shown_changed(&mut self, shown: bool, now: i64) {
+        if shown {
+            // A hidden chat drains its updates as they come: what it holds now arrived while away,
+            // up to its newest entry.
+            let end = self
+                .model
+                .items
+                .keys()
+                .next_back()
+                .map(|id| claude_switch_core::transcript::ItemId { offset: id.offset, block: id.block + 1 });
+            self.ui.tab_shown(&self.model, end);
+        } else {
+            self.ui.tab_left(now);
         }
     }
 

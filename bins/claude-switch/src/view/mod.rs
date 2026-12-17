@@ -224,6 +224,21 @@ impl Pane {
         file_len(self.verified_path.as_ref()?)
     }
 
+    /// The tab stops showing: what Chat's last layout showed was seen (`view::ui::unread`).
+    pub(crate) fn unread_left(&mut self, now: i64) {
+        self.ui.tab_left(now);
+    }
+
+    /// The tab shows again. A hidden tab's transcript is read only now and then
+    /// (`goal::refresh_for_memory`), so what was written while away is what lies before the
+    /// file's end now: some of it may be read already, the next poll brings the rest. Not in a
+    /// subagent's conversation, whose entries are places in another file.
+    pub(crate) fn unread_shown(&mut self) {
+        let end =
+            self.transcript_end().filter(|_| self.model.agent.is_none()).map(|offset| ItemId { offset, block: 0 });
+        self.ui.tab_shown(&self.model, end);
+    }
+
     pub(crate) fn note_terminal_input(&mut self) {
         self.chat.invalidate_input(&self.model.chat, self.transcript_end());
     }
@@ -472,6 +487,37 @@ impl Pane {
 }
 
 impl AppState {
+    /// Tells the chats of the tab left and the tab shown, once per switch, at the first frame
+    /// that shows another tab (`view::ui::unread`): a comparison per frame, nothing more. A tab
+    /// shown and left again between two frames was never on screen, and is not told.
+    pub(crate) fn note_shown_tab(&mut self) {
+        let shown = self.tabs.shown_id();
+        let Some(left) = self.unread_tab.replace(shown) else {
+            // The window's first frame: what any tab holds now was never seen here.
+            return;
+        };
+        if left == shown {
+            return;
+        }
+        let now = (crate::list::now_ms() / 1000) as i64;
+        if let Some(tab) = self.tabs.get_mut(left) {
+            if let Some(pane) = &mut tab.pane {
+                pane.unread_left(now);
+            }
+            if let Some(chat) = &mut tab.opencode_chat {
+                chat.shown_changed(false, now);
+            }
+        }
+        if let Some(tab) = self.tabs.get_mut(shown) {
+            if let Some(pane) = &mut tab.pane {
+                pane.unread_shown();
+            }
+            if let Some(chat) = &mut tab.opencode_chat {
+                chat.shown_changed(true, now);
+            }
+        }
+    }
+
     pub(crate) fn scroll_wake_due(&mut self, now: Instant) -> bool {
         if !self.session_visible(self.session_view.area.w) {
             return false;

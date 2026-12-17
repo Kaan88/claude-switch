@@ -33,6 +33,7 @@ struct SpyLog {
     context_menu_keys: usize,
     ticks: usize,
     drains: usize,
+    shown: Vec<bool>,
 }
 
 struct SpyPane {
@@ -129,6 +130,10 @@ impl ChatPane for SpyPane {
 
     fn press_lost(&mut self) {
         self.log.borrow_mut().press_losts += 1;
+    }
+
+    fn shown_changed(&mut self, shown: bool, _now: i64) {
+        self.log.borrow_mut().shown.push(shown);
     }
 
     fn context_menu_key(&mut self, _now: Instant) -> bool {
@@ -481,6 +486,34 @@ fn chat_tab_routes_focus_lost_press_drain_and_host_actions() {
             if text == TERMINAL_WARNING && ok == "Open" && session == "ses_2"
     ));
     let _ = id1;
+}
+
+#[test]
+fn chats_are_told_once_per_switch_a_frame_saw_for_the_unread_line() {
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    let (id1, log1) = make_chat_tab(&mut st, folder.clone(), Some("ses_1"), None, false, vec![]);
+    let (id2, log2) = make_chat_tab(&mut st, folder, Some("ses_2"), None, false, vec![]);
+    let shown = |log: &Rc<RefCell<SpyLog>>| log.borrow().shown.clone();
+    // The window's first frame: no tab was left, none is told.
+    st.note_shown_tab();
+    assert!(shown(&log1).is_empty() && shown(&log2).is_empty());
+    st.note_shown_tab();
+    assert!(shown(&log2).is_empty(), "the same tab, frame after frame: nothing");
+    st.show_tab(id1);
+    st.note_shown_tab();
+    assert_eq!((shown(&log1), shown(&log2)), (vec![true], vec![false]));
+    // There and back between two frames: the other tab was never on screen.
+    st.show_tab(id2);
+    st.show_tab(id1);
+    st.note_shown_tab();
+    assert_eq!((shown(&log1), shown(&log2)), (vec![true], vec![false]));
+    // The Sessions tab in between: left, and shown again later.
+    st.show_tab(crate::tabs::SESSIONS);
+    st.note_shown_tab();
+    st.show_tab(id1);
+    st.note_shown_tab();
+    assert_eq!(shown(&log1), [true, false, true]);
 }
 
 #[test]
