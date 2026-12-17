@@ -767,13 +767,26 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         }
         Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(i) } if !st.config_damaged => {
             if let Some(&(mode, _, _)) = claude_switch_core::compact::ContinueIn::OPTIONS.get(i) {
+                let old_global = st.config.compact.continue_in();
                 update_handover_prefs(st, |prefs| prefs.set_continue_in(mode));
                 let now = std::time::Instant::now();
-                let global = st.config.compact.continue_in();
+                let new_global = st.config.compact.continue_in();
+                let mut forget = Vec::new();
                 for tab in &mut st.tabs.list {
-                    if tab.effective_continue_in(global) == claude_switch_core::compact::ContinueIn::SameSession {
+                    let old_eff = tab.effective_continue_in(old_global);
+                    let new_eff = tab.effective_continue_in(new_global);
+                    if old_eff != new_eff {
+                        tab.auto.on_destination_changed();
+                        if let Some(session) = tab.resume_id.clone() {
+                            forget.push(session);
+                        }
+                    }
+                    if new_eff == claude_switch_core::compact::ContinueIn::SameSession {
                         tab.drop_rollover_note(now);
                     }
+                }
+                for session in forget {
+                    st.forget_rollover_hints(&session);
                 }
             }
         }
@@ -1709,5 +1722,67 @@ mod tests {
         settings_outcome(&mut st, Outcome::Changed { id: SET_OC_SESSIONS, value: Value::Bool(false) });
         assert!(!st.config.show_opencode_sessions);
         assert!(st.scan_job.is_none());
+    }
+
+    #[test]
+    fn global_continue_in_change_invalidates_stamp_and_resets_hints_for_affected_tabs() {
+        use crate::tabs::NewTab;
+        use claude_switch_core::compact::ContinueIn;
+        use claude_switch_core::rollover::Hint;
+
+        let scratch = crate::testing::Scratch::created("cs-settings-continue-in");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut st = AppState::new(Source::Real(roots.clone()), Some(false), WindowFile::default());
+        st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        let s_follow = "aaaaaaaa-0000-4000-8000-0000000000d1";
+        let s_override = "aaaaaaaa-0000-4000-8000-0000000000d2";
+        let follow = st.tabs.open(
+            NewTab {
+                label: "follow".into(),
+                color: [0; 3],
+                session: Some(s_follow.into()),
+                account: Some("main".into()),
+            },
+            Term::empty((8, 4)),
+        );
+        let overridden = st.tabs.open(
+            NewTab {
+                label: "override".into(),
+                color: [0; 3],
+                session: Some(s_override.into()),
+                account: Some("main".into()),
+            },
+            Term::empty((8, 4)),
+        );
+        {
+            let t = st.tabs.get_mut(follow).unwrap();
+            t.resume_id = Some(s_follow.into());
+            t.auto.set_stamp_and_told_for_test(s_follow, 200, 2);
+        }
+        {
+            let t = st.tabs.get_mut(overridden).unwrap();
+            t.resume_id = Some(s_override.into());
+            t.auto.set_continue_in(Some(ContinueIn::NewTab));
+            t.auto.set_stamp_and_told_for_test(s_override, 200, 2);
+        }
+        let dir = crate::rollover_hook::state_dir(&roots).unwrap();
+        crate::rollover_hook::leave(&dir, s_follow, Hint::Line, "old line").unwrap();
+        crate::rollover_hook::leave(&dir, s_follow, Hint::Ask, "40 in-place").unwrap();
+        crate::rollover_hook::leave(&dir, s_override, Hint::Line, "keep line").unwrap();
+
+        let same_idx = ContinueIn::OPTIONS.iter().position(|(m, _, _)| *m == ContinueIn::SameSession).unwrap();
+        settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(same_idx) });
+
+        let t_follow = st.tabs.get(follow).unwrap();
+        assert!(!t_follow.auto.has_stamp_for_test(), "affected tab stamp invalidated");
+        assert_eq!(t_follow.auto.told_stage_for_test(), None, "affected tab told reset");
+        assert!(!crate::rollover_hook::waiting(&dir, s_follow, Hint::Line), "old hook line removed");
+        assert!(!crate::rollover_hook::waiting(&dir, s_follow, Hint::Ask), "old hook ask removed");
+
+        let t_over = st.tabs.get(overridden).unwrap();
+        assert!(t_over.auto.has_stamp_for_test(), "overridden tab stamp preserved");
+        assert_eq!(t_over.auto.told_stage_for_test(), Some(2), "overridden tab told preserved");
+        assert!(crate::rollover_hook::waiting(&dir, s_override, Hint::Line), "overridden tab hook preserved");
     }
 }

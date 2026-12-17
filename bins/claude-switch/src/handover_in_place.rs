@@ -831,7 +831,8 @@ impl AppState {
             crate::view::chat::rest_blocker(given).filter(|_| automatic && self.auto_count_try(tab, &job.from_session))
         });
         // The user's own Cancel: nothing to ask about or retry by itself (it would pop straight back).
-        let cancelled = given == crate::handover_progress::CANCELLED;
+        let cancelled =
+            given == crate::handover_progress::CANCELLED || given == crate::handover_progress::COMPACT_CANCELLED;
         match blocker {
             Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
             // An automatic one the user cancelled is watched again, asking first, but only once
@@ -1100,6 +1101,10 @@ impl AppState {
             t.handover_card.take_if(|c| c.source == job.from_session);
             t.auto.rearm_after_compact(&job.from_session, floor, post_context);
         }
+        // Remove any outstanding rollover hook files (line/ask/force) written before `/compact` so
+        // an old instruction cannot fire inside the freshly compacted session (also covers manual
+        // compaction, which bypasses `auto_handover_for`).
+        self.forget_rollover_hints(&job.from_session);
         let text = if self.tabs.active == Some(tab) {
             "Compacted: this tab continues in the same session.".to_owned()
         } else {

@@ -283,27 +283,18 @@ pub(in crate::view::chat) fn send_now_offered(screen: &Screen) -> bool {
 }
 
 /// Local `/compact` error shown directly above Claude Code's resting input box.
-/// Only matches a result row immediately following a `/compact` echo above the input box so
-/// earlier conversation prose mentioning compaction errors is never misread.
+/// Requires the newest `❯` prompt echo above the input box to be an exact `❯ /compact` (never a
+/// quoted `> /compact`, a `/compact ...` prefix, or an earlier failed `/compact` above a newer
+/// prompt/retry) and scans only the rows between that echo and the input box.
 pub(in crate::view::chat) fn compact_error(screen: &Screen) -> Option<&'static str> {
     let (top, _) = input_box(screen)?;
     let start = top.saturating_sub(8);
-    let mut saw_compact = false;
-    for row in start..top {
-        let text = screen.row_text(row);
-        let trimmed = text.trim();
-        if trimmed.starts_with("❯ /compact") || trimmed.starts_with("> /compact") {
-            saw_compact = true;
-            continue;
-        }
-        if !saw_compact {
-            continue;
-        }
-        if trimmed.starts_with('❯') || trimmed.starts_with('>') {
-            saw_compact = false;
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
+    let newest_prompt = (start..top).rev().find(|&row| screen.row_text(row).trim_start().starts_with('❯'))?;
+    if screen.row_text(newest_prompt).trim() != "❯ /compact" {
+        return None;
+    }
+    for row in newest_prompt + 1..top {
+        let lower = screen.row_text(row).trim().to_ascii_lowercase();
         if lower.contains("conversation too long") {
             return Some("Claude Code reported that the conversation is too long to compact");
         }

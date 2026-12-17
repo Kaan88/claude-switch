@@ -6,6 +6,8 @@ use crate::state::AppState;
 
 /// The reason a handover the user cancelled stopped with.
 pub(crate) const CANCELLED: &str = "you cancelled it before /clear";
+/// The reason an in-place compaction the user cancelled stopped with.
+pub(crate) const COMPACT_CANCELLED: &str = "you cancelled it before /compact";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -192,6 +194,24 @@ impl AppState {
             self.warn("Could not try again", "The session is not in the list. Refresh and try again.".into());
             return;
         };
+        let effective = self.tabs.get(tab).map(|t| t.effective_continue_in(self.config.compact.continue_in()));
+        match effective {
+            Some(claude_switch_core::compact::ContinueIn::SameSession) => {
+                if let Err(why) = self.start_compact_in_place(tab, &session, "retry, compact in place", false, None) {
+                    self.warn("Could not try again", why);
+                }
+                return;
+            }
+            Some(claude_switch_core::compact::ContinueIn::NewTab) => {
+                self.warn(
+                    "Could not try again",
+                    "Where it continues is now set to A new tab. Open the saved handover or start a new handover instead."
+                        .into(),
+                );
+                return;
+            }
+            _ => {}
+        }
         let text = match std::fs::read_to_string(&saved) {
             Ok(text) => text,
             Err(e) => {
@@ -209,15 +229,16 @@ impl AppState {
         }
     }
 
-    /// Cancel on a running card: only while its `/clear` has not been typed, so the session is
+    /// Cancel on a running card: only while its command has not been typed, so the session is
     /// untouched; the handover stops as any other would, and its kept file is named.
     pub(crate) fn cancel_handover(&mut self) {
         let Some(t) = self.tabs.shown() else { return };
-        let cancellable = t.in_place.as_ref().is_some_and(|job| job.stage == Stage::Clear && job.seen.typed.is_none());
-        if cancellable {
-            let id = t.id;
-            self.in_place_failed(id, CANCELLED);
-        }
+        let Some(job) = t.in_place.as_ref().filter(|job| job.stage == Stage::Clear && job.seen.typed.is_none()) else {
+            return;
+        };
+        let id = t.id;
+        let reason = if job.seen.compact_in_place { COMPACT_CANCELLED } else { CANCELLED };
+        self.in_place_failed(id, reason);
     }
 
     pub(crate) fn stop_handover_card(&mut self, tab: u64, why: &str) {

@@ -487,9 +487,15 @@ impl AppState {
         if tab.is_stream_tab() && continue_in == Some(ContinueIn::SameSession) {
             return;
         }
+        let old_effective = tab.effective_continue_in(global);
         tab.auto.set_continue_in(continue_in);
-        if tab.effective_continue_in(global) == ContinueIn::SameSession {
+        let new_effective = tab.effective_continue_in(global);
+        let session = (old_effective != new_effective).then(|| tab.resume_id.clone()).flatten();
+        if new_effective == ContinueIn::SameSession {
             tab.drop_rollover_note(now);
+        }
+        if let Some(session) = session {
+            self.forget_rollover_hints(&session);
         }
         self.autosave_soon(now);
     }

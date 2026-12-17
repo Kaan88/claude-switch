@@ -945,8 +945,31 @@ impl TabAuto {
     pub fn set_continue_in(&mut self, continue_in: Option<ContinueIn>) {
         if self.continue_in != continue_in {
             self.continue_in = continue_in;
-            self.stamp = None;
+            self.on_destination_changed();
         }
+    }
+
+    /// Re-arms polling and hook line/ask state after the tab's effective destination changed.
+    pub(crate) fn on_destination_changed(&mut self) {
+        self.stamp = None;
+        self.told = None;
+        self.hook_ask = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stamp_and_told_for_test(&mut self, session: &str, size: u64, stage: u8) {
+        self.stamp = Some(Stamp::covered_to(size));
+        self.told = Some((session.to_owned(), stage));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_stamp_for_test(&self) -> bool {
+        self.stamp.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn told_stage_for_test(&self) -> Option<u8> {
+        self.told.as_ref().map(|(_, s)| *s)
     }
 
     /// Re-arms the watcher for the same session after an in-place `/compact` finishes.
@@ -2008,7 +2031,7 @@ impl AppState {
         else {
             return false;
         };
-        crate::rollover_hook::add_to_launch(launch, &dir, &exe, self.config.compact.new_tab)
+        crate::rollover_hook::add_to_launch(launch, &dir, &exe)
     }
 
     /// Takes back every rollover hint left for `session` (a tab with the hooks starts, resumes or
@@ -3066,16 +3089,36 @@ impl AppState {
                 return None;
             }
             Ok(Some((text, basis))) => {
-                if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
-                    card.advance(HandoverPhase::Save, now);
-                }
-                match self.auto_blocked(tab, &session.id) {
-                    Some(why) => {
-                        self.auto_kept(tab, &session.id, why, &text);
-                        return None;
+                let global = self.config.compact.continue_in();
+                let current_compact =
+                    self.tabs.get(tab).is_some_and(|t| rollover_compact_in_place(global, t, &session.id));
+                let current_in_place = self.tabs.get(tab).is_some_and(|t| rollover_in_place(global, t, &session.id));
+                let _ = in_place;
+                if current_compact {
+                    let percent = self.tabs.get(tab).and_then(|t| t.handover_card.as_ref().and_then(|c| c.percent));
+                    if let Some(t) = self.tabs.get_mut(tab) {
+                        t.auto.note = None;
+                        t.auto.kept = None;
                     }
-                    None => {
-                        self.open_auto_handover((tab, in_place), &session, (&from, &account), &text, basis, sampled)
+                    self.start_compact_in_place(tab, &session, "automatic, compact in place", true, percent)
+                        .map(|()| true)
+                } else {
+                    if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
+                        card.advance(HandoverPhase::Save, now);
+                    }
+                    match self.auto_blocked(tab, &session.id) {
+                        Some(why) => {
+                            self.auto_kept(tab, &session.id, why, &text);
+                            return None;
+                        }
+                        None => self.open_auto_handover(
+                            (tab, current_in_place),
+                            &session,
+                            (&from, &account),
+                            &text,
+                            basis,
+                            sampled,
+                        ),
                     }
                 }
             }

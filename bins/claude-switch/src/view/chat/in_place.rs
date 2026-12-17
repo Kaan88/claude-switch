@@ -316,6 +316,9 @@ enum Step {
     Done(String),
     /// In-place `/compact` finished (`compact_boundary` recorded in the same session's JSONL).
     Compacted,
+    /// Before `/clear` was typed, the tab's destination changed to "This tab, same session":
+    /// drop the fresh-session job and start `/compact` instead.
+    SwitchToCompact,
 }
 
 impl AppState {
@@ -500,6 +503,42 @@ impl AppState {
                 Step::Compacted => {
                     self.in_place_compacted(id);
                     changed = true;
+                }
+                Step::SwitchToCompact => {
+                    if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
+                        if !job.saved.as_os_str().is_empty() {
+                            self.in_place_settled(&job);
+                        }
+                        let automatic = job.pending_auto.is_some() || job.auto_basis.is_some();
+                        let percent = job.seen.progress.as_ref().and_then(|c| c.percent);
+                        let session =
+                            self.by_id.get(&job.from_session).and_then(|&i| self.sessions.get(i)).cloned().or_else(
+                                || {
+                                    let file = self.tabs.get(id)?.pane.as_ref()?.verified_transcript()?;
+                                    claude_switch_core::sessions::read_transcript(file)
+                                },
+                            );
+                        let how = if automatic { "automatic, compact in place" } else { "dialog, compact in place" };
+                        let started = match session {
+                            Some(session) => self.start_compact_in_place(id, &session, how, automatic, percent),
+                            None => Err("Could not read this session's transcript for compaction.".into()),
+                        };
+                        if let Err(why) = started {
+                            let mut card = job
+                                .seen
+                                .progress
+                                .clone()
+                                .unwrap_or_else(|| crate::handover_progress::Card::for_job(&job));
+                            card.stop(&format!("Stopped because {why}"));
+                            if let Some(t) = self.tabs.get_mut(id) {
+                                t.handover_card = Some(card);
+                            }
+                            if automatic {
+                                self.auto_ask_again(id, &job.from_session);
+                            }
+                        }
+                        changed = true;
+                    }
                 }
             }
         }
@@ -894,6 +933,7 @@ impl AppState {
         // (owner, 2026-12-03). Only the drawer's keyboard is the shown tab's alone.
         let shown = self.tabs.active == Some(id);
         let demo = self.source.is_demo();
+        let global_continue = self.config.compact.continue_in();
         let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
         let Some(job) = &tab.in_place else { return Step::Wait };
         // Demo tabs run no program; their Chat view simulates the writes.
@@ -1003,6 +1043,12 @@ impl AppState {
                     } else {
                         "the tab started another session before /clear"
                     });
+                }
+                if !job.seen.compact_in_place
+                    && tab.effective_continue_in(global_continue)
+                        == claude_switch_core::compact::ContinueIn::SameSession
+                {
+                    return Step::SwitchToCompact;
                 }
                 if pane.chat.error == Some(super::submission::FULLSCREEN) {
                     return Step::Fail(FULLSCREEN);
@@ -4385,9 +4431,171 @@ Asked for.",
             marks: None,
         };
         let outcome = r.st.handover_requested(req).unwrap();
-        assert_eq!(outcome, crate::handover_pipe::Outcome::InPlace);
+        assert_eq!(outcome, crate::handover_pipe::Outcome::Compacting);
         let job = r.tab().in_place.as_ref().expect("in-place job started");
         assert!(job.seen.compact_in_place, "pipe request must compact in place, never /clear");
+    }
+
+    #[test]
+    fn handover_compact_probe_starts_compacting_for_same_session_and_uses_summary_otherwise() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("pipe-probe");
+        r.tab().account = Some("main".into());
+        r.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+
+        let probe = || crate::compact_cli::CompactProbe {
+            id: OLD.into(),
+            account: "main".into(),
+            explicit_account: false,
+            skill: true,
+        };
+        // FreshSession: probe says UseSummary without starting anything.
+        r.st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        assert_eq!(r.st.handover_compact_requested(probe()).unwrap(), crate::handover_pipe::Outcome::UseSummary);
+        assert!(r.tab().in_place.is_none());
+
+        // SameSession: probe starts /compact directly and returns Compacting (skipping summary writer).
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        assert_eq!(r.st.handover_compact_requested(probe()).unwrap(), crate::handover_pipe::Outcome::Compacting);
+        let job = r.tab().in_place.as_ref().expect("compact-in-place job started");
+        assert!(job.seen.compact_in_place);
+    }
+
+    #[test]
+    fn switching_to_same_session_while_auto_summary_runs_compacts_instead_of_clearing() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("switch-during-summary");
+        let now = Instant::now();
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        let stamp = crate::auto_handover::stamp(&file).unwrap();
+        r.st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        r.st.finished_auto_summary(r.id, session, "## Goal\n\nContinue.", stamp);
+
+        // User switches the tab to SameSession before the finished summary is applied.
+        r.tab().auto.set_continue_in(Some(ContinueIn::SameSession));
+        r.st.take_auto_handover(now);
+        let job = r.tab().in_place.as_ref().expect("compaction job started");
+        assert!(job.seen.compact_in_place, "must start /compact instead of /clear");
+        assert!(job.prompt.is_empty(), "summary dropped, not queued as first message");
+    }
+
+    #[test]
+    fn switching_to_same_session_before_clear_switches_job_to_compact() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("switch-before-clear");
+        let now = Instant::now();
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        let saved = r.root.join("handover.md");
+        std::fs::write(&saved, "## Goal\n\nContinue.").unwrap();
+        r.st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        r.st.continue_in_place(r.id, &session, ("Old".into(), "New".into()), "## Goal\n\nContinue.", (saved, 1000))
+            .unwrap();
+        assert!(!r.tab().in_place.as_ref().unwrap().seen.compact_in_place);
+
+        // Switch destination to SameSession before `/clear` is typed.
+        r.tab().auto.set_continue_in(Some(ContinueIn::SameSession));
+        assert!(r.st.in_place_tick(now));
+        let job = r.tab().in_place.as_ref().expect("switched to compact-in-place job");
+        assert!(job.seen.compact_in_place, "must switch to /compact instead of typing /clear");
+        assert!(r.chat().writes.is_empty(), "no /clear typed");
+    }
+
+    #[test]
+    fn retry_stopped_handover_rechecks_destination_for_same_session() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("retry-recheck-dest");
+        let now = Instant::now();
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.sessions.push(session.clone());
+        r.st.by_id.insert(OLD.into(), r.st.sessions.len() - 1);
+        let saved = r.root.join("handover.md");
+        std::fs::write(&saved, "## Goal\n\nContinue.").unwrap();
+        r.st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        r.st.continue_in_place(r.id, &session, ("Old".into(), "New".into()), "## Goal\n\nContinue.", (saved, 1000))
+            .unwrap();
+        // Cancel before /clear so a stopped card with `retry` is left on the tab.
+        r.st.cancel_handover();
+        let since = r.tab().handover_card.as_ref().expect("stopped card").since;
+        assert!(r.tab().handover_card.as_ref().unwrap().retry.is_some());
+
+        // Switch to SameSession, then click Try again on the stopped card.
+        r.tab().auto.set_continue_in(Some(ContinueIn::SameSession));
+        r.st.retry_stopped_handover(since);
+        let job = r.tab().in_place.as_ref().expect("retry started compact-in-place");
+        assert!(job.seen.compact_in_place, "retry must compact in place, never /clear");
+        let _ = now;
+    }
+
+    #[test]
+    fn cancelling_same_session_compaction_uses_compact_reason() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("cancel-compact-reason");
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.st.start_compact_in_place(r.id, &session, "dialog, compact in place", false, None).unwrap();
+
+        r.st.cancel_handover();
+        assert!(r.tab().in_place.is_none());
+        let failure = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("");
+        assert!(failure.contains("you cancelled it before /compact"), "{failure}");
+        assert!(!failure.contains("/clear"), "{failure}");
+    }
+
+    #[test]
+    fn destination_change_and_manual_compaction_remove_pending_hook_files_and_reset_told() {
+        use claude_switch_core::compact::ContinueIn;
+        use claude_switch_core::rollover::Hint;
+        let scratch = crate::testing::Scratch::created("cs-hook-cleanup");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let mut r = Real::new("hook-cleanup");
+        r.st.source = crate::source::Source::Real(roots.clone());
+        let dir = crate::rollover_hook::state_dir(&roots).unwrap();
+
+        // 1. Per-tab destination change removes pending hook files and resets `told`.
+        crate::rollover_hook::leave(&dir, OLD, Hint::Line, "old fresh line").unwrap();
+        crate::rollover_hook::leave(&dir, OLD, Hint::Ask, "40 in-place").unwrap();
+        r.tab().auto.set_stamp_and_told_for_test(OLD, 200, 2);
+        r.st.set_tab_continue_in(Instant::now(), r.id, Some(ContinueIn::SameSession));
+        assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Line), "old line removed on switch");
+        assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Ask), "old ask removed on switch");
+        assert_eq!(r.tab().auto.told_stage_for_test(), None, "told reset so new destination's line can be written");
+
+        // 2. Manual compaction completing removes any outstanding hook files from before /compact.
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.source = crate::source::Source::Demo;
+        r.st.start_compact_in_place(r.id, &session, "dialog, compact in place", false, None).unwrap();
+        r.st.source = crate::source::Source::Real(roots);
+        crate::rollover_hook::leave(&dir, OLD, Hint::Line, "stale pre-compact line").unwrap();
+        crate::rollover_hook::leave(&dir, OLD, Hint::Force, "").unwrap();
+        r.st.in_place_compacted(r.id);
+        assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Line), "line removed after manual compact");
+        assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Force), "force removed after manual compact");
+    }
+
+    #[test]
+    fn compact_error_matches_only_newest_exact_compact_echo() {
+        let rule = "─".repeat(80);
+        let feed = |above: &str| {
+            let mut term = Term::empty((80, 12));
+            let s = format!("\x1b[2J\x1b[H{above}\r\n{rule}\r\n❯ \r\n{rule}");
+            term.feed(s.as_bytes());
+            super::super::submission::screen::compact_error(&term.screen)
+        };
+        // Earlier failed /compact above a newer /compact retry: must NOT fail the retry.
+        assert_eq!(feed("❯ /compact\r\n  ⎿  Error during compaction: Conversation too long\r\n❯ /compact"), None);
+        // Earlier failed /compact above a newer user prompt: must NOT match.
+        assert_eq!(feed("❯ /compact\r\n  ⎿  Error during compaction\r\n❯ hello\r\n  hi"), None);
+        // Markdown quote `> /compact` with error prose: must NOT match.
+        assert_eq!(feed("> /compact\r\n  Error during compaction: Conversation too long"), None);
+        // Command prefix `❯ /compact focus` (not exact `❯ /compact`): must NOT match.
+        assert_eq!(feed("❯ /compact focus on tests\r\n  ⎿  Error during compaction"), None);
+        // Newest exact `❯ /compact` followed by error before the resting prompt: MUST match.
+        assert!(feed("❯ /compact\r\n  ⎿  Error during compaction: Conversation too long").is_some());
     }
 
     #[test]

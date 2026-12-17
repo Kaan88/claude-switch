@@ -108,6 +108,13 @@ pub enum Msg {
         std::sync::mpsc::Sender<Result<crate::handover_pipe::Outcome, String>>,
         crate::handover_pipe::Ticket,
     ),
+    /// Another process asked whether a session's tab should compact in place before running the
+    /// summary writer (`compact_cli::CompactProbe`).
+    HandoverCompact(
+        Box<crate::compact_cli::CompactProbe>,
+        std::sync::mpsc::Sender<Result<crate::handover_pipe::Outcome, String>>,
+        crate::handover_pipe::Ticket,
+    ),
     /// A handover from another process failed (a background `/switch-compact`'s reason, or a
     /// request the pipe thread could not load), or opened with a note. Shown as a notice only.
     HandoverNotice(crate::compact_cli::Notice),

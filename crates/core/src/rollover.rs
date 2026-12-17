@@ -335,34 +335,36 @@ pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
 }
 
 /// The standing rule a tab gets with `--append-system-prompt` in the agent mode (static, so the
-/// cached prefix stays: the numbers come only in the hook's line). Claude Code cannot tell a model
-/// its token count.
-pub fn rule(new_tab: bool) -> String {
+/// cached prefix stays: the numbers and current destination come in the live hook line). Claude
+/// Code cannot tell a model its token count, and the user may change "Where it continues" while
+/// the session is running.
+pub fn rule() -> String {
     format!(
-        "Claude Switch rolls this session over to a fresh one before its context fills up. The same \
-     work then continues there from a handover with your own note on top. A short line from Claude Switch after a \
-     tool call tells you when the rollover window opens. From then on, at the next natural break (a step finished \
-     and committed, say), end your turn with your rollover note. Include what is done, what is in progress, \
-     what remains, and the next step. {JOBS} {} The last line says only {MARKER}. Never write that line before \
-     the window opens, in a subagent, in an answer that asks the user something, or together with a goal status line.",
-        readiness(new_tab)
+        "Claude Switch manages context rollovers for this session before its context fills up. \
+         A short line from Claude Switch after a tool call tells you when the window opens and what to do \
+         (either write a handover note for a fresh session, or finish your step for an in-place compaction). \
+         Wait for that live line and follow its instructions, ending your turn with a final line that says only \
+         {MARKER} at the next natural break. Never write {MARKER} before the window opens, in a subagent, in an \
+         answer that asks the user something, or together with a goal status line."
     )
 }
 
-/// A message for the agent from the PostToolUse hook, as a share of the window.
+/// A message for the agent from the PostToolUse hook, as a share of the window, when Switch will
+/// roll the session over to a fresh session (`FreshSession` or `NewTab`).
 pub fn hook_line(context: u64, band: &Band, new_tab: bool) -> String {
     let share = |tokens: u64| tokens * 100 / band.window.max(1);
     let (now, limit) = (share(context), share(band.force));
     let ready = readiness(new_tab);
+    let note = format!("Include what is done, what is in progress, what remains, and the next step. {JOBS} {ready}");
     if context >= band.at {
         format!(
             "Claude Switch: context at {now}%, past the rollover threshold; hard limit {limit}%. Finish the current \
-             step, then end your turn with your rollover note and the line {MARKER}. {ready}"
+             step, then end your turn with your rollover note and the line {MARKER}. {note}"
         )
     } else {
         format!(
             "Claude Switch: context at {now}%, rollover window open, hard limit {limit}%. At the next natural \
-             break, end your turn with your rollover note and the line {MARKER}. {ready}"
+             break, end your turn with your rollover note and the line {MARKER}. {note}"
         )
     }
 }
@@ -740,12 +742,18 @@ mod tests {
     #[test]
     fn the_hook_line_gives_the_numbers_as_shares_of_the_window() {
         let b = band(1_000_000, 400_000);
+        let in_place = hook_line(370_000, &b, false);
+        assert!(in_place.starts_with("Claude Switch: context at 37%, rollover window open, hard limit 44%."));
+        assert!(in_place.contains("Include what is done") && in_place.contains("Write the ready line even if"));
+        let new_tab = hook_line(400_000, &b, true);
+        assert!(new_tab.starts_with("Claude Switch: context at 40%, past the rollover threshold"));
+        assert!(new_tab.contains("Wait until background work you started has finished"));
+        let standing = rule();
+        assert!(standing.contains(MARKER) && !standing.contains('%'), "no numbers in the system prompt");
         assert!(
-            hook_line(370_000, &b, false)
-                .starts_with("Claude Switch: context at 37%, rollover window open, hard limit 44%.")
+            standing.contains("live line") && !standing.contains("Write the ready line even if"),
+            "standing rule stays destination-neutral: {standing}"
         );
-        assert!(hook_line(400_000, &b, true).starts_with("Claude Switch: context at 40%, past the rollover threshold"));
-        assert!(rule(false).contains(MARKER) && !rule(false).contains('%'), "no numbers in the system prompt");
     }
 
     #[test]
@@ -787,13 +795,14 @@ mod tests {
     }
 
     #[test]
-    fn the_stop_hook_and_system_prompt_describe_the_destination_and_open_jobs() {
+    fn the_stop_hook_and_live_hook_line_describe_the_destination_and_open_jobs() {
         let input = serde_json::json!({"session_id": S});
+        let b = band(1_000_000, 400_000);
         for (hint, new_tab) in [("50 in-place", false), ("50", true)] {
             let reply = hook_reply(HookEvent::Stop, &input, |_, _| Some(hint.into())).unwrap();
             let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
             assert_eq!(reply["reason"], ask(50, new_tab));
-            for text in [rule(new_tab), ask(50, new_tab)] {
+            for text in [hook_line(500_000, &b, new_tab), ask(50, new_tab)] {
                 assert!(text.contains("each running background job, its purpose and its task or job ID"));
                 assert!(
                     text.contains("job ID tell the next session it can fetch its result with `result` and steer it")

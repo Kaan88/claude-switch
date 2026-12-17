@@ -832,6 +832,22 @@ impl AppState {
                 };
                 return crate::handover_pipe::reply(&answer);
             }
+            // A pre-summary probe: if the session's tab compacts in place (`SameSession`), start
+            // `/compact` immediately so the CLI skips the summary writer.
+            if let Some(probe) = crate::compact_cli::decode_compact_probe(&bytes) {
+                let answer = match probe {
+                    Err(e) => Answer::Failed(e),
+                    Ok(probe) => {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let ticket = Ticket::default();
+                        match post(Msg::HandoverCompact(Box::new(probe), tx, ticket.clone())) {
+                            Ok(()) => crate::handover_pipe::await_window(&rx, &ticket, REPLY_WAIT, TAKEN_WAIT),
+                            Err(e) => Answer::Failed(e),
+                        }
+                    }
+                };
+                return crate::handover_pipe::reply(&answer);
+            }
             let answer =
                 match crate::compact_cli::decode_request(&bytes).and_then(|a| crate::compact_cli::load(&roots, a)) {
                     // Shown here as well (the caller may run in the background, with nobody
@@ -851,6 +867,44 @@ impl AppState {
                 };
             crate::handover_pipe::reply(&answer)
         });
+    }
+
+    /// Pre-summary probe from `compact --open` or `/switch-compact`: if the tab's effective
+    /// destination is "This tab, same session", starts `/compact` immediately and returns
+    /// [`Outcome::Compacting`] so the CLI skips the summary writer. Otherwise returns
+    /// [`Outcome::UseSummary`] without touching the tab.
+    pub fn handover_compact_requested(
+        &mut self,
+        probe: crate::compact_cli::CompactProbe,
+    ) -> Result<crate::handover_pipe::Outcome, String> {
+        use crate::handover_pipe::Outcome;
+        let account = probe.explicit_account.then_some(probe.account.as_str());
+        let source_tab = self.handover_source_tab(&probe.id);
+        let Some(tab) = self.compact_in_place_target(&probe.id, account, source_tab) else {
+            return Ok(Outcome::UseSummary);
+        };
+        if let Some(why) = self.handover_continuing(&probe.id) {
+            self.warn("Handover not started", why.clone());
+            return Err(why);
+        }
+        self.auto_give_way(&probe.id);
+        let session = self
+            .by_id
+            .get(&probe.id)
+            .and_then(|&i| self.sessions.get(i))
+            .cloned()
+            .or_else(|| {
+                let file = self.tabs.get(tab)?.pane.as_ref()?.verified_transcript()?;
+                claude_switch_core::sessions::read_transcript(file)
+            })
+            .ok_or_else(|| "The session's transcript could not be read for compaction.".to_owned())?;
+        let how = if probe.skill { "command, from Claude Code, compact in place" } else { "command, compact in place" };
+        let result = self.start_compact_in_place(tab, &session, how, false, None).map(|()| Outcome::Compacting);
+        if let Err(e) = &result {
+            self.stopped_attempt(&probe.id, crate::handover_progress::Phase::Compact, std::time::Instant::now(), e);
+            self.error("Could not start compaction", e.clone());
+        }
+        result
     }
 
     /// A request from another process, read by the pipe thread: in place in the tab that runs
@@ -889,7 +943,7 @@ impl AppState {
         };
         let result = if let Some(tab) = compact_target {
             let how = if skill { "command, from Claude Code, compact in place" } else { "command, compact in place" };
-            self.start_compact_in_place(tab, &request.session, how, false, None).map(|()| Outcome::InPlace)
+            self.start_compact_in_place(tab, &request.session, how, false, None).map(|()| Outcome::Compacting)
         } else if let Some((tab, basis)) = target {
             let names = (request.from.clone(), request.name.clone());
             self.continue_in_place(tab, &request.session, names, &request.text, (request.file.clone(), basis)).map(

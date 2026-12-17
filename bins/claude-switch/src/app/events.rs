@@ -631,6 +631,11 @@ impl AppState {
                     self.answer_handover(cx, request, reply);
                 }
             }
+            Msg::HandoverCompact(probe, reply, ticket) => {
+                if ticket.take() {
+                    self.answer_handover_compact(cx, *probe, reply);
+                }
+            }
             Msg::HandoverNotice(notice) => {
                 let text = match notice {
                     crate::compact_cli::Notice::Failed(text) => {
@@ -895,7 +900,30 @@ impl AppState {
             Ok(crate::handover_pipe::Outcome::NewTab) => {
                 self.external_handover_attention(cx, "A handover opened in a new tab.");
             }
+            Ok(crate::handover_pipe::Outcome::Compacting) => {
+                self.external_handover_attention(cx, "Compaction started in its tab.");
+            }
             Ok(_) => self.external_handover_attention(cx, "A handover started in its tab."),
+            Err(e) => self.external_handover_attention(cx, e),
+        }
+        let _ = reply.send(result);
+        cx.request_redraw_all();
+        self.timers(cx);
+    }
+
+    fn answer_handover_compact(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        probe: crate::compact_cli::CompactProbe,
+        reply: crate::compact_dialog::PipeReply,
+    ) {
+        let result = self.handover_compact_requested(probe);
+        match &result {
+            Ok(crate::handover_pipe::Outcome::Compacting) => {
+                self.external_handover_attention(cx, "Compaction started in its tab.");
+            }
+            Ok(crate::handover_pipe::Outcome::UseSummary) => {}
+            Ok(_) => {}
             Err(e) => self.external_handover_attention(cx, e),
         }
         let _ = reply.send(result);
