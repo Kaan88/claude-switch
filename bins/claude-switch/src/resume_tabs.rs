@@ -438,7 +438,7 @@ pub struct Restore {
     initial: Option<u64>,
     started: bool,
     verified_owners: HashSet<(u64, String)>,
-    external_owners: ownership::PendingOwners,
+    pub(crate) external_owners: ownership::PendingOwners,
     /// The last process list the running poll read off the window's thread (`identify_tabs`).
     pub(crate) processes: Option<process::Snapshot>,
 }
@@ -1300,7 +1300,8 @@ impl AppState {
             self.source.run(launch).map(|()| None)
         };
         if !in_tab && !self.source.is_demo() && started.is_ok() {
-            self.restore.external_owners.launched(launch, account, Instant::now());
+            let request = approval.and_then(|a| a.account_copy);
+            self.restore.external_owners.launched(launch, account, request, Instant::now());
         }
         let history = reservation.map(|r| r.finish(started.is_ok())).transpose().map(drop);
         Ok((started, history))

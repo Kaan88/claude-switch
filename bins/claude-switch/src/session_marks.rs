@@ -104,8 +104,9 @@ impl AppState {
         if !changed {
             changed |= self.verify_external_owners();
         }
-        if changed
-            && self.tabs.list.iter().filter_map(|tab| tab.resume_id.as_ref()).any(|id| !self.by_id.contains_key(id))
+        if self.restore.external_owners.verified_forks(&self.running).any(|(_, _, r)| !self.by_id.contains_key(&r.copy))
+            || changed
+                && self.tabs.list.iter().filter_map(|tab| tab.resume_id.as_ref()).any(|id| !self.by_id.contains_key(id))
         {
             self.refresh(Instant::now());
         }

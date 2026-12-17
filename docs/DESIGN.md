@@ -4241,11 +4241,14 @@ link takes only a session id, so Switch offers the copy in CLI. A live terminal 
 bring up the card when the indexed owner and approved login confirm the mismatch.
 Saved tabs with a different owner ask the same question even if an older version approved the
 resume. A pending fork travels with the tab's saved approval. Closing the tab cancels adoption.
-`account_copy.rs` checks the live tab before verification and again before adoption. Recycling
-requires the requested id, both owners, an unchanged source, matching fork provenance and every
-user and assistant UUID on the active chain. If Switch recognizes the copy but cannot prove its
-history, it transfers the name and pin and explains why it kept the original. Ordinary forks
-stay independent.
+`account_copy.rs` checks the live tab before verification and again before adoption. For an
+external terminal, the same process must be the only live match for the allocated session id,
+account and folder on both checks. Recycling requires the requested id, both owners, an
+unchanged source, matching fork provenance and every user and assistant UUID retained by the
+transcript reader, including parallel tool results and turns bypassed by a late recap. The
+worker gives a partial copy three seconds to finish, retrying up to four changed versions.
+If it recognizes the copy but cannot prove its history, Switch transfers the name and pin and
+explains why it kept the original. Ordinary forks stay independent.
 
 Only an
 automatic switch to the session's owner keeps the folder's default account (storing only the app

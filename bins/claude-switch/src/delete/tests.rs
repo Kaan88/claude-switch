@@ -1003,9 +1003,66 @@ fn account_fork(complete: bool, provenance: bool) -> (Real, u64) {
 fn finish_account_fork(r: &mut Real) {
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while !r.st.adopt_account_copies() {
+        r.st.verify_external_owners();
         assert!(Instant::now() < deadline && !r.st.compact.copy_checks.is_empty());
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+}
+
+fn external_fork(complete: bool) -> Real {
+    let (mut r, tab) = account_fork(complete, true);
+    let request = r.st.tabs.get_mut(tab).unwrap().resume_approval.take().unwrap().account_copy;
+    r.st.tabs.close(tab);
+    let cwd = r.st.sessions[0].cwd.clone();
+    let mut launch = claude_switch_core::launch::shell(&cwd);
+    launch.args = ["--resume", ID, "--fork-session", "--session-id", NEW].map(str::to_owned).to_vec();
+    r.st.restore.external_owners.launched(&launch, Some("main"), request, Instant::now());
+    r.st.toggle_pin(0);
+    let live = claude_switch_core::Running {
+        session_id: NEW.into(),
+        pid: 73,
+        app: claude_switch_core::App::Cli,
+        account: "main".into(),
+        cwd,
+        version: None,
+    };
+    r.st.running = vec![live.clone(), claude_switch_core::Running { pid: 74, ..live }];
+    r.st.verify_external_owners();
+    assert!(!r.st.adopt_account_copies() && r.st.compact.copy_checks.is_empty(), "ambiguous process");
+    r.st.running.pop();
+    r.st.verify_external_owners();
+    assert!(!r.st.adopt_account_copies());
+    assert_eq!(r.st.compact.copy_checks.len(), 1);
+    r
+}
+
+#[test]
+fn external_account_fork_transfers_name_and_pin_and_only_recycles_complete_history() {
+    for complete in [false, true] {
+        let mut r = external_fork(complete);
+        let title = r.st.title_of(&r.st.sessions[0]).to_owned();
+        finish_account_fork(&mut r);
+        assert!(r.st.marks.pinned(NEW));
+        assert_eq!(r.st.marks.name(NEW), Some(title.as_str()));
+        assert!(!r.st.pending_external_ownership());
+        if complete {
+            r.deleted();
+        } else {
+            assert!(r.st.marks.handed_over_to(ID).is_none());
+            r.kept();
+        }
+    }
+}
+
+#[test]
+fn external_account_fork_needs_the_same_live_process_after_verification() {
+    let mut r = external_fork(true);
+    r.st.running[0].pid += 1;
+    r.st.verify_external_owners();
+    assert!(!r.st.adopt_account_copies());
+    assert!(r.st.compact.copy_checks.is_empty());
+    assert!(r.st.marks.pinned(ID) && r.st.marks.parent(NEW).is_none());
+    r.kept();
 }
 
 #[test]

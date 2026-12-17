@@ -15,7 +15,7 @@ use crate::state::AppState;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Requested {
     original: String,
-    copy: String,
+    pub(crate) copy: String,
     from: String,
     to: String,
     before: Stamp,
@@ -81,76 +81,24 @@ impl Requested {
 /// The largest transcript this reads; a larger one is never adopted (and so never deleted).
 const READ: usize = 64 * 1024 * 1024;
 
-/// The active leaf follows parentUuid across messages and intervening records,
-/// logicalParentUuid across compaction, and an explicit rewind until the next link.
 #[derive(Default)]
 struct Facts {
     owner: Option<String>,
     via: Vec<String>,
-    turns: std::collections::HashSet<String>,
-    last_turn: Option<String>,
-    links: std::collections::HashMap<String, Option<String>>,
-    leaf: Option<String>,
+    history: claude_switch_core::transcript::ConversationHistory,
     uncertain: bool,
     has_copy_id: bool,
-}
-
-impl Facts {
-    fn active(&self) -> Option<Vec<&str>> {
-        if self.uncertain {
-            return None;
-        }
-        let mut at = self.leaf.as_deref();
-        let mut chain = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(id) = at {
-            if !seen.insert(id) {
-                return None;
-            }
-            if self.turns.contains(id) {
-                chain.push(id);
-            }
-            at = self.links.get(id)?.as_deref();
-        }
-        (!chain.is_empty()).then_some(chain)
-    }
-
-    fn link(&mut self, record: &serde_json::Value, expected: Option<&Requested>) {
-        if record["isSidechain"] == true {
-            return;
-        }
-        let turn = matches!(record["type"].as_str(), Some("user" | "assistant"));
-        let Some(id) = record["uuid"].as_str().filter(|id| !id.is_empty()) else {
-            self.uncertain |= turn;
-            return;
-        };
-        if turn {
-            self.turns.insert(id.into());
-            self.last_turn = Some(id.into());
-            if let Some(r) = expected {
-                let matches = record["sessionId"] == r.copy;
-                self.has_copy_id |= matches;
-                self.uncertain |= !matches;
-            }
-        }
-        let parent = if record["parentUuid"].is_null() { &record["logicalParentUuid"] } else { &record["parentUuid"] };
-        let parent_id = parent.as_str().filter(|id| !id.is_empty());
-        self.uncertain |= (!parent.is_null() && parent_id.is_none())
-            || (turn && record.get("parentUuid").is_none())
-            || (parent_id.is_none() && self.last_turn.is_some() && !self.links.is_empty());
-        self.uncertain |= self.links.insert(id.into(), parent_id.map(str::to_owned)).is_some();
-        self.leaf = Some(id.into());
-    }
 }
 
 fn facts(file: &Path, expected: Option<&Requested>) -> Option<Facts> {
     let bytes = claude_switch_core::read_bounded(file, READ).ok()?;
     let mut facts = Facts::default();
-    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+    for (index, line) in bytes.split(|&b| b == b'\n').filter(|line| !line.is_empty()).enumerate() {
         let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
             facts.uncertain = true;
             continue;
         };
+        facts.history.record(index as u64, &record);
         match record["type"].as_str() {
             Some("session-owner") => facts.owner = record["accountUuid"].as_str().map(str::to_owned),
             Some("derived-from") => {
@@ -170,11 +118,14 @@ fn facts(file: &Path, expected: Option<&Requested>) -> Option<Facts> {
                     facts.via.push(source["via"].as_str().unwrap_or_default().to_owned());
                 }
             }
-            Some("last-prompt") if record["rewound"] == true => {
-                facts.leaf = record["leafUuid"].as_str().map(str::to_owned);
-                facts.uncertain |= facts.leaf.is_none();
+            Some("user" | "assistant") if record["isSidechain"] != true => {
+                if let Some(r) = expected {
+                    let matches = record["sessionId"] == r.copy;
+                    facts.has_copy_id |= matches;
+                    facts.uncertain |= !matches;
+                }
             }
-            _ => facts.link(&record, expected),
+            _ => {}
         }
     }
     Some(facts)
@@ -208,7 +159,7 @@ fn account_copy(original: &Path, copy: &Path) -> Option<Verification> {
 }
 
 fn verified_copy(original: &Path, copy: &Path, expected: Option<&Requested>) -> Option<Verification> {
-    let new = facts(copy, expected)?;
+    let mut new = facts(copy, expected)?;
     if new.owner.is_none()
         || new
             .via
@@ -218,7 +169,7 @@ fn verified_copy(original: &Path, copy: &Path, expected: Option<&Requested>) -> 
         return None;
     }
     let before = stamp(original)?;
-    let old = facts(original, None)?;
+    let mut old = facts(original, None)?;
     if old.owner.is_none() || old.owner == new.owner || stamp(original) != Some(before) {
         return None;
     }
@@ -231,48 +182,91 @@ fn verified_copy(original: &Path, copy: &Path, expected: Option<&Requested>) -> 
         return None;
     }
 
-    let active = old.active();
-    // Without a linked leaf, only recognize a copy if the original's last
-    // conversation record is present. Never recycle on that evidence alone.
-    let last = active.as_ref().and_then(|chain| chain.first().copied()).or(old.last_turn.as_deref())?;
-    if !new.turns.contains(last) {
-        // A partial fork can be identified by its origin and earlier turns,
-        // but never use those alone to retire the original.
-        return (expected.is_some() && new.via == ["fork"] && !old.turns.is_disjoint(&new.turns))
-            .then_some(Verification::Keep);
+    if !old.uncertain
+        && !new.uncertain
+        && (expected.is_none() || new.via == ["fork"])
+        && new.history.covers(&mut old.history)
+    {
+        return Some(Verification::Complete(before));
     }
-    if expected.is_some() && new.via != ["fork"] {
-        return Some(Verification::Keep);
-    }
-    let (Some(chain), Some(copied)) = (active, new.active()) else {
-        return Some(Verification::Keep);
+
+    // Recognize a partial fork by provenance and overlap. Without provenance
+    // require the last retained conversation record before moving even the pin.
+    let copied: std::collections::HashSet<_> = new.history.retained().collect();
+    let mut retained = old.history.retained();
+    let recognized = if expected.is_some() && new.via == ["fork"] {
+        retained.any(|id| copied.contains(id))
+    } else {
+        retained.last().is_some_and(|id| copied.contains(id))
     };
-    let mut copied = copied.into_iter();
-    let covered = chain.into_iter().all(|id| copied.any(|other| other == id));
-    Some(if covered { Verification::Complete(before) } else { Verification::Keep })
+    recognized.then_some(Verification::Keep)
+}
+
+/// Wait for a recognizable partial fork to finish writing. The worker only
+/// rereads changed versions, with a shared deadline and at most four retries.
+fn check_written_copy(
+    original: &Path,
+    copy: &Path,
+    request: Option<&Requested>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<(Verification, Stamp)> {
+    use std::time::{Duration, Instant};
+    let mut deadline = None;
+    for attempt in 0..=4 {
+        if cancelled() {
+            return None;
+        }
+        let before = stamp(copy)?;
+        let result = match request {
+            Some(r) => verified_copy(original, copy, Some(r)),
+            None => account_copy(original, copy),
+        };
+        if attempt == 4 || matches!(result, Some(Verification::Complete(_))) || (result.is_none() && deadline.is_none())
+        {
+            return Some((result?, before));
+        }
+        let until = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+        while stamp(copy)? == before {
+            if cancelled() {
+                return None;
+            }
+            if Instant::now() >= until {
+                return Some((result?, before));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Followed(u64),
+    Tab(u64),
+    External(u32),
 }
 
 pub(crate) struct CopyCheck {
-    tab: u64,
+    origin: Origin,
     original: String,
     copy: String,
-    requested: bool,
+    finished_at: Option<std::time::Instant>,
     job: mdshared_app::job::Job<Option<(Verification, Stamp)>>,
 }
 
 impl AppState {
-    /// The launching tab owns a requested adoption. A different tab, even
-    /// another resume of the same copy, cannot finish a cancelled job.
+    /// A requested adoption belongs to its launching tab or verified external PID.
     pub(crate) fn adopt_account_copies(&mut self) -> bool {
         if self.source.is_demo() {
             return false;
         }
         let mut start = Vec::new();
+        let mut requested = Vec::new();
         for tab in &mut self.tabs.list {
             if tab.in_place.is_some() {
                 continue;
             }
-            let pending = tab.resume_approval.as_mut().and_then(|a| a.account_copy.as_deref_mut());
+            let pending = tab.resume_approval.as_ref().and_then(|a| a.account_copy.as_deref());
             if pending.is_none() && tab.last_verified.is_none() {
                 continue;
             }
@@ -283,28 +277,16 @@ impl AppState {
                 continue;
             }
             if let Some(request) = pending {
-                let (old, new) = (&request.original, &request.copy);
                 if tab.resume_withdrawn
-                    || tab.session.as_ref().is_some_and(|id| id != new)
-                    || self.marks.handed_over_to(old).is_some()
-                    || self.marks.parent(new).is_some()
+                    || tab.session.as_ref().is_some_and(|id| id != &request.copy)
+                    || self.marks.handed_over_to(&request.original).is_some()
+                    || self.marks.parent(&request.copy).is_some()
                 {
                     tab.resume_approval.as_mut().unwrap().account_copy = None;
                     continue;
                 }
-                let (Some(&o), Some(&n)) = (self.by_id.get(old), self.by_id.get(new)) else { continue };
-                let session = &self.sessions[n];
-                if self.sessions[o].owner_uuid.as_ref() != Some(&request.from)
-                    || session.owner_uuid.as_ref() != Some(&request.to)
-                {
-                    continue;
-                }
-                let version = (session.transcript_ms, session.bytes);
-                if request.checked == Some(version) || self.compact.copy_checks.iter().any(|c| c.copy == *new) {
-                    continue;
-                }
-                request.checked = Some(version);
-                start.push((tab.id, o, n, Some(request.clone())));
+                let pending = tab.resume_approval.as_mut().and_then(|a| a.account_copy.as_deref_mut()).unwrap();
+                requested.push((Origin::Tab(tab.id), pending));
                 continue;
             }
             let (Some(old), Some(new)) = (&tab.last_verified, &tab.resume_id) else { continue };
@@ -320,22 +302,61 @@ impl AppState {
             if new_owner.is_none() || head_owner(&self.sessions[o].file).is_none_or(|owner| Some(owner) == new_owner) {
                 continue;
             }
-            start.push((tab.id, o, n, None));
+            start.push((Origin::Followed(tab.id), o, n, None));
         }
-        let mut changed = false;
-        for check in std::mem::take(&mut self.compact.copy_checks) {
-            let Some(tab) = self.tabs.get(check.tab).filter(|t| t.term.running()) else { continue };
-            if check.requested {
-                let Some(request) = tab.resume_approval.as_ref().and_then(|a| a.account_copy.as_ref()) else {
-                    continue;
-                };
-                if request.original != check.original || request.copy != check.copy || tab.resume_withdrawn {
-                    continue;
-                }
-            } else if tab.resume_id.as_ref() != Some(&check.copy) {
+        requested.extend(
+            self.restore.external_owners.verified_forks(&self.running).map(|(pid, _, r)| (Origin::External(pid), r)),
+        );
+        for (origin, request) in requested {
+            let (old, new) = (&request.original, &request.copy);
+            let (Some(&o), Some(&n)) = (self.by_id.get(old), self.by_id.get(new)) else { continue };
+            let session = &self.sessions[n];
+            let version = (session.transcript_ms, session.bytes);
+            if self.sessions[o].owner_uuid.as_ref() != Some(&request.from)
+                || session.owner_uuid.as_ref() != Some(&request.to)
+                || request.checked == Some(version)
+                || self.compact.copy_checks.iter().any(|c| c.copy == *new)
+            {
                 continue;
             }
-            if check.job.running() {
+            request.checked = Some(version);
+            start.push((origin, o, n, Some(request.clone())));
+        }
+        let mut changed = false;
+        for mut check in std::mem::take(&mut self.compact.copy_checks) {
+            let running = check.job.running();
+            let same = |r: &Requested| r.original == check.original && r.copy == check.copy;
+            match check.origin {
+                Origin::Tab(id) | Origin::Followed(id) => {
+                    let Some(tab) = self.tabs.get(id).filter(|t| t.term.running()) else { continue };
+                    if matches!(check.origin, Origin::Tab(_)) {
+                        if tab.resume_withdrawn
+                            || !tab.resume_approval.as_ref().and_then(|a| a.account_copy.as_deref()).is_some_and(same)
+                        {
+                            continue;
+                        }
+                    } else if tab.resume_id.as_ref() != Some(&check.copy) {
+                        continue;
+                    }
+                }
+                Origin::External(pid) => {
+                    let Some((_, checked, _)) = self
+                        .restore
+                        .external_owners
+                        .verified_forks(&self.running)
+                        .find(|(live, _, request)| *live == pid && same(request))
+                    else {
+                        continue;
+                    };
+                    // The cached running records might predate the worker. Require
+                    // another live observation after it finished before adopting.
+                    if !running && checked <= *check.finished_at.get_or_insert_with(std::time::Instant::now) {
+                        self.compact.copy_checks.push(check);
+                        continue;
+                    }
+                }
+            }
+            if running {
                 self.compact.copy_checks.push(check);
                 continue;
             }
@@ -348,9 +369,13 @@ impl AppState {
             if stamp(&copy.file) != Some(verified) {
                 continue;
             }
-            if check.requested {
-                self.tabs.get_mut(check.tab).unwrap().resume_approval.as_mut().unwrap().account_copy = None;
-                self.autosave_soon(std::time::Instant::now());
+            match check.origin {
+                Origin::Tab(id) => {
+                    self.tabs.get_mut(id).unwrap().resume_approval.as_mut().unwrap().account_copy = None;
+                    self.autosave_soon(std::time::Instant::now());
+                }
+                Origin::External(_) => self.restore.external_owners.finished(&check.copy),
+                Origin::Followed(_) => {}
             }
             match result {
                 Verification::Complete(stamp) => self.adopt_copy(&original, &copy, stamp),
@@ -358,23 +383,17 @@ impl AppState {
             }
             changed = true;
         }
-        for (tab, o, n, request) in start {
+        for (origin, o, n, request) in start {
             let (old, new) = (&self.sessions[o], &self.sessions[n]);
             let (original, copy) = (old.file.clone(), new.file.clone());
-            let requested = request.is_some();
-            if let Ok(job) = mdshared_app::job::Job::start(self.wake_fn(), move |_, _| {
-                let before = stamp(&copy)?;
-                let result = match request {
-                    Some(r) => verified_copy(&original, &copy, Some(&r)),
-                    None => account_copy(&original, &copy),
-                }?;
-                Some((result, before))
+            if let Ok(job) = mdshared_app::job::Job::start(self.wake_fn(), move |cancel, _| {
+                check_written_copy(&original, &copy, request.as_ref(), || cancel.cancelled())
             }) {
                 self.compact.copy_checks.push(CopyCheck {
-                    tab,
+                    origin,
                     original: old.id.clone(),
                     copy: new.id.clone(),
-                    requested,
+                    finished_at: None,
                     job,
                 });
             }
@@ -470,6 +489,66 @@ mod tests {
     }
 
     #[test]
+    fn late_away_summary_does_not_hide_later_turns_from_copy_verification() {
+        use serde_json::json;
+        check_retained_turns(
+            &[
+                json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"content":"one"}}),
+                json!({"type":"assistant","uuid":"a1","parentUuid":"u1"}),
+                json!({"type":"user","uuid":"u2","parentUuid":"a1","message":{"content":"two"}}),
+                json!({"type":"assistant","uuid":"a2","parentUuid":"u2"}),
+                json!({"type":"system","subtype":"away_summary","uuid":"n","parentUuid":"a1"}),
+            ],
+            2..4,
+        );
+    }
+
+    #[test]
+    fn parallel_tool_results_are_both_required_in_a_copy() {
+        use serde_json::json;
+        check_retained_turns(
+            &[
+                json!({"type":"user","uuid":"u","parentUuid":null,"message":{"content":"run both"}}),
+                json!({"type":"assistant","uuid":"c1","parentUuid":"u"}),
+                json!({"type":"assistant","uuid":"c2","parentUuid":"c1"}),
+                json!({"type":"user","uuid":"r1","parentUuid":"c1","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}),
+                json!({"type":"user","uuid":"r2","parentUuid":"c2","message":{"content":[{"type":"tool_result","tool_use_id":"t2"}]}}),
+                json!({"type":"assistant","uuid":"a","parentUuid":"r2"}),
+            ],
+            3..4,
+        );
+    }
+
+    fn check_retained_turns(turns: &[serde_json::Value], missing: std::ops::Range<usize>) {
+        use serde_json::json;
+        let dir = crate::testing::Scratch::created("retained-fork");
+        let original = dir.join("old.jsonl");
+        let copy = dir.join("new.jsonl");
+        let mut source = vec![owner("a")];
+        source.extend_from_slice(turns);
+        write(&original, &source);
+        let request = Requested {
+            original: "old".into(),
+            copy: "new".into(),
+            from: "a".into(),
+            to: "b".into(),
+            before: stamp(&original).unwrap(),
+            checked: None,
+        };
+        let mut copied =
+            vec![owner("b"), json!({"type":"derived-from","sessionId":"new","sessions":[{"id":"old","via":"fork"}]})];
+        copied.extend(turns.iter().cloned().map(|mut row| {
+            row["sessionId"] = json!("new");
+            row
+        }));
+        write(&copy, &copied);
+        assert_eq!(verified_copy(&original, &copy, Some(&request)), Some(Verification::Complete(request.before)));
+        copied.drain(missing.start + 2..missing.end + 2);
+        write(&copy, &copied);
+        assert_eq!(verified_copy(&original, &copy, Some(&request)), Some(Verification::Keep));
+    }
+
+    #[test]
     fn a_fork_must_cover_assistants_across_compaction_and_respect_rewinds() {
         use serde_json::json;
         let dir = crate::testing::Scratch::created("account-chain");
@@ -485,7 +564,7 @@ mod tests {
             reply.clone(),
             boundary.clone(),
             last.clone(),
-            json!({"type":"user","uuid":"removed","parentUuid":"last"}),
+            json!({"type":"user","uuid":"removed","parentUuid":"last","message":{"content":"removed"}}),
             json!({"type":"last-prompt","rewound":true,"leafUuid":"last"}),
         ];
         for record in &mut source {
@@ -508,6 +587,17 @@ mod tests {
         let mut records = vec![owner("b"), fork, user, reply, boundary, last];
         assert_eq!(verify(&records), Some(Verification::Complete(request.before)));
         assert_eq!(verify(&records[..4]), Some(Verification::Keep));
+        // Finish the file at the first cancellation check inside the wait.
+        // No timing dependency on scheduling the writer and the verifier.
+        let mut polls = 0;
+        let retried = check_written_copy(&original, &copy, Some(&request), || {
+            polls += 1;
+            if polls == 2 {
+                write(&copy, &records);
+            }
+            false
+        });
+        assert_eq!(retried, Some((Verification::Complete(request.before), stamp(&copy).unwrap())));
         records[4]["logicalParentUuid"] = json!("last");
         assert_eq!(verify(&records), Some(Verification::Keep), "cycle");
         records[4]["logicalParentUuid"] = json!("u");
