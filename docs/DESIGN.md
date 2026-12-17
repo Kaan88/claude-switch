@@ -1002,27 +1002,32 @@ strip come into view as the conversation reaches its end, where it follows again
 **Unread since** (owner, 2026-12-17; `view/ui/unread.rs`). A chat tab (a Claude tab's Chat, the
 OpenCode chat) that got new entries while another tab was shown draws a line, "Unread since 20:41",
 above the first of them when the owner comes back: the time that entry was recorded, in the format of
-the messages' own times (with the date when it is not today; the time the tab was left if the entry
-has none). Entries are the answers and the other rows the conversation shows (a run of calls, a
-notice), each counted once, by the row it first appeared as; never the user's own messages (a message
-queued before leaving and taken while away is not unread), and not the steps a run already on screen
-grew by. A tab that followed the end opens with the line near the top of the view, unless the end
-already shows it or the owner scrolled before it was placed; a tab scrolled back keeps its place and
-the line is where it falls. The line stays until the tab is left, and the next visit decides afresh.
+the messages' own times (with the date when it is not today, said again after midnight; the time the
+tab was left if the entry has none). Entries are the answers and the other rows the conversation
+shows (a run of calls, a notice), each counted once, by the row it first appeared as; never the user's
+own messages (a message queued before leaving and taken while away is not unread), and never the
+steps of a run, open or folded: a run on screen before that grew while away is not new, and a new run
+has its own line. A tab that followed the end opens with the line near the top of the view, unless
+the end shows it once everything that arrived is read in; scrolling before that cancels it. A tab
+scrolled back keeps its place and the line is where it falls. The line stays until the tab is left,
+and the next visit decides afresh.
 Decided on the switch, not per frame: each frame compares the shown tab with the last one, and only a
-change tells the two chats. Leaving notes the newest entry and whether the view followed the end;
-coming back names what arrived meanwhile, up to where the conversation ends at that moment. A hidden
-OpenCode chat takes its updates as they come, so that is its newest entry; a Claude tab reads its
-transcript only while it shows, so it is the file's length, and the first poll after the switch brings
-the entries in. The first layout that holds a row of that range places the line above it, once; later
-layouts keep it on that row (layouts run when the rows change). Not drawn in the terminal or the
-Session view beside it. No line for a tab not left since it opened (one restored at start or opened in
-the background: what it held before was never known to be seen), nor after a tab shown and left again
-between two frames. A conversation read afresh drops it rather than guess: a new reader (a `/clear`,
-another session, a subagent's conversation) for a Claude tab, OpenCode's reload that numbers the
-entries again; and a line whose row is gone (a rewind took it, its run was folded) goes, rather than
-move to another row. Each window keeps its own: a session open in a second window counts there as
-that window's tabs show it.
+change tells the two chats. Each layout of Chat's conversation notes where what it showed ends (for a
+Claude tab, where its reader had read the transcript to; else just after its newest entry); leaving
+keeps the last such note, so an entry that came after the last frame drawn is unread, and whether the
+view followed the end. Coming back names the range from that note to where the conversation ends at
+that moment: an OpenCode chat takes its updates while hidden, so its newest entry; a Claude tab's
+transcript is read only now and then while hidden, so the file's length, and the first poll after the
+switch brings the rest in. The first layout that holds a row of that range places the line above it,
+once; later layouts keep it on that row. A switch with nothing new lays nothing out again, and one
+with new entries reuses the shaped text. No line in the terminal, the Session view beside it, or a
+subagent's conversation; none for a tab not shown since it opened (one restored at start or opened
+in the background); none for what a view showed while its history was still loading, nor for history
+loaded with Load earlier; none after a tab shown and left again between two frames. A conversation
+read afresh drops it rather than guess: a new reader (a `/clear`, another session) for a Claude tab,
+OpenCode's reload that numbers the entries again; and a line whose row is gone (a rewind took it) or
+holds another entry (OpenCode numbered a message's parts again) goes, rather than move. Each window
+keeps its own: a session open in a second window counts there as that window's tabs show it.
 Chat also has **jump lines** (owner, 2026-12-02, as ChatGPT has them; `view/ui/jump_lines.rs`): in
 the window's margin right of the conversation, a short mark for each message the user sent (not
 Claude Code's own), placed by where it stands in the loaded conversation, at least 6 px apart or

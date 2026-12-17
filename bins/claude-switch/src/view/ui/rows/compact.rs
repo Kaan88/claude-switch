@@ -101,9 +101,11 @@ impl Rows<'_> {
                     let show = row.open;
                     self.put(row);
                     if show {
+                        self.unread.in_run = true;
                         for (key, value) in run {
                             self.item(key, value, Line { open: tools.contains(&key), ..line }, None);
                         }
+                        self.unread.in_run = false;
                     }
                 }
             }

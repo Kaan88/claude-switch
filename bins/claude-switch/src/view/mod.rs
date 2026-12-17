@@ -224,13 +224,14 @@ impl Pane {
         file_len(self.verified_path.as_ref()?)
     }
 
-    /// The tab stops showing: what Chat holds now was seen (`view::ui::unread`).
+    /// The tab stops showing: what Chat's last layout showed was seen (`view::ui::unread`).
     pub(crate) fn unread_left(&mut self, now: i64) {
-        self.ui.tab_left(&self.model, now);
+        self.ui.tab_left(now);
     }
 
-    /// The tab shows again. Its transcript is read only while it shows, so what was written
-    /// while away is what lies before the file's end now: the next polls bring it in. Not in a
+    /// The tab shows again. A hidden tab's transcript is read only now and then
+    /// (`goal::refresh_for_memory`), so what was written while away is what lies before the
+    /// file's end now: some of it may be read already, the next poll brings the rest. Not in a
     /// subagent's conversation, whose entries are places in another file.
     pub(crate) fn unread_shown(&mut self) {
         let end =

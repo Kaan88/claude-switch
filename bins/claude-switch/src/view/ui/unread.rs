@@ -3,11 +3,12 @@
 //! the owner comes back, until the tab is left again.
 //!
 //! Everything is decided on a tab switch and at the layouts the conversation makes anyway (they
-//! run when the rows change, not per frame): leaving notes the newest entry and whether the view
-//! followed the end; coming back names the range of what arrived meanwhile; the first layout that
-//! holds a row of that range puts the line above it, once, and keeps it on that row.
+//! run when the rows change, not per frame). Each layout of the conversation notes where what it
+//! showed ends; leaving keeps the last such note and whether the view followed the end; coming
+//! back names the range from there to where the conversation ends at that moment; the first
+//! layout that holds a row of that range puts the line above it, once, and keeps it on that row.
 
-use claude_switch_core::transcript::{ItemId, timestamp_ms};
+use claude_switch_core::transcript::{Item, ItemId, ItemKind, timestamp_ms};
 use mdshared_app::fmt::Civil;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::theme::Palette;
@@ -19,30 +20,79 @@ use crate::view::model::Model;
 pub(super) const UNREAD_H: f32 = 32.0;
 /// Room left above the line when a tab opens scrolled to it.
 const ABOVE: f32 = 12.0;
+/// The most of an entry's text kept to know it again.
+const KNOWN: usize = 64;
+
+/// What the last layout of the conversation showed: entries from `from` on were not in it.
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    generation: u64,
+    agent: Option<String>,
+    from: ItemId,
+}
 
 /// The conversation as the tab left it.
 #[derive(Clone, Debug, PartialEq)]
 struct Left {
-    generation: u64,
-    agent: Option<String>,
-    /// The newest entry there was: anything after it is new.
-    newest: Option<ItemId>,
+    seen: Seen,
     /// The view followed the end: coming back opens at the line.
     following: bool,
     /// When the tab was left (Unix seconds): the line's time when the entry has none.
     at: i64,
 }
 
+/// What the entry the line is above was, to know it again under the same id: a call's id, or
+/// the start of a text (which only grows while it streams).
+#[derive(Clone, Debug, PartialEq)]
+enum Known {
+    Call(String),
+    Text(u8, String),
+}
+
+impl Known {
+    fn of(item: &Item) -> Self {
+        let text = |kind, text: &str| Known::Text(kind, text.chars().take(KNOWN).collect());
+        match &item.kind {
+            ItemKind::Tool { id, .. } => Known::Call(id.clone()),
+            ItemKind::Assistant { markdown, thought } => text(u8::from(*thought), markdown),
+            ItemKind::Notice { kind, text: t } => text(2 + *kind as u8, t),
+            ItemKind::Prompt { text: t, .. } => text(255, t),
+        }
+    }
+
+    /// The same entry: an OpenCode message whose parts were numbered again can put another
+    /// entry under the id.
+    fn matches(&self, item: &Item) -> bool {
+        match (self, Known::of(item)) {
+            (Known::Call(a), Known::Call(b)) => *a == b,
+            (Known::Text(k, a), Known::Text(l, b)) => *k == l && (b.starts_with(a.as_str()) || a.starts_with(&b)),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 enum State {
     #[default]
     Off,
-    /// Shown again: the first row after `after` and before `before` that is not a prompt gets
-    /// the line. A tab whose conversation reads its new entries only once it shows (a Claude
-    /// tab's transcript) gets them a poll later; until then nothing is placed.
-    Pending { generation: u64, agent: Option<String>, after: Option<ItemId>, before: ItemId, scroll: bool, at: i64 },
-    /// Above this row until the tab is left, or dropped when the row is gone.
-    Placed { generation: u64, agent: Option<String>, row: ItemId, label: String, top: Option<f32> },
+    /// Shown again: the first row from `seen.from` and before `before` that is a new entry of its
+    /// own gets the line. What a Claude tab's reader had not read yet when the tab was shown
+    /// comes with its next poll; until a row of the range is laid out nothing is placed.
+    Pending { seen: Seen, before: ItemId, scroll: bool, at: i64 },
+    /// Above this row until the tab is left, or dropped when the row or its entry is gone.
+    Placed {
+        generation: u64,
+        agent: Option<String>,
+        before: ItemId,
+        row: ItemId,
+        known: Known,
+        /// The entry's time (Unix seconds), its words, and until when they hold (the next local
+        /// midnight, when "20:41" has to say its date).
+        secs: i64,
+        label: String,
+        until: i64,
+        top: Option<f32>,
+    },
 }
 
 /// Where the rows builder puts the line ([`super::rows::Rows`]).
@@ -50,151 +100,233 @@ enum State {
 pub(super) enum Place {
     #[default]
     Off,
-    /// The first row (not a prompt) whose entry is in the range, both ends left out.
-    Range { after: Option<ItemId>, before: ItemId },
+    /// The first row (not a prompt, not a step of a run) whose entry is in `from..before`.
+    Range { from: ItemId, before: ItemId },
     /// The row it was placed above before.
     Row(ItemId),
 }
 
 impl Place {
-    /// Whether the line goes above `row`: called once per row while it has not been placed.
-    pub(super) fn here(self, row: &Row) -> bool {
-        if row.style == Style::Prompt {
+    /// Whether the line goes above `row`: asked once per row until it is placed. The steps of a
+    /// run never get it, open or folded: a run on screen before that grew while away is not new,
+    /// and a new run has its own line first.
+    fn here(self, row: &Row, in_run: bool) -> bool {
+        if row.style == Style::Prompt || in_run || row.step.is_some() {
             return false;
         }
         let (Id::Message(id) | Id::Tool(id) | Id::Group(id)) = row.id else { return false };
         match self {
             Place::Off => false,
-            Place::Range { after, before } => after.is_none_or(|after| id > after) && id < before,
+            Place::Range { from, before } => from <= id && id < before,
             Place::Row(row) => row == id,
         }
     }
 }
 
+/// The rows builder's part: where the line goes, where it went (the row and the line's top), and
+/// whether the rows being laid out are the steps of a run.
+#[derive(Default)]
+pub(super) struct Marker {
+    place: Place,
+    pub at: Option<(ItemId, f32)>,
+    pub in_run: bool,
+}
+
+impl Marker {
+    pub(super) fn new(place: Place) -> Self {
+        Self { place, ..Self::default() }
+    }
+
+    /// The line goes above `row` (not yet placed): where its id is.
+    pub(super) fn here(&self, row: &Row) -> Option<ItemId> {
+        if self.at.is_some() || !self.place.here(row, self.in_run) {
+            return None;
+        }
+        let (Id::Message(id) | Id::Tool(id) | Id::Group(id)) = row.id else { return None };
+        Some(id)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Unread {
+    seen: Option<Seen>,
     left: Option<Left>,
     state: State,
-    /// The tab opened following the end and the line was just placed: open at it.
+    /// The line was placed in a tab that followed the end: open at it once the reading that the
+    /// switch began has caught up.
     scroll: bool,
+    /// The host's word that the conversation is read in (an OpenCode chat: its history loaded);
+    /// `None` takes the model's.
+    ready: Option<bool>,
 }
 
 impl Unread {
-    /// The tab stops showing: what it holds now is what was seen, and the line goes. True when
-    /// a line was drawn (the rows lose its room).
-    pub(super) fn leave(&mut self, m: &Model, following: bool, now: i64) -> bool {
-        self.left = Some(Left {
-            generation: m.generation,
-            agent: m.agent.clone(),
-            newest: m.items.keys().next_back().copied(),
-            following,
-            at: now,
-        });
+    /// A layout showed the conversation: what it holds was seen. Nothing while it is still being
+    /// read in, nor when an empty view has earlier history to load (its entries would read as new).
+    fn drawn(&mut self, m: &Model) {
+        self.seen = None;
+        if !self.ready.unwrap_or(m.loaded) {
+            return;
+        }
+        let from = match (m.read_to(), m.items.keys().next_back()) {
+            (Some(offset), _) => ItemId { offset, block: 0 },
+            (None, Some(id)) => ItemId { offset: id.offset, block: id.block + 1 },
+            (None, None) if m.has_earlier => return,
+            (None, None) => ItemId { offset: 0, block: 0 },
+        };
+        self.seen = Some(Seen { generation: m.generation, agent: m.agent.clone(), from });
+    }
+
+    /// The tab stops showing: what its last layout showed was seen, and the line goes. Only
+    /// Chat's conversation counts. True when a line was laid out (the rows lose its room).
+    fn leave(&mut self, chat: bool, following: bool, now: i64) -> bool {
+        self.left = self.seen.clone().filter(|_| chat).map(|seen| Left { seen, following, at: now });
         self.scroll = false;
         matches!(std::mem::take(&mut self.state), State::Placed { .. })
     }
 
-    /// The tab shows again; `before` is where the conversation ended at this moment (left out):
-    /// what lies between the tab's leaving and it arrived while away. Nothing for a tab never
-    /// left since it opened, nor when the conversation was read afresh meanwhile (its entries
-    /// may have been numbered again).
-    pub(super) fn arrive(&mut self, m: &Model, before: Option<ItemId>) {
+    /// The tab shows again; `before` is where the conversation ends at this moment (left out):
+    /// what lies between what was seen and it arrived while away. Nothing for a tab not shown
+    /// since it opened, for a subagent's conversation, nor when the conversation was read afresh
+    /// meanwhile (its entries may have been numbered again). True when a row of the range is
+    /// already there to place the line on.
+    fn arrive(&mut self, m: &Model, before: Option<ItemId>) -> bool {
         self.scroll = false;
         self.state = State::Off;
-        let Some(left) = self.left.take() else { return };
-        let Some(before) = before else { return };
-        if left.generation != m.generation || left.agent != m.agent || left.newest.is_some_and(|n| n >= before) {
-            return;
+        let (Some(Left { seen, following, at }), Some(before)) = (self.left.take(), before) else { return false };
+        if m.agent.is_some() || seen.agent.is_some() || seen.generation != m.generation || seen.from >= before {
+            return false;
         }
-        self.state = State::Pending {
-            generation: left.generation,
-            agent: left.agent,
-            after: left.newest,
-            before,
-            scroll: left.following,
-            at: left.at,
-        };
+        let there = m.items.range(seen.from..before).next().is_some();
+        self.state = State::Pending { seen, before, scroll: following, at };
+        there
     }
 
     /// Forgets what was seen and any line: the entries were numbered again.
-    pub(super) fn forget(&mut self) -> bool {
+    fn forget(&mut self) -> bool {
+        self.seen = None;
         self.left = None;
         self.scroll = false;
         !matches!(std::mem::take(&mut self.state), State::Off)
     }
 
-    /// Where the next layout of the conversation puts the line. Off (and dropped) once the
-    /// conversation is another one: read afresh, or a subagent's.
-    pub(super) fn place(&mut self, m: &Model, shown: bool) -> Place {
-        let same = |generation: &u64, agent: &Option<String>| *generation == m.generation && *agent == m.agent;
-        match &self.state {
-            State::Off => Place::Off,
-            State::Pending { generation, agent, .. } | State::Placed { generation, agent, .. }
-                if !same(generation, agent) =>
-            {
-                self.state = State::Off;
-                Place::Off
-            }
-            _ if !shown => Place::Off,
-            State::Pending { after, before, .. } => Place::Range { after: *after, before: *before },
-            State::Placed { row, .. } => Place::Row(*row),
+    /// The owner scrolled: no automatic scroll to the line after that.
+    fn cancel_scroll(&mut self) {
+        self.scroll = false;
+        if let State::Pending { scroll, .. } = &mut self.state {
+            *scroll = false;
         }
+    }
+
+    /// Where the next layout of the conversation puts the line. Off (and dropped) once the
+    /// conversation is another one (read afresh, a subagent's) or the entry under the line's row
+    /// is not the one it was placed above.
+    fn place(&mut self, m: &Model, shown: bool) -> Place {
+        let place = match &self.state {
+            State::Off => return Place::Off,
+            State::Pending { seen, .. } if seen.generation != m.generation || seen.agent != m.agent => None,
+            State::Placed { generation, agent, row, known, .. }
+                if *generation != m.generation
+                    || *agent != m.agent
+                    || !m.items.get(row).is_some_and(|item| known.matches(item)) =>
+            {
+                None
+            }
+            _ if !shown => Some(Place::Off),
+            State::Pending { seen, before, .. } => Some(Place::Range { from: seen.from, before: *before }),
+            State::Placed { row, .. } => Some(Place::Row(*row)),
+        };
+        place.unwrap_or_else(|| {
+            self.state = State::Off;
+            self.scroll = false;
+            Place::Off
+        })
     }
 
     /// What the layout did with `place`: the row the line went above and its top, if any. A
     /// line not placed again lost its row (a rewind took it, or its run was folded): it goes,
     /// rather than move to another row.
-    pub(super) fn placed(&mut self, place: Place, at: Option<(ItemId, f32)>, m: &Model, today: impl FnOnce() -> Civil) {
+    fn placed(&mut self, place: Place, at: Option<(ItemId, f32)>, m: &Model, now: impl FnOnce() -> i64) {
         match (&mut self.state, at) {
-            (State::Pending { generation, agent, scroll, at: left_at, .. }, Some((row, top))) => {
-                let secs = m.items.get(&row).and_then(|i| i.timestamp.as_deref()).and_then(timestamp_ms);
-                let secs = secs.map_or(*left_at, |ms| ms.div_euclid(1000));
+            (State::Pending { seen, before, scroll, at: left_at }, Some((row, top))) => {
+                let Some(item) = m.items.get(&row) else { return };
+                let secs = item.timestamp.as_deref().and_then(timestamp_ms).map_or(*left_at, |ms| ms.div_euclid(1000));
+                let (label, until) = words(secs, now());
                 self.scroll = *scroll;
                 self.state = State::Placed {
-                    generation: *generation,
-                    agent: agent.take(),
+                    generation: seen.generation,
+                    agent: seen.agent.take(),
+                    before: *before,
                     row,
-                    label: label(crate::local_clock::at(secs), today()),
+                    known: Known::of(item),
+                    secs,
+                    label,
+                    until,
                     top: Some(top),
                 };
             }
             (State::Placed { top, .. }, Some((_, at))) => *top = Some(at),
-            (State::Placed { .. }, None) if place != Place::Off => self.state = State::Off,
+            (State::Placed { .. }, None) if place != Place::Off => {
+                self.state = State::Off;
+                self.scroll = false;
+            }
             (State::Placed { top, .. }, None) => *top = None,
             _ => {}
         }
     }
 
     /// The line's top in the rows, while it is laid out.
-    pub(super) fn top(&self) -> Option<f32> {
+    fn top(&self) -> Option<f32> {
         match &self.state {
             State::Placed { top, .. } => *top,
             _ => None,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn label(&self) -> Option<&str> {
+    /// The reading the switch began has caught up: a Claude tab's reader has gone past where the
+    /// transcript ended then (a tab hidden is read only now and then). In memory, at once.
+    fn caught_up(&self, m: &Model) -> bool {
         match &self.state {
-            State::Placed { label, top: Some(_), .. } => Some(label),
-            _ => None,
+            State::Placed { before, .. } => m.read_to().is_none_or(|at| at >= before.offset),
+            _ => true,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn pending(&self) -> bool {
-        matches!(self.state, State::Pending { .. })
-    }
-
-    /// Where to scroll so the line is in view near the top, once, right after it was placed in
-    /// a tab that had followed the end. `None` when the end already shows it.
-    pub(super) fn take_scroll(&mut self, max: f32) -> Option<f32> {
-        if !std::mem::take(&mut self.scroll) {
+    /// Where to scroll so the line is in view near the top, once, after it was placed in a tab
+    /// that had followed the end. While the end shows the line and more may still be read in,
+    /// it waits; once all is in and the end still shows it, nothing.
+    fn take_scroll(&mut self, max: f32, m: &Model) -> Option<f32> {
+        if !self.scroll {
             return None;
         }
-        let target = (self.top()? - ABOVE).max(0.0);
-        (target < max).then_some(target)
+        let top = self.top()?;
+        let target = (top - ABOVE).max(0.0);
+        if target < max {
+            self.scroll = false;
+            return Some(target);
+        }
+        if self.caught_up(m) {
+            self.scroll = false;
+        }
+        None
     }
+
+    /// The line's words, said again when the day they were said on is over.
+    fn label(&mut self, now: i64) -> Option<&str> {
+        let State::Placed { secs, label, until, .. } = &mut self.state else { return None };
+        if now >= *until {
+            (*label, *until) = words(*secs, now);
+        }
+        Some(label)
+    }
+}
+
+/// "Unread since 20:41" for an entry at `secs`, and until when that holds: the next local
+/// midnight after `now`, from which it says the date too.
+fn words(secs: i64, now: i64) -> (String, i64) {
+    let today = crate::local_clock::at(now);
+    let into = i64::from(today.hour) * 3600 + i64::from(today.minute) * 60 + i64::from(today.second);
+    (label(crate::local_clock::at(secs), today), now - into + 86_400)
 }
 
 /// "Unread since 20:41", in the time format of the messages' own times (the date too when it is
@@ -205,7 +337,7 @@ fn label(at: Civil, today: Civil) -> String {
 
 /// The line across the conversation with its words in the middle, as the handover's line is
 /// drawn: hairlines in the line colour, the words muted.
-pub(super) fn paint(p: &mut Painter, pal: &Palette, body: Rect, y: f32, label: &str) {
+fn paint(p: &mut Painter, pal: &Palette, body: Rect, y: f32, label: &str) {
     let cy = y + UNREAD_H / 2.0;
     let room = (body.w - 12.0).max(0.0);
     let text = (p.measure(Face::Ui, 12.0, label) + 2.0).min(room);
@@ -216,33 +348,67 @@ pub(super) fn paint(p: &mut Painter, pal: &Palette, body: Rect, y: f32, label: &
 
 impl super::Ui {
     /// The tab stops showing (`AppState::note_shown_tab`).
-    pub(in crate::view) fn tab_left(&mut self, m: &Model, now: i64) {
+    pub(in crate::view) fn tab_left(&mut self, now: i64) {
         let following = self.follow.active() && self.page == super::Page::Conversation;
-        if self.unread.leave(m, following, now) {
-            self.cache = None;
+        if self.unread.leave(self.chat, following, now) {
+            self.relayout = true;
         }
     }
 
-    /// The tab shows again; `before` is where its conversation ends now (left out).
+    /// The tab shows again; `before` is where its conversation ends now (left out). The rows are
+    /// laid out again only when some of what arrived is already there.
     pub(in crate::view) fn tab_shown(&mut self, m: &Model, before: Option<ItemId>) {
-        self.unread.arrive(m, before);
-        self.cache = None;
+        if self.unread.arrive(m, before) {
+            self.relayout = true;
+        }
     }
 
     /// The conversation's entries were numbered again (an OpenCode chat read afresh).
     pub(in crate::view) fn forget_unread(&mut self) {
         if self.unread.forget() {
-            self.cache = None;
+            self.relayout = true;
         }
     }
 
-    pub(super) fn paint_unread(&self, p: &mut Painter, pal: &Palette) {
-        let (Some(top), State::Placed { label, .. }) = (self.unread.top(), &self.unread.state) else { return };
+    /// Whether the conversation is read in, in the host's words (an OpenCode chat's history).
+    pub(in crate::view) fn set_unread_ready(&mut self, ready: bool) {
+        self.unread.ready = Some(ready);
+        if !ready {
+            self.unread.seen = None;
+        }
+    }
+
+    pub(super) fn cancel_unread_scroll(&mut self) {
+        self.unread.cancel_scroll();
+    }
+
+    /// Before a layout of the rows: where the line goes.
+    pub(super) fn unread_marker(&mut self, m: &Model) -> Marker {
+        let shown = self.chat && self.page == super::Page::Conversation;
+        Marker::new(self.unread.place(m, shown))
+    }
+
+    /// After a layout of the rows: where the line went, and what the conversation showed.
+    pub(super) fn unread_laid_out(&mut self, marker: &Marker, m: &Model) {
+        self.unread.placed(marker.place, marker.at, m, || (crate::list::now_ms() / 1000) as i64);
+        if self.page == super::Page::Conversation {
+            self.unread.drawn(m);
+        }
+    }
+
+    /// Where to scroll to open at the line (`Unread::take_scroll`).
+    pub(super) fn unread_scroll(&mut self, m: &Model) -> Option<f32> {
+        self.unread.take_scroll(self.max, m)
+    }
+
+    pub(super) fn paint_unread(&mut self, p: &mut Painter, pal: &Palette) {
+        let Some(top) = self.unread.top() else { return };
         let body = self.shown_body();
         let y = body.y + top - self.offset;
         if y + UNREAD_H <= body.y || y >= body.bottom() {
             return;
         }
+        let Some(label) = self.unread.label((crate::list::now_ms() / 1000) as i64) else { return };
         let clip = p.clip(body);
         paint(p, pal, body, y, label);
         p.restore(clip);
@@ -250,7 +416,10 @@ impl super::Ui {
 
     #[cfg(test)]
     pub(in crate::view) fn unread_label(&self) -> Option<&str> {
-        self.unread.label()
+        match &self.unread.state {
+            State::Placed { label, top: Some(_), .. } => Some(label),
+            _ => None,
+        }
     }
 
     #[cfg(test)]

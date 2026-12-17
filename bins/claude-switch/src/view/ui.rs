@@ -236,6 +236,8 @@ pub struct Ui {
     jump: jump_lines::JumpLines,
     /// The "Unread since" line of a tab shown again (`unread`).
     unread: unread::Unread,
+    /// Lay the rows out again though nothing in `cache` changed, keeping their shaped text.
+    relayout: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -344,6 +346,7 @@ impl Ui {
     }
 
     fn navigate(&mut self) {
+        self.cancel_unread_scroll();
         self.navigated = true;
         self.restore_row = None;
     }
@@ -938,7 +941,7 @@ impl Ui {
         // Prepending history shifts the coordinate system, not the end of the conversation.
         let prepended = std::mem::replace(&mut self.earlier_version, m.earlier_version) != m.earlier_version;
         let resized = prepended || self.cache.is_some_and(|(_, _, w, s, _)| w != self.body.w || s != scale);
-        if self.cache.as_ref() != Some(&key) {
+        if std::mem::take(&mut self.relayout) || self.cache.as_ref() != Some(&key) {
             let anchor = self
                 .rows
                 .get(self.rows.partition_point(|r| r.bottom() <= self.offset))
@@ -960,8 +963,7 @@ impl Ui {
                 chat: self.chat,
                 offer: self.offer.map(|(id, _)| id),
                 awaiting: self.awaiting,
-                unread: self.unread.place(m, self.chat && self.page == Page::Conversation),
-                unread_at: None,
+                unread: self.unread_marker(m),
                 actions: rows::MessageActions::of(m, self.chat)
                     .with_memory_rewind(m, self.memory_rewind)
                     // A subagent's transcript holds another file's offsets.
@@ -986,8 +988,7 @@ impl Ui {
                 Page::Tasks => r.tasks(m),
                 Page::Details(_) => unreachable!("shared Details draws outside transcript rows"),
             }
-            self.unread
-                .placed(r.unread, r.unread_at, m, || crate::local_clock::at((crate::list::now_ms() / 1000) as i64));
+            self.unread_laid_out(&r.unread, m);
             self.rows = r.list;
             if self.chat {
                 self.motion.layout(m, &self.rows);
@@ -1014,7 +1015,7 @@ impl Ui {
         // A tab that followed the end opens at its "Unread since" line, unless the end shows it
         // or the owner scrolled meanwhile.
         if self.body.h > 0.0
-            && let Some(target) = self.unread.take_scroll(self.max)
+            && let Some(target) = self.unread_scroll(m)
             && self.follow.active()
         {
             self.motion.cancel_follow();
