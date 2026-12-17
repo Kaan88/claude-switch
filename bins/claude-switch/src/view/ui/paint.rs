@@ -607,6 +607,10 @@ fn draw_edit(
     // A long line wraps: its tint covers all its rows, the number and sign stay on the first.
     let spans = text.line_spans();
     let even = text.height() / row.diff.lines.len() as f32;
+    // Parley rounds a line's height separately from the next line's top.
+    // Tile the tints at snapped line starts, keeping the text geometry intact.
+    let scale = p.scale;
+    let edge = |y: f32| ((top + y) * scale).round() / scale;
     for (i, diff) in row.diff.lines.iter().enumerate() {
         let (from, to) = spans.get(i).copied().unwrap_or((i as f32 * even, (i + 1) as f32 * even));
         let r = Rect::new(frame.x + 1.0, top + from, frame.w - 2.0, to - from);
@@ -617,7 +621,10 @@ fn draw_edit(
             _ => None,
         };
         if let Some(tone) = tone {
-            p.fill(r, mix(ground, tone, if pal.dark { 0.17 } else { 0.13 }));
+            let y = edge(from);
+            let bottom = edge(spans.get(i + 1).map_or(to, |s| s.0));
+            let tint = Rect::new(r.x, y, r.w, bottom - y);
+            p.fill(tint, mix(ground, tone, if pal.dark { 0.17 } else { 0.13 }));
         }
         if row.diff.breaks.contains(&i) {
             p.fill(Rect::new(r.x, r.y, r.w, p.px()), pal.line);
