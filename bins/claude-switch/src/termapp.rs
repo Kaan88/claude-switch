@@ -498,7 +498,8 @@ impl AppState {
         let mut work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter());
         let saved = self.win_file.restore_tabs != crate::winfile::RestoreTabs::Never;
         if saved {
-            work.drafts = 0;
+            // Still-loading pictures are absent from the saved tab row.
+            work.drafts = work.unsaved_drafts;
         }
         let handovers = self.handover_close_note();
         if n == 0 && !work.any() && handovers.is_none() {

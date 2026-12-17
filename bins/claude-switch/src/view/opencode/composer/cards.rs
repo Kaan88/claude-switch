@@ -204,6 +204,7 @@ impl Composer {
     fn expand_draft(&self) -> DraftText {
         let text = self.editor.text();
         let mut draft = self.cards.current.expand(text, 0..text.len());
+        draft.prompt.unavailable = self.pictures.iter().any(super::pictures::Chip::is_unavailable);
         draft.prompt.pictures = self
             .pictures
             .iter()
@@ -213,6 +214,7 @@ impl Composer {
             .collect::<Vec<_>>()
             .into();
         for returned in &self.deferred_returns {
+            draft.prompt.unavailable |= returned.unavailable;
             if !draft.prompt.full.is_empty() {
                 draft.prompt.full.push_str("\n\n");
             }
@@ -373,6 +375,11 @@ impl Composer {
                 group = Some(Arc::new(()));
                 step.returned = group.clone();
             }
+        }
+        if text.unavailable {
+            self.pictures.push(super::pictures::Chip::unavailable());
+            self.cards.invalidate();
+            self.last_page();
         }
         if !text.pictures.is_empty() {
             for pic in &*text.pictures {

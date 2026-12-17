@@ -985,8 +985,7 @@ fn picker_focuses_first_send_owner_before_session_acknowledgement() {
     assert!(app.tabs.get(id).unwrap().flipping == Some(Transition::Picking));
 }
 
-#[test]
-fn asynchronous_picture_only_draft_leaves_picker_and_survives_terminal_flip() {
+fn offline_chat_app() -> AppState {
     use crate::opencode_chat::types::{Command, Port, Update};
     struct Empty;
     impl Port for Empty {
@@ -997,24 +996,124 @@ fn asynchronous_picture_only_draft_leaves_picker_and_survives_terminal_flip() {
             Vec::new()
         }
     }
+    let mut app = demo();
+    app.opencode_pane_factory = Some(Box::new(|attach, draft, _| {
+        Box::new(crate::view::opencode::OpenCodePane::with_attach(Box::new(Empty), attach, draft.unwrap_or_default()))
+    }));
+    app
+}
+
+fn picture_draft(text: &str) -> DraftText {
+    let mut draft = DraftText::from(text);
+    let png =
+        mdshared_text::image::encode_png(&mdshared_text::image::Image::new(1, 1, vec![255, 0, 255, 255]).unwrap());
+    draft.prompt.pictures = vec![claude_switch_core::transcript::Picture::inline("image/png", png)].into();
+    draft
+}
+
+#[test]
+fn pictures_and_whitespace_paste_cards_are_unfinished_work_on_every_exit() {
+    let mut card = DraftText::from(" ".repeat(900));
+    card.prompt.pastes.push(0..900);
+    let mut missing = DraftText::default();
+    missing.prompt.unavailable = true;
+    for draft in [picture_draft(""), picture_draft("   "), card, missing] {
+        assert_eq!(crate::resume_tabs::round_trip_opencode_draft(draft.clone()), draft);
+        let mut app = offline_chat_app();
+        let folder = app.sessions[0].cwd.clone();
+        let keep = app.open_opencode_chat_tab(Attach { folder: folder.clone(), ..Default::default() }, None).unwrap();
+        let id = app.open_opencode_chat_tab(Attach { folder, ..Default::default() }, Some(draft.clone())).unwrap();
+        let now = Instant::now();
+        app.ask_close_tab(id);
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::CloseTab(_), .. })));
+        dialogs::click(&mut app, now, dialogs::CANCEL, 0.);
+        app.tab_menu_chosen(now, keep, 2); // CLOSE_OTHERS
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::CloseOtherTabs(_), .. })));
+        dialogs::click(&mut app, now, dialogs::CANCEL, 0.);
+        app.win_file.restore_tabs = crate::winfile::RestoreTabs::Never;
+        assert!(!app.ask_quit());
+        dialogs::click(&mut app, now, dialogs::CANCEL, 0.);
+        assert!(app.tabs.get(id).unwrap().can_review_work());
+        app.review_opencode_work(id);
+        let Some(Dialog::Confirm { text, .. }) = &app.dialog else { panic!() };
+        assert!(!text.trim().is_empty());
+        if !draft.prompt.pictures.is_empty() {
+            assert!(text.contains("1 picture"));
+        }
+        dialogs::click(&mut app, now, dialogs::NEW_CHAT_DRAFT, 0.);
+        let pane = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
+        assert_eq!(pane.draft(), Some(draft));
+        assert!(pane.attach().unsent.is_empty());
+    }
+}
+
+#[test]
+fn picture_only_review_draws_the_attachment_offscreen() {
+    let mut app = offline_chat_app();
+    let folder = app.sessions[0].cwd.clone();
+    let id = app.open_opencode_chat_tab(Attach { folder, ..Default::default() }, Some(picture_draft(""))).unwrap();
+    app.review_opencode_work(id);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(800, 600);
+    let mut anim = mdshared_ui::anim::Animator::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+        dialogs::draw_with(&mut app, &mut anim, Instant::now(), &mut p, Rect::new(0., 0., 800., 600.), 1.);
+        if bmp.pixels.as_chunks::<4>().0.iter().filter(|px| px[..3] == [255, 0, 255]).count() > 100 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing magenta thumbnail");
+    }
+}
+
+#[test]
+fn review_preserves_pictures_and_paste_ranges_from_parked_work() {
+    let mut app = offline_chat_app();
+    let folder = app.sessions[0].cwd.clone();
+    let id = app.open_opencode_tab(&folder, crate::opencode_tab::Start::Fresh).unwrap();
+    let mut draft = picture_draft(&"ğ".repeat(901));
+    draft.prompt.pastes.push(0..draft.prompt.full.len());
+    let mut unsent = picture_draft(&"β".repeat(902)).prompt;
+    unsent.pastes.push(0..unsent.full.len());
+    let attach = Attach { folder, unsent: vec![Unsent::new("msg_1", unsent.clone())], ..Default::default() };
+    app.tabs.get_mut(id).unwrap().parked_chat = Some((attach, Some(draft.clone())));
+    app.review_opencode_work(id);
+    let Some(Dialog::Confirm { text, .. }) = &app.dialog else { panic!() };
+    assert!(text.contains("2 pictures"));
+    dialogs::click(&mut app, Instant::now(), dialogs::NEW_CHAT_DRAFT, 0.);
+    let pane = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
+    let copied = pane.draft().unwrap().prompt;
+    assert_eq!(copied.pictures.len(), 2);
+    assert_eq!(copied.pastes.len(), 2);
+    assert_eq!(&copied.full[copied.pastes[0].clone()], draft.prompt.full);
+    assert_eq!(&copied.full[copied.pastes[1].clone()], unsent.full);
+    assert!(pane.attach().unsent.is_empty());
+    assert!(app.tabs.get(id).unwrap().opencode_work().parked);
+}
+
+#[test]
+fn asynchronous_picture_only_draft_leaves_picker_and_survives_terminal_flip() {
     let scratch = crate::testing::Scratch::created("flip-picture");
     let file = scratch.join("sample.png");
     let png = mdshared_text::image::encode_png(&mdshared_text::image::Image::new(1, 1, vec![255; 4]).unwrap());
     std::fs::write(&file, &png).unwrap();
-    let mut app = demo();
+    let mut app = offline_chat_app();
     let folder = app.sessions[0].cwd.clone();
     let id = app.open_opencode_tab(&folder, crate::opencode_tab::Start::Fresh).unwrap();
-    app.opencode_pane_factory = Some(Box::new(|attach, draft, _| {
-        Box::new(crate::view::opencode::OpenCodePane::with_attach(Box::new(Empty), attach, draft.unwrap_or_default()))
-    }));
     app.flip_opencode(id);
     app.chat_attach(id, &[file]);
+    assert_eq!(app.tabs.get(id).unwrap().opencode_work().drafts, 1);
+    app.win_file.restore_tabs = crate::winfile::RestoreTabs::Ask;
+    assert!(!app.ask_quit(), "a loading picture cannot be saved yet");
+    dialogs::click(&mut app, Instant::now(), dialogs::CANCEL, 0.);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while app.tabs.get(id).unwrap().flipping == Some(Transition::Picking) {
         app.drain_opencode_chats(Instant::now());
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
+    assert_eq!(app.tabs.get(id).unwrap().opencode_work().drafts, 1);
     app.flip_opencode(id);
     let tab = app.tabs.get(id).unwrap();
     assert!(tab.opencode_chat.is_none());

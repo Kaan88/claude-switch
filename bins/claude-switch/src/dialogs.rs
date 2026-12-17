@@ -75,6 +75,7 @@ pub enum Pending {
     ReviewOpenCode {
         tab: u64,
         answers: bool,
+        review: Box<crate::view::opencode::ReviewDraft>,
     },
     DiscardOpenCodeAnswers(u64),
     Open {
@@ -513,6 +514,8 @@ pub fn draw_with(
         return moving;
     }
     let pal = *st.pal();
+    let review_wake =
+        matches!(dialog, Dialog::Confirm { then: Pending::ReviewOpenCode { .. }, .. }).then(|| st.opencode_chat_wake());
     cards.dim(p, &pal, window, t);
     let usage = if matches!(dialog, Dialog::Accounts { .. }) && st.config.show_usage {
         let counts = st.config.accounts.iter().map(|a| st.running_for_usage(&a.slug)).collect::<Vec<_>>();
@@ -558,7 +561,11 @@ pub fn draw_with(
                 460.0
             };
             let tw = width.min(w) - 2.0 * DIALOG_PAD;
-            let th = p.paragraph_height_wrapped(Face::Ui, 13.0, tw, text, Wrap::Words);
+            let pictures = match then {
+                Pending::ReviewOpenCode { review, .. } => review.height(tw),
+                _ => 0.,
+            };
+            let th = pictures + p.paragraph_height_wrapped(Face::Ui, 13.0, tw, text, Wrap::Words);
             let body = th.min((h - 110.0 - DIALOG_FOOTER).max(32.0));
             let card = dialog_card(width, 90.0 + body + DIALOG_FOOTER, w, h);
             let footer = d.card(p, card);
@@ -566,7 +573,19 @@ pub fn draw_with(
             let r = Rect::new(card.x + DIALOG_PAD, card.y + 56.0, tw, body + 4.0);
             st.confirm_scroll = st.confirm_scroll.clamp(0.0, (th - body).max(0.0));
             let clip = p.clip(r);
-            p.paragraph_wrapped(Face::Ui, 13.0, r.x, r.y + 2.0 - st.confirm_scroll, tw, text, pal.text, Wrap::Words);
+            if let (Pending::ReviewOpenCode { review, .. }, Some(wake)) = (&mut *then, review_wake) {
+                review.draw(p, &pal, r, st.confirm_scroll, wake);
+            }
+            p.paragraph_wrapped(
+                Face::Ui,
+                13.0,
+                r.x,
+                r.y + pictures + 2.0 - st.confirm_scroll,
+                tw,
+                text,
+                pal.text,
+                Wrap::Words,
+            );
             p.restore(clip);
             if th > body {
                 p.text(Face::Ui, 11.0, r.x, r.bottom() + 14.0, "Scroll to review the full list.", pal.muted, tw);
@@ -915,9 +934,13 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                     st.toast("Could not copy. Your unfinished work is still available.".into(), now);
                 }
             }
-            (NEW_CHAT_DRAFT, Pending::ReviewOpenCode { tab, .. }) => st.copy_work_to_new_chat(tab, text),
-            (CLOSE_REVIEW_TAB, Pending::ReviewOpenCode { tab, answers: false }) => st.ask_close_tab(tab),
-            (DISCARD_ANSWERS, Pending::ReviewOpenCode { tab, answers: true }) => st.ask_discard_opencode_answers(tab),
+            (NEW_CHAT_DRAFT, Pending::ReviewOpenCode { tab, review, .. }) => {
+                st.copy_work_to_new_chat(tab, review.draft)
+            }
+            (CLOSE_REVIEW_TAB, Pending::ReviewOpenCode { tab, answers: false, .. }) => st.ask_close_tab(tab),
+            (DISCARD_ANSWERS, Pending::ReviewOpenCode { tab, answers: true, .. }) => {
+                st.ask_discard_opencode_answers(tab)
+            }
             (OK, Pending::DiscardOpenCodeAnswers(tab)) => st.discard_opencode_answers(tab, &text),
             (OPEN_OWNER, Pending::AccountCopy(copy)) if copy.restoring => {
                 if let Some((slug, _)) = copy.owner {

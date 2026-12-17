@@ -317,6 +317,25 @@ fn undo_return_removes_only_its_pictures_and_redo_restores_them() {
 }
 
 #[test]
+fn visible_thumbnail_retries_a_full_preview_queue() {
+    let mut model = crate::view::model::Model::in_memory();
+    let id = ItemId { offset: 10, block: 0 };
+    let mut item = prompt_item("");
+    let ItemKind::Prompt { pictures, .. } = &mut item.kind else { unreachable!() };
+    pictures.push(sample_picture());
+    model.set_items([(id, item)]);
+    crate::view::chat::clipboard::worker::REJECT_NEXT_PREVIEW.set(true);
+    assert!(model.picture(id, 0, false).is_none());
+    assert_eq!(model.picture_failed(id, 0, false), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while model.picture(id, 0, false).is_none() {
+        model.collect();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
 fn sent_picture_opens_and_closes_the_shared_viewer() {
     let port = FakePort::new();
     port.push_status(ready_status());
@@ -2644,6 +2663,43 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
     pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
     assert!(!pane.panel_overlay_open());
+}
+
+#[test]
+fn handover_requires_send_after_an_attachment_or_paste_mark_changes() {
+    use crate::opencode_chat::types::PromptText;
+    use crate::opencode_chat_tab::ChatPane;
+    let now = Instant::now();
+    for picture in [true, false] {
+        let port = FakePort::new();
+        let approved = "continue".repeat(120);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), approved.clone());
+        pane.arm_handover();
+        let mut status = ready_status();
+        status.session = None;
+        status.session_sync_pending = true;
+        port.push_status(status.clone());
+        pane.drain();
+        assert!(!pane.stage_handover(now));
+        if picture {
+            pane.composer.put_back(&PromptText { pictures: vec![sample_picture()].into(), ..Default::default() });
+        } else {
+            pane.composer.clear_draft();
+            pane.composer.paste_text(approved.clone(), None, false);
+            assert_eq!(pane.composer.prompt().pastes.len(), 1);
+        }
+        assert_eq!(pane.draft(), approved);
+        let edited = pane.composer.prompt();
+        status.session_sync_pending = false;
+        port.push_status(status);
+        pane.drain();
+        assert!(!pane.stage_handover(now));
+        assert!(pane.attach().unsent.is_empty());
+        assert!(port.take_commands().is_empty());
+        assert_eq!(pane.composer.prompt(), edited);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert_eq!(pane.attach().unsent[0].text, edited);
+    }
 }
 
 #[test]

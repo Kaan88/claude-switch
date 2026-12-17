@@ -44,6 +44,7 @@ use crate::view::working::Footer;
 
 use self::asks::AskEvent;
 pub(crate) use self::asks::Asks;
+pub(crate) use self::composer::ReviewDraft;
 use self::composer::{Composer, ComposerAction};
 use self::panel::{PanelEvent, SidePanel};
 use self::revert::{RevertAction, RevertCard};
@@ -186,7 +187,7 @@ pub struct OpenCodePane {
     /// True while inside `ChatPane::{key, pointer_release}` so Send/TakeBack stage for host checkpointing.
     defer_checkpoint: bool,
     composer: Composer,
-    handover: Option<String>,
+    handover: Option<PromptText>,
     browse_on_ready: bool,
     terminal_picker: bool,
     started_with: Option<String>,
@@ -437,6 +438,7 @@ impl OpenCodePane {
         changed
     }
 
+    #[cfg(test)]
     pub fn draft(&self) -> &str {
         self.composer.text()
     }
@@ -3000,12 +3002,12 @@ impl ChatPane for OpenCodePane {
     }
 
     fn arm_handover(&mut self) {
-        self.handover = Some(self.draft().to_owned());
+        self.handover = Some(self.composer.prompt());
     }
 
     fn stage_handover(&mut self, _now: Instant) -> bool {
         let Some(text) = self.handover.as_ref() else { return false };
-        if text != self.draft() || self.status.session.is_some() || self.switching_blocked() {
+        if text != &self.composer.saved_draft().prompt || self.status.session.is_some() || self.switching_blocked() {
             self.handover = None;
             return false;
         }
@@ -3200,6 +3202,10 @@ impl ChatPane for OpenCodePane {
     fn draft(&self) -> Option<DraftText> {
         let text = self.composer.saved_draft();
         (!text.is_empty()).then(|| text.as_ref().clone())
+    }
+
+    fn unsaved_pictures(&self) -> bool {
+        self.composer.unsaved_pictures()
     }
 
     fn attach(&self) -> Attach {

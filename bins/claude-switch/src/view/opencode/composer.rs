@@ -4,6 +4,7 @@
 
 mod cards;
 mod pictures;
+pub(crate) use pictures::ReviewDraft;
 
 use std::time::{Duration, Instant};
 
@@ -219,13 +220,17 @@ impl Composer {
         .report_edit(MenuAction::Paste, MENU_PASTE, None);
         editor.set_context_menu(Some(menu));
         let cards = Cards::restore(&mut editor, &draft);
+        let mut pictures: Vec<_> = draft.prompt.pictures.iter().map(pictures::Chip::restored).collect();
+        if draft.prompt.unavailable {
+            pictures.push(pictures::Chip::unavailable());
+        }
         Self {
             editor,
             area: None,
             hidden: false,
             deferred_returns: Vec::new(),
             cards,
-            pictures: draft.prompt.pictures.iter().map(pictures::Chip::restored).collect(),
+            pictures,
             wake: None,
             layout: BoxLayout::default(),
             hits: Vec::new(),
@@ -635,7 +640,7 @@ impl Composer {
 
         let running = matches!(status.run, RunState::Running | RunState::Stopping);
         let stopping = status.run == RunState::Stopping;
-        let has_text = !self.editor.text().trim().is_empty() || !self.pictures.is_empty();
+        let has_text = !self.pictures.is_empty() || self.saved_draft().has_content();
         let link_ready = matches!(status.link, LinkState::Ready { .. });
 
         // Send becomes Stop while a turn runs and the box is empty;
@@ -1551,7 +1556,7 @@ impl Composer {
 
     fn apply_slash_dispatch(&mut self, dispatch: SlashDispatch, status: &Status) -> ComposerAction {
         if !self.pictures.is_empty()
-            && (matches!(dispatch, SlashDispatch::ServerCommand { .. }) || self.editor.text().starts_with('/'))
+            && (matches!(dispatch, SlashDispatch::ServerCommand { .. }) || self.text().trim().starts_with('/'))
         {
             self.slash.close();
             self.set_notice("Remove attachments before running a slash command.");
@@ -1607,7 +1612,7 @@ impl Composer {
             self.set_notice(error);
             return ComposerAction::Redraw;
         }
-        if text.trim().is_empty() && text.pictures.is_empty() {
+        if !self.saved_draft().has_content() {
             return ComposerAction::Taken;
         }
         if let Some(dispatch) = super::slash::resolve_line(&text, status) {

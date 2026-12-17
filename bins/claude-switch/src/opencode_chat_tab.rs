@@ -202,8 +202,13 @@ pub trait ChatPane {
     /// Session title from OpenCode, if known; the tab strip falls back to the launch label when None.
     fn title(&self) -> Option<&str>;
 
-    /// Non-empty draft text in the message box, kept across restarts.
+    /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
+
+    /// Picture chips whose bytes aren't available for autosave yet.
+    fn unsaved_pictures(&self) -> bool {
+        false
+    }
 
     /// Session identity and unsent/uncertain messages kept in the saved tab row.
     fn attach(&self) -> Attach;
@@ -245,7 +250,7 @@ pub fn valid_id(id: &str) -> bool {
 /// Plain stand-in [`ChatPane`] used in demo mode and until the real pane joins.
 pub struct StubPane {
     pub attach: Attach,
-    pub draft: String,
+    pub draft: DraftText,
     pub title: Option<String>,
     pub running: bool,
     pub demo: bool,
@@ -257,7 +262,7 @@ impl StubPane {
     pub fn new(attach: Attach, draft: Option<DraftText>, demo: bool) -> Self {
         Self {
             attach,
-            draft: draft.unwrap_or_default().prompt.full,
+            draft: draft.unwrap_or_default(),
             title: None,
             running: false,
             demo,
@@ -285,7 +290,7 @@ impl ChatPane for StubPane {
             p.text(Face::Ui, 12.0, area.x + pad, area.y + pad + 56.0, &line, pal.muted, width);
         }
         if !self.draft.is_empty() {
-            let line = format!("Draft: {}", self.draft);
+            let line = format!("Draft: {}", self.draft.prompt.full);
             p.text(Face::Ui, 13.0, area.x + pad, area.y + pad + 82.0, &line, pal.text, width);
         }
         false
@@ -295,19 +300,22 @@ impl ChatPane for StubPane {
         let mut out = InputOutcome::handled(false);
         match key.name {
             Some(KeyName::Backspace) if !key.mods.ctrl && !key.mods.alt => {
-                if self.draft.pop().is_some() {
+                if self.draft.prompt.full.pop().is_some() {
+                    let end = self.draft.prompt.full.len();
+                    self.draft.prompt.pastes.retain(|r| r.end <= end);
+                    self.draft.shown.retain(|r| r.end <= end);
                     out.redraw = true;
                     out.save = true;
                 }
             }
             Some(KeyName::Enter) if key.mods.shift => {
-                self.draft.push('\n');
+                self.draft.prompt.full.push('\n');
                 out.redraw = true;
                 out.save = true;
             }
             _ if !key.mods.ctrl && !key.mods.alt => {
                 if let Some(text) = key.text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
-                    self.draft.push_str(text);
+                    self.draft.prompt.full.push_str(text);
                     out.redraw = true;
                     out.save = true;
                 }
@@ -321,7 +329,7 @@ impl ChatPane for StubPane {
         if text.is_empty() {
             return InputOutcome::handled(false);
         }
-        self.draft.push_str(text);
+        self.draft.prompt.full.push_str(text);
         InputOutcome { handled: true, redraw: true, save: true, checkpoint_send: false, actions: Vec::new() }
     }
 
@@ -383,7 +391,7 @@ impl ChatPane for StubPane {
     }
 
     fn draft(&self) -> Option<DraftText> {
-        (!self.draft.is_empty()).then(|| self.draft.clone().into())
+        (!self.draft.is_empty()).then(|| self.draft.clone())
     }
 
     fn attach(&self) -> Attach {
@@ -438,23 +446,34 @@ impl crate::tabs::Tab {
         work.parked || work.answers || (work.any() && self.opencode_chat.as_ref().is_some_and(|pane| !pane.attached()))
     }
 
-    fn review_text(&self) -> String {
-        let mut parts = Vec::new();
-        let work = self.parked_work().or_else(|| {
-            let pane = self.opencode_chat.as_ref()?;
-            Some((pane.attach(), pane.draft()))
-        });
-        if let Some((attach, draft)) = work {
-            if let Some(draft) = draft {
-                parts.push(draft.prompt.full);
+    fn review_draft(&self) -> DraftText {
+        let (attach, draft) = self
+            .parked_work()
+            .or_else(|| {
+                let pane = self.opencode_chat.as_ref()?;
+                Some((pane.attach(), pane.draft()))
+            })
+            .unwrap_or_default();
+        let mut draft = draft.unwrap_or_default();
+        let prompt = &mut draft.prompt;
+        for message in attach.unsent {
+            if !prompt.full.is_empty() {
+                prompt.full.push_str("\n\n");
             }
-            for message in attach.unsent {
-                let status = if message.cancelling { "Take Back pending" } else { "Delivery unconfirmed" };
-                parts.push(format!("{status}\n{}", message.text.full));
-            }
+            prompt.full.push_str(if message.cancelling { "Take Back pending\n" } else { "Delivery unconfirmed\n" });
+            let offset = prompt.full.len();
+            prompt.full.push_str(&message.text.full);
+            prompt.pastes.extend(message.text.pastes.into_iter().map(|r| offset + r.start..offset + r.end));
+            Arc::make_mut(&mut prompt.pictures).extend(message.text.pictures.iter().cloned());
+            prompt.unavailable |= message.text.unavailable;
         }
-        parts.extend(self.review_answers());
-        parts.join("\n\n")
+        for answer in self.review_answers() {
+            if !prompt.full.is_empty() {
+                prompt.full.push_str("\n\n");
+            }
+            prompt.full.push_str(&answer);
+        }
+        draft
     }
 
     fn review_answers(&self) -> Vec<String> {
@@ -478,12 +497,33 @@ impl crate::tabs::Tab {
 impl AppState {
     pub(crate) fn review_opencode_work(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id).filter(|tab| tab.can_review_work()) else { return };
+        if tab.opencode_chat.as_ref().is_some_and(|pane| pane.unsaved_pictures()) {
+            self.toast("Wait for pictures to load or remove failed pictures before reviewing.".into(), Instant::now());
+            return;
+        }
+        let draft = tab.review_draft();
+        let mut text = draft.prompt.full.clone();
+        if text.trim().is_empty() && !draft.prompt.pastes.is_empty() {
+            text.insert_str(0, "[Pasted text]\n");
+        }
+        match draft.prompt.pictures.len() {
+            0 => {}
+            1 => text.insert_str(0, "[1 picture]\n"),
+            n => text.insert_str(0, &format!("[{n} pictures]\n")),
+        }
+        if draft.prompt.unavailable {
+            text.insert_str(0, "[Pictures unavailable]\n");
+        }
         self.confirm_scroll = 0.0;
         self.dialog = Some(Dialog::Confirm {
             title: "Unfinished OpenCode work".into(),
-            text: tab.review_text(),
+            text,
             ok: "Copy".into(),
-            then: Pending::ReviewOpenCode { tab: id, answers: tab.opencode_work().answers },
+            then: Pending::ReviewOpenCode {
+                tab: id,
+                answers: tab.opencode_work().answers,
+                review: Box::new(crate::view::opencode::ReviewDraft::new(draft)),
+            },
         });
     }
 
@@ -514,10 +554,10 @@ impl AppState {
         }
     }
 
-    pub(crate) fn copy_work_to_new_chat(&mut self, id: u64, text: String) {
+    pub(crate) fn copy_work_to_new_chat(&mut self, id: u64, draft: DraftText) {
         let Some(folder) = self.tabs.get(id).and_then(|tab| tab.opencode.clone()) else { return };
         // A new draft only. Never transfer message IDs, replies or send intent.
-        if let Err(e) = self.open_opencode_chat_tab(Attach { folder, ..Default::default() }, Some(text.into())) {
+        if let Err(e) = self.open_opencode_chat_tab(Attach { folder, ..Default::default() }, Some(draft)) {
             self.error("Could not open a new chat. Your original work is still available", e);
         }
     }
@@ -770,6 +810,9 @@ impl AppState {
                 // relocate a tab. Saved rows alone cannot establish a new location.
                 if !verified_choice {
                     return Err("This session is already open in another project.".into());
+                }
+                if pane.unsaved_pictures() {
+                    return Err("Wait for pictures to load or remove failed pictures before moving this tab.".into());
                 }
                 if pane.awaiting_checkpoint() {
                     return Err(
@@ -1130,7 +1173,7 @@ impl AppState {
         if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {
             self.attention_tick(cx);
         }
-        if shown_changed {
+        if shown_changed || matches!(self.dialog, Some(Dialog::Confirm { then: Pending::ReviewOpenCode { .. }, .. })) {
             cx.request_redraw_all();
         } else if strip_changed {
             cx.request_redraw(crate::tabs::strip_rect(TITLE_H, cx.size().0));
