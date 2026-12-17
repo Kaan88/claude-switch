@@ -1011,3 +1011,66 @@ fn measure_conversation(turns: u64) -> FrameTimes {
     );
     times
 }
+
+#[test]
+fn added_lines_have_continuous_backgrounds_in_both_chats() {
+    let scratch = crate::testing::Scratch::created("cs-diff");
+    let mut failures = Vec::new();
+    for (chat, mut model) in [("claude", claude_model(&scratch)), ("opencode", opencode_model())] {
+        let (&id, item) = model
+            .items
+            .iter()
+            .find(|(_, item)| matches!(item.kind, ItemKind::Tool { card: Some(ToolCard::Edit { .. }), .. }))
+            .unwrap();
+        let mut item = item.clone();
+        let ItemKind::Tool { card: Some(ToolCard::Edit { added, removed, patch, lines, .. }), .. } = &mut item.kind
+        else {
+            unreachable!()
+        };
+        *added = 54;
+        *removed = 0;
+        *lines = (1..=54).map(|n| format!("+let value_{n} = {n};")).collect();
+        *patch =
+            Some(Box::new(Patch { hunks: vec![Hunk { old_start: 0, new_start: 1, lines: lines.clone(), more: 0 }] }));
+        for percent in [100, 125, 150, 175] {
+            let scale = percent as f32 / 100.0;
+            let mut ui = new_chat_ui(&DARK);
+            let now = Instant::now();
+            model.set_items([]);
+            ui.motion.begin(now, true, &model, 0, None);
+            model.upsert_item(id, item.clone());
+            expand_all_cards(&mut ui, &model);
+            ui.motion.begin(now, true, &model, 0, None);
+            draw_ui(&mut ui, &mut model, &DARK, 600.0, 1200.0, scale);
+            assert!(ui.motion.entering(&Id::Tool(id)));
+            ui.motion.begin(now + Duration::from_secs(1), true, &model, 0, None);
+            let bmp = draw_ui(&mut ui, &mut model, &DARK, 600.0, 1200.0, scale);
+            assert!(!ui.motion.entering(&Id::Tool(id)));
+            if let Some(dir) = std::env::var_os("CS_DIFF_SHOTS") {
+                std::fs::create_dir_all(&dir).unwrap();
+                bmp.write_png(&Path::new(&dir).join(format!("{chat}-{percent}.png"))).unwrap();
+            }
+            let row = ui.rows.iter().find(|r| r.id == Id::Tool(id)).unwrap();
+            assert_eq!(row.diff.lines.len(), 54);
+            let body = ui.shown_body();
+            let top = body.y + row.top - ui.offset + row.geo.ty;
+            let spans = row.body.as_ref().unwrap().line_spans();
+            // Scan two clear pixels between the plus signs and the code, from
+            // the middle of the first line to the middle of the last.
+            let x = ((body.x + row.geo.tx - 3.0) * scale).round() as u32;
+            let strip = |y: u32| {
+                let i = ((y * bmp.width + x) * 4) as usize;
+                &bmp.pixels[i..i + 8]
+            };
+            let start = ((top + 9.0) * scale).round() as u32;
+            let end = ((top + spans.last().unwrap().1 - 9.0) * scale).round() as u32;
+            let expected = strip(start);
+            assert!(expected[1] > expected[2], "{expected:?}");
+            let bad: Vec<_> = (start..end).filter(|&y| strip(y) != expected).collect();
+            if !bad.is_empty() {
+                failures.push((chat, percent, bad));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

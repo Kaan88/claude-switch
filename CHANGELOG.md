@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed thin horizontal gaps between added or removed lines in expanded file edits in Claude and OpenCode chats.
+
 ## 0.1.25 (2026-12-17)
 
 - **Switch's own chat for OpenCode tabs, on by default.** New OpenCode tabs open in a chat view that talks to OpenCode's local server, with the look of Chat for Claude tabs: live text, reasoning and tool cards, queued messages with Take back, Stop, the choice of model, agent and variant, permission and question cards, slash commands, `/compact`, undo and redo, and a side rail with context use and cost, MCP status, to-dos, changed files with a diff, and Magic Context's panel when that plugin runs. A message is saved before it is sent, so a quit or crash neither loses nor repeats it, and tabs reopen the exact session with their draft. Settings › OpenCode › "Use Switch's own chat for new OpenCode tabs" turns it off; a choice you saved earlier is kept.
