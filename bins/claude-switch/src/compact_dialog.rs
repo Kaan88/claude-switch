@@ -128,8 +128,12 @@ enum Phase {
 pub struct Compact {
     pub(crate) session: Session,
     source_tab: Option<u64>,
-    /// A tab runs this session as the chosen account: the handover continues there.
+    /// A tab runs this session as the chosen account with "This tab, fresh session": continues
+    /// there via `/clear` + handover note.
     pub(super) in_place: bool,
+    /// A tab runs this session as the chosen account with "This tab, same session": compacts in
+    /// place via `/compact` without writing a summary note.
+    pub(super) compact_in_place: bool,
     name: String,
     suggested_name: String,
     new_name: TextField,
@@ -327,10 +331,8 @@ impl AppState {
             );
             return;
         };
-        self.ask_compact_for(session, account, false);
-        if let Some(Dialog::Compact(dialog)) = &mut self.dialog {
-            dialog.source_tab = Some(tab);
-        }
+        let tab_account = account.map(str::to_owned).or_else(|| self.tabs.get(tab).and_then(|t| t.account.clone()));
+        self.ask_compact_with(session, tab_account.as_deref(), Some(tab), false);
     }
 
     #[cfg(test)]
@@ -342,6 +344,10 @@ impl AppState {
     }
 
     pub fn ask_compact_for(&mut self, session: Session, account: Option<&str>, history: bool) {
+        self.ask_compact_with(session, account, None, history);
+    }
+
+    fn ask_compact_with(&mut self, session: Session, account: Option<&str>, source_tab: Option<u64>, history: bool) {
         // One handover a session at a time: a written or failed one opens instead.
         if !history && self.background_handover_of(&session.id, Instant::now()) {
             return;
@@ -357,7 +363,7 @@ impl AppState {
             self.config.compact = claude_switch_core::config::load(roots).compact;
             self.ensure_codex_offers();
         }
-        let mut dialog = Compact::new(self, session, account);
+        let mut dialog = Compact::new_with_tab(self, session, account, source_tab);
         if history {
             dialog.phase = Phase::History;
             if let Source::Real(roots) = &self.source {
@@ -374,7 +380,7 @@ impl AppState {
             let listed = vec!["demo/summary-fast".to_owned(), "demo/summary-thorough".to_owned()];
             dialog.models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone()].concat();
             self.compact.models = Some(listed);
-        } else {
+        } else if !dialog.compact_in_place {
             dialog.load(self, false);
         }
         self.dialog = Some(Dialog::Compact(Box::new(dialog)));
@@ -470,6 +476,10 @@ impl AppState {
 
 impl Compact {
     fn new(st: &AppState, session: Session, account: Option<&str>) -> Self {
+        Self::new_with_tab(st, session, account, None)
+    }
+
+    fn new_with_tab(st: &AppState, session: Session, account: Option<&str>, source_tab: Option<u64>) -> Self {
         let accounts: Vec<_> = st.config.accounts.iter().map(|a| (a.slug.clone(), a.name.clone())).collect();
         let account = account.unwrap_or(&st.current().slug);
         let account = accounts.iter().position(|(slug, _)| slug == account).unwrap_or(0);
@@ -479,8 +489,9 @@ impl Compact {
         new_name.set_text(&suggested_name);
         let session_agent = claude_switch_core::sessions::agent_setting(&session.file);
         let mut this = Self {
-            source_tab: None,
+            source_tab,
             in_place: false,
+            compact_in_place: false,
             session,
             name,
             suggested_name,
@@ -552,6 +563,9 @@ impl Compact {
         self.in_place = self.import.is_none()
             && account.is_some()
             && st.in_place_target(&self.session.id, account, self.source_tab).is_some();
+        self.compact_in_place = self.import.is_none()
+            && account.is_some()
+            && st.compact_in_place_target(&self.session.id, account, self.source_tab).is_some();
     }
 
     #[cfg(test)]
@@ -579,7 +593,7 @@ impl Compact {
         self.message = Some((text, true));
     }
 
-    fn load(&mut self, st: &AppState, refresh: bool) {
+    pub(super) fn load(&mut self, st: &AppState, refresh: bool) {
         if self.job.is_some() || st.source.is_demo() {
             return;
         }
@@ -683,9 +697,6 @@ impl Compact {
     }
 
     fn make(&mut self, st: &mut AppState, approve: bool) {
-        if self.job.is_some() {
-            return;
-        }
         if let Some(tab) = self.source_tab
             && st.recheck_tab_identity(tab).as_deref() != Some(self.session.id.as_str())
         {
@@ -696,10 +707,17 @@ impl Compact {
         if self.import.is_none()
             && let Some(tab) = st.compact_in_place_target(&self.session.id, account, self.source_tab)
         {
+            if let Some(job) = self.job.take() {
+                job.cancel();
+                st.compact.retiring.push(job);
+            }
             match st.start_compact_in_place(tab, &self.session, "dialog, compact in place", false, None) {
                 Ok(()) => self.acted = true,
                 Err(why) => self.error(why),
             }
+            return;
+        }
+        if self.job.is_some() {
             return;
         }
         let Some(model) = self.models.get(self.model).cloned() else { return };
@@ -1128,9 +1146,14 @@ impl Compact {
             JSON_BOX if self.phase == Phase::Preview && self.choice.is_none() && self.json_enabled() => {
                 self.json = !self.json;
             }
-            REFRESH if self.phase == Phase::Setup => self.load(st, true),
-            MODEL if self.phase == Phase::Setup && self.job.is_none() => self.pick(Choice::Model, st),
-            ACCOUNT if matches!(self.phase, Phase::Setup | Phase::Preview) && self.job.is_none() => {
+            REFRESH if self.phase == Phase::Setup && !self.compact_in_place => self.load(st, true),
+            MODEL if self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none() => {
+                self.pick(Choice::Model, st)
+            }
+            ACCOUNT
+                if matches!(self.phase, Phase::Setup | Phase::Preview)
+                    && (self.compact_in_place || self.job.is_none()) =>
+            {
                 self.pick(Choice::Account, st);
             }
             AGENT if self.phase == Phase::Preview => self.pick(Choice::Agent, st),
@@ -1138,7 +1161,7 @@ impl Compact {
                 self.name_focused = true;
                 self.unfocused = false;
             }
-            EDITOR => {
+            EDITOR if !(self.phase == Phase::Setup && self.compact_in_place) => {
                 self.name_focused = false;
                 self.unfocused = false;
                 let px = self.edit_area.x;
@@ -1211,9 +1234,14 @@ impl Compact {
                 self.new_name.handle_key(k, mods, text, true);
             }
         } else if *k == KeyName::Enter && mods.ctrl && self.phase == Phase::Setup {
+            if self.compact_in_place {
+                return Some(OK);
+            }
             // As the button: nothing while it is disabled (`make_blocked`).
             return (self.make_blocked().is_none() && self.job.is_none()).then_some(OK);
-        } else if self.phase == Phase::Preview || (self.phase == Phase::Setup && self.job.is_none()) {
+        } else if self.phase == Phase::Preview
+            || (self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none())
+        {
             self.editor().key(k, mods, text);
         }
         None
@@ -1223,7 +1251,9 @@ impl Compact {
         if self.settling(Instant::now()) || self.unfocused {
             return;
         }
-        if self.choice.is_none() && (self.phase == Phase::Preview || (self.phase == Phase::Setup && self.job.is_none()))
+        if self.choice.is_none()
+            && (self.phase == Phase::Preview
+                || (self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none()))
         {
             if self.name_focused {
                 self.new_name.insert(text);
@@ -1268,6 +1298,7 @@ impl Compact {
     pub(crate) fn set_import(&mut self, pairs: Vec<claude_switch_core::import::Pair>, windows: bool) {
         self.delete_original = false;
         self.in_place = false;
+        self.compact_in_place = false;
         self.import = Some((pairs, windows));
         if self.picked.is_some() {
             self.tell_import();
@@ -1453,6 +1484,10 @@ impl Compact {
 
     pub(crate) fn account_slug(&self) -> Option<&str> {
         self.accounts.get(self.account).map(|a| a.0.as_str())
+    }
+
+    pub(crate) fn is_compact_in_place(&self) -> bool {
+        self.compact_in_place
     }
 
     pub(crate) fn select_model_for_test(&mut self, i: usize) {

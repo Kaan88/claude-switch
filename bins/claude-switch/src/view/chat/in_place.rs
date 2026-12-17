@@ -29,9 +29,11 @@ const SAVED_CHANGED: &str = "the old session changed after the handover was save
 
 /// The tab's session could not be verified until the deadline: `/clear` was never sent.
 const UNVERIFIED: &str = "the tab's session could not be verified before /clear";
+const COMPACT_UNVERIFIED: &str = "the tab's session could not be verified before /compact";
 
 /// The message box held the user's draft, or a send of theirs, until the deadline.
 const BOX_BUSY: &str = "the message box held a draft or a send in progress, so /clear was not sent";
+const COMPACT_BOX_BUSY: &str = "the message box held a draft or a send in progress, so /compact was not sent";
 
 /// The gate no longer holds the handover's first message and never entered it.
 const SEND_CANCELLED: &str = "the handover's send was cancelled before Switch entered it";
@@ -39,10 +41,14 @@ const SEND_CANCELLED: &str = "the handover's send was cancelled before Switch en
 /// The keyboard stayed in Claude Code's terminal drawer: the gate writes nothing then, so `/clear`
 /// was never sent.
 const DRAWER: &str = "the keyboard stayed in Claude Code's terminal, so /clear was not sent (click the message box)";
+const COMPACT_DRAWER: &str =
+    "the keyboard stayed in Claude Code's terminal, so /compact was not sent (click the message box)";
 
 /// `/clear` was typed and Claude Code did not take it in time: it was taken back off the input.
 const NOT_ENTERED: &str =
     "Claude Code did not take /clear in time. Switch will take it back if the input still shows its exact line";
+const COMPACT_NOT_ENTERED: &str =
+    "Claude Code did not take /compact in time. Switch will take it back if the input still shows its exact line";
 
 /// How long a job is held after its `/clear` before it says so.
 const HELD_NOTE: Duration = Duration::from_secs(5);
@@ -50,14 +56,17 @@ const HELD_NOTE: Duration = Duration::from_secs(5);
 /// The tab showed its terminal instead of the Chat view until the deadline: every write goes
 /// through Chat, so `/clear` was never sent. (A tab merely behind another is written to as it is.)
 const CHAT_OFF: &str = "the tab showed its terminal instead of the Chat view, so /clear was not sent";
+const COMPACT_CHAT_OFF: &str = "the tab showed its terminal instead of the Chat view, so /compact was not sent";
 
 /// A subagent's conversation stayed open in the tab until the deadline: `/clear` belongs in the
 /// main conversation, so it was never sent. Named, since the tab may not be in front.
 const AGENT_OPEN: &str = "a subagent's conversation stayed open in the tab, so /clear was not sent";
+const COMPACT_AGENT_OPEN: &str = "a subagent's conversation stayed open in the tab, so /compact was not sent";
 
 /// The records of a tab behind could not be read as they are on disk until the deadline: the
 /// check that nothing was sent after the handover was made needs them, so `/clear` was never sent.
 const RECORDS_UNREAD: &str = "the tab's latest records could not be read, so /clear was not sent";
+const COMPACT_RECORDS_UNREAD: &str = "the tab's latest records could not be read, so /compact was not sent";
 
 /// What only the tab shows and would hold an automatic in-place handover before `/clear`, said
 /// on its mark and in its notice (`AppState::in_place_blocker`, review C1).
@@ -76,7 +85,9 @@ pub(crate) const CLEAR_TRIES: u8 = 3;
 /// typed again: a late echo of the first shows within it.
 pub(crate) const CLEAR_SETTLE: Duration = Duration::from_secs(3);
 const CLEAR_NOT_SHOWN: &str = "Claude Code did not take /clear: it did not show on its input line after 3 tries, and nothing was cleared: check the terminal's input line and clear anything left on it";
+const COMPACT_NOT_SHOWN: &str = "Claude Code did not take /compact: it did not show on its input line after 3 tries: check the terminal's input line and clear anything left on it";
 const CLEAR_LATE: &str = "/clear did not show on Claude Code's input in time, and text appeared there afterwards, so Switch typed nothing more and nothing was cleared: check the terminal and clear its input";
+const COMPACT_LATE: &str = "/compact did not show on Claude Code's input in time, and text appeared there afterwards, so Switch typed nothing more: check the terminal and clear its input";
 /// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_secs(120);
@@ -99,6 +110,8 @@ pub(super) struct FirstRead {
 /// Code may have read the Enter later, or the user's own Enter in the terminal may have run it.
 const FOLLOW_NOT_SHOWN: &str =
     "Claude Code did not show in time that it took /clear after its Enter, though it may still have run it";
+const COMPACT_FOLLOW_NOT_SHOWN: &str =
+    "Claude Code did not show in time that it took /compact after its Enter, though it may still have run it";
 
 /// The message the gate is about to enter (the box's text) is the tab's in-place handover's own
 /// first message, sent by its step, or the first message of one that stopped after its `/clear`,
@@ -115,9 +128,9 @@ pub(super) fn own_first_message(tab: &Tab) -> bool {
 /// text), and whether that was the terminal view. Not the drawer: it holds only the tab in front.
 pub(crate) fn visible_blocker(reason: &str) -> Option<(&'static str, bool)> {
     match reason {
-        BOX_BUSY => Some((WAITS_BOX, false)),
-        AGENT_OPEN => Some((WAITS_AGENT, false)),
-        CHAT_OFF => Some((WAITS_TERMINAL, true)),
+        BOX_BUSY | COMPACT_BOX_BUSY => Some((WAITS_BOX, false)),
+        AGENT_OPEN | COMPACT_AGENT_OPEN => Some((WAITS_AGENT, false)),
+        CHAT_OFF | COMPACT_CHAT_OFF => Some((WAITS_TERMINAL, true)),
         _ => None,
     }
 }
@@ -670,9 +683,12 @@ impl AppState {
     /// (or anything else on the input) stops the job instead, so `/clear` is never typed twice
     /// on one line nor left there unowned. Up to [`CLEAR_TRIES`] in all.
     fn clear_not_shown(tab: &mut crate::tabs::Tab, now: Instant) -> Step {
+        let compact = tab.in_place.as_ref().is_some_and(|job| job.seen.compact_in_place);
+        let withheld =
+            if compact { super::submission::WITHHELD_COMPACT_NOT_SHOWN } else { super::submission::WITHHELD_NOT_SHOWN };
         let keep = |tab: &mut crate::tabs::Tab| {
             if let Some(pane) = tab.pane.as_mut() {
-                pane.chat.clear_withheld = Some(super::submission::WITHHELD_NOT_SHOWN);
+                pane.chat.clear_withheld = Some(withheld);
             }
             Step::Wait
         };
@@ -681,7 +697,7 @@ impl AppState {
         }
         let Some(job) = tab.in_place.as_mut() else { return Step::Wait };
         if job.seen.clear_tries + 1 >= CLEAR_TRIES {
-            return Step::Fail(CLEAR_NOT_SHOWN);
+            return Step::Fail(if compact { COMPACT_NOT_SHOWN } else { CLEAR_NOT_SHOWN });
         }
         let since = *job.seen.not_shown.get_or_insert(now);
         if now < since + CLEAR_SETTLE {
@@ -695,9 +711,11 @@ impl AppState {
             });
         match input.as_deref() {
             Some("") if quiet => {}
-            // Something arrived on the input after all (the first /clear, late): not Switch's to
+            // Something arrived on the input after all (the first command, late): not Switch's to
             // type over or take back without seeing it whole.
-            Some(text) if !text.is_empty() && !demo => return Step::Fail(CLEAR_LATE),
+            Some(text) if !text.is_empty() && !demo => {
+                return Step::Fail(if compact { COMPACT_LATE } else { CLEAR_LATE });
+            }
             _ => return keep(tab), // Not readable or not quiet yet; the step's deadline decides.
         }
         let job = tab.in_place.as_mut().unwrap();
@@ -918,13 +936,50 @@ impl AppState {
                 return Step::Wait;
             }
             if !waits_enter {
+                let compact = job.seen.compact_in_place;
                 return Step::Fail(match job.stage {
-                    Stage::Clear if unverified || job.seen.unchecked => UNVERIFIED,
-                    Stage::Clear if agent => AGENT_OPEN,
-                    Stage::Clear if terminal => CHAT_OFF,
-                    Stage::Clear if busy => BOX_BUSY,
-                    Stage::Clear if drawer => DRAWER,
-                    Stage::Clear if unread => RECORDS_UNREAD,
+                    Stage::Clear if unverified || job.seen.unchecked => {
+                        if compact {
+                            COMPACT_UNVERIFIED
+                        } else {
+                            UNVERIFIED
+                        }
+                    }
+                    Stage::Clear if agent => {
+                        if compact {
+                            COMPACT_AGENT_OPEN
+                        } else {
+                            AGENT_OPEN
+                        }
+                    }
+                    Stage::Clear if terminal => {
+                        if compact {
+                            COMPACT_CHAT_OFF
+                        } else {
+                            CHAT_OFF
+                        }
+                    }
+                    Stage::Clear if busy => {
+                        if compact {
+                            COMPACT_BOX_BUSY
+                        } else {
+                            BOX_BUSY
+                        }
+                    }
+                    Stage::Clear if drawer => {
+                        if compact {
+                            COMPACT_DRAWER
+                        } else {
+                            DRAWER
+                        }
+                    }
+                    Stage::Clear if unread => {
+                        if compact {
+                            COMPACT_RECORDS_UNREAD
+                        } else {
+                            RECORDS_UNREAD
+                        }
+                    }
                     _ => job.timeout_reason(),
                 });
             }
@@ -1027,7 +1082,7 @@ impl AppState {
                 }
                 let job = tab.in_place.as_ref().unwrap();
                 let command = if compact_in_place { "/compact" } else { "/clear" };
-                let guard = super::ClearGuard { job: job.token, basis: job.auto_basis.clone() };
+                let guard = super::ClearGuard { job: job.token, basis: job.auto_basis.clone(), compact_in_place };
                 if let Some(pane) = tab.pane.as_mut() {
                     pane.chat.clear_guard = Some(guard);
                     pane.chat.clear_withheld = None;
@@ -1065,26 +1120,36 @@ impl AppState {
                 // session cleared with no handover; the deadline covers a /clear never taken.
                 if let Some(why) = tab.pane.as_mut().and_then(|pane| pane.chat.clear_withheld.take()) {
                     // Taken back after its Enter was written: Claude Code may still read that
-                    // Enter later and run /clear, so it is not said that it did not.
-                    let entered = tab.in_place.as_ref().is_some_and(|job| job.seen.clear_entered);
-                    if why == super::submission::WITHHELD_NOT_SHOWN && !entered {
+                    // Enter later and run the command, so it is not said that it did not.
+                    let (entered, compact) = tab
+                        .in_place
+                        .as_ref()
+                        .map_or((false, false), |job| (job.seen.clear_entered, job.seen.compact_in_place));
+                    if (why == super::submission::WITHHELD_NOT_SHOWN
+                        || why == super::submission::WITHHELD_COMPACT_NOT_SHOWN)
+                        && !entered
+                    {
                         return Self::clear_not_shown(tab, now);
                     }
-                    if entered && why == super::submission::WITHHELD_NOT_TAKEN {
-                        return Step::Fail(FOLLOW_NOT_SHOWN);
+                    if entered
+                        && (why == super::submission::WITHHELD_NOT_TAKEN
+                            || why == super::submission::WITHHELD_COMPACT_NOT_TAKEN)
+                    {
+                        return Step::Fail(if compact { COMPACT_FOLLOW_NOT_SHOWN } else { FOLLOW_NOT_SHOWN });
                     }
                     return Step::Fail(why);
                 }
                 let Some(pane) = &tab.pane else { return Step::Fail("the tab has no Chat view") };
                 // Typed and still not entered: whatever holds the gate (the keyboard in the
                 // drawer, Chat switched off, a screen it cannot read), the session is untouched
-                // until the Enter, so the job stops and `/clear` is taken back off the input.
+                // until the Enter, so the job stops and the command is taken back off the input.
                 let typed = tab.in_place.as_ref().and_then(|job| job.seen.typed);
                 if !tab.in_place.as_ref().unwrap().seen.clear_entered
                     && pane.chat.job_clear.is_some()
                     && typed.is_some_and(|at| now >= at + crate::handover_in_place::ENTER_WAIT)
                 {
-                    return Step::Fail(NOT_ENTERED);
+                    let compact = tab.in_place.as_ref().unwrap().seen.compact_in_place;
+                    return Step::Fail(if compact { COMPACT_NOT_ENTERED } else { NOT_ENTERED });
                 }
                 let job = tab.in_place.as_ref().unwrap();
                 if job.seen.compact_in_place {
@@ -1095,6 +1160,15 @@ impl AppState {
                         && pane.model.chat.compact_boundary_at.is_some_and(|at| at >= job.seen.compact_floor)
                     {
                         return Step::Compacted;
+                    }
+                    if job.seen.clear_entered
+                        && pane.chat.job_clear.is_none()
+                        && super::submission::screen::clean_prompt(&tab.term.screen)
+                        && !super::submission::screen::working(&tab.term.screen)
+                        && (pane.chat.demo || pane.chat.screen_resting(&tab.term, now))
+                        && let Some(why) = super::submission::screen::compact_error(&tab.term.screen)
+                    {
+                        return Step::Fail(why);
                     }
                     return Step::Wait;
                 }
@@ -1778,7 +1852,7 @@ mod tests {
         let token = r.tab().in_place.as_ref().unwrap().token;
         // Still being taken back off the input: nothing typed, the reason kept for later.
         r.chat().job_clear = Some(super::super::JobClear {
-            guard: super::super::ClearGuard { job: token, basis: None },
+            guard: super::super::ClearGuard { job: token, basis: None, compact_in_place: false },
             typed: now,
             enter_failed: false,
             entered: false,
@@ -4284,5 +4358,121 @@ Asked for.",
         tab.stream = Some(crate::stream_tab::StreamTab::new(link, None, None));
         assert_eq!(tab.effective_continue_in(ContinueIn::SameSession), ContinueIn::FreshSession);
         r.st.tabs.list.push(tab);
+    }
+
+    #[test]
+    fn handover_requested_on_same_session_tab_starts_compact_in_place_not_clear() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("pipe-same-session");
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().account = Some("main".into());
+        r.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        let saved = r.root.join("handover.md");
+        std::fs::write(&saved, "summary").unwrap();
+        let req = crate::compact_cli::Loaded {
+            session,
+            from: "Old".into(),
+            name: "New".into(),
+            text: "summary".into(),
+            file: saved,
+            account: "main".into(),
+            explicit_account: false,
+            agent: None,
+            basis: Some(10),
+            skill: true,
+            marks: None,
+        };
+        let outcome = r.st.handover_requested(req).unwrap();
+        assert_eq!(outcome, crate::handover_pipe::Outcome::InPlace);
+        let job = r.tab().in_place.as_ref().expect("in-place job started");
+        assert!(job.seen.compact_in_place, "pipe request must compact in place, never /clear");
+    }
+
+    #[test]
+    fn ask_tab_compact_defaults_to_tab_account_and_sets_compact_in_place() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("dialog-tab-account");
+        // Add a second account and switch Switch's current account away from the tab's account ("main").
+        let other_dir = r.root.join("other-cli");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let mut other = r.st.config.accounts[0].clone();
+        other.slug = "b".into();
+        other.name = "Other".into();
+        other.cli_dir = other_dir;
+        other.primary = false;
+        r.st.config.accounts.push(other);
+        r.st.config.current = "b".into();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.sessions.push(session);
+        r.st.by_id.insert(OLD.into(), r.st.sessions.len() - 1);
+        r.tab().account = Some("main".into());
+        r.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+
+        r.st.ask_tab_compact(r.id, None);
+        let Some(crate::dialogs::Dialog::Compact(dialog)) = &r.st.dialog else {
+            panic!("expected Compact dialog");
+        };
+        assert_eq!(dialog.account_slug(), Some("main"), "defaults to the tab's own account");
+        assert!(dialog.is_compact_in_place(), "recognizes SameSession on the tab's own account");
+    }
+
+    #[test]
+    fn failed_compact_in_place_uses_compact_wording_and_never_marks_stopped_after_clear() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("compact-fail-wording");
+        let now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(30)).unwrap();
+
+        // Type and enter `/compact`.
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        r.settle(now);
+        assert!(r.tab().in_place.as_ref().unwrap().seen.clear_entered);
+
+        // Timeout waiting for compact_boundary: fails with `/compact` wording, never adds to stopped_after_clear.
+        let later = now + crate::handover_in_place::COMPACT_WAIT + Duration::from_secs(1);
+        assert!(r.st.in_place_tick(later));
+        assert!(r.tab().in_place.is_none());
+        let stopped = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("");
+        assert!(!stopped.contains("/clear"), "must not mention /clear: {stopped}");
+        assert!(
+            r.st.compact.auto.stopped_after_clear.is_empty(),
+            "timed-out /compact must not be recorded in stopped_after_clear"
+        );
+    }
+
+    #[test]
+    fn compact_in_place_fails_fast_on_screen_compaction_error() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("compact-screen-error");
+        let now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "dialog, compact in place", false, None).unwrap();
+
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        r.settle(now);
+        assert!(r.tab().in_place.as_ref().unwrap().seen.clear_entered);
+        assert!(r.chat().job_clear.is_none(), "gate finished tracking /compact");
+
+        // Claude Code prints a compaction error above a clean resting prompt and writes no boundary.
+        let rule = "─".repeat(80);
+        let screen = format!(
+            "\x1b[2J\x1b[H❯ /compact\r\n  ⎿  Error during compaction: Conversation too long\r\n{rule}\r\n❯ \r\n{rule}\x1b[4;3H"
+        );
+        r.tab().term.feed(screen.as_bytes());
+        assert!(r.st.in_place_tick(now), "detects screen error immediately without waiting 5 minutes");
+        assert!(r.tab().in_place.is_none());
+        let stopped = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("");
+        assert!(stopped.contains("too long to compact"), "{stopped}");
     }
 }

@@ -114,9 +114,36 @@ impl Compact {
             d.footer(p, footer, &[("‹ Back", false, if self.choice == Some(Choice::Model) { MODEL } else { ACCOUNT })]);
             return;
         }
+        let account = self.accounts.get(self.account).map_or("No account", |a| a.1.as_str());
+        if self.compact_in_place {
+            let y = body.y + 54.0;
+            p.text(Face::Ui, FONT, body.x, y - 13.0, "Open as", d.pal.muted, body.w);
+            d.button(p, Rect::new(body.x, y, body.w.min(280.0), 32.0), &format!("{account}   ▾"), false, ACCOUNT);
+            let h = p.paragraph_wrapped(
+                Face::Ui,
+                13.0,
+                body.x,
+                y + 52.0,
+                body.w,
+                "Claude Code will run /compact in this tab, keeping the same session ID, Chrome tab groups, and background jobs. No handover summary is written.",
+                d.pal.text,
+                Wrap::Words,
+            );
+            p.paragraph_wrapped(
+                Face::Ui,
+                12.0,
+                body.x,
+                y + 64.0 + h,
+                body.w,
+                "Pick another account above to write a handover and open a new tab instead.",
+                d.pal.muted,
+                Wrap::Words,
+            );
+            d.footer(p, footer, &[("Compact here", true, OK), ("Cancel", false, CANCEL)]);
+            return;
+        }
         let busy = self.job.is_some();
         let ready = !busy && !self.models.is_empty();
-        let account = self.accounts.get(self.account).map_or("No account", |a| a.1.as_str());
         let model = self.models.get(self.model).map_or("No model selected".into(), |m| writer_label(m));
         let half = (body.w - 16.0) / 2.0;
         let y = body.y + 54.0;

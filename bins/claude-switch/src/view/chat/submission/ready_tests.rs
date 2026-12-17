@@ -1876,7 +1876,11 @@ fn handover_job(f: &mut Live, stage: crate::handover_in_place::Stage) -> u64 {
 /// The job's own /clear, as its step sends it: with its guard, for this call only.
 fn job_clear(f: &mut Live, token: u64, file: &std::path::Path) {
     let stamp = crate::auto_handover::stamp(file).unwrap();
-    f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: Some((file.to_owned(), stamp)) });
+    f.chat().clear_guard = Some(crate::view::chat::ClearGuard {
+        job: token,
+        basis: Some((file.to_owned(), stamp)),
+        compact_in_place: false,
+    });
     let now = f.now;
     AppState::submit_slash(f.tab(), now, "/clear", false);
     f.chat().clear_guard = None;
@@ -2114,7 +2118,8 @@ fn a_handovers_clear_waits_out_a_blocked_window_and_a_record_still_being_written
     let token = handover_job(&mut f, Stage::Follow);
     let stamp = crate::auto_handover::stamp(&file).unwrap();
     raw(r#"{"type":"last-prompt""#);
-    f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: Some((file.clone(), stamp)) });
+    f.chat().clear_guard =
+        Some(crate::view::chat::ClearGuard { job: token, basis: Some((file.clone(), stamp)), compact_in_place: false });
     let now = f.now;
     AppState::submit_slash(f.tab(), now, "/clear", false);
     assert!(f.writes().is_empty());
@@ -2131,7 +2136,7 @@ fn a_split_or_padded_clear_is_not_the_handovers_exact_command() {
         f.show(PLAIN_IDLE);
         f.pass(SECOND);
         let token = handover_job(&mut f, Stage::Follow);
-        f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: None });
+        f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: None, compact_in_place: false });
         let now = f.now;
         AppState::submit_slash(f.tab(), now, "/clear", false);
         f.chat().clear_guard = None;
@@ -2151,7 +2156,7 @@ fn a_clear_typed_and_held_for_good_is_taken_back_not_left_on_the_input() {
         f.show(PLAIN_IDLE);
         f.pass(SECOND);
         let token = handover_job(f, Stage::Clear);
-        f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: None });
+        f.chat().clear_guard = Some(crate::view::chat::ClearGuard { job: token, basis: None, compact_in_place: false });
         let now = f.now;
         AppState::submit_slash(f.tab(), now, "/clear", false);
         f.chat().clear_guard = None;
@@ -2439,7 +2444,7 @@ fn a_clear_that_never_shows_is_typed_again_only_on_a_quiet_empty_input() {
 fn a_clear_not_shown_is_final_once_not_taken_back_cleanly() {
     let mut f = Live::new();
     f.chat().job_clear = Some(crate::view::chat::JobClear {
-        guard: crate::view::chat::ClearGuard { job: 1, basis: None },
+        guard: crate::view::chat::ClearGuard { job: 1, basis: None, compact_in_place: false },
         typed: f.now,
         enter_failed: false,
         entered: false,
@@ -2449,7 +2454,7 @@ fn a_clear_not_shown_is_final_once_not_taken_back_cleanly() {
     assert!(settle_job_clear(f.tab()));
     assert_eq!(f.chat().clear_withheld, Some(WITHHELD_NOT_TAKEN));
     f.chat().job_clear = Some(crate::view::chat::JobClear {
-        guard: crate::view::chat::ClearGuard { job: 1, basis: None },
+        guard: crate::view::chat::ClearGuard { job: 1, basis: None, compact_in_place: false },
         typed: f.now,
         enter_failed: false,
         entered: false,

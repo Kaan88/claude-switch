@@ -421,15 +421,26 @@ impl AppState {
                 }
             }
         }
+        let is_stream = tab.is_stream_tab();
+        let effective_global = if is_stream && global_continue == ContinueIn::SameSession {
+            format!("{} (JSON tab)", ContinueIn::FreshSession.label())
+        } else {
+            global_continue.label().to_owned()
+        };
         items.push(Item::new(HANDOVER_MENU_HEADING, "Where it continues").sep().heading());
         items.push(
             Item::new(CONTINUE_IN_USE_SETTING, "Use Settings › Handovers")
-                .hint(global_continue.label())
+                .hint(effective_global)
                 .checked(current_continue.is_none())
                 .into(),
         );
         for (i, &(mode, _, label)) in ContinueIn::OPTIONS.iter().enumerate() {
-            items.push(Item::new(CONTINUE_IN_BASE + i as u32, label).checked(current_continue == Some(mode)).into());
+            let item = if is_stream && mode == ContinueIn::SameSession {
+                Item::new(CONTINUE_IN_BASE + i as u32, label).hint("terminal tabs only").enabled(false).checked(false)
+            } else {
+                Item::new(CONTINUE_IN_BASE + i as u32, label).checked(current_continue == Some(mode))
+            };
+            items.push(item.into());
         }
         self.menu = Some((MenuKind::TabHandoverPoint(id), Menu::new_marked(items, 0.0, 0.0, false).around(anchor)));
     }
@@ -470,8 +481,16 @@ impl AppState {
         id: u64,
         continue_in: Option<claude_switch_core::compact::ContinueIn>,
     ) {
+        use claude_switch_core::compact::ContinueIn;
+        let global = self.config.compact.continue_in();
         let Some(tab) = self.tabs.get_mut(id).filter(|t| t.pane.is_some()) else { return };
+        if tab.is_stream_tab() && continue_in == Some(ContinueIn::SameSession) {
+            return;
+        }
         tab.auto.set_continue_in(continue_in);
+        if tab.effective_continue_in(global) == ContinueIn::SameSession {
+            tab.drop_rollover_note(now);
+        }
         self.autosave_soon(now);
     }
 
@@ -812,5 +831,75 @@ mod tests {
         assert_eq!(p40.hint, "80K");
         let claude = menu.items.iter().find(|i| i.label == "Just before Claude Code would compact").unwrap();
         assert_eq!(claude.hint, "190K");
+    }
+
+    #[test]
+    fn stream_tab_disables_same_session_in_menu_and_tooltips_use_effective_choice() {
+        use claude_switch_core::compact::ContinueIn;
+        use mdshared_ui::gfx::Rect;
+        let scratch = crate::testing::Scratch::new("cs-stream-tab-menu");
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.config.compact.set_continue_in(ContinueIn::SameSession);
+        let tab = app.tabs.open(
+            NewTab { label: "json".into(), color: [0; 3], session: Some("s1".into()), account: Some("main".into()) },
+            Term::empty((8, 4)),
+        );
+        let pane =
+            app.new_session_pane(crate::view::model::Source::File(scratch.join("s1.jsonl")), scratch.to_path_buf());
+        let link: std::sync::Arc<dyn claude_switch_stream::child::Link + Sync> =
+            std::sync::Arc::new(claude_switch_stream::fake::Fake::new());
+        {
+            let t = app.tabs.get_mut(tab).unwrap();
+            t.pane = Some(pane);
+            t.stream = Some(crate::stream_tab::StreamTab::new(link, None, None));
+        }
+        app.tabs.active = Some(tab);
+
+        app.tab_handover_point_menu(tab, Rect::new(0.0, 0.0, 100.0, 24.0));
+        let Some((MenuKind::TabHandoverPoint(_), menu)) = &app.menu else { panic!() };
+        let use_cont = menu.items.iter().find(|i| i.id == CONTINUE_IN_USE_SETTING).unwrap();
+        assert_eq!(use_cont.hint, "This tab, fresh session (JSON tab)");
+        let same = menu.items.iter().find(|i| i.label == "This tab, same session").unwrap();
+        assert!(!same.enabled, "SameSession must be disabled on stream tabs");
+        assert!(!same.checked, "SameSession must not show checked on stream tabs");
+        assert_eq!(same.hint, "terminal tabs only");
+
+        // Trying to set SameSession on a stream tab is ignored.
+        app.set_tab_continue_in(Instant::now(), tab, Some(ContinueIn::SameSession));
+        assert_eq!(app.tabs.get(tab).unwrap().auto.continue_in, None);
+
+        // Tooltip reflects the real choice (fresh session, not same session).
+        let tip = app.session_tip(crate::state::Target::Chat(crate::view::chat::Control::Context)).unwrap();
+        assert!(tip.contains("This tab, fresh session"), "{tip}");
+        assert!(!tip.contains("same session"), "{tip}");
+    }
+
+    #[test]
+    fn switching_to_same_session_drops_pending_rollover_note() {
+        use claude_switch_core::compact::ContinueIn;
+        let scratch = crate::testing::Scratch::new("cs-drop-note-same-session");
+        let now = Instant::now();
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.config.compact.trigger = claude_switch_core::rollover::Mode::Agent;
+        let tab = app.tabs.open(
+            NewTab { label: "term".into(), color: [0; 3], session: Some("s1".into()), account: Some("main".into()) },
+            Term::empty((8, 4)),
+        );
+        let pane =
+            app.new_session_pane(crate::view::model::Source::File(scratch.join("s1.jsonl")), scratch.to_path_buf());
+        app.tabs.get_mut(tab).unwrap().pane = Some(pane);
+        app.tabs.get_mut(tab).unwrap().auto.note =
+            Some(crate::auto_handover::Note::Ask { session: "s1".into(), percent: 40, since: now });
+
+        app.set_tab_continue_in(now, tab, Some(ContinueIn::SameSession));
+        assert_eq!(app.tabs.get(tab).unwrap().auto.note, None, "per-tab switch drops pending Note::Ask");
+
+        // Also test rollover_ask_tick directly when global setting is SameSession.
+        app.tabs.get_mut(tab).unwrap().auto.set_continue_in(None);
+        app.config.compact.set_continue_in(ContinueIn::SameSession);
+        app.tabs.get_mut(tab).unwrap().auto.note =
+            Some(crate::auto_handover::Note::Ask { session: "s1".into(), percent: 40, since: now });
+        app.rollover_ask_tick(now, true);
+        assert_eq!(app.tabs.get(tab).unwrap().auto.note, None, "rollover_ask_tick drops Note::Ask under SameSession");
     }
 }

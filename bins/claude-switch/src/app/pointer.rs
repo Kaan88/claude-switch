@@ -217,8 +217,10 @@ impl AppState {
                                         crate::auto_handover::point_short_label(p)
                                     )
                                 });
-                                let continue_in =
-                                    tab.auto.continue_in.map(|c| format!("Continues in: {} (tab override)", c.label()));
+                                let continue_in = tab.auto.continue_in.map(|_| {
+                                    let effective = tab.effective_continue_in(self.config.compact.continue_in());
+                                    format!("Continues in: {} (tab override)", effective.label())
+                                });
                                 let parts: Vec<String> =
                                     [status.or(goal), working.map(str::to_owned), handover, continue_in, version]
                                         .into_iter()

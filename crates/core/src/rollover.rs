@@ -367,6 +367,26 @@ pub fn hook_line(context: u64, band: &Band, new_tab: bool) -> String {
     }
 }
 
+/// The same PostToolUse hook line when Switch will compact this session in place (`/compact`):
+/// no rollover note is needed, and background jobs keep running.
+pub fn compact_hook_line(context: u64, band: &Band) -> String {
+    let share = |tokens: u64| tokens * 100 / band.window.max(1);
+    let (now, limit) = (share(context), share(band.force));
+    if context >= band.at {
+        format!(
+            "Claude Switch: context at {now}%, past the compaction threshold; hard limit {limit}%. Finish the current \
+             step, then end your turn with the line {MARKER} so Switch can compact this session in place (no rollover \
+             note needed; background jobs keep running)."
+        )
+    } else {
+        format!(
+            "Claude Switch: context at {now}%, compaction window open, hard limit {limit}%. At the next natural \
+             break, end your turn with the line {MARKER} so Switch can compact this session in place (no rollover \
+             note needed; background jobs keep running)."
+        )
+    }
+}
+
 /// What the watcher leaves for a session's hooks: one small file each, consumed by the hook that
 /// acts on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -529,6 +549,15 @@ pub fn idle_tokens_label(tokens: u64) -> String {
 pub fn idle_offer_text(offer: &IdleOffer) -> String {
     format!(
         "This tab has been idle for {} and holds {} tokens: the next message rewrites all of it to the cache. Hand over to a fresh session instead?",
+        idle_duration_label(offer.idle),
+        idle_tokens_label(offer.context),
+    )
+}
+
+/// Non-modal notice text for [`IdleOffer`] when the tab's effective choice is "This tab, same session".
+pub fn idle_compact_offer_text(offer: &IdleOffer) -> String {
+    format!(
+        "This tab has been idle for {} and holds {} tokens. Compact this session in place? Compacting a cold session re-reads the whole conversation once.",
         idle_duration_label(offer.idle),
         idle_tokens_label(offer.context),
     )
@@ -880,5 +909,15 @@ mod tests {
         following.observe(S, 100_000);
         assert!(!following.grown(S, 119_999));
         assert!(following.grown(S, 120_000));
+    }
+
+    #[test]
+    fn idle_compact_offer_text_explains_cold_re_read() {
+        let offer =
+            IdleOffer { session: S.into(), context: 180_000, idle: Duration::from_secs(75 * 60), usage_ms: 1_000 };
+        let text = idle_compact_offer_text(&offer);
+        assert!(text.contains("Compact this session in place?"), "{text}");
+        assert!(text.contains("re-reads the whole conversation once"), "{text}");
+        assert!(!text.contains("fresh session"), "{text}");
     }
 }

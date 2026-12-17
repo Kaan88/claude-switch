@@ -397,6 +397,12 @@ impl crate::tabs::Tab {
             && self.in_place.is_none()
     }
 
+    /// Whether this tab runs in JSON/stream mode (awake or asleep), where compact-in-place via
+    /// the terminal slash-command gate is unavailable.
+    pub(crate) fn is_stream_tab(&self) -> bool {
+        self.stream.is_some() || self.memory.asleep().is_some_and(|a| a.json)
+    }
+
     /// Effective "Where it continues" choice for this tab. JSON/stream tabs fall back from
     /// "This tab, same session" to "This tab, fresh session" because compact-in-place uses the
     /// terminal slash-command gate.
@@ -406,20 +412,19 @@ impl crate::tabs::Tab {
     ) -> claude_switch_core::compact::ContinueIn {
         use claude_switch_core::compact::ContinueIn;
         match self.auto.effective_continue_in(global) {
-            ContinueIn::SameSession if self.stream.is_some() => ContinueIn::FreshSession,
+            ContinueIn::SameSession if self.is_stream_tab() => ContinueIn::FreshSession,
             other => other,
         }
     }
 }
 
 impl AppState {
-    /// The tab a handover of `session` continues in: one that runs it (verified), with the
-    /// Chat view's pane, as `account` when one is named; none when the tab's effective choice
-    /// (per-tab override or Settings) is "A new tab".
-    /// `source` (the tab the handover was asked from) comes first when it can take it: with two
-    /// tabs on one session the handover then continues where its card and checks are, not in
-    /// whichever tab comes first.
-    pub fn in_place_target(&self, session: &str, account: Option<&str>, source: Option<u64>) -> Option<u64> {
+    fn in_place_candidate(
+        &self,
+        session: &str,
+        account: Option<&str>,
+        source: Option<u64>,
+    ) -> Option<(u64, claude_switch_core::compact::ContinueIn)> {
         use claude_switch_core::compact::ContinueIn;
         let global = self.config.compact.continue_in();
         if let Some(tab) = source.and_then(|id| self.tabs.get(id))
@@ -437,7 +442,17 @@ impl AppState {
             .and_then(|id| self.tabs.get(id))
             .filter(|tab| fits(tab))
             .or_else(|| self.tabs.list.iter().find(|tab| fits(tab)))
-            .map(|tab| tab.id)
+            .map(|tab| (tab.id, tab.effective_continue_in(global)))
+    }
+
+    /// The tab a handover of `session` continues in with `/clear` + handover note ("This tab,
+    /// fresh session"): one that runs it (verified), with the Chat view's pane, as `account` when
+    /// one is named; none when the tab's effective choice is "A new tab" or "This tab, same
+    /// session". `source` (the tab the handover was asked from) comes first when it can take it.
+    pub fn in_place_target(&self, session: &str, account: Option<&str>, source: Option<u64>) -> Option<u64> {
+        self.in_place_candidate(session, account, source)
+            .filter(|&(_, mode)| mode == claude_switch_core::compact::ContinueIn::FreshSession)
+            .map(|(id, _)| id)
     }
 
     /// The tab a handover of `session` should compact in place (keeping the same session ID), if
@@ -448,10 +463,9 @@ impl AppState {
         account: Option<&str>,
         source: Option<u64>,
     ) -> Option<u64> {
-        use claude_switch_core::compact::ContinueIn;
-        let global = self.config.compact.continue_in();
-        self.in_place_target(session, account, source)
-            .filter(|&id| self.tabs.get(id).is_some_and(|t| t.effective_continue_in(global) == ContinueIn::SameSession))
+        self.in_place_candidate(session, account, source)
+            .filter(|&(_, mode)| mode == claude_switch_core::compact::ContinueIn::SameSession)
+            .map(|(id, _)| id)
     }
 
     /// The tab a handover of `session` was asked from when the request does not say (a session's
@@ -865,7 +879,8 @@ impl AppState {
         // waits in the new session's message box for one Send (never sent by itself), now when
         // the tab shows that session, or once it does (`Offer`). That Send finishes it as the
         // handover (owner, 2026-12-01: no empty window after a handover).
-        let may_have_cleared = job.seen.clear_entered || crate::view::chat::clear_may_have_run(given);
+        let may_have_cleared =
+            !compact_in_place && (job.seen.clear_entered || crate::view::chat::clear_may_have_run(given));
         let stopped = &mut self.compact.auto.stopped_after_clear;
         if automatic && may_have_cleared && !stopped.iter().any(|s| s.eq_ignore_ascii_case(&job.from_session)) {
             stopped.push(job.from_session.clone());

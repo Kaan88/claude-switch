@@ -768,6 +768,13 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(i) } if !st.config_damaged => {
             if let Some(&(mode, _, _)) = claude_switch_core::compact::ContinueIn::OPTIONS.get(i) {
                 update_handover_prefs(st, |prefs| prefs.set_continue_in(mode));
+                let now = std::time::Instant::now();
+                let global = st.config.compact.continue_in();
+                for tab in &mut st.tabs.list {
+                    if tab.effective_continue_in(global) == claude_switch_core::compact::ContinueIn::SameSession {
+                        tab.drop_rollover_note(now);
+                    }
+                }
             }
         }
         Outcome::Changed { id, value: Value::Text(text) }

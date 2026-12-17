@@ -282,6 +282,38 @@ pub(in crate::view::chat) fn send_now_offered(screen: &Screen) -> bool {
     })
 }
 
+/// Local `/compact` error shown directly above Claude Code's resting input box.
+/// Only matches a result row immediately following a `/compact` echo above the input box so
+/// earlier conversation prose mentioning compaction errors is never misread.
+pub(in crate::view::chat) fn compact_error(screen: &Screen) -> Option<&'static str> {
+    let (top, _) = input_box(screen)?;
+    let start = top.saturating_sub(8);
+    let mut saw_compact = false;
+    for row in start..top {
+        let text = screen.row_text(row);
+        let trimmed = text.trim();
+        if trimmed.starts_with("❯ /compact") || trimmed.starts_with("> /compact") {
+            saw_compact = true;
+            continue;
+        }
+        if !saw_compact {
+            continue;
+        }
+        if trimmed.starts_with('❯') || trimmed.starts_with('>') {
+            saw_compact = false;
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("conversation too long") {
+            return Some("Claude Code reported that the conversation is too long to compact");
+        }
+        if lower.contains("error during compaction") || lower.contains("failed to compact") {
+            return Some("Claude Code reported an error during compaction");
+        }
+    }
+    None
+}
+
 /// The CLI's input box is on the screen with the cursor in it (empty or not) and no working line
 /// shows: no permission prompt, menu or alternate screen has its place, and no turn is seen
 /// running. The box itself has to show (its rule, the mark under it, the rule that closes it):

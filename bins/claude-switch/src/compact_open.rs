@@ -872,6 +872,7 @@ impl AppState {
         self.auto_give_way(&source_id);
         let account = request.explicit_account.then_some(request.account.as_str());
         let source_tab = self.handover_source_tab(&source_id);
+        let compact_target = self.compact_in_place_target(&request.session.id, account, source_tab);
         let target = request
             .basis
             .and_then(|basis| Some((self.in_place_target(&request.session.id, account, source_tab)?, basis)));
@@ -886,7 +887,10 @@ impl AppState {
                 crate::auto_handover::Stamp::covered_to(basis)
             }
         };
-        let result = if let Some((tab, basis)) = target {
+        let result = if let Some(tab) = compact_target {
+            let how = if skill { "command, from Claude Code, compact in place" } else { "command, compact in place" };
+            self.start_compact_in_place(tab, &request.session, how, false, None).map(|()| Outcome::InPlace)
+        } else if let Some((tab, basis)) = target {
             let names = (request.from.clone(), request.name.clone());
             self.continue_in_place(tab, &request.session, names, &request.text, (request.file.clone(), basis)).map(
                 |()| {
@@ -920,7 +924,12 @@ impl AppState {
             .map(|()| Outcome::NewTab)
         };
         if let Err(e) = &result {
-            self.stopped_attempt(&source_id, crate::handover_progress::Phase::Fresh, std::time::Instant::now(), e);
+            let phase = if compact_target.is_some() {
+                crate::handover_progress::Phase::Compact
+            } else {
+                crate::handover_progress::Phase::Fresh
+            };
+            self.stopped_attempt(&source_id, phase, std::time::Instant::now(), e);
             self.error("Could not open handover", e.clone());
         }
         result

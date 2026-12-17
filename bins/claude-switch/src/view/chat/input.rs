@@ -205,7 +205,15 @@ impl AppState {
             let point = tab.auto.effective_point(self.config.compact.auto_point);
             let label = crate::auto_handover::point_short_label(point);
             let source = if tab.auto.point.is_some() { "this tab's override" } else { "setting" };
-            let dest = tab.auto.continue_in.map(|c| format!(" · {}", c.label())).unwrap_or_default();
+            let global_continue = self.config.compact.continue_in();
+            let effective_continue = tab.effective_continue_in(global_continue);
+            let dest = if tab.auto.continue_in.is_some() {
+                format!(" · {}", effective_continue.label())
+            } else if tab.is_stream_tab() && global_continue == claude_switch_core::compact::ContinueIn::SameSession {
+                format!(" · {} (JSON tab)", effective_continue.label())
+            } else {
+                String::new()
+            };
             return Some(format!("Hand over at {label} ({source}){dest} · Right-click to change"));
         }
         let Target::Chat(Control::Detail(hit)) = target else { return None };

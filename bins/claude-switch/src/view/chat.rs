@@ -289,6 +289,7 @@ impl Chip {
 pub(crate) struct ClearGuard {
     pub job: u64,
     pub basis: Option<(std::path::PathBuf, crate::auto_handover::Stamp)>,
+    pub compact_in_place: bool,
 }
 
 impl ClearGuard {
