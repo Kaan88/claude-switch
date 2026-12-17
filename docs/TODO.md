@@ -54,6 +54,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Send now in the OpenCode chat** (owner, 2026-12-17, later). A message sent during an OpenCode turn is
+  steered in at the next step boundary ("Queued: goes in after the current step", only Take back). Claude tabs' Send now
+  is Claude Code's `chat:sendNow`: it hands the queue to the running turn at once and moves a running command to the
+  background, without stopping anything. OpenCode has no such call, so its Send now could only stop the current step
+  (like Stop) and start a new turn with the message: say so on the button, never promise Claude's behaviour. First
+  check on a live OpenCode 2.5.1 that an interrupted turn delivers the waiting inbox item at once and drops nothing.
 - **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
   (`bins/claude-switch/src/run.rs:598`) failed once on #108's head 550cc5ae in the local Windows release tests: running
   `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
@@ -87,6 +93,19 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   terminal's agent list did not show this background agent as running (chat view in that tab?).
 
 ## Logged review findings (not blocking)
+
+Fable review of v0.1.24..a6bdac95, 2026-12-17 (paths relative to `bins/claude-switch/src/`; it did not read
+`opencode_chat/session.rs`, `hub.rs`, `reducer.rs`, `view/chat/submission.rs` or `question/blocked.rs` in full):
+
+- **Unlikely (low)** — `resume_tabs_pictures.rs:142–160`, `resume_tabs_disk.rs:65`. One saved picture file removed or
+  changed from outside (antivirus, a cleaner, a partial backup) makes the whole tab snapshot unreadable at start: no
+  tab is offered, text-only ones included. Nothing is deleted. Load the rows and mark only that prompt unavailable.
+- **Unlikely (low)** — `opencode_chat/session/send.rs:880–922`. Take Back on an `UncertainConfirmed` message (a lost
+  POST, absent from inbox and messages) returns the text without asking the server again; if OpenCode registered it
+  late, sending it again (new id) delivers it twice.
+- **Unlikely (low)** — `view/opencode/mod.rs:3008–3018`. An armed handover has no deadline while OpenCode connects:
+  if the server comes up minutes later, the approved prompt is sent then. Add a deadline or a visible "will send when
+  connected" state.
 
 ### v0.1.27 release review, 2026-12-17
 
