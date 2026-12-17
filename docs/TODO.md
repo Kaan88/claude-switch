@@ -54,6 +54,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Windows test that once timed out in a full run** (2026-12-17): `state::tests::paste_writer_retries_after_a_contended_file_without_holding_the_ui_lock`
+  (`bins/claude-switch/src/state/tests.rs:210`) failed once with "pending writes should be retried" during the full
+  Windows release tests on #100's head 837c0634; it passed 20/20 alone and the full re-run passed. The writer retries
+  every 250 ms (`state.rs` `paste_writer`), so 5 s without a save means every retry failed: worth checking whether
+  `write_private`'s replace can fail on Windows while the test's 10 ms `Records::load` polling holds the file open
+  (a sharing violation), which would also hit a second window reading the file. Investigate; don't loosen the test.
 - **A subagent waiting on the model shows "Unknown"** (owner, 2026-12-16, after v0.1.25). Seen in
   a Sfera session: a background Opus subagent at high effort ("E2 fix+retime boxes 104-206") went
   from Running to "? Unknown" while its timer kept counting. Its transcript ended with a tool
