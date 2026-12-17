@@ -54,6 +54,15 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Typing "3" shows a wrong glyph in the message box** (owner, 2026-12-17, later). In a Claude tab, and also in an
+  OpenCode chat, typing `3` showed a character like Devanagari/Gujarati (२/ર) instead of "3". Both message boxes
+  share the editor and text drawing, so look there: font fallback or glyph lookup for that character (maybe only the
+  first character typed). First check other digits and letters, both themes and scales.
+- **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17): branch
+  `fix/opencode-hide-magic-tags` (10fd4098) hides them in the renderer; its review still found likely gaps (a
+  `[dropped` prefix flashing while streaming, tags left in later table cells by the renderer's sparse source marks,
+  the fence-after-indented-line case) and unlikely ones (selection Copy of an unfinished tag, a tag cut by the 2 MiB
+  truncation). Finish there.
 - **Send now in the OpenCode chat** (owner, 2026-12-17, later). A message sent during an OpenCode turn is
   steered in at the next step boundary ("Queued: goes in after the current step", only Take back). Claude tabs' Send now
   is Claude Code's `chat:sendNow`: it hands the queue to the running turn at once and moves a running command to the
