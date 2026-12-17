@@ -74,6 +74,7 @@ $reviewedGit = @(
     'git+https://github.com/Kaan88/winit?rev=89ace86e65387b44cec55730e5691e894b451722#89ace86e65387b44cec55730e5691e894b451722'
     'git+https://github.com/Kaan88/softbuffer?rev=dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9#dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9'
     'git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99'
+    'git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b'
 )
 # These exact registry releases ship no licence text of their own (it is in their repository, or
 # nowhere): the text below, in tools/notice-assets, was checked against each one's manifest and

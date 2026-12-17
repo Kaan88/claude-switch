@@ -240,10 +240,42 @@ fn table_fits(doc: &Document, table: u32) -> bool {
     rows.saturating_mul(columns) <= MAX_TABLE_CELLS
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many blocks [`validate_structure`] looked at on this thread, for the test that its
+    /// work grows with the message, not with its square.
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a block [`validate_structure`] looks at (tests only).
+#[inline]
+fn visited() {
+    #[cfg(test)]
+    VISITS.with(|v| v.set(v.get() + 1));
+}
+
 /// Whether `doc` uses only block and span kinds a sent bubble renders safely and completely
-/// (no HTML, picture, footnote, math, non-web link, or table past the renderer's caps).
+/// (no HTML, picture, footnote, math, non-web link, table past the renderer's caps, list item or
+/// heading without text, or empty quote).
 fn validate_structure(doc: &Document) -> bool {
     for (index, block) in doc.blocks.iter().enumerate() {
+        visited();
+        // A list item or heading with no text, or a quote with nothing in it, draws only its mark
+        // (a number, a bullet, a bar) or nothing, and the bubble is measured by what it holds:
+        // "3." sent alone showed a "3" cut off at the foot of a bubble as wide as the column, "#"
+        // an empty one (owner, 2026-12-17). Such a message is shown as typed.
+        let bare = match block.kind {
+            BlockKind::ListItem { .. } | BlockKind::Heading { .. } => {
+                doc.text.get(block.text.start as usize..block.text.end as usize).is_none_or(|t| t.trim().is_empty())
+            }
+            BlockKind::BlockQuote | BlockKind::Alert(_) => {
+                doc.children(index as u32).inspect(|_| visited()).next().is_none()
+            }
+            _ => false,
+        };
+        if bare {
+            return false;
+        }
         match block.kind {
             BlockKind::Paragraph { .. }
             | BlockKind::Plain
@@ -1685,6 +1717,51 @@ mod tests {
         assert_eq!(typed_lines("- ~~~sh\n  echo one\n  echo two\n  ~~~"), "- ~~~sh\n  echo one\n  echo two\n  ~~~");
         assert_eq!(typed_lines("`a\nb`"), "`a\nb`");
         assert_eq!(typed_lines("check `a\nb` now\nnext"), "check `a\nb` now  \nnext");
+    }
+
+    /// The check for empty quotes looks at each quote's own first child only: the blocks a
+    /// message of many quotes is checked by grow with the message, not with its square (review of
+    /// 0d469a1f: a scan of every block per quote made 10,000 quotes 100 million steps).
+    #[test]
+    fn a_message_of_many_quotes_is_checked_in_linear_work() {
+        let visits = |quotes: usize| {
+            let doc = safe_document(&">x\n\n".repeat(quotes));
+            VISITS.with(|v| v.set(0));
+            assert!(validate_structure(&doc));
+            (VISITS.with(std::cell::Cell::get), doc.blocks.len())
+        };
+        for quotes in [1, 10, 1_000, 10_000] {
+            let (seen, blocks) = visits(quotes);
+            assert!(blocks >= 2 * quotes, "{quotes} quotes: {blocks} blocks");
+            assert!(seen <= blocks + quotes, "{quotes} quotes: {seen} blocks looked at for {blocks}");
+        }
+    }
+
+    /// The rows the list numbers of `raw` are inked on when it is drawn as an answer, in the marker
+    /// column (left of where an item's text starts).
+    fn answer_marker_rows(raw: &str) -> Vec<u32> {
+        let preview = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let (w, h) = (400u32, preview.height().ceil() as u32 + 40);
+        let mut bmp = mdshared_text::Bitmap::new(w, h);
+        bmp.clear([255, 255, 255]);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, w as f32, preview.height());
+        preview.draw(&mut p, area, area, None, &LIGHT);
+        let inked = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            bmp.pixels[i..i + 3].iter().any(|&c| c < 200)
+        };
+        let left = (0..w).find(|&x| (0..h).any(|y| inked(x, y))).unwrap_or(0);
+        (0..h).filter(|&y| (left..left + 14).any(|x| inked(x, y))).collect()
+    }
+
+    /// An answer ending in an empty list item ("2." while the next item streams in) keeps its last
+    /// number whole: the renderer gives the item its number's line, which the answer is measured by.
+    #[test]
+    fn an_answer_ending_in_an_empty_list_item_shows_its_number_whole() {
+        assert_eq!(answer_marker_rows("1. a\n2."), answer_marker_rows("1. a\n2. b"));
+        assert_eq!(answer_marker_rows("- a\n-"), answer_marker_rows("- a\n- b"));
     }
 
     /// What a sent message would show, or `None` when it is drawn as typed.

@@ -16,9 +16,9 @@ mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4
 mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7" }
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7" }
 mdshared-highlight = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7" }
-mdview-preview = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99" }
-mdview-render = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99" }
-mdview-core = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99" }
+mdview-preview = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "3061d5d05b16b0821cbf9c28635aafcf404d0a0b" }
+mdview-render = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "3061d5d05b16b0821cbf9c28635aafcf404d0a0b" }
+mdview-core = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "3061d5d05b16b0821cbf9c28635aafcf404d0a0b" }
 png = "0.18"
 # Whether two paths are one file (the native claude.exe, a running process's image).
 same-file = "1"

@@ -148,6 +148,73 @@ fn sent_links_and_code_render_as_in_answers_and_copy_keeps_the_sent_text() {
     }
 }
 
+/// A message that is only a list number, a bullet, a heading's or a quote's mark, or a list with
+/// an empty item, is shown as typed (owner, 2026-12-17: "3." showed a "3" cut off at the foot of a
+/// bubble as wide as the column, read as another script's letter): the renderer draws such a mark
+/// below or without the text the bubble is measured by.
+#[test]
+fn a_message_of_bare_markdown_marks_is_shown_whole_as_typed() {
+    const REFERENCE: &str = "3";
+    let scratch = crate::testing::Scratch::new("cs-sent-bare-marks");
+    let dir = scratch.to_path_buf();
+    let bare = ["3.", "3)", "-", "+", "#", ">", "- [ ] ", "1. a\n2."];
+    let extra: Vec<Value> = bare.iter().chain([&REFERENCE]).enumerate().map(|(i, raw)| sent(i as u8, raw)).collect();
+    let path = fixture(&dir, &extra);
+    let (theme_dark, theme_light) = (mdshared_ui::theme::DARK, mdshared_ui::theme::LIGHT);
+    for (name, pal) in [("sent-bare-dark", theme_dark), ("sent-bare-light", theme_light)] {
+        let mut model = model(&path, &dir);
+        let mut ui = Ui::default();
+        let bmp = paint(&mut ui, &mut model, &pal, name);
+        let max = ui.body.w * 0.8;
+        for raw in bare {
+            let row = ui
+                .rows
+                .iter()
+                .find(|r| r.style == Style::Prompt && r.body.as_ref().is_some_and(|b| b.raw() == raw))
+                .unwrap_or_else(|| panic!("{name}: {raw:?}"));
+            let text = row.body.as_ref().unwrap();
+            assert!(text.preview().is_none(), "{name}: {raw:?} as typed");
+            assert_eq!(text.text(), raw, "{name}");
+            assert!(row.geo.w < max - 40.0, "{name}: {raw:?} in a bubble of {} of {max}", row.geo.w);
+            let lines = raw.lines().count() as f32;
+            assert!(text.height() >= 19.0 * lines, "{name}: {raw:?} is {} tall", text.height());
+        }
+        // On screen the whole "3." is drawn, measured against a plain "3" in the same picture (so
+        // nothing here depends on the platform's font): the 3's ink starts and ends where the plain
+        // 3's does, the full stop beside it, in a text box as tall as the plain one, and the box's
+        // last row is clear, so nothing is cut at the foot of the text.
+        let bubble = crate::view::look::bubble(&pal);
+        let ink = |raw: &str| {
+            let row = ui.rows.iter().find(|r| r.body.as_ref().is_some_and(|b| b.raw() == raw)).unwrap();
+            let top = ui.body.y + row.top - ui.offset;
+            let frame = Rect::new(ui.body.x + row.geo.x, top, row.geo.w, row.h);
+            assert!(frame.y >= 0.0 && frame.bottom() <= 900.0, "{name}: {raw:?} drawn on screen ({frame:?})");
+            // The text box only: the bubble's rounded corners blend into the page above and below it.
+            let (ty, height) = ((top + row.geo.ty).round() as u32, row.body.as_ref().unwrap().height().round() as u32);
+            let (mut rows, mut right) = (Vec::new(), 0);
+            for dy in 0..height {
+                let line = pixels(&bmp, Rect::new(frame.x + 4.0, (ty + dy) as f32, frame.w - 8.0, 1.0));
+                let inked = |c: &[u8; 3]| !near(*c, bubble, 24) && !near(*c, pal.page, 24);
+                if let Some(x) = line.iter().rposition(inked) {
+                    rows.push(dy);
+                    right = right.max(x);
+                }
+            }
+            assert!(!rows.is_empty(), "{name}: no ink for {raw:?} in {frame:?}");
+            (rows, height, right)
+        };
+        let (marks, height, right) = ink("3.");
+        let (plain, plain_height, plain_right) = ink(REFERENCE);
+        let (first, last) = (marks[0], marks[marks.len() - 1]);
+        let (plain_first, plain_last) = (plain[0], plain[plain.len() - 1]);
+        let whole = first.abs_diff(plain_first) <= 1 && last.abs_diff(plain_last) <= 1;
+        assert!(whole, "{name}: \"3.\" inked on rows {marks:?}, a plain 3 on {plain:?}");
+        assert_eq!(height, plain_height, "{name}: \"3.\" in a text box as tall as a plain line");
+        assert!(last + 1 < height, "{name}: \"3.\" cut at the foot of its text box ({marks:?} of {height})");
+        assert!(right > plain_right, "{name}: the full stop beside the 3 ({right} beside {plain_right})");
+    }
+}
+
 const MARKDOWN: &str = "## Plan for the **release**\n\n- check `cargo test`\n- read the *notes*\n  - then ~~skip~~ ship\n\n> Quoted: keep `pkg/__init__.py` as is\n\n| step | who |\n|---|:-:|\n| build | CI |\n| tag | me |";
 const DUNDER: &str = "**Fix** pkg/__init__.py and src/**/foo";
 const GLOBS: &str = "**Fix** src/**/foo and test/**/bar";
