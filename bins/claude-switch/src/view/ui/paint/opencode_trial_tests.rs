@@ -577,7 +577,7 @@ fn opencode_copy_keeps_magic_context_tags_only_in_code() {
     let mut ui = new_chat_ui(&DARK);
     draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
     let button = ui.hits.iter().rev().find(|(_, a)| matches!(a, Action::CopyMessage(_))).unwrap().0;
-    assert_eq!(click(&mut ui, &mut model, button), Release::Copy("Use `§3§` here.\n\n```txt\n§4§\n```".into()));
+    assert_eq!(click(&mut ui, &mut model, button), Release::Copy("\nUse `§3§` here.\n\n```txt\n§4§\n```".into()));
 }
 
 #[test]

@@ -44,6 +44,8 @@ pub(crate) struct TextStreamPart {
     // Projection visits the whole transcript. Cache only a changed display string,
     // leaving the original available for deltas and snapshot reconciliation.
     display: OnceCell<Option<String>>,
+    /// Where the retained model text ends if the byte limit cut this part.
+    truncated_at: Option<usize>,
     /// Generation in which `.started` was observed; deltas append ONLY when this equals the
     /// current generation and `!gapped && !ended`.
     pub started_in_gen: Option<u64>,
@@ -53,11 +55,31 @@ pub(crate) struct TextStreamPart {
 
 impl TextStreamPart {
     fn new(started_in_gen: Option<u64>) -> Self {
-        Self { text: String::new(), display: OnceCell::new(), started_in_gen, ended: false, gapped: false }
+        Self {
+            text: String::new(),
+            display: OnceCell::new(),
+            truncated_at: None,
+            started_in_gen,
+            ended: false,
+            gapped: false,
+        }
+    }
+
+    fn filtered(&self) -> Option<&String> {
+        self.display
+            .get_or_init(|| {
+                // The truncation notice isn't part of the model's output. A tag cut
+                // at the byte limit is still incomplete even after the part ends.
+                let end = self.truncated_at.unwrap_or(self.text.len());
+                let mut shown = tags::hide(&self.text[..end], !self.ended || self.truncated_at.is_some())?;
+                shown.push_str(&self.text[end..]);
+                Some(shown)
+            })
+            .as_ref()
     }
 
     fn display_text(&self) -> &str {
-        self.display.get_or_init(|| tags::hide(&self.text, !self.ended)).as_deref().unwrap_or(&self.text)
+        self.filtered().unwrap_or(&self.text)
     }
 
     fn finish(&mut self) {
@@ -74,7 +96,7 @@ impl TextStreamPart {
             return false;
         }
         if self.started_in_gen == Some(generation) && !self.gapped {
-            if self.text.len() < MAX_PART_TEXT_BYTES {
+            if self.truncated_at.is_none() {
                 self.display.take();
                 let room = MAX_PART_TEXT_BYTES.saturating_sub(self.text.len());
                 if delta.len() <= room {
@@ -85,7 +107,10 @@ impl TextStreamPart {
                         end -= 1;
                     }
                     self.text.push_str(&delta[..end]);
-                    self.text.push_str(PART_TRUNCATED_SUFFIX);
+                    self.truncated_at = Some(self.text.len());
+                    if room > 0 {
+                        self.text.push_str(PART_TRUNCATED_SUFFIX);
+                    }
                 }
                 return true;
             }
@@ -99,7 +124,9 @@ impl TextStreamPart {
     fn set_text(&mut self, text: &str, completed: bool) -> bool {
         let bounded = bound_part_text(text);
         let mut changed = false;
-        if self.text != bounded {
+        let truncated_at = (text.len() > MAX_PART_TEXT_BYTES).then(|| bounded.len() - PART_TRUNCATED_SUFFIX.len());
+        if self.text != bounded || self.truncated_at != truncated_at {
+            self.truncated_at = truncated_at;
             self.text = bounded;
             self.display.take();
             changed = true;
@@ -226,7 +253,9 @@ impl AssistantMessage {
 impl AssistantPart {
     fn approx_bytes(&self) -> usize {
         match &self.kind {
-            AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => t.text.len() + 64,
+            AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => {
+                t.text.len() + t.filtered().map_or(0, String::capacity) + 64
+            }
             AssistantPartKind::Tool(tool) => tool.approx_bytes(),
         }
     }
@@ -635,6 +664,7 @@ impl Conversation {
                 }
             }
             self.dirty = true;
+            self.recompute_bytes_and_trim();
         }
     }
 
@@ -1918,4 +1948,38 @@ fn civil_from_days(z: i64) -> Option<(i64, u32, u32)> {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     Some((year, m as u32, d as u32))
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    #[test]
+    fn counts_the_filtered_copy_before_projection() {
+        let mut chat = Conversation::default();
+        let raw = format!("§1§ {}", "x".repeat(1024));
+        chat.on_text_ended("a", 0, false, &raw, None);
+        let bytes = chat.total_bytes();
+        assert!(bytes >= raw.len() + 1024);
+        chat.take_update().unwrap();
+        assert_eq!(chat.total_bytes(), bytes);
+    }
+
+    #[test]
+    fn truncation_hides_cut_tags_in_deltas_and_snapshots() {
+        for (stream, partial) in [(true, "§12"), (false, "[dropped §12")] {
+            let limit = if stream { MAX_PART_TEXT_BYTES } else { MAX_PART_TEXT_BYTES - PART_TRUNCATED_SUFFIX.len() };
+            let prefix = "x".repeat(limit - partial.len());
+            let raw = format!("{prefix}{partial}345§]{}", "y".repeat(100));
+            let mut part = TextStreamPart::new(Some(1));
+            if stream {
+                part.append_delta(1, &raw);
+                part.finish();
+            } else {
+                part.apply_snapshot(&raw, true, 1);
+            }
+            assert_eq!(part.text.strip_suffix(PART_TRUNCATED_SUFFIX).unwrap().len(), limit);
+            assert!(part.display_text().strip_suffix(PART_TRUNCATED_SUFFIX).unwrap() == prefix);
+        }
+    }
 }
