@@ -1661,6 +1661,10 @@ impl OpenCodePane {
             ComposerAction::Unused => None,
             ComposerAction::Taken => None,
             ComposerAction::Redraw => Some(PaneEvent::Redraw),
+            ComposerAction::Inserted => {
+                self.blur_conversation();
+                Some(PaneEvent::Redraw)
+            }
             ComposerAction::Send(text) => {
                 if let Some(rev) = self.status.revert.clone() {
                     if self.status.revert_busy.is_some() {
@@ -2458,7 +2462,6 @@ impl OpenCodePane {
 
         // 2. Composer popup (model/agent picker, slash menu, or editor context menu).
         if self.composer.popup_open() {
-            self.blur_conversation();
             let outgoing_count = self.outgoing_count();
             let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
             return self.handle_composer_action(act, now);
@@ -2587,7 +2590,6 @@ impl OpenCodePane {
         let outgoing_count = self.outgoing_count();
         let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
         if act.taken() {
-            self.blur_conversation();
             return self.handle_composer_action(act, now);
         }
 
@@ -2655,7 +2657,6 @@ impl OpenCodePane {
         if self.model.agent.is_some() {
             return None;
         }
-        self.blur_conversation();
         let act = self.composer.text_input(text);
         self.handle_composer_action(act, now)
     }
@@ -2680,12 +2681,12 @@ impl OpenCodePane {
         if self.model.agent.is_some() {
             return None;
         }
-        self.blur_conversation();
         if self.composer.picker_has_filter() {
             let act = self.composer.text_input(text);
             return self.handle_composer_action(act, now);
         }
-        self.composer.paste_text(text.to_owned(), html.map(str::to_owned), false).then_some(PaneEvent::Redraw)
+        let act = self.composer.paste_text(text.to_owned(), html.map(str::to_owned), false);
+        self.handle_composer_action(act, now)
     }
 
     #[cfg(test)]
@@ -3142,7 +3143,7 @@ impl OpenCodePane {
     }
 
     fn paste_into_composer(&mut self, plain: String, html: Option<String>, as_plain: bool) -> bool {
-        self.composer.paste_text(plain, html, as_plain)
+        self.composer.paste_text(plain, html, as_plain).taken()
     }
 
     pub fn set_panel_open(&mut self, open: bool) {

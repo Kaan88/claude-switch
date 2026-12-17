@@ -630,7 +630,7 @@ impl Ui {
             }
             KeyName::Escape if self.selection.is_some() => {
                 self.selection = None;
-                self.focused = false;
+                self.focused = self.chat;
             }
             _ => return false,
         }

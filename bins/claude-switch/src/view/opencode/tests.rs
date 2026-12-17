@@ -695,6 +695,36 @@ fn navigation_pane(port: &FakePort, now: Instant) -> OpenCodePane {
 }
 
 #[test]
+fn transcript_keeps_page_navigation_after_shortcuts_and_arrows() {
+    let now = Instant::now();
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    for key in [
+        KeyName::Char('f'),
+        KeyName::Char('c'),
+        KeyName::Char('a'),
+        KeyName::Escape,
+        KeyName::Left,
+        KeyName::Right,
+        KeyName::Up,
+        KeyName::Down,
+    ] {
+        let mut pane = navigation_pane(&FakePort::new(), now);
+        let conv = pane.layout.conv;
+        click(&mut pane, conv, now);
+        if matches!(key, KeyName::Char('c') | KeyName::Escape) {
+            pane.key(Some(&KeyName::Char('a')), ctrl, None, false, now);
+            assert!(pane.ui.has_selection());
+        }
+        let mods = if matches!(key, KeyName::Char(_)) { ctrl } else { Mods::default() };
+        pane.key(Some(&key), mods, None, false, now);
+        let before = pane.ui.offset();
+        pane.key(Some(&KeyName::PageUp), Mods::default(), None, false, now);
+        assert!(pane.ui.offset() < before, "PageUp after {key:?}");
+        assert_eq!(pane.draft(), "abc\ndef\nghi");
+    }
+}
+
+#[test]
 fn typing_after_a_transcript_click_returns_navigation_to_the_draft() {
     let now = Instant::now();
     for input in ["key", "text", "paste", "ime"] {
