@@ -115,6 +115,17 @@ impl AsksState {
         }
     }
 
+    pub(super) fn pending_sessions(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().filter(|e| !e.settled_in(&self.lists)).map(|e| e.key.session.as_str())
+    }
+
+    pub(super) fn forget_child(&mut self, id: &str) {
+        self.children.remove(id);
+        let lists = Arc::make_mut(&mut self.lists);
+        lists.permissions.remove(id);
+        lists.forms.remove(id);
+    }
+
     pub(super) fn is_owned_session(&self, root: Option<&str>, sid: &str) -> bool {
         root == Some(sid) || self.children.contains_key(sid)
     }

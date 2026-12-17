@@ -136,7 +136,8 @@ Paths are relative to `bins/claude-switch/src/`.
 - **High, unlikely** — `opencode_chat/session.rs` and `opencode_chat/session/asks.rs`.
   Keep a child transcript open and reconnect to a replacement database that reuses
   both the root and child IDs but changes their parent relationship. The reader
-  can request history using the previous connection's confirmed ancestry. Reconfirm
+  can request history using the previous connection's confirmed ancestry. The same
+  retained membership can route a new permission or question to the old tab. Reconfirm
   the chain before resuming the reader or routing requests on a replacement server.
 - **Medium** — `view/ui/rows/compact.rs` and `opencode_chat/session/reducer.rs`.
   Open history with a synthetic subagent result on the newest page and its launch
@@ -371,6 +372,11 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **OpenCode child lookups in long chats.** Permission, question and descendant
+  reads now drain in batches, including children beyond the first 64. Active
+  children and unanswered requests stay visible when older history drops out.
+  An earlier result no longer ends a reused child's current run.
 
 - **OpenCode subagents shown as Unknown.** Switch now matches confirmed children
   beyond the first 64 and checks the full active snapshot, even when the child

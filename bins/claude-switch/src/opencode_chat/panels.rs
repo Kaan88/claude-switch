@@ -210,7 +210,7 @@ pub enum MagicContextDetailState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSnapshot {
     pub shells: Vec<Shell>,
-    pub children: Vec<Child>,
+    pub children: std::sync::Arc<Vec<Child>>,
     pub viewing: Option<String>,
     pub child_error: bool,
     pub context: ContextUsage,
@@ -437,7 +437,9 @@ pub fn parse_children_costs(body: &Value, expected_parent: &str) -> (Vec<(String
     let mut rows = Vec::new();
     for item in arr.iter().take(MAX_CHILDREN_PER_PAGE) {
         let Some(obj) = item.as_object() else { continue };
-        let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+        let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 512) else {
+            continue;
+        };
         if obj.get("parentID").and_then(Value::as_str) != Some(expected_parent) {
             continue;
         }
@@ -472,7 +474,7 @@ pub(crate) struct PanelTracker {
     root_cost_nanos: u64,
     descendant_costs: HashMap<String, u64>,
     known_descendants: HashSet<String>,
-    children_pages_loaded: usize,
+    children_pages_loaded: HashMap<String, usize>,
     revert_message_id: Option<String>,
 
     context: ContextUsage,
@@ -521,7 +523,7 @@ impl PanelTracker {
         self.magic_refresh_at = None;
         self.magic_sidebar_in_flight = false;
         self.magic_detail_in_flight = false;
-        self.children_pages_loaded = 0;
+        self.children_pages_loaded.clear();
         PanelActions { fetch_mcp: true, ..PanelActions::default() }
     }
 
@@ -580,13 +582,20 @@ impl PanelTracker {
             }
         }
         if let Some(cursor) = next_cursor
-            && self.children_pages_loaded < MAX_CHILD_PAGES
+            && self.children_pages_loaded.get(parent).copied().unwrap_or(0) < MAX_CHILD_PAGES
         {
-            self.children_pages_loaded += 1;
+            *self.children_pages_loaded.entry(parent.into()).or_default() += 1;
             actions.fetch_children.push((parent.to_owned(), Some(cursor)));
         }
         self.sync_costs();
         actions
+    }
+
+    pub fn forget_child(&mut self, id: &str) {
+        self.known_descendants.remove(id);
+        self.descendant_costs.remove(id);
+        self.children_pages_loaded.remove(id);
+        self.sync_costs();
     }
 
     pub fn register_child(&mut self, child_id: &str, cost: Option<u64>) {
@@ -875,7 +884,7 @@ impl PanelTracker {
     pub fn snapshot(&self) -> PanelSnapshot {
         PanelSnapshot {
             shells: vec![],
-            children: Vec::new(),
+            children: Default::default(),
             viewing: None,
             child_error: false,
             context: self.context.clone(),

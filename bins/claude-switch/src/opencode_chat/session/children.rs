@@ -2,10 +2,10 @@
 //! lookup, so retain bounded, timestamped evidence separately from membership.
 use super::*;
 use crate::opencode_chat::panels::{Child, ChildState as State, MAX_CHILDREN_PER_PAGE};
+use std::sync::Arc;
 
-// Limit speculative permission, form and descendant reads per sync. A long-lived
-// tab must still accept newly confirmed children after exhausting this budget.
-const MAX_CHILD_PROBES: usize = 64;
+// Active children, pending questions and the open reader do not count against history.
+const HISTORY: usize = 512;
 
 #[derive(Default)]
 pub(super) struct Children {
@@ -17,7 +17,9 @@ pub(super) struct Children {
     empty_leaves: HashSet<String>,
     reusable: HashSet<String>,
     queried: HashSet<String>,
-    deferred: HashSet<String>,
+    snapshot: Option<Arc<Vec<Child>>>,
+    waiting: HashSet<String>,
+    execution: HashMap<String, i64>,
     facts: Vec<(String, String, i64, State)>,
     pub open: Option<Reader>,
 }
@@ -40,17 +42,66 @@ fn state(s: &Value) -> State {
     }
 }
 impl Children {
+    pub fn snapshot(&mut self, asks: &AsksState) -> Arc<Vec<Child>> {
+        let waiting: HashSet<_> = asks.pending_sessions().map(str::to_owned).collect();
+        if self.waiting != waiting {
+            self.waiting = waiting;
+            self.snapshot = None;
+        }
+        self.snapshot
+            .get_or_insert_with(|| {
+                let mut rows = self.rows.clone();
+                for row in &mut rows {
+                    if self.waiting.contains(&row.id) {
+                        row.state = State::Waiting;
+                    }
+                }
+                Arc::new(rows)
+            })
+            .clone()
+    }
+
+    pub fn trim(&mut self, asks: &AsksState) -> Vec<String> {
+        if self.rows.len() <= HISTORY {
+            return Vec::new();
+        }
+        let protected: HashSet<_> = asks.pending_sessions().chain(self.open.iter().map(|r| r.id.as_str())).collect();
+        let mut history: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|r| !r.state.active() && !protected.contains(r.id.as_str()))
+            // Prefer settled turns over children whose start event is still in flight.
+            .map(|r| ((r.ended.is_none(), r.ended.unwrap_or(r.started)), r.id.as_str()))
+            .collect();
+        let excess = history.len().saturating_sub(HISTORY);
+        if excess == 0 {
+            return Vec::new();
+        }
+        history.sort_by_key(|r| r.0);
+        let removed: Vec<String> = history.into_iter().take(excess).map(|(_, id)| id.to_owned()).collect();
+        self.rows.retain(|r| !removed.contains(&r.id));
+        self.snapshot = None;
+        for id in &removed {
+            self.updated.remove(id);
+            self.empty_leaves.remove(id);
+            self.reusable.remove(id);
+            self.queried.remove(id);
+            self.execution.remove(id);
+            self.active.remove(id);
+        }
+        removed
+    }
+
     // Only reuse a complete, unchanged leaf with no pending requests.
     // Branches still need a lookup: a grandchild can change independently.
     pub fn reconnecting(&mut self, asks: &AsksState) {
         self.active.clear();
         self.queried.clear();
-        self.deferred.clear();
         self.reusable.retain(|id| self.empty_leaves.contains(id));
-        let pending = asks.snapshot();
+        let pending: HashSet<_> = asks.pending_sessions().collect();
         for row in &self.rows {
             let id = &row.id;
-            if row.state.active() || pending.iter().any(|a| a.key().session == *id) {
+            if row.state.active() || pending.contains(id.as_str()) {
                 self.reusable.remove(id);
             } else if self.empty_leaves.contains(id)
                 && asks.lists.permissions.get(id).is_some_and(|l| l.ids.is_empty())
@@ -74,6 +125,10 @@ impl Children {
                 continue;
             }
             self.confirm(id, parent, child, None);
+            if let Some(busy) = child["time"]["busy"].as_i64() {
+                let last = self.execution.entry(id.into()).or_default();
+                *last = (*last).max(busy);
+            }
             // A result can be outside the loaded message page. Only a settled
             // execution is evidence here: busy timestamps survive server crashes.
             if let Some(idle) = child["time"]["idle"].as_i64()
@@ -82,12 +137,6 @@ impl Children {
                 && matches!(child["outcome"].as_str(), Some("succeeded" | "failed" | "interrupted"))
             {
                 self.record(parent, id, idle, state(&child["outcome"]));
-            }
-            if self.queried.len() >= MAX_CHILD_PROBES && !self.is_active(id) {
-                if !self.queried.contains(id) {
-                    self.deferred.insert(id.to_owned());
-                }
-                continue;
             }
             if !self.queried.insert(id.to_owned()) {
                 continue;
@@ -105,6 +154,10 @@ impl Children {
         }
         refresh
     }
+    pub fn tracks(&self, id: &str) -> bool {
+        self.active.contains_key(id)
+    }
+
     fn is_active(&self, id: &str) -> bool {
         self.active.get(id).is_some_and(|(s, _)| s.active())
     }
@@ -123,14 +176,17 @@ impl Children {
         for row in &mut self.rows {
             if self.active.contains_key(&row.id) {
                 let reused = self.reusable.remove(&row.id) && self.queried.contains(&row.id);
-                if self.deferred.remove(&row.id) || reused {
-                    self.queried.insert(row.id.clone());
+                if reused {
                     self.empty_leaves.remove(&row.id);
                     refresh.push(row.id.clone());
+                }
+                if row.state != State::Running {
+                    self.snapshot = None;
                 }
                 row.state = State::Running;
                 row.ended = None;
             } else if row.state.active() {
+                self.snapshot = None;
                 row.state = State::Unknown;
             }
         }
@@ -151,6 +207,7 @@ impl Children {
             ..Default::default()
         };
         if let Some((_, _, time, s)) = self.facts.iter().find(|(p, c, ..)| p == parent && c == id) {
+            self.execution.insert(id.into(), *time);
             row.state = *s;
             row.ended = (!s.active()).then_some(*time);
         }
@@ -159,10 +216,14 @@ impl Children {
             row.ended = ended;
         }
         self.empty_leaves.remove(parent);
+        self.snapshot = None;
         self.rows.push(row);
     }
     fn record(&mut self, parent: &str, id: &str, time: i64, state: State) {
         if id.is_empty() || id.len() > 512 || state == State::Unknown {
+            return;
+        }
+        if self.execution.get(id).is_some_and(|t| *t > time) {
             return;
         }
         if let Some(i) = self.facts.iter().position(|(p, c, ..)| p == parent && c == id) {
@@ -176,6 +237,11 @@ impl Children {
         }
         self.facts.push((parent.into(), id.into(), time, state));
         if let Some(row) = self.rows.iter_mut().find(|r| r.id == id && r.parent == parent) {
+            self.execution.insert(id.into(), time);
+            if state == row.state && row.ended == (!state.active()).then_some(time) {
+                return;
+            }
+            self.snapshot = None;
             if state.active() && row.ended.is_some() {
                 row.started = time
             }
@@ -198,13 +264,17 @@ impl Children {
     pub fn history(&mut self, parent: &str, body: &Value) {
         for m in body["data"].as_array().into_iter().flatten().rev() {
             let time = m["time"]["created"].as_i64().unwrap_or_default();
-            if m["type"] == "synthetic" {
+            // The active endpoint gives no timestamp. A previous turn's
+            // result cannot finish the execution it just confirmed.
+            if m["type"] == "synthetic" && !m["metadata"]["childID"].as_str().is_some_and(|id| self.is_active(id)) {
                 self.result(parent, &m["metadata"], time)
             }
             for part in m["content"].as_array().into_iter().flatten() {
                 if part["name"] == "subagent" {
                     let meta = &part["state"]["metadata"];
-                    if !state(&meta["status"]).active() {
+                    if !state(&meta["status"]).active()
+                        && !meta["sessionID"].as_str().is_some_and(|id| self.is_active(id))
+                    {
                         self.launch(parent, meta, time);
                     }
                 }

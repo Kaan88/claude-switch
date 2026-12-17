@@ -17,6 +17,7 @@ use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport};
 
 use super::service::Registration;
+use crate::opencode_chat::panels::MAX_CHILDREN_PER_PAGE;
 use crate::opencode_chat::types::{Decision, ModelRef, Request, RequestError, RevertWriteBlock};
 
 const USER_AGENT: &str = concat!("claude-switch/", env!("CARGO_PKG_VERSION"));
@@ -528,7 +529,10 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
             validate_id(parent)?;
             Ok(EncodedRequest {
                 method: HttpMethod::Get,
-                path_and_query: format!("/api/session?parentID={}", percent_encode(parent)),
+                path_and_query: format!(
+                    "/api/session?parentID={}&limit={MAX_CHILDREN_PER_PAGE}",
+                    percent_encode(parent)
+                ),
                 body: None,
             })
         }
@@ -537,7 +541,7 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
             Ok(EncodedRequest {
                 method: HttpMethod::Get,
                 path_and_query: format!(
-                    "/api/session?parentID={}&cursor={}",
+                    "/api/session?parentID={}&limit={MAX_CHILDREN_PER_PAGE}&cursor={}",
                     percent_encode(parent),
                     percent_encode(cursor)
                 ),

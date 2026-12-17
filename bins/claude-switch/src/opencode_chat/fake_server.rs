@@ -257,7 +257,7 @@ impl FakeServer {
         for suffix in ["message", "inbox", "permission", "form", "diff"] {
             self.on_empty_array(format!("/api/session/{session}/{suffix}"));
         }
-        self.on_empty_array(format!("/api/session?parentID={session}"));
+        self.on_empty_array(format!("/api/session?parentID={session}&limit=64"));
     }
 
     pub fn history_hub(&self, root: &Path, capacity: Option<usize>) -> super::hub::Hub {

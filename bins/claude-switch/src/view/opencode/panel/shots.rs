@@ -234,7 +234,7 @@ fn sample_diff_files() -> Vec<FileDiffItem> {
 fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
     PanelSnapshot {
         shells: vec![],
-        children: vec![],
+        children: Default::default(),
         viewing: None,
         child_error: false,
         context: ContextUsage {
@@ -772,7 +772,8 @@ fn opencode_compact_shots() {
                     ended: (i == 1).then_some(now - 7000),
                     ..Default::default()
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
         pane.model.compact = Some(pane.status.panels.children.clone());
         pane.model.set_items(items);
         use crate::opencode_chat::panels::Shell;

@@ -1042,7 +1042,7 @@ fn the_typed_text_is_what_stands_around_the_pastes() {
 
 fn compact_titles(items: Vec<Item>) -> Vec<String> {
     let mut model = Model::in_memory();
-    model.compact = Some(vec![]);
+    model.compact = Some(Default::default());
     model.set_items(items.into_iter().enumerate().map(|(i, item)| (id(i as u64), item)));
     let open = BTreeSet::new();
     let tools = BTreeSet::new();
