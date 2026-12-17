@@ -3,7 +3,6 @@
 ## Unreleased
 
 - Fixed thin horizontal gaps between added or removed lines in expanded file edits in Claude and OpenCode chats.
-- **OpenCode chat** groups tools and notices into expandable Compact summaries. Open a subagent from its timeline row or the Agents rail to follow its live, read-only transcript and return with Back.
 - **OpenCode chat** groups tools and notices into expandable Compact summaries. Open a subagent from its timeline row or the Agents tab to follow its live, read-only transcript and return with Back. The side panel also has Tasks, Shells and Files tabs, with running counts for agents and shells.
 
 ## 0.1.25 (2026-12-17)
