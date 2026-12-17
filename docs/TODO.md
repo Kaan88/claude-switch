@@ -65,21 +65,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
   keep the failed try's recordings and see what the idle screen showed.
-- **Send now in the OpenCode chat** (owner, 2026-12-17, later). A message sent during an OpenCode turn is
-  steered in at the next step boundary ("Queued: goes in after the current step", only Take back). Claude tabs' Send now
-  is Claude Code's `chat:sendNow`: it hands the queue to the running turn at once and moves a running command to the
-  background, without stopping anything. OpenCode has no such call, so its Send now could only stop the current step
-  (like Stop) and start a new turn with the message: say so on the button, never promise Claude's behaviour. First
-  check on a live OpenCode 2.5.1 that an interrupted turn delivers the waiting inbox item at once and drops nothing.
-- **Typing "3" shows a wrong glyph in the message box** (owner, 2026-12-17, later). In a Claude tab, and also in an
-  OpenCode chat, typing `3` showed a character like Devanagari/Gujarati (२/ર) instead of "3". Both message boxes
-  share the editor and text drawing, so look there: font fallback or glyph lookup for that character (maybe only the
-  first character typed). First check other digits and letters, both themes and scales.
-- **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17): branch
-  `fix/opencode-hide-magic-tags` (10fd4098) hides them in the renderer; its review still found likely gaps (a
-  `[dropped` prefix flashing while streaming, tags left in later table cells by the renderer's sparse source marks,
-  the fence-after-indented-line case) and unlikely ones (selection Copy of an unfinished tag, a tag cut by the 2 MiB
-  truncation). Finish there.
 - **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
   (`bins/claude-switch/src/run.rs:598`) failed once on #108's head 550cc5ae in the local Windows release tests: running
   `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
