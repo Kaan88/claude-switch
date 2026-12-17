@@ -338,6 +338,7 @@ impl AppState {
         if let Some(tab) = before.and_then(|id| self.tabs.get_mut(id)) {
             tab.focused_term_mut().stop_pointer();
             if let Some(pane) = &mut tab.pane {
+                pane.ui.suspend_motion();
                 pane.chat.end_drag(None);
             }
             if let Some(chat) = &mut tab.opencode_chat {
@@ -565,6 +566,8 @@ impl AppState {
                 let bell =
                     tab.attention.terminal(&mut tab.term.screen, r.output && rows, focused && shown == Some(tab.id));
                 pane.chat.output_rows(Instant::now(), r.output, rows, bell, &tab.term.screen);
+            } else if tab.opencode.is_some() && !tab.is_opencode_chat() && tab.term.screen.take_bell() {
+                tab.attention.signal(focused && shown == Some(tab.id));
             }
             w.strip |= r.ended;
             w.list |= r.ended;
@@ -934,6 +937,9 @@ impl AppState {
     /// The window got or lost the keyboard.
     pub fn term_focus(&mut self, on: bool) {
         self.window_focused = on;
+        if !on && let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+            pane.ui.suspend_motion();
+        }
         if self.opencode_chat_active() {
             self.opencode_chat_focus(Instant::now(), on);
             return;

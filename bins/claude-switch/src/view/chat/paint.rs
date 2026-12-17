@@ -323,7 +323,8 @@ impl AppState {
         } else {
             chat.terminal_card.shown().then(|| mdshared_ui::anim::Id::new("terminal"))
         };
-        pane.ui.motion.begin(now, motion, &pane.model, queued.messages.len() + queued.pending.len(), card);
+        let visible = !pane.ui.working_covered && !pane.ui.overlay_open() && chat.drawer == Drawer::Closed;
+        pane.ui.motion.begin(now, motion && visible, &pane.model, queued.messages.len() + queued.pending.len(), card);
         pane.ui.set_queued(queued);
         chat.queued_painted = chat.stream_queued.iter().map(|q| q.uuid.clone()).collect();
         // An empty conversation: the greeting of a new session (drawn below), or a quiet line

@@ -229,6 +229,8 @@ pub struct Chat {
     connected: bool,
     generation: u64,
     run: RunState,
+    turn_number: u64,
+    deleted: bool,
     loaded: bool,
     notice: Option<String>,
 
@@ -304,6 +306,8 @@ impl Chat {
             connected: false,
             generation: 0,
             run: RunState::Idle,
+            turn_number: 0,
+            deleted: false,
             loaded,
             notice: None,
             children: Default::default(),
@@ -720,6 +724,7 @@ impl Chat {
             }
             "session.deleted" => {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.deleted = true;
                     self.run = RunState::Idle;
                     self.notice = Some("This session was deleted on the OpenCode server.".to_owned());
                 }
@@ -3069,6 +3074,8 @@ impl Chat {
         Status {
             link: self.link.clone(),
             run: self.run.clone(),
+            turn_number: self.turn_number,
+            deleted: self.deleted,
             session: self.session.clone(),
             project: self.project.clone(),
             title: self.title.clone(),
@@ -3220,6 +3227,7 @@ impl Machine for Chat {
 
     fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect> {
         let mut effects = Vec::new();
+        let running = matches!(self.run, RunState::Running | RunState::Stopping);
         match input {
             Input::Connected { generation, version } => self.handle_connected(now, generation, version, &mut effects),
             Input::Link(link) => self.handle_link(link, &mut effects),
@@ -3229,6 +3237,10 @@ impl Machine for Chat {
             Input::Tick => self.handle_tick(now, &mut effects),
             Input::Resync => self.handle_resync(),
             Input::MagicContextReply { seq, reply } => self.panels.apply_magic_reply(seq, reply),
+        }
+        if !running && self.run == RunState::Running {
+            self.turn_number += 1;
+            self.deleted = false;
         }
         let oldest_snapshot = self
             .pending_calls

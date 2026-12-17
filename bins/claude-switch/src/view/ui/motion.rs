@@ -141,7 +141,8 @@ impl ChatMotion {
                 ..Self::default()
             };
         }
-        self.generation = model.loaded.then_some(model.generation);
+        // The first frame back must baseline any changes since the last hidden paint.
+        self.generation = (enabled && model.loaded).then_some(model.generation);
         self.now = enabled.then_some(now);
         self.moving = false;
         if queued > self.queued {
@@ -183,7 +184,7 @@ impl ChatMotion {
         let Some(now) = self.now else { return 1.0 };
         self.moving = true;
         let age = now.saturating_duration_since(*self.pulse.get_or_insert(now));
-        0.89 + 0.11 * (age.as_secs_f32() * std::f32::consts::TAU / PULSE.as_secs_f32()).cos()
+        0.86 + 0.14 * (age.as_secs_f32() * std::f32::consts::TAU / PULSE.as_secs_f32()).cos()
     }
 
     pub(super) fn gliding(&self) -> bool {
@@ -338,4 +339,4 @@ impl Layers {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(in crate::view) use tests::check_frames;
+pub(in crate::view) use tests::{check_frames, working_frames, working_prompt};

@@ -923,6 +923,20 @@ fn resting_app() -> (AppState, Arc<Fake>, u64) {
 }
 
 #[test]
+fn claude_working_frames() {
+    let (mut app, _fake, _) = resting_app();
+    crate::view::ui::motion::working_prompt(&mut tab(&mut app).pane.as_mut().unwrap().model);
+    let ui = &mut tab(&mut app).pane.as_mut().unwrap().ui;
+    ui.set_chat(true);
+    ui.set_working(Some(crate::view::working::Footer { label: "Working… (1s)".into(), stop: None }));
+    crate::view::ui::motion::working_frames("claude", |p, pal, area, now| {
+        app.layout_chat(area);
+        app.draw_chat_with(p, area, pal, now, true, true);
+        tab(&mut app).pane.as_ref().unwrap().ui.working_visible
+    });
+}
+
+#[test]
 fn claude_json_chat_motion() {
     let (mut app, _fake, _) = resting_app();
     tab(&mut app).pane.as_mut().unwrap().ui.set_chat(true);

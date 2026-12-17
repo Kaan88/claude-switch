@@ -363,6 +363,18 @@ fn opencode_switch_shots() {
 }
 
 #[test]
+fn opencode_working_frames() {
+    let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
+    pane.status = base_status();
+    pane.status.run = RunState::Running;
+    crate::view::ui::motion::working_prompt(&mut pane.model);
+    crate::view::ui::motion::working_frames("opencode", |p, pal, area, now| {
+        pane.draw(p, pal, area, now, true, true);
+        pane.ui.working_visible
+    });
+}
+
+#[test]
 fn opencode_chat_motion() {
     let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
     pane.status = base_status();

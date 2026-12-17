@@ -772,6 +772,7 @@ impl OpenCodePane {
         let changed = self.window_focused != focused;
         self.window_focused = focused;
         if !focused {
+            self.ui.suspend_motion();
             self.working_deadline = None;
             return self.lost_press() | self.revert.close() | changed;
         }
@@ -960,7 +961,8 @@ impl OpenCodePane {
         let bg_mouse = if popup { (-1.0, -1.0) } else { self.mouse };
 
         let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
-        self.ui.motion.begin(now, motion, &self.model, outgoing_rows.len(), card);
+        let visible = !self.ui.working_covered && !self.ui.overlay_open() && conv_rect.h > 0.;
+        self.ui.motion.begin(now, motion && visible, &self.model, outgoing_rows.len(), card);
         // 1. Conversation or empty-chat welcome.
         if welcome_rect.h > 0.0 || conv_rect.h <= 0.0 {
             self.ui.hide_conversation();
@@ -2814,6 +2816,10 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    fn attention_status(&self) -> Option<&Status> {
+        Some(&self.status)
+    }
+
     fn session_missing(&self) -> bool {
         self.status.session_missing
     }
@@ -2953,6 +2959,7 @@ impl ChatPane for OpenCodePane {
     }
 
     fn leave_tab(&mut self) {
+        self.ui.suspend_motion();
         self.lost_press();
         self.composer.leave_tab(self.terminal_picker);
         if !self.terminal_picker {

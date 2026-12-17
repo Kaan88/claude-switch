@@ -284,6 +284,11 @@ impl Ui {
         self.cache = None;
     }
 
+    /// Keep follow intent and the reader's offset, discard animation history.
+    pub(crate) fn suspend_motion(&mut self) {
+        self.motion = Default::default();
+    }
+
     pub fn set_chat(&mut self, chat: bool) {
         if self.chat != chat {
             self.chat = chat;
@@ -903,7 +908,8 @@ impl Ui {
         let alpha = if pulse { self.motion.working() } else { 1.0 };
         let bounds = Rect::new(body.x, cy - 13.0, room, 26.0);
         mdshared_ui::anim::pop(p, bounds, alpha, (0.0, 0.0), |p| {
-            super::working::draw_chat_line(p, pal, body.x, cy, &work.label, room);
+            let text = mdshared_ui::gfx::mix(pal.text, pal.accent, 1.0 - alpha);
+            super::working::draw_chat_line(p, &Palette { text, ..*pal }, body.x, cy, &work.label, room);
         });
         p.restore(clip);
     }

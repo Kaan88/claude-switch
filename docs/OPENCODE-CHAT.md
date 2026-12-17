@@ -41,6 +41,15 @@ again after a restart, live answers and reasoning, tool cards, message box and S
 questions, model and agent choice, project session search, and the same session in OpenCode's terminal
 as the fallback. There is no web view or OpenCode crate dependency.
 
+## Waiting for you
+
+OpenCode follows the same notification setting as Claude. A permission or question from
+the chat or a confirmed subagent, the end of a running turn (including failure), or a
+deleted session can mark a background tab or a tab in an unfocused window. The notice
+uses the tab name and “Waiting for you”. It includes no question, answer or error details.
+Looking at the tab clears its mark. Answering or rejecting the last request also clears
+it, as does starting the next turn. Terminal mode relies on a bell from OpenCode.
+
 ## Opening a session
 
 - Choose **New OpenCode tab…** in the top bar’s **⋯** menu or the command palette (Ctrl+K).

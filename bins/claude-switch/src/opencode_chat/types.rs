@@ -371,6 +371,9 @@ pub struct RequestList {
 pub struct Status {
     pub link: LinkState,
     pub run: RunState,
+    /// Survives adjacent status updates being coalesced, even a whole fast turn.
+    pub turn_number: u64,
+    pub deleted: bool,
     pub session: Option<String>,
     pub project: Option<String>,
     pub title: Option<String>,

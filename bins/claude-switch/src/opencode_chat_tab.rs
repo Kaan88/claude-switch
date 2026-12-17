@@ -182,6 +182,11 @@ pub trait ChatPane {
         Cursor::Default
     }
 
+    /// Latest server state after draining updates, including for background tabs.
+    fn attention_status(&self) -> Option<&crate::opencode_chat::types::Status> {
+        None
+    }
+
     /// Session title from OpenCode, if known; the tab strip falls back to the launch label when None.
     fn title(&self) -> Option<&str>;
 
@@ -1064,6 +1069,9 @@ impl AppState {
     pub fn opencode_chat_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
         let (shown_changed, strip_changed) = self.drain_opencode_chats(now);
+        if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {
+            self.attention_tick(cx);
+        }
         if shown_changed {
             cx.request_redraw_all();
         } else if strip_changed {
@@ -1083,6 +1091,14 @@ impl AppState {
         for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.opencode_chat else { continue };
             let d = pane.drain(now);
+            if d.changed
+                && let Some(status) = pane.attention_status()
+            {
+                let marked = tab.attention.marked;
+                let attended = self.window_focused && !self.notifications.hidden && active == Some(tab.id);
+                tab.attention.chat_status(status, attended);
+                strip_changed |= marked != tab.attention.marked;
+            }
             advance.push(tab.id);
             if d.changed && active == Some(tab.id) {
                 shown_changed = true;

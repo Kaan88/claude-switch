@@ -154,6 +154,61 @@ impl Harness {
     }
 }
 
+#[test]
+fn opencode_attention_requests_are_once_per_kind_session_and_id() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    let mut a = crate::attention::TabAttention::default();
+    h.feed(Input::Event {generation:1,event:json!({"id":"child","type":"session.created","data":{"sessionID":"ses_child","parentID":"ses_root","title":"sub"}})});
+    for sid in ["ses_other", "ses_root", "ses_child"] {
+        for (ask, reply) in [("permission.asked", "permission.replied"), ("form.created", "form.rejected")] {
+            let data = json!({"sessionID":sid,"id":"same","action":"shell","resources":["ls"],"save":[],"title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]});
+            h.feed(Input::Event { generation: 1, event: json!({"id":format!("{sid}-{ask}"),"type":ask,"data":data}) });
+            assert_eq!(a.observe_chat(&h.status, false), sid != "ses_other", "{sid} {ask}");
+            assert!(!a.observe_chat(&h.status, false));
+            assert_eq!(a.marked, sid != "ses_other");
+            h.feed(Input::Event {generation:1,event:json!({"id":format!("{sid}-{reply}"),"type":reply,"data":{"sessionID":sid,"id":"same","requestID":"same"}})});
+            assert!(!a.observe_chat(&h.status, false));
+            assert!(!a.marked);
+        }
+    }
+}
+
+#[test]
+fn opencode_attention_ends_errors_restart_and_deletion() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    let mut a = crate::attention::TabAttention::default();
+    assert!(!a.observe_chat(&h.status, false));
+    for (i, event) in [
+        "session.execution.started",
+        "session.execution.succeeded",
+        "session.execution.started",
+        "session.execution.failed",
+        "session.execution.started",
+        "session.execution.succeeded",
+        "session.deleted",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({"id":format!("e{i}"),"type":event,"data":{"sessionID":"ses_root"}}),
+        });
+        if i == 0 {
+            continue;
+        } // first start and finish coalesced by the hub
+        assert_eq!(a.observe_chat(&h.status, i == 5), matches!(i, 1 | 3 | 6), "{event}");
+        assert!(!a.observe_chat(&h.status, false));
+        assert_eq!(a.marked, matches!(i, 1 | 3 | 6));
+    }
+    assert!(!a.observe_chat(&h.status, true));
+    assert!(!a.marked);
+}
+
 fn send_cmd(text: &str) -> Command {
     Command::Send { operation: 1, id: new_message_id(), text: text.to_owned() }
 }

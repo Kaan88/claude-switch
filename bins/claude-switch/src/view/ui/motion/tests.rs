@@ -1,5 +1,44 @@
 use super::*;
 
+pub(in crate::view) fn working_prompt(model: &mut Model) {
+    use claude_switch_core::transcript::{Item, ItemKind};
+    model.upsert_item(
+        ItemId { offset: 1, block: 0 },
+        Item {
+            timestamp: None,
+            kind: ItemKind::Prompt {
+                text: "How does the worker reuse its cache?".into(),
+                uuid: None,
+                pastes: vec![],
+                pictures: vec![],
+                synthetic: false,
+                queued: false,
+            },
+        },
+    );
+}
+
+pub(in crate::view) fn working_frames(
+    name: &str,
+    mut draw: impl FnMut(&mut Painter, &mdshared_ui::theme::Palette, Rect, Instant) -> bool,
+) {
+    use mdshared_ui::theme::{DARK, LIGHT};
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let start = Instant::now();
+    let area = Rect::new(0., 0., 880., 480.);
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        for (phase, age) in [("high", Duration::ZERO), ("low", PULSE / 2)] {
+            let mut bmp = mdshared_text::Bitmap::new(880, 480);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+            p.fill(area, pal.page);
+            assert!(draw(&mut p, &pal, area, start + age));
+            if let Some(dir) = std::env::var_os("WORKING_SHOTS") {
+                bmp.write_png(&std::path::PathBuf::from(dir).join(format!("{name}-{theme}-{phase}.png"))).unwrap();
+            }
+        }
+    }
+}
+
 /// Both real chat painters see the same in-memory transcript and clock. Set
 /// CHAT_MOTION_SHOTS to an existing directory to also capture the 20 ms frames.
 pub(in crate::view) fn check_frames(
@@ -112,6 +151,15 @@ A local worker can reuse the compiler and dependencies across builds. Keeping it
     let (end, moving) = frame(900, answer("\n\nAn instant update."), false, None);
     assert!(moving.is_none() && end > old);
     assert_eq!(frame(2500, None, true, None), (end, None));
+    // Last paint before hiding, then text received without another paint.
+    frame(2600, None, false, None);
+    let (shown, next) = frame(2700, answer("\n\nHidden paragraph.\n\nAnother."), true, None);
+    assert!(shown > end && next.is_none(), "{name} must return settled");
+    assert_eq!(frame(2900, None, true, None), (shown, None));
+    let (first, next) = frame(3000, answer("\n\nHidden paragraph.\n\nAnother.\n\nLive."), true, None);
+    assert_eq!(first, shown);
+    assert!(next.is_some());
+    assert!(frame(3200, None, true, None).0 > shown);
 }
 
 #[test]
@@ -221,7 +269,7 @@ fn working_only_requests_frames_when_visible_with_motion() {
     assert_eq!(motion.working(), 1.);
     assert!(motion.moving());
     motion.begin(now + Duration::from_millis(1200), true, &model, 0, None);
-    assert!((motion.working() - 0.78).abs() < 0.001);
+    assert!((motion.working() - 0.72).abs() < 0.001);
     motion.begin(now + Duration::from_secs(2), true, &model, 0, None);
     assert!(!motion.moving());
 }
@@ -253,6 +301,50 @@ fn chat_motion_host_stops_the_pulse_when_inactive_or_hidden() {
             });
         }
         assert_eq!(host.end_frame().is_some(), active);
+    }
+}
+
+#[test]
+fn chat_motion_tab_away_preserves_reading_and_settles_cards() {
+    use super::super::{Surface, Ui};
+    use claude_switch_core::transcript::{Item, ItemKind};
+    for following in [true, false] {
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        let mut model = Model::in_memory();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let now = Instant::now();
+        let mut frame = |ui: &mut Ui, n, card| {
+            model.upsert_item(
+                ItemId { offset: 1, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Assistant { markdown: "Paragraph.\n\n".repeat(n), thought: false },
+                },
+            );
+            let mut bmp = mdshared_text::Bitmap::new(680, 300);
+            ui.motion.begin(now, true, &model, 0, card);
+            ui.draw(
+                &mut Painter::new(&mut bmp, &mut gfx, 1.),
+                &mdshared_ui::theme::DARK,
+                Rect::new(0., 0., 680., 300.),
+                &mut model,
+                (-1., -1.),
+                now,
+                true,
+            );
+        };
+        frame(&mut ui, 24, None);
+        let old = ui.max;
+        assert!(old > 100.);
+        if !following {
+            ui.scroll_to(Surface::Conversation, 100.);
+        }
+        ui.suspend_motion();
+        frame(&mut ui, 40, Some(anim::Id::new("hidden")));
+        assert!(ui.max > old);
+        assert_eq!(ui.offset, if following { ui.max } else { 100. });
+        assert!(!ui.motion.card().moving() && !ui.motion.gliding() && !ui.animating());
     }
 }
 

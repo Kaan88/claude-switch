@@ -4716,6 +4716,15 @@ The permission prompt check recognizes English Claude CLI text; a changed or unr
 without a bell is not detected. A very long turn whose user record has fallen outside the bounded
 tail cannot reliably be distinguished from the previous turn.
 
+OpenCode uses the same visibility check, settings and “Waiting for you” notice. The chat
+reports outstanding permissions and questions from its own session and confirmed children.
+The request kind, session and ID survive a revision or reconnect. Seeing the tab or settling
+the last request clears the mark. Starting work clears the previous turn's mark. A running
+turn becoming idle or broken and deletion of the session also request attention. The turn
+number travels with the status so a fast turn can finish between two paints. Opening idle
+history is quiet. An OpenCode terminal supplies only bells, coalesced until seen. It has no
+Claude transcript to sample and Switch makes no guesses from its screen.
+
 The unpackaged Windows build uses `Shell_NotifyIcon` balloons rather than registered Windows
 toast activation. There is no installer or Start menu identity requirement. Window subclassing and
 popup menus stay on the owning window thread as Windows requires, while every `Shell_NotifyIconW`

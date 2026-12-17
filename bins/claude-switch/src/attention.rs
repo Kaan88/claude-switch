@@ -14,7 +14,18 @@ use crate::tray::{self, Event, Tray};
 use crate::tray_menu::{self, Choice};
 use crate::usage_warnings::Topic;
 
+use crate::opencode_chat::types::{Ask, AskKind, RunState, Status};
+
+#[derive(Default)]
+struct OpenCodeAttention {
+    turn: u64,
+    running: bool,
+    deleted: bool,
+    requests: std::collections::HashSet<(AskKind, String, String)>,
+}
+
 pub struct TabAttention {
+    opencode: Option<Box<OpenCodeAttention>>,
     pub marked: bool,
     /// A pending terminal signal; true means the user already saw the tab.
     bell: Option<bool>,
@@ -29,6 +40,7 @@ pub struct TabAttention {
 impl Default for TabAttention {
     fn default() -> Self {
         Self {
+            opencode: None,
             marked: false,
             bell: None,
             permission_visible: false,
@@ -42,6 +54,56 @@ impl Default for TabAttention {
 }
 
 impl TabAttention {
+    #[cfg(test)]
+    pub(crate) fn observe_chat(&mut self, status: &Status, visible: bool) -> bool {
+        self.chat_status(status, visible);
+        self.observe(None, visible, Attention::ToastAndMark)
+    }
+
+    pub(crate) fn pending_signal(&self) -> bool {
+        self.bell.is_some()
+    }
+
+    pub(crate) fn chat_status(&mut self, status: &Status, attended: bool) {
+        let old = self.opencode.get_or_insert_with(Default::default);
+        let running = matches!(status.run, RunState::Running | RunState::Stopping);
+        let new_turn = old.turn != status.turn_number;
+        let ended = !running && (old.running || new_turn);
+        let deleted = status.deleted || status.session_missing;
+        let mut alert = ended || (deleted && !old.deleted);
+        let mut clear = new_turn || (running && !old.running);
+        old.turn = status.turn_number;
+        old.running = running;
+        old.deleted = deleted;
+
+        // Sync temporarily hides cards. A new revision after reconnect is
+        // still the same request, and child sessions may reuse a root ID.
+        if !status.session_sync_pending && !status.wrong_location && !deleted {
+            let requests: std::collections::HashSet<_> = status
+                .asks
+                .iter()
+                .map(|ask| {
+                    let kind = match ask {
+                        Ask::Permission(_) => AskKind::Permission,
+                        Ask::Form(_) => AskKind::Form,
+                    };
+                    (kind, ask.key().session.clone(), ask.id().to_owned())
+                })
+                .collect();
+            alert |= !requests.is_subset(&old.requests);
+            clear |= requests.is_empty() && !old.requests.is_empty();
+            old.requests = requests;
+        }
+        if clear || alert {
+            self.marked = false;
+            self.consumed = false;
+            self.bell = None;
+        }
+        if alert {
+            self.signal(attended);
+        }
+    }
+
     pub fn terminal(&mut self, screen: &mut mdshared_term::Screen, output: bool, attended: bool) -> bool {
         let bell = screen.take_bell();
         let mut waiting = bell;
@@ -484,19 +546,25 @@ impl AppState {
                 }
                 Some((sample.stamp, sample.activity))
             });
+            let before = tab.attention.marked;
+            if tab.opencode.is_some() && !tab.is_opencode_chat() {
+                tab.attention.opencode = None;
+                // No transcript to re-arm it. Coalesce bells until seen.
+                tab.attention.consumed = tab.attention.marked;
+            }
             if visible && tab.attention.bell.is_some() {
                 tab.attention.bell = Some(true);
             }
             let held = if mode != Attention::Off
                 && !self.source.is_demo()
                 && tab.term.running()
+                && tab.pane.is_some()
                 && !sampled_bells.contains(&tab.id)
             {
                 tab.attention.bell.take()
             } else {
                 None
             };
-            let before = tab.attention.marked;
             if tab.attention.observe(sample, visible || held == Some(true), mode) {
                 notices.push(tab.id);
             }
@@ -719,6 +787,29 @@ mod tests {
             queue.push(Topic::Other, n.to_string());
         }
         assert_eq!(queue.take(|_| false).first().map(String::as_str), Some("4"));
+    }
+
+    #[test]
+    fn opencode_attention_terminal_uses_only_bells_and_clears_when_seen() {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+        let id = st.tabs.open(
+            NewTab { label: "OpenCode".into(), color: [0; 3], session: None, account: None },
+            crate::term::Term::empty(st.grid),
+        );
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.opencode = Some("repo".into());
+        tab.term.feed(b"Do you want to proceed?\r\n1. Yes\r\n2. No\r\nEsc to cancel");
+        st.tabs.active = None;
+        st.pump_terms();
+        let tab = st.tabs.get_mut(id).unwrap();
+        assert!(tab.attention.bell.is_none());
+        tab.term.feed(b"\x07");
+        st.pump_terms();
+        let a = &mut st.tabs.get_mut(id).unwrap().attention;
+        assert!(a.observe(None, false, Attention::ToastAndMark));
+        assert!(a.marked);
+        assert!(!a.observe(None, true, Attention::ToastAndMark));
+        assert!(!a.marked);
     }
 
     #[test]
