@@ -2451,8 +2451,9 @@ fn finding_3_adopt_reconciles_under_saved_ids_without_autosend_or_duplicates() {
             {"id": "msg_in_server_inbox", "type": "user", "payload": {"text": "server queued"}}
         ]})),
     );
-    // `msg_in_server_inbox` becomes Queued; `msg_truly_missing` proceeds to Message check.
-    assert_eq!(h.status.outgoing.iter().find(|o| o.id == "msg_in_server_inbox").unwrap().state, SendState::Queued);
+    // `msg_in_server_inbox` is waiting on an idle session, which does not send it by itself:
+    // held; `msg_truly_missing` proceeds to Message check.
+    assert_eq!(h.status.outgoing.iter().find(|o| o.id == "msg_in_server_inbox").unwrap().state, SendState::Held);
     let (mt, _) = h
         .take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_truly_missing"))
         .expect("Message check for absent adopted ID");

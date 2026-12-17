@@ -111,10 +111,36 @@ struct OutgoingRowLayout {
     bubble_text: String,
     note: String,
     warn: bool,
-    buttons: Vec<(OutgoingHit, &'static str, f32)>,
+    buttons: Vec<OutButton>,
     stacked: bool,
     note_h: f32,
     total_h: f32,
+}
+
+/// One button under an outgoing message, decided when the row is measured.
+#[derive(Clone, Debug)]
+struct OutButton {
+    hit: OutgoingHit,
+    label: &'static str,
+    w: f32,
+    /// A disabled button is drawn faint and takes no click or keyboard focus.
+    enabled: bool,
+    tip: Option<&'static str>,
+}
+
+impl OutButton {
+    fn new(hit: OutgoingHit, label: &'static str, w: f32) -> Self {
+        Self { hit, label, w, enabled: true, tip: None }
+    }
+}
+
+/// What every row's Send now shares in one frame: whether it can go at all, and why not.
+struct SendNowGate {
+    ready: bool,
+    /// Why it waits whatever the row: a question to answer, or a Take back to settle.
+    wait: Option<&'static str>,
+    /// A message on its way starts the turn itself (a held row's Send now waits for it).
+    on_its_way: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -217,8 +243,8 @@ pub struct OpenCodePane {
     outgoing_first: usize,
     outgoing_last_start: usize,
     outgoing_hits: Vec<(Rect, OutgoingHit)>,
-    /// Drawn outgoing buttons with a tooltip, enabled or not.
-    outgoing_tips: Vec<(Rect, OutgoingHit)>,
+    /// Drawn outgoing buttons with a tooltip, enabled or not, and the tip.
+    outgoing_tips: Vec<(Rect, OutgoingHit, &'static str)>,
     tip: Tooltip<OutgoingHit>,
     outgoing_hover: Option<OutgoingHit>,
     outgoing_pressed: Option<OutgoingHit>,
@@ -1170,11 +1196,10 @@ impl OpenCodePane {
             focused.filter(|f| self.outgoing_hits.iter().any(|(_, h)| h == f))
         });
         let Some(key) = key else { return };
-        let Some(&(anchor, _)) = self.outgoing_tips.iter().find(|(_, h)| *h == key) else {
+        let Some(&(anchor, _, text)) = self.outgoing_tips.iter().find(|(_, h, _)| *h == key) else {
             self.tip.hide();
             return;
         };
-        let text = self.tip_text(&key);
         mdshared_ui::overlay::Bubble::tip_wrapped(p, text, anchor, area.right(), area.bottom(), TIP_W).draw(p, pal);
     }
 
@@ -1302,6 +1327,7 @@ impl OpenCodePane {
             }
         }
         let mut out = Vec::with_capacity(self.status.outgoing.len() + staged_items.len());
+        let gate = self.send_now_gate();
         for item in self.status.outgoing.iter().chain(&staged_items) {
             let mut bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
             match item.text.pictures.len() {
@@ -1370,15 +1396,21 @@ impl OpenCodePane {
                     )
                 }
             };
-            let measured_btns: Vec<(OutgoingHit, &'static str, f32)> = buttons
+            let measured_btns: Vec<OutButton> = buttons
                 .into_iter()
                 .map(|(hit, label)| {
                     let w = (p.measure(Face::Semibold, 11.5, label) + 18.0).ceil();
-                    (hit, label, w)
+                    let mut button = OutButton::new(hit, label, w);
+                    if matches!(button.hit, OutgoingHit::SendNow(_)) {
+                        let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
+                        button.enabled = enabled;
+                        button.tip = Some(tip);
+                    }
+                    button
                 })
                 .collect();
-            let btns_w: f32 = measured_btns.iter().map(|(_, _, w)| *w).sum::<f32>()
-                + 6.0 * measured_btns.len().saturating_sub(1) as f32;
+            let btns_w: f32 =
+                measured_btns.iter().map(|b| b.w).sum::<f32>() + 6.0 * measured_btns.len().saturating_sub(1) as f32;
             let note_w = 16.0 + p.measure(Face::Ui, 11.5, &note);
             let gap = if measured_btns.is_empty() { 0.0 } else { 10.0 };
             let stacked = !measured_btns.is_empty() && (note_w + gap + btns_w > col_w);
@@ -1439,14 +1471,14 @@ impl OpenCodePane {
             let row = &rows[self.outgoing_first];
             let mut buttons = Vec::new();
             if rows.len() > 1 {
-                buttons.push((OutgoingHit::Previous, "Previous", 70.0));
-                buttons.push((OutgoingHit::Next, "Next", 48.0));
+                buttons.push(OutButton::new(OutgoingHit::Previous, "Previous", 70.0));
+                buttons.push(OutButton::new(OutgoingHit::Next, "Next", 48.0));
             }
             buttons.extend_from_slice(&row.buttons);
             let label = row.strip_label.unwrap_or(&row.note);
             let count = format!("{label} {} of {}", self.outgoing_first + 1, rows.len());
             let count_w = p.measure(Face::Semibold, 12.0, &count).ceil();
-            let space = area.w - buttons.iter().map(|b| b.2 + 6.0).sum::<f32>();
+            let space = area.w - buttons.iter().map(|b| b.w + 6.0).sum::<f32>();
             p.rbox(area, 8.0, pal.field);
             p.text(
                 Face::Semibold,
@@ -1510,8 +1542,8 @@ impl OpenCodePane {
                 let btn_y = note_top + row.note_h + 4.0;
                 self.draw_outgoing_buttons(p, pal, area, btn_y, &row.buttons, mouse);
             } else {
-                let btns_w: f32 = row.buttons.iter().map(|(_, _, w)| *w).sum::<f32>()
-                    + 6.0 * row.buttons.len().saturating_sub(1) as f32;
+                let btns_w: f32 =
+                    row.buttons.iter().map(|b| b.w).sum::<f32>() + 6.0 * row.buttons.len().saturating_sub(1) as f32;
                 let gap = if row.buttons.is_empty() { 0.0 } else { 10.0 };
                 let nw = p.measure(Face::Ui, 11.5, &row.note);
                 let avail_note = (area.w - btns_w - gap - 18.0).max(0.0);
@@ -1551,12 +1583,12 @@ impl OpenCodePane {
         pal: &Palette,
         clip_area: Rect,
         y: f32,
-        buttons: &[(OutgoingHit, &'static str, f32)],
+        buttons: &[OutButton],
         mouse: (f32, f32),
     ) {
         let edge = look::edge(pal);
         let mut x = clip_area.right();
-        for (hit, label, w) in buttons.iter().rev() {
+        for OutButton { hit, label, w, enabled, tip } in buttons.iter().rev() {
             x -= *w;
             let r = Rect::new(x, y, *w, OUTGOING_BTN_H);
             if r.x < clip_area.x
@@ -1567,9 +1599,8 @@ impl OpenCodePane {
                 x -= 6.0;
                 continue;
             }
-            let enabled = self.outgoing_enabled(hit);
-            if matches!(hit, OutgoingHit::SendNow(_)) {
-                self.outgoing_tips.push((r, hit.clone()));
+            if let Some(tip) = tip {
+                self.outgoing_tips.push((r, hit.clone(), tip));
             }
             if !enabled {
                 // Shown so the choice is known, but it takes no click and no keyboard focus.
@@ -2068,7 +2099,10 @@ impl OpenCodePane {
                 }
             }
             OutgoingHit::SendNow(id) => {
-                if !self.outgoing_enabled(&OutgoingHit::SendNow(id.clone())) {
+                // The status may have moved on since the frame that drew it.
+                let gate = self.send_now_gate();
+                let state = self.status.outgoing.iter().find(|o| o.id == id).map(|o| &o.state);
+                if !state.is_some_and(|state| send_now_button(&gate, &self.status.run, state).0) {
                     return;
                 }
                 if self.port.send(Command::SendNow { id: id.clone() }) {
@@ -2095,41 +2129,34 @@ impl OpenCodePane {
         }
     }
 
-    /// Whether an outgoing button can be used now. "Stop and send now" needs a step to stop, and
-    /// waits for one already on its way.
-    fn outgoing_enabled(&self, hit: &OutgoingHit) -> bool {
-        match hit {
-            OutgoingHit::SendNow(id) => {
-                let run = &self.status.run;
-                matches!(self.status.link, LinkState::Ready { .. })
-                    && !self.status.sending_now
-                    && !self.has_pending_or_staged_take_back(id)
-                    && self.status.outgoing.iter().any(|o| {
-                        o.id == *id
-                            && match o.state {
-                                SendState::Queued => *run == RunState::Running,
-                                SendState::Held => matches!(run, RunState::Idle | RunState::Broken),
-                                _ => false,
-                            }
-                    })
-            }
-            _ => true,
+    /// What every Send now shares: the link, one already going, a question to answer first (a
+    /// stopped step would cancel it), a Take back still open (OpenCode resumes its whole inbox),
+    /// and a message on its way (it starts the turn itself). The core checks the same.
+    fn send_now_gate(&self) -> SendNowGate {
+        use crate::opencode_chat::session::send_now::{ASKS_WAIT, TAKE_BACK_WAIT};
+        let taking_back = !self.staged_take_backs.is_empty()
+            || self.pending_ops.iter().any(|op| matches!(op.kind, StagedOpKind::TakeBack(_)))
+            || self.status.outgoing.iter().any(|o| o.state.is_cancelling());
+        let wait = if !self.status.asks.is_empty() {
+            Some(ASKS_WAIT)
+        } else if taking_back {
+            Some(TAKE_BACK_WAIT)
+        } else {
+            None
+        };
+        SendNowGate {
+            ready: matches!(self.status.link, LinkState::Ready { .. }) && !self.status.sending_now,
+            wait,
+            on_its_way: !self.staged_sends.is_empty()
+                || self.pending_ops.iter().any(|op| !matches!(op.kind, StagedOpKind::TakeBack(_)))
+                || self.status.outgoing.iter().any(|o| o.state == SendState::Sending),
         }
     }
 
     /// The tooltip anchor of a drawn button, enabled or not.
     fn tip_under(&self, x: f32, y: f32) -> Option<Over<OutgoingHit>> {
-        let (anchor, key) = self.outgoing_tips.iter().rev().find(|(r, _)| r.contains(x, y))?;
-        Some(Over { key: key.clone(), text: self.tip_text(key).to_owned(), anchor: *anchor })
-    }
-
-    /// What a Send now does depends on whether a step runs: for a held message it stops nothing.
-    fn tip_text(&self, hit: &OutgoingHit) -> &'static str {
-        let held = |id: &String| self.status.outgoing.iter().any(|o| o.id == *id && o.state == SendState::Held);
-        match hit {
-            OutgoingHit::SendNow(id) if held(id) => HELD_TIP,
-            _ => SEND_NOW_TIP,
-        }
+        let (anchor, key, text) = self.outgoing_tips.iter().rev().find(|(r, _, _)| r.contains(x, y))?;
+        Some(Over { key: key.clone(), text: (*text).to_owned(), anchor: *anchor })
     }
 
     fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {
@@ -3061,6 +3088,22 @@ impl OpenCodePane {
 fn action_record(text: String) -> Unsent {
     use crate::opencode_chat::{new_message_id, types::ACTION_ID_PREFIX};
     Unsent::new(format!("{ACTION_ID_PREFIX}{}", new_message_id()), text)
+}
+
+/// A row's Send now: whether it can go, and its tooltip (why not, when something must come first).
+/// A queued row stops the running step; a held one needs nothing running and no message on its way.
+fn send_now_button(gate: &SendNowGate, run: &RunState, state: &SendState) -> (bool, &'static str) {
+    use crate::opencode_chat::session::send_now::ON_ITS_WAY;
+    let (fits, tip) = match state {
+        SendState::Queued => (*run == RunState::Running, SEND_NOW_TIP),
+        SendState::Held if gate.on_its_way => (false, ON_ITS_WAY),
+        SendState::Held => (matches!(run, RunState::Idle | RunState::Broken), HELD_TIP),
+        _ => (false, SEND_NOW_TIP),
+    };
+    match gate.wait {
+        Some(why) if fits => (false, why),
+        _ => (gate.ready && fits && gate.wait.is_none(), tip),
+    }
 }
 
 fn single_line_preview(text: &str, max_chars: usize) -> String {

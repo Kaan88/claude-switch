@@ -1600,7 +1600,6 @@ fn is_urgent(request: &Request) -> bool {
     matches!(
         request,
         Request::Interrupt { .. }
-            | Request::InterruptResume { .. }
             | Request::PermissionReply { .. }
             | Request::FormReply { .. }
             | Request::FormCancel { .. }
@@ -1614,6 +1613,9 @@ fn is_ordered_mutation(request: &Request) -> bool {
         Request::CreateSession { .. }
             | Request::Prompt { .. }
             | Request::CommitRevertPrompt { .. }
+            // Send now resumes the inbox: a prompt sent after it must not reach OpenCode first
+            // and start a turn that its interrupt would then cut off.
+            | Request::InterruptResume { .. }
             | Request::SetAgent { .. }
             | Request::SetModel { .. }
             | Request::RunCommand { .. }

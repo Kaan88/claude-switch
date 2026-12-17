@@ -1510,3 +1510,54 @@ fn magic_context_work_does_not_block_prompt_sending() {
     coord.teardown();
     assert!(magic_cancel.is_cancelled());
 }
+
+#[test]
+fn a_prompt_after_send_now_waits_for_its_interrupt() {
+    let dir = Scratch::created("oc-hub-send-now");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-send-now", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": {"id": "ses_1", "location": {"directory": "/work"}}}),
+    });
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    server.on_next(
+        "POST",
+        "/api/session/ses_1/interrupt",
+        ResponseAction::Gate {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+            inner: Box::new(ResponseAction::Json { status: 200, body: json!({"interrupted": false}) }),
+        },
+    );
+    server.on_next(
+        "POST",
+        "/api/session/ses_1/prompt",
+        ResponseAction::Json { status: 200, body: json!({ "data": { "id": "msg_2" } }) },
+    );
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::SendNow { .. }) => {
+            vec![Effect::Call { ticket: 1, request: Request::InterruptResume { session: "ses_1".into() } }]
+        }
+        Input::Command(Command::Send { .. }) => vec![Effect::Call {
+            ticket: 2,
+            request: Request::Prompt { session: "ses_1".into(), id: "msg_2".into(), text: "new".into() },
+        }],
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
+    assert!(port.send(Command::SendNow { id: "msg_1".into() }));
+    entered_rx.recv_timeout(TEST_TIMEOUT).expect("interrupt reached server");
+    assert!(port.send(Command::Send { operation: 1, id: "msg_2".into(), text: "new".into() }));
+    std::thread::sleep(Duration::from_millis(300));
+    let posts =
+        || -> Vec<String> { server.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect() };
+    assert_eq!(posts(), ["/api/session/ses_1/interrupt"], "the prompt must not overtake the interrupt");
+    let _ = release_tx.send(());
+    log.wait_for(TEST_TIMEOUT, |xs| xs.iter().any(|i| matches!(i, Input::Reply { ticket: 2, result: Ok(_) })));
+    assert_eq!(posts(), ["/api/session/ses_1/interrupt", "/api/session/ses_1/prompt"]);
+}

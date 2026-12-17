@@ -26,7 +26,7 @@ fn send_now(id: &str) -> OutgoingHit {
 }
 
 fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {
-    pane.outgoing_tips.iter().find(|(_, h)| *h == send_now(id)).map(|(r, _)| *r).expect("Send now drawn")
+    pane.outgoing_tips.iter().find(|(_, h, _)| *h == send_now(id)).map(|(r, _, _)| *r).expect("Send now drawn")
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn a_message_held_after_stop_says_so_and_offers_send_now_while_idle() {
         pane.measure_outgoing(&mut p, 600.0)
     };
     assert_eq!(rows[0].note, HELD_NOTE);
-    assert!(rows[0].buttons.iter().any(|(_, label, _)| *label == HELD_LABEL));
+    assert!(rows[0].buttons.iter().any(|b| b.label == HELD_LABEL));
     assert_eq!(rows[0].strip_label, Some("Not sent"));
     assert!(HELD_NOTE.starts_with("Not sent") && !HELD_TIP.contains("Stop"), "{HELD_TIP}");
     // The plain queued row beside it cannot be sent now: nothing runs.
@@ -140,4 +140,51 @@ fn a_message_held_after_stop_says_so_and_offers_send_now_while_idle() {
         let (pane, _) = pane_with(st.clone(), now);
         assert!(pane.outgoing_hit_rect(&send_now("q1")).is_none());
     }
+}
+
+fn tip_of(pane: &OpenCodePane, id: &str) -> &'static str {
+    pane.outgoing_tips.iter().find(|(_, h, _)| *h == send_now(id)).map(|(_, _, t)| *t).unwrap()
+}
+
+#[test]
+fn a_waiting_permission_disables_it_and_its_tip_says_why() {
+    use crate::opencode_chat::session::send_now::ASKS_WAIT;
+    let now = Instant::now();
+    let mut st = queued(RunState::Running, false);
+    st.asks = vec![Ask::Permission(PermissionAsk {
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "p1".into(), revision: 1 },
+        subagent: None,
+        action: "bash".into(),
+        resources: vec!["ls".into()],
+        save: vec![],
+        message: None,
+        incomplete: false,
+    })];
+    let (pane, _) = pane_with(st, now);
+    assert!(pane.outgoing_hit_rect(&send_now("q1")).is_none());
+    assert_eq!(tip_of(&pane, "q1"), ASKS_WAIT);
+}
+
+#[test]
+fn an_open_take_back_on_another_row_disables_it() {
+    use crate::opencode_chat::session::send_now::TAKE_BACK_WAIT;
+    let now = Instant::now();
+    let mut st = queued(RunState::Idle, false);
+    st.outgoing[0].state = SendState::Cancelling;
+    st.outgoing[1].state = SendState::Held;
+    let (pane, _) = pane_with(st, now);
+    assert!(pane.outgoing_hit_rect(&send_now("q2")).is_none());
+    assert_eq!(tip_of(&pane, "q2"), TAKE_BACK_WAIT);
+}
+
+#[test]
+fn a_held_row_waits_for_a_message_on_its_way() {
+    use crate::opencode_chat::session::send_now::ON_ITS_WAY;
+    let now = Instant::now();
+    let mut st = queued(RunState::Idle, false);
+    st.outgoing[0].state = SendState::Held;
+    st.outgoing[1].state = SendState::Sending;
+    let (pane, _) = pane_with(st, now);
+    assert!(pane.outgoing_hit_rect(&send_now("q1")).is_none());
+    assert_eq!(tip_of(&pane, "q1"), ON_ITS_WAY);
 }

@@ -22,11 +22,17 @@ pub(super) const NOTHING_RUNS: &str = "OpenCode is not working on a step, so the
 pub(super) const NOT_SENT: &str = "Could not reach OpenCode. The message is still queued.";
 pub(super) const UNCONFIRMED: &str = "Could not confirm Stop and send now with OpenCode.";
 pub(super) const STILL_QUEUED: &str = "OpenCode has not taken the waiting message yet. It is still queued.";
+pub(crate) const ASKS_WAIT: &str =
+    "Answer the waiting permission or question first: stopping the step now would cancel it.";
+pub(crate) const TAKE_BACK_WAIT: &str = "Wait for Take back to finish: OpenCode would send everything still waiting.";
+pub(crate) const ON_ITS_WAY: &str = "Your message on its way starts the turn and sends the waiting ones first.";
 
 #[derive(Debug)]
 pub(super) struct SendNow {
     /// The messages that were queued when the user asked: every one of them goes in.
     ids: Vec<String>,
+    /// Its interrupt call: only that call's answer settles it.
+    ticket: u64,
     /// When the answer to the interrupt came; `None` while it is awaited.
     answered: Option<Instant>,
     /// The answer left it uncertain whether the interrupt reached OpenCode.
@@ -40,13 +46,17 @@ pub(super) enum Settled {
     Waiting,
     /// Over: every message went in or was taken back. Nothing to say.
     Done,
-    /// Over without the messages going in: say this.
-    GaveUp(&'static str),
+    /// Over without these messages going in: say this.
+    GaveUp(&'static str, Vec<String>),
 }
 
 impl SendNow {
-    pub(super) fn new(ids: Vec<String>) -> Self {
-        Self { ids, answered: None, uncertain: false }
+    pub(super) fn new(ids: Vec<String>, ticket: u64) -> Self {
+        Self { ids, ticket, answered: None, uncertain: false }
+    }
+
+    pub(super) fn ticket(&self) -> u64 {
+        self.ticket
     }
 
     /// The interrupt was answered: it went through (`uncertain` when the answer was lost and it
@@ -63,7 +73,7 @@ impl SendNow {
         if self.ids.is_empty() {
             Settled::Done
         } else if self.deadline().is_some_and(|at| now >= at) {
-            Settled::GaveUp(if self.uncertain { UNCONFIRMED } else { STILL_QUEUED })
+            Settled::GaveUp(if self.uncertain { UNCONFIRMED } else { STILL_QUEUED }, std::mem::take(&mut self.ids))
         } else {
             Settled::Waiting
         }

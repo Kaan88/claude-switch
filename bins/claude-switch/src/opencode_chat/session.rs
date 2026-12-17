@@ -9,7 +9,7 @@ mod children;
 pub(crate) mod listing;
 pub(crate) mod reducer;
 mod send;
-mod send_now;
+pub(crate) mod send_now;
 pub(crate) mod tools;
 
 #[cfg(test)]
@@ -274,9 +274,13 @@ pub struct Chat {
     handover_id: Option<String>,
     /// A "Stop and send now" on its way.
     send_now: Option<send_now::SendNow>,
-    /// Queued messages left waiting when a turn was stopped or broke off: OpenCode does not send
-    /// them by itself (checked on 2.5.1), and neither does Switch, as the user stopped the turn.
-    held: HashSet<String>,
+    /// The session stands still with what waits in its inbox: the last run was cut off, or the
+    /// session was read idle, and nothing that starts a run has gone out since. OpenCode does not
+    /// send waiting messages by itself then (checked on 2.5.1), nor does Switch, as the user
+    /// stopped the turn. Every waiting message shows as held while it holds and nothing runs.
+    stalled: bool,
+    /// The notice a Send now gave up with, and the messages it was about: it goes once they do.
+    send_now_warning: Option<(&'static str, Vec<String>)>,
 }
 
 impl Chat {
@@ -354,7 +358,8 @@ impl Chat {
             acknowledged_operation: 0,
             handover_id: None,
             send_now: None,
-            held: HashSet::new(),
+            stalled: false,
+            send_now_warning: None,
         }
     }
 
@@ -371,8 +376,32 @@ impl Chat {
         let ticket = self.next_ticket;
         self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
         self.pending_calls.insert(ticket, kind);
+        // Each of these starts a run that takes the inbox first.
+        if matches!(
+            request,
+            Request::Prompt { .. }
+                | Request::CommitRevertPrompt { .. }
+                | Request::RunCommand { .. }
+                | Request::InterruptResume { .. }
+        ) {
+            self.stalled = false;
+        }
         effects.push(Effect::Call { ticket, request });
         ticket
+    }
+
+    /// A waiting message shows as held: nothing runs and nothing will start a run by itself.
+    fn holding(&self) -> bool {
+        self.stalled && matches!(self.run, RunState::Idle | RunState::Broken)
+    }
+
+    /// A call that would have started a run did not reach OpenCode.
+    fn wake_failed(&mut self, result: &Result<Value, RequestError>) {
+        if matches!(result, Err(RequestError::NotSent | RequestError::Refused { .. }))
+            && matches!(self.run, RunState::Idle | RunState::Broken)
+        {
+            self.stalled = true;
+        }
     }
 
     fn session_sync_pending(&self) -> bool {
@@ -628,8 +657,11 @@ impl Chat {
             // Its answer comes from a connection that is gone. What became of the messages is
             // read again on reconnect, as for any queued message.
             self.send_now = None;
-            // Read again from the snapshots on reconnect.
-            self.held.clear();
+            // Whether an interrupt landed is unknown now: the snapshots on reconnect say whether
+            // the turn still runs, and Stop must be usable if it does.
+            if self.run == RunState::Stopping {
+                self.run = RunState::Running;
+            }
             self.panels.on_disconnected();
             let disc = self.actions.on_disconnected();
             if let Some(msg) = disc.notice {
@@ -830,7 +862,7 @@ impl Chat {
                         self.start_run();
                     }
                     // A run takes what waits in the inbox first.
-                    self.held.clear();
+                    self.stalled = false;
                 }
             }
             "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
@@ -840,10 +872,10 @@ impl Chat {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
                     self.run = RunState::Idle;
                     self.gap_poll_at = None;
-                    // A turn that ends normally has taken its steered messages; one cut off or
-                    // failed leaves them waiting.
-                    if ev_type != "session.execution.succeeded" {
-                        self.hold_waiting();
+                    // A run cut off leaves the inbox waiting. After a failed step OpenCode goes on
+                    // with what waits (checked on 2.5.1), and a finished run has taken it.
+                    if ev_type == "session.execution.interrupted" {
+                        self.stalled = true;
                     }
                     if self.actions.compaction.is_active() {
                         self.actions.compaction = CompactionState::Idle;
@@ -1665,6 +1697,7 @@ impl Chat {
                 let actions = self.outbox.on_prompt_reply(&id, ticket, result.as_ref(), already, self.connected, now);
                 self.apply_outbox_actions(actions, effects);
                 self.note_revert_write_block(&result, effects);
+                self.wake_failed(&result);
                 if was_commit_revert {
                     match &result {
                         Ok(_) if self.actions.revert.is_some() => {
@@ -1685,22 +1718,31 @@ impl Chat {
             }
             PendingCall::Interrupt => self.interrupt_answered(&result, effects),
             PendingCall::SendNow => {
-                if let Some(send_now) = &mut self.send_now {
+                // Only the answer to the Send now on its way settles it.
+                if let Some(send_now) = self.send_now.as_mut().filter(|s| s.ticket() == ticket) {
                     match &result {
                         Ok(_) => send_now.answered(now, false),
-                        Err(RequestError::Lost | RequestError::Unreadable(_)) => send_now.answered(now, true),
+                        Err(RequestError::Lost | RequestError::Unreadable(_)) => {
+                            send_now.answered(now, true);
+                            // Whether it landed is unknown: Stop stays usable while the turn runs.
+                            if self.run == RunState::Stopping {
+                                self.run = RunState::Running;
+                            }
+                        }
                         Err(RequestError::NotSent | RequestError::Refused { .. }) => {
                             // Nothing happened on the server: the turn goes on, the messages wait.
                             self.send_now = None;
                             if self.run == RunState::Stopping {
                                 self.run = RunState::Running;
                             }
+                            self.wake_failed(&result);
                             if matches!(result, Err(RequestError::NotSent)) {
                                 self.notice = Some(send_now::NOT_SENT.to_owned());
                             }
                         }
                     }
                 }
+                // Even a settled one's answer says whether the run state needs reading again.
                 self.interrupt_answered(&result, effects);
             }
             PendingCall::SetAgent { agent } => {
@@ -2277,9 +2319,13 @@ impl Chat {
         let Some(session) = self.session.clone() else { return };
         // While a step runs it is cut off; a message held after a Stop needs no stop. Anything
         // else (Stop on its way, or a message that is about to go in by itself) waits.
-        let held = self.held.contains(&id) && matches!(self.run, RunState::Idle | RunState::Broken);
-        if self.run != RunState::Running && !held {
+        let idle = self.holding();
+        if self.run != RunState::Running && !idle {
             self.notice = Some(send_now::NOTHING_RUNS.to_owned());
+            return;
+        }
+        if let Some(reason) = self.send_now_blocked(idle) {
+            self.notice = Some(reason.to_owned());
             return;
         }
         if let Some(reason) = self.sending_blocked_reason() {
@@ -2287,27 +2333,63 @@ impl Chat {
             return;
         }
         let ids = self.outbox.entries.iter().filter(|e| send::is_waiting(e)).map(|e| e.id.clone()).collect();
-        self.send_now = Some(send_now::SendNow::new(ids));
         if self.run == RunState::Running {
             self.run = RunState::Stopping;
         }
-        // On an idle session the same call starts a turn with what waits (checked on 2.5.1).
-        self.call(effects, Request::InterruptResume { session }, PendingCall::SendNow);
+        // On an idle session the same call starts a turn with what waits (checked on 2.5.1). The
+        // hub keeps later prompts behind it, so it never cuts off a turn they start.
+        let ticket = self.call(effects, Request::InterruptResume { session }, PendingCall::SendNow);
+        self.send_now = Some(send_now::SendNow::new(ids, ticket));
+        self.send_now_warning = None;
     }
 
-    fn settle_send_now(&mut self, now: Instant) {
+    /// Why Send now must wait, beyond a step to stop: OpenCode resumes its whole inbox, and
+    /// stopping a step would cancel what it asks.
+    fn send_now_blocked(&self, idle: bool) -> Option<&'static str> {
+        if !self.asks.snapshot().is_empty() {
+            return Some(send_now::ASKS_WAIT);
+        }
+        if self.outbox.entries.iter().any(send::is_taking_back) {
+            return Some(send_now::TAKE_BACK_WAIT);
+        }
+        // A message on its way starts the turn itself and takes the held ones first.
+        if idle && self.outbox.entries.iter().any(send::is_on_its_way) {
+            return Some(send_now::ON_ITS_WAY);
+        }
+        None
+    }
+
+    fn settle_send_now(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         let outbox = &self.outbox;
-        self.held.retain(|id| outbox.entries.iter().any(|e| e.id == *id && send::is_waiting(e)));
+        let waiting = |id: &str| outbox.entries.iter().any(|e| e.id == id);
+        // A warning is news only while its messages still wait.
+        if let Some((text, ids)) = &mut self.send_now_warning {
+            ids.retain(|id| waiting(id));
+            if ids.is_empty() {
+                if self.notice.as_deref() == Some(*text) {
+                    self.notice = None;
+                }
+                self.send_now_warning = None;
+            }
+        }
         let Some(send_now) = &mut self.send_now else { return };
-        let outbox = &self.outbox;
-        match send_now.settle(now, |id| outbox.entries.iter().any(|e| e.id == id)) {
+        match send_now.settle(now, waiting) {
             send_now::Settled::Waiting => {}
             send_now::Settled::Done => self.send_now = None,
-            send_now::Settled::GaveUp(why) => {
+            send_now::Settled::GaveUp(why, ids) => {
                 self.send_now = None;
                 self.notice = Some(why.to_owned());
+                self.send_now_warning = Some((why, ids));
+                // The step may still run, or nothing does: read it again, with Stop usable.
+                if self.run == RunState::Stopping {
+                    self.run = RunState::Running;
+                }
                 if matches!(self.run, RunState::Idle | RunState::Broken) {
-                    self.hold_waiting();
+                    self.stalled = true;
+                }
+                if self.connected {
+                    let generation = self.generation;
+                    self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
                 }
             }
         }
@@ -2337,7 +2419,7 @@ impl Chat {
             // Reconnected to an open turn that is no longer active (server stopped/crashed):
             // report `RunState::Broken` and never auto-resume (contract §11).
             self.run = RunState::Broken;
-            self.hold_waiting();
+            self.stalled = true;
             self.actions.compaction = CompactionState::Idle;
             self.gap_poll_at = None;
             self.notice = Some(if self.outbox.has_queued() {
@@ -2349,21 +2431,11 @@ impl Chat {
             self.maybe_continue_pending_revert(effects);
         } else {
             self.run = RunState::Idle;
-            self.hold_waiting();
+            self.stalled = true;
             self.actions.compaction = CompactionState::Idle;
             self.gap_poll_at = None;
             self.maybe_continue_pending_revert(effects);
         }
-    }
-
-    /// Marks the messages waiting in the inbox while nothing runs as held. Not during Send now,
-    /// whose own interrupt ends the step just before OpenCode starts the next turn with them.
-    fn hold_waiting(&mut self) {
-        if self.send_now.is_some() {
-            return;
-        }
-        let waiting = self.outbox.entries.iter().filter(|e| send::is_waiting(e)).map(|e| e.id.clone());
-        self.held.extend(waiting);
     }
 
     fn visible(&mut self) -> &mut Conversation {
@@ -3303,7 +3375,11 @@ impl Chat {
                 .snapshot()
                 .into_iter()
                 .map(|mut o| {
-                    if o.state == crate::opencode_chat::types::SendState::Queued && self.held.contains(&o.id) {
+                    // Not while a Send now goes: its rows say so, and OpenCode is taking them.
+                    if o.state == crate::opencode_chat::types::SendState::Queued
+                        && self.holding()
+                        && self.send_now.is_none()
+                    {
                         o.state = crate::opencode_chat::types::SendState::Held;
                     }
                     o
@@ -3476,7 +3552,7 @@ impl Machine for Chat {
             .chain(self.sync.as_ref().and_then(|sync| sync.inbox_snapshot.as_ref().map(|(sequence, _, _)| *sequence)))
             .min();
         self.outbox.prune_inbox_changes(oldest_snapshot);
-        self.settle_send_now(now);
+        self.settle_send_now(now, &mut effects);
         self.drain_child_reads(&mut effects);
         self.flush_updates(&mut effects);
         effects

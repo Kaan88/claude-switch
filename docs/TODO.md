@@ -533,6 +533,16 @@ Memory, CPU, sessions, first checks:
   user pressed Stop. A new message typed after Stop goes in after the held ones, as OpenCode
   orders it, and the rows show them in that order. Tests: the held cases in the same files and
   `live_27` (Send now after Stop, Take back after Stop, a new message after Stop), `live_04`.
+  Review of bdedec35, fixed with a test each that failed before: Send now waits while a permission
+  or question is open and while a Take back is unsettled (both layers, the tooltip says why); a
+  lost or unconfirmed interrupt, or a reconnect, no longer leaves the chat Stopping; the hub
+  orders a prompt after Send now's interrupt (`hub/tests.rs`), and an idle Send now waits for a
+  message on its way; held is derived from the waiting messages and whether the session stands
+  still (a message accepted after the interrupted event, and a refused Take back, stay held); a
+  late answer settles only its own Send now (ticket); the 5 s warning goes when the message goes
+  in after all; rows carry their Send now state from measurement into drawing. A failed step is
+  not held: checked live with a new stub scenario `slow-error` (OpenCode sends the waiting message
+  on), now part of `live_27`, whose waits are scoped to the current turn.
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.
