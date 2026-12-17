@@ -253,7 +253,7 @@ fn validate_structure(doc: &Document) -> bool {
             BlockKind::ListItem { .. } | BlockKind::Heading { .. } => {
                 doc.text.get(block.text.start as usize..block.text.end as usize).is_none_or(|t| t.trim().is_empty())
             }
-            BlockKind::BlockQuote | BlockKind::Alert(_) => !doc.blocks.iter().any(|b| b.parent == index as u32),
+            BlockKind::BlockQuote | BlockKind::Alert(_) => doc.children(index as u32).next().is_none(),
             _ => false,
         };
         if bare {
@@ -1703,6 +1703,45 @@ mod tests {
     }
 
     /// What a sent message would show, or `None` when it is drawn as typed.
+    /// The check for empty quotes looks at each quote's own children only: a long message of
+    /// many quotes is checked in time linear in its blocks, not their square (review of 0d469a1f).
+    #[test]
+    fn a_message_of_many_quotes_is_checked_in_linear_time() {
+        let doc = safe_document(&">x\n\n".repeat(40_000));
+        assert!(doc.blocks.len() >= 80_000, "{} blocks", doc.blocks.len());
+        let start = std::time::Instant::now();
+        assert!(validate_structure(&doc));
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_millis(200), "{took:?} for {} blocks", doc.blocks.len());
+    }
+
+    /// The rows the list numbers of `raw` are inked on when it is drawn as an answer, in the marker
+    /// column (left of where an item's text starts).
+    fn answer_marker_rows(raw: &str) -> Vec<u32> {
+        let preview = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let (w, h) = (400u32, preview.height().ceil() as u32 + 40);
+        let mut bmp = mdshared_text::Bitmap::new(w, h);
+        bmp.clear([255, 255, 255]);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, w as f32, preview.height());
+        preview.draw(&mut p, area, area, None, &LIGHT);
+        let inked = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            bmp.pixels[i..i + 3].iter().any(|&c| c < 200)
+        };
+        let left = (0..w).find(|&x| (0..h).any(|y| inked(x, y))).unwrap_or(0);
+        (0..h).filter(|&y| (left..left + 14).any(|x| inked(x, y))).collect()
+    }
+
+    /// An answer ending in an empty list item ("2." while the next item streams in) keeps its last
+    /// number whole: the renderer gives the item its number's line, which the answer is measured by.
+    #[test]
+    fn an_answer_ending_in_an_empty_list_item_shows_its_number_whole() {
+        assert_eq!(answer_marker_rows("1. a\n2."), answer_marker_rows("1. a\n2. b"));
+        assert_eq!(answer_marker_rows("- a\n-"), answer_marker_rows("- a\n- b"));
+    }
+
     fn shown(raw: &str) -> Option<String> {
         renderable(raw).map(|source| mdview_core::parse(&source).text.trim_end().to_owned())
     }

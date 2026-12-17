@@ -1583,7 +1583,7 @@ dependencies = [
 [[package]]
 name = "mdview-core"
 version = "1.1.0"
-source = "git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99"
+source = "git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b"
 dependencies = [
  "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779)",
  "memchr",
@@ -1595,17 +1595,17 @@ dependencies = [
 [[package]]
 name = "mdview-engine-proto"
 version = "1.1.0"
-source = "git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99"
+source = "git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b"
 
 [[package]]
 name = "mdview-preview"
 version = "1.1.0"
-source = "git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99"
+source = "git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b"
 
 [[package]]
 name = "mdview-render"
 version = "1.1.0"
-source = "git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99"
+source = "git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b"
 dependencies = [
  "gif",
  "image-webp",

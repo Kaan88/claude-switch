@@ -485,8 +485,10 @@ Memory, CPU, sessions, first checks:
   glyph fault: a sent message of only a list number ("3.", "3)"), a bullet, "#" or ">" (or a list with an empty item)
   was rendered as Markdown, which draws the mark but measures the bubble by its text, so the bubble was as wide as the
   column and too short for the line (the "3" lost its foot, the dot vanished). Such a message is now shown as typed
-  (`view/preview.rs`, `validate_structure`); test `a_message_of_bare_markdown_marks_is_shown_whole_as_typed`. Not seen
-  in the running app.
+  (`view/preview.rs`, `validate_structure`); test `a_message_of_bare_markdown_marks_is_shown_whole_as_typed`. The
+  renderer itself now gives an empty item its marker's line (markdown-viewer-rs branch `fix/empty-list-item-height`,
+  3061d5d0, pinned here; no PR yet), so an answer ending in "2." while it streams keeps its number whole too. Not
+  seen in the running app.
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.
