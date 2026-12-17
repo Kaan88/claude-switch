@@ -80,11 +80,27 @@ pub(super) fn still_shown(entries: &[String], screen: &Screen) -> Option<screens
 #[derive(Clone, Debug, Default)]
 pub(super) struct View {
     painted: Option<(Shown, Instant)>,
+    // Reset with the view when the list changes. Only the display copy is shortened.
+    size: (f32, f32),
+    rows: Vec<cards::Choice>,
     /// A row of the highlighted call's command did not fit the card.
     cut: bool,
 }
 
 impl View {
+    fn rows(&mut self, shown: &Shown, width: f32, scale: f32) -> &[cards::Choice] {
+        if self.size != (width, scale) {
+            self.size = (width, scale);
+            self.rows = shown
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| cards::Choice::blocked(i, entry, width, scale))
+                .collect();
+        }
+        &self.rows
+    }
+
     fn note(&mut self, shown: &Shown, now: Instant, cut: bool) {
         if self.painted.as_ref().map(|(painted, _)| painted) != Some(shown) {
             self.painted = Some((shown.clone(), now));
@@ -106,12 +122,16 @@ impl Card {
     }
 }
 
-pub(super) fn height(card: &Card) -> Option<f32> {
+fn row_height(row: &cards::Choice) -> f32 {
+    cards::choice_height(row, cards::Density::Roomy)
+}
+
+pub(super) fn height(card: &mut Card, width: f32) -> Option<f32> {
     let shown = card.blocked.as_ref()?;
-    let entries = shown.entries.len() as f32 * cards::CHOICE_ROW + 10.0;
-    let pending = if shown.pending.is_some() { LINE } else { 0.0 };
+    let rows = card.blocked_view.rows(shown, width, card.scale());
+    let entries = rows.iter().map(row_height).sum::<f32>() + 10.0;
     let detail = shown.detail.len().min(DETAIL_ROWS + 1) as f32 * LINE;
-    Some(cards::HEAD + 10.0 + LINE + 8.0 + entries + pending + 6.0 + detail + 4.0 + LINE + 6.0 + cards::FOOT)
+    Some(cards::HEAD + 10.0 + LINE + 8.0 + entries + LINE + 6.0 + detail + 4.0 + LINE + 6.0 + cards::FOOT)
 }
 
 /// A click in the card.
@@ -192,19 +212,7 @@ impl Draw<'_> {
         y += LINE + 8.0;
         // The full list scrolls with the card. The highlighted row itself takes no click;
         // the buttons below act on that row only.
-        let rows: Vec<cards::Choice> = shown
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, entry)| cards::Choice {
-                label: entry.clone(),
-                wrapped: None,
-                note_h: None,
-                note: String::new(),
-                hit: Hit::Option(i),
-                on: false,
-            })
-            .collect();
+        let rows = chat.question.blocked_view.rows(&shown, inner.w, p.scale);
         let before = hits.len();
         let list_y = y;
         let focus_target = chat.question.focus_target;
@@ -214,23 +222,23 @@ impl Draw<'_> {
             inner.x,
             y,
             inner.w,
-            &rows,
+            rows,
             true,
-            cards::Density::Plain,
+            cards::Density::Roomy,
             cards::ChoiceKind::Plain,
             false,
             focus_target,
         ) + 10.0;
-        let top = list_y + shown.highlight as f32 * cards::CHOICE_ROW;
-        p.rbox(Rect::new(inner.x + 3.0, top + 7.0, 3.0, cards::CHOICE_ROW - 14.0), 1.5, pal.accent);
+        let top = list_y + rows[..shown.highlight].iter().map(row_height).sum::<f32>();
+        let h = row_height(&rows[shown.highlight]);
+        p.rbox(Rect::new(inner.x + 3.0, top + 7.0, 3.0, h - 14.0), 1.5, pal.accent);
         let highlighted = Target::Chat(Control::Question(Hit::Option(shown.highlight)));
         let drawn: Vec<_> = hits.drain(before..).filter(|(_, t)| *t != highlighted).collect();
         hits.extend(drawn);
-        if let Some(pending) = &shown.pending {
-            p.text(Face::Semibold, 12.0, inner.x, y + LINE / 2.0, pending, pal.accent, inner.w);
-            y += LINE;
-        }
-        y += 6.0;
+        // Keep the preview and the buttons in place when Enter toggles a mark.
+        let (caption, ink) = shown.pending.as_deref().map_or(("Selected call", pal.muted), |s| (s, pal.accent));
+        p.text(Face::Semibold, 12.0, inner.x, y + LINE / 2.0, caption, ink, inner.w);
+        y += LINE + 6.0;
         // The highlighted call's own rows: what would be approved.
         let mut cut = shown.clipped();
         for row in shown.detail.iter().take(DETAIL_ROWS) {

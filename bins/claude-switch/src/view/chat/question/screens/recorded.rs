@@ -237,8 +237,8 @@ pub(in crate::view::chat) const BLOCKED_TWO_APPROVE: &str = include_str!("../fix
 /// to close`), which the recorder's old case-sensitive `wait Enter to approve` missed.
 pub(in crate::view::chat) const CC341_BLOCKED_LIST: &str = include_str!("../fixtures/cc341_blocked_list.ansi");
 // Claude Code 2.1.351, CI run 50078219754. The classifier's reason takes four rows.
-pub(super) const CC351_BLOCKED_LIST: &str = include_str!("../fixtures/cc351_blocked_list.ansi");
-pub(super) const CC351_BLOCKED_MARKED: &str = include_str!("../fixtures/cc351_blocked_marked.ansi");
+pub(in crate::view::chat) const CC351_BLOCKED_LIST: &str = include_str!("../fixtures/cc351_blocked_list.ansi");
+pub(in crate::view::chat) const CC351_BLOCKED_MARKED: &str = include_str!("../fixtures/cc351_blocked_marked.ansi");
 pub(super) const CC351_BLOCKED_UNMARKED: &str = include_str!("../fixtures/cc351_blocked_unmarked.ansi");
 pub(in crate::view::chat) const PERM_TAB_ALLOW: &str = include_str!("../fixtures/perm_tab_allow.ansi");
 /// Claude Code's own Ultracode (2.1.333, Haiku, 100 x 40, recorded 2026-12-02): on through the

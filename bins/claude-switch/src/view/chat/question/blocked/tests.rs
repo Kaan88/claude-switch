@@ -5,7 +5,7 @@ use crate::state::AppState;
 use crate::view::chat::question::screens::recorded::{
     BLOCKED_FOUR_AGENTS, BLOCKED_IDLE, BLOCKED_ONE, BLOCKED_ONE_APPROVED, BLOCKED_ONE_CLOSED, BLOCKED_ONE_RETRY,
     BLOCKED_RETRY_STARTED, BLOCKED_TWO, BLOCKED_TWO_APPROVE, BLOCKED_TWO_DOWN, BLOCKED_TWO_RETRY, BLOCKED_TWO_SECOND,
-    PERM_TAB_ALLOW, recorded,
+    CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED, PERM_TAB_ALLOW, recorded,
 };
 use crate::view::chat::submission::ready_tests::{Live, downs};
 use crate::view::chat::{Gate, QUIET, Reason};
@@ -359,6 +359,54 @@ fn the_last_page_of_a_command_preview_cannot_be_marked() {
     f.pass(prompt::SEEN);
     f.click(Hit::Approve);
     assert!(f.writes().is_empty() && !hits.contains(&Hit::Approve));
+}
+
+#[test]
+fn the_reason_wraps_without_moving_the_card_when_enter_marks_the_call() {
+    let mut f = Live::new();
+    for scale in [1.0, 1.5] {
+        let mut heights = Vec::new();
+        for fixture in [CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED, CC351_BLOCKED_LIST] {
+            f.show(fixture);
+            f.pass(QUIET);
+            let card = &mut f.chat().question;
+            card.painted_scale = scale;
+            heights.push(height(card, 480.0).unwrap());
+            let row = &card.blocked_view.rows[0];
+            assert!(row.note.ends_with("what it acts on"));
+            assert!(row_height(row) > cards::CHOICE_ROW);
+            let narrow = height(card, 140.0).unwrap();
+            assert!(card.blocked_view.rows[0].note.ends_with('…'));
+            assert!(card.blocked.as_ref().unwrap().entries[0].ends_with("what it acts on"));
+            assert!(narrow >= heights[0]);
+        }
+        assert_eq!(heights, [heights[0]; 3]);
+    }
+}
+
+#[test]
+fn hints_and_scrolled_calls_in_the_reason_column_leave_only_a_read_only_panel() {
+    let wrap = CC351_BLOCKED_LIST.lines().find(|line| line.contains("able to clear the")).unwrap();
+    let indent = &wrap[..wrap.len() - wrap.trim_start().len()];
+    for text in [
+        "esc to approve 1 blocked",
+        "Esc to retry 2 blocked",
+        "r to retry · enter to approve · esc to close",
+        "↓ to navigate",
+        "↑ 2. ✔ earlier call",
+        "↓ 2. ✘ later call",
+    ] {
+        let fixture = swap(CC351_BLOCKED_LIST, wrap, &format!("{indent}{text}"));
+        let screen = recorded(&fixture);
+        assert!(shown(&screen).is_none(), "{text}");
+        let panel = screens::panel(&screen).expect("read-only fallback");
+        assert!(panel.menu.is_none() && !panel.esc, "{text}");
+        let mut f = Live::new();
+        f.show(&fixture);
+        f.pass(QUIET);
+        f.click(Hit::Escape);
+        assert!(f.writes().is_empty(), "{text}");
+    }
 }
 
 #[test]

@@ -421,6 +421,16 @@ pub(super) fn choice_height(choice: &Choice, density: Density) -> f32 {
 }
 
 impl Choice {
+    /// The explanation has its own column in the terminal. On the card it wraps under
+    /// the call, at the same width and size as the other choices' descriptions.
+    pub(super) fn blocked(i: usize, entry: &str, width: f32, scale: f32) -> Self {
+        let (label, reason) = entry.find(" Auto mode:").map_or((entry, ""), |at| (&entry[..at], &entry[at + 1..]));
+        let w = (width - text_x(ChoiceKind::Plain) - MARK).max(40.0);
+        let note = TextLayout::clamp_lines(reason, &mdshared_ui::theme::DARK, scale, w, NOTE_SIZE, 4);
+        let note_h = (!note.is_empty()).then(|| note_height(&note, scale, w));
+        Self { label: label.into(), wrapped: None, note, note_h, hit: Hit::Option(i), on: false }
+    }
+
     pub(super) fn permission(i: usize, label: &str, width: f32, scale: f32) -> Self {
         let h = ask_layout(label, &mdshared_ui::theme::DARK, scale, width - 28.0, 13.5).height();
         Self {

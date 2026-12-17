@@ -1840,8 +1840,11 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
                     if *lit
                         || numbered(part).is_some()
                         || part.starts_with(BLOCKED_MARKS)
-                        || blocked_notice(part)
+                        || list_row(screen, part, row)
                         || blocked_pending(part).is_some()
+                        || part.split(" · ").any(footer_hint)
+                        || menu_footer(part)
+                        || footer_words(part).is_some()
                         || rule(part)
                     {
                         return None;
@@ -1889,7 +1892,8 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
     let (n, action) = if retries > 0 { (retries, "retry") } else { (approvals, "approve") };
     let calls = if n == 1 { "call" } else { "calls" };
     let consistent = if n == 0 {
-        esc == "close" && pending.is_none()
+        // Close writes Esc directly. Even a hint split across reason rows must veto it.
+        esc == "close" && pending.is_none() && !esc_may_apply_marks(screen)
     } else if retries > 0 && esc.eq_ignore_ascii_case(BLOCKED_TELL) {
         pending == Some(format!("Esc will tell Claude about {n} blocked {calls} at your next prompt"))
     } else {
