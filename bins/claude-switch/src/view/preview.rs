@@ -240,11 +240,26 @@ fn table_fits(doc: &Document, table: u32) -> bool {
     rows.saturating_mul(columns) <= MAX_TABLE_CELLS
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many blocks [`validate_structure`] looked at on this thread, for the test that its
+    /// work grows with the message, not with its square.
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a block [`validate_structure`] looks at (tests only).
+#[inline]
+fn visited() {
+    #[cfg(test)]
+    VISITS.with(|v| v.set(v.get() + 1));
+}
+
 /// Whether `doc` uses only block and span kinds a sent bubble renders safely and completely
 /// (no HTML, picture, footnote, math, non-web link, table past the renderer's caps, list item or
 /// heading without text, or empty quote).
 fn validate_structure(doc: &Document) -> bool {
     for (index, block) in doc.blocks.iter().enumerate() {
+        visited();
         // A list item or heading with no text, or a quote with nothing in it, draws only its mark
         // (a number, a bullet, a bar) or nothing, and the bubble is measured by what it holds:
         // "3." sent alone showed a "3" cut off at the foot of a bubble as wide as the column, "#"
@@ -253,7 +268,9 @@ fn validate_structure(doc: &Document) -> bool {
             BlockKind::ListItem { .. } | BlockKind::Heading { .. } => {
                 doc.text.get(block.text.start as usize..block.text.end as usize).is_none_or(|t| t.trim().is_empty())
             }
-            BlockKind::BlockQuote | BlockKind::Alert(_) => doc.children(index as u32).next().is_none(),
+            BlockKind::BlockQuote | BlockKind::Alert(_) => {
+                doc.children(index as u32).inspect(|_| visited()).next().is_none()
+            }
             _ => false,
         };
         if bare {
@@ -1702,17 +1719,22 @@ mod tests {
         assert_eq!(typed_lines("check `a\nb` now\nnext"), "check `a\nb` now  \nnext");
     }
 
-    /// What a sent message would show, or `None` when it is drawn as typed.
-    /// The check for empty quotes looks at each quote's own children only: a long message of
-    /// many quotes is checked in time linear in its blocks, not their square (review of 0d469a1f).
+    /// The check for empty quotes looks at each quote's own first child only: the blocks a
+    /// message of many quotes is checked by grow with the message, not with its square (review of
+    /// 0d469a1f: a scan of every block per quote made 10,000 quotes 100 million steps).
     #[test]
-    fn a_message_of_many_quotes_is_checked_in_linear_time() {
-        let doc = safe_document(&">x\n\n".repeat(40_000));
-        assert!(doc.blocks.len() >= 80_000, "{} blocks", doc.blocks.len());
-        let start = std::time::Instant::now();
-        assert!(validate_structure(&doc));
-        let took = start.elapsed();
-        assert!(took < std::time::Duration::from_millis(200), "{took:?} for {} blocks", doc.blocks.len());
+    fn a_message_of_many_quotes_is_checked_in_linear_work() {
+        let visits = |quotes: usize| {
+            let doc = safe_document(&">x\n\n".repeat(quotes));
+            VISITS.with(|v| v.set(0));
+            assert!(validate_structure(&doc));
+            (VISITS.with(std::cell::Cell::get), doc.blocks.len())
+        };
+        for quotes in [1, 10, 1_000, 10_000] {
+            let (seen, blocks) = visits(quotes);
+            assert!(blocks >= 2 * quotes, "{quotes} quotes: {blocks} blocks");
+            assert!(seen <= blocks + quotes, "{quotes} quotes: {seen} blocks looked at for {blocks}");
+        }
     }
 
     /// The rows the list numbers of `raw` are inked on when it is drawn as an answer, in the marker
@@ -1742,6 +1764,7 @@ mod tests {
         assert_eq!(answer_marker_rows("- a\n-"), answer_marker_rows("- a\n- b"));
     }
 
+    /// What a sent message would show, or `None` when it is drawn as typed.
     fn shown(raw: &str) -> Option<String> {
         renderable(raw).map(|source| mdview_core::parse(&source).text.trim_end().to_owned())
     }
