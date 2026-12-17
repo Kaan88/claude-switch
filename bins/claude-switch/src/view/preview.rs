@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mdshared_ui::gfx::{Painter, Rect};
@@ -18,10 +19,11 @@ use super::links;
 pub(super) mod tags;
 
 #[derive(Clone, Copy)]
-enum Mode {
+enum Mode<'a> {
     Normal,
     Sent,
-    OpenCode(bool),
+    /// An OpenCode reply as written, and whether it is still arriving.
+    OpenCode(&'a str, bool),
 }
 
 /// A paragraph that holds only this is the room kept above a code block for its header.
@@ -85,8 +87,9 @@ pub struct Preview {
     /// What the document was parsed from, and the lines of it that [`with_header_room`] inserted:
     /// the Markdown a selection across blocks copies. Empty for a sent message (it is copied as typed).
     source: String,
-    /// For an OpenCode reply, which of its Magic Context tags the drawing hides ([`tags::hidden`]).
-    hidden: Option<Vec<bool>>,
+    /// For an OpenCode reply that hides Magic Context tags: what it hides, decided once for the
+    /// drawing and every copy ([`tags::decided`]). Its source then stands for `source`.
+    tags: Option<Rc<tags::Hidden>>,
     inserted: Vec<u32>,
     /// How wide its content is, in logical px: the widest line, or the whole width when a block
     /// fills it (a code box). Measured only for a sent message ([`Preview::sent`]).
@@ -109,6 +112,15 @@ struct Active {
 thread_local! {
     static MEASURE: RefCell<DocumentRenderer> = RefCell::new(DocumentRenderer::new());
     static VISIBLE: RefCell<VecDeque<Active>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// What hiding Magic Context tags takes from an OpenCode reply, read as the conversation draws it
+/// (with header room): decided once for its text and stream state.
+fn reply_tags(raw: &str, streaming: bool) -> Option<Rc<tags::Hidden>> {
+    tags::decided(raw, streaming, || {
+        let (spaced, _) = with_header_room(raw);
+        tags::decide(&safe_document(&spaced), &spaced, streaming)
+    })
 }
 
 fn safe_document(raw: &str) -> Document {
@@ -1406,7 +1418,7 @@ impl Preview {
             width,
             files,
             &inserted,
-            opencode.map_or(Mode::Normal, Mode::OpenCode),
+            opencode.map_or(Mode::Normal, |streaming| Mode::OpenCode(raw, streaming)),
         )
     }
 
@@ -1419,16 +1431,19 @@ impl Preview {
         width: f32,
         files: Option<&links::Files>,
         inserted: &[u32],
-        mode: Mode,
+        mode: Mode<'_>,
     ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut doc = safe_document(raw);
         let sent = matches!(mode, Mode::Sent);
-        // Which tags are hidden, so that Copy and a selection across blocks give what is shown.
-        let mut hidden = None;
-        if let Mode::OpenCode(streaming) = mode {
-            tags::hide(&mut doc, streaming);
-            hidden = tags::hidden(raw, streaming);
+        // Which tags are hidden is decided once, from this reading of the reply, and kept apart
+        // from the layout: the drawing, Copy and a selection across blocks leave out the same ones.
+        let tags = match mode {
+            Mode::OpenCode(reply, streaming) => tags::decided(reply, streaming, || tags::decide(&doc, raw, streaming)),
+            _ => None,
+        };
+        if let Some(tags) = &tags {
+            tags.hide(&mut doc);
         }
         let spacers = doc
             .blocks
@@ -1502,11 +1517,7 @@ impl Preview {
             (top, end.unwrap_or(end_of_page).ceil().max(top), code, widest)
         });
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let source = match (&hidden, mode) {
-            (_, Mode::Sent) => String::new(),
-            (Some(h), Mode::OpenCode(streaming)) => tags::apply(raw, streaming, h).unwrap_or_else(|| raw.to_owned()),
-            _ => raw.to_owned(),
-        };
+        let source = if sent || tags.is_some() { String::new() } else { raw.to_owned() };
         Self {
             id,
             doc,
@@ -1519,7 +1530,7 @@ impl Preview {
             code,
             widest,
             source,
-            hidden,
+            tags,
             inserted: inserted.to_vec(),
         }
     }
@@ -1547,9 +1558,28 @@ impl Preview {
         &self.doc.text
     }
 
-    /// Which Magic Context tags an OpenCode reply's drawing hides, for [`tags::apply`].
-    pub(super) fn hidden_tags(&self) -> Option<&[bool]> {
-        self.hidden.as_deref()
+    /// The Markdown a selection across blocks copies from, and the lines of it no copy has.
+    fn markdown_source(&self) -> (&str, &[u32]) {
+        match &self.tags {
+            Some(tags) => (&tags.source, &tags.gone),
+            None => (&self.source, &[]),
+        }
+    }
+
+    /// The lines kept for a code header: no copy has them.
+    fn spacer(&self, n: u32) -> bool {
+        self.inserted.iter().any(|s| n + 1 >= *s && n <= s + 1)
+    }
+
+    /// What Copy gives for a whole OpenCode reply that hides tags: the reply as written without
+    /// them, from the same decision as the drawing. `None` when it hides none.
+    pub(super) fn copy_all(&self) -> Option<String> {
+        let tags = self.tags.as_ref()?;
+        let kept = |&(i, _): &(usize, &str)| {
+            let n = i as u32 + 1;
+            !self.spacer(n) && tags.gone.binary_search(&n).is_err()
+        };
+        Some(tags.source.split_inclusive('\n').enumerate().filter(kept).map(|(_, line)| line).collect())
     }
 
     /// Renderer selection rectangles in the same logical coordinates as `code_blocks`.
@@ -1569,7 +1599,8 @@ impl Preview {
     /// so that lists, bold and code survive a paste. `None` inside one block, where the selected
     /// words are what the user means.
     fn markdown_of(&self, range: &Range<usize>) -> Option<String> {
-        if self.source.is_empty() || range.is_empty() {
+        let (source, gone) = self.markdown_source();
+        if source.is_empty() || range.is_empty() {
             return None;
         }
         let blocks = &self.doc.blocks;
@@ -1600,11 +1631,10 @@ impl Preview {
             .get(after..)
             .and_then(|rest| rest.iter().find(|b| b.line > blocks[last].line))
             .map_or(u32::MAX, |next| next.line.saturating_sub(1));
-        let spacer = |n: u32| self.inserted.iter().any(|s| n + 1 >= *s && n <= s + 1);
         let mut lines: Vec<&str> = Vec::new();
-        for (i, line) in self.source.split_inclusive('\n').enumerate() {
+        for (i, line) in source.split_inclusive('\n').enumerate() {
             let n = i as u32 + 1;
-            if n >= from && n <= to && !spacer(n) {
+            if n >= from && n <= to && !self.spacer(n) && gone.binary_search(&n).is_err() {
                 lines.push(line.trim_end_matches(['\n', '\r']));
             }
         }

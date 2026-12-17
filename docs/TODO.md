@@ -107,6 +107,26 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   (`bins/claude-switch/src/view/opencode/tests.rs:3242`) failed once in a full Windows run while several builders
   shared the machine; the re-run passed. Not yet read: find what it waits on and whether that wait can end before the
   overflowed queue is drained. Don't loosen the test.
+- **Windows test that once failed in a full run** (2026-12-17): `resume_tabs::tests::claude_restores_before_stalled_opencode_page_and_lookup_times_out`
+  (`bins/claude-switch/src/resume_tabs.rs:4560`, `row_text(0).contains("new session")` after Enter on the Retry
+  screen) failed once in the full Windows run on `fix/opencode-hide-magic-tags`'s ebc59608 while several builders
+  shared the machine; it passed 6/6 alone. Read so far: `wait_for_lookups` (`resume_tabs.rs:4359`) cannot return
+  before a finished lookup has drawn, since the drain that ends `Running` draws in the same call; it returns as soon
+  as the lookup ends in any state. So the retried lookup most likely ended as Retry or Confirm instead: its budget is
+  the test's 1 s (`test_opencode_budget`), and a drain more than 1 s after the job ended starts a second lookup that
+  has no scripted `/api/session` answer (the fake server's 404). Make the assertion print the row and the toast, then
+  check which; don't loosen the test.
+- **A subagent waiting on the model shows "Unknown"** (owner, 2026-12-16, after v0.1.25). Seen in
+  a Sfera session: a background Opus subagent at high effort ("E2 fix+retime boxes 104-206") went
+  from Running to "? Unknown" while its timer kept counting. Its transcript ended with a tool
+  result and an `api-request` record with no answer after it: a model call in flight, silent for
+  over two minutes while Opus thought. `view/agent_status.rs` counts an agent with no recorded end
+  as running only when the terminal's agent list shows it, a tool call has no result, or the
+  transcript was written in the past two minutes; none of those holds then, and `api-request`
+  records are not read at all. Fix: read an `api-request` with no later answer, sent after the
+  tab's Claude Code started, as a call in flight (like `pending_call_ms`), so it shows Running
+  while the parent runs; keep the two-minute rule when no process is known. Also find out why the
+  terminal's agent list did not show this background agent as running (chat view in that tab?).
 
 ## Logged review findings (not blocking)
 
@@ -496,9 +516,10 @@ Memory, CPU, sessions, first checks:
 - **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17). The chat's Markdown renderer
   hides them in the text it draws, per run of text each block holds (table cells too), never in code, HTML or link
   destinations. While a reply streams, an unfinished tag at its end (`[dro`, `§12`) waits for the rest; so does half
-  a tag left where a reply was cut at 2 MiB. Copy and selections give what is shown: which tags are hidden is read
-  from the renderer's own parse of the reply, so code after an indented line keeps its tags. What is stored and sent
-  is unchanged.
+  a tag left where a reply was cut at 2 MiB, but only when the reply as written can still end in one. Which tags are
+  hidden is decided once per reply text and stream state, in the renderer's own reading of the reply, and kept apart
+  from the layout; the drawing, Copy and selections all come from that one decision, and a copy reads as Markdown the
+  way the drawing does (a tag glued to `~~~` leaves no fence behind). What is stored and sent is unchanged.
 
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active

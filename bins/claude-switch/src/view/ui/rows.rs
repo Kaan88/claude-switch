@@ -9,7 +9,6 @@ use super::super::links::{Files, NamedFile};
 use super::super::model::{Group, Model, TaskState};
 use super::super::outputs::{Destination, Output};
 use super::super::preview::Preview;
-use super::super::preview::tags;
 use super::super::text::TextLayout;
 use super::grid::{Grid, Look};
 use mdshared_ui::termview::Metrics;
@@ -907,9 +906,9 @@ impl Rows<'_> {
                 mono,
             )))
         };
-        // An OpenCode reply copies as shown: without the tags it hides.
+        // An OpenCode reply copies as shown: without the tags its drawing hides.
         let copy = match (&layout, kind) {
-            (Layout::Markdown(p), BodyKind::OpenCode(open)) => p.hidden_tags().and_then(|h| tags::apply(raw, open, h)),
+            (Layout::Markdown(p), BodyKind::OpenCode(_)) => p.copy_all(),
             _ => None,
         };
         Body { raw: raw.to_owned(), kind, width, layout, files: files.cloned().unwrap_or_default(), copy }

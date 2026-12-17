@@ -649,6 +649,19 @@ fn opencode_fence_after_an_indented_line_keeps_code_tags_and_drops_prose_ones() 
 }
 
 #[test]
+fn opencode_a_tag_glued_to_a_fence_copies_as_drawn() {
+    let mut model = Model::in_memory();
+    let mut ui = new_chat_ui(&DARK);
+    let raw = "§1§~~~txt\n§2§\n    x\n~~~";
+    let (shown, selected, copied) = reply_as_shown(&mut model, &mut ui, raw).unwrap();
+    assert!(shown.starts_with("~~~txt x"), "{shown:?}");
+    // The drawing has no fence there, so neither has the copy: the code stays what is drawn.
+    assert_eq!(copied, "\\~~~txt\n    x\n~~~");
+    // A selection inside the one paragraph gives its drawn words.
+    assert!(selected.starts_with("~~~txt x") && !selected.contains('§'), "{selected:?}");
+}
+
+#[test]
 fn opencode_selection_copy_never_ends_in_an_unfinished_tag() {
     let mut model = Model::in_memory();
     model.set_streaming(&[ID_ANSWER]);
