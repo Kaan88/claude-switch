@@ -730,7 +730,7 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
     assert!(!push_coalesced(
         &mut q,
         Update::Items {
-            message_ids: Default::default(),
+            message_ids: Arc::new([(1, "first".into())].into()),
             reset: false,
             upsert: vec![dummy_item(1, "a")],
             remove: vec![]
@@ -740,7 +740,7 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
     assert!(!push_coalesced(
         &mut q,
         Update::Items {
-            message_ids: Default::default(),
+            message_ids: Arc::new([(1, "first".into()), (2, "second".into())].into()),
             reset: false,
             upsert: vec![dummy_item(1, "ab"), dummy_item(2, "c")],
             remove: vec![]
@@ -756,7 +756,9 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
 
     assert_eq!(q.len(), 4);
     assert!(matches!(&q[0], Update::Status(s) if s.notice.as_deref() == Some("2")));
-    assert!(matches!(&q[1], Update::Items { upsert, .. } if upsert.len() == 2));
+    assert!(
+        matches!(&q[1], Update::Items { upsert, message_ids,.. } if upsert.len() == 2 && message_ids[&1]=="first" && message_ids[&2]=="second")
+    );
     assert_eq!(q[2], Update::PutBack { id: "draft".into(), text: "draft".into() });
     assert!(matches!(&q[3], Update::Status(s) if s.notice.as_deref() == Some("3")));
 

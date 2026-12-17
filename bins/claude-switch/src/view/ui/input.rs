@@ -57,6 +57,7 @@ impl Ui {
     pub(super) fn scroll_to(&mut self, surface: Surface, offset: f32) -> bool {
         match surface {
             Surface::Conversation => {
+                self.navigate();
                 self.motion.cancel_follow();
                 let offset = offset.clamp(0.0, self.max);
                 let changed = std::mem::replace(&mut self.offset, offset) != offset;
@@ -81,6 +82,9 @@ impl Ui {
                 self.scroll_to(surface, to);
             }
             Press::Thumb(fraction) => {
+                if surface == Surface::Conversation {
+                    self.navigate();
+                }
                 if surface == Surface::Conversation && self.motion.gliding() {
                     self.motion.cancel_follow();
                     self.follow.scrolled(offset, self.max);
@@ -362,11 +366,13 @@ impl Ui {
             }
             Action::Attach => {}
             Action::Earlier => {
+                self.navigate();
                 self.offset = 0.0;
                 self.follow.scrolled(0.0, self.max.max(2.0));
                 m.earlier();
             }
             Action::Latest => {
+                self.navigate();
                 self.motion.cancel_follow();
                 self.tool_jump = None;
                 self.follow.latest();
@@ -557,6 +563,7 @@ impl Ui {
             && !self.markdown.as_ref().is_some_and(|p| p.bounds.contains(x, y))
             && let Some(changed) = self.motion.notch(self.offset, self.max, dy)
         {
+            self.navigate();
             if self.motion.targets_bottom() {
                 self.follow.latest();
             } else if changed {
@@ -600,6 +607,17 @@ impl Ui {
         }
         match name {
             KeyName::Escape if self.markdown.is_some() => self.close_markdown(),
+            KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End
+                if self.chat && self.page == Page::Conversation && self.markdown.is_none() && mods.none() =>
+            {
+                let to = match name {
+                    KeyName::PageUp => self.offset - self.body.h,
+                    KeyName::PageDown => self.offset + self.body.h,
+                    KeyName::Home => 0.,
+                    _ => self.max,
+                };
+                self.scroll_to(Surface::Conversation, to);
+            }
             KeyName::Char('c' | 'C') if mods.ctrl && !mods.alt && !mods.shift => {
                 let Some(text) = self.selected_text() else { return false };
                 platform::set_clipboard_text(&text);

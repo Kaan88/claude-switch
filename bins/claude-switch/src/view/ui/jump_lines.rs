@@ -283,6 +283,7 @@ impl Ui {
 
     /// A click on the top mark: earlier pages load until one holds a message of the user's.
     pub(super) fn jump_earlier(&mut self, m: &Model) {
+        self.navigate();
         if !m.has_earlier || m.error.is_some() {
             return;
         }

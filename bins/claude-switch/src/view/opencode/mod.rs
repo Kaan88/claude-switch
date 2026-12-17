@@ -2839,10 +2839,8 @@ impl ChatPane for OpenCodePane {
     }
 
     fn restore_anchor(&mut self, pending: &mut Option<crate::view::ChatAnchor>) {
-        const MAX_PAGES: u8 = 10;
         let Some(mut anchor) = pending.take() else { return };
-        self.ui.suspend_motion();
-        if self.status.session.as_ref() != Some(&anchor.session) {
+        if self.ui.navigated() || self.status.session.as_ref() != Some(&anchor.session) {
             return;
         }
         let Some(message) = anchor.message.as_ref() else { return };
@@ -2854,7 +2852,7 @@ impl ChatPane for OpenCodePane {
         if anchor.waiting == Some(self.status.earlier_result) {
             *pending = Some(anchor);
         } else if self.status.has_earlier
-            && anchor.pages < MAX_PAGES
+            && anchor.pages < crate::view::ChatAnchor::MAX_PAGES
             && !(anchor.pages > 0 && self.status.earlier_failed)
         {
             self.model.earlier();

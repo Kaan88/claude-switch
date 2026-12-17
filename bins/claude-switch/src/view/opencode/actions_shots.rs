@@ -447,6 +447,58 @@ fn anchor_pages_back_to_the_wire_message_after_reattaching() {
     assert!(anchor.is_none());
     assert_eq!(pane.anchor().unwrap().message, key);
     assert_eq!(pane.anchor().unwrap().delta, delta);
+    // Navigate while the first earlier request is outstanding. A status-only
+    // wake must leave the wheel spring running and later history must not jump.
+    let mut destination = None;
+    for precise in [true, false] {
+        let mut pending = old.anchor();
+        let mut reader = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
+        page(&port, 100, 200, 200, 500, 0);
+        reader.drain();
+        reader.restore_anchor(&mut pending);
+        assert!(pending.is_some());
+        let mut bmp = Bitmap::new(1760, 1280);
+        let mut gfx = Gfx::new();
+        let now = Instant::now();
+        let mut paint = |pane: &mut OpenCodePane, t| {
+            pane.draw(
+                &mut Painter::new(&mut bmp, &mut gfx, SCALE),
+                &DARK,
+                Rect::new(0., 0., WIN_W, WIN_H),
+                t,
+                true,
+                true,
+            )
+        };
+        paint(&mut reader, now);
+        let bottom = reader.ui.offset();
+        assert!(ChatPane::wheel(&mut reader, now, 300., 200., 0., 120., precise));
+        port.push(Update::Status(Box::new(Status { title: Some("renamed".into()), ..reader.status.clone() })));
+        reader.drain();
+        reader.restore_anchor(&mut pending);
+        assert!(pending.is_none());
+        paint(&mut reader, now + Duration::from_millis(1));
+        paint(&mut reader, now + Duration::from_millis(20));
+        let after = reader.ui.offset();
+        assert!(after < bottom);
+        if !precise {
+            assert!(after > bottom - 120.);
+        }
+        if precise {
+            destination = reader.anchor().unwrap().message;
+        }
+        page(&port, 0, 100, 200, 500, 1);
+        reader.drain();
+        reader.restore_anchor(&mut pending);
+        paint(&mut reader, now + Duration::from_millis(40));
+        if !precise {
+            assert!(reader.animating());
+        }
+        for i in 3..=40 {
+            paint(&mut reader, now + Duration::from_millis(i * 20));
+        }
+        assert_eq!(reader.anchor().unwrap().message, destination);
+    }
     let mut missing = old.anchor();
     missing.as_mut().unwrap().message = Some("deleted".into());
     let mut fresh = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());

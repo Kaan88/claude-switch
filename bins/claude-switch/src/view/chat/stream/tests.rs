@@ -968,6 +968,56 @@ fn anchor_resume_discards_the_previous_terminal_session() {
     assert!(tab(&mut app).pane.as_ref().unwrap().ui.reading_offset().is_none());
 }
 
+#[test]
+fn claude_navigation_wins_over_a_pending_history_page() {
+    let scratch = crate::testing::Scratch::created("cs-reader-nav");
+    let (mut app, _, id) = resting_app();
+    tab(&mut app).stream = None;
+    let path = scratch.join(format!("{SID}.jsonl"));
+    let row = serde_json::json!({"type":"user","message":{"role":"user","content":"one"},"padding":"x".repeat(8192)});
+    std::fs::write(&path, format!("{row}\n").repeat(60)).unwrap();
+    let new_pane = |app: &mut AppState| {
+        app.new_session_pane(crate::view::model::Source::File(path.clone()), scratch.to_path_buf())
+    };
+    let mut pane = new_pane(&mut app);
+    pane.restore_chat_layout(true);
+    pane.model.poll();
+    wait_for_history(&mut pane, 0);
+    assert!(pane.model.has_earlier);
+    pane.model.earlier();
+    wait_for_history(&mut pane, 1);
+    tab(&mut app).pane = Some(pane);
+    draw_anchor(&mut app);
+    assert!(tab(&mut app).pane.as_mut().unwrap().ui.wheel(300., 200., 1e7));
+    assert!(app.apply_chat_layout(id, false, Instant::now()));
+    let mut pane = new_pane(&mut app);
+    pane.restore_chat_layout(false);
+    pane.model.poll();
+    wait_for_history(&mut pane, 0);
+    tab(&mut app).pane = Some(pane);
+    assert!(app.apply_chat_layout(id, true, Instant::now()));
+    draw_anchor(&mut app);
+    assert!(tab(&mut app).chat_anchor.is_some());
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    assert!(pane.ui.wheel_input(300., 200., 140., true));
+    let chosen = *pane.ui.anchor(SID).unwrap().item();
+    wait_for_history(pane, 1);
+    draw_anchor(&mut app);
+    assert!(tab(&mut app).chat_anchor.is_none());
+    assert_eq!(*tab(&mut app).pane.as_ref().unwrap().ui.anchor(SID).unwrap().item(), chosen);
+}
+
+fn wait_for_history(pane: &mut crate::view::Pane, version: u64) {
+    use std::time::Duration;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !pane.model.loaded || pane.model.earlier_version < version {
+        pane.model.collect();
+        assert!(Instant::now() < until, "history timeout: {:?}", pane.model.error);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[track_caller]
 fn draw_anchor(app: &mut AppState) {
     let mut bmp = mdshared_text::Bitmap::new(880, 480);
     let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -1152,7 +1202,10 @@ fn a_new_json_tab_accepts_its_first_owner_while_asleep_between_engines() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let prompt = serde_json::json!({"type":"user", "cwd":cwd, "entrypoint":"sdk-cli",
         "message":{"role":"user","content":"one"}});
-    std::fs::write(&path, format!("{prompt}\n")).unwrap();
+    let mut prompt = prompt;
+    prompt["padding"] = serde_json::Value::String("x".repeat(8192));
+    let transcript = format!("{prompt}\n").repeat(84);
+    std::fs::write(&path, &transcript).unwrap();
     let mut cache = claude_switch_core::sessions::ScanCache::default();
     app.apply_scan(app.source.scan(&app.config, &mut cache));
     assert!(app.by_id.contains_key(&session));
@@ -1167,13 +1220,21 @@ fn a_new_json_tab_accepts_its_first_owner_while_asleep_between_engines() {
     pane.chat.identity_unverified = false;
     pane.chat.awaiting_transcript = false;
     assert_eq!(app.sleep_hold(id, now), None);
-    use crate::view::ui::motion::ScrollInput;
     let pane = tab(&mut app).pane.as_mut().unwrap();
     pane.ui.set_chat(true);
-    ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
+    pane.model.loaded = false;
+    pane.model.poll();
+    wait_for_history(pane, 0);
+    assert!(pane.model.has_earlier);
+    while pane.model.has_earlier {
+        let version = pane.model.earlier_version;
+        pane.model.earlier();
+        wait_for_history(pane, version + 1);
+    }
     draw_anchor(&mut app);
     let ui = &mut tab(&mut app).pane.as_mut().unwrap().ui;
-    assert!(ui.wheel(300., 200., 200.));
+    assert!(ui.wheel(300., 200., 1e7));
+    assert!(ui.wheel(300., 200., -100.));
     let old = ui.offset();
     assert!(app.apply_chat_layout(id, false, now));
     assert!(tab(&mut app).chat_anchor.is_some());
@@ -1181,7 +1242,7 @@ fn a_new_json_tab_accepts_its_first_owner_while_asleep_between_engines() {
     assert!(app.tabs.get(id).unwrap().memory.asleep().is_some());
     assert!(fake.was_left());
 
-    std::fs::write(path, format!("{prompt}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n")).unwrap();
+    std::fs::write(path, format!("{transcript}{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n")).unwrap();
     app.apply_scan(app.source.scan(&app.config, &mut cache));
     assert_eq!(app.indexed_owner(&session), Some("u-work"));
     crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
@@ -1201,9 +1262,18 @@ fn a_new_json_tab_accepts_its_first_owner_while_asleep_between_engines() {
     assert!(app.wake_tab(id, now));
     assert!(tab(&mut app).stream.is_some());
     let pane = tab(&mut app).pane.as_mut().unwrap();
-    pane.model.loaded = true;
-    ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
+    pane.model.poll();
+    wait_for_history(pane, 0);
+    assert!(pane.model.has_earlier);
     draw_anchor(&mut app);
+    assert!(tab(&mut app).chat_anchor.is_some());
+    for version in 1..=10 {
+        wait_for_history(tab(&mut app).pane.as_mut().unwrap(), version);
+        draw_anchor(&mut app);
+        if tab(&mut app).chat_anchor.is_none() {
+            break;
+        }
+    }
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().ui.reading_offset(), Some(old));
 }
 

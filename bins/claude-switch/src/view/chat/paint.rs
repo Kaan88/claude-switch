@@ -264,10 +264,13 @@ impl AppState {
         if pane.model.loaded
             && tab.memory.asleep().is_none()
             && !tab.stream.as_ref().is_some_and(|s| s.waiting.is_some())
-            && let Some(anchor) = tab.chat_anchor.take()
-            && pane.pinned_id() == Some(anchor.session.as_str())
+            && let Some(anchor) = &tab.chat_anchor
         {
-            pane.ui.restore_anchor(anchor);
+            if pane.pinned_id() == Some(anchor.session.as_str()) {
+                pane.ui.restore_history(&pane.model, &mut tab.chat_anchor);
+            } else {
+                tab.chat_anchor = None;
+            }
         }
         let chat = &mut pane.chat;
         // The box grows with the draft: wrap it at the box's width, then lay out for its rows.

@@ -43,6 +43,7 @@ pub(crate) struct ChatAnchor {
 }
 
 impl ChatAnchor {
+    pub(super) const MAX_PAGES: u8 = 10;
     pub(in crate::view) fn item(&mut self) -> &mut ItemId {
         match &mut self.row {
             Id::Message(id) | Id::Tool(id) | Id::Group(id) | Id::Files(id) | Id::Outputs(id) => id,
@@ -111,6 +112,8 @@ pub(super) struct ChatPosition {
 pub struct Ui {
     pub(super) motion: motion::ChatMotion,
     restore_row: Option<(Id, f32)>,
+    navigated: bool,
+    earlier_version: u64,
     /// The changed files the Details pages last listed, for the Files tab's count.
     file_count: Option<usize>,
     /// Extra height of the Session tab strip when running badges wrap.
@@ -332,6 +335,39 @@ impl Ui {
         })
     }
 
+    fn navigate(&mut self) {
+        self.navigated = true;
+        self.restore_row = None;
+    }
+
+    pub(in crate::view) fn navigated(&self) -> bool {
+        self.navigated
+    }
+
+    pub(in crate::view) fn restore_history(&mut self, model: &Model, pending: &mut Option<ChatAnchor>) {
+        let Some(mut anchor) = pending.take() else { return };
+        if self.navigated {
+            return;
+        }
+        let item = *anchor.item();
+        if model.items.contains_key(&item) {
+            self.restore_anchor(anchor);
+        } else if model.has_earlier
+            && model.error.is_none()
+            && model.items.keys().next().is_none_or(|first| item < *first)
+        {
+            if anchor.waiting != Some(model.earlier_version) {
+                if anchor.pages >= ChatAnchor::MAX_PAGES {
+                    return;
+                }
+                anchor.pages += 1;
+                anchor.waiting = Some(model.earlier_version);
+                model.earlier();
+            }
+            *pending = Some(anchor);
+        }
+    }
+
     pub(in crate::view) fn restore_anchor(&mut self, anchor: ChatAnchor) {
         self.restore_row = Some((anchor.row, anchor.delta));
         self.suspend_motion();
@@ -339,6 +375,7 @@ impl Ui {
 
     pub fn set_chat(&mut self, chat: bool) {
         if self.chat != chat {
+            self.navigated = false;
             self.restore_row = None;
             self.chat = chat;
             self.motion = Default::default();
@@ -847,7 +884,9 @@ impl Ui {
             .as_ref()
             .map_or(0, |records| records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revision());
         let key = (m.revision, pastes_rev, self.body.w, scale, *pal);
-        let resized = self.cache.is_some_and(|(_, _, w, s, _)| w != self.body.w || s != scale);
+        // Prepending history shifts the coordinate system, not the end of the conversation.
+        let prepended = std::mem::replace(&mut self.earlier_version, m.earlier_version) != m.earlier_version;
+        let resized = prepended || self.cache.is_some_and(|(_, _, w, s, _)| w != self.body.w || s != scale);
         if self.cache.as_ref() != Some(&key) {
             let anchor = self
                 .rows
@@ -898,7 +937,9 @@ impl Ui {
             if let Some((id, delta)) = anchor
                 && let Some(row) = self.rows.iter().find(|r| r.id == id)
             {
-                self.offset = row.top + delta;
+                let corrected = row.top + delta;
+                self.motion.shift_wheel(corrected - self.offset);
+                self.offset = corrected;
             }
         }
         self.max = (self.rows_end() + self.queued_room(m) + self.working_room(m) - self.body.h).max(0.0);
@@ -1094,6 +1135,7 @@ impl Ui {
     }
 
     pub(super) fn jump_to_tool(&mut self, model: &Model, id: ItemId) -> bool {
+        self.navigate();
         let Some(ids) = model.groups.iter().find_map(|group| match group {
             Group::Tools(ids) if ids.binary_search(&id).is_ok() => Some(ids),
             _ => None,

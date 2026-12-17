@@ -221,6 +221,12 @@ impl ChatMotion {
         Some(changed)
     }
 
+    pub(super) fn shift_wheel(&mut self, delta: f32) {
+        if let Some(wheel) = &mut self.wheel {
+            wheel.scroll.shift_by(&mut wheel.anim, "wheel", delta);
+        }
+    }
+
     pub(super) fn targets_bottom(&self) -> bool {
         self.wheel.as_ref().is_some_and(|wheel| wheel.to_bottom)
     }

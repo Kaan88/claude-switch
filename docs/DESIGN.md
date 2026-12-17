@@ -913,7 +913,9 @@ panel choice and the scroll position. An explicit Chat to Terminal switch is an 
 The tab holds the session ID, the top transcript item and the offset within it across engine
 changes. A follower has no saved item. Returning to Chat follows the bottom immediately if
 the session changed or the item is missing. OpenCode resolves its server message ID against
-the new pane's local offsets, requesting up to ten earlier pages if needed.
+the new pane's local offsets. Both readers request up to ten earlier pages if needed,
+one at a time. Explicit transcript navigation cancels restoration, including while a
+history request is in flight.
 Sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, Enter a second
 later, and the program is dropped when it has gone or 8 seconds after the Enter (closing the tab's
 own TerminateProcess ending only as the fallback), so its SessionEnd hook and its saves run. Both

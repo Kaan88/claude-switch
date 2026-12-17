@@ -74,6 +74,15 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+Second re-check, 2026-12-17. Line numbers refer to the reviewed revision.
+
+- **Fixed** — `opencode_chat/session/reducer.rs:848–859,1052–1064,1354–1363`. A replacement
+  snapshot could assign a different server message to the same local offset. The reducer
+  resets the rows and ID map together when offsets change owners, even for identical text.
+- **Fixed** — `resume_tabs.rs:580–586,2345–2362,2627`. Choosing Terminal at startup for a
+  saved native chat lost request acknowledgements on the return to Chat. The terminal
+  now keeps the saved session and acknowledgements through lookup and launch.
+
 Re-check, 2026-12-17. Line numbers refer to the reviewed revision.
 
 - **Fixed** — `attention.rs:101–124,192–199`. Viewing a marked tab during a disconnected sync

@@ -579,7 +579,12 @@ impl crate::tabs::Tab {
     // visible to close prompts, switching and persistence throughout restore.
     fn reserve_terminal(&mut self, mut row: Entry, candidate: Option<SessionTarget>) {
         self.parked_chat = row.parked();
-        if let Some(chat) = &row.parked_chat {
+        // Startup can explicitly reopen a native chat as a terminal. Keep
+        // the original chat session with its acknowledgements across lookup.
+        if self.parked_chat.is_none() && row.opencode_chat.as_ref().is_some_and(|chat| !chat.requests.is_empty()) {
+            self.parked_chat = row.saved_chat();
+        }
+        if let Some(chat) = row.parked_chat.as_ref().or(row.opencode_chat.as_ref()) {
             self.attention.restore_requests(chat.requests.clone());
         }
         row.parked_chat = None;
@@ -3885,6 +3890,14 @@ mod tests {
             drop(app);
             let mut fresh = AppState::new(Source::Demo, None, Default::default());
             let row = decode(&saved).pop_front().unwrap();
+            if seen {
+                let mut terminal = AppState::new(Source::Demo, None, Default::default());
+                terminal.restore.opencode_choice = Some(false);
+                terminal.restore_opencode(row.clone());
+                let t = terminal.tabs.list.last().unwrap();
+                assert_eq!(t.attention.request_marks(), row.opencode_chat.as_ref().unwrap().requests);
+                assert_eq!(t.parked_work().unwrap().0.session.as_deref(), Some("ses_root"));
+            }
             let id = fresh.reopen_opencode_chat(&row).unwrap();
             let tab = fresh.tabs.get_mut(id).unwrap();
             // The root sync can complete before the confirmed child's list.

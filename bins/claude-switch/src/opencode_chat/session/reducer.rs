@@ -964,6 +964,9 @@ impl Conversation {
                 }
                 merged.push(live);
             }
+            // A disjoint snapshot can reuse the previous offsets, even for
+            // visually identical messages. Invalidate both rows and identities.
+            self.force_reset |= merged.iter().any(|m| self.emitted_ids.get(&m.offset).is_some_and(|id| id != &m.id));
             self.messages = merged;
             self.rebuild_index();
             self.dirty = true;

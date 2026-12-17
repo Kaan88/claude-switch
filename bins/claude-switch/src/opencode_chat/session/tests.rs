@@ -1682,6 +1682,18 @@ fn tool_output_truncated_visibly_at_256_kib() {
 }
 
 #[test]
+fn replacement_snapshot_refreshes_reused_offsets() {
+    let mut conversation = super::reducer::Conversation::default();
+    for id in ["old", "new"] {
+        conversation.apply_newest_snapshot(&json!({"data":[{"id":id,"type":"user","text":"same"}]}), 1, None);
+        let Some(Update::Items { message_ids, upsert, .. }) = conversation.take_update() else {
+            panic!("missing replacement")
+        };
+        assert_eq!(message_ids[&upsert[0].0.offset], id);
+    }
+}
+
+#[test]
 fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
     let mut h = Harness::new(attach_session("ses_001"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });

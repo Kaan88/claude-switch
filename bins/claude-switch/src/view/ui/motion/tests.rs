@@ -112,7 +112,9 @@ impl ScrollInput {
         match self {
             Self::Seed(count) => {
                 ui.suspend_motion();
-                ui.wheel(300., 200., -1e7);
+                if ui.max > 0. {
+                    ui.wheel(300., 200., -1e7);
+                }
                 model.set_items((0..count).map(|i| {
                     item(i, format!("Module **{i}** checked. See `src/module_{i}.rs` for the complete implementation."))
                 }));
