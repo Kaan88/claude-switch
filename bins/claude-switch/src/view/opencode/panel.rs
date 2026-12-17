@@ -1,9 +1,6 @@
-//! OpenCode chat side panel. Claude’s tab strip and cards sit above the server details.
-//! 1. Context use (tokens, % of model limit, cost incl. descendants)
-//! 2. Magic Context (coloured stacked bar + rows + status detail popup; hidden when absent)
-//! 3. To-do list (derived from `todowrite`, with progress bar & status dots)
-//! 4. Changed files (latest-turn diff list with +N/-M, opening [`diff_view::DiffOverlay`])
-//! 5. MCP servers (status only; loading, empty, connected, pending, disabled, failed, needs auth)
+//! OpenCode chat side panel. Context, optional Magic Context and MCP sit above
+//! the Tasks, Agents, Shells and Files tabs. Details and cards scroll independently
+//! around the fixed tabs, sharing a scrollbar only in exceptionally short panels.
 
 mod diff_view;
 mod magic_popup;
@@ -46,6 +43,8 @@ const SECTION_H: f32 = 30.0;
 const ROW_H: f32 = 24.0;
 const ITEM_H: f32 = 28.0;
 const CHIP_H: f32 = 24.0;
+const CHILD_H: f32 = agent_card::HEAD + agent_card::BOTTOM + 60.;
+const DIVIDER_H: f32 = 11.;
 
 /// Exact category palette shared with Magic Context's TUI sidebar and status dialog
 /// (`src/tui/slots/sidebar-content.tsx` & `src/shared/status-view.ts`).
@@ -94,7 +93,44 @@ enum PanelHit {
     RefreshMcp,
     MagicDetails,
     MagicRefresh,
-    Scroll,
+    DetailsScroll,
+    CardsScroll,
+}
+
+#[derive(Default)]
+struct RailScroll {
+    viewport: Rect,
+    offset: f32,
+    max: f32,
+    bar: Option<Scrollbar>,
+    grab: Option<f32>,
+    visibility: Visibility,
+}
+
+impl RailScroll {
+    fn layout(&mut self, viewport: Rect, height: f32) {
+        self.viewport = viewport;
+        self.max = (height - viewport.h).max(0.);
+        self.offset = self.offset.clamp(0., self.max);
+        let track = Rect::new(viewport.right() + 1., viewport.y, GUTTER - 1., viewport.h);
+        self.bar = Scrollbar::new(track, self.max);
+        if self.bar.is_none() {
+            self.grab = None;
+        }
+    }
+
+    fn hide(&mut self) {
+        self.viewport = Rect::default();
+        self.bar = None;
+        self.grab = None;
+    }
+
+    fn scroll_to(&mut self, offset: f32) -> PanelEvent {
+        let next = offset.clamp(0., self.max);
+        let changed = (next - self.offset).abs() > 0.1;
+        self.offset = next;
+        if changed { PanelEvent::Redraw } else { PanelEvent::None }
+    }
 }
 
 #[derive(Default)]
@@ -104,13 +140,11 @@ pub(super) struct SidePanel {
     side: Option<Side>,
     folded: BTreeSet<Section>,
     expanded_todos: BTreeSet<usize>,
-    offset: f32,
-    max: f32,
-    scrollbar: Option<Scrollbar>,
-    grab: Option<f32>,
-    visibility: Visibility,
+    details: RailScroll,
+    cards: RailScroll,
+    /// Height before the cards when the whole body shares the cards scrollbar.
+    shared_prefix: Option<f32>,
     rail_rect: Rect,
-    body_rect: Rect,
     chip_rect: Rect,
     hits: Vec<(Rect, PanelHit)>,
     hover: Option<PanelHit>,
@@ -131,8 +165,7 @@ fn status(s: ChildState) -> agent_status::Status {
     };
     agent_status::Status { state, word, why: "OpenCode session activity" }
 }
-fn draw_card(p: &mut Painter, pal: &Palette, r: Rect, card: Card, hot: bool, opens: bool) {
-    let frame = Rect::new(r.x, r.y, r.w, r.h - agent_card::GAP);
+fn draw_card(p: &mut Painter, pal: &Palette, frame: Rect, card: Card, hot: bool, opens: bool) {
     card.paint_heading(p, pal, frame, hot, opens, false);
     let d = Card::detail_rect(frame);
     for (i, line) in card.detail.lines().take(if opens { 3 } else { 1 }).enumerate() {
@@ -206,21 +239,28 @@ impl SidePanel {
     }
 
     pub fn scroll_tick(&mut self, now: Instant) -> bool {
-        let rail = self.visibility.expire(now);
+        let rail = self.details.visibility.expire(now) | self.cards.visibility.expire(now);
         let diff = self.diff_overlay.visibility.expire(now);
         let popup = self.magic_popup.visibility.expire(now);
         rail || diff || popup
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        [self.visibility.deadline(), self.diff_overlay.deadline(), self.magic_popup.deadline()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.details.visibility.deadline(),
+            self.cards.visibility.deadline(),
+            self.diff_overlay.deadline(),
+            self.magic_popup.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn cancel(&mut self) -> bool {
-        let mut changed = self.grab.take().is_some() || self.pressed.take().is_some();
+        let mut changed = self.pressed.take().is_some();
+        changed |= self.details.grab.take().is_some();
+        changed |= self.cards.grab.take().is_some();
         changed |= self.diff_overlay.cancel();
         changed |= self.magic_popup.cancel();
         changed
@@ -244,7 +284,11 @@ impl SidePanel {
             return Some(self.magic_popup.cursor(x, y));
         }
         if let Some(h) = self.hit(x, y) {
-            return Some(if h == PanelHit::Scroll { Cursor::Default } else { Cursor::Hand });
+            return Some(if matches!(h, PanelHit::DetailsScroll | PanelHit::CardsScroll) {
+                Cursor::Default
+            } else {
+                Cursor::Hand
+            });
         }
         if self.rail_rect.w > 0.0 && self.rail_rect.contains(x, y) {
             return Some(Cursor::Default);
@@ -263,11 +307,10 @@ impl SidePanel {
         if self.magic_popup.open {
             return if self.magic_popup.pointer_move(x, y) { PanelEvent::Redraw } else { PanelEvent::None };
         }
-        if let (Some(bar), Some(grab)) = (self.scrollbar, self.grab) {
-            let next = bar.drag(y, grab);
-            let changed = (next - self.offset).abs() > 0.1;
-            self.offset = next;
-            return if changed { PanelEvent::Redraw } else { PanelEvent::None };
+        for region in [&mut self.details, &mut self.cards] {
+            if let (Some(bar), Some(grab)) = (region.bar, region.grab) {
+                return region.scroll_to(bar.drag(y, grab));
+            }
         }
         let next = self.hit(x, y);
         if next != self.hover {
@@ -295,14 +338,16 @@ impl SidePanel {
         if button != Button::Left {
             return Some(PanelEvent::None);
         }
-        if let Some(bar) = self.scrollbar
-            && bar.track.contains(x, y)
-        {
-            match bar.press(y, self.offset) {
-                Press::Thumb(frac) => self.grab = Some(frac),
-                Press::Page(off) => self.offset = off,
+        for region in [&mut self.details, &mut self.cards] {
+            if let Some(bar) = region.bar
+                && bar.track.contains(x, y)
+            {
+                match bar.press(y, region.offset) {
+                    Press::Thumb(frac) => region.grab = Some(frac),
+                    Press::Page(off) => region.offset = off,
+                }
+                return Some(PanelEvent::Redraw);
             }
-            return Some(PanelEvent::Redraw);
         }
         if let Some(h) = self.hit(x, y) {
             self.pressed = Some(h);
@@ -330,7 +375,7 @@ impl SidePanel {
         if button != Button::Left {
             return None;
         }
-        if self.grab.take().is_some() {
+        if self.details.grab.take().is_some() || self.cards.grab.take().is_some() {
             return Some(PanelEvent::Redraw);
         }
         let pressed = self.pressed.take()?;
@@ -348,7 +393,9 @@ impl SidePanel {
             }
             PanelHit::Tab(side) => {
                 self.side = Some(side);
-                self.offset = 0.;
+                if self.shared_prefix.is_none() {
+                    self.cards.offset = 0.;
+                }
                 Some(PanelEvent::Redraw)
             }
             PanelHit::Fold(sec) => {
@@ -377,7 +424,7 @@ impl SidePanel {
                 Some(PanelEvent::Command(Command::OpenMagicContextDetail))
             }
             PanelHit::MagicRefresh => Some(PanelEvent::Command(Command::RefreshMagicContext)),
-            PanelHit::Scroll => Some(PanelEvent::Redraw),
+            PanelHit::DetailsScroll | PanelHit::CardsScroll => Some(PanelEvent::Redraw),
         }
     }
 
@@ -389,10 +436,12 @@ impl SidePanel {
             return Some(if self.magic_popup.wheel(dy) { PanelEvent::Redraw } else { PanelEvent::None });
         }
         if self.rail_rect.w > 0.0 && self.rail_rect.contains(x, y) {
-            let next = (self.offset - dy).clamp(0.0, self.max);
-            let changed = (next - self.offset).abs() > 0.1;
-            self.offset = next;
-            return Some(if changed { PanelEvent::Redraw } else { PanelEvent::None });
+            for region in [&mut self.details, &mut self.cards] {
+                if y >= region.viewport.y && y < region.viewport.bottom() {
+                    return Some(region.scroll_to(region.offset - dy));
+                }
+            }
+            return Some(PanelEvent::None);
         }
         None
     }
@@ -438,9 +487,8 @@ impl SidePanel {
         self.chip_rect = Rect::default();
 
         if side_area.w <= 0.0 {
-            self.scrollbar = None;
-            self.grab = None;
-            self.body_rect = Rect::default();
+            self.details.hide();
+            self.cards.hide();
             // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip).
             if main_area.w >= 600.0 && main_area.h >= 60.0 {
                 let n = panels.children.iter().filter(|c| c.state.active()).count();
@@ -522,10 +570,35 @@ impl SidePanel {
             ),
             (Side::Files, Segment::new(p, "Files", files)),
         ];
-        let row = Rect::new(head.x + 7., head.bottom() + 5., head.w - 14., side_area.h);
-        let rects = wrapped_rects(row, p.px(), &tabs);
-        let mut top = row.y;
-        for ((side, tab), r) in tabs.into_iter().zip(rects) {
+        let start = head.bottom() + 5.;
+        let bottom = side_area.bottom() - 4.;
+        let width = (side_area.w - 8. - GUTTER).max(1.);
+        if width <= 20. || bottom <= start {
+            self.details.hide();
+            self.cards.hide();
+            p.restore(clip);
+            return;
+        }
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let details = self.build_details(p, panels, width, now_ms);
+        let cards = self.build_cards(p, panels, width);
+        let body = Rect::new(side_area.x + 8., start, width, bottom - start);
+        let rects = wrapped_rects(Rect::new(body.x, 0., width, body.h), p.px(), &tabs);
+        let strip_h = DIVIDER_H + rects.last().unwrap().bottom() + 6.;
+        self.layout_regions(body, details.height, strip_h, cards.height);
+
+        let (details_clip, details_y, divider_y) = if self.shared_prefix.is_some() {
+            let y = start - self.cards.offset;
+            (body, y, y + details.height)
+        } else {
+            let viewport = self.details.viewport;
+            (viewport, start - self.details.offset, viewport.bottom())
+        };
+        self.draw_rows(p, pal, panels, diff_colours, &details, details_clip, details_y);
+        let tabs_clip = p.clip(body);
+        p.fill(Rect::new(body.x + 6., divider_y + DIVIDER_H / 2., width - 12., p.px()), pal.line);
+        for ((side, tab), mut r) in tabs.into_iter().zip(rects) {
+            r.y += divider_y + DIVIDER_H;
             let hit = PanelHit::Tab(side);
             tab.draw(
                 p,
@@ -537,27 +610,81 @@ impl SidePanel {
                     pressed: self.pressed == Some(hit),
                 },
             );
-            self.hits.push((r, hit));
-            top = r.bottom() + 6.;
+            let y = r.y.max(start);
+            let h = r.bottom().min(bottom) - y;
+            if h > 0. {
+                self.hits.push((Rect::new(r.x, y, r.w.min(body.right() - r.x), h), hit));
+            }
         }
-        let body = Rect::new(
-            side_area.x + 8.0,
-            top,
-            (side_area.w - 8.0 - GUTTER).max(1.0),
-            (side_area.bottom() - top - 4.).max(0.),
-        );
-        self.body_rect = body;
-        if body.w <= 20.0 || body.h <= 0.0 {
-            self.scrollbar = None;
-            p.restore(clip);
-            return;
+        p.restore(tabs_clip);
+        let cards_y = self.cards.viewport.y + self.shared_prefix.unwrap_or(0.) - self.cards.offset;
+        self.draw_rows(p, pal, panels, diff_colours, &cards, self.cards.viewport, cards_y);
+        let allow_hover = !self.overlay_open();
+        for (region, hit) in [(&mut self.details, PanelHit::DetailsScroll), (&mut self.cards, PanelHit::CardsScroll)] {
+            if let Some(bar) = region.bar {
+                let dragging = region.grab.is_some();
+                let hot = dragging || (allow_hover && self.hover == Some(hit));
+                let alpha = region.visibility.observe(region.offset, hot, now, motion);
+                // Keep a cue for details that continue below the fold.
+                let alpha = if hit == PanelHit::DetailsScroll || self.shared_prefix.is_some() {
+                    alpha.max(0.65)
+                } else {
+                    alpha
+                };
+                bar.draw(p, pal, region.offset, hot, dragging, alpha);
+                self.hits.push((bar.track, hit));
+            }
+        }
+        p.restore(clip);
+    }
+
+    fn layout_regions(&mut self, body: Rect, details_h: f32, strip_h: f32, cards_h: f32) {
+        let available = body.h - strip_h - CHILD_H;
+        let prefix = (available < SECTION_H).then_some(details_h + strip_h);
+
+        // Translate the first visible card between card-local and whole-body
+        // coordinates. Keep the independent details position while viewing cards.
+        if prefix != self.shared_prefix {
+            self.cards.grab = None;
+            match (self.shared_prefix, prefix) {
+                (None, Some(new)) => {
+                    self.cards.offset =
+                        if self.cards.offset > 0. { new + self.cards.offset } else { self.details.offset };
+                }
+                (Some(old), _) if self.cards.offset >= old => {
+                    self.cards.offset += prefix.unwrap_or(0.) - old;
+                }
+                (Some(_), None) => {
+                    self.details.offset = self.cards.offset;
+                    self.cards.offset = 0.;
+                }
+                _ => {}
+            }
+            self.shared_prefix = prefix;
         }
 
-        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        let rows = self.build_rows(p, panels, body.w, now_ms);
-        self.max = (rows.height - body.h).max(0.0);
-        self.offset = self.offset.clamp(0.0, self.max);
+        if let Some(prefix) = prefix {
+            self.details.hide();
+            self.cards.layout(body, prefix + cards_h);
+        } else {
+            let height = details_h.min(available);
+            self.details.layout(Rect::new(body.x, body.y, body.w, height), details_h);
+            let y = body.y + height + strip_h;
+            self.cards.layout(Rect::new(body.x, y, body.w, body.bottom() - y), cards_h);
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rows(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        panels: &PanelSnapshot,
+        diff_colours: look::Diff,
+        rows: &RailRows,
+        body: Rect,
+        origin: f32,
+    ) {
         let body_clip = p.clip(body);
         let ink = diff_colours.on(pal.pane);
         let allow_hover = !self.overlay_open();
@@ -571,7 +698,7 @@ impl SidePanel {
         };
 
         for (y, h, row) in &rows.items {
-            let r = Rect::new(body.x, body.y + *y - self.offset, body.w, *h);
+            let r = Rect::new(body.x, origin + *y, body.w, *h);
             if r.bottom() < body.y || r.y > body.bottom() {
                 continue;
             }
@@ -786,19 +913,7 @@ impl SidePanel {
             }
         }
         p.restore(body_clip);
-
-        let track = Rect::new(body.right() + 1.0, body.y, GUTTER - 1.0, body.h);
-        self.scrollbar = Scrollbar::new(track, self.max);
-        if let Some(bar) = self.scrollbar {
-            let dragging = self.grab.is_some();
-            let hot = dragging || (allow_hover && self.hover == Some(PanelHit::Scroll));
-            let alpha = self.visibility.observe(self.offset, hot, now, motion);
-            bar.draw(p, pal, self.offset, hot, dragging, alpha);
-            self.hits.push((track, PanelHit::Scroll));
-        }
-        p.restore(clip);
     }
-
     /// Draws any open modal overlay (Diff View or Magic Context Status Popup) over the whole pane.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_overlays(
@@ -846,19 +961,10 @@ impl SidePanel {
             }
         })
     }
-    fn build_rows(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32, now_ms: i64) -> RailRows {
+    fn build_cards(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32) -> RailRows {
         let mut out = RailRows::default();
         let text_w = (width - 12.0).max(40.0);
         let warn_w = (width - 28.0).max(40.0);
-        let mut started = false;
-        let mut push_section = |out: &mut RailRows, section: Section, title: &'static str, note: String| -> bool {
-            if std::mem::replace(&mut started, true) {
-                out.push(11.0, RailRow::Rule);
-            }
-            let folded = self.folded.contains(&section);
-            out.push(SECTION_H, RailRow::Section { section, title, note, folded });
-            !folded
-        };
 
         let side = self.selected(panels);
         if side == Side::Agents {
@@ -868,15 +974,14 @@ impl SidePanel {
                 (!c.state.active(), std::cmp::Reverse(c.started))
             });
             for i in order {
-                out.push(agent_card::HEAD + agent_card::BOTTOM + agent_card::GAP + 60., RailRow::Child(i));
+                out.push_card(CHILD_H, RailRow::Child(i));
             }
         }
         if side == Side::Shells {
             for i in 0..panels.shells.len() {
-                out.push(agent_card::HEAD + agent_card::BOTTOM + agent_card::GAP + 21., RailRow::Shell(i));
+                out.push_card(agent_card::HEAD + agent_card::BOTTOM + 21., RailRow::Shell(i));
             }
         }
-        // 3. To-dos section (hidden when empty)
         if side == Side::Tasks && !panels.todos.is_empty() {
             let done = panels.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
             let total = panels.todos.len();
@@ -940,7 +1045,21 @@ impl SidePanel {
                 ),
             );
         }
-        out.push(11., RailRow::Rule);
+        out
+    }
+    fn build_details(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32, now_ms: i64) -> RailRows {
+        let mut out = RailRows::default();
+        let text_w = (width - 12.0).max(40.0);
+        let warn_w = (width - 28.0).max(40.0);
+        let mut started = false;
+        let mut push_section = |out: &mut RailRows, section: Section, title: &'static str, note: String| -> bool {
+            if std::mem::replace(&mut started, true) {
+                out.push(DIVIDER_H, RailRow::Rule);
+            }
+            let folded = self.folded.contains(&section);
+            out.push(SECTION_H, RailRow::Section { section, title, note, folded });
+            !folded
+        };
         // 1. Context section
         let ctx = &panels.context;
         let ctx_note = match ctx.percent {
@@ -1185,7 +1304,7 @@ impl SidePanel {
             }
         }
 
-        // 5. MCP servers (status only; loading, empty, failed, needs-auth all visible)
+        // 3. MCP servers (status only; loading, empty, failed, needs-auth all visible)
         let mcp_note = match &panels.mcp {
             McpLoadState::Loading => "…".to_owned(),
             McpLoadState::Error(_) => "!".to_owned(),
@@ -1255,6 +1374,13 @@ struct RailRows {
 }
 
 impl RailRows {
+    fn push_card(&mut self, h: f32, row: RailRow) {
+        if !self.items.is_empty() {
+            self.height += agent_card::GAP;
+        }
+        self.push(h, row);
+    }
+
     fn push(&mut self, h: f32, row: RailRow) {
         self.items.push((self.height, h, row));
         self.height += h;

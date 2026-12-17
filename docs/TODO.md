@@ -74,6 +74,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+OpenCode panel review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
+
+- **Unlikely (low)** — `view/opencode/panel.rs:647–662`. In a window short enough for the whole panel to scroll,
+  scroll until the tabs are visible. If Magic Context disappears, the tabs can jump out of view and leave you
+  partway down the card list.
+
 v0.1.26 release re-check, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
 
 - **Unlikely (high)** — `view/opencode/mod.rs:2194–2209,369–385,2527–2532`, `view/opencode/revert.rs:558–570`. Open Undo in the

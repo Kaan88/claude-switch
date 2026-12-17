@@ -14,6 +14,7 @@ use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
 use mdshared_ui::theme::{DARK, LIGHT};
 
+use super::{Button, PanelEvent, PanelHit, Section, Side};
 use crate::opencode_chat::magic_context::{
     DreamerProgress, RecompProgress, SidebarSnapshot, StatusDetail, TailHygiene, UnavailableReason, WindowGeometry,
 };
@@ -399,15 +400,255 @@ fn chat_motion_usage_popup_pauses_working_without_taking_focus() {
 }
 
 fn render_pane(pane: &mut OpenCodePane, dark: bool) -> Bitmap {
+    render_at(pane, dark, H, SCALE)
+}
+
+fn render_at(pane: &mut OpenCodePane, dark: bool, height: f32, scale: f32) -> Bitmap {
     let pal = if dark { &DARK } else { &LIGHT };
     let mut gfx = Gfx::new();
-    let mut bmp = Bitmap::new((W * SCALE) as u32, (H * SCALE) as u32);
+    let mut bmp = Bitmap::new((W * scale) as u32, (height * scale) as u32);
     let now = Instant::now();
     {
-        let mut p = Painter::new(&mut bmp, &mut gfx, SCALE);
-        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, W, H), now, false, true);
+        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, W, height), now, false, true);
     }
     bmp
+}
+
+fn busy_panel() -> OpenCodePane {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_panel_open(true);
+    pane.panel.side = Some(Side::Agents);
+
+    pane.status.panels.children = (0..20)
+        .map(|i| Child {
+            id: format!("child_{i}"),
+            name: "explore".into(),
+            title: format!("Review workspace package {}", i + 1),
+            state: ChildState::Running,
+            ..Default::default()
+        })
+        .collect();
+    pane
+}
+
+fn hit_y(pane: &OpenCodePane, hit: PanelHit) -> f32 {
+    pane.panel.hits.iter().find(|(_, h)| *h == hit).unwrap_or_else(|| panic!("missing {hit:?}")).0.y
+}
+
+#[test]
+fn details_and_tabs_stay_above_scrolling_cards() {
+    let mut pane = busy_panel();
+    let fixed = |pane: &OpenCodePane| {
+        [
+            PanelHit::Fold(Section::Context),
+            PanelHit::Fold(Section::MagicContext),
+            PanelHit::MagicDetails,
+            PanelHit::Fold(Section::Mcp),
+            PanelHit::Tab(Side::Agents),
+            PanelHit::CardsScroll,
+        ]
+        .map(|hit| hit_y(pane, hit))
+    };
+    render_at(&mut pane, true, 1120., 1.5);
+    let before = fixed(&pane);
+    assert!(before.windows(2).all(|pair| pair[0] < pair[1]));
+    let first = pane.panel.child_rect().unwrap();
+    pane.panel.wheel(first.cx(), first.cy(), -40.);
+    render_at(&mut pane, true, 1120., 1.5);
+    assert_eq!(fixed(&pane), before);
+    let clipped = pane.panel.child_rect().unwrap();
+    assert_eq!(clipped.y, before[5]);
+    assert_eq!(clipped.h, first.h - 40.);
+}
+
+#[test]
+fn agent_scroll_range_ends_at_the_last_card_edge() {
+    let mut pane = busy_panel();
+    render_at(&mut pane, true, H, 1.);
+    let viewport = pane.panel.cards.viewport;
+    assert_eq!(viewport.h, super::CHILD_H);
+    pane.wheel(viewport.cx(), viewport.cy(), 0., -10000., Instant::now());
+    render_at(&mut pane, true, H, 1.);
+    assert_eq!(hit_y(&pane, PanelHit::Child(19)), viewport.y);
+    assert_eq!(pane.panel.child_rect().unwrap().h, super::CHILD_H);
+
+    pane.status.panels.children.truncate(1);
+    render_at(&mut pane, true, H, 1.);
+    assert_eq!(pane.panel.cards.viewport.h, super::CHILD_H);
+    assert_eq!(pane.panel.cards.max, 0.);
+    assert_eq!(pane.panel.cards.offset, 0.);
+    assert!(pane.panel.cards.bar.is_none());
+}
+
+#[test]
+fn exact_region_boundaries_and_scroll_anchors() {
+    let mut panel = super::SidePanel::default();
+    let body = |h| Rect::new(8., 39., 279., h);
+    for strip in [46., 77.] {
+        let minimum = super::SECTION_H + strip + super::CHILD_H;
+        let uncapped = 780. + strip + super::CHILD_H;
+        panel.layout_regions(body(uncapped), 780., strip, 2200.);
+        assert!(panel.details.bar.is_none());
+        panel.cards.scroll_to(375.);
+        panel.layout_regions(body(uncapped - 1.), 780., strip, 2200.);
+        assert_eq!(panel.details.max, 1.);
+        assert_eq!(panel.cards.offset, 375.);
+        panel.layout_regions(body(minimum), 780., strip, 2200.);
+        assert_eq!(panel.details.viewport.h, super::SECTION_H);
+        assert_eq!(panel.cards.viewport.h, super::CHILD_H);
+        panel.details.scroll_to(67.);
+        panel.layout_regions(body(minimum - 1.), 780., strip, 2200.);
+        assert!(panel.details.bar.is_none());
+        assert_eq!(panel.cards.offset, 780. + strip + 375.);
+        panel.layout_regions(body(minimum - 1.), 320., strip, 2200.);
+        assert_eq!(panel.cards.offset, 320. + strip + 375.);
+        panel.layout_regions(body(minimum), 780., strip, 2200.);
+        assert_eq!(panel.cards.offset, 375.);
+        assert_eq!(panel.details.offset, 67.);
+        panel.layout_regions(body(uncapped - 3.), 780., strip, 2200.);
+        assert_eq!(panel.details.offset, 3.);
+        panel.layout_regions(body(uncapped), 320., strip, 2200.);
+        assert_eq!(panel.cards.offset, 375.);
+        assert_eq!(panel.details.offset, 0.);
+    }
+}
+
+fn click_panel(pane: &mut OpenCodePane, x: f32, y: f32) -> Option<PanelEvent> {
+    pane.panel.pointer_press(x, y, Button::Left);
+    pane.panel.pointer_release(x, y, Button::Left, &pane.status.panels)
+}
+
+#[test]
+fn full_panel_routes_wheels_and_clicks_to_visible_content() {
+    for scale in [1., 1.25, 1.5, 1.75] {
+        let mut pane = busy_panel();
+        render_at(&mut pane, true, H, scale);
+        let upper = pane.panel.details.bar.unwrap().track;
+        let lower = pane.panel.cards.bar.unwrap().track;
+        let first = pane.panel.child_rect().unwrap();
+        assert_eq!(first.h, super::CHILD_H);
+        assert!(hit_y(&pane, PanelHit::Fold(Section::Context)) < upper.y + 4.);
+        let tabs =
+            [Side::Tasks, Side::Agents, Side::Shells, Side::Files].map(|side| pane.panel.tab_rect(side).unwrap());
+        for tab in tabs {
+            assert!(tab.y >= upper.bottom() && tab.bottom() <= lower.y && tab.right() < lower.x);
+        }
+
+        pane.wheel(first.cx(), upper.cy(), 0., -10000., Instant::now());
+        render_at(&mut pane, true, H, scale);
+        assert!(hit_y(&pane, PanelHit::Fold(Section::Mcp)) < tabs[0].y);
+        assert_eq!(pane.panel.cards.offset, 0.);
+        let saved = pane.panel.details.offset;
+        assert!(saved > 0.);
+        pane.wheel(first.cx(), first.cy(), 0., -40., Instant::now());
+        render_at(&mut pane, true, H, scale);
+        assert_eq!(pane.panel.details.offset, saved);
+        let partial = pane.panel.child_rect().unwrap();
+        assert_eq!(partial.y, lower.y);
+        assert_eq!(partial.h, first.h - 40.);
+        assert_eq!(
+            click_panel(&mut pane, partial.cx(), partial.cy()),
+            Some(PanelEvent::Command(Command::ViewChild(Some("child_0".into()))))
+        );
+        assert_eq!(click_panel(&mut pane, partial.cx(), partial.bottom() + 2.), None);
+        pane.wheel(first.cx(), first.cy(), 0., -65., Instant::now());
+        render_at(&mut pane, true, H, scale);
+        assert_eq!(click_panel(&mut pane, first.cx(), lower.y + 1.), None);
+        let files = pane.panel.tab_rect(Side::Files).unwrap();
+        assert_eq!(files.y, tabs[3].y);
+        click_panel(&mut pane, files.right() - 0.5 / scale, files.cy());
+        assert_eq!(pane.panel.side, Some(Side::Files));
+        render_at(&mut pane, true, H, scale);
+        assert_eq!(pane.panel.details.offset, saved);
+        assert!(pane.panel.file_hit_rect(0).is_some());
+    }
+}
+
+#[test]
+fn magic_arrival_and_resizing_keep_the_same_partial_card() {
+    let mut pane = busy_panel();
+    let magic = std::mem::replace(&mut pane.status.panels.magic_sidebar, MagicContextSidebarState::Hidden);
+    render_at(&mut pane, true, H, 1.);
+    let card = pane.panel.child_rect().unwrap();
+    pane.wheel(card.cx(), card.cy(), 0., -370., Instant::now());
+    let check = |pane: &mut OpenCodePane, height| {
+        render_at(pane, true, height, 1.);
+        let first = pane.panel.child_rect().unwrap();
+        assert!((first.h - (super::CHILD_H - 40.)).abs() < 0.001);
+        assert_eq!(first.y, pane.panel.cards.viewport.y);
+        assert_eq!(pane.panel.hit(first.cx(), first.cy()), Some(PanelHit::Child(3)));
+    };
+    check(&mut pane, H);
+    pane.status.panels.magic_sidebar = magic;
+    check(&mut pane, H);
+    assert_eq!(pane.panel.details.offset, 0.);
+    check(&mut pane, 190.);
+    check(&mut pane, 1120.);
+}
+
+#[test]
+fn scrollbar_drags_keep_their_region_and_shared_track_clears_tabs() {
+    for scale in [1., 1.25, 1.5, 1.75] {
+        let mut pane = busy_panel();
+        render_at(&mut pane, true, H, scale);
+        let upper = pane.panel.details.bar.unwrap().track;
+        let lower = pane.panel.cards.bar.unwrap().track;
+        for (track, end) in [(upper, lower.cy()), (lower, lower.bottom())] {
+            let now = Instant::now();
+            pane.pointer_press(track.cx(), track.y + 1., Button::Left, 1, Default::default(), now);
+            pane.pointer_move(track.cx(), end, now);
+            pane.pointer_release(track.cx(), end, Button::Left, Default::default(), now);
+            assert_eq!(pane.panel.details.offset, pane.panel.details.max);
+            assert_eq!(pane.panel.cards.offset, if track.y == upper.y { 0. } else { pane.panel.cards.max });
+        }
+        render_at(&mut pane, true, 190., scale);
+        let shared = pane.panel.cards.bar.unwrap().track;
+        let prefix = pane.panel.shared_prefix.unwrap();
+        pane.wheel(shared.cx(), shared.cy(), 0., pane.panel.cards.offset - prefix + 85., Instant::now());
+        render_at(&mut pane, true, 190., scale);
+        let files = pane.panel.tab_rect(Side::Files).unwrap();
+        assert!(files.right() < shared.x);
+        click_panel(&mut pane, files.right() - 0.5 / scale, files.cy());
+        assert_eq!(pane.panel.side, Some(Side::Files));
+    }
+}
+
+#[test]
+fn short_panel_scrolls_from_context_to_last_card() {
+    let mut pane = busy_panel();
+    render_at(&mut pane, true, 190., 1.);
+    let context = PanelHit::Fold(Section::Context);
+    let top = hit_y(&pane, context);
+    let rail = pane.panel.rail_rect;
+    pane.panel.wheel(rail.cx(), rail.cy(), -10000.);
+    render_at(&mut pane, true, 190., 1.);
+    assert!(!pane.panel.hits.iter().any(|(_, h)| *h == context));
+    assert!(hit_y(&pane, PanelHit::Child(19)) > top);
+    pane.panel.wheel(rail.cx(), rail.cy(), 10000.);
+    render_at(&mut pane, true, 190., 1.);
+    assert_eq!(hit_y(&pane, context), top);
+}
+
+#[test]
+#[ignore = "writes dark OpenCode panel frames at 100% and 150%"]
+fn opencode_details_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (percent, scale) in [(100, 1.), (150, 1.5)] {
+        for (label, height) in [("full-820", H), ("tall", 1120.), ("short", 190.), ("tasks", H), ("no-magic", H)] {
+            let mut pane = busy_panel();
+            if label == "tasks" {
+                pane.panel.side = Some(Side::Tasks);
+            }
+            if label == "no-magic" {
+                pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
+            }
+            render_at(&mut pane, true, height, scale).write_png(&dir.join(format!("{label}-{percent}.png"))).unwrap();
+        }
+    }
 }
 
 #[test]
