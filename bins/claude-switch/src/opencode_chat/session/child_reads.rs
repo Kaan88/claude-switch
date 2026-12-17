@@ -12,13 +12,17 @@ pub(super) struct ChildReads {
     last_served: HashMap<String, u64>,
     turn: u64,
     interrupted: bool,
+    linked: HashSet<String>,
+    pub(super) review_history: bool,
 }
 
 impl PendingCall {
     pub(super) fn child_read(&self) -> Option<&str> {
         match self {
             Self::Children { parent, .. } => Some(parent),
-            Self::RefreshPermissions { session, .. } | Self::RefreshForms { session, .. } => Some(session),
+            Self::RecheckChild { session, .. }
+            | Self::RefreshPermissions { session, .. }
+            | Self::RefreshForms { session, .. } => Some(session),
             _ => None,
         }
     }
@@ -28,9 +32,18 @@ impl Chat {
     pub(super) fn reset_child_reads(&mut self) {
         self.child_reads.interrupted = !self.child_reads.queue.is_empty();
         self.child_reads.queue.clear();
+        self.conversation.links_changed = true;
         self.pending_calls.retain(|_, c| c.child_read().is_none());
         // Preserve service order. On repeated reconnects the same first
         // page must not take every slot before older work gets a turn.
+    }
+
+    pub(super) fn can_read_child(&self, call: &PendingCall) -> bool {
+        let owned = |id: &str| self.asks.is_owned_session(self.session.as_deref(), id);
+        match call {
+            PendingCall::RecheckChild { session, .. } => self.children.archived.get(session).is_some_and(|p| owned(p)),
+            _ => call.child_read().is_none_or(owned),
+        }
     }
 
     pub(super) fn enqueue_read(&mut self, effects: &mut Vec<Effect>, call: PendingCall, attempt: u32) {
@@ -44,7 +57,7 @@ impl Chat {
             }
             return;
         };
-        if !self.asks.is_owned_session(root, id) {
+        if !self.can_read_child(&call) {
             return;
         }
         if let Some(slot) = self
@@ -65,13 +78,47 @@ impl Chat {
         if !self.connected || self.session_missing || self.wrong_location {
             return;
         }
-        if self.sync.is_none() {
-            for id in self.children.trim(&self.asks) {
-                self.asks.forget_child(&id);
-                self.panels.forget_child(&id);
-                self.child_reads.last_served.remove(&id);
-                self.child_reads.queue.retain(|(c, _)| c.child_read() != Some(&id));
-                self.read_retries.retain(|(_, _, _, c)| c.child_read() != Some(&id));
+        // Only rescan the loaded messages when a tool or history changed,
+        // never on every text delta or every list reply in a large tree.
+        if self.conversation.links_changed || self.children.open.as_ref().is_some_and(|r| r.conversation.links_changed)
+        {
+            self.conversation.links_changed = false;
+            if let Some(reader) = &mut self.children.open {
+                reader.conversation.links_changed = false;
+            }
+            let linked = &mut self.child_reads.linked;
+            linked.clear();
+            linked.extend(self.conversation.linked_children().map(str::to_owned));
+            if let Some(reader) = &self.children.open {
+                linked.extend(reader.conversation.linked_children().map(str::to_owned));
+            }
+            for id in linked.iter() {
+                self.children.request_path(id);
+            }
+            self.child_reads.review_history = true;
+        }
+        let trim = self.sync.is_none() && self.children.needs_trim(&self.asks, self.child_reads.review_history);
+        self.child_reads.review_history = self.sync.is_some();
+        if !self.children.wanted.is_empty() || trim {
+            let mut busy: HashSet<_> = self
+                .pending_calls
+                .values()
+                .chain(self.child_reads.queue.iter().map(|(c, _)| c))
+                .chain(self.read_retries.iter().map(|(_, _, _, c)| c))
+                .filter_map(PendingCall::child_read)
+                .map(str::to_owned)
+                .collect();
+            for session in self.children.wanted.difference(&busy).cloned().collect::<Vec<_>>() {
+                self.enqueue_read(effects, PendingCall::RecheckChild { generation: self.generation, session }, 0);
+            }
+            if trim {
+                busy.extend(self.children.wanted.iter().cloned());
+                busy.extend(self.child_reads.linked.iter().cloned());
+                for id in self.children.trim(&self.asks, busy) {
+                    self.asks.forget_child(&id);
+                    self.panels.forget_child(&id);
+                    self.child_reads.last_served.remove(&id);
+                }
             }
         }
         if self.child_reads.queue.is_empty() {

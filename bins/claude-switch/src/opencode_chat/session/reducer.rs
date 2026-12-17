@@ -282,6 +282,8 @@ pub(crate) struct Conversation {
     force_reset: bool,
     /// Set whenever `messages` changed since the last `take_update`.
     dirty: bool,
+    /// Tool metadata or the set of retained messages may have changed.
+    pub(super) links_changed: bool,
     /// Opaque pagination cursor for older messages (`Command::Earlier`).
     pub earlier_cursor: Option<String>,
     /// Whether `Earlier` has already loaded at least one older page.
@@ -300,6 +302,24 @@ pub(crate) struct Conversation {
 }
 
 impl Conversation {
+    /// Include calls hidden by grouping and the root while a child is open.
+    pub(super) fn linked_children(&self) -> impl Iterator<Item = &str> {
+        self.messages
+            .iter()
+            .filter_map(|msg| match &msg.body {
+                MessageBody::Assistant(a) => Some(&a.parts),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|part| match &part.kind {
+                AssistantPartKind::Tool(tool) => Some(tool),
+                _ => None,
+            })
+            .flat_map(|tool| {
+                tool.child.as_deref().into_iter().chain(tool.inner_calls.iter().filter_map(|c| c.child.as_deref()))
+            })
+    }
+
     /// The most recent shell and script calls, including the calls inside
     /// Code Mode. A final outer result supersedes stale running progress.
     pub(super) fn shells(&self) -> Vec<crate::opencode_chat::panels::Shell> {
@@ -751,6 +771,7 @@ impl Conversation {
     }
 
     pub(super) fn on_tool_progress(&mut self, assistant_id: &str, call_id: &str, metadata: Option<&Value>) {
+        self.links_changed = true;
         let a = self.ensure_assistant(assistant_id, None);
         let tool = a.ensure_tool_part(call_id, None, None);
         tool.apply_metadata(metadata);
@@ -769,6 +790,7 @@ impl Conversation {
         metadata: Option<&Value>,
         completed_ms: Option<i64>,
     ) {
+        self.links_changed = true;
         let a = self.ensure_assistant(assistant_id, completed_ms);
         let tool = a.ensure_tool_part(call_id, None, None);
         tool.status = WireToolStatus::Completed;
@@ -793,6 +815,7 @@ impl Conversation {
         metadata: Option<&Value>,
         completed_ms: Option<i64>,
     ) {
+        self.links_changed = true;
         let a = self.ensure_assistant(assistant_id, completed_ms);
         let tool = a.ensure_tool_part(call_id, None, None);
         tool.status = WireToolStatus::Error;
@@ -816,6 +839,7 @@ impl Conversation {
     /// Merges one single-message snapshot (`GET /api/session/{id}/message/{msg_id}`).
     /// Returns the parsed message ID if valid.
     pub(super) fn apply_single_message(&mut self, body: &Value, current_gen: u64) -> Option<String> {
+        self.links_changed = true;
         let raw = body.get("data").filter(|v| v.is_object()).unwrap_or(body);
         let parsed = parse_wire_message(raw)?;
         let id = parsed.id.clone();
@@ -841,6 +865,7 @@ impl Conversation {
     /// When `min_preserve_seq` is `Some(seq)` (a live refresh requested at `seq`), any row added
     /// or advanced after `seq` is preserved rather than erased or rolled back by a delayed reply.
     pub(super) fn apply_newest_snapshot(&mut self, body: &Value, current_gen: u64, min_preserve_seq: Option<u64>) {
+        self.links_changed = true;
         let Some(arr) = body.get("data").and_then(Value::as_array) else { return };
         let next_cursor = body
             .get("cursor")
@@ -1016,6 +1041,7 @@ impl Conversation {
     /// Prepends an older page (`Command::Earlier`) using room in front of the current first
     /// message's offset, keeping all existing `ItemId`s unchanged.
     pub(super) fn apply_earlier_page(&mut self, body: &Value, current_gen: u64) {
+        self.links_changed = true;
         self.loading_earlier = false;
         let Some(arr) = body.get("data").and_then(Value::as_array) else {
             self.earlier_cursor = None;
@@ -1330,6 +1356,7 @@ impl Conversation {
                 let drop_count = a.parts.len() - MAX_PARTS_PER_MESSAGE;
                 a.parts.drain(0..drop_count);
                 a.parts_truncated = true;
+                self.links_changed = true;
                 self.dirty = true;
             }
         }
@@ -1342,6 +1369,7 @@ impl Conversation {
             evicted += 1;
         }
         if evicted > 0 {
+            self.links_changed = true;
             self.messages.drain(0..evicted);
             self.rebuild_index();
             self.evicted_for_budget = true;
@@ -1357,6 +1385,7 @@ impl Conversation {
                 let removed = a.parts.remove(0);
                 total = total.saturating_sub(removed.approx_bytes());
                 a.parts_truncated = true;
+                self.links_changed = true;
                 self.evicted_for_budget = true;
                 self.dirty = true;
             }

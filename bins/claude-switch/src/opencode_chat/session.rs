@@ -76,6 +76,7 @@ enum PendingCall {
     EarlierMessages { generation: u64 },
     FetchMessage { generation: u64, id: String, for_outbox_check: bool },
     ChildHistory { generation: u64, id: String, earlier: bool, seq: u64 },
+    RecheckChild { generation: u64, session: String },
     Children { generation: u64, parent: String, cursor: Option<String> },
     RefreshPermissions { generation: u64, session: String, snapshot_seq: u64 },
     RefreshForms { generation: u64, session: String, snapshot_seq: u64 },
@@ -112,6 +113,9 @@ impl PendingCall {
             }
             Self::SyncForms { generation, .. } if *generation == current => {
                 Some(Request::Forms { session: root?.to_owned() })
+            }
+            Self::RecheckChild { generation, session } if *generation == current => {
+                Some(Request::Session { session: session.clone() })
             }
             Self::Children { generation, parent, cursor } if *generation == current => {
                 Some(children_request(parent, cursor.clone()))
@@ -652,11 +656,13 @@ impl Chat {
         };
         let owned = |id| self.asks.is_owned_session(self.session.as_deref(), id);
         let Some(sid) = sid.as_str() else { return false };
-        if owned(sid) {
+        if owned(sid) || self.children.archived.contains_key(sid) {
             return false;
         }
         match ty {
-            "session.created" => !data["parentID"].as_str().is_some_and(owned),
+            "session.created" => {
+                !data["parentID"].as_str().is_some_and(|id| owned(id) || self.children.archived.contains_key(id))
+            }
             ty if ty.starts_with("session.execution.") => !self.children.tracks(sid),
             _ => true,
         }
@@ -711,6 +717,13 @@ impl Chat {
         let data = obj.get("data").unwrap_or(&Value::Null);
 
         let sid = data["sessionID"].as_str().unwrap_or_default();
+        if ev_type == "form.created" {
+            self.children.request_path(data["form"]["sessionID"].as_str().unwrap_or_default());
+        } else if ev_type == "session.created" {
+            self.children.request_path(data["parentID"].as_str().unwrap_or_default());
+        } else {
+            self.children.request_path(sid);
+        }
         if ev_type.starts_with("session.execution.") || self.asks.is_owned_session(self.session.as_deref(), sid) {
             self.children.event(sid, ev_type, data, created_ms.unwrap_or_default());
         }
@@ -1184,6 +1197,7 @@ impl Chat {
         effects: &mut Vec<Effect>,
     ) {
         let Some(call) = self.pending_calls.remove(&ticket) else { return };
+        self.child_reads.review_history |= call.child_read().is_some();
         let attempt = self.read_attempts.remove(&ticket).unwrap_or_default();
         // A failed root ask list stays unconfirmed without holding up history.
         // Only retry these initial lists if the request never left the queue.
@@ -1194,7 +1208,7 @@ impl Chat {
             && self.connected
             && !self.session_missing
             && (matches!(error, RequestError::NotSent) || (attempt + 1 < HISTORY_ATTEMPTS && !initial_asks))
-            && call.child_read().is_none_or(|id| self.asks.is_owned_session(self.session.as_deref(), id))
+            && self.can_read_child(&call)
             && let Some(request) = call.retry_read(self.generation, self.session.as_deref())
         {
             let delay = Duration::from_millis(500) * (1 << attempt.min(3));
@@ -1530,6 +1544,25 @@ impl Chat {
                     reader.error = true;
                     if !earlier && matches!(result, Err(RequestError::NotSent)) {
                         reader.poll_at = Some(now + GAP_POLL_INTERVAL);
+                    }
+                }
+            }
+            PendingCall::RecheckChild { generation, session } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.children.wanted.remove(&session);
+                if let Ok(body) = result
+                    && let Some(parent) = self.children.archived.get(&session).cloned()
+                {
+                    let child = body.get("data").unwrap_or(&body);
+                    if child["id"] == session
+                        && child["parentID"] == parent
+                        && self.asks.register_child(self.session.as_deref(), &session, &parent, child["title"].as_str())
+                    {
+                        self.children.read_details(&session, &parent, child);
+                        self.panels.register_child(&session, child.get("cost").and_then(parse_cost_nanos));
+                        self.refresh_child(session, effects);
                     }
                 }
             }
@@ -2194,6 +2227,7 @@ impl Chat {
         );
     }
     fn refresh_child(&mut self, id: String, effects: &mut Vec<Effect>) {
+        self.children.rediscover(&id);
         self.refresh_child_asks(&id, effects);
         self.read_children(id, None, effects);
     }
@@ -2455,6 +2489,7 @@ impl Chat {
                 } else {
                     self.children.open = None;
                 }
+                self.conversation.links_changed = true;
                 self.visible().request_full_resync();
             }
             Command::Earlier if self.children.open.is_some() => self.fetch_child(true, effects),

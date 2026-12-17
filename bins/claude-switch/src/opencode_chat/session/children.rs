@@ -4,7 +4,7 @@ use super::*;
 use crate::opencode_chat::panels::{Child, ChildState as State, MAX_CHILDREN_PER_PAGE};
 use std::sync::Arc;
 
-// Active children, pending questions and the open reader do not count against history.
+// Only fully discovered, unreferenced terminal rows count against history.
 const HISTORY: usize = 512;
 
 #[derive(Default)]
@@ -14,6 +14,10 @@ pub(super) struct Children {
     // track unconfirmed IDs already present in the bounded active snapshot.
     active: HashMap<String, (State, Option<i64>)>,
     updated: HashMap<String, i64>,
+    discovered: HashSet<String>,
+    // Eviction retains only the verified edge, never a row or an ask label.
+    pub(super) archived: HashMap<String, String>,
+    pub(super) wanted: HashSet<String>,
     empty_leaves: HashSet<String>,
     reusable: HashSet<String>,
     queried: HashSet<String>,
@@ -61,27 +65,86 @@ impl Children {
             .clone()
     }
 
-    pub fn trim(&mut self, asks: &AsksState) -> Vec<String> {
-        if self.rows.len() <= HISTORY {
-            return Vec::new();
+    pub fn needs_trim(&self, asks: &AsksState, changed: bool) -> bool {
+        self.rows.len() > HISTORY
+            && self.discovered.len() > HISTORY
+            && (changed
+                || self.snapshot.is_none()
+                || !self.waiting.is_empty() && self.waiting != asks.pending_sessions().map(str::to_owned).collect())
+    }
+
+    pub fn trim(&mut self, asks: &AsksState, mut pinned: HashSet<String>) -> HashSet<String> {
+        pinned.extend(asks.pending_sessions().map(str::to_owned));
+        if let Some(reader) = &self.open {
+            pinned.insert(reader.id.clone());
         }
-        let protected: HashSet<_> = asks.pending_sessions().chain(self.open.iter().map(|r| r.id.as_str())).collect();
-        let mut history: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|r| !r.state.active() && !protected.contains(r.id.as_str()))
-            // Prefer settled turns over children whose start event is still in flight.
-            .map(|r| ((r.ended.is_none(), r.ended.unwrap_or(r.started)), r.id.as_str()))
-            .collect();
-        let excess = history.len().saturating_sub(HISTORY);
+        let mut by_id = HashMap::new();
+        let mut counts = HashMap::new();
+        for row in &self.rows {
+            let id = &row.id;
+            by_id.insert(id.as_str(), row);
+            *counts.entry(row.parent.as_str()).or_insert(0usize) += 1;
+            if row.ended.is_none()
+                || row.state.active()
+                || !self.discovered.contains(id)
+                || !(self.reusable.contains(id)
+                    || (asks.lists.permissions.contains_key(id) && asks.lists.forms.contains_key(id)))
+            {
+                pinned.insert(id.clone());
+            }
+        }
+        // Include the whole path, even if a later page is still discovering
+        // the branch. Stop at an already protected edge (also guards cycles).
+        let mut protected = HashSet::new();
+        for id in &pinned {
+            let mut current = id.as_str();
+            while protected.insert(current) {
+                let Some(parent) = by_id
+                    .get(current)
+                    .map(|r| r.parent.as_str())
+                    .or_else(|| self.archived.get(current).map(String::as_str))
+                else {
+                    break;
+                };
+                current = parent;
+            }
+        }
+        let history = self.rows.iter().filter(|r| !protected.contains(r.id.as_str()));
+        let excess = history.clone().count().saturating_sub(HISTORY);
         if excess == 0 {
-            return Vec::new();
+            return HashSet::new();
         }
-        history.sort_by_key(|r| r.0);
-        let removed: Vec<String> = history.into_iter().take(excess).map(|(_, id)| id.to_owned()).collect();
-        self.rows.retain(|r| !removed.contains(&r.id));
+        // Evict leaves first so even retained *settled* children have a
+        // complete path if they start running again after this pass.
+        use std::cmp::Reverse;
+        let mut leaves: std::collections::BinaryHeap<_> = history
+            .filter(|r| !counts.contains_key(r.id.as_str()))
+            .map(|r| Reverse((r.ended, r.id.as_str())))
+            .collect();
+        let mut removed = HashSet::new();
+        while removed.len() < excess {
+            let Some(Reverse((_, id))) = leaves.pop() else { break };
+            removed.insert(id.to_owned());
+            let parent = by_id[id].parent.as_str();
+            let remaining = counts.get_mut(parent).unwrap();
+            *remaining -= 1;
+            if *remaining == 0
+                && !protected.contains(parent)
+                && let Some(row) = by_id.get(parent)
+            {
+                leaves.push(Reverse((row.ended, parent)));
+            }
+        }
+        self.rows.retain(|r| {
+            if removed.contains(&r.id) {
+                self.archived.insert(r.id.clone(), r.parent.clone());
+                return false;
+            }
+            true
+        });
         self.snapshot = None;
         for id in &removed {
+            self.discovered.remove(id);
             self.updated.remove(id);
             self.empty_leaves.remove(id);
             self.reusable.remove(id);
@@ -92,11 +155,28 @@ impl Children {
         removed
     }
 
+    pub fn rediscover(&mut self, id: &str) {
+        self.discovered.remove(id);
+        self.reusable.remove(id);
+        self.empty_leaves.remove(id);
+    }
+
+    // Restore retired paths from the root down. An event alone is never
+    // proof of membership, even for an id seen on a previous connection.
+    pub fn request_path(&mut self, id: &str) {
+        let mut current = id;
+        while let Some(parent) = self.archived.get(current) {
+            self.wanted.insert(current.to_owned());
+            current = parent;
+        }
+    }
+
     // Only reuse a complete, unchanged leaf with no pending requests.
     // Branches still need a lookup: a grandchild can change independently.
     pub fn reconnecting(&mut self, asks: &AsksState) {
         self.active.clear();
         self.queried.clear();
+        self.discovered.clear();
         self.reusable.retain(|id| self.empty_leaves.contains(id));
         let pending: HashSet<_> = asks.pending_sessions().collect();
         for row in &self.rows {
@@ -114,6 +194,9 @@ impl Children {
     pub fn read_page(&mut self, parent: &str, first: bool, body: &Value, confirmed: &[String]) -> Vec<String> {
         let mut refresh = vec![];
         let Some(data) = body["data"].as_array() else { return refresh };
+        if body["cursor"]["next"].as_str().is_none_or(str::is_empty) && data.len() <= MAX_CHILDREN_PER_PAGE {
+            self.discovered.insert(parent.to_owned());
+        }
         if first && data.is_empty() && !body["cursor"]["next"].is_string() && self.rows.iter().any(|r| r.id == parent) {
             self.empty_leaves.insert(parent.into());
         } else {
@@ -124,20 +207,7 @@ impl Children {
             if child["parentID"] != parent || !confirmed.iter().any(|c| c == id) {
                 continue;
             }
-            self.confirm(id, parent, child, None);
-            if let Some(busy) = child["time"]["busy"].as_i64() {
-                let last = self.execution.entry(id.into()).or_default();
-                *last = (*last).max(busy);
-            }
-            // A result can be outside the loaded message page. Only a settled
-            // execution is evidence here: busy timestamps survive server crashes.
-            if let Some(idle) = child["time"]["idle"].as_i64()
-                && idle >= child["time"]["busy"].as_i64().unwrap_or_default()
-                && !self.active.contains_key(id)
-                && matches!(child["outcome"].as_str(), Some("succeeded" | "failed" | "interrupted"))
-            {
-                self.record(parent, id, idle, state(&child["outcome"]));
-            }
+            self.read_details(id, parent, child);
             if !self.queried.insert(id.to_owned()) {
                 continue;
             }
@@ -150,9 +220,33 @@ impl Children {
                 refresh.push(id.to_owned());
                 self.reusable.remove(id);
                 self.empty_leaves.remove(id);
+            } else {
+                self.discovered.insert(id.to_owned());
             }
         }
         refresh
+    }
+    pub fn read_details(&mut self, id: &str, parent: &str, child: &Value) {
+        self.confirm(id, parent, child, None);
+        if let Some(busy) = child["time"]["busy"].as_i64() {
+            let last = self.execution.entry(id.into()).or_default();
+            *last = (*last).max(busy);
+            if let Some(row) = self.rows.iter_mut().find(|r| r.id == id && r.ended.is_some_and(|t| t < busy)) {
+                row.started = busy;
+                row.ended = None;
+                row.state = State::Unknown;
+                self.snapshot = None;
+            }
+        }
+        // A result can be outside the loaded message page. Only a settled
+        // execution is evidence here: busy timestamps survive server crashes.
+        if let Some(idle) = child["time"]["idle"].as_i64()
+            && idle >= child["time"]["busy"].as_i64().unwrap_or_default()
+            && !self.active.contains_key(id)
+            && matches!(child["outcome"].as_str(), Some("succeeded" | "failed" | "interrupted"))
+        {
+            self.record(parent, id, idle, state(&child["outcome"]));
+        }
     }
     pub fn tracks(&self, id: &str) -> bool {
         self.active.contains_key(id)
@@ -171,6 +265,9 @@ impl Children {
             .filter(|(id, _)| !id.is_empty() && id.len() <= 512)
             .map(|(id, _)| (id.clone(), (State::Running, None)))
             .collect();
+        for id in self.active.keys().filter(|id| self.archived.contains_key(*id)).cloned().collect::<Vec<_>>() {
+            self.request_path(&id);
+        }
         // Busy timestamps and old launch records survive a server crash.
         self.facts.retain(|(_, _, _, s)| !s.active());
         for row in &mut self.rows {
@@ -196,6 +293,8 @@ impl Children {
         if self.rows.iter().any(|r| r.id == id) {
             return;
         }
+        self.archived.remove(id);
+        self.wanted.remove(id);
         let started = created.or_else(|| v["time"]["created"].as_i64()).unwrap_or_default();
         let mut row = Child {
             model: parse_model_ref(&v["model"]),
@@ -304,8 +403,8 @@ impl Children {
                     "session.execution.failed" => State::Failed,
                     _ => State::Stopped,
                 };
-                if let Some(entry) = self.active.get_mut(sid) {
-                    *entry = (state, (!state.active()).then_some(time));
+                if self.active.contains_key(sid) || self.archived.contains_key(sid) {
+                    self.active.insert(sid.to_owned(), (state, (!state.active()).then_some(time)));
                 }
                 if let Some(parent) = self.rows.iter().find(|r| r.id == sid).map(|r| r.parent.clone()) {
                     self.record(&parent, sid, time, state);

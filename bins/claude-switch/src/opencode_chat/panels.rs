@@ -5,7 +5,7 @@
 //! 4. Latest-turn changed files (`GET /api/session/{id}/diff`, invalidated on step/execution/revert).
 //! 5. Magic Context sidebar & status detail popup (via standalone [`super::magic_context`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -473,7 +473,7 @@ pub(crate) struct PanelTracker {
     model_limits: HashMap<(String, String), u64>,
     root_cost_nanos: u64,
     descendant_costs: HashMap<String, u64>,
-    known_descendants: HashSet<String>,
+    descendant_total: u128,
     children_pages_loaded: HashMap<String, usize>,
     revert_message_id: Option<String>,
 
@@ -576,10 +576,7 @@ impl PanelTracker {
         let (rows, next_cursor) = parse_children_costs(body, parent);
         let mut actions = PanelActions::default();
         for (cid, cost) in rows {
-            self.known_descendants.insert(cid.clone());
-            if let Some(c) = cost {
-                self.descendant_costs.insert(cid, c);
-            }
+            self.register_child(&cid, cost);
         }
         if let Some(cursor) = next_cursor
             && self.children_pages_loaded.get(parent).copied().unwrap_or(0) < MAX_CHILD_PAGES
@@ -592,19 +589,20 @@ impl PanelTracker {
     }
 
     pub fn forget_child(&mut self, id: &str) {
-        self.known_descendants.remove(id);
-        self.descendant_costs.remove(id);
+        // Costs belong to the whole tree, including rows no longer in memory.
         self.children_pages_loaded.remove(id);
-        self.sync_costs();
     }
 
     pub fn register_child(&mut self, child_id: &str, cost: Option<u64>) {
         if child_id.is_empty() {
             return;
         }
-        self.known_descendants.insert(child_id.to_owned());
-        if let Some(c) = cost {
-            self.descendant_costs.insert(child_id.to_owned(), c);
+        // Session costs are cumulative. Replace the last contribution on
+        // rediscovery, preserving it when a page omits the cost field.
+        let previous = self.descendant_costs.entry(child_id.to_owned()).or_default();
+        if let Some(cost) = cost {
+            self.descendant_total = self.descendant_total - u128::from(*previous) + u128::from(cost);
+            *previous = cost;
         }
         self.sync_costs();
     }
@@ -703,9 +701,8 @@ impl PanelTracker {
                     if root_session == Some(sid) {
                         self.root_cost_nanos = cost;
                         self.sync_costs();
-                    } else if self.known_descendants.contains(sid) {
-                        self.descendant_costs.insert(sid.to_owned(), cost);
-                        self.sync_costs();
+                    } else if self.descendant_costs.contains_key(sid) {
+                        self.register_child(sid, Some(cost));
                     }
                 }
             }
@@ -897,10 +894,10 @@ impl PanelTracker {
     }
 
     fn sync_costs(&mut self) {
-        let desc_sum: u64 = self.descendant_costs.values().copied().fold(0u64, u64::saturating_add);
+        let desc_sum: u64 = u64::try_from(self.descendant_total).unwrap_or(u64::MAX);
         self.context.root_cost_nanos = self.root_cost_nanos;
         self.context.descendant_cost_nanos = desc_sum;
-        self.context.descendant_count = self.known_descendants.len();
+        self.context.descendant_count = self.descendant_costs.len();
         self.context.total_cost_nanos = self.root_cost_nanos.saturating_add(desc_sum);
     }
 

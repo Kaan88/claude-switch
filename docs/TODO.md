@@ -129,6 +129,13 @@ Paths are relative to `bins/claude-switch/src/`.
   older, empty list reply lands: the worker keeps the request but publishes the stale absence, so the view
   settles the draft as closed and recreates an empty field. The answer stays in Review unfinished work, but
   editing is interrupted. Needs a slow list reply.
+- **Unlikely** — `opencode_chat/session/child_reads.rs`. Open a tree with more
+  than 512 settled children while every root history request fails. Trimming
+  waits for sync to finish so buffered events and unseen task links stay safe.
+  The tab can keep extra history until a successful sync.
+- **Unlikely** — `opencode_chat/session/child_reads.rs`. Disconnect repeatedly
+  before the next root page arrives. Each sync starts with the first page,
+  so later branches may never be discovered on a persistently unstable link.
 - **Unlikely** — `opencode_chat/session/children.rs`. If a previously empty child
   gains a grandchild while disconnected without a change in `time.updated`,
   reconnect can reuse the old empty lookup and miss the new descendant.
@@ -376,6 +383,8 @@ Memory, CPU, sessions, first checks:
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.
+  Switch keeps task links and their ancestors, finishes discovery before
+  dropping old rows, and counts each child's cost once across rediscovery.
   An earlier result no longer ends a reused child's current run.
 
 - **OpenCode subagents shown as Unknown.** Switch now matches confirmed children
