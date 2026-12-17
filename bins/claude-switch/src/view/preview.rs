@@ -241,9 +241,24 @@ fn table_fits(doc: &Document, table: u32) -> bool {
 }
 
 /// Whether `doc` uses only block and span kinds a sent bubble renders safely and completely
-/// (no HTML, picture, footnote, math, non-web link, or table past the renderer's caps).
+/// (no HTML, picture, footnote, math, non-web link, table past the renderer's caps, list item or
+/// heading without text, or empty quote).
 fn validate_structure(doc: &Document) -> bool {
     for (index, block) in doc.blocks.iter().enumerate() {
+        // A list item or heading with no text, or a quote with nothing in it, draws only its mark
+        // (a number, a bullet, a bar) or nothing, and the bubble is measured by what it holds:
+        // "3." sent alone showed a "3" cut off at the foot of a bubble as wide as the column, "#"
+        // an empty one (owner, 2026-12-17). Such a message is shown as typed.
+        let bare = match block.kind {
+            BlockKind::ListItem { .. } | BlockKind::Heading { .. } => {
+                doc.text.get(block.text.start as usize..block.text.end as usize).is_none_or(|t| t.trim().is_empty())
+            }
+            BlockKind::BlockQuote | BlockKind::Alert(_) => !doc.blocks.iter().any(|b| b.parent == index as u32),
+            _ => false,
+        };
+        if bare {
+            return false;
+        }
         match block.kind {
             BlockKind::Paragraph { .. }
             | BlockKind::Plain

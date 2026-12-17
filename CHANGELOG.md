@@ -5,6 +5,7 @@
 - **Quote reply.** Select text in a chat message, right-click and choose Quote reply: the text goes into the message box as a quote (each line starting with `>`), with the cursor ready below it. A draft you already started is kept, and Ctrl+Z takes the quote back. Works in Claude tabs' Chat and the OpenCode chat.
 - **Unread since.** Coming back to a chat tab, a Claude tab's Chat or an OpenCode chat, that got new messages while you were in another tab, a line such as "Unread since 20:41" marks where the new ones start, and the tab opens at it if you had been at the end. If you had scrolled up to read, you keep your place. The line goes when you leave the tab.
 - A subagent waiting for the model to answer no longer shows "Unknown" after two quiet minutes: it shows Running while its Claude Code runs. The Agents list in Session view (Chat off) now also reads the terminal's agent list, as Chat does.
+- **A message of only "3." (or "-", "#", ">") shows whole.** It was drawn as an empty Markdown list item, heading or quote in a bubble as wide as the conversation and too short for its line, so the "3" lost its bottom and looked like another script's letter; such a message is now shown as typed.
 
 ## 0.1.27 (2026-12-17)
 

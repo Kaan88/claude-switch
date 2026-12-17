@@ -65,10 +65,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
   keep the failed try's recordings and see what the idle screen showed.
-- **Typing "3" shows a wrong glyph in the message box** (owner, 2026-12-17, later). In a Claude tab, and also in an
-  OpenCode chat, typing `3` showed a character like Devanagari/Gujarati (२/ર) instead of "3". Both message boxes
-  share the editor and text drawing, so look there: font fallback or glyph lookup for that character (maybe only the
-  first character typed). First check other digits and letters, both themes and scales.
 - **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17): branch
   `fix/opencode-hide-magic-tags` (10fd4098) hides them in the renderer; its review still found likely gaps (a
   `[dropped` prefix flashing while streaming, tags left in later table cells by the renderer's sparse source marks,
@@ -485,6 +481,12 @@ Memory, CPU, sessions, first checks:
   list as Chat does: before, an agent the list showed running read "Unknown" there once its
   transcript went quiet.
 
+- **A sent "3." showed a cut-off "3"** (owner, 2026-12-17; filed as a wrong glyph for a typed "3"). Not a font or
+  glyph fault: a sent message of only a list number ("3.", "3)"), a bullet, "#" or ">" (or a list with an empty item)
+  was rendered as Markdown, which draws the mark but measures the bubble by its text, so the bubble was as wide as the
+  column and too short for the line (the "3" lost its foot, the dot vanished). Such a message is now shown as typed
+  (`view/preview.rs`, `validate_structure`); test `a_message_of_bare_markdown_marks_is_shown_whole_as_typed`. Not seen
+  in the running app.
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.
