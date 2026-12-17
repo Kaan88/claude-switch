@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- OpenCode keeps Context, Magic Context and MCP above the side panel tabs while you scroll through cards.
+
 ## 0.1.26 (2026-12-17)
 
 - **Subagents in the OpenCode chat.** The side panel is now the one Claude tabs have, with Tasks, Agents, Shells and Files tabs and running counts. Agents lists the session's subagents with their state and time, and a click opens a subagent's conversation read-only inside the tab, live while it runs, with Back to where you were. Its permission and question cards are answered from there as before.

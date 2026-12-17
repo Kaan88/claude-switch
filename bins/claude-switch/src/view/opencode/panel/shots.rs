@@ -14,6 +14,7 @@ use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
 use mdshared_ui::theme::{DARK, LIGHT};
 
+use super::{PanelHit, Section, Side};
 use crate::opencode_chat::magic_context::{
     DreamerProgress, RecompProgress, SidebarSnapshot, StatusDetail, TailHygiene, UnavailableReason, WindowGeometry,
 };
@@ -399,15 +400,105 @@ fn chat_motion_usage_popup_pauses_working_without_taking_focus() {
 }
 
 fn render_pane(pane: &mut OpenCodePane, dark: bool) -> Bitmap {
+    render_at(pane, dark, H, SCALE)
+}
+
+fn render_at(pane: &mut OpenCodePane, dark: bool, height: f32, scale: f32) -> Bitmap {
     let pal = if dark { &DARK } else { &LIGHT };
     let mut gfx = Gfx::new();
-    let mut bmp = Bitmap::new((W * SCALE) as u32, (H * SCALE) as u32);
+    let mut bmp = Bitmap::new((W * scale) as u32, (height * scale) as u32);
     let now = Instant::now();
     {
-        let mut p = Painter::new(&mut bmp, &mut gfx, SCALE);
-        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, W, H), now, false, true);
+        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, W, height), now, false, true);
     }
     bmp
+}
+
+fn busy_panel() -> OpenCodePane {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_panel_open(true);
+    pane.panel.side = Some(Side::Agents);
+    if let McpLoadState::Ready(servers) = &mut pane.status.panels.mcp {
+        servers.truncate(1);
+    }
+    pane.status.panels.children = (0..20)
+        .map(|i| Child {
+            id: format!("child_{i}"),
+            name: "explore".into(),
+            title: format!("Review workspace package {}", i + 1),
+            state: ChildState::Running,
+            ..Default::default()
+        })
+        .collect();
+    pane
+}
+
+fn hit_y(pane: &OpenCodePane, hit: PanelHit) -> f32 {
+    pane.panel.hits.iter().find(|(_, h)| *h == hit).unwrap_or_else(|| panic!("missing {hit:?}")).0.y
+}
+
+#[test]
+fn details_and_tabs_stay_above_scrolling_cards() {
+    let mut pane = busy_panel();
+    let fixed = |pane: &OpenCodePane| {
+        [
+            PanelHit::Fold(Section::Context),
+            PanelHit::Fold(Section::MagicContext),
+            PanelHit::MagicDetails,
+            PanelHit::Fold(Section::Mcp),
+            PanelHit::Tab(Side::Agents),
+            PanelHit::Scroll,
+        ]
+        .map(|hit| hit_y(pane, hit))
+    };
+    render_at(&mut pane, true, 1000., 1.5);
+    let before = fixed(&pane);
+    assert!(before.windows(2).all(|pair| pair[0] < pair[1]));
+    let first = pane.panel.child_rect().unwrap();
+    pane.panel.wheel(first.cx(), first.cy(), -40.);
+    render_at(&mut pane, true, 1000., 1.5);
+    assert_eq!(fixed(&pane), before);
+    let clipped = pane.panel.child_rect().unwrap();
+    assert_eq!(clipped.y, before[5]);
+    assert_eq!(clipped.h, first.h - 40.);
+}
+
+#[test]
+fn short_panel_scrolls_from_context_to_last_card() {
+    let mut pane = busy_panel();
+    render_at(&mut pane, true, 480., 1.);
+    let context = PanelHit::Fold(Section::Context);
+    let top = hit_y(&pane, context);
+    let rail = pane.panel.rail_rect;
+    pane.panel.wheel(rail.cx(), rail.cy(), -10000.);
+    render_at(&mut pane, true, 480., 1.);
+    assert!(!pane.panel.hits.iter().any(|(_, h)| *h == context));
+    assert!(hit_y(&pane, PanelHit::Child(19)) > top);
+    pane.panel.wheel(rail.cx(), rail.cy(), 10000.);
+    render_at(&mut pane, true, 480., 1.);
+    assert_eq!(hit_y(&pane, context), top);
+}
+
+#[test]
+#[ignore = "writes dark OpenCode panel frames at 100% and 150%"]
+fn opencode_details_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (percent, scale) in [(100, 1.), (150, 1.5)] {
+        for (label, height) in [("agents", 1000.), ("tasks", 1000.), ("no-magic", H), ("short", 480.)] {
+            let mut pane = busy_panel();
+            if label == "tasks" {
+                pane.panel.side = Some(Side::Tasks);
+            }
+            if label == "no-magic" {
+                pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
+            }
+            render_at(&mut pane, true, height, scale).write_png(&dir.join(format!("{label}-{percent}.png"))).unwrap();
+        }
+    }
 }
 
 #[test]
