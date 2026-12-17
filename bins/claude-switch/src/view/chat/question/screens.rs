@@ -1119,7 +1119,20 @@ pub(super) fn panel(screen: &Screen) -> Option<Panel> {
         rows.remove(0);
     }
     let rows = rows.into_iter().map(|(_, text)| text.clone()).collect();
-    Some(Panel { title, menu, rows, esc, notes, question, header, form: None })
+    // With one multi-select, 2.1.346 goes straight to the answer unless no box
+    // is checked. Then it shows a review under "Ask · Header", without tabs.
+    let form = (question
+        && !header.is_empty()
+        && hint.contains("← to go back")
+        && title == format!("{header}: Not answered")
+        && menu.as_ref().is_some_and(|m| m.texts() == REVIEW_ENTRIES))
+    .then(|| FormTabs {
+        questions: vec![(header.clone(), false)],
+        current: Some(1),
+        current_exact: true,
+        answers: vec![(header.clone(), "Not answered".into())],
+    });
+    Some(Panel { title, menu, rows, esc, notes, question, header, form })
 }
 
 fn form_panel(screen: &Screen) -> Option<Panel> {

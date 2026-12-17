@@ -1,0 +1,42 @@
+cursor 1 7
+@modes paste
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Fruits
+
+  Which fruits do you like?
+    1. [ ] Apple
+           Crisp
+  > 2. [ ] Pear
+           Soft
+    3. [ ] Plum
+           Tart
+    4. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel

@@ -3572,10 +3572,10 @@ fn a_forms_card_keeps_its_tallest_height_while_its_questions_are_answered() {
 fn a_kept_height_goes_with_another_call_and_with_no_question() {
     let at = |offset| claude_switch_core::transcript::ItemId { offset, block: 0 };
     let mut kept = None;
-    let key = Some((1, at(10), 700f32.to_bits(), 1f32.to_bits()));
+    let key = Some((1, Some(at(10)), 700f32.to_bits(), 1f32.to_bits()));
     assert_eq!(super::kept_height(&mut kept, key, 300.0), 300.0);
     assert_eq!(super::kept_height(&mut kept, key, 200.0), 300.0, "kept while the same call");
-    let other = Some((1, at(20), 700f32.to_bits(), 1f32.to_bits()));
+    let other = Some((1, Some(at(20)), 700f32.to_bits(), 1f32.to_bits()));
     assert_eq!(super::kept_height(&mut kept, other, 200.0), 200.0, "another call starts again");
     assert_eq!(super::kept_height(&mut kept, None, 150.0), 150.0, "answered: no question");
     assert_eq!(kept, None);
