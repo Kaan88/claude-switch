@@ -3807,3 +3807,33 @@ fn rejected_root_ask_lists_retry_before_sync_finishes() {
     );
     assert!(!h.status.session_sync_pending);
 }
+
+#[test]
+fn child_lists_in_flight_cannot_erase_newer_live_requests() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    for (ty, data) in [
+        ("session.created", json!({"sessionID":"ses_child","parentID":"ses_root"})),
+        (
+            "permission.asked",
+            json!({"sessionID":"ses_child","id":"per_live","action":"shell","resources":["echo ok"],"save":[]}),
+        ),
+        (
+            "form.created",
+            json!({"form":{"sessionID":"ses_child","id":"frm_live","title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}}),
+        ),
+    ] {
+        h.feed(Input::Event { generation: 1, event: json!({"type":ty,"data":data}) });
+    }
+    let key = h.ask_key("per_live");
+    let form = h.ask_key("frm_live");
+    h.feed(Input::Command(Command::ViewChild(Some("ses_child".into()))));
+    h.reply_all_sync_empty("ses_root");
+    assert_eq!(h.ask_key("frm_live"), form);
+    h.feed(Input::Command(Command::Permission { key, decision: Decision::Once, message: None }));
+    assert!(
+        h.take_call(|r| matches!(r,Request::PermissionReply{session,id,..} if session=="ses_child" && id=="per_live"))
+            .is_some()
+    );
+}
