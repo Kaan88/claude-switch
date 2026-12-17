@@ -54,6 +54,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
+  recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
+  the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
+  keep the failed try's recordings and see what the idle screen showed.
 - **Typing "3" shows a wrong glyph in the message box** (owner, 2026-12-17, later). In a Claude tab, and also in an
   OpenCode chat, typing `3` showed a character like Devanagari/Gujarati (२/ર) instead of "3". Both message boxes
   share the editor and text drawing, so look there: font fallback or glyph lookup for that character (maybe only the
