@@ -291,13 +291,18 @@ thread_local! {
     /// How many times [`decide`] ran on this thread, and how many steps [`walk`] took.
     pub(in crate::view) static DECISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many bytes the searches for an entity's `;` and a shortcode's `:` looked at.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The length of a character reference (`&amp;`, `&#167;`, `&#xA7;`) at the start of `s`.
 fn entity(s: &str) -> Option<usize> {
     let body = s.strip_prefix('&')?;
     // The longest reference is `&#x` and six digits, or a name of 32: look no further for its `;`.
-    let end = body.bytes().take(34).position(|b| b == b';')?;
+    let window = &body.as_bytes()[..body.len().min(34)];
+    #[cfg(test)]
+    SCANNED.with(|n| n.set(n.get() + window.len()));
+    let end = window.iter().position(|&b| b == b';')?;
     let name = &body[..end];
     let ok = match name.strip_prefix('#') {
         Some(n) => match n.strip_prefix(['x', 'X']) {
@@ -373,7 +378,10 @@ fn markup(s: &str, c: char) -> Option<usize> {
         }
         ':' if !c.is_ascii() => {
             // An emoji shortcode.
-            let end = s[1..].bytes().take(64).position(|b| b == b':')? + 2;
+            let window = &s.as_bytes()[1..s.len().min(65)];
+            #[cfg(test)]
+            SCANNED.with(|n| n.set(n.get() + window.len()));
+            let end = window.iter().position(|&b| b == b':')? + 2;
             s[1..end - 1].chars().all(|x| x.is_ascii_alphanumeric() || "_+-".contains(x)).then_some(end)?
         }
         _ => return None,
@@ -1043,12 +1051,23 @@ mod tests {
     fn a_long_run_of_ampersands_is_read_once() {
         assert_eq!(entity("&amp; x"), Some(5));
         assert_eq!(entity(&format!("&{};", "a".repeat(40))), None);
-        // Every tag is walked to past ampersands with no `;` anywhere after them.
-        let raw = "&&&& §1§ ".repeat(60_000);
-        let start = std::time::Instant::now();
-        let (doc, _) = read(&raw, false);
-        assert!(!doc.text.contains('§'));
-        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+        // Every tag is walked to past ampersands with no `;` anywhere after them, and past
+        // colons with no shortcode's end after them: each search looks a bounded way ahead.
+        let scanned = || SCANNED.with(std::cell::Cell::get);
+        for unit in ["&&&& §1§ ", "a :smile: §1§ "] {
+            for reps in [2_000, 8_000] {
+                let raw = unit.repeat(reps);
+                let before = scanned();
+                let (doc, _) = read(&raw, false);
+                assert!(!doc.text.contains('§'), "{unit:?}");
+                let looked = scanned() - before;
+                assert!(
+                    looked > 0 && looked <= 64 * raw.len(),
+                    "{unit:?} x{reps}: {looked} bytes looked at for {}",
+                    raw.len()
+                );
+            }
+        }
     }
 
     #[test]
