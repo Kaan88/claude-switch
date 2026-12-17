@@ -65,15 +65,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
   keep the failed try's recordings and see what the idle screen showed.
-- **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17): branch
-  `fix/opencode-hide-magic-tags` (10fd4098) hides them in the renderer; its review still found likely gaps (a
-  `[dropped` prefix flashing while streaming, tags left in later table cells by the renderer's sparse source marks,
-  the fence-after-indented-line case) and unlikely ones (selection Copy of an unfinished tag, a tag cut by the 2 MiB
-  truncation). Finish there.
-- **Typing "3" shows a wrong glyph in the message box** (owner, 2026-12-17, later). In a Claude tab, and also in an
-  OpenCode chat, typing `3` showed a character like Devanagari/Gujarati (२/ર) instead of "3". Both message boxes
-  share the editor and text drawing, so look there: font fallback or glyph lookup for that character (maybe only the
-  first character typed). First check other digits and letters, both themes and scales.
 - **Send now in the OpenCode chat** (owner, 2026-12-17, later). A message sent during an OpenCode turn is
   steered in at the next step boundary ("Queued: goes in after the current step", only Take back). Claude tabs' Send now
   is Claude Code's `chat:sendNow`: it hands the queue to the running turn at once and moves a running command to the
@@ -116,17 +107,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   the test's 1 s (`test_opencode_budget`), and a drain more than 1 s after the job ended starts a second lookup that
   has no scripted `/api/session` answer (the fake server's 404). Make the assertion print the row and the toast, then
   check which; don't loosen the test.
-- **A subagent waiting on the model shows "Unknown"** (owner, 2026-12-16, after v0.1.25). Seen in
-  a Sfera session: a background Opus subagent at high effort ("E2 fix+retime boxes 104-206") went
-  from Running to "? Unknown" while its timer kept counting. Its transcript ended with a tool
-  result and an `api-request` record with no answer after it: a model call in flight, silent for
-  over two minutes while Opus thought. `view/agent_status.rs` counts an agent with no recorded end
-  as running only when the terminal's agent list shows it, a tool call has no result, or the
-  transcript was written in the past two minutes; none of those holds then, and `api-request`
-  records are not read at all. Fix: read an `api-request` with no later answer, sent after the
-  tab's Claude Code started, as a call in flight (like `pending_call_ms`), so it shows Running
-  while the parent runs; keep the two-minute rule when no process is known. Also find out why the
-  terminal's agent list did not show this background agent as running (chat view in that tab?).
 
 ## Logged review findings (not blocking)
 
