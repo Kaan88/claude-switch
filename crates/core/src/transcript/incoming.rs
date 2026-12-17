@@ -8,6 +8,19 @@ const HAND_BACK: &str = "[Subagent hand-back]";
 const MAX_REPORT: usize = 64 * 1024;
 const REPORT_CUT: &str = "\n… (cut; the full report is in the agent's transcript)";
 
+/// Whether a user record is a delivery and which notice the reader will show.
+pub(super) fn delivery(kind: LineKind, value: &Value, task: Option<&str>) -> (bool, Option<(NoticeKind, String)>) {
+    let incoming = kind == LineKind::User && (crate::prompt_clean::incoming_origin(value) || task.is_some());
+    let notice = if super::flag(value, "queueTranscriptOnly") {
+        None
+    } else if let Some(payload) = task {
+        task_notice(payload)
+    } else {
+        peer_notice(kind, value)
+    };
+    (incoming, notice)
+}
+
 /// The task payload also supplies background shell, MCP task and agent status. When a delivery
 /// accompanies a human prompt, Claude Code can wrap it in a system reminder or keep it in
 /// `renderedInHumanTurn`; neither wrapper is part of the notice.

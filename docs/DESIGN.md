@@ -148,8 +148,8 @@ program ends, and so is any record whose process may still be alive or cannot be
   Claude Desktop itself (for example routing toast activations by profile or supporting multi-account
   profiles within one `userData` / single-instance lock).
 - The same session open in two places at once loses messages. Never start a session that is running.
-- Resuming under another account works on the same transcript, but the prompt cache belongs to the
-  account: the first request re-reads the whole conversation at full price.
+- Continuing a copy under another account starts with a cold prompt cache. The first request
+  re-reads the whole conversation at full price.
 
 ## Accounts in this app
 
@@ -4230,11 +4230,30 @@ current account in Switch, plain Open asks instead of falling straight into Clau
 background scans from live `oauthAccount` blocks and, when an unknown owner is seen, from each
 account's `<cli_dir>/backups/.claude.json.backup.*` and Switch's `settings-backups/*-claude.json`,
 never on the window thread), says `"Started as <email>, which no account in Switch is signed in to."`,
-and offers signing the remembered (or fallback) account back in, opening as the fallback account
-(so Claude Code offers its copy), or **Open as…**. **Open a copy** still falls back to the folder
-default. Shift+double-click's
-JSON mode, **Open as…**, **Open in CLI** and **Open in Desktop** keep their previous behaviour
-(Claude Code then asks when accounts differ, and `account_copy.rs` adopts the copy). Only an
+and offers signing the remembered (or fallback) account back in, copying to the fallback account,
+or **Open as…**. **Open a copy** still falls back to the folder default.
+
+When the chosen login differs from the indexed owner, Switch asks before sharing the conversation.
+Claude Code 2.1.346 can wait until the first message to ask which account to use. Its own
+instructions for continuing on the current sign-in give Switch a prompt-free path in both
+terminal and JSON mode, `--resume <original> --fork-session --session-id <copy>`. The Desktop
+link takes only a session id, so Switch offers the copy in CLI. A live terminal notice can also
+bring up the card when the indexed owner and approved login confirm the mismatch.
+Saved tabs with a different owner ask the same question even if an older version approved the
+resume. A pending fork travels with the tab's saved approval. Closing the tab cancels adoption.
+`account_copy.rs` checks the live tab before verification and again before adoption. For an
+external terminal, the same process must be the only live match for the allocated session id,
+account and folder on both checks. Recycling requires the requested id, both owners, an
+unchanged source, matching fork provenance and every user and assistant record retained by the
+transcript reader, including parallel tool results and turns bypassed by a late recap. Each must
+match by UUID and the duplicate checker's normalized digest, which includes the message type.
+The worker gives a partial transcript three seconds to finish, retrying up to four changed versions.
+The duplicate checker also requires a byte-identical file at the same relative path for every
+file in the original session folder. Switch checks this again under the delete lock. If it recognizes
+the copy but cannot verify the history or saved files, Switch transfers the name and pin and
+explains why it kept the original. Ordinary forks stay independent.
+
+Only an
 automatic switch to the session's owner keeps the folder's default account (storing only the app
 when the folder has no saved account, including on Desktop handoff completion); explicit choices
 such as **Open as…** still remember the chosen account as the folder's default. The background

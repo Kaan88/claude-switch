@@ -402,6 +402,162 @@ fn restart_owner_fixture(before: AppState) -> AppState {
 }
 
 #[test]
+fn saved_foreign_approval_asks_again_and_cancel_never_resumes_under_either_engine() {
+    use crate::dialogs::{self, Dialog, Pending};
+    use crate::stream_tab::SavedEngine;
+    for engine in [SavedEngine::Json, SavedEngine::Terminal] {
+        let scratch = crate::testing::Scratch::created("foreign-cancel");
+        let (mut app, _) = crate::testing::owner_session(&scratch, A);
+        let i = app.by_id[A];
+        app.sessions[i].owner_uuid = Some("u-main".into());
+        app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let saved = Entry {
+            account: "work".into(),
+            cwd: app.sessions[i].cwd.clone(),
+            active: true,
+            engine: Some(engine),
+            approval: Some(super::super::SavedApproval::Approved(app.resume_approval(A, "work", None))),
+            ..row(A)
+        };
+        app.restore.pending = decode(&encode([saved]));
+        let now = Instant::now();
+        app.begin_tab_restore(now);
+        let Some(Dialog::Confirm { then: then @ Pending::AccountCopy(_), .. }) = &app.dialog else {
+            panic!("missing account decision")
+        };
+        assert!(!then.ok_is_primary());
+        assert!(app.tabs.is_empty() && app.streams.spawned.is_none());
+        dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+        assert!(!app.restore.started && app.tabs.is_empty() && app.streams.spawned.is_none());
+    }
+}
+
+#[test]
+fn saved_foreign_approval_can_restore_the_original_as_its_owner() {
+    use crate::dialogs::{self, Dialog, Pending};
+    let scratch = crate::testing::Scratch::created("foreign-owner");
+    let (app, _) = crate::testing::owner_session(&scratch, A);
+    let main = claude_switch_core::account(&app.config, "main").unwrap();
+    let profile = claude_switch_core::accounts::claude_json(app.source.roots().unwrap(), main);
+    let marker = main.cli_dir.join("fixture-marker");
+    std::fs::write(&marker, "").unwrap();
+    std::fs::rename(marker, main.cli_dir.join(".credentials.json")).unwrap();
+    std::fs::write(profile, r#"{"oauthAccount":{"accountUuid":"u-main"}}"#).unwrap();
+    let mut app = restart_owner_fixture(app);
+    let cwd = app.sessions[app.by_id[A]].cwd.clone();
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.config.chat.trust(&cwd);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    app.restore.pending.push_back(Entry {
+        cwd,
+        active: true,
+        chat: Some(true),
+        engine: Some(crate::stream_tab::SavedEngine::Json),
+        approval: Some(super::super::SavedApproval::Approved(app.resume_approval(A, "main", None))),
+        ..row(A)
+    });
+    let now = Instant::now();
+    app.begin_tab_restore(now);
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::AccountCopy(_), .. })));
+    dialogs::click(&mut app, now, dialogs::OPEN_OWNER, 0.0);
+    app.settle_profile_jobs(now);
+    app.drain_stream_tabs(now);
+    let args = &app.streams.spawned.as_ref().unwrap().args;
+    assert!(args.windows(2).any(|args| args == ["--resume", A]));
+    assert!(!args.iter().any(|a| a == "--fork-session"));
+    assert_eq!(app.tabs.shown().unwrap().account.as_deref(), Some("work"));
+}
+
+#[test]
+fn saved_foreign_approval_forks_and_pending_adoption_survives_restart() {
+    restore_pending_account_copy(false);
+    restore_pending_account_copy(true);
+}
+
+fn restore_pending_account_copy(saved_before_spawn: bool) {
+    use crate::dialogs::{self, Dialog, Pending};
+    use crate::stream_tab::SavedEngine;
+    use claude_switch_core::delete::FolderBin;
+    let scratch = crate::testing::Scratch::created("foreign-restart");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    let i = app.by_id[A];
+    let original = app.sessions[i].file.clone();
+    let cwd = app.sessions[i].cwd.clone();
+    let history = |id: &str, login: &str| {
+        let owner = serde_json::json!({"type":"session-owner","accountUuid":login});
+        let turn = serde_json::json!({"type":"user","uuid":"first","parentUuid":null,"sessionId":id,"cwd":cwd,"entrypoint":"cli","message":{"role":"user","content":"hello"}});
+        format!("{owner}\n{turn}\n")
+    };
+    std::fs::write(&original, history(A, "u-main")).unwrap();
+    app.sessions[i].owner_uuid = Some("u-main".into());
+    app.toggle_pin(i);
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.config.chat.trust(&cwd);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let saved = Entry {
+        account: "work".into(),
+        cwd: cwd.clone(),
+        active: true,
+        chat: Some(true),
+        engine: Some(SavedEngine::Json),
+        draft: Some(crate::view::chat::Draft { text: "unsent".into(), ..Default::default() }),
+        approval: Some(super::super::SavedApproval::Approved(app.resume_approval(A, "work", None))),
+        ..row(A)
+    };
+    app.restore.pending = decode(&encode([saved]));
+    let now = Instant::now();
+    app.begin_tab_restore(now);
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::AccountCopy(_), .. })));
+    dialogs::click(&mut app, now, dialogs::OK, 0.0);
+    app.settle_profile_jobs(now);
+    app.drain_stream_tabs(now);
+    let t = app.tabs.shown().unwrap();
+    assert!(t.stream.is_some(), "expected JSON");
+    let copy = saved_id(t, false).unwrap().clone();
+    let args = &app.streams.spawned.as_ref().unwrap().args;
+    assert!(args.windows(5).any(|args| args == ["--resume", A, "--fork-session", "--session-id", &copy]));
+    let mut snapshot = super::super::snapshot(&app.tabs);
+    if saved_before_spawn {
+        // A crash after launch may leave only the autosave from the waiting tab.
+        let Some(super::super::SavedApproval::Approved(a)) = &mut snapshot[0].approval else { panic!() };
+        a.source = Some(A.into());
+        a.transcript_owner = Some("u-main".into());
+    }
+    let saved = encode(snapshot);
+    assert!(saved.contains("accountCopy") && saved.contains("unsent"));
+    let dest = original.with_file_name(format!("{copy}.jsonl"));
+    let fork = serde_json::json!({"type":"derived-from","sessionId":copy,"sessions":[{"id":A,"via":"fork"}]});
+    std::fs::write(&dest, format!("{fork}\n{}", history(&copy, "u-work"))).unwrap();
+    let mut after = restart_owner_fixture(app);
+    let bin = std::sync::Arc::new(FolderBin::new(scratch.join("bin"), scratch.to_path_buf()));
+    after.recycle = bin.clone();
+    after.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    after.restore.pending = decode(&saved);
+    after.begin_tab_restore(now);
+    if matches!(after.dialog, Some(Dialog::Confirm { then: Pending::RestoreTab, .. })) {
+        dialogs::click(&mut after, now, dialogs::OK, 0.0);
+    }
+    after.settle_profile_jobs(now);
+    after.drain_stream_tabs(now);
+    let tab = after.tabs.shown().unwrap();
+    assert_eq!(saved_id(tab, false), Some(&copy));
+    assert_eq!(tab.pane.as_ref().unwrap().chat.draft().unwrap().text, "unsent");
+    assert!(tab.resume_approval.as_ref().unwrap().account_copy.is_some());
+    assert!(!after.streams.spawned.as_ref().unwrap().args.iter().any(|a| a == "--fork-session"));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !after.adopt_account_copies() {
+        assert!(Instant::now() < deadline && !after.compact.copy_checks.is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    after.settle_delete_jobs(now);
+    assert!(after.marks.pinned(&copy));
+    assert!(!original.exists() && dest.exists() && !bin.moved().is_empty());
+    assert!(!encode(super::super::snapshot(&after.tabs)).contains("accountCopy"));
+}
+
+#[test]
 fn a_waiting_json_resume_refuses_after_the_activity_poll_finds_a_new_owner() {
     use std::io::Write as _;
 

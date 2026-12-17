@@ -360,6 +360,9 @@ impl AppState {
             }
         }
         let minimized = cx.window().is_minimized() == Some(true);
+        if !minimized && self.offer_noticed_copy() {
+            cx.request_redraw_all();
+        }
         let window_allows_writes = self.chat_window_allows_writes(minimized);
         let shown_reader = !minimized && self.session_visible(cx.size().0);
         if self.progress_chat_tabs_with_reader(now, window_allows_writes, shown_reader) {

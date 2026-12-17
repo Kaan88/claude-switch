@@ -104,6 +104,13 @@ enum Verdict {
 }
 
 impl Active {
+    fn rewind(&mut self, offset: u64, leaf: &str) {
+        if !leaf.is_empty() && self.rewound.as_ref().is_none_or(|(at, _)| *at < offset) {
+            self.rewound = Some((offset, leaf.into()));
+            self.dirty = true;
+        }
+    }
+
     /// Notes the record at `offset` from its line, for a line the reader parses no further (a
     /// context attachment, a record of another type): its links are read without building a tree.
     /// Records come in any order (history pages in after newer records).
@@ -111,11 +118,9 @@ impl Active {
         let Ok(link) = serde_json::from_slice::<Link>(line) else { return };
         if link.kind.as_deref() == Some("last-prompt") {
             if link.rewound == Some(serde_json::Value::Bool(true))
-                && let Some(leaf) = link.leaf.filter(|l| !l.is_empty())
-                && self.rewound.as_ref().is_none_or(|(at, _)| *at < offset)
+                && let Some(leaf) = link.leaf
             {
-                self.rewound = Some((offset, leaf.into_owned()));
-                self.dirty = true;
+                self.rewind(offset, &leaf);
             }
             return;
         }
@@ -271,5 +276,89 @@ impl Active {
             }
         }
         hidden
+    }
+}
+
+/// Conversation records retained by the transcript reader, including tool
+/// results and turns that a later notice bypasses. Feed a whole file in order.
+#[derive(Default)]
+pub struct ConversationHistory {
+    active: Active,
+    turns: Vec<(String, Option<[u8; 32]>)>,
+    uncertain: bool,
+}
+
+impl ConversationHistory {
+    /// Record a parsed line without building the display items. For a destructive
+    /// copy check, unlike a paged view, missing or ambiguous links rule out proof.
+    pub fn record(&mut self, offset: u64, value: &serde_json::Value) {
+        use super::{LineKind, incoming};
+        if value["type"] == "last-prompt" {
+            if value["rewound"] == true {
+                let leaf = value["leafUuid"].as_str().unwrap_or_default();
+                self.uncertain |= !self.active.nodes.contains_key(leaf);
+                self.active.rewind(offset, leaf);
+            }
+            return;
+        }
+        if value["isSidechain"] == true {
+            return;
+        }
+        let turn = matches!(value["type"].as_str(), Some("user" | "assistant"));
+        let Some(id) = value["uuid"].as_str().filter(|id| !id.is_empty()) else {
+            self.uncertain |= turn;
+            return;
+        };
+        let (incoming, notice) = if value["type"] == "user" {
+            let task = incoming::task_payload(LineKind::User, value);
+            incoming::delivery(LineKind::User, value, task)
+        } else {
+            (false, None)
+        };
+        self.uncertain |= self.active.nodes.contains_key(id);
+        self.active.value(offset, value, incoming, notice.is_some());
+        let Some(node) = self.active.nodes.get(id) else {
+            self.uncertain = true;
+            return;
+        };
+        if let Some(parent) = &node.parent {
+            self.uncertain |= self.active.nodes.get(parent).is_none_or(|p| p.offset >= offset);
+        } else if !self.turns.is_empty() || !value["parentUuid"].is_null() || !value["logicalParentUuid"].is_null() {
+            self.uncertain = true;
+        }
+        if turn {
+            self.uncertain |= value.get("parentUuid").is_none();
+            self.turns.push((id.into(), crate::duplicates::record_digest(value)));
+        }
+    }
+
+    /// All retained user and assistant UUIDs, in transcript order.
+    pub fn retained(&mut self) -> impl Iterator<Item = &str> {
+        self.retained_messages().map(|(id, _)| id.as_str())
+    }
+
+    fn retained_messages(&mut self) -> impl Iterator<Item = &(String, Option<[u8; 32]>)> {
+        self.active.finish();
+        self.turns.iter().filter(|(id, _)| !self.active.hides(self.active.nodes[id].offset))
+    }
+
+    /// Require the retained turns in order and consistent links where the two
+    /// histories share records (including intervening compaction boundaries).
+    pub fn covers(&mut self, original: &mut Self) -> bool {
+        if self.uncertain || original.uncertain {
+            return false;
+        }
+        let covered = {
+            let mut copied = self.retained_messages();
+            let mut retained = original.retained_messages().peekable();
+            // A UUID alone can identify a partial fork. Two invalid records
+            // must never compare equal as evidence for recycling.
+            retained.peek().is_some() && retained.all(|turn| turn.1.is_some() && copied.any(|other| other == turn))
+        };
+        covered
+            && original.active.nodes.iter().all(|(id, node)| {
+                original.active.hides(node.offset)
+                    || self.active.nodes.get(id).is_none_or(|other| other.parent == node.parent)
+            })
     }
 }

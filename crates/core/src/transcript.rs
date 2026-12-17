@@ -21,6 +21,7 @@ const EARLIER_BYTES: u64 = 8 * 1024 * 1024;
 const EARLIER_ITEMS: usize = 20;
 const EARLIER_PROMPTS: usize = 3;
 mod active;
+pub use active::ConversationHistory;
 mod background;
 mod chat;
 pub use background::{
@@ -1060,15 +1061,7 @@ impl View {
             return;
         }
         let task_payload = incoming::task_payload(kind, &value);
-        let incoming_user =
-            kind == LineKind::User && (crate::prompt_clean::incoming_origin(&value) || task_payload.is_some());
-        let notice = if flag(&value, "queueTranscriptOnly") {
-            None
-        } else if let Some(payload) = task_payload {
-            incoming::task_notice(payload)
-        } else {
-            incoming::peer_notice(kind, &value)
-        };
+        let (incoming_user, notice) = incoming::delivery(kind, &value, task_payload);
         if !self.is_agent {
             self.active.value(offset, &value, incoming_user, notice.is_some());
         }

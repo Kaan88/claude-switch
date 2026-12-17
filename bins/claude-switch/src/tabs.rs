@@ -89,6 +89,8 @@ pub struct Tab {
     /// The session this tab moved to that was checked for being a copy to another account
     /// (`account_copy`): checked once.
     pub copy_checked: Option<String>,
+    /// A dismissed account notice stays dismissed for this session.
+    pub account_notice: Option<String>,
     pub term: Term,
     pub pane: Option<crate::view::Pane>,
     pub attention: crate::attention::TabAttention,
@@ -473,6 +475,7 @@ impl Tabs {
             resume_id: session.clone(),
             last_verified: None,
             copy_checked: None,
+            account_notice: None,
             session,
             account,
             expected_owner: None,

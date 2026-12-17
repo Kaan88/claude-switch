@@ -682,8 +682,7 @@ impl AppState {
             }
             if self.original_unchanged(&id, stamp) {
                 let canonical = self.by_id.get(&id).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok());
-                let guard =
-                    crate::delete::DeleteGuard { canonical, stamp: None, coverage: Some(stamp), carry_copy: None };
+                let guard = crate::delete::DeleteGuard { canonical, coverage: Some(stamp), ..Default::default() };
                 self.start_delete_guarded(
                     std::time::Instant::now(),
                     &id,

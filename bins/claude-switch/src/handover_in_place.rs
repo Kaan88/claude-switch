@@ -1028,7 +1028,7 @@ impl AppState {
             }
             Ok(()) => {
                 let canonical = self.by_id.get(&old).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok());
-                let guard = crate::delete::DeleteGuard { canonical, stamp: None, coverage: stamp, carry_copy: None };
+                let guard = crate::delete::DeleteGuard { canonical, coverage: stamp, ..Default::default() };
                 self.start_delete_guarded(now, &old, title, true, Some(AFTER), guard);
             }
             Err(why) => self.report_delete(now, &title, crate::delete::Deleted::Kept(why), Some(AFTER)),
