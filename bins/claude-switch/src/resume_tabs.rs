@@ -93,6 +93,7 @@ fn decode_oc_unsent(v: &Value, files: &pictures::Files) -> Vec<crate::opencode_c
         let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
         let mut text = PromptText::from_parts(item["text"].as_str().unwrap_or_default(), &item["metadata"]);
         pictures::resolve(&mut text, &item["files"], files);
+        text.unavailable |= item["picturesUnavailable"] == true;
         if text.is_empty() {
             continue;
         }
@@ -664,6 +665,7 @@ fn read_chat(row: &Value, files: &pictures::Files) -> OpenCodeChatRow {
     let draft = row["draft"].as_str().and_then(|s| {
         let mut prompt = PromptText::from_parts(s, &row["draftMetadata"]);
         pictures::resolve(&mut prompt, &row["draftFiles"], files);
+        prompt.unavailable |= row["draftPicturesUnavailable"] == true;
         if prompt.is_empty() {
             return None;
         }
@@ -705,6 +707,9 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files
     }
     if let Some(text) = oc.draft.as_ref().filter(|s| !s.is_empty()) {
         obj["draft"] = json!(text.prompt.full);
+        if text.prompt.unavailable {
+            obj["draftPicturesUnavailable"] = json!(true);
+        }
         if !text.prompt.pictures.is_empty() {
             obj["draftFiles"] = pictures::references(&text.prompt.pictures, files);
         }
@@ -722,6 +727,9 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files
                 .into_iter()
                 .map(|u| {
                     let mut item = json!({"id":u.id,"text":u.text.full});
+                    if u.text.unavailable {
+                        item["picturesUnavailable"] = json!(true);
+                    }
                     if let Some(metadata) = u.text.metadata() {
                         item["metadata"] = metadata;
                     }

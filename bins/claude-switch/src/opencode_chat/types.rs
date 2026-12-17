@@ -344,6 +344,15 @@ pub struct DraftText {
 }
 
 impl DraftText {
+    /// Plain whitespace can be discarded, but a paste card can itself contain whitespace.
+    pub fn has_content(&self) -> bool {
+        !self.prompt.full.trim().is_empty()
+            || !self.prompt.pastes.is_empty()
+            || !self.shown.is_empty()
+            || !self.prompt.pictures.is_empty()
+            || self.prompt.unavailable
+    }
+
     pub fn is_empty(&self) -> bool {
         self.prompt.is_empty()
     }

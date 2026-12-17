@@ -582,7 +582,7 @@ mod tests {
             json!({"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"new","message":{"content":"reply"}});
         let last =
             json!({"type":"user","uuid":"last","parentUuid":"boundary","sessionId":"new","message":{"content":"last"}});
-        let boundary = json!({"type":"system","uuid":"boundary","parentUuid":null,"logicalParentUuid":"a"});
+        let boundary = json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","parentUuid":null,"logicalParentUuid":"a"});
         let mut source = vec![
             owner("a"),
             user.clone(),
@@ -610,6 +610,8 @@ mod tests {
             verified_copy(&original, &copy, Some(&request))
         };
         let mut records = vec![owner("b"), fork, user, reply, boundary, last];
+        assert_eq!(verify(&records), Some(Verification::Keep), "missing rewind record");
+        records.push(json!({"type":"last-prompt","rewound":true,"leafUuid":"last","sessionId":"new"}));
         assert_eq!(verify(&records), Some(Verification::Complete(request.before)));
         assert_eq!(verify(&records[..4]), Some(Verification::Keep));
         // Finish the file at the first cancellation check inside the wait.
@@ -629,6 +631,28 @@ mod tests {
         assert_eq!(verify(&records), Some(Verification::Keep), "assistant off the copied chain");
         records.remove(3);
         assert_eq!(verify(&records), Some(Verification::Keep), "missing assistant");
+    }
+
+    #[test]
+    fn a_fork_must_keep_queued_instructions_and_non_message_records() {
+        use serde_json::json;
+        for record in [
+            json!({"type":"attachment","uuid":"q","parentUuid":"u","attachment":{"type":"queued_command","prompt":"also run tests"}}),
+            json!({"type":"queue-operation","operation":"enqueue","content":"also run tests"}),
+            json!({"type":"system","subtype":"local_command","uuid":"s","parentUuid":"u","content":"done"}),
+            json!({"type":"agent-setting","agentSetting":"review"}),
+            json!({"type":"custom-title","customTitle":"review"}),
+            json!({"type":"last-prompt","lastPrompt":"review"}),
+        ] {
+            check_retained_turns(
+                &[
+                    json!({"type":"user","uuid":"u","parentUuid":null,"message":{"content":"start"}}),
+                    record,
+                    json!({"type":"assistant","uuid":"a","parentUuid":"u","message":{"content":"done"}}),
+                ],
+                1..2,
+            );
+        }
     }
 
     #[test]

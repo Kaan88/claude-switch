@@ -4,18 +4,75 @@ use crate::view::{
     Wake,
     chat::clipboard::{
         self, LoadingPicture, Thumbnail, budget,
-        worker::{Lane, Task},
+        worker::{FULL, Lane, Task},
     },
     draft_pictures,
 };
 use claude_switch_core::transcript::Picture;
 use mdshared_text::image::{self, Format};
+use mdshared_ui::gfx::{Painter, Rect};
+use mdshared_ui::theme::Palette;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const BAD_FILE: &str = "Chat couldn’t read this picture. Choose a PNG, JPEG, WebP or GIF file.";
 const LOADING: &str = "Wait for the pictures to finish loading.";
 const FAILED: &str = "Remove or repaste the picture Chat couldn’t prepare.";
+
+/// The confirmation owns the exact draft it previews. Only visible rows
+/// hold thumbnail jobs, which are cancelled on scroll or dismissal.
+pub(crate) struct ReviewDraft {
+    pub draft: super::DraftText,
+    visible: std::collections::HashMap<usize, Chip>,
+}
+
+impl Clone for ReviewDraft {
+    fn clone(&self) -> Self {
+        Self::new(self.draft.clone())
+    }
+}
+
+impl std::fmt::Debug for ReviewDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewDraft").field("pictures", &self.draft.prompt.pictures.len()).finish()
+    }
+}
+
+impl ReviewDraft {
+    pub fn new(draft: super::DraftText) -> Self {
+        Self { draft, visible: Default::default() }
+    }
+
+    const ROW: f32 = 48.;
+
+    fn columns(width: f32) -> usize {
+        (width / 72.).floor().max(1.) as usize
+    }
+
+    pub fn height(&self, width: f32) -> f32 {
+        self.draft.prompt.pictures.len().div_ceil(Self::columns(width)) as f32 * Self::ROW
+    }
+
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, scroll: f32, wake: Wake) {
+        let columns = Self::columns(area.w);
+        let pictures = &self.draft.prompt.pictures;
+        let start = (scroll / Self::ROW).floor() as usize * columns;
+        let end = (((scroll + area.h) / Self::ROW).ceil() as usize * columns).min(pictures.len());
+        self.visible.retain(|i, _| (start..end).contains(i));
+        for i in start..end {
+            let chip = self.visible.entry(i).or_insert_with(|| Chip {
+                returned: None,
+                bytes: 0,
+                charge: None,
+                state: State::Restored(pictures[i].clone()),
+            });
+            let x = area.x + (i % columns) as f32 * 72.;
+            let y = area.y + (i / columns) as f32 * Self::ROW - scroll;
+            let _ = chip.poll(None);
+            chip.draw(Some(wake.clone()), p, pal, Rect::new(x, y, 66., 42.));
+        }
+    }
+}
 
 pub(super) struct Chip {
     pub(super) returned: Option<std::sync::Arc<()>>,
@@ -30,6 +87,7 @@ enum State {
     Restored(Picture),
     Restoring(Picture, Task<Thumbnail>),
     Ready(Picture, Option<Thumbnail>),
+    Unavailable,
     Failed,
 }
 
@@ -74,6 +132,14 @@ fn load_file(path: &Path, size: usize) -> Result<(Picture, Thumbnail), &'static 
 }
 
 impl Chip {
+    pub(super) fn unavailable() -> Self {
+        Self { returned: None, bytes: 0, charge: None, state: State::Unavailable }
+    }
+
+    pub(super) fn is_unavailable(&self) -> bool {
+        matches!(self.state, State::Unavailable)
+    }
+
     pub(super) fn restored(pic: &Picture) -> Self {
         let bytes = pic.bytes().map_or(0, <[u8]>::len);
         Self {
@@ -98,20 +164,26 @@ impl Chip {
         pal: &mdshared_ui::theme::Palette,
         card: mdshared_ui::gfx::Rect,
     ) -> mdshared_ui::gfx::Rect {
+        self.request_preview(wake);
+        let (thumb, label) = match &self.state {
+            State::Ready(_, thumb) => (thumb.as_ref(), "Picture"),
+            State::Unavailable => (None, "Missing"),
+            State::Failed => (None, "Failed"),
+            _ => (None, "Loading…"),
+        };
+        draft_pictures::draw(p, pal, card, thumb, label)
+    }
+
+    fn request_preview(&mut self, wake: Option<Wake>) {
         // Returning a queued prompt or switching tabs never waits for decoding.
         if let State::Restored(pic) = &self.state {
             let image = pic.clone();
             self.state = match Task::start(Lane::Preview, wake, move || preview(&image)) {
                 Ok(task) => State::Restoring(pic.clone(), task),
+                Err(FULL) => return, // Retry on the next visible paint.
                 Err(_) => State::Ready(pic.clone(), None),
             };
         }
-        let (thumb, label) = match &self.state {
-            State::Ready(_, thumb) => (thumb.as_ref(), "Picture"),
-            State::Failed => (None, "Failed"),
-            _ => (None, "Loading…"),
-        };
-        draft_pictures::draw(p, pal, card, thumb, label)
     }
 
     fn poll(&mut self, wake: Option<Wake>) -> Result<bool, &'static str> {
@@ -238,11 +310,15 @@ impl Composer {
         changed
     }
 
+    pub(in crate::view::opencode) fn unsaved_pictures(&self) -> bool {
+        self.pictures.iter().any(|p| p.picture().is_none() && !p.is_unavailable())
+    }
+
     pub(in crate::view::opencode) fn picture_issue(&self) -> Option<&'static str> {
-        if self.pictures.iter().any(|p| matches!(p.state, State::Failed)) {
+        if self.pictures.iter().any(|p| matches!(p.state, State::Failed | State::Unavailable)) {
             return Some(FAILED);
         }
-        if self.pictures.iter().any(|p| p.picture().is_none()) {
+        if self.unsaved_pictures() {
             return Some(LOADING);
         }
         if self.pictures.len() > clipboard::MAX_PICTURES {
@@ -272,6 +348,36 @@ mod tests {
             c.collect_pictures();
             assert!(Instant::now() < deadline, "{:?}", c.limit_notice());
             std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn restored_chip_retries_after_preview_queue_fills() {
+        let pic = Picture::inline("image/png", clipboard::Picture::sample_png(100).to_png().unwrap());
+        let mut chip = Chip::restored(&pic);
+        clipboard::worker::REJECT_NEXT_PREVIEW.set(true);
+        chip.request_preview(None);
+        assert!(matches!(chip.state, State::Restored(_)));
+        chip.request_preview(None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !chip.poll(None).unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(matches!(chip.state, State::Ready(_, Some(_))));
+    }
+
+    #[test]
+    fn whitespace_before_a_slash_command_does_not_bypass_picture_guard() {
+        let status = Status { link: LinkState::Ready { version: "2.5.1".into() }, ..Default::default() };
+        for command in [" /undo", "  /compact "] {
+            let mut c = Composer::new(command.into());
+            let picture = Picture::inline("image/png", clipboard::Picture::sample_png(100).to_png().unwrap());
+            c.append_chip(Chip::restored(&picture));
+            let before = c.prompt();
+            assert_eq!(c.try_send(&status, 0), ComposerAction::Redraw);
+            assert_eq!(c.limit_notice(), Some("Remove attachments before running a slash command."));
+            assert_eq!(c.prompt(), before);
         }
     }
 

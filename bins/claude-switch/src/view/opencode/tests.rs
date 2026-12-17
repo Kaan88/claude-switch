@@ -317,6 +317,25 @@ fn undo_return_removes_only_its_pictures_and_redo_restores_them() {
 }
 
 #[test]
+fn visible_thumbnail_retries_a_full_preview_queue() {
+    let mut model = crate::view::model::Model::in_memory();
+    let id = ItemId { offset: 10, block: 0 };
+    let mut item = prompt_item("");
+    let ItemKind::Prompt { pictures, .. } = &mut item.kind else { unreachable!() };
+    pictures.push(sample_picture());
+    model.set_items([(id, item)]);
+    crate::view::chat::clipboard::worker::REJECT_NEXT_PREVIEW.set(true);
+    assert!(model.picture(id, 0, false).is_none());
+    assert_eq!(model.picture_failed(id, 0, false), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while model.picture(id, 0, false).is_none() {
+        model.collect();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
 fn sent_picture_opens_and_closes_the_shared_viewer() {
     let port = FakePort::new();
     port.push_status(ready_status());
@@ -2647,6 +2666,43 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
 }
 
 #[test]
+fn handover_requires_send_after_an_attachment_or_paste_mark_changes() {
+    use crate::opencode_chat::types::PromptText;
+    use crate::opencode_chat_tab::ChatPane;
+    let now = Instant::now();
+    for picture in [true, false] {
+        let port = FakePort::new();
+        let approved = "continue".repeat(120);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), approved.clone());
+        pane.arm_handover();
+        let mut status = ready_status();
+        status.session = None;
+        status.session_sync_pending = true;
+        port.push_status(status.clone());
+        pane.drain();
+        assert!(!pane.stage_handover(now));
+        if picture {
+            pane.composer.put_back(&PromptText { pictures: vec![sample_picture()].into(), ..Default::default() });
+        } else {
+            pane.composer.clear_draft();
+            pane.composer.paste_text(approved.clone(), None, false);
+            assert_eq!(pane.composer.prompt().pastes.len(), 1);
+        }
+        assert_eq!(pane.draft(), approved);
+        let edited = pane.composer.prompt();
+        status.session_sync_pending = false;
+        port.push_status(status);
+        pane.drain();
+        assert!(!pane.stage_handover(now));
+        assert!(pane.attach().unsent.is_empty());
+        assert!(port.take_commands().is_empty());
+        assert_eq!(pane.composer.prompt(), edited);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert_eq!(pane.attach().unsent[0].text, edited);
+    }
+}
+
+#[test]
 fn handover_checkpoints_once_and_recovers_refusal() {
     use crate::opencode_chat_tab::ChatPane;
     for reject in [false, true] {
@@ -3181,6 +3237,38 @@ fn find_returns_to_the_root_draft_when_opened_from_the_composer() {
     pane.text("!", now);
     assert_eq!(pane.draft(), "abc\ndef\n!ghi");
     assert_eq!(pane.ui.offset(), bottom);
+}
+
+#[test]
+fn an_evicted_agent_card_cannot_open_its_replacement() {
+    use crate::opencode_chat::panels::Child;
+    let now = Instant::now();
+    for repaint in [false, true] {
+        let port = FakePort::new();
+        let mut pane = navigation_pane(&port, now);
+        let mut status = ready_status();
+        Arc::make_mut(&mut status.panels.children).push(Child { id: "ses_old".into(), ..Default::default() });
+        port.push_status(status.clone());
+        pane.drain();
+        let draw = |pane: &mut OpenCodePane| draw_frame(pane, &dark_pal(), 1100., 700., 1., now);
+        draw(&mut pane);
+        let agents = pane.panel.tab_rect(crate::view::chat::Side::Agents).unwrap();
+        click(&mut pane, agents, now);
+        draw(&mut pane);
+        let r = pane.panel.child_rect().unwrap();
+        pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), now);
+        Arc::make_mut(&mut status.panels.children)[0].id = "ses_new".into();
+        port.push_status(status);
+        pane.drain();
+        if repaint {
+            draw(&mut pane);
+        }
+        pane.pointer_release(r.cx(), r.cy(), Button::Left, Mods::default(), now);
+        assert!(port.take_commands().is_empty());
+        draw(&mut pane);
+        click(&mut pane, r, now);
+        assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_new".into()))]);
+    }
 }
 
 #[test]

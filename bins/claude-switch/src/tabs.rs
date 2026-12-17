@@ -142,6 +142,7 @@ pub struct Tab {
 pub(crate) struct OpenCodeWork {
     pub unsent: usize,
     pub drafts: usize,
+    pub unsaved_drafts: usize,
     pub answers: bool,
     pub parked: bool,
 }
@@ -156,6 +157,7 @@ impl OpenCodeWork {
             let work = tab.opencode_work();
             total.unsent += work.unsent;
             total.drafts += work.drafts;
+            total.unsaved_drafts += work.unsaved_drafts;
             total.answers |= work.answers;
             total.parked |= work.parked;
             total
@@ -219,11 +221,15 @@ impl Tab {
         let live = self.opencode_chat.as_ref();
         let parked = self.parked_chat.as_ref();
         let parked_unsent = parked.map_or(0, |(a, _)| a.unsent.len());
-        let parked_draft = parked.is_some_and(|(_, d)| d.is_some());
+        let parked_draft = parked.and_then(|(_, d)| d.as_ref()).is_some_and(|d| d.has_content());
+        let unsaved = live.is_some_and(|p| p.unsaved_pictures());
         let parked_answers = self.parked_answers.as_ref().is_some_and(|a| a.has_drafts());
         OpenCodeWork {
             unsent: live.map_or(0, |p| p.unsent_count()) + parked_unsent,
-            drafts: usize::from(parked_draft || live.and_then(|p| p.draft()).is_some_and(|d| !d.trim().is_empty())),
+            drafts: usize::from(
+                unsaved || parked_draft || live.and_then(|p| p.draft()).is_some_and(|d| d.has_content()),
+            ),
+            unsaved_drafts: usize::from(unsaved),
             answers: parked_answers || live.and_then(|p| p.answers()).is_some_and(|a| a.has_drafts()),
             parked: parked_unsent > 0 || parked_draft || parked_answers,
         }

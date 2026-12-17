@@ -12,7 +12,13 @@ use crate::view::Wake;
 static PREVIEWS: Queue = Queue::new("chat-picture-preview");
 static HANDOFFS: Queue = Queue::new("chat-picture-handoff");
 const OFFLINE: &str = "Chat couldn’t start its picture worker.";
-const FULL: &str = "Chat is preparing too many pictures. Try again in a moment.";
+pub(in crate::view) const FULL: &str = "Chat is preparing too many pictures. Try again in a moment.";
+
+// Simulate contention on the calling UI thread without blocking parallel tests.
+#[cfg(test)]
+thread_local! {
+    pub(in crate::view) static REJECT_NEXT_PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 struct Work {
     // Drop the closure (and its result sender) before notifying the UI, including when the
@@ -123,6 +129,10 @@ impl<T: Send + 'static> Task<T> {
         wake: Option<Wake>,
         work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
     ) -> Result<Self, &'static str> {
+        #[cfg(test)]
+        if matches!(lane, Lane::Preview) && REJECT_NEXT_PREVIEW.replace(false) {
+            return Err(FULL);
+        }
         Self::enqueue(lane.queue(), wake, work)
     }
 

@@ -124,6 +124,7 @@ impl Chat {
             for id in self.children.trim(&self.asks, busy) {
                 self.asks.forget_child(&id);
                 self.panels.forget_child(&id);
+                self.child_reads.ancestry.forget_child(&id);
                 self.child_reads.last_served.remove(&id);
             }
             while let Some(id) = self.children.expire_oldest() {

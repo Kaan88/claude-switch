@@ -970,7 +970,7 @@ impl Model {
         {
             let pic = self.reference(id, index)?.clone();
             if pic.digest().is_some() {
-                use super::chat::clipboard::worker::{Lane, Task};
+                use super::chat::clipboard::worker::{FULL, Lane, Task};
                 match Task::start(Lane::Preview, self.picture_wake.clone(), move || {
                     pic.resident()
                         .and_then(|pic| {
@@ -982,6 +982,8 @@ impl Model {
                     Ok(task) => {
                         self.inline_previews.insert(key, task);
                     }
+                    // The next visible paint can try again as queued jobs finish.
+                    Err(FULL) => {}
                     Err(err) => {
                         self.failed.insert(key, err);
                     }
