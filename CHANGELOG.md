@@ -2,13 +2,18 @@
 
 ## Unreleased
 
-- Tabs show when Claude or OpenCode chat is working. Claude’s star keeps the account colour, and Reduce motion keeps the marks still. Sessions, Workers and Codex keep their icons even on narrow tabs.
-- OpenCode keeps Context, Magic Context and MCP above the side panel tabs while you scroll through cards.
+## 0.1.27 (2026-12-17)
+
+- **Tabs show when they are working.** A Claude tab's star, in the account's colour, turns while Claude works and rests when it is done; an OpenCode chat tab shows a moving dot sphere while it works and OpenCode's logo when idle. Reduce motion keeps the marks still, with a fuller mark for working. Sessions, Workers and Codex keep their own icons, also on narrow tabs.
+- **Pictures in the OpenCode chat.** Paste, drop or attach pictures as in Claude tabs; sent messages show them, also after a reload, and drafts keep them across Chat ⇄ Terminal and restarts.
+- **Long pastes as cards in the OpenCode chat.** A long paste shows as one "Pasted text" card in the message box and in the conversation, deleted and undone as one piece; the model still gets the full text.
+- **Open as… another account works again.** Claude Code no longer resumes a session under another account, so Switch now asks, makes a copy under the chosen account without sending anything to the model, gives it the original's name and pin, and moves the original to the Recycle Bin only after checking the copy has everything; if in doubt, the original stays.
+- **Claude's question card stays still** when you tick a box, and Submit and Next are buttons. Fast clicks are kept in order, and Esc cancels what is still on its way.
 - OpenCode subagents keep their names and status in the timeline and Agents panel in long sessions and when you open a chat mid-run.
-- Paste, drop or attach pictures in OpenCode chat.
-- Long pastes in OpenCode chat appear as cards in the message box and in the conversation.
-- Claude’s question card stays put when you tick a box, and Submit and Next appear as buttons.
-- Open as… now offers to continue a copy under the chosen account without sending a message.
+- The OpenCode side panel keeps Context, Magic Context and MCP above its tabs while you scroll through cards.
+- Chat reads Claude Code 2.1.351's Recently blocked list again, where a long reason now wraps over several lines; the card shows up to four lines of it.
+- An OpenCode draft with only pictures counts as unfinished work when you close a tab or quit, and Copy to new chat keeps its pictures and paste cards.
+- A handover into OpenCode sends on its own only the exact text you approved.
 
 ## 0.1.26 (2026-12-17)
 
