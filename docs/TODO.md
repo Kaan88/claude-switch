@@ -88,6 +88,13 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+### v0.1.27 release review, 2026-12-17
+
+- `account_copy.rs:306,378–390,463–493`, `delete.rs:515–522` — A write to the running copy during adoption can fail the final stamp check. Switch warns and keeps the original as a duplicate without retrying deletion.
+- `actions.rs:1109–1139`, `delete.rs:886–897,932–945` — The pre-existing “Open a copy, then delete the original…” flow can delete the original without checking that the copy contains the full conversation.
+- `view/chat/clipboard.rs:186–188`, `opencode_chat/types.rs:135–153`, `opencode_chat/link/sse.rs:19–20,106–107`, `opencode_chat/hub.rs:1564–1569` — Six pictures of about 17 MiB each pass both size checks, but their base64 echo exceeds the 128 MiB SSE frame limit and disconnects the shared OpenCode connection.
+- `opencode_chat/session/reducer.rs:255–264,1367–1397`, `crates/core/src/transcript.rs:121–159` — Loading many pictures can accumulate spill files without a combined limit on disk space or open handles.
+
 OpenCode panel review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
 
 - **Unlikely (low)** — `view/opencode/panel.rs:647–662`. In a window short enough for the whole panel to scroll,
