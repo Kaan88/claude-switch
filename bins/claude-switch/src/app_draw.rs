@@ -36,6 +36,7 @@ impl AnimationDamage {
 pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     st.sync_usage_setting();
     st.mask_covered_hover(cx.now());
+    st.note_shown_tab();
     let pal = *st.pal();
     let (w, h) = cx.size();
     let window = Rect::new(0.0, 0.0, w, h);

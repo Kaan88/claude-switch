@@ -143,6 +143,10 @@ pub trait ChatPane {
         self.press_lost();
     }
 
+    /// The tab stops showing (`false`, at `now` in Unix seconds) or shows again (`true`), for
+    /// the "Unread since" line (`view::ui::unread`).
+    fn shown_changed(&mut self, _shown: bool, _now: i64) {}
+
     fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome;
     fn text(&mut self, _now: Instant, _text: &str) -> InputOutcome {
         InputOutcome::ignored()

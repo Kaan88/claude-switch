@@ -342,6 +342,8 @@ impl OpenCodePane {
                     self.message_ids = message_ids;
                     if reset {
                         self.ui.motion = Default::default();
+                        // The entries may be numbered afresh: what was seen cannot be told apart.
+                        self.ui.forget_unread();
                         self.model.set_items(upsert);
                         self.earlier_pending = false;
                     } else {
@@ -3174,6 +3176,22 @@ impl ChatPane for OpenCodePane {
         self.composer.leave_tab(self.terminal_picker);
         if !self.terminal_picker {
             self.browse_on_ready = false;
+        }
+    }
+
+    fn shown_changed(&mut self, shown: bool, now: i64) {
+        if shown {
+            // A hidden chat drains its updates as they come: what it holds now arrived while away,
+            // up to its newest entry.
+            let end = self
+                .model
+                .items
+                .keys()
+                .next_back()
+                .map(|id| claude_switch_core::transcript::ItemId { offset: id.offset, block: id.block + 1 });
+            self.ui.tab_shown(&self.model, end);
+        } else {
+            self.ui.tab_left(&self.model, now);
         }
     }
 

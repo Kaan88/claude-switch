@@ -6,7 +6,7 @@ use super::rows::{CHIP_H, Thumb, chip_rect, chips_height, thumb_rect, thumbs_hei
 use super::*;
 use crate::view::preview::code_ground;
 
-fn message_time(at: Civil, today: Civil) -> String {
+pub(super) fn message_time(at: Civil, today: Civil) -> String {
     let Civil { year, month, day, hour, minute, .. } = at;
     if (year, month, day) == (today.year, today.month, today.day) {
         format!("{hour:02}:{minute:02}")

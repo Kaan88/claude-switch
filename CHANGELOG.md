@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Quote reply.** Select text in a chat message, right-click and choose Quote reply: the text goes into the message box as a quote (each line starting with `>`), with the cursor ready below it. A draft you already started is kept, and Ctrl+Z takes the quote back. Works in Claude tabs' Chat and the OpenCode chat.
+- **Unread since.** Coming back to a chat tab, a Claude tab's Chat or an OpenCode chat, that got new messages while you were in another tab, a line such as "Unread since 20:41" marks where the new ones start, and the tab opens at it if you had been at the end. If you had scrolled up to read, you keep your place. The line goes when you leave the tab.
 
 ## 0.1.27 (2026-12-17)
 

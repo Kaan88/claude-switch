@@ -62,6 +62,15 @@ impl Cut {
     }
 }
 
+/// A divider's hairlines across `body` at `cy`, left and right of the words at `x`, `w` wide.
+pub(super) fn rule(p: &mut Painter, pal: &Palette, body: Rect, cy: f32, x: f32, w: f32) {
+    for (left, right) in [(body.x, x - 8.0), (x + w + 8.0, body.right())] {
+        if right > left {
+            p.fill(Rect::new(left, cy, right - left, p.px()), pal.line);
+        }
+    }
+}
+
 impl Ui {
     pub(in crate::view) fn set_cut(&mut self, cut: Cut) {
         if self.cut.hidden != cut.hidden {
@@ -108,11 +117,7 @@ impl Ui {
             let text = (p.measure(Face::Ui, 12.0, &label) + 2.0).min(room);
             let x = body.cx() - (text + w) / 2.0;
             let cy = y + DIVIDER / 2.0;
-            for (left, right) in [(body.x, x - 8.0), (x + text + w + 8.0, body.right())] {
-                if right > left {
-                    p.fill(Rect::new(left, cy, right - left, p.px()), pal.line);
-                }
-            }
+            rule(p, pal, body, cy, x, text + w);
             p.text(Face::Ui, 12.0, x, cy, &label, pal.muted, text);
             if let Some(index) = divider.open {
                 let r = Rect::new(x + text, cy - 13.0, w, 26.0);

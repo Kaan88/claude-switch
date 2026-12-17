@@ -338,6 +338,8 @@ pub struct AppState {
     sent_pastes_writer: Option<std::sync::mpsc::SyncSender<()>>,
     /// When the shown details conversation and the Workers tab are read again.
     pub feed_poll: Option<Instant>,
+    /// The tab the last frame showed, for the chats' "Unread since" line (`note_shown_tab`).
+    pub(crate) unread_tab: Option<u64>,
     /// The workers bridge's jobs (the Workers tab).
     pub workers: crate::workers_tab::WorkersTab,
     /// A test call to OpenCode or claude-workers before Switch relies on it (`helpers_offer`).
@@ -559,6 +561,7 @@ impl AppState {
             sent_pastes,
             sent_pastes_writer,
             feed_poll: None,
+            unread_tab: None,
             workers: Default::default(),
             helper_probes: Vec::new(),
             worker_tests: Default::default(),

@@ -10,6 +10,7 @@ pub(super) mod motion;
 mod paint;
 mod rows;
 mod select;
+mod unread;
 mod viewer;
 
 use std::collections::BTreeSet;
@@ -233,6 +234,8 @@ pub struct Ui {
     pub(super) pending_cancel: Vec<(u64, Rect)>,
     /// The marks at Chat's right edge for the user's messages (`jump_lines`).
     jump: jump_lines::JumpLines,
+    /// The "Unread since" line of a tab shown again (`unread`).
+    unread: unread::Unread,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -834,6 +837,7 @@ impl Ui {
                 p.text(Face::Ui, 13.0, self.body.x, self.body.y + 14.0, line, pal.muted, self.body.w);
             }
             self.paint_rows(p, pal, m);
+            self.paint_unread(p, pal);
             self.paint_cut(p, pal, now, motion);
             self.paint_queued(p, pal, m);
             self.paint_working(p, pal, m);
@@ -956,6 +960,8 @@ impl Ui {
                 chat: self.chat,
                 offer: self.offer.map(|(id, _)| id),
                 awaiting: self.awaiting,
+                unread: self.unread.place(m, self.chat && self.page == Page::Conversation),
+                unread_at: None,
                 actions: rows::MessageActions::of(m, self.chat)
                     .with_memory_rewind(m, self.memory_rewind)
                     // A subagent's transcript holds another file's offsets.
@@ -980,6 +986,8 @@ impl Ui {
                 Page::Tasks => r.tasks(m),
                 Page::Details(_) => unreachable!("shared Details draws outside transcript rows"),
             }
+            self.unread
+                .placed(r.unread, r.unread_at, m, || crate::local_clock::at((crate::list::now_ms() / 1000) as i64));
             self.rows = r.list;
             if self.chat {
                 self.motion.layout(m, &self.rows);
@@ -1002,6 +1010,16 @@ impl Ui {
         {
             self.offset = (row.top - 12.0).max(0.0);
             *pending = false;
+        }
+        // A tab that followed the end opens at its "Unread since" line, unless the end shows it
+        // or the owner scrolled meanwhile.
+        if self.body.h > 0.0
+            && let Some(target) = self.unread.take_scroll(self.max)
+            && self.follow.active()
+        {
+            self.motion.cancel_follow();
+            self.follow.pause();
+            self.offset = target;
         }
         if let Some((id, delta)) = self.restore_row.take() {
             if let Some(row) = self.rows.iter().find(|r| r.id == id) {

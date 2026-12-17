@@ -54,10 +54,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **"Unread since" line when switching to a tab** (owner, 2026-12-17, later). When the owner switches to a chat tab
-  (Claude Chat or the OpenCode chat) that got new messages while it was not shown, draw a divider such as "Unread
-  since 20:41" above the first message that arrived while away, and open the tab scrolled so that line is in view.
-  The line stays until the owner leaves the tab again; nothing when nothing new arrived.
 - **OpenCode chat: working, but not what it's doing** (owner, 2026-12-17, later; screenshot of a long Astra turn).
   The row said "Working… 8m 59s" under a group "Edited 15 files · Ran 13 commands · Used tool · Read 1 file ·
   Thinking", with nothing naming the current step (the running command, script or tool). The side panel's Shells
@@ -480,6 +476,13 @@ Memory, CPU, sessions, first checks:
 
 - **Quote reply from selected text** (owner, 2026-12-17). The conversation menu's "Quote reply" adds the selection,
   as Copy gives it, to the end of the message box as a `> ` quote, in Claude tabs' Chat and the OpenCode chat.
+- **"Unread since" line when switching to a tab** (owner, 2026-12-17; `view/ui/unread.rs`, DESIGN.md "Unread
+  since"). A Claude tab's Chat and the OpenCode chat draw "Unread since 20:41" above the first entry that arrived
+  while another tab showed, open at it if the tab followed the end, keep the owner's place if not, and drop it on
+  leaving. No line for the user's own messages, a tab never left since it opened, or a conversation read afresh;
+  a line whose row is gone goes. Checked by unit tests per chat (in-memory and a real transcript file), the
+  switch routing and an offscreen frame of the line; not yet seen in the running app.
+
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.
