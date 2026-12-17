@@ -1680,6 +1680,6 @@ fn live_25_paste_card() {
 
 #[test]
 #[ignore = "run through tools/opencode-record/live.py"]
-fn live_25_pictures() {
+fn live_26_pictures() {
     ui::pictures();
 }
