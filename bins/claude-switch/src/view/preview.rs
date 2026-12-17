@@ -1800,7 +1800,7 @@ mod tests {
     /// The rows the list numbers of `raw` are inked on when it is drawn as an answer, in the marker
     /// column (left of where an item's text starts).
     fn answer_marker_rows(raw: &str) -> Vec<u32> {
-        let preview = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let preview = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None, None);
         let (w, h) = (400u32, preview.height().ceil() as u32 + 40);
         let mut bmp = mdshared_text::Bitmap::new(w, h);
         bmp.clear([255, 255, 255]);
