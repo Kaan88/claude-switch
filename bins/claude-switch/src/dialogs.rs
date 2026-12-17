@@ -627,15 +627,6 @@ pub fn draw_with(
             let card = dialog_card(ABOUT_W, 228.0, w, h);
             let footer = d.card(p, card);
             d.title(p, card, "Claude Switch");
-            p.text(
-                Face::Ui,
-                12.0,
-                card.x + DIALOG_PAD,
-                footer.y - 16.,
-                "OpenCode logo © 2025 opencode · MIT · THIRD-PARTY-NOTICES",
-                pal.muted,
-                card.w - 2. * DIALOG_PAD,
-            );
             let x = card.x + DIALOG_PAD;
             let tw = card.w - 2.0 * DIALOG_PAD;
             p.text(Face::Ui, 13.0, x, card.y + 62.0, concat!("Version ", env!("CARGO_PKG_VERSION")), pal.muted, tw);

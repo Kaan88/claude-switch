@@ -100,6 +100,55 @@ fn tab_activity_goal_clears_waiting_badge_at_every_width() {
     }
 }
 
+// Every frame of the star keeps its ink centred on the mark, and the idle
+// OpenCode ball covers exactly the working ball's pixels, at any scale and position.
+#[test]
+fn tab_activity_star_stays_centred_and_idle_ball_matches() {
+    use activity::{Mark, ink_centroid};
+    let mut gfx = Gfx::new();
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        for x in [20., 20.25, 20.5, 20.75] {
+            for pal in [&DARK, &LIGHT] {
+                let under = pal.title;
+                let mut draw = |icon, phase: Option<f32>| {
+                    let side = (40. * scale) as u32;
+                    let mut bmp = Bitmap::new(side, side);
+                    let mark =
+                        Mark { icon, x, y: 20., under, ink: pal.muted, working: phase.is_some(), waiting: false };
+                    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                    p.fill(Rect::new(0., 0., 40., 40.), under);
+                    mark.paint(&mut p, pal, phase.unwrap_or(0.));
+                    let area = p.dev_rect(mark.area());
+                    (bmp, area)
+                };
+                let diff = |px: &[u8]| (0..3).map(|i| px[2 - i].abs_diff(under[i])).max().unwrap();
+                // A grey star: ClearType fringes of a coloured one weigh one side more.
+                for phase in (0..30).map(|k| Some(k as f32 / 30.)).chain([None]) {
+                    let (bmp, _) = draw(Icon::Claude([128; 3]), phase);
+                    let (cx, cy) = ink_centroid(&bmp, diff);
+                    let at = format!("{phase:?} {scale} {x} {cx} {cy}");
+                    // Whole-pixel snapping leaves at most half a pixel; the float sums a little more.
+                    assert!((cx - x * scale).abs() <= 0.501 && (cy - 20. * scale).abs() <= 0.501, "{at}");
+                }
+                let footprint = |bmp: &Bitmap| {
+                    let w = bmp.width as usize;
+                    let lit = bmp.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, px)| diff(&px[..]) > 0);
+                    let mut b = (usize::MAX, usize::MAX, 0, 0);
+                    for (i, _) in lit {
+                        b = (b.0.min(i % w), b.1.min(i / w), b.2.max(i % w + 1), b.3.max(i / w + 1));
+                    }
+                    (b.0 as i32, b.1 as i32, b.2 as i32, b.3 as i32)
+                };
+                let (idle, area) = draw(Icon::OpenCode, None);
+                let (working, _) = draw(Icon::OpenCode, Some(0.));
+                let idle = footprint(&idle);
+                assert_eq!(idle, footprint(&working), "{scale} {x}");
+                assert!(idle.0 >= area.0 && idle.1 >= area.1 && idle.2 <= area.2 && idle.3 <= area.3, "{scale} {x}");
+            }
+        }
+    }
+}
+
 #[test]
 fn tab_activity_mapping() {
     let mut tabs = samples();

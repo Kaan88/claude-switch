@@ -2,8 +2,11 @@
 //! caps motion when an unrelated widget draws the window more frequently.
 use super::*;
 use crate::state::Msg;
+use mdshared_text::Bitmap;
 use mdshared_ui::anim::Periodic;
 use mdshared_ui::host::Cx;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
@@ -102,7 +105,7 @@ impl Tabs {
                 .marks
                 .iter()
                 .all(|(id, _)| self.get(*id).is_some_and(|t| t.working(self.active == Some(*id))));
-            // The idle logo can be taller than the animation clip.
+            // A mark that stopped working is drawn by the full strip, not the animation.
             cx.request_redraw(if current { bounds } else { strip_rect(TITLE_H, cx.size().0) });
         }
     }
@@ -158,8 +161,7 @@ impl Mark {
             Icon::Sessions => p.icon(glyph::OUTLINE, 13., self.x, self.y, self.ink),
             Icon::Terminal => p.icon(crate::opencode_tab::GLYPH, 13., self.x, self.y, self.ink),
             Icon::Dot(c) => p.rbox(Rect::new(self.x - 4.5, self.y - 4.5, 9., 9.), 4.5, c),
-            Icon::OpenCode if self.working => sphere(p, r, phase),
-            Icon::OpenCode => logo(p, r, self.under, pal.dark),
+            Icon::OpenCode => sphere(p, r, self.working.then_some(phase)),
             Icon::Claude(c) => star(p, r, c, self.under, self.working.then_some(phase)),
         }
         if self.waiting {
@@ -169,28 +171,18 @@ impl Mark {
     }
 }
 
-// Official transparent SVGs, expressed in stroke units (60 SVG units).
-// https://github.com/anomalyco/opencode/tree/81e01628186bc405b5731597468f80cabd662ade/services/site/public/brand/files
-// opencode-logo-transparent-{light,dark}.svg. See OpenCode-LICENSE.txt.
-fn logo(p: &mut Painter, r: Rect, under: Rgb, dark: bool) {
-    let (ink, alpha) = if dark { ([238; 3], 0.28) } else { ([31; 3], 0.20) };
-    let s = (3.0 * p.scale).round().max(4.) as i32;
-    let (x, y, _, _) = p.dev_rect(Rect::new(r.cx(), r.cy(), 0., 0.));
-    let (l, t) = (x - 2 * s, y - 5 * s / 2);
-    p.fill_dev(l, t, l + 4 * s, t + 5 * s, ink, 1.);
-    p.fill_dev(l + s, t + s, l + 3 * s, t + 4 * s, under, 1.);
-    p.fill_dev(l + s, t + 2 * s, l + 3 * s, t + 4 * s, ink, alpha);
-}
-
 // A fixed grid projected onto a hemisphere. Two broad moving lights change the
 // intensities, never the positions. Keep the pitch around three device pixels.
-fn sphere(p: &mut Painter, r: Rect, phase: f32) {
+// Without a phase the ball is unlit: the same tiles and rim under a faint even
+// light, so an idle OpenCode tab keeps the working ball's size and place.
+fn sphere(p: &mut Painter, r: Rect, phase: Option<f32>) {
     let (l, t, right, bottom) = p.dev_rect(r);
     let radius = (right - l) as f32 / 2.;
     let half_grid = (radius / 3.3).floor();
-    let angle = TAU * phase;
-    let (sy, sx) = (angle - 2.4).sin_cos();
-    let (hy, hx) = (2. * angle + 0.7).sin_cos();
+    let lights = phase.map(|phase| {
+        let angle = TAU * phase;
+        ((angle - 2.4).sin_cos(), (2. * angle + 0.7).sin_cos())
+    });
     for j in t..bottom {
         for i in l..right {
             let x = ((i - l) as f32 + 0.5) / radius - 1.;
@@ -209,7 +201,10 @@ fn sphere(p: &mut Painter, r: Rect, phase: f32) {
             };
             let dot = (0.53 + 0.49 * z + 0.5 - gap(x).hypot(gap(y))).clamp(0., 1.);
             let spot = |a: f32, b: f32, k: f32| (-k * ((x - a).powi(2) + (y - b).powi(2))).exp();
-            let light = spot(0.52 * sx, 0.46 * sy, 3.8) + 0.62 * spot(-0.62 * hx, 0.56 * hy, 6.);
+            let light = match lights {
+                Some(((sy, sx), (hy, hx))) => spot(0.52 * sx, 0.46 * sy, 3.8) + 0.62 * spot(-0.62 * hx, 0.56 * hy, 6.),
+                None => UNLIT,
+            };
             let rim = (1. - z).powi(2) * (110. - 55. * (x + y));
             let base = 5. + 7. * z + rim + 32. * light;
             let value = base + dot * (55. + 285. * light) * (0.35 + 0.65 * z);
@@ -217,6 +212,9 @@ fn sphere(p: &mut Painter, r: Rect, phase: f32) {
         }
     }
 }
+
+/// The even light on the idle ball.
+const UNLIT: f32 = 0.15;
 
 fn star(p: &mut Painter, r: Rect, c: Rgb, under: Rgb, phase: Option<f32>) {
     let (glyph, pulse) = match phase {
@@ -226,17 +224,61 @@ fn star(p: &mut Painter, r: Rect, c: Rgb, under: Rgb, phase: Option<f32>) {
         }
         None => ("✳", 0.55),
     };
+    let size = 15. + 3. * pulse;
+    // A glyph's line box is not its ink: centre the ink itself, on whole device
+    // pixels, so the star stays put while the glyph and its size change.
+    let (ox, oy) = ink_centre(p, glyph, size);
+    let x = (r.cx() * p.scale - ox).round();
+    let y = (r.cy() * p.scale - oy).round();
     let clip = p.clip(r);
+    let origin = p.offset(x / p.scale, y / p.scale);
     let ink = mdshared_ui::tokens::legible(c, under, 4.0);
+    stamp(p, glyph, size, mix(under, ink, 0.88 + 0.12 * pulse));
+    p.restore_offset(origin);
+    p.restore(clip);
+}
+
+/// Draws the glyph from the device-pixel origin. The text call rounds only
+/// there, so the ink lands at the same place relative to any whole offset.
+fn stamp(p: &mut Painter, glyph: &str, size: f32, c: Rgb) {
     // A second pass gives the hairlines of ✳ and ✢ more coverage on the pixel grid.
     for _ in 0..if matches!(glyph, "✳" | "✢") { 2 } else { 1 } {
-        p.text_center(
-            Face::Ui,
-            15. + 3. * pulse,
-            Rect::new(r.cx() - 12., r.y, 24., 16.),
-            glyph,
-            mix(under, ink, 0.88 + 0.12 * pulse),
-        );
+        p.text(Face::Ui, size, 0., 0., glyph, c, f32::INFINITY);
     }
-    p.restore(clip);
+}
+
+/// The centre of the glyph's ink from where [`stamp`] starts, in device
+/// pixels. Measured once per glyph, size, scale and rasterizer.
+fn ink_centre(p: &mut Painter, glyph: &'static str, size: f32) -> (f32, f32) {
+    type Key = (&'static str, u32, u32, bool);
+    thread_local! {
+        static CACHE: RefCell<HashMap<Key, (f32, f32)>> = RefCell::default();
+    }
+    let key = (glyph, size.to_bits(), p.scale.to_bits(), p.gfx.directwrite());
+    if let Some(centre) = CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return centre;
+    }
+    let side = (size * p.scale * 3.).ceil() as u32;
+    let (x0, y0) = (side / 3, side / 2);
+    let mut bmp = Bitmap::new(side, side);
+    let mut q = Painter::new(&mut bmp, &mut *p.gfx, p.scale);
+    q.fill_dev(0, 0, side as i32, side as i32, [0; 3], 1.);
+    q.offset(x0 as f32 / q.scale, y0 as f32 / q.scale);
+    stamp(&mut q, glyph, size, [255; 3]);
+    let (cx, cy) = ink_centroid(&bmp, |px| px[..3].iter().copied().max().unwrap_or(0));
+    let centre = (cx - x0 as f32, cy - y0 as f32);
+    CACHE.with(|c| c.borrow_mut().insert(key, centre));
+    centre
+}
+
+/// The ink's centre of mass in device pixels, weighting each pixel by `ink`.
+pub(super) fn ink_centroid(bmp: &Bitmap, ink: impl Fn(&[u8]) -> u8) -> (f32, f32) {
+    let (mut sum, mut sx, mut sy) = (0., 0., 0.);
+    for (i, px) in bmp.pixels.as_chunks::<4>().0.iter().enumerate() {
+        let w = f32::from(ink(px));
+        sum += w;
+        sx += w * ((i as u32 % bmp.width) as f32 + 0.5);
+        sy += w * ((i as u32 / bmp.width) as f32 + 0.5);
+    }
+    if sum == 0. { (0., 0.) } else { (sx / sum, sy / sum) }
 }
