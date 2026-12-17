@@ -54,6 +54,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **"Unread since" line when switching to a tab** (owner, 2026-12-17, later). When the owner switches to a chat tab
+  (Claude Chat or the OpenCode chat) that got new messages while it was not shown, draw a divider such as "Unread
+  since 20:41" above the first message that arrived while away, and open the tab scrolled so that line is in view.
+  The line stays until the owner leaves the tab again; nothing when nothing new arrived.
 - **OpenCode chat: working, but not what it's doing** (owner, 2026-12-17, later; screenshot of a long Astra turn).
   The row said "Working… 8m 59s" under a group "Edited 15 files · Ran 13 commands · Used tool · Read 1 file ·
   Thinking", with nothing naming the current step (the running command, script or tool). The side panel's Shells
