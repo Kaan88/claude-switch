@@ -442,6 +442,11 @@ impl Ui {
         self.hits.iter().find_map(|(r, a)| matches!(a, Action::Group(_)).then_some(*r))
     }
     #[cfg(test)]
+    pub(super) fn test_picture_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, a)| matches!(a, Action::Picture(..)).then_some(*r))
+    }
+
+    #[cfg(test)]
     pub(super) fn test_edit_card_rect(&self) -> Option<Rect> {
         self.hits.iter().rev().find_map(|(r, a)| matches!(a, Action::Tool(_)).then_some(*r))
     }

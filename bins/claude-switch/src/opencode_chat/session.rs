@@ -2334,7 +2334,7 @@ impl Chat {
             Command::ListSessions { request } => self.list_sessions(request, effects),
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.acknowledged_operation = operation;
-                if id.is_empty() || text.trim().is_empty() {
+                if id.is_empty() || (text.trim().is_empty() && text.pictures.is_empty()) {
                     return;
                 }
                 // A Send with an ID already known in the outbox or conversation does nothing.
@@ -2364,7 +2364,7 @@ impl Chat {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.acknowledged_operation = operation;
-                if id.is_empty() || text.trim().is_empty() {
+                if id.is_empty() || (text.trim().is_empty() && text.pictures.is_empty()) {
                     return;
                 }
                 if self.outbox.has_id(&id) || self.conversation.has_message(&id) {
@@ -2386,6 +2386,11 @@ impl Chat {
                 });
                 if let Some(reason) = reason {
                     self.notice = Some(reason);
+                    self.return_prompt(id, text, effects);
+                    return;
+                }
+                if let Some(reason) = self.picture_error(&text) {
+                    self.notice = Some(reason.into());
                     self.return_prompt(id, text, effects);
                     return;
                 }
@@ -2700,7 +2705,13 @@ impl Chat {
                     self.notice = Some("No active session to undo.".to_owned());
                     return;
                 };
-                let restore_text = self.conversation.user_message_text(&message_id).cloned();
+                let Ok(restore_text) =
+                    self.conversation.user_message_text(&message_id).map(PromptText::recover).transpose()
+                else {
+                    self.notice =
+                        Some("Could not recover the pictures. Reopen the chat before undoing this message.".into());
+                    return;
+                };
                 if matches!(self.run, RunState::Running | RunState::Stopping) || self.actions.compaction.is_active() {
                     self.actions.revert_busy = Some(RevertBusy::Interrupting { message_id: message_id.clone() });
                     self.actions.pending_revert_stage = Some(PendingRevertStage {
@@ -2925,12 +2936,27 @@ impl Chat {
             Some(CreatingSession { id: ses_id, ticket: Some(ticket), retry_at: None, retries });
     }
 
+    fn picture_error(&self, text: &PromptText) -> Option<&'static str> {
+        if !text.pictures.is_empty() && (self.in_flight_model.is_some() || self.queued_model.is_some()) {
+            return Some("Wait for the model change to finish before sending pictures.");
+        }
+        text.picture_error(self.model.as_ref(), &self.models)
+    }
+
     fn dispatch_pending_sends(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         let Some(session) = self.session.clone() else { return };
         if !self.connected || self.sending_blocked_reason().is_some() {
             return;
         }
-        if let Some((id, text)) = self.outbox.next_to_send(now) {
+        while let Some((id, text)) = self.outbox.next_to_send(now) {
+            // A retry, or a send waiting for session creation, can now be
+            // targeting a different model than the one in the composer.
+            if let Some(reason) = self.picture_error(&text) {
+                let actions = self.outbox.take_back(&id, true, true, true);
+                self.apply_outbox_actions(actions, effects);
+                self.notice = Some(reason.into());
+                continue;
+            }
             let generation = self.generation;
             let ticket = self.call(
                 effects,
@@ -2938,6 +2964,7 @@ impl Chat {
                 PendingCall::Prompt { id: id.clone() },
             );
             self.outbox.mark_in_flight(&id, ticket, generation);
+            break;
         }
     }
 

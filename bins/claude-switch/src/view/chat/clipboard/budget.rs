@@ -3,13 +3,13 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-pub(super) const APP_SIZE: &str =
+pub(in crate::view) const APP_SIZE: &str =
     "Chat can hold at most 512 MiB of pasted pictures across all tabs. Remove a picture and try again.";
 
-pub(super) static DRAFT_PICTURES: Budget = Budget::new(512 * 1024 * 1024);
+pub(in crate::view) static DRAFT_PICTURES: Budget = Budget::new(512 * 1024 * 1024);
 
 #[derive(Debug)]
-pub(super) struct Budget {
+pub(in crate::view) struct Budget {
     used: AtomicUsize,
     limit: usize,
 }
@@ -32,7 +32,7 @@ impl Budget {
 }
 
 #[derive(Debug)]
-pub(super) struct Charge<'a> {
+pub(in crate::view) struct Charge<'a> {
     budget: &'a Budget,
     bytes: usize,
 }

@@ -6,6 +6,7 @@ pub mod attach;
 pub mod chat;
 mod discovery;
 mod documents;
+mod draft_pictures;
 mod links;
 pub(crate) mod look;
 pub(crate) mod model;

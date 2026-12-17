@@ -1406,6 +1406,10 @@ impl AppState {
     }
 
     pub fn chat_attach(&mut self, id: u64, files: &[PathBuf]) {
+        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+            pane.attach_pictures(files);
+            return;
+        }
         if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
             let chat = &mut pane.chat;
             if chat.locked() {
@@ -1590,14 +1594,16 @@ impl Chat {
             Ok(Some(text)) if !text.is_empty() => self.paste_text(&text),
             Err(error) => self.refused(error, None),
             Ok(_) => {
-                let room = clipboard::draft_room(self.chips.iter().filter_map(Chip::picture_bytes));
-                let result = room.and_then(|room| match picture(room)? {
-                    Some(picture) => self.add_picture(picture, room),
-                    None if picture_only => Err("The clipboard doesn’t contain an available picture."),
-                    None => Ok(()),
-                });
-                if let Err(error) = result {
-                    self.refused(error, None);
+                let result = crate::view::draft_pictures::read(
+                    self.chips.iter().filter_map(Chip::picture_bytes),
+                    picture_only,
+                    picture,
+                    |chip| chip.picture_bytes().unwrap(),
+                );
+                match result {
+                    Ok(Some(picture)) => self.add_picture(picture),
+                    Ok(None) => (),
+                    Err(error) => self.refused(error, None),
                 }
             }
         }
@@ -1623,17 +1629,13 @@ impl Chat {
         self.retry = None;
     }
 
-    fn add_picture(&mut self, picture: Chip, room: usize) -> Result<(), &'static str> {
-        if picture.picture_bytes().unwrap() > room {
-            return Err(clipboard::DRAFT_SIZE);
-        }
+    fn add_picture(&mut self, picture: Chip) {
         self.recall.end();
         self.clear_clipboard_offer();
         self.chips.push(picture);
         self.chip_page = self.attachment_pages() - 1;
         self.error = None;
         self.retry = None;
-        Ok(())
     }
 
     pub(super) fn collect_pictures(&mut self) -> bool {

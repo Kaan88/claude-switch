@@ -335,6 +335,47 @@ fn revert_writes_recheck_the_boundary_at_the_server_before_transmitting() {
 }
 
 #[test]
+fn history_stops_retrying_when_a_smaller_page_fits() {
+    let dir = Scratch::created("oc-history-page");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw", "2.5.1");
+    server.write_registration(&reg_path);
+    let mut cfg = fast_config(reg_path);
+    cfg.max_response_bytes = 512;
+    let client = cfg.client(cfg.read_registration().unwrap());
+    let path = "/api/session/ses_1/message";
+    server.on_next("GET", path, ResponseAction::Oversized { status: 200, size: 2048 });
+    let body = json!({"data":[{"id":"msg_1","type":"user","text":"small","files":[{"mime":"image/png","data":"AQID"}]}],"cursor":{"next":"earlier"}});
+    server.on_next("GET", path, ResponseAction::Json { status: 200, body: body.clone() });
+    let result =
+        client.call(&Request::Messages { session: "ses_1".into(), cursor: None }, &CancelHandle::new()).unwrap();
+    assert_eq!(result, body);
+    assert_eq!(server.requests()[1].query, "order=desc&limit=50");
+}
+
+#[test]
+fn history_halves_pages_then_keeps_the_caption_and_cursor_of_an_oversized_message() {
+    let dir = Scratch::created("oc-history-size");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw", "2.5.1");
+    server.write_registration(&reg_path);
+    let mut cfg = fast_config(reg_path);
+    cfg.max_response_bytes = 512;
+    let client = cfg.client(cfg.read_registration().unwrap());
+    let path = "/api/session/ses_1/message";
+    let request = Request::Messages { session: "ses_1".into(), cursor: Some("old+page".into()) };
+    let large = json!({"data":[{"id":"msg_1","type":"user","text":"keep me","files":[{"mime":"image/png","data":"AAAA".repeat(1024)}]}],"cursor":{"next":"earlier"}});
+    server.on("GET", path, move |_| ResponseAction::Json { status: 200, body: large.clone() });
+    let result = client.call(&request, &CancelHandle::new()).unwrap();
+    let text = result["data"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "keep me");
+    assert_eq!(result["data"][0]["picturesUnavailable"], true);
+    assert_eq!(result["cursor"]["next"], "earlier");
+    let queries: Vec<_> = server.requests().into_iter().map(|r| r.query).collect();
+    assert_eq!(queries, [100, 50, 25, 12, 6, 3, 1].map(|n| format!("cursor=old%2Bpage&limit={n}")));
+}
+
+#[test]
 fn http_401_redirect_oversized_empty_204_and_cut_bodies() {
     let dir = Scratch::created("oc-http-errors");
     let reg_path = dir.join("service.json");
@@ -905,7 +946,12 @@ fn all_folders_stalled_page_has_one_deadline() {
 fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
     use crate::opencode_chat::types::PromptText;
     let full = "Ç: a\nb\nc\nd 🐈".to_owned();
-    let text = PromptText { full: full.clone(), pastes: std::iter::once(4..11).collect() };
+    let text = PromptText {
+        unavailable: false,
+        pictures: Default::default(),
+        full: full.clone(),
+        pastes: std::iter::once(4..11).collect(),
+    };
     let request = Request::Prompt { session: "ses_001".into(), id: "msg_001".into(), text: text.clone() };
     let body = encode_request(&request).unwrap().body.unwrap();
     assert_eq!(body["id"], "msg_001");
@@ -918,7 +964,12 @@ fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
 #[test]
 fn paste_card_metadata_is_all_or_nothing() {
     use crate::opencode_chat::types::{MAX_PROMPT_BYTES, PromptText};
-    let text = PromptText { full: "a\nb\nc\ndÇe\nf\ng\nh".into(), pastes: vec![0..7, 9..16] };
+    let text = PromptText {
+        unavailable: false,
+        pictures: Default::default(),
+        full: "a\nb\nc\ndÇe\nf\ng\nh".into(),
+        pastes: vec![0..7, 9..16],
+    };
     let mut body = text.payload("msg_001");
     assert_eq!(PromptText::read(&body), text);
     for bad in [

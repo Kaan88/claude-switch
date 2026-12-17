@@ -10,6 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{Composer, ComposerAction, DRAFT_LIMIT_MSG, ToolbarHit};
 use crate::opencode_chat::types::{DraftText, MAX_PASTES, PromptText};
+use crate::view::draft_pictures;
 use crate::view::pasted::{self, Paste, Pastes};
 
 // TextArea lays out plain text. Give its one-grapheme slot a visible document glyph.
@@ -63,7 +64,7 @@ impl Snapshot {
     fn append(&self, draft: &mut PromptText, text: &str, range: Range<usize>) {
         let (full, pastes) = pasted::expand(text, &self.marks, range, MARK);
         if draft.is_empty() {
-            *draft = PromptText { full, pastes };
+            *draft = PromptText { full, pastes, ..Default::default() };
             return;
         }
         let offset = draft.len();
@@ -80,6 +81,8 @@ impl Snapshot {
 /// The editor owns its bytes. We only need the coordinates to replay it.
 #[derive(Default)]
 struct Step {
+    returned: Option<Arc<()>>,
+    held: Vec<(usize, super::pictures::Chip)>,
     snapshot: Snapshot,
     at: usize,
     removed: usize,
@@ -96,6 +99,10 @@ pub(super) struct Cards {
 }
 
 impl Cards {
+    pub(super) fn invalidate(&mut self) {
+        self.expanded.take();
+    }
+
     pub(super) fn restore(editor: &mut TextArea, draft: &DraftText) -> Self {
         let (display, current) = Snapshot::display(&draft.prompt, &draft.shown, 0, MAX_PASTES);
         editor.set_text(&display);
@@ -197,8 +204,16 @@ impl Composer {
     fn expand_draft(&self) -> DraftText {
         let text = self.editor.text();
         let mut draft = self.cards.current.expand(text, 0..text.len());
+        draft.prompt.pictures = self
+            .pictures
+            .iter()
+            .filter_map(|p| p.picture())
+            .chain(self.deferred_returns.iter().flat_map(|p| p.pictures.iter()))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
         for returned in &self.deferred_returns {
-            if !draft.is_empty() {
+            if !draft.prompt.full.is_empty() {
                 draft.prompt.full.push_str("\n\n");
             }
             let offset = draft.len();
@@ -252,6 +267,21 @@ impl Composer {
                 UndoEvent::Undone(id) | UndoEvent::Redone(id) => {
                     let step = self.cards.history.get_mut(&id).expect("editor and cards share undo steps");
                     std::mem::swap(&mut self.cards.current, &mut step.snapshot);
+                    if let Some(group) = &step.returned {
+                        if matches!(event, UndoEvent::Undone(_)) {
+                            // Move only surviving chips from this return. Other
+                            // attachments can be removed or added independently.
+                            for i in (0..self.pictures.len()).rev() {
+                                if self.pictures[i].returned.as_ref().is_some_and(|g| Arc::ptr_eq(g, group)) {
+                                    step.held.push((i, self.pictures.remove(i)));
+                                }
+                            }
+                        } else {
+                            for (i, chip) in step.held.drain(..).rev() {
+                                self.pictures.insert(i.min(self.pictures.len()), chip);
+                            }
+                        }
+                    }
                     restored = true;
                 }
                 UndoEvent::Dropped(id, _) => {
@@ -329,10 +359,31 @@ impl Composer {
             self.cards.expanded.take();
             return true;
         }
-        let end = self.editor.text().len();
-        let (display, returned) = Snapshot::display(text, &[], end, MAX_PASTES - self.cards.current.marks.len());
-        self.editor.set_caret(end);
-        self.insert_snapshot(&display, returned)
+        let mut group = None;
+        if !text.full.is_empty() {
+            let end = self.editor.text().len();
+            let (display, returned) = Snapshot::display(text, &[], end, MAX_PASTES - self.cards.current.marks.len());
+            self.editor.set_caret(end);
+            if !self.insert_snapshot(&display, returned) {
+                return false;
+            }
+            if !text.pictures.is_empty()
+                && let Some(step) = self.editor.undo_head().and_then(|id| self.cards.history.get_mut(&id))
+            {
+                group = Some(Arc::new(()));
+                step.returned = group.clone();
+            }
+        }
+        if !text.pictures.is_empty() {
+            for pic in &*text.pictures {
+                let mut chip = super::pictures::Chip::restored(pic);
+                chip.returned = group.clone();
+                self.pictures.push(chip);
+            }
+            self.cards.invalidate();
+            self.last_page();
+        }
+        true
     }
 }
 
@@ -409,22 +460,31 @@ impl Composer {
         self.inserted()
     }
 
+    pub(super) fn last_page(&mut self) {
+        self.cards.page =
+            (self.cards.current.marks.len() + self.pictures.len()).saturating_sub(1) / self.cards_per_page();
+    }
+
     fn cards_per_page(&self) -> usize {
+        if !self.pictures.is_empty() {
+            return draft_pictures::CHIPS_PER_PAGE;
+        }
         ((self.layout.editor.w - 58.0) / (pasted::PASTE_CARD_W + 6.0)).floor().max(1.0) as usize
     }
 
     pub(super) fn card_height(&self) -> f32 {
-        if self.cards.current.marks.is_empty() { 0.0 } else { 46.0 }
+        if self.cards.current.marks.is_empty() && self.pictures.is_empty() { 0.0 } else { 46.0 }
     }
 
     pub(super) fn draw_cards(&mut self, p: &mut mdshared_ui::gfx::Painter, pal: &mdshared_ui::theme::Palette) {
         use mdshared_ui::gfx::{Face, Rect};
         let per_page = self.cards_per_page();
-        let pages = self.cards.current.marks.len().div_ceil(per_page);
+        let count = self.cards.current.marks.len();
+        let pages = (count + self.pictures.len()).div_ceil(per_page);
         if pages == 0 {
             return;
         }
-        self.cards.page %= pages;
+        self.cards.page = self.cards.page.min(pages - 1);
         let area = self.layout.editor;
         let mut x = area.x + 4.0;
         let right = if pages > 1 {
@@ -435,16 +495,33 @@ impl Composer {
         } else {
             area.right()
         };
-        for (&at, paste) in self.cards.current.marks.iter().skip(self.cards.page * per_page).take(per_page) {
-            let card = Rect::new(x, area.y - 45.0, (right - x - 6.0).clamp(0.0, pasted::PASTE_CARD_W), 42.0);
+        let start = self.cards.page * per_page;
+        let end = (start + per_page).min(count + self.pictures.len());
+        let slot = draft_pictures::slot(right - x);
+        for (i, (&at, paste)) in self.cards.current.marks.iter().enumerate().skip(start).take(per_page) {
+            let width = if self.pictures.is_empty() {
+                (right - x - 6.0).clamp(0.0, pasted::PASTE_CARD_W)
+            } else {
+                draft_pictures::paste_width(right - x, slot, end - i - 1)
+            };
+            let card = Rect::new(x, area.y - 45.0, width, 42.0);
             let targets = [ToolbarHit::OpenPaste(at), ToolbarHit::Unpaste(at), ToolbarHit::RemovePaste(at)];
             pasted::draw(p, pal, card, paste, true, self.hover, targets, &mut self.hits);
             x = card.right() + 6.0;
         }
+        for i in start.saturating_sub(count)..end.saturating_sub(count) {
+            let card = Rect::new(x, area.y - 45., slot.min(65.), 42.);
+            let remove = self.pictures[i].draw(self.wake.clone(), p, pal, card);
+            let hit = ToolbarHit::RemovePicture(i);
+            crate::view::chat::paint::button(p, pal, remove, "×", self.hover == Some(hit), false);
+            self.hits.push((remove, hit));
+            x = card.right() + 6.;
+        }
     }
 
     pub(super) fn next_card_page(&mut self) -> ComposerAction {
-        self.cards.page += 1;
+        self.cards.page = (self.cards.page + 1)
+            % (self.cards.current.marks.len() + self.pictures.len()).div_ceil(self.cards_per_page()).max(1);
         ComposerAction::Redraw
     }
 }

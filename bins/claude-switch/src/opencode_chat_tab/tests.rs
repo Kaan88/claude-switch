@@ -986,6 +986,43 @@ fn picker_focuses_first_send_owner_before_session_acknowledgement() {
 }
 
 #[test]
+fn asynchronous_picture_only_draft_leaves_picker_and_survives_terminal_flip() {
+    use crate::opencode_chat::types::{Command, Port, Update};
+    struct Empty;
+    impl Port for Empty {
+        fn send(&self, _: Command) -> bool {
+            true
+        }
+        fn drain(&self) -> Vec<Update> {
+            Vec::new()
+        }
+    }
+    let scratch = crate::testing::Scratch::created("flip-picture");
+    let file = scratch.join("sample.png");
+    let png = mdshared_text::image::encode_png(&mdshared_text::image::Image::new(1, 1, vec![255; 4]).unwrap());
+    std::fs::write(&file, &png).unwrap();
+    let mut app = demo();
+    let folder = app.sessions[0].cwd.clone();
+    let id = app.open_opencode_tab(&folder, crate::opencode_tab::Start::Fresh).unwrap();
+    app.opencode_pane_factory = Some(Box::new(|attach, draft, _| {
+        Box::new(crate::view::opencode::OpenCodePane::with_attach(Box::new(Empty), attach, draft.unwrap_or_default()))
+    }));
+    app.flip_opencode(id);
+    app.chat_attach(id, &[file]);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while app.tabs.get(id).unwrap().flipping == Some(Transition::Picking) {
+        app.drain_opencode_chats(Instant::now());
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    app.flip_opencode(id);
+    let tab = app.tabs.get(id).unwrap();
+    assert!(tab.opencode_chat.is_none());
+    let draft = tab.parked_chat.as_ref().unwrap().1.as_ref().unwrap();
+    assert_eq!(draft.prompt.pictures[0].bytes(), Some(png.as_slice()));
+}
+
+#[test]
 fn update_restart_blocks_parked_drafts_and_unconfirmed_messages() {
     for draft in [true, false] {
         let mut app = demo();

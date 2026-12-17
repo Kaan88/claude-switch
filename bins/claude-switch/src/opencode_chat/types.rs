@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use claude_switch_core::transcript::{Item, ItemId};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use claude_switch_core::transcript::{Item, ItemId, Picture};
 use serde_json::Value;
 
 /// A model as OpenCode names it.
@@ -22,6 +23,7 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub variants: Vec<String>,
+    pub images: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,13 +123,129 @@ pub const MAX_PASTES: usize = 64;
 pub struct PromptText {
     pub full: String,
     pub pastes: Vec<Range<usize>>,
+    pub pictures: std::sync::Arc<Vec<Picture>>,
+    pub unavailable: bool,
 }
 
+pub fn image_support(model: Option<&ModelRef>, models: &[ModelInfo]) -> Option<bool> {
+    let m = model?;
+    models.iter().find(|info| info.provider == m.provider && info.id == m.id)?.images
+}
+
+const PICTURE_LIMIT: usize = 20 * 1024 * 1024;
+const HISTORY_PICTURES: usize = 256 * 1024 * 1024;
+
 impl PromptText {
+    pub fn is_empty(&self) -> bool {
+        self.full.is_empty() && self.pictures.is_empty() && !self.unavailable
+    }
+
+    pub fn picture_error(&self, model: Option<&ModelRef>, models: &[ModelInfo]) -> Option<&'static str> {
+        if self.pictures.is_empty() {
+            return None;
+        }
+        // OpenCode 2.5.1 SessionPrompt.materializeAttachment checks the
+        // unencoded size before normalizing the picture.
+        if self.pictures.iter().any(|p| p.bytes().is_none_or(|b| b.len() > PICTURE_LIMIT)) {
+            return Some("OpenCode accepts up to 20 MiB per picture. Remove or resize the larger picture.");
+        }
+        (image_support(model, models) == Some(false))
+            .then_some("This model can’t take pictures. Choose an image model or remove the pictures.")
+    }
+
+    pub fn files(&self) -> Value {
+        Value::Array(
+            self.pictures
+                .iter()
+                .map(|pic| {
+                    let mut uri = format!("data:{};base64,", pic.media_type);
+                    STANDARD.encode_string(pic.bytes().expect("OpenCode pictures are inline"), &mut uri);
+                    serde_json::json!({"uri": uri})
+                })
+                .collect(),
+        )
+    }
+
+    // The request (also our checkpoint) has data URLs. Inbox events
+    // and GET /message carry materialized bytes and a separate MIME.
+    // Preflight the entire message before allocating decoded buffers.
+    // Local recovery can include multiple returned drafts.
+    pub fn load_files(&mut self, files: &Value, saved: bool) {
+        let mut room = if saved { 512 * 1024 * 1024 } else { HISTORY_PICTURES };
+        let mut parts = Vec::new();
+        for file in files.as_array().into_iter().flatten() {
+            let (mime, data) = if let Some(uri) = file["uri"].as_str() {
+                let Some(pair) = uri.strip_prefix("data:").and_then(|s| s.split_once(";base64,")) else { continue };
+                pair
+            } else {
+                (file["mime"].as_str().unwrap_or_default(), file["data"].as_str().unwrap_or_default())
+            };
+            if !mime.starts_with("image/") {
+                continue;
+            }
+            let bytes = (data.len() / 4 * 3).saturating_sub(if data.ends_with("==") {
+                2
+            } else {
+                usize::from(data.ends_with('='))
+            });
+            if mime.len() > 128
+                || bytes == 0
+                || !data.len().is_multiple_of(4)
+                || bytes > room
+                || (!saved && (parts.len() >= 20 || bytes > PICTURE_LIMIT))
+            {
+                self.omit_pictures();
+                return;
+            }
+            room -= bytes;
+            parts.push((mime, data));
+        }
+        let decoded: Result<Vec<_>, _> = parts
+            .into_iter()
+            .map(|(mime, data)| STANDARD.decode(data).map(|bytes| Picture::inline(mime, bytes)))
+            .collect();
+        match decoded {
+            Ok(pictures) => self.pictures = pictures.into(),
+            Err(_) => self.omit_pictures(),
+        }
+    }
+
+    pub(super) fn omit_pictures(&mut self) {
+        self.pictures = Default::default();
+        self.unavailable = true;
+    }
+
+    /// Only the projected row gets a placeholder. An Undo must either
+    /// recover the real attachment or leave the conversation untouched.
+    pub(super) fn display_text(&self) -> String {
+        if !self.unavailable {
+            return self.full.clone();
+        }
+        format!(
+            "{}{}[Pictures unavailable or too large to show]",
+            self.full,
+            if self.full.is_empty() { "" } else { "\n" }
+        )
+    }
+
+    pub(super) fn recover(&self) -> std::io::Result<Self> {
+        if self.unavailable {
+            return Err(std::io::Error::other("Pictures unavailable"));
+        }
+        let mut prompt = self.clone();
+        if self.pictures.iter().any(|p| p.bytes().is_none()) {
+            prompt.pictures = self.pictures.iter().map(Picture::resident).collect::<std::io::Result<Vec<_>>>()?.into();
+        }
+        Ok(prompt)
+    }
+
+    pub(super) fn picture_bytes(&self) -> usize {
+        self.pictures.iter().filter_map(Picture::bytes).map(<[u8]>::len).sum()
+    }
+
     /// Other clients can edit the text without replacing our metadata. Bind the
     /// entire range list to the original bytes, including the surrounding text.
     pub(super) fn paste_hash(text: &str, ranges: &[Range<usize>]) -> String {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         hash.update(&(text.len() as u64).to_be_bytes());
         hash.update(text.as_bytes());
@@ -166,12 +284,15 @@ impl PromptText {
     }
 
     pub fn read(value: &Value) -> Self {
-        Self::from_parts(value["text"].as_str().unwrap_or_default(), &value["metadata"])
+        let mut prompt = Self::from_parts(value["text"].as_str().unwrap_or_default(), &value["metadata"]);
+        prompt.load_files(&value["files"], false);
+        prompt.unavailable |= value["picturesUnavailable"] == true;
+        prompt
     }
 
     pub fn from_parts(text: &str, metadata: &Value) -> Self {
         let pastes = Self::read_pastes(text, metadata).unwrap_or_default();
-        Self { full: text.to_owned(), pastes }
+        Self { full: text.to_owned(), pastes, ..Default::default() }
     }
 
     pub fn metadata(&self) -> Option<Value> {
@@ -187,6 +308,9 @@ impl PromptText {
 
     pub fn payload(&self, id: &str) -> Value {
         let mut body = serde_json::json!({ "id": id, "text": self.full });
+        if !self.pictures.is_empty() {
+            body["files"] = self.files();
+        }
         if let Some(metadata) = self.metadata() {
             body["metadata"] = metadata;
         }
@@ -217,6 +341,12 @@ impl std::ops::Deref for PromptText {
 pub struct DraftText {
     pub prompt: PromptText,
     pub shown: Vec<Range<usize>>,
+}
+
+impl DraftText {
+    pub fn is_empty(&self) -> bool {
+        self.prompt.is_empty()
+    }
 }
 
 impl From<String> for DraftText {

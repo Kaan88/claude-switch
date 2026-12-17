@@ -3047,7 +3047,7 @@ fn update_restart_after_a_slow_exit_the_new_process_still_reopens_the_rows() {
     assert!(app.autosave.carried().is_empty());
     assert!(restart::pending(&file, std::time::SystemTime::now()), "kept until the rows are reopened");
     // Reopen Never does not write `[]` over them meanwhile.
-    assert_ne!(app.tabs_to_save().as_deref(), Some("[]"));
+    assert_ne!(app.tabs_to_save(&mut Default::default()).as_deref(), Some("[]"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
     // Reopened: the marker goes.
     app.restart_restored();

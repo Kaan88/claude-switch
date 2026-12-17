@@ -390,6 +390,14 @@ class StubLLMServer:
                     )
                     return
 
+                if tag == "pictures":
+                    parts = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+                    images = [part["image_url"]["url"] for part in parts
+                              if isinstance(part, dict) and part.get("type") == "image_url"]
+                    received = sum(url.startswith("data:image/png;base64,iVBOR") for url in images)
+                    self._stream_text(model, cmpl_id, text_chunks=[f"Received {received} PNG images."], delay_s=0.0)
+                    return
+
                 if tag == "paste":
                     self._stream_text(model, cmpl_id, text_chunks=[last_user_text], delay_s=0.0)
                     return

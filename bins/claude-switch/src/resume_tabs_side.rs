@@ -102,7 +102,7 @@ impl Left {
 /// `tabs_file`: each one's text, and the file to remove once its rows are saved elsewhere. A
 /// file whose lock is held belongs to a window still running and is left alone; so is one that
 /// cannot be read. A lock left without its file is removed.
-pub fn orphans(tabs_file: &Path) -> Vec<(String, Left)> {
+pub fn orphans(tabs_file: &Path) -> Vec<((String, super::pictures::Files), Left)> {
     let Some(dir) = tabs_file.parent() else { return Vec::new() };
     let mut names: Vec<String> = fs::read_dir(dir)
         .into_iter()
@@ -132,7 +132,7 @@ pub fn orphans(tabs_file: &Path) -> Vec<(String, Left)> {
         }
         // Made when it is missing, so that two windows starting together cannot both take the file.
         let Some(lock) = claude_switch_core::hold_lock(&lock_path(&file)) else { continue };
-        let text = super::disk::read(&file).ok();
+        let text = super::disk::load(&file).ok();
         match text {
             Some(text) => found.push((text, Left { file, lock: Some(lock) })),
             // Another window took it in the meantime: the lock just made goes again.
@@ -177,7 +177,7 @@ mod tests {
             fs::write(other, "[9]").unwrap();
         }
         let found = orphans(&tabs);
-        assert_eq!(found.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["[1]", "[2]"]);
+        assert_eq!(found.iter().map(|((text, _), _)| text.as_str()).collect::<Vec<_>>(), ["[1]", "[2]"]);
         assert!(!lonely.exists(), "a lock left alone is removed");
         assert!(lock_path(&starting.file).is_file(), "but never one that is held");
         starting.remove();

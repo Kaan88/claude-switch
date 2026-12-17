@@ -459,6 +459,7 @@ dependencies = [
  "ring",
  "rustls",
  "same-file",
+ "serde",
  "serde_json",
  "tempfile",
  "unicode-normalization",

@@ -1,0 +1,251 @@
+//! Picture files belong to a single snapshot, including a secondary window's
+//! recovery file. Publish bytes before the manifest and collect only after its
+//! atomic rename, under the same lock. The in-memory baseline stays portable
+//! when a secondary window's saved rows are absorbed into another snapshot.
+use super::PromptText;
+use claude_switch_core::transcript::Picture;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use claude_switch_core::{Refusal, read_bounded, write_recovery_file};
+
+use serde_json::{Value, json};
+
+const MAX_FILE: usize = 96 * 1024 * 1024;
+
+fn key(pic: &Picture) -> String {
+    URL_SAFE_NO_PAD.encode(pic.digest().expect("OpenCode pictures have a digest"))
+}
+
+fn valid(hash: &str) -> bool {
+    hash.len() == 43 && hash.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn path(file: &Path, hash: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".picture-");
+    name.push(hash);
+    name.into()
+}
+
+fn visit<E>(rows: &mut [Value], mut picture: impl FnMut(&mut Value) -> Result<(), E>) -> Result<(), E> {
+    for row in rows.iter_mut().filter(|r| r["kind"] == "opencode") {
+        let chat = if row["mode"] == "terminal" {
+            let Some(parked) = row.get_mut("parkedChat") else { continue };
+            parked
+        } else {
+            row
+        };
+        if let Some(files) = chat.get_mut("draftFiles").and_then(Value::as_array_mut) {
+            for file in files {
+                picture(file)?;
+            }
+        }
+        for msg in chat.get_mut("unsent").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(files) = msg.get_mut("files").and_then(Value::as_array_mut) {
+                for file in files {
+                    picture(file)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One entry per digest, shared with the composer and in-flight sends.
+pub(super) type Files = std::collections::BTreeMap<String, Picture>;
+const MAX_TOTAL: usize = 1024 * 1024 * 1024;
+
+pub(super) fn references(pictures: &[Picture], files: &mut Files) -> Value {
+    Value::Array(
+        pictures
+            .iter()
+            .map(|pic| {
+                let hash = key(pic);
+                files.entry(hash.clone()).or_insert_with(|| pic.clone());
+                json!({"pictureSha256":hash, "mime":pic.media_type})
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn resolve(prompt: &mut PromptText, items: &Value, files: &Files) {
+    let Some(parts) = items.as_array() else { return };
+    if parts.iter().all(|v| v.get("pictureSha256").is_none()) {
+        // Legacy snapshots used wire data URLs.
+        prompt.load_files(items, true);
+        return;
+    }
+    let resolved: Option<Vec<Picture>> = parts
+        .iter()
+        .map(|item| {
+            let mut pic = files.get(item["pictureSha256"].as_str()?)?.clone();
+            pic.media_type = item["mime"].as_str()?.to_owned();
+            Some(pic)
+        })
+        .collect();
+    if let Some(resolved) = resolved {
+        prompt.pictures = resolved.into();
+    } else {
+        prompt.unavailable = true;
+    }
+}
+
+// Both directions charge every reference, even if multiple tabs share a file.
+// Finish validation before creating files or replacing the previous snapshot.
+fn check(text: &str, mut size: impl FnMut(&str, &str, usize) -> io::Result<usize>) -> io::Result<()> {
+    if !text.contains("\"pictureSha256\"") {
+        return Ok(());
+    }
+    let mut rows: Vec<Value> = serde_json::from_str(text)?;
+    let mut room = MAX_TOTAL;
+    visit(&mut rows, |item| {
+        let bad = || io::Error::other("Invalid saved picture");
+        let Some(hash) = item.get("pictureSha256") else { return Ok(()) };
+        let hash = hash.as_str().filter(|s| valid(s)).ok_or_else(bad)?;
+        let mime = item["mime"].as_str().filter(|s| s.starts_with("image/") && s.len() <= 128).ok_or_else(bad)?;
+        let len = size(hash, mime, room.min(MAX_FILE))?;
+        if len > MAX_FILE {
+            return Err(bad());
+        }
+        room = room
+            .checked_sub(len)
+            .ok_or_else(|| io::Error::other("Saved pictures exceed 1 GiB. The previous save was kept."))?;
+        Ok(())
+    })
+}
+
+pub(super) fn stage(file: &Path, text: &str, files: &Files) -> Result<BTreeSet<String>, Refusal> {
+    let mut keep = BTreeSet::new();
+    check(text, |hash, _, _| {
+        let bytes =
+            files.get(hash).and_then(Picture::bytes).ok_or_else(|| io::Error::other("Missing saved picture"))?;
+        keep.insert(hash.to_owned());
+        Ok(bytes.len())
+    })
+    .map_err(|e| Refusal::Io(e.to_string()))?;
+    for hash in &keep {
+        let bytes = files[hash].bytes().unwrap();
+        let p = path(file, hash);
+        if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+            || !read_bounded(&p, bytes.len()).is_ok_and(|old| old == bytes)
+        {
+            write_recovery_file(&p, bytes)?;
+        }
+    }
+    Ok(keep)
+}
+
+pub(super) fn restore(file: &Path, text: &str) -> io::Result<Files> {
+    let mut files = Files::new();
+    check(text, |hash, mime, limit| {
+        if let Some(pic) = files.get(hash) {
+            return Ok(pic.bytes().unwrap().len());
+        }
+        let p = path(file, hash);
+        if !fs::symlink_metadata(&p).map_err(io::Error::other)?.is_file() {
+            return Err(io::Error::other("Invalid saved picture"));
+        }
+        let bytes = read_bounded(&p, limit).map_err(io::Error::other)?;
+        let len = bytes.len();
+        let pic = Picture::inline(mime, bytes);
+        if key(&pic) != hash {
+            return Err(io::Error::other("Saved picture changed"));
+        }
+        files.insert(hash.to_owned(), pic);
+        Ok(len)
+    })?;
+    Ok(files)
+}
+
+pub(super) fn cleanup(file: &Path, keep: &BTreeSet<String>) {
+    let Some(name) = file.file_name().and_then(|n| n.to_str()) else { return };
+    let prefix = format!("{name}.picture-");
+    let Ok(entries) = fs::read_dir(file.parent().unwrap_or(Path::new("."))) else { return };
+    for entry in entries.flatten() {
+        if let Some(hash) = entry.file_name().to_str().and_then(|s| s.strip_prefix(&prefix))
+            && valid(hash)
+            && !keep.contains(hash)
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resume_tabs::disk;
+
+    fn plan(pic: &Picture, n: usize) -> (String, Files) {
+        let mut files = Files::new();
+        use crate::opencode_chat::types::{DraftText, Unsent};
+        use crate::resume_tabs::{Entry, encode_with, read_chat};
+        let folder = std::env::temp_dir();
+        let mut draft = read_chat(&json!({}), &files);
+        draft.draft = Some(DraftText {
+            prompt: PromptText { pictures: vec![pic.clone(); n].into(), ..Default::default() },
+            ..Default::default()
+        });
+        let mut parked = read_chat(&json!({}), &files);
+        let mut queued = PromptText::from("another tab");
+        queued.pictures = vec![pic.clone()].into();
+        parked.unsent.push(Unsent::new("msg_1", queued));
+        let mut terminal = Entry::opencode(folder.clone(), false);
+        terminal.parked_chat = Some(parked);
+        let text = encode_with([Entry::opencode_chat(folder, true, draft, 0), terminal], &mut files);
+        (text, files)
+    }
+
+    #[test]
+    fn large_draft_and_queued_message_share_bytes_and_enforce_restore_budget_before_commit() {
+        let dir = crate::testing::Scratch::created("oc-picture-save");
+        let file = dir.join("tabs.json");
+        let pic = Picture::inline("image/png", vec![42; 20 * 1024 * 1024]);
+        let blob = path(&file, &key(&pic));
+        let (text, files) = plan(&pic, 5);
+        assert_eq!(files.len(), 1);
+        assert!(std::ptr::eq(files[&key(&pic)].bytes().unwrap(), pic.bytes().unwrap()));
+        assert!(text.len() < 2048 && !text.contains("base64"));
+        disk::write(&file, &text, Some(None), &files).unwrap();
+        let (saved, images) = disk::load(&file).unwrap();
+        assert_eq!(saved, text);
+        assert_eq!(images, files);
+        let rows = crate::resume_tabs::decode_with(&saved, &images);
+        let draft = rows[0].saved_chat().unwrap().1.unwrap();
+        assert_eq!(draft.prompt.pictures.len(), 5);
+        let queued = rows[1].parked().unwrap().0.unsent;
+        assert_eq!(queued[0].text.pictures[0], pic);
+        // 51 draft references and one queued reference exceed 1 GiB.
+        let (huge, files) = plan(&pic, 51);
+        assert!(disk::write(&file, &huge, Some(Some(&text)), &files).is_err());
+        assert!(restore(&file, &huge).is_err());
+        assert_eq!(disk::read(&file).unwrap(), text);
+        assert!(blob.exists());
+        disk::write(&file, "[]", Some(Some(&text)), &Files::new()).unwrap();
+        assert!(!blob.exists());
+    }
+
+    #[test]
+    fn a_damaged_picture_is_not_a_missing_snapshot_and_cleanup_is_isolated() {
+        let dir = crate::testing::Scratch::created("oc-picture-digest");
+        let file = dir.join("tabs.json");
+        let other = dir.join("another.json");
+        let pic = Picture::inline("image/png", vec![42]);
+        let (text, files) = plan(&pic, 1);
+        for f in [&file, &other] {
+            disk::write(f, &text, None, &files).unwrap();
+        }
+        let blob = path(&file, &key(&pic));
+        fs::write(&blob, b"b").unwrap();
+        assert!(disk::load(&file).is_err());
+        fs::remove_file(&blob).unwrap();
+        assert_ne!(disk::load(&file).unwrap_err().kind(), io::ErrorKind::NotFound);
+        disk::remove_parts(&file);
+        assert_eq!(disk::read(&other).unwrap(), text);
+    }
+}

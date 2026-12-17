@@ -453,3 +453,72 @@ pub(super) fn paste_card() {
     reopened.wait_until(TIMEOUT, "reopened prompt", |w| w.count_prompt(&full) == 1);
     check(&reopened.items);
 }
+
+pub(super) fn pictures() {
+    use crate::opencode_chat::types::PromptText;
+    let mut ui = Ui::new();
+    ui.app.open_opencode_chat_tab(Attach { folder: ui.folder.clone(), ..Default::default() }, None).unwrap();
+    ui.ready();
+    ui.send("[SCENARIO:plain] Let’s review the two landscape thumbnails.");
+    ui.wait("selected image model", |_, v| {
+        v.status.model.is_some()
+            && v.replies() > 0
+            && v.status.run == RunState::Idle
+            && v.status.models.iter().any(|m| m.id == "stub-alpha" && m.images == Some(true))
+    });
+    let wire: Value = serde_json::from_str(
+        include_str!("../../../../../crates/opencode/tests/fixtures/2.5.1/pictures.jsonl").lines().next().unwrap(),
+    )
+    .unwrap();
+    let sample = PromptText::read(&wire["req"]);
+    let first = ui.folder.join("day.png");
+    let second = ui.folder.join("evening.png");
+    let mut dusk =
+        mdshared_text::image::decode(sample.pictures[0].bytes().unwrap(), mdshared_text::image::Limits::DEFAULT)
+            .unwrap()
+            .scaled(240, 180)
+            .unwrap();
+    let picture = claude_switch_core::transcript::Picture::inline("image/png", mdshared_text::image::encode_png(&dusk));
+    std::fs::write(&first, picture.bytes().unwrap()).unwrap();
+    for pixel in dusk.rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[1] /= 2;
+    }
+    std::fs::write(&second, mdshared_text::image::encode_png(&dusk)).unwrap();
+    ui.input(Some("[SCENARIO:pictures] Compare these two versions. "));
+    ui.input(Some("Review notes\nSky colour\nMountain contrast\nLight and shade"));
+    assert!(ui.app.files_dropped(&[first, second]));
+    ui.wait("picture chips", |app, _| {
+        app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap().draft().is_some_and(|d| d.prompt.pictures.len() == 2)
+    });
+    for (name, scale) in [("pictures-draft-100", 1.), ("pictures-draft-150", 1.5)] {
+        ui.shot_at(name, scale);
+    }
+    ui.input(None);
+    let shown = |items: &BTreeMap<ItemId, Item>| {
+        items.values().any(|i|matches!(&i.kind,ItemKind::Prompt{pictures,pastes,..} if pictures.len()==2 && pastes.len()==1 && pictures[0]==picture))
+    };
+    ui.wait("stub received pictures", |_, v| {
+        shown(&v.items)
+            && v.items.values().any(
+                |i| matches!(&i.kind,ItemKind::Assistant{markdown,..} if markdown.contains("Received 2 PNG images.")),
+            )
+    });
+    let session = ui.app.tabs.shown().unwrap().opencode_chat_session().unwrap();
+    let body = raw_client(&ui.reg)
+        .call(&Request::Messages { session: session.clone(), cursor: None }, &CancelHandle::new())
+        .unwrap();
+    let user = body["data"].as_array().unwrap().iter().find(|m| m["type"] == "user" && m["files"].is_array()).unwrap();
+    assert_eq!(user["files"][0]["mime"], "image/png");
+    assert_eq!(PromptText::read(user).pictures.len(), 2);
+    // First paint requests thumbnails. Drain worker results before saving.
+    ui.shot_at("pictures-sent-100", 1.);
+    std::thread::sleep(Duration::from_millis(100));
+    ui.app.drain_opencode_chats(Instant::now());
+    for (name, scale) in [("pictures-sent-100", 1.), ("pictures-sent-150", 1.5)] {
+        ui.shot_at(name, scale);
+    }
+    let mut reopened =
+        WindowChat::open(&ui.hub, Attach { folder: ui.folder.clone(), session: Some(session), ..Default::default() });
+    reopened.wait_until(TIMEOUT, "reopened pictures", |w| shown(&w.items));
+}

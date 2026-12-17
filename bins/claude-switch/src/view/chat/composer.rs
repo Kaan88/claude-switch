@@ -217,8 +217,8 @@ const QUEUE_W: f32 = 50.0;
 const PICKER_HEADER: f32 = 22.0;
 const PICKER_ROW: f32 = 25.0;
 const PILL_FONT: f32 = 11.5;
-const CHIPS_PER_PAGE: usize = 3;
-use crate::view::pasted::{self, PASTE_CARD_W};
+use crate::view::draft_pictures::{self, CHIPS_PER_PAGE};
+use crate::view::pasted;
 
 /// The bytes a piece of a row takes in the draft: a card's mark is one character.
 fn piece_len(piece: &editor::Piece<'_>) -> usize {
@@ -524,13 +524,11 @@ impl Draw<'_> {
         let mut x = r.x + 4.0;
         let pages = chat.attachment_pages();
         let more = if pages > 1 { 62.0 } else { 0.0 };
-        let slot = ((r.right() - x - more) / CHIPS_PER_PAGE as f32 - 6.0).clamp(0.0, 150.0);
+        let slot = draft_pictures::slot(r.right() - x - more);
         let page_end = (cards.len() + chips).min((chat.chip_page + 1) * CHIPS_PER_PAGE);
         for i in chat.chip_page * CHIPS_PER_PAGE..page_end {
             if let Some(paste) = cards.get(i) {
-                // Wider than a file's chip, as far as the chips after it on the page leave room.
-                let after = (page_end - i - 1) as f32 * (slot + 6.0);
-                let w = (r.right() - more - x - after - 6.0).min(PASTE_CARD_W).max(slot);
+                let w = draft_pictures::paste_width(r.right() - more - x, slot, page_end - i - 1);
                 let card = Rect::new(x, r.y + 1.0, w, 42.0);
                 self.paste_card(p, chat, card, i, paste);
                 x = card.right() + 6.0;
@@ -540,28 +538,20 @@ impl Draw<'_> {
             let chip = &chat.chips[i];
             if chip.picture_bytes().is_some() {
                 let card = Rect::new(x, r.y + 1.0, slot.min(65.0), 42.0);
-                p.rbox(card, 5.0, self.pal.bar);
-                if let Some(im) = chip.picture().and_then(|pic| pic.thumbnail.as_ref()) {
-                    let s = ((card.w - 3.0).max(0.0) / im.w as f32).min(40.0 / im.h as f32);
-                    let (w, h) = (im.w as f32 * s, im.h as f32 * s);
-                    p.image(&im.rgba, im.w, im.h, Rect::new(card.cx() - w / 2.0, card.cy() - h / 2.0, w, h), 4.0, 1.0);
-                } else {
-                    p.text(
-                        Face::Ui,
-                        11.5,
-                        card.x + 6.0,
-                        card.cy() + 4.0,
-                        match chip {
-                            Chip::Loading(_) => "Loading…",
-                            Chip::PictureFailed => "Failed",
-                            _ => "Picture",
-                        },
-                        self.pal.text,
-                        (card.w - 12.0).max(0.0),
-                    );
-                }
+                let label = match chip {
+                    Chip::Loading(_) => "Loading…",
+                    Chip::PictureFailed => "Failed",
+                    _ => "Picture",
+                };
+                let remove = draft_pictures::draw(
+                    p,
+                    self.pal,
+                    card,
+                    chip.picture().and_then(|pic| pic.thumbnail.as_ref()),
+                    label,
+                );
                 if !chat.editor_locked() {
-                    self.hit(p, Rect::new(card.right() - 17.0, card.y, 17.0, 17.0), "×", Control::Remove(i), false);
+                    self.hit(p, remove, "×", Control::Remove(i), false);
                 }
                 x = card.right() + 6.0;
                 continue;

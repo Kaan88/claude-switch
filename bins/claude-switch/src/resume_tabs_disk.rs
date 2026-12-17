@@ -54,13 +54,24 @@ fn expand(file: &Path, head: String) -> io::Result<String> {
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
+#[cfg(test)]
 pub(super) fn read(file: &Path) -> io::Result<String> {
+    load(file).map(|(text, _)| text)
+}
+
+pub(super) fn load(file: &Path) -> io::Result<(String, super::pictures::Files)> {
     let text = expand(file, raw(file)?)?;
     validate(&text)?;
-    Ok(text)
+    let pictures = super::pictures::restore(file, &text)?;
+    Ok((text, pictures))
 }
 
 pub(super) fn remove_parts(file: &Path) {
+    remove_overflow(file);
+    super::pictures::cleanup(file, &BTreeSet::new());
+}
+
+fn remove_overflow(file: &Path) {
     for n in [0, 1] {
         let _ = fs::remove_file(part(file, n));
     }
@@ -98,10 +109,12 @@ pub(super) fn with_receipts(mut text: String, names: &BTreeSet<String>) -> Strin
     text
 }
 
-pub(super) fn write(file: &Path, text: &str, compare: Option<Option<&str>>) -> Result<(), Refusal> {
-    if text.len() > LARGE_LIMIT {
-        return Err(Refusal::Io("The saved tabs exceed 128 MiB. The previous save was kept.".into()));
-    }
+pub(super) fn write(
+    file: &Path,
+    text: &str,
+    compare: Option<Option<&str>>,
+    pictures: &super::pictures::Files,
+) -> Result<(), Refusal> {
     // A private file already has its lifetime lock. For the main file hold the
     // same lock as older builds across comparison, staging, commit and cleanup.
     let _guard = compare.map(|_| claude_switch_core::lock_app_file(file)).transpose()?;
@@ -118,6 +131,10 @@ pub(super) fn write(file: &Path, text: &str, compare: Option<Option<&str>>) -> R
             return Err(Refusal::Invalid("Saved tabs changed in another window; the newer snapshot was kept.".into()));
         }
     }
+    if text.len() > LARGE_LIMIT {
+        return Err(Refusal::Io("The saved tabs exceed 128 MiB. The previous save was kept.".into()));
+    }
+    let keep = super::pictures::stage(file, text, pictures)?;
     if text.len() > APP_FILE_LIMIT {
         let n = old.map_or(0, |(n, _)| 1 - n);
         let rev = getrandom::u64().map_err(|e| Refusal::Io(e.to_string()))?;
@@ -131,8 +148,9 @@ pub(super) fn write(file: &Path, text: &str, compare: Option<Option<&str>>) -> R
     } else {
         write_recovery_file(file, text.as_bytes())?;
         if old.is_some() {
-            remove_parts(file);
+            remove_overflow(file);
         }
     }
+    super::pictures::cleanup(file, &keep);
     Ok(())
 }

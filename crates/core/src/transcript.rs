@@ -68,6 +68,99 @@ pub struct Picture {
     generation: u64,
     block: usize,
     result_block: Option<usize>,
+    // In-memory transcripts have no JSONL reader. Share the snapshot across
+    // the outbox, transcript, draft and preview worker.
+    inline: Option<std::sync::Arc<Inline>>,
+}
+
+// The digest is computed once, where the picture is acquired. Draws and
+// autosave plans can compare or name large pictures without scanning them.
+#[derive(Debug)]
+struct Inline {
+    digest: [u8; 32],
+    data: Storage,
+}
+
+#[derive(Debug)]
+enum Storage {
+    Memory(Vec<u8>),
+    Temporary(std::sync::Mutex<File>),
+}
+
+impl PartialEq for Inline {
+    fn eq(&self, other: &Self) -> bool {
+        // A storage change must reach the view so it releases the old bytes.
+        self.digest == other.digest && std::mem::discriminant(&self.data) == std::mem::discriminant(&other.data)
+    }
+}
+impl Eq for Inline {}
+
+impl Picture {
+    pub fn inline(media_type: &str, bytes: Vec<u8>) -> Self {
+        Self {
+            line_offset: 0,
+            line_len: 0,
+            media_type: media_type.to_owned(),
+            base64_len: bytes.len().div_ceil(3) * 4,
+            generation: 0,
+            block: 0,
+            result_block: None,
+            inline: Some(std::sync::Arc::new(Inline {
+                digest: ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().try_into().unwrap(),
+                data: Storage::Memory(bytes),
+            })),
+        }
+    }
+
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match &self.inline.as_ref()?.data {
+            Storage::Memory(bytes) => Some(bytes),
+            Storage::Temporary(_) => None,
+        }
+    }
+
+    pub fn digest(&self) -> Option<&[u8; 32]> {
+        self.inline.as_ref().map(|i| &i.digest)
+    }
+
+    /// Move this reference to a private, delete-on-close file. Other owners
+    /// (in particular a staged send) retain their own immutable snapshot.
+    pub fn spill(&mut self, mut file: File) -> io::Result<()> {
+        use std::io::Write;
+        if let Some(bytes) = self.bytes() {
+            // tempfile's Unix fallback can return an open file even when
+            // unlink failed. Never write picture data to a file still named.
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 0 {
+                return Err(io::Error::other("Picture spill file is still linked"));
+            }
+            file.write_all(bytes)?;
+            self.inline = Some(std::sync::Arc::new(Inline {
+                digest: *self.digest().unwrap(),
+                data: Storage::Temporary(std::sync::Mutex::new(file)),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Called by preview or session workers, never by the painter.
+    pub fn resident(&self) -> io::Result<Self> {
+        use std::io::Seek;
+        if let Some(inline) = &self.inline
+            && let Storage::Temporary(file) = &inline.data
+        {
+            let mut file = file.lock().map_err(|_| io::Error::other("Picture unavailable"))?;
+            file.rewind()?;
+            let mut bytes = Vec::new();
+            file.by_ref().take(self.base64_len as u64).read_to_end(&mut bytes)?;
+            let picture = Self::inline(&self.media_type, bytes);
+            if picture.digest() != self.digest() {
+                return Err(io::Error::other("Picture data changed"));
+            }
+            return Ok(picture);
+        }
+        Ok(self.clone())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1155,6 +1248,7 @@ impl View {
         let picture = |block, result_block, value| {
             let (media, data) = image_source(value)?;
             Some(Picture {
+                inline: None,
                 line_offset: offset,
                 line_len: line.len(),
                 media_type: media.into(),
