@@ -63,7 +63,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   after it writes a picture and before it commits its first tabs manifest. The next launch reclaims
   the abandoned lock but leaves the picture file behind. Clean those files when reclaiming the lock
   in `resume_tabs_side.rs`.
-
+- **Windows test that once failed in a full run** (2026-12-17): `the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open`
+  (`crates/stream/tests/child.rs:171`, the last `assert!(!alive(grandchild))` after `kill_and_wait`) failed once on
+  #110's head 6e7eab2e in the local Windows release tests; the full re-run on the same head passed (3,873). With the
+  `run_unseen` failure above, the second process start/stop test to fail once on 2026-12-17 while other projects'
+  builds shared the machine. Check whether `kill_and_wait` can return before the tree is gone; don't loosen the test.
 - **Windows test that once timed out in a full run** (2026-12-17): `state::tests::paste_writer_retries_after_a_contended_file_without_holding_the_ui_lock`
   (`bins/claude-switch/src/state/tests.rs:210`) failed once with "pending writes should be retried" during the full
   Windows release tests on #100's head 837c0634; it passed 20/20 alone and the full re-run passed. The writer retries
