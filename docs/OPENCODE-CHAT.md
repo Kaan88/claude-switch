@@ -16,8 +16,18 @@ subagents have their own rows.
 The side panel uses the same tabs and count badges as Claude chat. Tasks shows
 OpenCode to-dos, Files opens the latest turn's diffs, and Shells lists recent commands
 and scripts, including Code Mode's inner shell calls. The panel keeps up to 512 calls
-and puts running work first. Command output stays in the transcript. Context and
-cost, Magic Context and MCP remain below the selected tab.
+and puts running work first, newest first, each with its time. OpenCode's own shell and
+job events say which shells still run after the call that started them (a command left in
+the background); a running job with no call in the loaded history gets a row of its own.
+After a reconnect, a shell is no longer shown running until OpenCode says so again. Command
+output stays in the transcript. Context and cost, Magic Context and MCP remain below the
+selected tab.
+
+While a turn works, the working line names what runs now after its timer: the newest running
+command (its first line), script or tool with its own time, "and N more" when several run, or
+"Thinking" while only the model works. Inside a script it is the call running in it. A call
+still open when its step or turn ends missed its end event, so Switch reads the history again
+to show how it ended; an ended call never reads as running again.
 
 The Agents tab lists up to 64 confirmed descendants, including nested agents. Switch
 checks parent links on creation and walks paginated child lists on attach and reconnect.

@@ -684,6 +684,35 @@ pub struct Status {
     pub acknowledged_operation: u64,
     /// Side-panel data (context usage, MCP servers, to-dos, turn diff, Magic Context).
     pub panels: crate::opencode_chat::panels::PanelSnapshot,
+    /// What a working turn does now (empty while nothing works).
+    pub activity: Activity,
+}
+
+/// What a working turn is doing now, for its working row.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Activity {
+    /// Running commands, scripts and tools, newest first.
+    pub steps: Vec<Step>,
+    /// Nothing runs and the model writes its answer (the text shows it); otherwise, with no
+    /// steps, the model thinks.
+    pub writing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub kind: StepKind,
+    /// The command's or script's first line, or what a tool works on; may be empty.
+    pub title: String,
+    /// When it started (Unix ms, OpenCode's clock).
+    pub started: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    Command,
+    Script,
+    /// A tool by its shown name ("Read", "Grep", an MCP tool's name).
+    Tool(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]

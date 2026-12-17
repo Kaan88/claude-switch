@@ -328,10 +328,73 @@ impl Conversation {
 
     /// The most recent shell and script calls, including the calls inside
     /// Code Mode. A final outer result supersedes stale running progress.
-    pub(super) fn shells(&self) -> Vec<crate::opencode_chat::panels::Shell> {
+    /// OpenCode's jobs say which of them still run after their call settled (a shell left in
+    /// the background); a running job with no call here gets a row of its own. Running ones
+    /// come first, newest first; the rest stay newest first.
+    pub(super) fn shells(&self, jobs: &super::jobs::Jobs) -> Vec<crate::opencode_chat::panels::Shell> {
+        use crate::opencode_chat::panels::{ChildState as State, Shell};
+        let (mut result, calls) = self.tool_shells();
+        let mut matched = vec![false; result.len()];
+        for job in jobs.all() {
+            let found = if job.script {
+                // Code Mode jobs name no call: the script that started within a moment of it.
+                (0..result.len())
+                    .filter(|&i| !matched[i] && result[i].script && calls[i].1)
+                    .filter_map(|i| Some((i, (result[i].started? - job.started?).abs())))
+                    .filter(|&(_, gap)| gap <= 3000)
+                    .min_by_key(|&(_, gap)| gap)
+                    .map(|(i, _)| i)
+            } else {
+                let same_call =
+                    |i: &usize| !matched[*i] && !result[*i].script && job.call.as_deref() == Some(calls[*i].0.as_str());
+                let candidates: Vec<usize> = (0..result.len()).filter(same_call).collect();
+                match candidates[..] {
+                    [only] => Some(only),
+                    _ => candidates.into_iter().find(|&i| result[i].title == job.title),
+                }
+            };
+            match found {
+                Some(i) => {
+                    matched[i] = true;
+                    let row = &mut result[i];
+                    row.started = job.started.or(row.started);
+                    if job.state.active() {
+                        row.state = State::Running;
+                        row.ended = None;
+                    } else if !row.state.active() {
+                        row.ended = job.ended.or(row.ended);
+                    }
+                }
+                None if job.state.active() => result.push(Shell {
+                    script: job.script,
+                    title: if job.title.is_empty() {
+                        if job.script { "Code Mode script" } else { "Shell" }.to_owned()
+                    } else {
+                        job.title.clone()
+                    },
+                    started: job.started,
+                    state: job.state,
+                    ended: None,
+                }),
+                None => {}
+            }
+        }
+        result.sort_by(|a, b| match (a.state.active(), b.state.active()) {
+            (true, true) => b.started.cmp(&a.started),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => std::cmp::Ordering::Equal,
+        });
+        result
+    }
+
+    /// The shell and script rows the tool parts give, newest first, each with its call's ID and
+    /// whether it is the call itself (not a call inside a script).
+    fn tool_shells(&self) -> (Vec<crate::opencode_chat::panels::Shell>, Vec<(String, bool)>) {
         use super::tools::{WireToolStatus, map_tool_name, short_chars};
         use crate::opencode_chat::panels::{ChildState as State, Shell};
         let mut result = Vec::new();
+        let mut calls = Vec::new();
         let end =
             self.revert_boundary.as_ref().and_then(|id| self.index.get(id)).copied().unwrap_or(self.messages.len());
         for msg in self.messages()[..end].iter().rev() {
@@ -349,7 +412,7 @@ impl Conversation {
                     _ => State::Failed,
                 };
                 let started = tool.ran_ms.or(tool.created_ms).or(msg.created_ms);
-                let mut push = |raw: &str, input: Option<&Value>, state: State| {
+                let mut push = |raw: &str, input: Option<&Value>, state: State, outer: bool| {
                     if result.len() >= 512 {
                         return;
                     }
@@ -372,8 +435,9 @@ impl Conversation {
                         state,
                         ended: tool.completed_ms,
                     });
+                    calls.push((tool.id.clone(), outer));
                 };
-                push(&tool.raw_name, tool.input.as_ref(), state);
+                push(&tool.raw_name, tool.input.as_ref(), state, true);
                 for inner in &tool.inner_calls {
                     let inner_state = match inner.status.as_str() {
                         "completed" => State::Finished,
@@ -381,12 +445,84 @@ impl Conversation {
                         "interrupted" => State::Stopped,
                         _ => state,
                     };
-                    push(&inner.tool, inner.input.as_ref(), inner_state);
+                    push(&inner.tool, inner.input.as_ref(), inner_state, false);
                 }
             }
         }
-        result.sort_by_key(|s| !s.state.active());
-        result
+        (result, calls)
+    }
+
+    /// What the open turn is doing now, newest first: its running tool calls (for a script, the
+    /// call running inside it), then the jobs still running that no running call stands for.
+    pub(super) fn activity(&self, jobs: &super::jobs::Jobs) -> crate::opencode_chat::types::Activity {
+        use super::tools::{extract_path, first_string_field, map_tool_name, short_chars};
+        use crate::opencode_chat::types::{Activity, Step, StepKind};
+        let line = |text: &str| short_chars(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), 140);
+        let step = |raw: &str, input: Option<&Value>, started: Option<i64>| {
+            let mapped = map_tool_name(raw, input);
+            let field = |key: &str| input.and_then(|v| v[key].as_str()).map(line).unwrap_or_default();
+            match mapped.as_str() {
+                "Bash" => Step { kind: StepKind::Command, title: field("command"), started },
+                "Script" => Step { kind: StepKind::Script, title: field("code"), started },
+                _ => Step {
+                    title: extract_path(input).or_else(|| first_string_field(input).map(line)).unwrap_or_default(),
+                    kind: StepKind::Tool(mapped),
+                    started,
+                },
+            }
+        };
+        let mut steps: Vec<Step> = Vec::new();
+        let mut calls: Vec<&str> = Vec::new();
+        let mut script_running = false;
+        let mut writing = None;
+        let end =
+            self.revert_boundary.as_deref().and_then(|id| self.index.get(id).copied()).unwrap_or(self.messages.len());
+        for msg in self.messages[..end].iter().rev() {
+            let a = match &msg.body {
+                MessageBody::Assistant(a) => a,
+                MessageBody::Control => continue,
+                _ => break,
+            };
+            if writing.is_none() && !a.finished {
+                writing =
+                    Some(a.parts.last().is_some_and(|p| matches!(&p.kind, AssistantPartKind::Text(t) if !t.ended)));
+            }
+            for part in a.parts.iter().rev() {
+                let AssistantPartKind::Tool(tool) = &part.kind else { continue };
+                if tool.status != WireToolStatus::Running {
+                    continue;
+                }
+                calls.push(&tool.id);
+                script_running |= tool.is_codemode();
+                let started = tool.ran_ms.or(tool.created_ms);
+                let inner = tool.inner_calls.iter().rev().find(|c| c.status == "running");
+                steps.push(match inner {
+                    Some(call) => {
+                        let mut inner = step(&call.tool, call.input.as_ref(), None);
+                        // Its own time comes from OpenCode's record of the shell it started.
+                        inner.started = jobs
+                            .running()
+                            .find(|j| {
+                                !j.script && j.call.as_deref() == Some(tool.id.as_str()) && j.title == inner.title
+                            })
+                            .and_then(|j| j.started)
+                            .or(started);
+                        inner
+                    }
+                    None => step(&tool.raw_name, tool.input.as_ref(), started),
+                });
+            }
+        }
+        for job in jobs.running() {
+            // A running script call is the Code Mode job itself (its job names no call).
+            if job.call.as_deref().is_some_and(|c| calls.contains(&c)) || job.script && script_running {
+                continue;
+            }
+            let kind = if job.script { StepKind::Script } else { StepKind::Command };
+            steps.push(Step { kind, title: job.title.clone(), started: job.started });
+        }
+        steps.sort_by_key(|s| std::cmp::Reverse(s.started));
+        Activity { writing: steps.is_empty() && writing.unwrap_or(false), steps }
     }
     pub(crate) fn messages(&self) -> &[StoredMessage] {
         &self.messages
@@ -773,7 +909,7 @@ impl Conversation {
         if matches!(tool.status, WireToolStatus::Streaming) {
             tool.status = WireToolStatus::Running;
         }
-        self.dirty = true;
+        self.touch(assistant_id);
         self.recompute_bytes_and_trim();
     }
 
@@ -781,11 +917,16 @@ impl Conversation {
         self.links_changed = true;
         let a = self.ensure_assistant(assistant_id, None);
         let tool = a.ensure_tool_part(call_id, None, None);
+        // A progress frame that arrives after the call's end is older than its final metadata:
+        // applying it would bring back calls the end already settled.
+        if tool.is_settled() {
+            return;
+        }
         tool.apply_metadata(metadata);
         if matches!(tool.status, WireToolStatus::Streaming) {
             tool.status = WireToolStatus::Running;
         }
-        self.dirty = true;
+        self.touch(assistant_id);
         self.recompute_bytes_and_trim();
     }
 
@@ -809,7 +950,7 @@ impl Conversation {
             }
         }
         tool.apply_metadata(metadata);
-        self.dirty = true;
+        self.touch(assistant_id);
         self.recompute_bytes_and_trim();
     }
 
@@ -837,8 +978,35 @@ impl Conversation {
             tool.error = Some(truncate_output(&err));
         }
         tool.apply_metadata(metadata);
-        self.dirty = true;
+        self.touch(assistant_id);
         self.recompute_bytes_and_trim();
+    }
+
+    /// Marks a live change to a message, so a history read that started before it cannot roll it
+    /// back (`apply_newest_snapshot`'s `min_preserve_seq`).
+    fn touch(&mut self, assistant_id: &str) {
+        let seq = self.bump_seq();
+        if let Some(&idx) = self.index.get(assistant_id) {
+            self.messages[idx].mutated_at = seq;
+        }
+        self.dirty = true;
+    }
+
+    /// A tool call in a step that has ended (or in any step, with `None`) still reads as streaming
+    /// or running. OpenCode settles every call before it ends the step, so such a call missed its
+    /// end event and only a fresh read of the history can tell how it ended.
+    pub(super) fn has_unsettled_tools(&self, assistant_id: Option<&str>) -> bool {
+        let unsettled = |msg: &StoredMessage| match &msg.body {
+            MessageBody::Assistant(a) => a.parts.iter().any(|p| match &p.kind {
+                AssistantPartKind::Tool(tool) => !tool.is_settled(),
+                _ => false,
+            }),
+            _ => false,
+        };
+        match assistant_id {
+            Some(id) => self.index.get(id).is_some_and(|&idx| unsettled(&self.messages[idx])),
+            None => self.messages.iter().any(unsettled),
+        }
     }
 
     // ---- Snapshots (`GET /message` and `GET /message/{id}`) ------------------------------------
@@ -1836,13 +2004,16 @@ fn merge_wire_part(
             AssistantPart { key, slot, kind: AssistantPartKind::Text(stream) }
         }
         ParsedWirePart::Tool(mut tool) => {
-            // Preserve live inner_calls if a mid-stream snapshot somehow lacked them.
-            if tool.inner_calls.is_empty()
-                && let Some(AssistantPart { kind: AssistantPartKind::Tool(prev), .. }) = existing
-                && !prev.inner_calls.is_empty()
-                && matches!(tool.status, WireToolStatus::Streaming | WireToolStatus::Running)
-            {
-                tool.inner_calls = prev.inner_calls;
+            if let Some(AssistantPart { kind: AssistantPartKind::Tool(prev), .. }) = existing {
+                // A read taken before the call's end can arrive after it (a gap poll racing the
+                // event stream). A call never leaves `completed` or `error`, so keep the end.
+                if prev.is_settled() && !tool.is_settled() {
+                    return AssistantPart { key, slot, kind: AssistantPartKind::Tool(prev) };
+                }
+                // Preserve live inner_calls if a mid-stream snapshot somehow lacked them.
+                if tool.inner_calls.is_empty() && !prev.inner_calls.is_empty() && !tool.is_settled() {
+                    tool.inner_calls = prev.inner_calls;
+                }
             }
             AssistantPart { key, slot, kind: AssistantPartKind::Tool(tool) }
         }

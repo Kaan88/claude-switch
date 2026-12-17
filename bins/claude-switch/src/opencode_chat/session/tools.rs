@@ -108,6 +108,11 @@ impl ToolPart {
         is_codemode_name(&self.raw_name)
     }
 
+    /// The call has its final state (`completed` or `error`); OpenCode never moves it back.
+    pub(super) fn is_settled(&self) -> bool {
+        matches!(self.status, WireToolStatus::Completed | WireToolStatus::Error)
+    }
+
     pub(super) fn duration_ms(&self) -> Option<u64> {
         let end = self.completed_ms?;
         let start = self.ran_ms.or(self.created_ms)?;
@@ -285,14 +290,15 @@ impl ToolPart {
             .iter()
             .enumerate()
             .map(|(idx, call)| {
-                let state = match call.status.as_str() {
-                    "running" => ToolState::Running,
-                    "error" | "interrupted" => ToolState::Failed,
-                    "completed" => ToolState::Ok,
-                    _ if matches!(self.status, WireToolStatus::Streaming | WireToolStatus::Running) => {
-                        ToolState::Running
-                    }
-                    _ => ToolState::Ok,
+                // A settled script settles its calls: its last `toolCalls` list can still hold
+                // a call as "running" (the list was taken before that call's own end), and
+                // OpenCode counts it as done. The Shells panel reads them the same way.
+                let state = match (call.status.as_str(), self.status) {
+                    ("error" | "interrupted", _) => ToolState::Failed,
+                    ("completed", _) => ToolState::Ok,
+                    (_, WireToolStatus::Error) => ToolState::Failed,
+                    (_, WireToolStatus::Completed) => ToolState::Ok,
+                    _ => ToolState::Running,
                 };
                 let input = call.input.as_ref();
                 let mapped = map_tool_name(&call.tool, input);
@@ -950,7 +956,7 @@ fn extract_inner_metadata_output(metadata: Option<&Value>, max_bytes: usize) -> 
     }
 }
 
-fn extract_path(input: Option<&Value>) -> Option<String> {
+pub(super) fn extract_path(input: Option<&Value>) -> Option<String> {
     let obj = input?.as_object()?;
     for key in ["path", "filePath", "file_path", "file"] {
         if let Some(p) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= MAX_PATH_BYTES) {
@@ -960,7 +966,7 @@ fn extract_path(input: Option<&Value>) -> Option<String> {
     None
 }
 
-fn first_string_field(input: Option<&Value>) -> Option<&str> {
+pub(super) fn first_string_field(input: Option<&Value>) -> Option<&str> {
     let obj = input?.as_object()?;
     for key in ["command", "path", "url", "query", "pattern", "description", "text"] {
         if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {

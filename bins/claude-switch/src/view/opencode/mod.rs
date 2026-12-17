@@ -6,6 +6,7 @@
 mod actions_shots;
 #[cfg(test)]
 mod actions_tests;
+mod activity;
 mod asks;
 mod composer;
 mod panel;
@@ -1299,6 +1300,7 @@ impl OpenCodePane {
         {
             let waiting = self.model.agent.is_none();
             self.ui.set_working(waiting.then(|| Footer { label: "Waiting for subagents".into(), stop: None }));
+            self.ui.set_working_detail(None);
             self.working_deadline = None;
             return;
         }
@@ -1315,9 +1317,15 @@ impl OpenCodePane {
                 format!("Working… ({elapsed})")
             };
             self.ui.set_working(Some(Footer { label, stop: None }));
+            // What runs now, timed on the same redraws as the turn's own timer.
+            let working = self.status.run == RunState::Running && !compacting;
+            self.ui.set_working_detail(
+                working.then(|| activity::line(&self.status.activity, activity::now_ms())).flatten(),
+            );
             self.working_deadline = (!asking && self.window_focused).then(|| since + Duration::from_secs(age + 1));
         } else {
             self.ui.set_working(None);
+            self.ui.set_working_detail(None);
             self.working_deadline = None;
         }
     }

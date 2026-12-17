@@ -184,6 +184,8 @@ pub struct Ui {
     chat_scroll_wake: Option<Instant>,
     mouse: (f32, f32),
     working: Option<Footer>,
+    /// What runs now, after the working line's time (an OpenCode chat's running command).
+    working_detail: Option<String>,
     /// The code block or paste copied last, so its button can say so without copying big text.
     copied: Option<Arc<str>>,
     /// The docked Markdown panel's width and reading width, the window's, given by the host.
@@ -655,6 +657,16 @@ impl Ui {
         }
     }
 
+    /// What runs now, said after the working line's time ("Running cargo test · 12s").
+    pub(super) fn set_working_detail(&mut self, detail: Option<String>) -> bool {
+        if self.working_detail == detail {
+            false
+        } else {
+            self.working_detail = detail;
+            true
+        }
+    }
+
     /// The left edge and width of the conversation's text between `x` and `x + width`: in Chat,
     /// the reading column beside the docked panel; elsewhere the whole width.
     fn text_column(&self, x: f32, width: f32) -> (f32, f32) {
@@ -1086,9 +1098,13 @@ impl Ui {
         let pulse = self.working_visible && !super::chat::question::waits_for_user(&work.label);
         let alpha = if pulse { self.motion.working() } else { 1.0 };
         let bounds = Rect::new(body.x, cy - 13.0, room, 26.0);
+        let detail = self.working_detail.as_deref();
         mdshared_ui::anim::pop(p, bounds, alpha, (0.0, 0.0), |p| {
             let text = mdshared_ui::gfx::mix(pal.text, pal.accent, 1.0 - alpha);
-            super::working::draw_chat_line(p, &Palette { text, ..*pal }, body.x, cy, &work.label, room);
+            let end = super::working::draw_chat_line(p, &Palette { text, ..*pal }, body.x, cy, &work.label, room);
+            if let Some(detail) = detail {
+                super::working::draw_detail(p, pal, end, cy, detail, body.x + room);
+            }
         });
         p.restore(clip);
     }

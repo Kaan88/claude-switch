@@ -6,6 +6,7 @@ mod ancestry;
 mod asks;
 mod child_reads;
 mod children;
+mod jobs;
 pub(crate) mod listing;
 pub(crate) mod reducer;
 mod send;
@@ -249,6 +250,8 @@ pub struct Chat {
     read_retries: Vec<(Instant, u32, Request, PendingCall)>,
     read_attempts: HashMap<u64, u32>,
     conversation: Conversation,
+    /// OpenCode's shells and Code Mode scripts for this session (`shell.*`, `experimental.job.*`).
+    jobs: jobs::Jobs,
     outbox: Outbox,
     asks: AsksState,
     panels: PanelTracker,
@@ -343,6 +346,7 @@ impl Chat {
             read_retries: vec![],
             read_attempts: HashMap::new(),
             conversation: Conversation::default(),
+            jobs: jobs::Jobs::default(),
             outbox,
             asks: AsksState::default(),
             panels,
@@ -534,6 +538,8 @@ impl Chat {
             self.return_prompt(id, raw, effects);
         }
         self.conversation.loading_earlier = false;
+        // Exits sent while the stream was down are lost; do not show those shells as running.
+        self.jobs.forget_running();
         self.in_flight_agent = None;
         self.in_flight_model = None;
 
@@ -920,6 +926,9 @@ impl Chat {
                             .unwrap_or_else(|| format!("idle_{outcome}"));
                         self.conversation.record_execution_end_notice(synthetic_id, outcome, step_err, created_ms);
                     }
+                    if self.conversation.has_unsettled_tools(None) {
+                        self.refresh_unsettled_tools(effects);
+                    }
                     // If a resent already-delivered prompt stayed Queued during a no-op run
                     // (contract §9), reconcile Inbox + Messages now.
                     if self.outbox.has_queued()
@@ -1096,6 +1105,9 @@ impl Chat {
                     let tokens = data.get("tokens").and_then(parse_token_breakdown);
                     let cost = data.get("cost").and_then(parse_cost_nanos);
                     transcript.on_step_ended(mid, tokens, cost);
+                    if !selected && self.conversation.has_unsettled_tools(Some(mid)) {
+                        self.refresh_unsettled_tools(effects);
+                    }
                 }
             }
             "session.step.failed" => {
@@ -1251,9 +1263,13 @@ impl Chat {
                     self.asks.mark_settled(kind, sid, id, outcome);
                 }
             }
-            // Unknown or non-conversation events (instructions, shell.created,
-            // experimental.job.updated, tool.durable, step.first-token, step.streamed, etc.)
-            // are safely ignored by the conversation reducer.
+            "shell.created" | "shell.exited" | "experimental.job.updated" => {
+                let main = self.session.clone();
+                self.jobs.on_event(ev_type, data, created_ms, |sid| main.as_deref() == Some(sid));
+            }
+            // Unknown or non-conversation events (instructions, tool.durable,
+            // step.first-token, step.streamed, etc.) are safely ignored by the conversation
+            // reducer.
             _ => {}
         }
         self.panels.on_event(now, ev_type, event, self.session.as_deref(), &self.conversation, self.model.as_ref());
@@ -3286,6 +3302,22 @@ impl Chat {
         matches!((self.session.as_deref(), sid), (Some(a), Some(b)) if a == b)
     }
 
+    /// A tool call outlived its step or turn: its end event was missed. Read the history again
+    /// (once at a time) so the call shows how it really ended.
+    fn refresh_unsettled_tools(&mut self, effects: &mut Vec<Effect>) {
+        if !self.connected || self.pending_calls.values().any(|c| matches!(c, PendingCall::RefreshMessages { .. })) {
+            return;
+        }
+        let Some(session) = self.session.clone() else { return };
+        let generation = self.generation;
+        let snapshot_seq = self.conversation.mutation_seq();
+        self.call(
+            effects,
+            Request::Messages { session, cursor: None },
+            PendingCall::RefreshMessages { generation, snapshot_seq },
+        );
+    }
+
     fn record_seen_event(&mut self, id: &str) -> bool {
         if !self.seen_events.insert(id.to_owned()) {
             return false;
@@ -3494,13 +3526,18 @@ impl Chat {
             session_sync_pending: self.session_sync_pending(),
             notice: if self.wrong_location { Some(listing::WRONG_LOCATION.into()) } else { self.notice.clone() },
             acknowledged_operation: self.acknowledged_operation,
+            activity: if self.run == RunState::Running && !self.wrong_location {
+                self.conversation.activity(&self.jobs)
+            } else {
+                Default::default()
+            },
             panels: {
                 let mut panel = self.panels.snapshot();
                 panel.viewing = self.children.open.as_ref().map(|r| r.id.clone());
                 panel.child_error = self.children.open.as_ref().is_some_and(|r| r.error);
                 if !self.wrong_location {
                     panel.children = self.children.snapshot(&self.asks);
-                    panel.shells = self.conversation.shells();
+                    panel.shells = self.conversation.shells(&self.jobs);
                     // Interrupted history can retain the last running part indefinitely.
                     if self.run == RunState::Broken {
                         for shell in &mut panel.shells {

@@ -236,7 +236,8 @@ pub(super) const CHAT_LINE: f32 = 34.0;
 
 /// Chat's working line, where the next text will appear: the CLI's glyph in the accent (the
 /// Claude mark when the line has none), its word in the text colour, then the timer and the token
-/// count, fainter. The glyph and every digit keep fixed slots, as in `draw_line`.
+/// count, fainter. The glyph and every digit keep fixed slots, as in `draw_line`. Returns where
+/// the drawn text ends.
 pub(super) fn draw_chat_line(
     p: &mut Painter,
     pal: &mdshared_ui::theme::Palette,
@@ -244,7 +245,7 @@ pub(super) fn draw_chat_line(
     cy: f32,
     label: &str,
     max: f32,
-) {
+) -> f32 {
     const GLYPH: f32 = 16.0;
     const WORD: f32 = 14.5;
     const REST: f32 = 12.5;
@@ -256,19 +257,41 @@ pub(super) fn draw_chat_line(
     let mut at = x + slot + 7.0;
     at += p.text(Face::Ui, WORD, at, cy, word, pal.text, (x + max - at).max(0.0));
     if rest.is_empty() {
-        return;
+        return at;
     }
     at += 10.0;
     let digit = ('0'..='9').map(|d| p.measure(Face::Ui, REST, d.encode_utf8(&mut [0; 4]))).fold(0.0, f32::max);
     let mut pieces = Vec::new();
     let end = runs(rest, at, digit, &mut |t| p.measure(Face::Ui, REST, t), &mut pieces);
     if end > x + max {
-        return;
+        return at;
     }
     for (px, text, slot) in pieces {
         let offset = slot.map_or(0.0, |w| (w - p.measure(Face::Ui, REST, text)) / 2.0);
         p.text(Face::Ui, REST, px + offset, cy + 0.5, text, pal.faint, f32::INFINITY);
     }
+    end
+}
+
+/// What runs now, after the working line that ended at `x` ("· Running cargo test · 12s"), in
+/// the muted colour and elided before `right`.
+pub(super) fn draw_detail(
+    p: &mut Painter,
+    pal: &mdshared_ui::theme::Palette,
+    x: f32,
+    cy: f32,
+    detail: &str,
+    right: f32,
+) {
+    const SIZE: f32 = 12.5;
+    let dot = p.measure(Face::Ui, SIZE, "·");
+    let at = x + 8.0;
+    if at + dot + 8.0 + 24.0 > right {
+        return;
+    }
+    p.text(Face::Ui, SIZE, at, cy + 0.5, "·", pal.faint, f32::INFINITY);
+    let at = at + dot + 8.0;
+    p.text(Face::Ui, SIZE, at, cy + 0.5, detail, pal.muted, right - at);
 }
 
 /// A copied CLI row that starts with a spinner glyph and a space ("✻ Scanning local sessions…"):
