@@ -299,6 +299,68 @@ pub(crate) struct Conversation {
 }
 
 impl Conversation {
+    /// The most recent shell and script calls, including the calls inside
+    /// Code Mode. A final outer result supersedes stale running progress.
+    pub(super) fn shells(&self) -> Vec<crate::opencode_chat::panels::Shell> {
+        use super::tools::{WireToolStatus, map_tool_name, short_chars};
+        use crate::opencode_chat::panels::{ChildState as State, Shell};
+        let mut result = Vec::new();
+        let end =
+            self.revert_boundary.as_ref().and_then(|id| self.index.get(id)).copied().unwrap_or(self.messages.len());
+        for msg in self.messages()[..end].iter().rev() {
+            let MessageBody::Assistant(a) = &msg.body else { continue };
+            for part in a.parts.iter().rev() {
+                let AssistantPartKind::Tool(tool) = &part.kind else { continue };
+                let state = match tool.status {
+                    WireToolStatus::Streaming => continue,
+                    WireToolStatus::Running => State::Running,
+                    WireToolStatus::Completed
+                        if !tool.metadata_error && !tool.inner_calls.iter().any(|c| c.status == "error") =>
+                    {
+                        State::Finished
+                    }
+                    _ => State::Failed,
+                };
+                let started = tool.ran_ms.or(tool.created_ms).or(msg.created_ms);
+                let mut push = |raw: &str, input: Option<&Value>, state: State| {
+                    if result.len() >= 512 {
+                        return;
+                    }
+                    let mapped = map_tool_name(raw, input);
+                    let script = match mapped.as_str() {
+                        "Bash" => false,
+                        "Script" | "Bun" => true,
+                        _ if raw.eq_ignore_ascii_case("bun") && mapped.starts_with("Bun.") => true,
+                        _ => return,
+                    };
+
+                    let title = input
+                        .and_then(|v| v[if script { "code" } else { "command" }].as_str())
+                        .and_then(|s| s.lines().map(str::trim).find(|s| !s.is_empty()))
+                        .unwrap_or(if script { "Code Mode script" } else { "Shell" });
+                    result.push(Shell {
+                        script,
+                        title: short_chars(title, 140),
+                        started,
+                        state,
+                        ended: tool.completed_ms,
+                    });
+                };
+                push(&tool.raw_name, tool.input.as_ref(), state);
+                for inner in &tool.inner_calls {
+                    let inner_state = match inner.status.as_str() {
+                        "completed" => State::Finished,
+                        "error" => State::Failed,
+                        "interrupted" => State::Stopped,
+                        _ => state,
+                    };
+                    push(&inner.tool, inner.input.as_ref(), inner_state);
+                }
+            }
+        }
+        result.sort_by_key(|s| !s.state.active());
+        result
+    }
     pub(crate) fn messages(&self) -> &[StoredMessage] {
         &self.messages
     }

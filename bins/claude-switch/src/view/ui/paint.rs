@@ -120,7 +120,15 @@ impl Ui {
                     let hot = frame_hit(head, action);
                     let jumped = self.tool_jump.is_some_and(|(id, _)| row.id == Id::Tool(id));
                     if compact_agent || !row.compact.is_empty() {
-                        draw_compact(p, pal, head, row, hot, compact_agent);
+                        draw_compact(
+                            p,
+                            pal,
+                            head,
+                            row,
+                            hot,
+                            compact_agent,
+                            self.diff.unwrap_or_else(|| crate::view::look::Diff::fallback(pal)).on(pal.page).add,
+                        );
                     } else if row.style == Style::Edit {
                         let colours = self.diff.unwrap_or_else(|| crate::view::look::Diff::fallback(pal));
                         draw_edit(p, pal, colours, frame, row, hot, jumped);
@@ -462,14 +470,28 @@ struct ToolLook {
     reserve: f32,
 }
 
-fn draw_compact(p: &mut Painter, pal: &Palette, r: Rect, row: &Row, hot: bool, agent: bool) {
+fn draw_compact(
+    p: &mut Painter,
+    pal: &Palette,
+    r: Rect,
+    row: &Row,
+    hot: bool,
+    agent: bool,
+    success: mdshared_ui::gfx::Rgb,
+) {
     if hot {
         p.rbox(r, 5., pal.hover);
     }
     let mut x = r.x + 4.;
     let cy = r.cy();
     if agent {
-        let ink = if matches!(row.tone, Tone::Warning) { pal.danger } else { pal.accent };
+        let ink = if row.title == "Completed" {
+            success
+        } else if matches!(row.tone, Tone::Warning) {
+            pal.danger
+        } else {
+            pal.accent
+        };
         p.rbox(Rect::new(x, cy - 8., 3., 16.), 1.5, ink);
         x += 10.;
         x += p.text(Face::Semibold, 13., x, cy, &row.title, ink, r.w * 0.35) + 10.;

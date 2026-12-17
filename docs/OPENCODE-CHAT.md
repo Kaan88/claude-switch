@@ -11,12 +11,18 @@ thinking and other tools start folded. Code Mode contributes its inner actions. 
 script keeps a failure badge on the summary. Notices fold together. Assistant commentary
 and subagents have their own rows.
 
-The Agents rail lists up to 64 confirmed descendants, including nested agents. Switch
+The side panel uses the same tabs and count badges as Claude chat. Tasks shows
+OpenCode to-dos, Files opens the latest turn's diffs, and Shells lists recent commands
+and scripts, including Code Mode's inner shell calls. The panel keeps up to 512 calls
+and puts running work first. Command output stays in the transcript. Context and
+cost, Magic Context and MCP remain below the selected tab.
+
+The Agents tab lists up to 64 confirmed descendants, including nested agents. Switch
 checks parent links on creation and walks paginated child lists on attach and reconnect.
 A completed launch can still mean the child is running. Its execution events, pending
 requests and the parent's synthetic background result update its state.
 
-Click an agent in the rail or timeline to read its messages and live updates. Back returns
+Click an agent in the panel or timeline to read its messages and live updates. Back returns
 to the root conversation. Only the selected child's history is loaded. The root keeps
 its draft and queue, and permission and question replies still go to the asking session.
 Children stay out of Sessions and Ctrl+K.

@@ -965,7 +965,11 @@ impl OpenCodePane {
             self.draw_find_bar(p, pal, conv_rect, focused);
         }
 
-        if self.window_focused && side_w > 0. && self.status.panels.children.iter().any(|c| c.state.active()) {
+        if self.window_focused
+            && side_w > 0.
+            && (self.status.panels.children.iter().any(|c| c.state.active())
+                || self.status.panels.shells.iter().any(|s| s.state.active()))
+        {
             self.working_deadline = Some(now + Duration::from_secs(1));
         } else if !self.ui.working_visible {
             self.working_deadline = None;

@@ -48,6 +48,7 @@ impl Children {
         }
         let started = created.or_else(|| v["time"]["created"].as_i64()).unwrap_or_default();
         let mut row = Child {
+            model: parse_model_ref(&v["model"]),
             id: id.into(),
             parent: parent.into(),
             name: v["agent"].as_str().unwrap_or("Subagent").chars().take(80).collect(),

@@ -2213,6 +2213,7 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     let port = FakePort::new();
     let mut st = ready_status();
     st.panels = PanelSnapshot {
+        shells: vec![],
         children: vec![],
         viewing: None,
         child_error: false,
@@ -2331,6 +2332,9 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
 
     // Clicking a changed file opens DiffOverlay and Escape closes it.
     draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    let files = pane.panel.tab_rect(crate::view::chat::Side::Files).unwrap();
+    click(&mut pane, files, now);
+    draw_frame(&mut pane, &pal, 1180., 720., 1., now);
     let file_r = pane.panel.file_hit_rect(0).expect("first changed file row");
     pane.pointer_press(file_r.cx(), file_r.cy(), Button::Left, 1, Mods::default(), now);
     pane.pointer_release(file_r.cx(), file_r.cy(), Button::Left, Mods::default(), now);
@@ -2717,4 +2721,40 @@ mod history {
     fn ten_tabs_recover_from_history_queue_overflow() {
         restore(Some(16));
     }
+}
+
+#[test]
+fn agents_tab_opens_read_only_and_preserves_root_draft() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    use crate::view::chat::Side;
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.panels.children.push(Child {
+        id: "ses_child".into(),
+        name: "general".into(),
+        state: ChildState::Running,
+        ..Default::default()
+    });
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "keep this".into());
+    let now = Instant::now();
+    for side in [Side::Shells, Side::Tasks, Side::Files, Side::Agents] {
+        draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
+        let r = pane.panel.tab_rect(side).unwrap();
+        click(&mut pane, r, now);
+    }
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
+    let r = pane.panel.child_rect().unwrap();
+    click(&mut pane, r, now);
+    assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
+    st.panels.viewing = Some("ses_child".into());
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
+    pane.text("ignored", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(pane.draft(), "keep this");
+    assert!(port.take_commands().is_empty());
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::ViewChild(None)]);
 }

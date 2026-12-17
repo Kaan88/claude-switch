@@ -3065,6 +3065,7 @@ impl Chat {
                 panel.child_error = self.children.open.as_ref().is_some_and(|r| r.error);
                 if !self.wrong_location {
                     panel.children = self.children.rows.clone();
+                    panel.shells = self.conversation.shells();
                     let asks = self.asks.snapshot();
                     for row in &mut panel.children {
                         if asks.iter().any(|a| a.key().session == row.id) {

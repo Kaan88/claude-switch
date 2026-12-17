@@ -1,4 +1,4 @@
-//! OpenCode chat right-hand side panel (matching Claude Chat's side rail):
+//! OpenCode chat side panel. Claude’s tab strip and cards sit above the server details.
 //! 1. Context use (tokens, % of model limit, cost incl. descendants)
 //! 2. Magic Context (coloured stacked bar + rows + status detail popup; hidden when absent)
 //! 3. To-do list (derived from `todowrite`, with progress bar & status dots)
@@ -23,6 +23,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::Palette;
 
 use crate::opencode_chat::magic_context::SidebarSnapshot;
+use crate::opencode_chat::panels::ChildState;
 use crate::opencode_chat::panels::{
     ContextUsage, DiffLoadState, FileDiffStatus, MagicContextSidebarState, McpLoadState, McpStatus, PanelSnapshot,
     TodoStatus,
@@ -30,6 +31,12 @@ use crate::opencode_chat::panels::{
 use crate::opencode_chat::types::Command;
 use crate::view::look;
 use crate::view::scroll::{GUTTER, Press, Scrollbar, Visibility};
+use crate::view::{
+    agent_card::{self, Card},
+    agent_status,
+    chat::Side,
+    segment::{Count, Segment, State, wrapped_rects},
+};
 
 use self::diff_view::DiffOverlay;
 use self::magic_popup::{MagicContextPopup, PopupAction};
@@ -63,9 +70,7 @@ pub(super) struct CategorySegment {
 pub(super) enum Section {
     Context,
     MagicContext,
-    Agents,
-    Todos,
-    Files,
+
     Mcp,
 }
 
@@ -80,6 +85,7 @@ pub(super) enum PanelEvent {
 enum PanelHit {
     ToggleChip,
     CloseRail,
+    Tab(Side),
     Fold(Section),
     Child(usize),
     Todo(usize),
@@ -95,6 +101,7 @@ enum PanelHit {
 pub(super) struct SidePanel {
     /// `None` = auto (open on wide screens when panel has content); `Some(bool)` = user choice.
     choice: Option<bool>,
+    side: Option<Side>,
     folded: BTreeSet<Section>,
     expanded_todos: BTreeSet<usize>,
     offset: f32,
@@ -112,6 +119,26 @@ pub(super) struct SidePanel {
     magic_popup: MagicContextPopup,
 }
 
+fn status(s: ChildState) -> agent_status::Status {
+    use agent_status::State;
+    let (state, word) = match s {
+        ChildState::Running => (State::Running, "Running"),
+        ChildState::Waiting => (State::Waiting, "Waiting"),
+        ChildState::Finished => (State::Finished, "Finished"),
+        ChildState::Failed => (State::Stopped, "Failed"),
+        ChildState::Stopped => (State::Stopped, "Stopped"),
+        ChildState::Unknown => (State::Unknown, "Unknown"),
+    };
+    agent_status::Status { state, word, why: "OpenCode session activity" }
+}
+fn draw_card(p: &mut Painter, pal: &Palette, r: Rect, card: Card, hot: bool, opens: bool) {
+    let frame = Rect::new(r.x, r.y, r.w, r.h - agent_card::GAP);
+    card.paint_heading(p, pal, frame, hot, opens, false);
+    let d = Card::detail_rect(frame);
+    for (i, line) in card.detail.lines().take(if opens { 3 } else { 1 }).enumerate() {
+        p.text(Face::Ui, agent_card::DETAIL_SIZE, d.x, d.y + 9. + 20. * i as f32, line, pal.text, d.w);
+    }
+}
 impl SidePanel {
     /// Computes the right-hand rail width for `area` (0 when hidden or window too narrow).
     /// Matches Claude Chat's `Layout::panel_width` (`(area.w * 0.24).clamp(252.0, 300.0)`).
@@ -160,6 +187,14 @@ impl SidePanel {
         self.hits.iter().rev().find_map(|(r, h)| (*h == PanelHit::CloseRail).then_some(*r))
     }
 
+    #[cfg(test)]
+    pub fn child_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::Child(_)).then_some(*r))
+    }
+    #[cfg(test)]
+    pub fn tab_rect(&self, side: Side) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, h)| (*h == PanelHit::Tab(side)).then_some(*r))
+    }
     #[cfg(test)]
     pub fn file_hit_rect(&self, index: usize) -> Option<Rect> {
         self.hits.iter().rev().find_map(|(r, h)| (*h == PanelHit::File(index)).then_some(*r))
@@ -311,6 +346,11 @@ impl SidePanel {
                 self.choice = Some(false);
                 Some(PanelEvent::Redraw)
             }
+            PanelHit::Tab(side) => {
+                self.side = Some(side);
+                self.offset = 0.;
+                Some(PanelEvent::Redraw)
+            }
             PanelHit::Fold(sec) => {
                 if !self.folded.remove(&sec) {
                     self.folded.insert(sec);
@@ -456,11 +496,55 @@ impl SidePanel {
         p.text(Face::Semibold, 12.0, head.x + 12.0, head.cy(), "Session details", pal.muted, (head.w - 48.0).max(0.0));
         p.fill(Rect::new(head.x, head.bottom(), head.w, p.px()), pal.line);
 
+        let count = |running, total| Some(Count { running, total });
+        let files = match &panels.diff {
+            DiffLoadState::Ready(files) => count(0, files.len()),
+            DiffLoadState::Idle => count(0, 0),
+            _ => None,
+        };
+        let tabs = [
+            (Side::Tasks, Segment::new(p, "Tasks", count(0, panels.todos.len()))),
+            (
+                Side::Agents,
+                Segment::new(
+                    p,
+                    "Agents",
+                    count(panels.children.iter().filter(|c| c.state.active()).count(), panels.children.len()),
+                ),
+            ),
+            (
+                Side::Shells,
+                Segment::new(
+                    p,
+                    "Shells",
+                    count(panels.shells.iter().filter(|c| c.state.active()).count(), panels.shells.len()),
+                ),
+            ),
+            (Side::Files, Segment::new(p, "Files", files)),
+        ];
+        let row = Rect::new(head.x + 7., head.bottom() + 5., head.w - 14., side_area.h);
+        let rects = wrapped_rects(row, p.px(), &tabs);
+        let mut top = row.y;
+        for ((side, tab), r) in tabs.into_iter().zip(rects) {
+            let hit = PanelHit::Tab(side);
+            tab.draw(
+                p,
+                pal,
+                r,
+                State {
+                    selected: self.selected(panels) == side,
+                    hot: self.hover == Some(hit),
+                    pressed: self.pressed == Some(hit),
+                },
+            );
+            self.hits.push((r, hit));
+            top = r.bottom() + 6.;
+        }
         let body = Rect::new(
             side_area.x + 8.0,
-            head.bottom() + 4.0,
+            top,
             (side_area.w - 8.0 - GUTTER).max(1.0),
-            (side_area.h - HEADER_H - 8.0).max(0.0),
+            (side_area.bottom() - top - 4.).max(0.),
         );
         self.body_rect = body;
         if body.w <= 20.0 || body.h <= 0.0 {
@@ -555,32 +639,40 @@ impl SidePanel {
                 }
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
-                    let hot = add_hit(r, PanelHit::Child(*i));
-                    if hot || panels.viewing.as_ref() == Some(&c.id) {
-                        p.rbox(r, 5., if hot { pal.hover } else { pal.on });
-                    }
-                    let color = if c.state.active() {
-                        pal.accent
-                    } else if c.state == crate::opencode_chat::panels::ChildState::Failed {
-                        pal.danger
-                    } else {
-                        pal.muted
-                    };
-                    let age = if c.started > 0 && (c.state.active() || c.ended.is_some()) {
-                        format!(
-                            "  {}",
-                            super::format_elapsed(
-                                (c.ended.unwrap_or(now_ms).saturating_sub(c.started).max(0) / 1000) as u64
-                            )
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let w =
-                        p.text_right(Face::Ui, 11.5, r.right() - 6., r.y + 12., &format!("{:?}{age}", c.state), color);
-                    p.rbox(Rect::new(r.x + 5., r.y + 6., 3., 29.), 1.5, color);
-                    p.text(Face::Semibold, 12., r.x + 14., r.y + 12., &c.name, pal.text, (r.w - w - 24.).max(0.));
-                    p.text(Face::Ui, 11.5, r.x + 14., r.y + 29., first_line(&c.title), pal.muted, r.w - 20.);
+                    let hot = add_hit(r, PanelHit::Child(*i)) || panels.viewing.as_ref() == Some(&c.id);
+                    let model = c
+                        .model
+                        .as_ref()
+                        .map(|m| match &m.variant {
+                            Some(v) => format!("{} · {v}", m.id),
+                            None => m.id.clone(),
+                        })
+                        .unwrap_or_default();
+                    let identity = format!("Subagent · {}", c.id);
+                    let detail = [first_line(&model), first_line(&c.title), &identity]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let card = Card::from_session(
+                        c.name.clone(),
+                        detail,
+                        status(c.state),
+                        (c.started > 0).then_some(c.started),
+                        c.ended,
+                    );
+                    draw_card(p, pal, r, card, hot, true);
+                }
+                RailRow::Shell(i) => {
+                    let shell = &panels.shells[*i];
+                    let card = Card::from_session(
+                        if shell.script { "Script" } else { "Shell" }.into(),
+                        shell.title.clone(),
+                        status(shell.state),
+                        shell.started,
+                        shell.ended,
+                    );
+                    draw_card(p, pal, r, card, false, false);
                 }
                 RailRow::Todo { index, label, status, expanded } => {
                     let row_r = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
@@ -731,6 +823,21 @@ impl SidePanel {
         }
     }
 
+    fn selected(&self, panels: &PanelSnapshot) -> Side {
+        self.side.unwrap_or_else(|| {
+            if !panels.children.is_empty() {
+                Side::Agents
+            } else if panels.shells.iter().any(|s| s.state.active()) {
+                Side::Shells
+            } else if !panels.todos.is_empty() {
+                Side::Tasks
+            } else if !panels.shells.is_empty() {
+                Side::Shells
+            } else {
+                Side::Files
+            }
+        })
+    }
     fn build_rows(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32, now_ms: i64) -> RailRows {
         let mut out = RailRows::default();
         let text_w = (width - 12.0).max(40.0);
@@ -745,19 +852,87 @@ impl SidePanel {
             !folded
         };
 
-        let active = panels.children.iter().filter(|c| c.state.active()).count();
-        if !panels.children.is_empty()
-            && push_section(
-                &mut out,
-                Section::Agents,
-                "Agents",
-                if active > 0 { format!("{active} active") } else { panels.children.len().to_string() },
-            )
-        {
-            for i in 0..panels.children.len() {
-                out.push(41., RailRow::Child(i));
+        let side = self.selected(panels);
+        if side == Side::Agents {
+            let mut order = (0..panels.children.len()).collect::<Vec<_>>();
+            order.sort_by_key(|&i| {
+                let c = &panels.children[i];
+                (!c.state.active(), std::cmp::Reverse(c.started))
+            });
+            for i in order {
+                out.push(agent_card::HEAD + agent_card::BOTTOM + agent_card::GAP + 60., RailRow::Child(i));
             }
         }
+        if side == Side::Shells {
+            for i in 0..panels.shells.len() {
+                out.push(agent_card::HEAD + agent_card::BOTTOM + agent_card::GAP + 21., RailRow::Shell(i));
+            }
+        }
+        // 3. To-dos section (hidden when empty)
+        if side == Side::Tasks && !panels.todos.is_empty() {
+            let done = panels.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
+            let total = panels.todos.len();
+            out.push(12.0, RailRow::ProgressBar { fraction: done as f32 / total as f32, tone: BarTone::Accent });
+            for (idx, todo) in panels.todos.iter().enumerate() {
+                let expanded = self.expanded_todos.contains(&idx);
+                let first = first_line(&todo.content).to_owned();
+                out.push(ITEM_H, RailRow::Todo { index: idx, label: first, status: todo.status, expanded });
+                if expanded {
+                    let h = p.paragraph_height(Face::Ui, 11.0, text_w, &todo.content) + 6.0;
+                    out.push(h, RailRow::MutedNote(todo.content.clone()));
+                }
+            }
+        }
+
+        if side == Side::Files {
+            out.push(18.0, RailRow::MutedNote("Latest turn".to_owned()));
+            match &panels.diff {
+                DiffLoadState::Idle => {
+                    out.push(20.0, RailRow::MutedNote("No changes yet.".to_owned()));
+                }
+                DiffLoadState::Loading => {
+                    out.push(20.0, RailRow::MutedNote("Loading turn diff…".to_owned()));
+                }
+                DiffLoadState::Error(why) => {
+                    let h = p.paragraph_height(Face::Ui, 11.0, warn_w, why) + 6.0;
+                    out.push(h, RailRow::WarningLine { text: why.clone(), danger: false });
+                    out.push(26.0, RailRow::RetryButton { label: "Retry", hit: PanelHit::RefreshDiff });
+                }
+                DiffLoadState::Ready(files) if files.is_empty() => {
+                    out.push(20.0, RailRow::MutedNote("No file changes in latest turn.".to_owned()));
+                }
+                DiffLoadState::Ready(files) => {
+                    for (idx, f) in files.iter().enumerate() {
+                        let name = Path::new(&f.file).file_name().and_then(|s| s.to_str()).unwrap_or(&f.file);
+                        out.push(
+                            ITEM_H,
+                            RailRow::File {
+                                index: idx,
+                                name: first_line(name).to_owned(),
+                                status: f.status,
+                                added: f.additions,
+                                removed: f.deletions,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        if out.items.is_empty() {
+            out.push(
+                30.,
+                RailRow::MutedNote(
+                    match side {
+                        Side::Tasks => "No tasks yet.",
+                        Side::Agents => "No agents yet.",
+                        _ => "No shells or scripts yet.",
+                    }
+                    .into(),
+                ),
+            );
+        }
+        out.push(11., RailRow::Rule);
         // 1. Context section
         let ctx = &panels.context;
         let ctx_note = match ctx.percent {
@@ -1002,66 +1177,6 @@ impl SidePanel {
             }
         }
 
-        // 3. To-dos section (hidden when empty)
-        if !panels.todos.is_empty() {
-            let done = panels.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
-            let total = panels.todos.len();
-            if push_section(&mut out, Section::Todos, "To-dos", format!("{done} of {total}")) {
-                out.push(12.0, RailRow::ProgressBar { fraction: done as f32 / total as f32, tone: BarTone::Accent });
-                for (idx, todo) in panels.todos.iter().enumerate() {
-                    let expanded = self.expanded_todos.contains(&idx);
-                    let first = first_line(&todo.content).to_owned();
-                    out.push(ITEM_H, RailRow::Todo { index: idx, label: first, status: todo.status, expanded });
-                    if expanded {
-                        let h = p.paragraph_height(Face::Ui, 11.0, text_w, &todo.content) + 6.0;
-                        out.push(h, RailRow::MutedNote(todo.content.clone()));
-                    }
-                }
-            }
-        }
-
-        // 4. Changed files (Latest turn)
-        let files_note = match &panels.diff {
-            DiffLoadState::Idle => "0".to_owned(),
-            DiffLoadState::Loading => "…".to_owned(),
-            DiffLoadState::Ready(files) => files.len().to_string(),
-            DiffLoadState::Error(_) => "!".to_owned(),
-        };
-        if push_section(&mut out, Section::Files, "Changed files", files_note) {
-            out.push(18.0, RailRow::MutedNote("Latest turn".to_owned()));
-            match &panels.diff {
-                DiffLoadState::Idle => {
-                    out.push(20.0, RailRow::MutedNote("No changes yet.".to_owned()));
-                }
-                DiffLoadState::Loading => {
-                    out.push(20.0, RailRow::MutedNote("Loading turn diff…".to_owned()));
-                }
-                DiffLoadState::Error(why) => {
-                    let h = p.paragraph_height(Face::Ui, 11.0, warn_w, why) + 6.0;
-                    out.push(h, RailRow::WarningLine { text: why.clone(), danger: false });
-                    out.push(26.0, RailRow::RetryButton { label: "Retry", hit: PanelHit::RefreshDiff });
-                }
-                DiffLoadState::Ready(files) if files.is_empty() => {
-                    out.push(20.0, RailRow::MutedNote("No file changes in latest turn.".to_owned()));
-                }
-                DiffLoadState::Ready(files) => {
-                    for (idx, f) in files.iter().enumerate() {
-                        let name = Path::new(&f.file).file_name().and_then(|s| s.to_str()).unwrap_or(&f.file);
-                        out.push(
-                            ITEM_H,
-                            RailRow::File {
-                                index: idx,
-                                name: first_line(name).to_owned(),
-                                status: f.status,
-                                added: f.additions,
-                                removed: f.deletions,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
         // 5. MCP servers (status only; loading, empty, failed, needs-auth all visible)
         let mcp_note = match &panels.mcp {
             McpLoadState::Loading => "…".to_owned(),
@@ -1196,6 +1311,7 @@ enum RailRow {
     MagicCategory { color: Rgb, label: &'static str, value: String },
     MagicActions,
     Child(usize),
+    Shell(usize),
     Todo { index: usize, label: String, status: TodoStatus, expanded: bool },
     File { index: usize, name: String, status: FileDiffStatus, added: usize, removed: usize },
     Mcp { name: String, status_label: String, dot_tone: McpDotTone },

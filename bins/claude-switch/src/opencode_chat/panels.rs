@@ -209,6 +209,7 @@ pub enum MagicContextDetailState {
 /// Complete side-panel snapshot attached to [`crate::opencode_chat::types::Status`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSnapshot {
+    pub shells: Vec<Shell>,
     pub children: Vec<Child>,
     pub viewing: Option<String>,
     pub child_error: bool,
@@ -223,7 +224,8 @@ pub struct PanelSnapshot {
 impl PanelSnapshot {
     /// True when the side panel has meaningful data to show automatically on wide screens.
     pub fn has_content(&self) -> bool {
-        !self.children.is_empty()
+        !self.shells.is_empty()
+            || !self.children.is_empty()
             || self.context.tokens.is_some()
             || self.context.total_cost_nanos > 0
             || self.context.compacted_waiting
@@ -882,6 +884,7 @@ impl PanelTracker {
 
     pub fn snapshot(&self) -> PanelSnapshot {
         PanelSnapshot {
+            shells: vec![],
             children: Vec::new(),
             viewing: None,
             child_error: false,
@@ -950,6 +953,7 @@ impl ChildState {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Child {
+    pub model: Option<super::types::ModelRef>,
     pub id: String,
     pub parent: String,
     pub name: String,
@@ -957,4 +961,13 @@ pub struct Child {
     pub state: ChildState,
     pub started: i64,
     pub ended: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shell {
+    pub state: ChildState,
+    pub ended: Option<i64>,
+    pub script: bool,
+    pub title: String,
+    pub started: Option<i64>,
 }

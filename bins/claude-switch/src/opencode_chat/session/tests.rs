@@ -3580,3 +3580,27 @@ fn paged_descendants_are_confirmed_before_reading_and_child_stream_is_isolated()
         assert_eq!(h.status.panels.children[2].state, expected);
     }
 }
+
+#[test]
+fn shells_follow_recorded_direct_and_code_mode_progress() {
+    use crate::opencode_chat::panels::ChildState;
+    for version in ["2.5.1", "0.0.0-dev-1441"] {
+        for (name, script) in [("03a-tools-direct.jsonl", false), ("03b-tools-codemode.jsonl", true)] {
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: version.into() });
+            h.reply_all_sync_empty("ses_001");
+            let mut running = false;
+            for event in load_fixture(version, name).into_iter().filter_map(|l| l.event) {
+                h.feed(Input::Event { generation: 1, event });
+                let calls = &h.status.panels.shells;
+                running |= calls.iter().any(|s| !s.script && s.state.active())
+                    && (!script || calls.iter().any(|s| s.script && s.state.active()));
+            }
+            assert!(running, "{name} {version}");
+            let calls = &h.status.panels.shells;
+            assert!(calls.iter().any(|s| !s.script && s.title.contains("echo")));
+            assert_eq!(calls.iter().any(|s| s.script), script);
+            assert!(calls.iter().all(|s| s.state == ChildState::Finished));
+        }
+    }
+}

@@ -59,7 +59,11 @@ impl Rows<'_> {
                         if *state == ToolState::Failed { ChildState::Failed } else { ChildState::Unknown },
                         |a| a.state,
                     );
-                    row.title = format!("{status:?}");
+                    row.title = match status {
+                        ChildState::Running => "Updated".into(),
+                        ChildState::Finished => "Completed".into(),
+                        _ => format!("{status:?}"),
+                    };
                     row.target = agent.map_or_else(|| one_line(summary, 240), |a| format!("{} · {}", a.name, a.title));
                     row.kind = Kind::Agent;
                     row.tone = if status == ChildState::Failed { Tone::Warning } else { Tone::Accent };
