@@ -574,7 +574,7 @@ fn full_stack_save_and_restore_tab_with_unsent_message_does_not_auto_send() {
     st.opencode_pane_factory = Some(Box::new(move |attach, draft, wake| {
         let folder = attach.folder.clone();
         let port = hub_clone.open(attach.clone(), Box::new(Chat::new(attach)), move || wake());
-        Box::new(OpenCodePane::new(port, folder, draft.unwrap_or_default().full))
+        Box::new(OpenCodePane::new(port, folder, draft.unwrap_or_default().prompt.full))
     }));
     let initial = Attach {
         folder: folder.clone(),

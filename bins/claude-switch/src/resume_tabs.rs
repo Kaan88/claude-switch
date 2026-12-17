@@ -11,7 +11,7 @@ use mdshared_app::job::Job;
 use serde_json::{Value, json};
 
 use crate::dialogs::{Dialog, Pending};
-use crate::opencode_chat::types::{PromptText, SessionTarget};
+use crate::opencode_chat::types::{DraftText, PromptText, SessionTarget};
 use crate::source::Source;
 use crate::state::AppState;
 use crate::tabs::{NewTab, SESSIONS, Tabs};
@@ -61,7 +61,7 @@ struct OpenCodeChatRow {
     session: Option<String>,
     planned_session: Option<String>,
     project: Option<String>,
-    draft: Option<PromptText>,
+    draft: Option<DraftText>,
     unsent: Vec<crate::opencode_chat::types::Unsent>,
 }
 
@@ -510,15 +510,15 @@ impl Entry {
         Self { opencode_chat: Some(chat), offered, ..Self::opencode(cwd, active) }
     }
 
-    fn parked(&self) -> Option<(crate::opencode_chat::types::Attach, Option<PromptText>)> {
+    fn parked(&self) -> Option<(crate::opencode_chat::types::Attach, Option<DraftText>)> {
         self.parked_chat.as_ref().map(|oc| self.chat_work(oc))
     }
 
-    fn saved_chat(&self) -> Option<(crate::opencode_chat::types::Attach, Option<PromptText>)> {
+    fn saved_chat(&self) -> Option<(crate::opencode_chat::types::Attach, Option<DraftText>)> {
         self.opencode_chat.as_ref().map(|oc| self.chat_work(oc))
     }
 
-    fn chat_work(&self, oc: &OpenCodeChatRow) -> (crate::opencode_chat::types::Attach, Option<PromptText>) {
+    fn chat_work(&self, oc: &OpenCodeChatRow) -> (crate::opencode_chat::types::Attach, Option<DraftText>) {
         (
             crate::opencode_chat::types::Attach {
                 folder: self.cwd.clone(),
@@ -626,7 +626,7 @@ impl crate::tabs::Tab {
 }
 
 fn parked_row(
-    (a, draft): (crate::opencode_chat::types::Attach, Option<PromptText>),
+    (a, draft): (crate::opencode_chat::types::Attach, Option<DraftText>),
     attention: &crate::attention::TabAttention,
 ) -> OpenCodeChatRow {
     OpenCodeChatRow {
@@ -647,8 +647,15 @@ fn read_chat(row: &Value) -> OpenCodeChatRow {
         row["plannedSessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned)
     };
     let project = row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
-    let draft =
-        row["draft"].as_str().filter(|s| !s.is_empty()).map(|s| PromptText::from_parts(s, &row["draftMetadata"]));
+    let draft = row["draft"].as_str().filter(|s| !s.is_empty()).map(|s| {
+        let prompt = PromptText::from_parts(s, &row["draftMetadata"]);
+        let shown = row["draftRevealed"]
+            .as_array()
+            .filter(|ranges| ranges.len() <= s.len())
+            .and_then(|ranges| ranges.iter().map(|r| serde_json::from_value(r.clone()).ok()).collect())
+            .unwrap_or_default();
+        DraftText { prompt, shown }
+    });
     let unsent = decode_oc_unsent(&row["unsent"]);
     let requests = row["requests"]
         .as_array()
@@ -679,9 +686,12 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
         obj["projectID"] = json!(pid);
     }
     if let Some(text) = oc.draft.as_ref().filter(|s| !s.is_empty()) {
-        obj["draft"] = json!(text.full);
-        if let Some(metadata) = text.metadata() {
+        obj["draft"] = json!(text.prompt.full);
+        if let Some(metadata) = text.prompt.metadata() {
             obj["draftMetadata"] = metadata;
+        }
+        if !text.shown.is_empty() {
+            obj["draftRevealed"] = json!(text.shown);
         }
     }
     let unsent = clean_oc_unsent(&oc.unsent);
@@ -5175,6 +5185,15 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(crate) fn round_trip_opencode_draft(draft: DraftText) -> DraftText {
+    let mut row = read_chat(&json!({}));
+    row.draft = Some(draft);
+    let mut value = json!({});
+    write_chat(&mut value, &row);
+    read_chat(&value).draft.unwrap()
+}
+
+#[cfg(test)]
 #[test]
 fn paste_card_saved_draft_and_terminal_round_trip_keep_original_bytes() {
     use crate::opencode_chat::types::{Attach, Command, Port, Update};
@@ -5195,16 +5214,22 @@ fn paste_card_saved_draft_and_terminal_round_trip_keep_original_bytes() {
         Box::new(OpenCodePane::with_attach(Box::new(Quiet), attach, draft.unwrap_or_default()))
     }));
     let attach = Attach { folder: app.sessions[0].cwd.clone(), session: Some("ses_flip".into()), ..Default::default() };
-    let prefix = "Review 🌲\r\n\u{7}";
+    let prefix = "Review 🌲 ";
+    let shown = "1\r\n2\u{7}\r\n3\r\n4";
     let body = "a\r\nb\u{1b}\r\nc\r\nd";
-    let id = app.open_opencode_chat_tab(attach.clone(), Some(prefix.into())).unwrap();
+    let draft = DraftText {
+        prompt: format!("{prefix}{shown}").into(),
+        shown: std::iter::once(prefix.len()..prefix.len() + shown.len()).collect(),
+    };
+    let id = app.open_opencode_chat_tab(attach.clone(), Some(draft)).unwrap();
     let now = Instant::now();
     let pane = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
     pane.paste(now, body, None);
     let expected = pane.draft().unwrap();
-    assert_eq!(expected.full, format!("{prefix}{body}"));
-    assert_eq!(expected.pastes.len(), 1);
-    assert_eq!(&expected[expected.pastes[0].clone()], body);
+    assert_eq!(expected.prompt.full, format!("{prefix}{shown}{body}"));
+    assert_eq!(&expected[expected.shown[0].clone()], shown);
+    assert_eq!(expected.prompt.pastes.len(), 1);
+    assert_eq!(&expected[expected.prompt.pastes[0].clone()], body);
 
     let saved = decode(&encode(snapshot(&app.tabs)));
     let (saved_attach, draft) = saved[0].saved_chat().unwrap();

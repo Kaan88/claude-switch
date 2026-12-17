@@ -24,7 +24,7 @@ use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
-    CompactionState, LinkState, ModelRef, PromptText, RevertBusy, RunState, SendState, SessionList, Status,
+    CompactionState, DraftText, LinkState, ModelRef, PromptText, RevertBusy, RunState, SendState, SessionList, Status,
 };
 use crate::view::{look, pasted};
 use cards::Cards;
@@ -193,7 +193,7 @@ pub(super) struct Composer {
 }
 
 impl Composer {
-    pub fn new(draft: PromptText) -> Self {
+    pub fn new(draft: DraftText) -> Self {
         let mut editor = TextArea::new()
             .undo_reports(true)
             .line_height(LINE / TEXT_SIZE)
@@ -1443,10 +1443,23 @@ impl Composer {
 
     /// Pastes text into the box; used both for clipboard paste and in tests.
     pub fn paste_text(&mut self, plain: String, html: Option<String>, as_plain: bool) -> ComposerAction {
-        self.paste_from(plain, || html, as_plain)
+        self.paste_from(Ok(Some(plain)), || html, as_plain)
     }
 
-    fn paste_from(&mut self, plain: String, html: impl FnOnce() -> Option<String>, as_plain: bool) -> ComposerAction {
+    fn paste_from(
+        &mut self,
+        result: Result<Option<String>, &'static str>,
+        html: impl FnOnce() -> Option<String>,
+        as_plain: bool,
+    ) -> ComposerAction {
+        let plain = match result {
+            Ok(Some(plain)) => plain,
+            Ok(None) => return ComposerAction::Redraw,
+            Err(message) => {
+                self.set_notice(message);
+                return ComposerAction::Redraw;
+            }
+        };
         if self.hidden || plain.is_empty() {
             return ComposerAction::Unused;
         }
@@ -1464,10 +1477,7 @@ impl Composer {
     }
 
     fn paste_clipboard(&mut self, as_plain: bool) -> ComposerAction {
-        let Some(plain) = crate::view::chat::clipboard_plain() else {
-            return ComposerAction::Redraw;
-        };
-        self.paste_from(plain, platform::clipboard_html, as_plain)
+        self.paste_from(crate::view::chat::clipboard_plain(), platform::clipboard_html, as_plain)
     }
 
     fn apply_slash_outcome(&mut self, outcome: SlashOutcome, status: &Status) -> ComposerAction {

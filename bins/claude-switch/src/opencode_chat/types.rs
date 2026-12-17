@@ -211,6 +211,33 @@ impl std::ops::Deref for PromptText {
     }
 }
 
+/// Only the draft needs the boundaries of text revealed in the editor.
+/// Both sets of offsets refer to the original UTF-8 bytes in the prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftText {
+    pub prompt: PromptText,
+    pub shown: Vec<Range<usize>>,
+}
+
+impl From<String> for DraftText {
+    fn from(full: String) -> Self {
+        Self { prompt: full.into(), ..Self::default() }
+    }
+}
+
+impl From<&str> for DraftText {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl std::ops::Deref for DraftText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.prompt
+    }
+}
+
 /// A message with the id it keeps for life.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unsent {

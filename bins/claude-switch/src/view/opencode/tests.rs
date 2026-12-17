@@ -3458,6 +3458,35 @@ fn paste_card_undo_after_hidden_take_back_keeps_draft_and_history() {
 }
 
 #[test]
+fn paste_card_editing_prefix_after_restore_keeps_revealed_bytes_on_send() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let prefix = "Review 🌲 ";
+    let body = "one\r\ntwo\u{1b}\r\nthree\u{7}\r\nfour";
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), prefix.into());
+    let now = Instant::now();
+    pane.paste(body, None, now);
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let link = pane.composer.hit_rect(ToolbarHit::Unpaste(prefix.len())).unwrap();
+    click(&mut pane, link, now);
+    let draft = crate::resume_tabs::round_trip_opencode_draft(ChatPane::draft(&pane).unwrap());
+    assert!(draft.prompt.pastes.is_empty());
+    assert_eq!(&draft[draft.shown[0].clone()], body);
+
+    port.push_status(ready_status());
+    let mut restored = OpenCodePane::with_attach(Box::new(port.clone()), pane.attach(), draft);
+    draw_frame(&mut restored, &dark_pal(), 900., 700., 1., now);
+    restored.key(Some(&KeyName::Home), Mods { ctrl: true, ..Default::default() }, None, false, now);
+    restored.key(Some(&KeyName::Right), Mods::default(), None, false, now);
+    restored.text("!", now);
+    restored.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let Command::Send { text, .. } = port.take_commands().pop().unwrap() else { panic!() };
+    assert_eq!(text.full, format!("R!eview 🌲 {body}"));
+    assert!(text.pastes.is_empty());
+}
+
+#[test]
 fn paste_card_reveal_and_send_preserves_original_bytes_and_other_cards() {
     let port = FakePort::new();
     port.push_status(ready_status());

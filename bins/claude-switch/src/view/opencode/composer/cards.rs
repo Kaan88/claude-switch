@@ -9,7 +9,7 @@ use mdshared_ui::textarea::{MAX_UNDO_BYTES, Outcome, StepId, TextArea, UndoEvent
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{Composer, ComposerAction, DRAFT_LIMIT_MSG, ToolbarHit};
-use crate::opencode_chat::types::{MAX_PASTES, PromptText};
+use crate::opencode_chat::types::{DraftText, MAX_PASTES, PromptText};
 use crate::view::pasted::{self, Paste, Pastes};
 
 // TextArea lays out plain text. Give its one-grapheme slot a visible document glyph.
@@ -43,18 +43,20 @@ impl Snapshot {
         pasted::replace(&mut self.shown, range, len);
     }
 
-    fn expand(&self, text: &str, range: Range<usize>) -> PromptText {
-        let mut draft = PromptText::default();
+    fn expand(&self, text: &str, range: Range<usize>) -> DraftText {
+        let mut draft = DraftText::default();
         let mut start = range.start;
         for (&at, (size, paste)) in self.shown.range(range.clone()) {
             if at + size > range.end {
                 break;
             }
-            self.append(&mut draft, text, start..at);
-            draft.full.push_str(&paste.text);
+            self.append(&mut draft.prompt, text, start..at);
+            let offset = draft.len();
+            draft.prompt.full.push_str(&paste.text);
+            draft.shown.push(offset..draft.len());
             start = at + size;
         }
-        self.append(&mut draft, text, start..range.end);
+        self.append(&mut draft.prompt, text, start..range.end);
         draft
     }
 
@@ -89,13 +91,13 @@ pub(super) struct Cards {
     current: Snapshot,
     history: BTreeMap<StepId, Step>,
     estimated_bytes: usize,
-    expanded: OnceCell<Arc<PromptText>>,
+    expanded: OnceCell<Arc<DraftText>>,
     page: usize,
 }
 
 impl Cards {
-    pub(super) fn restore(editor: &mut TextArea, draft: &PromptText) -> Self {
-        let (display, current) = Snapshot::display(draft, 0, MAX_PASTES);
+    pub(super) fn restore(editor: &mut TextArea, draft: &DraftText) -> Self {
+        let (display, current) = Snapshot::display(&draft.prompt, &draft.shown, 0, MAX_PASTES);
         editor.set_text(&display);
         editor.set_caret(display.len());
         let estimated_bytes = current.bodies().map(|p| p.text.len()).sum();
@@ -189,23 +191,27 @@ impl Cards {
 
 impl Composer {
     pub(in crate::view::opencode) fn prompt(&self) -> PromptText {
+        self.saved_draft().prompt.clone()
+    }
+
+    fn expand_draft(&self) -> DraftText {
         let text = self.editor.text();
         let mut draft = self.cards.current.expand(text, 0..text.len());
         for returned in &self.deferred_returns {
             if !draft.is_empty() {
-                draft.full.push_str("\n\n");
+                draft.prompt.full.push_str("\n\n");
             }
             let offset = draft.len();
-            draft.full.push_str(returned);
-            draft.pastes.extend(returned.pastes.iter().map(|r| offset + r.start..offset + r.end));
+            draft.prompt.full.push_str(returned);
+            draft.prompt.pastes.extend(returned.pastes.iter().map(|r| offset + r.start..offset + r.end));
         }
         draft
     }
 
     /// Compare both display mode and bytes for autosave. A tick or redraw
     /// without an edit can share the same expanded draft.
-    pub(in crate::view::opencode) fn saved_draft(&self) -> &Arc<PromptText> {
-        self.cards.expanded.get_or_init(|| Arc::new(self.prompt()))
+    pub(in crate::view::opencode) fn saved_draft(&self) -> &Arc<DraftText> {
+        self.cards.expanded.get_or_init(|| Arc::new(self.expand_draft()))
     }
 
     pub fn text(&self) -> &str {
@@ -216,7 +222,7 @@ impl Composer {
     }
 
     pub(super) fn selected(&self) -> String {
-        self.cards.current.expand(self.editor.text(), self.editor.selection()).full
+        self.cards.current.expand(self.editor.text(), self.editor.selection()).prompt.full
     }
 
     pub(super) fn expanded_len(&self, range: Range<usize>) -> usize {
@@ -324,14 +330,14 @@ impl Composer {
             return true;
         }
         let end = self.editor.text().len();
-        let (display, returned) = Snapshot::display(text, end, MAX_PASTES - self.cards.current.marks.len());
+        let (display, returned) = Snapshot::display(text, &[], end, MAX_PASTES - self.cards.current.marks.len());
         self.editor.set_caret(end);
         self.insert_snapshot(&display, returned)
     }
 }
 
 impl Snapshot {
-    fn display(text: &PromptText, end: usize, room: usize) -> (String, Self) {
+    fn display(text: &PromptText, shown: &[Range<usize>], end: usize, room: usize) -> (String, Self) {
         let mut display = if end == 0 { String::new() } else { "\n\n".to_owned() };
         let mut returned = Snapshot::default();
         let mut from = 0;
@@ -340,13 +346,29 @@ impl Snapshot {
         } else {
             &[]
         };
-        for r in ranges {
-            returned.push_plain(&mut display, end, &text[from..r.start]);
-            returned.marks.insert(end + display.len(), Arc::new(Paste::new(&text[r.clone()])));
-            display.push_str(MARK);
-            from = r.end;
+        // Split each plain gap around its revealed spans. An edit in the
+        // surrounding text must not discard a neighbouring paste's bytes.
+        let mut shown = shown.iter().peekable();
+        for card in ranges.iter().map(Some).chain([None]) {
+            let until = card.map_or(text.len(), |r| r.start);
+            while let Some(r) = shown.next_if(|r| r.start < until) {
+                if r.start >= from
+                    && r.start < r.end
+                    && r.end <= until
+                    && let Some(raw) = text.get(r.clone())
+                {
+                    returned.push_plain(&mut display, end, &text[from..r.start]);
+                    returned.push_plain(&mut display, end, raw);
+                    from = r.end;
+                }
+            }
+            returned.push_plain(&mut display, end, &text[from..until]);
+            if let Some(r) = card {
+                returned.marks.insert(end + display.len(), Arc::new(Paste::new(&text[r.clone()])));
+                display.push_str(MARK);
+                from = r.end;
+            }
         }
-        returned.push_plain(&mut display, end, &text[from..]);
         (display, returned)
     }
 }
@@ -433,6 +455,21 @@ mod tests {
 
     fn undo(c: &mut Composer) -> Outcome {
         c.edit(|e| if e.undo() { Outcome::Edited } else { Outcome::Unused })
+    }
+
+    #[test]
+    fn paste_clipboard_busy_keeps_draft_and_reports_error_until_retry() {
+        let busy = crate::view::chat::CLIPBOARD_BUSY;
+        let mut c = Composer::new("draft".into());
+        for plain in [false, true] {
+            let action = c.paste_from(Err(busy), || panic!("busy clipboard must not read HTML"), plain);
+            assert!(matches!(action, ComposerAction::Redraw));
+            assert_eq!(c.limit_notice(), Some(busy));
+            assert_eq!(c.text(), "draft");
+        }
+        c.paste_text(" more".into(), None, true);
+        assert_eq!(c.limit_notice(), None);
+        assert_eq!(c.text(), "draft more");
     }
 
     #[test]

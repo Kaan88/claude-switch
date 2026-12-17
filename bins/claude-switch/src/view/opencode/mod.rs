@@ -32,8 +32,8 @@ use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
-    Attach, Command, LinkState, Outgoing, Port, PromptText, REVERT_CHANGED, RevertInfo, RunState, SendState, Status,
-    Unsent, Update,
+    Attach, Command, DraftText, LinkState, Outgoing, Port, PromptText, REVERT_CHANGED, RevertInfo, RunState, SendState,
+    Status, Unsent, Update,
 };
 use crate::opencode_chat_tab::{ChatPane, Drained, DrawCtx, HostAction, InputOutcome};
 use crate::termfind::{Bar as FindBar, FindControl};
@@ -233,7 +233,7 @@ impl OpenCodePane {
 
     /// Constructs the pane seeded from `attach` so immediate saves or quits after restore keep the
     /// session, planned session, project, and unsent prompts even before the first hub status arrives.
-    pub fn with_attach(port: Box<dyn Port>, attach: Attach, draft: PromptText) -> Self {
+    pub fn with_attach(port: Box<dyn Port>, attach: Attach, draft: DraftText) -> Self {
         let mut ui = Ui::default();
         ui.set_chat(true);
         ui.set_memory_rewind(true);
@@ -3103,7 +3103,7 @@ impl ChatPane for OpenCodePane {
         self.status.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
-    fn draft(&self) -> Option<PromptText> {
+    fn draft(&self) -> Option<DraftText> {
         let text = self.composer.saved_draft();
         (!text.is_empty()).then(|| text.as_ref().clone())
     }

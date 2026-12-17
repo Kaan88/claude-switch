@@ -97,7 +97,7 @@ pub struct Tab {
     /// Native chat. During a switch the terminal stays alive until attachment succeeds.
     pub opencode_chat: Option<Box<dyn crate::opencode_chat_tab::ChatPane>>,
     /// Chat saved behind the terminal. Its session can differ from the launch hint.
-    pub parked_chat: Option<(crate::opencode_chat::types::Attach, Option<crate::opencode_chat::types::PromptText>)>,
+    pub parked_chat: Option<(crate::opencode_chat::types::Attach, Option<crate::opencode_chat::types::DraftText>)>,
     /// Chat scroll position belongs only to the session left for the terminal.
     pub chat_anchor: Option<crate::view::ChatAnchor>,
     /// Editable answers only, restored when the matching requests reload.
