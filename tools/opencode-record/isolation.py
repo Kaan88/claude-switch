@@ -161,7 +161,7 @@ class IsolatedRoot:
                             "name": "Stub Alpha",
                             "capabilities": {
                                 "tools": True,
-                                "input": ["text"],
+                                "input": ["text", "image"],
                                 "output": ["text"],
                                 "reasoning": {"supported": True},
                             },

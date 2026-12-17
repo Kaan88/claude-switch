@@ -67,6 +67,7 @@ const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
 /// What `OpenCodePane` asks its host (tab/window) to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
+    ChoosePictures,
     ReviewWork,
     NewSession,
     OpenTerminal,
@@ -316,6 +317,11 @@ impl OpenCodePane {
         pane
     }
 
+    pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
+        self.model.picture_wake = Some(wake.clone());
+        self.composer.wake = Some(wake);
+    }
+
     /// Drains updates from the port into the in-memory model and status.
     /// Safe to call for hidden tabs without ever calling [`draw`](Self::draw).
     pub fn drain(&mut self) -> bool {
@@ -323,12 +329,12 @@ impl OpenCodePane {
             let batch = std::mem::take(&mut self.unadopted_unsent);
             self.unadopted_unsent = self.submit_adoptions(batch);
         }
+        let mut changed = self.composer.collect_pictures() | self.model.collect();
         let updates = self.port.drain();
         if updates.is_empty() {
-            return false;
+            return changed;
         }
         let had_preedit = self.has_preedit();
-        let mut changed = false;
         for update in updates {
             match update {
                 Update::Items { reset, upsert, remove, message_ids } => {
@@ -717,7 +723,11 @@ impl OpenCodePane {
     }
 
     fn current_ime_surface(&self) -> ImeSurface {
-        if self.revert_owns_keys() || self.panel.overlay_open() || self.outgoing_focus.is_some() {
+        if self.ui.overlay_open()
+            || self.revert_owns_keys()
+            || self.panel.overlay_open()
+            || self.outgoing_focus.is_some()
+        {
             ImeSurface::Overlay
         } else if self.find_focused() {
             ImeSurface::Find
@@ -1041,7 +1051,7 @@ impl OpenCodePane {
         if self.model.agent.is_none() && self.browse_on_ready && matches!(self.status.link, LinkState::Ready { .. }) {
             self.browse_on_ready = false;
             if !self.popup_open()
-                && (self.status.wrong_location || (self.draft().is_empty() && self.status.session.is_none()))
+                && (self.status.wrong_location || (self.composer.prompt().is_empty() && self.status.session.is_none()))
             {
                 let action = self.composer.browse_sessions(&self.status);
 
@@ -1108,6 +1118,7 @@ impl OpenCodePane {
             self.composer.draw_overlays(p, pal, area, &self.status);
         }
         self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
+        self.ui.draw_overlay(p, pal, area, &self.model, self.mouse, 10.);
         self.anim_deadline = self.anim.end_frame();
     }
 
@@ -1236,7 +1247,12 @@ impl OpenCodePane {
         }
         let mut out = Vec::with_capacity(self.status.outgoing.len() + staged_items.len());
         for item in self.status.outgoing.iter().chain(&staged_items) {
-            let bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
+            let mut bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
+            match item.text.pictures.len() {
+                0 => (),
+                1 => bubble_text.insert_str(0, "[Picture] "),
+                n => bubble_text.insert_str(0, &format!("[{n} pictures] ")),
+            }
             let effective_state = if self.has_pending_or_staged_take_back(&item.id) {
                 &SendState::Cancelling
             } else if self.staged_sends.iter().any(|s| s.record.id == item.id) {
@@ -1306,7 +1322,11 @@ impl OpenCodePane {
             let controls_h = if stacked { note_h + 4.0 + OUTGOING_BTN_H } else { note_h.max(OUTGOING_BTN_H) };
             let total_h = OUTGOING_BUBBLE_H + 5.0 + controls_h + 8.0;
             out.push(OutgoingRowLayout {
-                first_line: item.text.lines().next().unwrap_or_default().chars().take(OUTGOING_BUBBLE_CHARS).collect(),
+                first_line: if item.text.pictures.is_empty() {
+                    item.text.lines().next().unwrap_or_default().chars().take(OUTGOING_BUBBLE_CHARS).collect()
+                } else {
+                    bubble_text.clone()
+                },
                 strip_label: match effective_state {
                     SendState::Queued => Some("Queued"),
                     SendState::Uncertain | SendState::CancelUnconfirmed => Some("Not confirmed"),
@@ -1588,6 +1608,7 @@ impl OpenCodePane {
             || self.find_input.menu_open()
             || self.composer.popup_open()
             || self.asks.menu_open()
+            || self.ui.overlay_open()
             || self.panel.overlay_open()
     }
 
@@ -1665,6 +1686,7 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
         match action {
+            ComposerAction::ChoosePictures => Some(PaneEvent::ChoosePictures),
             ComposerAction::Unused => None,
             ComposerAction::Taken => None,
             ComposerAction::Redraw => Some(PaneEvent::Redraw),
@@ -1849,7 +1871,7 @@ impl OpenCodePane {
                     self.composer.set_notice(REVERT_CHANGED);
                     return Some(PaneEvent::Redraw);
                 }
-                if self.composer.prompt() != text {
+                if self.composer.picture_issue().is_some() || self.composer.prompt() != text {
                     self.composer.set_notice("The message changed. Send again to confirm the updated draft.");
                     return Some(PaneEvent::Redraw);
                 }
@@ -1968,6 +1990,9 @@ impl OpenCodePane {
     }
 
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
+        if self.ui.overlay_open() {
+            return self.ui.pointer_cursor(x, y).unwrap_or(Cursor::Default);
+        }
         if self.panel.overlay_open()
             && let Some(c) = self.panel.cursor(x, y)
         {
@@ -2006,6 +2031,9 @@ impl OpenCodePane {
 
     pub fn pointer_move(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
         self.mouse = (x, y);
+        if self.ui.overlay_open() {
+            return self.ui.moved(x, y).then_some(PaneEvent::Redraw);
+        }
         if self.panel.overlay_open() {
             let ev = self.panel.pointer_move(x, y);
             return self.handle_panel_event(ev);
@@ -2106,6 +2134,12 @@ impl OpenCodePane {
     ) -> Option<PaneEvent> {
         self.outgoing_focus = None;
         self.mouse = (x, y);
+        if self.ui.overlay_open() {
+            if button == Button::Left {
+                self.ui.press(x, y, clicks, mods, &mut self.model);
+            }
+            return Some(PaneEvent::Redraw);
+        }
         // 0. Panel modal overlays (diff viewer / Magic Context detail popup).
         if self.panel.overlay_open() {
             let ev = self.panel.pointer_press(x, y, button).unwrap_or(PanelEvent::Redraw);
@@ -2291,6 +2325,12 @@ impl OpenCodePane {
 
     fn pointer_release_inner(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
         self.mouse = (x, y);
+        if self.ui.overlay_open() {
+            if button == Button::Left {
+                self.ui.release(x, y, mods, &mut self.model);
+            }
+            return Some(PaneEvent::Redraw);
+        }
         if let Some(ev) = self.panel.pointer_release(x, y, button, &self.status.panels) {
             return self.handle_panel_event(ev);
         }
@@ -2363,6 +2403,9 @@ impl OpenCodePane {
     }
 
     fn wheel_input(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant, precise: bool) -> Option<PaneEvent> {
+        if self.ui.overlay_open() {
+            return Some(PaneEvent::Redraw);
+        }
         if let Some(ev) = self.panel.wheel(x, y, dy) {
             return self.handle_panel_event(ev);
         }
@@ -2431,6 +2474,12 @@ impl OpenCodePane {
         repeat: bool,
         now: Instant,
     ) -> Option<PaneEvent> {
+        if self.ui.overlay_open() {
+            if let Some(name) = name {
+                self.ui.key(name, mods);
+            }
+            return Some(PaneEvent::Redraw);
+        }
         // Temporary controls take keys first without changing the underlying
         // transcript/editor focus. A read-only child has no editor to return to.
         if self.model.agent.is_some() {
@@ -2655,7 +2704,12 @@ impl OpenCodePane {
     }
 
     pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() || self.outgoing_focus.is_some() {
+        if text.is_empty()
+            || self.ui.overlay_open()
+            || self.panel.overlay_open()
+            || self.revert_owns_keys()
+            || self.outgoing_focus.is_some()
+        {
             return None;
         }
         if self.find_focused()
@@ -2679,7 +2733,12 @@ impl OpenCodePane {
     }
 
     pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() || self.outgoing_focus.is_some() {
+        if text.is_empty()
+            || self.ui.overlay_open()
+            || self.panel.overlay_open()
+            || self.revert_owns_keys()
+            || self.outgoing_focus.is_some()
+        {
             return None;
         }
         if self.find_focused()
@@ -2708,7 +2767,11 @@ impl OpenCodePane {
 
     #[cfg(test)]
     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
-        if self.panel.overlay_open() || self.revert_owns_keys() || self.outgoing_focus.is_some() {
+        if self.ui.overlay_open()
+            || self.panel.overlay_open()
+            || self.revert_owns_keys()
+            || self.outgoing_focus.is_some()
+        {
             return None;
         }
         if self.find_focused()
@@ -2848,6 +2911,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
         InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, checkpoint_send, actions: Vec::new() };
     if let Some(ev) = ev {
         match ev {
+            PaneEvent::ChoosePictures => out.actions.push(HostAction::ChoosePictures),
             PaneEvent::NewSession => out.actions.push(HostAction::OpenSession(None)),
             PaneEvent::ReviewWork => out.actions.push(HostAction::ReviewWork),
             PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
@@ -2918,7 +2982,8 @@ impl ChatPane for OpenCodePane {
     }
 
     fn switching_blocked(&self) -> bool {
-        !self.pending_ops.is_empty()
+        self.composer.picture_issue().is_some()
+            || !self.pending_ops.is_empty()
             || !self.staged_sends.is_empty()
             || !self.staged_take_backs.is_empty()
             || self.status.outgoing.iter().any(|o| {
@@ -3002,6 +3067,30 @@ impl ChatPane for OpenCodePane {
 
     fn complete_cut(&mut self, text: &str) -> bool {
         self.model.agent.is_none() && self.composer.complete_cut(text)
+    }
+
+    fn attach_pictures(&mut self, files: &[PathBuf]) {
+        if self.model.agent.is_none()
+            && !self.ui.overlay_open()
+            && !self.panel.overlay_open()
+            && !self.revert_owns_keys()
+        {
+            self.composer.attach_files(files);
+        }
+    }
+
+    fn paste_picture(&mut self) {
+        if self.model.agent.is_none()
+            && !self.ui.overlay_open()
+            && !self.panel.overlay_open()
+            && !self.revert_owns_keys()
+            && self.outgoing_focus.is_none()
+            && !self.find_focused()
+            && !self.asks.has_focus()
+            && !self.composer.popup_open()
+        {
+            self.composer.paste_picture(false);
+        }
     }
 
     fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome {

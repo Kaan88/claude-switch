@@ -4,6 +4,7 @@
 
 - OpenCode keeps Context, Magic Context and MCP above the side panel tabs while you scroll through cards.
 - OpenCode subagents keep their names and status in the timeline and Agents panel in long sessions and when you open a chat mid-run.
+- Paste, drop or attach pictures in OpenCode chat.
 - Long pastes in OpenCode chat appear as cards in the message box and in the conversation.
 - Claude’s question card stays put when you tick a box, and Submit and Next appear as buttons.
 - Open as… now offers to continue a copy under the chosen account without sending a message.

@@ -68,6 +68,28 @@ pub struct Picture {
     generation: u64,
     block: usize,
     result_block: Option<usize>,
+    // In-memory transcripts have no JSONL reader. Share the snapshot across
+    // the outbox, transcript, draft and preview worker.
+    inline: Option<std::sync::Arc<[u8]>>,
+}
+
+impl Picture {
+    pub fn inline(media_type: &str, bytes: Vec<u8>) -> Self {
+        Self {
+            line_offset: 0,
+            line_len: 0,
+            media_type: media_type.to_owned(),
+            base64_len: bytes.len().div_ceil(3) * 4,
+            generation: 0,
+            block: 0,
+            result_block: None,
+            inline: Some(bytes.into()),
+        }
+    }
+
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.inline.as_deref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1155,6 +1177,7 @@ impl View {
         let picture = |block, result_block, value| {
             let (media, data) = image_source(value)?;
             Some(Picture {
+                inline: None,
                 line_offset: offset,
                 line_len: line.len(),
                 media_type: media.into(),

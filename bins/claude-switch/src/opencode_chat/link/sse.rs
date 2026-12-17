@@ -1,7 +1,7 @@
 //! Server-Sent Events (`GET /api/event`) reader and incremental frame parser.
 //!
 //! Handles frames split across reads, multi-line `data:` fields, `\r\n`/`\n`/`\r` line endings,
-//! comment heartbeats, a strict per-frame byte cap (2 MiB), silence detection (~40 s), and
+//! comment heartbeats, a strict per-frame byte cap, silence detection (~40 s), and
 //! immediate cancellation via [`CancelHandle`].
 
 use std::collections::VecDeque;
@@ -16,8 +16,8 @@ use super::http::{CancelHandle, LoopbackConnector, SSE_CANCEL_POLL, SendState};
 use super::service::Registration;
 
 const USER_AGENT: &str = concat!("claude-switch/", env!("CARGO_PKG_VERSION"));
-/// Default per-frame cap (2 MiB).
-pub const MAX_SSE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Inbox events repeat the entire prompt, including its base64 pictures.
+pub const MAX_SSE_FRAME_BYTES: usize = super::http::MAX_RESPONSE_BYTES;
 /// Default silence threshold before an idle stream counts as lost.
 pub const DEFAULT_SSE_SILENCE: Duration = Duration::from_secs(40);
 const READ_CHUNK_SIZE: usize = 8 * 1024;

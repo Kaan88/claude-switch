@@ -11,6 +11,10 @@ use mdshared_ui::thumbs;
 
 pub(super) fn decode(bytes: &[u8], side: u32) -> io::Result<Image> {
     let image = image::decode(bytes, Limits::DEFAULT).map_err(io::Error::other)?;
+    scale(image, side)
+}
+
+fn scale(image: Image, side: u32) -> io::Result<Image> {
     if image.width.max(image.height) <= side {
         return Ok(image);
     }
@@ -33,12 +37,37 @@ pub(super) fn reason(error: &io::Error) -> &'static str {
 
 pub fn preview(reader: &mut Reader, picture: &Picture, large: bool) -> io::Result<Arc<Image>> {
     let bytes = reader.load_picture(picture)?;
-    decode(&bytes, if large { 2048 } else { thumbs::bucket(240) }).map(Arc::new)
+    decode(&bytes, preview_side(large)).map(Arc::new)
+}
+
+pub(super) fn preview_side(large: bool) -> u32 {
+    if large { 2048 } else { thumbs::bucket(240) }
+}
+
+/// The viewer dependency also decodes the first frame of GIF and WebP.
+/// Only dispatch those signatures here, never arbitrary documents or SVG.
+pub(super) fn decode_inline(bytes: &[u8]) -> io::Result<Image> {
+    if matches!(image::sniff(bytes), image::Format::Gif | image::Format::WebP) {
+        let frame = mdview_render::decode_image(bytes).ok_or_else(|| io::Error::other("Invalid picture"))?;
+        Image::new(frame.width, frame.height, frame.rgba).ok_or_else(|| io::Error::other("Invalid dimensions"))
+    } else {
+        image::decode(bytes, Limits::DEFAULT).map_err(io::Error::other)
+    }
+}
+
+pub(super) fn inline(bytes: &[u8], side: u32) -> io::Result<Image> {
+    scale(decode_inline(bytes)?, side)
 }
 
 pub fn open(reader: &mut Reader, picture: &Picture) -> io::Result<()> {
     let bytes = reader.load_picture(picture)?;
-    let (ext, allowed): (&str, &'static [&'static str]) = match image::sniff(&bytes) {
+    open_bytes(&bytes, false)
+}
+
+pub(super) fn open_bytes(bytes: &[u8], inline: bool) -> io::Result<()> {
+    let (ext, allowed): (&str, &'static [&'static str]) = match image::sniff(bytes) {
+        image::Format::Gif if inline => ("gif", &["gif"]),
+        image::Format::WebP if inline => ("webp", &["webp"]),
         image::Format::Png => ("png", &["png"]),
         image::Format::Jpeg => ("jpg", &["jpg"]),
         _ => return Err(io::Error::other("Unsupported picture format")),
@@ -50,7 +79,7 @@ pub fn open(reader: &mut Reader, picture: &Picture) -> io::Result<()> {
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("picture-{}-{time}-{seq}.{ext}", std::process::id()));
     let mut file = File::create_new(&path)?;
-    let written = file.write_all(&bytes);
+    let written = file.write_all(bytes);
     drop(file);
     if let Err(error) = written {
         let _ = fs::remove_file(&path);

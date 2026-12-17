@@ -398,6 +398,8 @@ pub struct Model {
     rx: mpsc::Receiver<Event>,
     polling: Arc<AtomicBool>,
     cache: MemoryCache<Key>,
+    pub(super) picture_wake: Option<super::Wake>,
+    inline_previews: HashMap<Key, super::chat::clipboard::worker::Task<Arc<Image>>>,
     requested: HashSet<Key>,
     /// Pictures that could not be shown, with the reason said under them.
     failed: HashMap<Key, &'static str>,
@@ -534,6 +536,8 @@ impl Model {
             tx,
             rx,
             polling,
+            inline_previews: Default::default(),
+            picture_wake: None,
             cache: MemoryCache::new(48 * 1024 * 1024),
             requested: Default::default(),
             failed: Default::default(),
@@ -546,6 +550,19 @@ impl Model {
     }
     pub fn collect(&mut self) -> bool {
         let mut changed = false;
+        self.inline_previews.retain(|&key, task| {
+            let Some(result) = task.take() else {
+                return true;
+            };
+            changed = true;
+            match result {
+                Ok(im) => self.cache.insert(key, im),
+                Err(error) => {
+                    self.failed.insert(key, error);
+                }
+            }
+            false
+        });
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::AwaitingTranscript(rows) => {
@@ -826,7 +843,9 @@ impl Model {
             tx,
             rx,
             polling: Arc::new(AtomicBool::new(false)),
-            cache: MemoryCache::new(0),
+            inline_previews: Default::default(),
+            picture_wake: None,
+            cache: MemoryCache::new(48 * 1024 * 1024),
             requested: Default::default(),
             failed: Default::default(),
         }
@@ -836,9 +855,19 @@ impl Model {
     /// selections and expanded cards keyed by stable `ItemId` survive.
     #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
     pub fn set_items(&mut self, items: impl IntoIterator<Item = (ItemId, Item)>) {
+        self.cache.remove_where(|_| true);
+        self.inline_previews.clear();
+        self.failed.clear();
         self.items = items.into_iter().collect();
         self.groups = group(&self.items);
         self.revision += 1;
+    }
+
+    fn forget_pictures(&mut self, id: ItemId) {
+        let matches = |k: &Key| k.offset == id.offset && k.block == id.block;
+        self.cache.remove_where(matches);
+        self.inline_previews.retain(|key, _| !matches(key));
+        self.failed.retain(|key, _| !matches(key));
     }
 
     /// Inserts or updates one item in an in-memory model. Keeps `groups` intact when an existing
@@ -851,6 +880,9 @@ impl Model {
         let grouped = |item: &Item| {
             matches!(item.kind, ItemKind::Tool { .. } | ItemKind::Notice { kind: NoticeKind::Thought, .. })
         };
+        if self.items.get(&id).is_some_and(|old| refs(old) != refs(&item)) {
+            self.forget_pictures(id);
+        }
         let same_slot = self.items.get(&id).is_some_and(|old| grouped(old) == grouped(&item));
         self.items.insert(id, item);
         if !same_slot {
@@ -863,6 +895,9 @@ impl Model {
     #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
     pub fn remove_item(&mut self, id: ItemId) -> Option<Item> {
         let removed = self.items.remove(&id)?;
+        if !refs(&removed).is_empty() {
+            self.forget_pictures(id);
+        }
         self.groups = group(&self.items);
         self.revision += 1;
         Some(removed)
@@ -931,8 +966,25 @@ impl Model {
         if let Some(image) = self.cache.get(&key) {
             return Some(image);
         }
-        if !self.requested.contains(&key) && !self.failed.contains_key(&key) {
+        if !self.requested.contains(&key) && !self.inline_previews.contains_key(&key) && !self.failed.contains_key(&key)
+        {
             let pic = self.reference(id, index)?.clone();
+            if pic.bytes().is_some() {
+                use super::chat::clipboard::worker::{Lane, Task};
+                match Task::start(Lane::Preview, self.picture_wake.clone(), move || {
+                    super::pictures::inline(pic.bytes().unwrap(), super::pictures::preview_side(large))
+                        .map(Arc::new)
+                        .map_err(|err| super::pictures::reason(&err))
+                }) {
+                    Ok(task) => {
+                        self.inline_previews.insert(key, task);
+                    }
+                    Err(err) => {
+                        self.failed.insert(key, err);
+                    }
+                }
+                return None;
+            }
             self.requested.insert(key);
             let _ = self.tx.send(Command::Picture(self.generation, key, pic));
         }
@@ -940,7 +992,14 @@ impl Model {
     }
     pub fn open_picture(&self, id: ItemId, index: usize) {
         if let Some(pic) = self.reference(id, index) {
-            let _ = self.tx.send(Command::Open(self.generation, pic.clone()));
+            if pic.bytes().is_some() {
+                let pic = pic.clone();
+                let _ = std::thread::Builder::new()
+                    .name("open-picture".into())
+                    .spawn(move || super::pictures::open_bytes(pic.bytes().unwrap(), true));
+            } else {
+                let _ = self.tx.send(Command::Open(self.generation, pic.clone()));
+            }
         }
     }
 

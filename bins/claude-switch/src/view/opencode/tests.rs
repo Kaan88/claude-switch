@@ -92,12 +92,19 @@ fn ready_status() -> Status {
         ],
         models: vec![
             ModelInfo {
+                images: true,
                 provider: "anthropic".into(),
                 id: "claude-sonnet-4".into(),
                 name: "Claude Sonnet 4".into(),
                 variants: vec!["low".into(), "high".into()],
             },
-            ModelInfo { provider: "openai".into(), id: "gpt-5".into(), name: "GPT-5".into(), variants: Vec::new() },
+            ModelInfo {
+                images: true,
+                provider: "openai".into(),
+                id: "gpt-5".into(),
+                name: "GPT-5".into(),
+                variants: Vec::new(),
+            },
         ],
         outgoing: Vec::new(),
         asks: Vec::new(),
@@ -111,60 +118,70 @@ fn ready_status() -> Status {
 fn many_models() -> Vec<ModelInfo> {
     let mut out = vec![
         ModelInfo {
+            images: true,
             provider: "anthropic".into(),
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: vec!["low".into(), "high".into(), "max".into()],
         },
         ModelInfo {
+            images: true,
             provider: "anthropic".into(),
             id: "claude-opus-4".into(),
             name: "Claude Opus 4".into(),
             variants: vec!["medium".into(), "high".into()],
         },
         ModelInfo {
+            images: true,
             provider: "anthropic".into(),
             id: "claude-haiku-4".into(),
             name: "Claude Haiku 4".into(),
             variants: Vec::new(),
         },
         ModelInfo {
+            images: true,
             provider: "openai".into(),
             id: "gpt-5".into(),
             name: "GPT-5".into(),
             variants: vec!["medium".into(), "high".into()],
         },
         ModelInfo {
+            images: true,
             provider: "openai".into(),
             id: "gpt-5-mini".into(),
             name: "GPT-5 Mini".into(),
             variants: Vec::new(),
         },
         ModelInfo {
+            images: true,
             provider: "openai".into(),
             id: "o3".into(),
             name: "o3".into(),
             variants: vec!["low".into(), "high".into()],
         },
         ModelInfo {
+            images: true,
             provider: "google".into(),
             id: "gemini-2.5-pro".into(),
             name: "Gemini 2.5 Pro".into(),
             variants: Vec::new(),
         },
         ModelInfo {
+            images: true,
             provider: "google".into(),
             id: "gemini-2.5-flash".into(),
             name: "Gemini 2.5 Flash".into(),
             variants: Vec::new(),
         },
         ModelInfo {
+            images: true,
             provider: "deepseek".into(),
             id: "deepseek-r1".into(),
             name: "DeepSeek R1".into(),
             variants: Vec::new(),
         },
         ModelInfo {
+            images: true,
             provider: "deepseek".into(),
             id: "deepseek-v3".into(),
             name: "DeepSeek V3".into(),
@@ -270,6 +287,31 @@ fn shell_tool_item() -> Item {
             denial: None,
         },
     }
+}
+
+fn sample_picture() -> claude_switch_core::transcript::Picture {
+    let png = crate::view::chat::clipboard::Picture::sample_png(200).to_png().unwrap();
+    claude_switch_core::transcript::Picture::inline("image/png", png)
+}
+
+#[test]
+fn sent_picture_opens_and_closes_the_shared_viewer() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), String::new());
+    let id = ItemId { offset: 10, block: 0 };
+    let mut item = prompt_item("");
+    let ItemKind::Prompt { pictures, .. } = &mut item.kind else { unreachable!() };
+    pictures.push(sample_picture());
+    pane.model.set_items([(id, item)]);
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let rect = pane.ui.test_picture_rect().unwrap();
+    click(&mut pane, rect, now);
+    assert!(pane.ui.overlay_open());
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert!(!pane.ui.overlay_open());
 }
 
 fn sample_items() -> Vec<(ItemId, Item)> {
@@ -3236,6 +3278,8 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
     pane.text("ignored", now);
+    crate::opencode_chat_tab::ChatPane::attach_pictures(&mut pane, &[PathBuf::from("invalid.png")]);
+    assert!(pane.composer.limit_notice().is_none());
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert_eq!(pane.draft(), "keep this");
     assert!(port.take_commands().is_empty());
@@ -3382,8 +3426,14 @@ fn paste_card_is_one_edit_at_the_caret_and_survives_queue_and_take_back() {
     click(&mut pane, remove, now);
     assert_eq!(pane.draft(), "📄ab");
     pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    let pic = sample_picture();
+    pane.composer.put_back(&crate::opencode_chat::types::PromptText {
+        pictures: vec![pic.clone()].into(),
+        ..Default::default()
+    });
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     let Command::Send { id, text, .. } = port.take_commands().pop().unwrap() else { panic!() };
+    assert_eq!(text.pictures.as_ref(), &[pic]);
     assert_eq!(text.full, full);
     assert_eq!(text.pastes, ranges);
     port.push(Update::PutBack { id, text: text.clone() });
@@ -3395,6 +3445,12 @@ fn paste_card_is_one_edit_at_the_caret_and_survives_queue_and_take_back() {
     assert_eq!(pane.draft(), "replacement");
     pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
     assert_eq!(pane.composer.prompt(), text);
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let remove = pane.composer.hit_rect(ToolbarHit::RemovePicture(0)).unwrap();
+    click(&mut pane, remove, now);
+    assert!(pane.composer.prompt().pictures.is_empty());
+    assert_eq!(pane.composer.prompt().pastes, ranges);
+    assert_eq!(pane.draft(), full);
 }
 
 #[test]

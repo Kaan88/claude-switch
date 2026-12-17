@@ -831,7 +831,8 @@ pub(super) fn parse_models(body: &Value) -> Vec<ModelInfo> {
                         .collect()
                 })
                 .unwrap_or_default();
-            Some(ModelInfo { provider, id, name, variants })
+            let images = v["capabilities"]["input"].as_array().is_some_and(|a| a.iter().any(|t| t == "image"));
+            Some(ModelInfo { provider, id, name, variants, images })
         })
         .collect()
 }

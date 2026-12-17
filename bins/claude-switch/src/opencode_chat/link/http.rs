@@ -1,7 +1,7 @@
 //! Bounded HTTP requests to a local OpenCode server over `ureq`.
 //!
 //! Enforces loopback-only socket connections, no proxies, no redirects, connect and total timeouts,
-//! Basic auth with sensitive headers, bounded response bodies (16 MiB), and strict `NotSent` vs
+//! Basic auth with sensitive headers, bounded response bodies, and strict `NotSent` vs
 //! `Lost` classification by tracking whether any request byte was passed to the socket.
 
 use std::io::{self, Read as _, Write as _};
@@ -21,8 +21,10 @@ use crate::opencode_chat::panels::MAX_CHILDREN_PER_PAGE;
 use crate::opencode_chat::types::{Decision, ModelRef, Request, RequestError, RevertWriteBlock};
 
 const USER_AGENT: &str = concat!("claude-switch/", env!("CARGO_PKG_VERSION"));
-/// Default response cap (16 MiB).
-pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Message history and the inbox include base64 file data. Keep the smaller
+/// limit for other endpoints, and always honor tighter caller limits.
+pub const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+const SMALL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_TAG_CHARS: usize = 128;
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
@@ -723,10 +725,26 @@ impl HttpClient {
             }
             precondition.check(current.as_ref())?;
         }
-        self.call_encoded(&encoded, cancel)
+        match request {
+            Request::Message { .. }
+            | Request::Messages { .. }
+            | Request::Inbox { .. }
+            | Request::Prompt { .. }
+            | Request::CommitRevertPrompt { .. } => self.call_bounded(&encoded, cancel, self.max_response_bytes),
+            _ => self.call_encoded(&encoded, cancel),
+        }
     }
 
     pub(crate) fn call_encoded(&self, encoded: &EncodedRequest, cancel: &CancelHandle) -> Result<Value, RequestError> {
+        self.call_bounded(encoded, cancel, self.max_response_bytes.min(SMALL_RESPONSE_BYTES))
+    }
+
+    fn call_bounded(
+        &self,
+        encoded: &EncodedRequest,
+        cancel: &CancelHandle,
+        limit: usize,
+    ) -> Result<Value, RequestError> {
         if cancel.is_cancelled() {
             return Err(RequestError::NotSent);
         }
@@ -789,13 +807,10 @@ impl HttpClient {
             return Err(RequestError::Refused { status, tag, message });
         }
 
-        let body =
-            response.body_mut().with_config().limit(self.max_response_bytes as u64).read_to_vec().map_err(|err| {
-                match err {
-                    ureq::Error::BodyExceedsLimit(_) => RequestError::Unreadable("response exceeded size limit".into()),
-                    _ => RequestError::Lost,
-                }
-            })?;
+        let body = response.body_mut().with_config().limit(limit as u64).read_to_vec().map_err(|err| match err {
+            ureq::Error::BodyExceedsLimit(_) => RequestError::Unreadable("response exceeded size limit".into()),
+            _ => RequestError::Lost,
+        })?;
 
         if body.is_empty() {
             return Ok(Value::Null);

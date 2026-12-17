@@ -1173,7 +1173,7 @@ impl Conversation {
                                 text: text.full.clone(),
                                 uuid: Some(msg.id.clone()),
                                 pastes: text.pastes.clone(),
-                                pictures: Vec::new(),
+                                pictures: text.pictures.to_vec(),
                                 synthetic: false,
                                 queued: false,
                             },

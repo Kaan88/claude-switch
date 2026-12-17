@@ -1,5 +1,5 @@
 //! Chat's conservative PTY input gate and per-tab state.
-mod clipboard;
+pub(super) mod clipboard;
 pub(in crate::view) mod commands;
 mod composer;
 mod drawer_panes;
@@ -11,7 +11,7 @@ mod input;
 mod layout;
 pub(crate) mod limit_wait;
 pub(crate) mod mcp_warning;
-mod paint;
+pub(super) mod paint;
 mod pasted;
 #[cfg(test)]
 mod perf_tests;

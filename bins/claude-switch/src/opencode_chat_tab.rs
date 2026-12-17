@@ -55,6 +55,7 @@ pub struct DrawCtx {
 /// Actions a [`ChatPane`] can ask the window host to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
+    ChoosePictures,
     ReviewWork,
     /// Open another native chat in the source folder. None requests a fresh tab.
     OpenSession(Option<crate::opencode_chat::types::SessionTarget>),
@@ -149,6 +150,8 @@ pub trait ChatPane {
     fn complete_cut(&mut self, _text: &str) -> bool {
         false
     }
+    fn attach_pictures(&mut self, _files: &[PathBuf]) {}
+    fn paste_picture(&mut self) {}
     fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome;
     fn pointer_press(&mut self, now: Instant, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> InputOutcome;
     fn pointer_move(&mut self, now: Instant, x: f32, y: f32, mods: Mods) -> InputOutcome;
@@ -401,12 +404,15 @@ pub fn make_pane(mut attach: Attach, draft: Option<DraftText>, wake: Wake, demo:
         return Box::new(StubPane::new(attach, draft, true));
     }
     let pane_attach = attach.clone();
+    let pictures = wake.clone();
     let port = crate::opencode_chat::hub::open(
         attach.clone(),
         Box::new(crate::opencode_chat::session::Chat::new(attach)),
         move || wake(),
     );
-    Box::new(crate::view::opencode::OpenCodePane::with_attach(port, pane_attach, draft.unwrap_or_default()))
+    let mut pane = crate::view::opencode::OpenCodePane::with_attach(port, pane_attach, draft.unwrap_or_default());
+    pane.set_picture_wake(pictures);
+    Box::new(pane)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -975,7 +981,12 @@ impl AppState {
         }
         let text = match read() {
             Ok(Some(text)) => text,
-            Ok(None) => return true,
+            Ok(None) => {
+                if let Some(pane) = self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()) {
+                    pane.paste_picture();
+                }
+                return true;
+            }
             Err(message) => {
                 self.toast(message.into(), now);
                 return true;
@@ -1253,6 +1264,12 @@ impl AppState {
                         self.review_opencode_work(tab_id);
                     } else {
                         self.toast("There is no unfinished work in this tab.".into(), now);
+                    }
+                }
+                HostAction::ChoosePictures => {
+                    if self.tabs.active == Some(tab_id) {
+                        let cwd = self.tabs.get(tab_id).and_then(|t| t.opencode.as_deref());
+                        self.attach_picker(cwd, true);
                     }
                 }
                 HostAction::OpenTerminal => self.ask_open_opencode_terminal(tab_id),

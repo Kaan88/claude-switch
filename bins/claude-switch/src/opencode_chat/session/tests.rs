@@ -4607,3 +4607,36 @@ fn paste_card_from_live_delivery_and_history_251() {
         assert_eq!(&text[pastes[0].clone()], "First line\nSecond line\nThird line\nFourth line");
     }
 }
+
+#[test]
+fn pictures_from_live_delivery_and_history_251() {
+    let lines = load_fixture("2.5.1", "pictures.jsonl");
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    let wire: Value = serde_json::from_str(
+        include_str!("../../../../../crates/opencode/tests/fixtures/2.5.1/pictures.jsonl").lines().next().unwrap(),
+    )
+    .unwrap();
+    let original = PromptText::read(&wire["res"]["data"]["payload"]);
+    assert!(!original.is_empty());
+    assert_eq!(original.payload("msg_001"), wire["req"]);
+    for event in lines.iter().filter_map(|l| l.event.clone()) {
+        h.feed(Input::Event { generation: 1, event });
+    }
+    let history = find_last_message_snapshot(&lines, "ses_001").unwrap();
+    for items in [h.item_values(), snapshot_only_items("2.5.1", "ses_001", &history)] {
+        let ItemKind::Prompt { text, pictures, .. } = &items[0].kind else { panic!("user prompt") };
+        assert!(text.is_empty());
+        assert_eq!(pictures, original.pictures.as_ref());
+        assert_eq!(pictures[0].media_type, "image/png");
+        assert_eq!(mdshared_text::image::dimensions(pictures[0].bytes().unwrap()), Some((32, 24)));
+    }
+    h.feed(Input::Command(Command::RevertStage { message_id: "msg_001".into(), files: false }));
+    let effects = h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id":"evt_rs", "type":"session.revert.staged",
+            "data":{"sessionID":"ses_001","revert":{"messageID":"msg_001","files":[]}}}),
+    });
+    assert!(effects.iter().any(|e| matches!(e, Effect::Update(Update::PutBack { text, .. }) if *text == original)));
+}

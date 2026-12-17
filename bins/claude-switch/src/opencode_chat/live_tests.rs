@@ -1677,3 +1677,9 @@ fn live_24_parallel_subagents() {
 fn live_25_paste_card() {
     ui::paste_card();
 }
+
+#[test]
+#[ignore = "run through tools/opencode-record/live.py"]
+fn live_25_pictures() {
+    ui::pictures();
+}

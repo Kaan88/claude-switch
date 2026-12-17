@@ -98,7 +98,7 @@ impl Queue {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Lane {
+pub(in crate::view) enum Lane {
     Preview,
     Handoff,
 }
@@ -112,13 +112,13 @@ impl Lane {
     }
 }
 
-pub(in crate::view::chat) struct Task<T> {
+pub(in crate::view) struct Task<T> {
     rx: Receiver<Result<T, &'static str>>,
     alive: Arc<AtomicBool>,
 }
 
 impl<T: Send + 'static> Task<T> {
-    pub(super) fn start(
+    pub(in crate::view) fn start(
         lane: Lane,
         wake: Option<Wake>,
         work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,

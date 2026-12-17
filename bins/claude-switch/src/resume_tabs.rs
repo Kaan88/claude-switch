@@ -89,17 +89,16 @@ fn decode_oc_unsent(v: &Value) -> Vec<crate::opencode_chat::types::Unsent> {
     let mut by_id: HashMap<String, usize> = HashMap::new();
     for item in v.as_array().into_iter().flatten() {
         let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
-        let Some(_) = item["text"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let text = PromptText::read(item);
+        if text.is_empty() {
+            continue;
+        }
         let cancelling = item["cancelling"].as_bool() == Some(true);
         if let Some(&idx) = by_id.get(id) {
             out[idx].cancelling |= cancelling;
         } else {
             by_id.insert(id.to_owned(), out.len());
-            out.push(crate::opencode_chat::types::Unsent {
-                id: id.to_owned(),
-                text: crate::opencode_chat::types::PromptText::read(item),
-                cancelling,
-            });
+            out.push(crate::opencode_chat::types::Unsent { id: id.to_owned(), text, cancelling });
         }
     }
     out
@@ -658,14 +657,18 @@ fn read_chat(row: &Value) -> OpenCodeChatRow {
         row["plannedSessionID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned)
     };
     let project = row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
-    let draft = row["draft"].as_str().filter(|s| !s.is_empty()).map(|s| {
-        let prompt = PromptText::from_parts(s, &row["draftMetadata"]);
+    let draft = row["draft"].as_str().and_then(|s| {
+        let mut prompt = PromptText::from_parts(s, &row["draftMetadata"]);
+        prompt.pictures = PromptText::read_files(&row["draftFiles"]);
+        if prompt.is_empty() {
+            return None;
+        }
         let shown = row["draftRevealed"]
             .as_array()
             .filter(|ranges| ranges.len() <= s.len())
             .and_then(|ranges| ranges.iter().map(|r| serde_json::from_value(r.clone()).ok()).collect())
             .unwrap_or_default();
-        DraftText { prompt, shown }
+        Some(DraftText { prompt, shown })
     });
     let unsent = decode_oc_unsent(&row["unsent"]);
     let requests = row["requests"]
@@ -698,6 +701,9 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
     }
     if let Some(text) = oc.draft.as_ref().filter(|s| !s.is_empty()) {
         obj["draft"] = json!(text.prompt.full);
+        if !text.prompt.pictures.is_empty() {
+            obj["draftFiles"] = text.prompt.files();
+        }
         if let Some(metadata) = text.prompt.metadata() {
             obj["draftMetadata"] = metadata;
         }
@@ -5295,10 +5301,15 @@ fn paste_card_saved_draft_and_terminal_round_trip_keep_original_bytes() {
     let prefix = "Review 🌲 ";
     let shown = "1\r\n2\u{7}\r\n3\r\n4";
     let body = "a\r\nb\u{1b}\r\nc\r\nd";
-    let draft = DraftText {
+    let mut draft = DraftText {
         prompt: format!("{prefix}{shown}").into(),
         shown: std::iter::once(prefix.len()..prefix.len() + shown.len()).collect(),
     };
+    let wire: Value = serde_json::from_str(
+        include_str!("../../../crates/opencode/tests/fixtures/2.5.1/pictures.jsonl").lines().next().unwrap(),
+    )
+    .unwrap();
+    draft.prompt.pictures = PromptText::read(&wire["req"]).pictures;
     let id = app.open_opencode_chat_tab(attach.clone(), Some(draft)).unwrap();
     let now = Instant::now();
     let pane = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();

@@ -8,12 +8,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-mod budget;
+pub(in crate::view) mod budget;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(windows)]
 mod windows;
-pub(super) mod worker;
+pub(in crate::view) mod worker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use unix::picture;
 #[cfg(windows)]
@@ -100,7 +100,7 @@ pub(super) enum RestorePoll {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Picture {
+pub(in crate::view) struct Picture {
     format: Arc<Format>,
     pub thumbnail: Option<Thumbnail>,
 }
@@ -121,9 +121,9 @@ impl PartialEq for Format {
 impl Eq for Format {}
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct LoadingPicture {
-    pub(super) bytes: usize,
-    pub(super) task: worker::Task<Picture>,
+pub(in crate::view) struct LoadingPicture {
+    pub(in crate::view) bytes: usize,
+    pub(in crate::view) task: worker::Task<Picture>,
 }
 
 impl Picture {
@@ -139,6 +139,19 @@ impl Picture {
             return Some(data.to_vec());
         }
         encode_png(&dib(data)?)
+    }
+
+    #[cfg(test)]
+    pub fn sample_dib() -> Self {
+        let mut bytes = vec![0; 44];
+        for (i, value) in [40u32, 1, 1, 0x0018_0001].iter().enumerate() {
+            bytes[i * 4..][..4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[40..43].copy_from_slice(&[1, 2, 3]);
+        Self {
+            thumbnail: dib(&bytes).unwrap().thumbnail(),
+            format: Arc::new(Format { id: 8, bytes: bytes.into(), charge: None }),
+        }
     }
 
     #[cfg(test)]
@@ -163,30 +176,39 @@ impl Picture {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Thumbnail {
+pub(in crate::view) struct Thumbnail {
     pub rgba: Vec<u8>,
     pub w: u32,
     pub h: u32,
 }
 
-const MAX_DIM: u32 = 8192;
-const MAX_PICTURE_BYTES: usize = 96 * 1024 * 1024;
-pub(super) const MAX_DRAFT_BYTES: usize = 256 * 1024 * 1024;
-pub(super) const MAX_PICTURES: usize = 20;
-const PICTURE_SIZE: &str = "A pasted picture can use at most 96 MiB. Try copying a smaller picture.";
-const PICTURE_DIMENSIONS: &str =
+pub(in crate::view) const MAX_DIM: u32 = 8192;
+pub(in crate::view) const MAX_PICTURE_BYTES: usize = 96 * 1024 * 1024;
+pub(in crate::view) const MAX_DRAFT_BYTES: usize = 256 * 1024 * 1024;
+pub(in crate::view) const MAX_PICTURES: usize = 20;
+pub(in crate::view) const PICTURE_SIZE: &str =
+    "A pasted picture can use at most 96 MiB. Try copying a smaller picture.";
+pub(in crate::view) const PICTURE_DIMENSIONS: &str =
     "A pasted picture can be at most 8192 pixels on either side. Try copying a smaller picture.";
-pub(super) const DRAFT_SIZE: &str =
+pub(in crate::view) const DRAFT_SIZE: &str =
     "This draft can hold at most 256 MiB of pasted pictures. Remove a picture and try again.";
-pub(super) const DRAFT_COUNT: &str = "This draft can hold at most 20 pasted pictures. Remove a picture and try again.";
+pub(in crate::view) const DRAFT_COUNT: &str =
+    "This draft can hold at most 20 pasted pictures. Remove a picture and try again.";
 
-pub(super) fn draft_room(pictures: impl Iterator<Item = usize>) -> Result<usize, &'static str> {
+pub(in crate::view) fn draft_room(pictures: impl Iterator<Item = usize>) -> Result<usize, &'static str> {
     let (count, bytes) = pictures.fold((0, 0), |(count, bytes), size| (count + 1, bytes + size));
     if count >= MAX_PICTURES { Err(DRAFT_COUNT) } else { Ok(MAX_DRAFT_BYTES.saturating_sub(bytes)) }
 }
 
-fn valid_dimensions(w: u32, h: u32) -> bool {
+pub(in crate::view) fn valid_dimensions(w: u32, h: u32) -> bool {
     w != 0 && h != 0 && w.max(h) <= MAX_DIM && u64::from(w) * u64::from(h) * 4 <= MAX_PICTURE_BYTES as u64
+}
+
+pub(in crate::view) fn read_picture(
+    room: usize,
+    wake: Option<crate::view::Wake>,
+) -> Result<Option<LoadingPicture>, &'static str> {
+    picture(room, wake)
 }
 
 fn thumb_size(w: u32, h: u32) -> Option<(u32, u32)> {

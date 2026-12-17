@@ -1,8 +1,9 @@
 //! The message box with Send, Stop, the connection/state notice, and the model and agent choice.
 //! Visual geometry and surfaces match Claude's Chat (`view/chat/{layout,composer}.rs` and
-//! `view/look.rs`), without Claude's rules (no pictures, files, slash commands, goals or panels).
+//! `view/look.rs`), with OpenCode’s own model and agent choices.
 
 mod cards;
+mod pictures;
 
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,8 @@ pub(super) enum ToolbarHit {
     Unpaste(usize),
     RemovePaste(usize),
     MorePastes,
+    RemovePicture(usize),
+    Attach,
     Model,
     Agent,
     Commands,
@@ -82,6 +85,7 @@ pub(super) enum ToolbarHit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PickerKind {
+    Attach,
     Sessions,
     Model,
     Agent,
@@ -89,6 +93,8 @@ pub(super) enum PickerKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PickerChoice {
+    Files,
+    Picture,
     Session(Option<String>),
     Model(ModelRef),
     Agent(String),
@@ -109,6 +115,7 @@ struct PickerMenu {
 /// What the composer wants `OpenCodePane` to act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ComposerAction {
+    ChoosePictures,
     Unused,
     Taken,
     Redraw,
@@ -174,11 +181,13 @@ pub(super) struct Composer {
     hidden: bool,
     deferred_returns: Vec<PromptText>,
     cards: Cards,
+    pictures: Vec<pictures::Chip>,
+    pub(super) wake: Option<crate::view::Wake>,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
     hover: Option<ToolbarHit>,
     /// A Send press carries the draft the user saw at that moment.
-    pressed: Option<(ToolbarHit, Option<String>)>,
+    pressed: Option<(ToolbarHit, Option<PromptText>)>,
     notice_bar: Option<InfoBar>,
     notice_hover: Option<InfoHit>,
     notice_pressed: Option<InfoHit>,
@@ -216,6 +225,8 @@ impl Composer {
             hidden: false,
             deferred_returns: Vec::new(),
             cards,
+            pictures: draft.prompt.pictures.iter().map(pictures::Chip::restored).collect(),
+            wake: None,
             layout: BoxLayout::default(),
             hits: Vec::new(),
             hover: None,
@@ -244,6 +255,7 @@ impl Composer {
 
     pub fn clear_draft(&mut self) {
         self.deferred_returns.clear();
+        self.pictures.clear();
         self.limit_notice = None;
         self.slash.close();
         self.editor.set_text("");
@@ -409,7 +421,7 @@ impl Composer {
         let compact_w = pill_width(p, "/compact");
         let term_w = pill_width(p, "Open in terminal");
         let left_w = model_w + 4.0 + agent_w + 4.0 + cmds_w + 4.0 + compact_w + 1.0;
-        let right_w = term_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0;
+        let right_w = pill_width(p, "Attach…") + 4.0 + term_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0;
         let stacked = inner_w < left_w + right_w + 8.0;
         let toolbar_h = if stacked { 64.0 } else { 34.0 };
 
@@ -585,7 +597,9 @@ impl Composer {
         let agent_w = chip_width(p, &agent_label, AGENT_MAX_W);
         let term_w = pill_width(p, "Open in terminal");
 
-        let right_reserve = if self.layout.stacked { 0.0 } else { term_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0 };
+        let attach_w = pill_width(p, "Attach…");
+        let right_reserve =
+            if self.layout.stacked { 0.0 } else { attach_w + 4.0 + term_w + 4.0 + STOP_SLOT + 4.0 + SEND + 1.0 };
         let left_limit = (r.right() - right_reserve).max(x);
 
         let m_w = model_w.min((left_limit - x).max(0.0));
@@ -621,7 +635,7 @@ impl Composer {
 
         let running = matches!(status.run, RunState::Running | RunState::Stopping);
         let stopping = status.run == RunState::Stopping;
-        let has_text = !self.editor.text().trim().is_empty();
+        let has_text = !self.editor.text().trim().is_empty() || !self.pictures.is_empty();
         let link_ready = matches!(status.link, LinkState::Ready { .. });
 
         // Send becomes Stop while a turn runs and the box is empty;
@@ -638,7 +652,11 @@ impl Composer {
         }
 
         let term_x = rsend.x - STOP_SLOT - 4.0 - term_w;
-        if term_x >= r.x {
+        let attach_x = if term_x >= r.x + attach_w + 4. { term_x - attach_w - 4. } else { r.x };
+        if attach_x + attach_w <= rsend.x - STOP_SLOT {
+            self.draw_panel_pill(p, pal, Rect::new(attach_x, pill_y, attach_w, CHIP_H), "Attach…", ToolbarHit::Attach);
+        }
+        if term_x >= r.x + attach_w + 4. {
             let term_r = Rect::new(term_x, pill_y, term_w, CHIP_H);
             self.draw_panel_pill(p, pal, term_r, "Open in terminal", ToolbarHit::Terminal);
         }
@@ -793,6 +811,7 @@ impl Composer {
 
     pub fn open_picker(&mut self, kind: PickerKind, status: &Status) -> bool {
         let hit = match kind {
+            PickerKind::Attach => ToolbarHit::Attach,
             PickerKind::Sessions => ToolbarHit::Commands,
             PickerKind::Model => ToolbarHit::Model,
             PickerKind::Agent => ToolbarHit::Agent,
@@ -811,6 +830,15 @@ impl Composer {
         self.slash.close();
         self.editor.close_menu();
         let mut cascade = match kind {
+            PickerKind::Attach => Cascade::new_marked(
+                vec![
+                    MarkedNode::new(Item::new(PickerChoice::Files, "Choose files…")),
+                    MarkedNode::new(Item::new(PickerChoice::Picture, "Paste picture")),
+                ],
+                anchor,
+            )
+            .min_width(160.)
+            .keys_cancel_wait(true),
             PickerKind::Sessions => build_sessions_cascade(anchor, status, None, None),
             PickerKind::Model => build_model_cascade(status, anchor),
             PickerKind::Agent => build_agent_cascade(status, anchor),
@@ -1032,7 +1060,7 @@ impl Composer {
                     self.slash.toggle();
                     return ComposerAction::Redraw;
                 }
-                self.pressed = Some((hit, (hit == ToolbarHit::Send).then(|| self.text().to_owned())));
+                self.pressed = Some((hit, (hit == ToolbarHit::Send).then(|| self.prompt())));
                 return ComposerAction::Redraw;
             }
         }
@@ -1166,7 +1194,12 @@ impl Composer {
                         self.activate_card(at, pressed)
                     }
                     ToolbarHit::MorePastes => self.next_card_page(),
-                    ToolbarHit::Send if draft.as_deref() == Some(self.text()) => self.try_send(status, outgoing_count),
+                    ToolbarHit::RemovePicture(i) => self.remove_picture(i),
+                    ToolbarHit::Attach => {
+                        self.open_picker(PickerKind::Attach, status);
+                        ComposerAction::Redraw
+                    }
+                    ToolbarHit::Send if draft.as_ref() == Some(&self.prompt()) => self.try_send(status, outgoing_count),
                     ToolbarHit::Send => ComposerAction::Redraw,
                     ToolbarHit::Stop => {
                         if status.run == RunState::Running {
@@ -1348,6 +1381,8 @@ impl Composer {
                     PickerChoice::Session(_) => ComposerAction::NewSession,
                     PickerChoice::Model(model) => ComposerAction::PickModel(model),
                     PickerChoice::Agent(agent) => ComposerAction::PickAgent(agent),
+                    PickerChoice::Files => ComposerAction::ChoosePictures,
+                    PickerChoice::Picture => self.paste_picture(true),
                     PickerChoice::Empty => ComposerAction::Redraw,
                 }
             }
@@ -1477,7 +1512,14 @@ impl Composer {
     }
 
     fn paste_clipboard(&mut self, as_plain: bool) -> ComposerAction {
-        self.paste_from(crate::view::chat::clipboard_plain(), platform::clipboard_html, as_plain)
+        if !as_plain && crate::view::attach::picture_first() {
+            return self.paste_picture(true);
+        }
+        let text = crate::view::chat::clipboard_plain();
+        if !as_plain && matches!(text, Ok(None)) {
+            return self.paste_picture(false);
+        }
+        self.paste_from(text, platform::clipboard_html, as_plain)
     }
 
     fn apply_slash_outcome(&mut self, outcome: SlashOutcome, status: &Status) -> ComposerAction {
@@ -1508,6 +1550,13 @@ impl Composer {
     }
 
     fn apply_slash_dispatch(&mut self, dispatch: SlashDispatch, status: &Status) -> ComposerAction {
+        if !self.pictures.is_empty()
+            && (matches!(dispatch, SlashDispatch::ServerCommand { .. }) || self.editor.text().starts_with('/'))
+        {
+            self.slash.close();
+            self.set_notice("Remove attachments before running a slash command.");
+            return ComposerAction::Redraw;
+        }
         match dispatch {
             SlashDispatch::Compact => {
                 let text = self.editor.text();
@@ -1553,7 +1602,12 @@ impl Composer {
             return ComposerAction::Taken;
         }
         let text = self.prompt();
-        if text.trim().is_empty() {
+        if let Some(error) = self.picture_issue().or_else(|| text.picture_error(status.model.as_ref(), &status.models))
+        {
+            self.set_notice(error);
+            return ComposerAction::Redraw;
+        }
+        if text.trim().is_empty() && text.pictures.is_empty() {
             return ComposerAction::Taken;
         }
         if let Some(dispatch) = super::slash::resolve_line(&text, status) {

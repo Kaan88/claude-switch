@@ -309,6 +309,7 @@ fn sample_pane(magic_unavailable: bool) -> OpenCodePane {
         model: Some(ModelRef { provider: "anthropic".into(), id: "claude-sonnet-4".into(), variant: None }),
         agents: vec![AgentInfo { id: "build".into(), name: "Build".into() }],
         models: vec![ModelInfo {
+            images: true,
             provider: "anthropic".into(),
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
