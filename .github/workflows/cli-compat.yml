@@ -143,6 +143,8 @@ jobs:
       # The screens' result alone, and every check's together (what the marker records).
       result: ${{ steps.run.outputs.result }}
       overall: ${{ steps.overall.outputs.result }}
+      reader: ${{ steps.worker.outputs.reader }}
+      revision: ${{ steps.worker.outputs.revision }}
       # What was installed and checked: the issue and the marker name this one.
       installed: ${{ steps.installed.outputs.version }}
       # Whether it was recorded: not when the installed version was already checked.
@@ -363,6 +365,37 @@ jobs:
           if ($result -ne 'ok') { $lines | Add-Content -LiteralPath (Join-Path $env:OUT 'report.md') }
           if ($result -eq 'error') { "::warning::The JSON-mode recordings could not be checked whole; see the uploaded recordings." }
           exit 0
+      - name: Exercise the Workers reader against this Claude Code
+        id: worker
+        if: steps.decide.outputs.record == 'true' && inputs.only == ''
+        timeout-minutes: 8
+        env:
+          VERSION: ${{ steps.installed.outputs.version }}
+          OUT: ${{ steps.run.outputs.out }}
+        run: |
+          # Until the first release containing the crate, keep checking the
+          # older tag for Switch alone. Never attach worker evidence to it.
+          if (!(Test-Path crates/claude-cli/Cargo.toml)) {
+            'result=legacy' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          cargo build --locked -p claude-cli-compat --example worker_probe
+          if ($LASTEXITCODE) { throw 'The worker probe did not build.' }
+          $exe = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+          $actual = (& $exe --version | Select-Object -First 1).Trim().Split(' ')[0]
+          if ($actual -cne $env:VERSION) { throw 'Claude Code changed before the Workers probe.' }
+          $lines = @(python -I tools/check-workers-cli.py $exe target/debug/examples/worker_probe.exe $env:VERSION)
+          $code = $LASTEXITCODE
+          $lines
+          if ($code -or $lines[-1] -cnotmatch '^reader=[0-9a-f]{64}$') {
+            'result=mismatch' >> $env:GITHUB_OUTPUT
+            '## Workers: interactive steering, transcript or resume check failed. See the worker probe log.' |
+              Add-Content -LiteralPath (Join-Path $env:OUT 'report.md')
+            exit 0
+          }
+          $lines[-1] >> $env:GITHUB_OUTPUT
+          "revision=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+          'result=ok' >> $env:GITHUB_OUTPUT
       # A recording step ended by its time limit, a cancel or a crash never ran the recorder's own
       # scrub: this one does it for every recording, terminal and JSON, however the run ended
       # (`recorder scrub`, every run of 12 or more characters of either secret), and the upload
@@ -404,6 +437,7 @@ jobs:
         if: always() && steps.decide.outputs.record == 'true' && steps.run.outputs.out != '' && inputs.only == ''
         env:
           SCREENS: ${{ steps.run.outputs.result }}
+          WORKER: ${{ steps.worker.outputs.result }}
           NAMES: ${{ steps.names.outputs.result }}
           JSON: ${{ steps.json.outputs.result }}
           JSON_OUTCOME: ${{ steps.json.outcome }}
@@ -411,6 +445,8 @@ jobs:
           # An empty result is a step that did not finish: counted explicitly (PowerShell reads
           # an array holding one empty value as false, so one alone used to read as `ok`).
           $results = @([string]$env:SCREENS, [string]$env:NAMES, [string]$env:JSON)
+          if ($env:WORKER -ne 'legacy') { $results += [string]$env:WORKER }
+          "Workers: $env:WORKER"
           $unfinished = @($results | Where-Object { $_ -eq '' }).Count -gt 0
           # The JSON recordings were ended at their step's limit (a failed step with no result;
           # a skipped or cancelled one is no hang) after the screens and the names finished.
@@ -502,6 +538,58 @@ jobs:
           "::error::A check did not finish (it timed out, was cancelled or was skipped): nothing was found either way, so no issue was opened; the version is not marked as checked and is checked again on the next run."
           exit 1
 
+  workers-pr:
+    needs: [check, publish]
+    if: needs.publish.result == 'success' && needs.check.outputs.reader != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Kaan88/claude-workers
+          ref: main
+          persist-credentials: false
+      - name: Prepare a pin change only when the tested reader changed
+        id: pin
+        env:
+          REV: ${{ needs.check.outputs.revision }}
+          READER: ${{ needs.check.outputs.reader }}
+        run: |
+          set -euo pipefail
+          [[ "$REV" =~ ^[0-9a-f]{40}$ && "$READER" =~ ^[0-9a-f]{64}$ ]]
+          if ! grep -q '^claude-cli-compat = ' bridge/Cargo.toml; then
+            echo "::notice::Workers has not adopted the shared reader yet."
+            exit 0
+          fi
+          if grep -Fxq "$READER" bridge/claude-cli-reader.txt; then exit 0; fi
+          sed -i -E '/^claude-cli-compat = /s/rev = "[0-9a-f]{40}"/rev = "'"$REV"'"/' bridge/Cargo.toml
+          git diff --quiet -- bridge/Cargo.toml && { echo "::error::Unexpected Workers pin"; exit 1; }
+          cargo metadata --manifest-path bridge/Cargo.toml --format-version 1 > /dev/null
+          echo "$READER" > bridge/claude-cli-reader.txt
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update Claude CLI reader to $REV" -- bridge/Cargo.toml bridge/Cargo.lock bridge/claude-cli-reader.txt
+          echo "branch=compat/claude-cli-$REV" >> "$GITHUB_OUTPUT"
+      - name: Open a review in Workers
+        if: steps.pin.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ secrets.WORKERS_PR_TOKEN }}
+          GH_REPO: Kaan88/claude-workers
+          BRANCH: ${{ steps.pin.outputs.branch }}
+          VERSION: ${{ needs.check.outputs.installed }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::Set WORKERS_PR_TOKEN to enable Workers pull requests. The install gate remains closed for old bridges."
+            exit 0
+          fi
+          existing=$(gh pr list --head "$BRANCH" --state all --json number --jq 'length')
+          if [[ "$existing" != 0 ]]; then exit 0; fi
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$BRANCH"
+          gh pr create --base main --head "$BRANCH" --title "Update the shared reader for Claude Code $VERSION" \
+            --body "Switch compatibility run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Verify Workers CI and release the bridge before updating CLI-mode installations."
+
   # Only a run that checked the newest release marks a version: a run of other code (`ref`, a
   # branch) says nothing about what released copies read.
   remember:
@@ -587,6 +675,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.installed }}
           RESULT: ${{ needs.check.outputs.overall }}
           TAG: ${{ needs.version.outputs.tag }}
+          READER: ${{ needs.check.outputs.reader }}
         run: |
           if ($env:RESULT -ne 'ok') { "::notice::Claude Code $env:VERSION did not pass whole ($env:RESULT): nothing is published."; exit 0 }
           $latest = gh release view --json tagName --jq .tagName
@@ -599,7 +688,7 @@ jobs:
           # made meanwhile may not have received it yet), this version added, and the withdrawals
           # of tools/claude-code-withdrawn.txt (main) applied. A list a release has that
           # cannot be downloaded fails the job: it is never taken for a missing one.
-          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version $env:VERSION -Tag $env:TAG
+          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version $env:VERSION -Tag $env:TAG -WorkerReader "$env:READER"
           if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not published.' }
           # A release that became the newest meanwhile may have carried the lists on before this
           # one reached $env:TAG (release.yml carries again right after it becomes the newest, so

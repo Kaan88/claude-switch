@@ -42,6 +42,7 @@ mod signature;
 #[cfg(test)]
 mod tests;
 mod versions;
+mod workers;
 
 pub use install::Outcome;
 
@@ -814,10 +815,18 @@ impl AppState {
     }
 
     /// Use the installer's final check for JSON tabs too, even if saving the cache failed.
-    fn cc_counting(&mut self, base: String, fetch: lookup::Fetch, remembered: Option<PathBuf>) -> install::Counting {
+    fn cc_counting(
+        &mut self,
+        base: String,
+        fetch: lookup::Fetch,
+        remembered: Option<PathBuf>,
+        version: &Version,
+    ) -> install::Counting {
         let (sender, receiver) = std::sync::mpsc::channel();
         self.cc_update.rechecked = Some((base.clone(), receiver));
-        lookup::counting(base, fetch, remembered, self.cc_update.checked.withdrawn.clone(), sender)
+        let target =
+            self.source.roots().map(|roots| workers::Target::new(roots, &self.config.accounts, version.to_string()));
+        lookup::counting(base, fetch, remembered, self.cc_update.checked.withdrawn.clone(), sender, target)
     }
 
     fn cc_take_recheck(&mut self) {
@@ -839,7 +848,7 @@ impl AppState {
         let (Some(version), Some(seams)) = (missing.offer.clone(), self.cc_seams()) else { return };
         let running = seams.running;
         // At the click, the list is read again: a version withdrawn since is not put back.
-        let counting = self.cc_counting(self.config.updates.base.clone(), seams.fetch, seams.remembered);
+        let counting = self.cc_counting(self.config.updates.base.clone(), seams.fetch, seams.remembered, &version);
         let prefs = self.config.updates.clone();
         let permit = Arc::new(Mutex::new(true));
         let worker_permit = permit.clone();
@@ -935,7 +944,7 @@ impl AppState {
             program,
             version: version.clone(),
             running: seams.running,
-            counting: self.cc_counting(base, seams.fetch, seams.remembered),
+            counting: self.cc_counting(base, seams.fetch, seams.remembered, &version),
             stamp: self.cc_update.stamp.clone(),
             own,
             permit,

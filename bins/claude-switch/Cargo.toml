@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+claude-cli-compat = { path = "../../crates/claude-cli" }
 claude-switch-core = { path = "../../crates/core" }
 opencode-cli = { path = "../../crates/opencode" }
 claude-switch-stream = { path = "../../crates/stream" }

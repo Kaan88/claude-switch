@@ -1812,6 +1812,7 @@ mod tests {
             .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(&file)
             .env("SCREENS", screens)
+            .env("WORKER", "ok")
             .env("NAMES", names)
             .env("JSON", json)
             .env("JSON_OUTCOME", outcome)

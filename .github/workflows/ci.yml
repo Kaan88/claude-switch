@@ -35,6 +35,14 @@ jobs:
         run: cargo metadata --locked --format-version 1 --manifest-path tools/screen-recorder/Cargo.toml > $null
       - name: Run tests
         run: .\tools\test-release-workspace.ps1
+      - name: Test interactive worker steering and resume against Claude Code
+        run: |
+          Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression
+          $exe = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+          $version = (& $exe --version | Select-Object -First 1).Trim().Split(' ')[0]
+          cargo build --locked -p claude-cli-compat --example worker_probe
+          if ($LASTEXITCODE) { throw 'The worker probe did not build.' }
+          python -I tools/check-workers-cli.py $exe target/debug/examples/worker_probe.exe $version
       - name: Check the writer and the mirror against the list grammar
         # Their test lives in the recorder crate, outside the workspace; Switch's own reader is
         # checked against the same vectors in the tests above (cc_update/list.rs).

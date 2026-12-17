@@ -7,6 +7,7 @@
 [CmdletBinding()]
 param(
     [string]$Version = '',
+    [string]$WorkerReader = '',
     [string]$Tag = '',
     [switch]$IncludeCheckoutWithdrawals,
     [ValidateRange(0, 20)][int]$Before = 5
@@ -155,6 +156,7 @@ try {
         $arguments = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'write-claude-code-ok.ps1'), '-WithdrawnFile', $withdrawn, '-Out', $new)
         if ($existing.Count) { $arguments += @('-Existing', ($existing -join ';')) }
         if ($Version) { $arguments += @('-Version', $Version) }
+        if ($WorkerReader) { $arguments += @('-WorkerReader', $WorkerReader) }
         & (Get-Process -Id $PID).Path @arguments
         if ($LASTEXITCODE -ne 0) { throw "$file could not be written." }
         if (!(Select-String -LiteralPath $new -CaseSensitive -Pattern '^(ok|withdrawn):' -Quiet)) {
