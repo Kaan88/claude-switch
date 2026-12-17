@@ -2,7 +2,7 @@
 //! chain so a busy subtree cannot prevent discovery of newer siblings.
 use super::*;
 
-const WINDOW: usize = 12;
+pub(super) const WINDOW: usize = 12;
 
 #[derive(Default)]
 pub(super) struct ChildReads {
@@ -12,7 +12,8 @@ pub(super) struct ChildReads {
     last_served: HashMap<String, u64>,
     turn: u64,
     interrupted: bool,
-    linked: HashSet<String>,
+    pub(super) linked: HashSet<String>,
+    pub(super) ancestry: ancestry::Ancestry,
     pub(super) review_history: bool,
 }
 
@@ -33,6 +34,7 @@ impl Chat {
         self.child_reads.interrupted = !self.child_reads.queue.is_empty();
         self.child_reads.queue.clear();
         self.child_reads.linked.clear();
+        self.child_reads.ancestry = Default::default();
         self.conversation.links_changed = true;
         self.pending_calls.retain(|_, c| c.child_read().is_none());
         // Preserve service order. On repeated reconnects the same first
@@ -42,10 +44,7 @@ impl Chat {
     pub(super) fn can_read_child(&self, call: &PendingCall) -> bool {
         let owned = |id: &str| self.asks.is_owned_session(self.session.as_deref(), id);
         match call {
-            PendingCall::RecheckChild { session, .. } => {
-                !owned(session)
-                    && (self.child_reads.linked.contains(session) || self.children.archived.contains_key(session))
-            }
+            PendingCall::RecheckChild { session, .. } => self.child_reads.ancestry.loading(session),
             _ => call.child_read().is_none_or(owned),
         }
     }
@@ -78,47 +77,6 @@ impl Chat {
         }
     }
 
-    // Each lookup carries its own unverified chain, leaf first. On a failed
-    // read the whole chain drops. Only adopt from a confirmed parent down.
-    pub(super) fn check_ancestry(
-        &mut self,
-        session: String,
-        mut path: Vec<Value>,
-        mut body: Value,
-        effects: &mut Vec<Effect>,
-    ) {
-        let child = body.get_mut("data").map(Value::take).unwrap_or(body);
-        let expected = path.last().map_or(session.as_str(), |v| v["parentID"].as_str().unwrap_or_default());
-        let Some(parent) = child["parentID"].as_str().filter(|p| crate::opencode_chat_tab::valid_id(p)) else { return };
-        if child["id"] != expected
-            || parent == expected
-            || path.iter().any(|v| v["id"] == parent)
-            || self.children.archived.get(expected).is_some_and(|old| old != parent)
-        {
-            return;
-        }
-        if !self.asks.is_owned_session(self.session.as_deref(), parent) {
-            // Bound both the number and size of unverified session records.
-            if path.len() >= 15 || child.to_string().len() > 16 * 1024 {
-                return;
-            }
-            path.push(child);
-            self.enqueue_read(effects, PendingCall::RecheckChild { generation: self.generation, session, path }, 0);
-            return;
-        }
-        path.push(child);
-        for row in path.into_iter().rev() {
-            let (Some(id), Some(parent)) = (row["id"].as_str(), row["parentID"].as_str()) else { return };
-            if self.asks.register_child(self.session.as_deref(), id, parent, row["title"].as_str()) {
-                self.children.read_details(id, parent, &row);
-                self.panels.register_child(id, row.get("cost").and_then(parse_cost_nanos));
-                self.refresh_child(id.to_owned(), effects);
-            } else if !self.children.rows.iter().any(|r| r.id == id && r.parent == parent) {
-                return;
-            }
-        }
-    }
-
     pub(super) fn drain_child_reads(&mut self, effects: &mut Vec<Effect>) {
         if !self.connected || self.session_missing || self.wrong_location {
             return;
@@ -143,22 +101,13 @@ impl Chat {
                     self.children.wanted.insert(id.clone());
                 }
             }
+            self.children.wanted.retain(|id| linked.contains(id) || self.children.archived.contains_key(id));
             self.child_reads.linked = linked;
             self.child_reads.review_history = true;
         }
-        for session in std::mem::take(&mut self.children.wanted) {
-            if !self
-                .pending_calls
-                .values()
-                .chain(self.read_retries.iter().map(|(_, _, _, c)| c))
-                .any(|c| c.child_read() == Some(&session))
-            {
-                self.enqueue_read(
-                    effects,
-                    PendingCall::RecheckChild { generation: self.generation, session, path: vec![] },
-                    0,
-                );
-            }
+        // On reconnect the old transcript is still visible until sync completes.
+        if self.sync.is_none() {
+            self.start_ancestry_batch(effects);
         }
         // Batch protection scans during bursts, then trim the tail as the queue drains.
         let batch = self.child_reads.queue.is_empty() || self.child_reads.turn.is_multiple_of(64);

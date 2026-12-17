@@ -47,6 +47,43 @@ fn state(s: &Value) -> State {
         _ => State::Unknown,
     }
 }
+// Only display fields and timestamp evidence survive parsing a session.
+// Unverified rows never enter the panel, cost ledger or request router.
+pub(super) struct Details {
+    pub row: Child,
+    pub cost: Option<u64>,
+    busy: Option<i64>,
+    terminal: Option<(i64, State)>,
+}
+
+impl Details {
+    pub fn parse(id: &str, parent: &str, v: &Value) -> Self {
+        let model = parse_model_ref(&v["model"]).filter(|m| {
+            m.id.len() <= 512 && m.provider.len() <= 512 && m.variant.as_ref().is_none_or(|s| s.len() <= 512)
+        });
+        let busy = v["time"]["busy"].as_i64();
+        let terminal = v["time"]["idle"]
+            .as_i64()
+            .filter(|idle| *idle >= busy.unwrap_or_default())
+            .filter(|_| matches!(v["outcome"].as_str(), Some("succeeded" | "failed" | "interrupted")))
+            .map(|idle| (idle, state(&v["outcome"])));
+        Self {
+            row: Child {
+                model,
+                id: id.into(),
+                parent: parent.into(),
+                name: v["agent"].as_str().unwrap_or("Subagent").chars().take(80).collect(),
+                title: v["title"].as_str().unwrap_or("").chars().take(320).collect(),
+                started: v["time"]["created"].as_i64().unwrap_or_default(),
+                ..Default::default()
+            },
+            cost: v.get("cost").and_then(parse_cost_nanos),
+            busy,
+            terminal,
+        }
+    }
+}
+
 impl Children {
     pub fn snapshot(&mut self, asks: &AsksState) -> Arc<Vec<Child>> {
         let waiting: HashSet<_> = asks.pending_sessions().map(str::to_owned).collect();
@@ -240,7 +277,7 @@ impl Children {
             if child["parentID"] != parent || !confirmed.iter().any(|c| c == id) {
                 continue;
             }
-            self.read_details(id, parent, child);
+            self.read_details(id, parent, Details::parse(id, parent, child));
             if !self.queried.insert(id.to_owned()) {
                 continue;
             }
@@ -259,9 +296,9 @@ impl Children {
         }
         refresh
     }
-    pub fn read_details(&mut self, id: &str, parent: &str, child: &Value) {
-        self.confirm(id, parent, child, None);
-        if let Some(busy) = child["time"]["busy"].as_i64() {
+    pub fn read_details(&mut self, id: &str, parent: &str, details: Details) {
+        self.confirm_row(details.row);
+        if let Some(busy) = details.busy {
             let last = self.execution.entry(id.into()).or_default();
             *last = (*last).max(busy);
             if let Some(row) = self.rows.iter_mut().find(|r| r.id == id && r.ended.is_some_and(|t| t < busy)) {
@@ -273,12 +310,10 @@ impl Children {
         }
         // A result can be outside the loaded message page. Only a settled
         // execution is evidence here: busy timestamps survive server crashes.
-        if let Some(idle) = child["time"]["idle"].as_i64()
-            && idle >= child["time"]["busy"].as_i64().unwrap_or_default()
+        if let Some((idle, outcome)) = details.terminal
             && !self.active.contains_key(id)
-            && matches!(child["outcome"].as_str(), Some("succeeded" | "failed" | "interrupted"))
         {
-            self.record(parent, id, idle, state(&child["outcome"]));
+            self.record(parent, id, idle, outcome);
         }
     }
     pub fn tracks(&self, id: &str) -> bool {
@@ -323,6 +358,14 @@ impl Children {
         refresh
     }
     pub fn confirm(&mut self, id: &str, parent: &str, v: &Value, created: Option<i64>) {
+        let mut row = Details::parse(id, parent, v).row;
+        row.started = created.unwrap_or(row.started);
+        self.confirm_row(row);
+    }
+
+    fn confirm_row(&mut self, mut row: Child) {
+        let id = row.id.as_str();
+        let parent = row.parent.as_str();
         if self.rows.iter().any(|r| r.id == id) {
             return;
         }
@@ -330,16 +373,6 @@ impl Children {
             self.archive_order.retain(|old| old != id);
         }
         self.wanted.remove(id);
-        let started = created.or_else(|| v["time"]["created"].as_i64()).unwrap_or_default();
-        let mut row = Child {
-            model: parse_model_ref(&v["model"]),
-            id: id.into(),
-            parent: parent.into(),
-            name: v["agent"].as_str().unwrap_or("Subagent").chars().take(80).collect(),
-            title: v["title"].as_str().unwrap_or("").chars().take(320).collect(),
-            started,
-            ..Default::default()
-        };
         if let Some((_, _, time, s)) = self.facts.iter().find(|(p, c, ..)| p == parent && c == id) {
             self.execution.insert(id.into(), *time);
             row.state = *s;

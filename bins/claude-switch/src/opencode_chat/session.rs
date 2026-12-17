@@ -2,6 +2,7 @@
 //! of its own.
 
 pub(crate) mod actions;
+mod ancestry;
 mod asks;
 mod child_reads;
 mod children;
@@ -76,7 +77,7 @@ enum PendingCall {
     EarlierMessages { generation: u64 },
     FetchMessage { generation: u64, id: String, for_outbox_check: bool },
     ChildHistory { generation: u64, id: String, earlier: bool, seq: u64 },
-    RecheckChild { generation: u64, session: String, path: Vec<Value> },
+    RecheckChild { generation: u64, session: String },
     Children { generation: u64, parent: String, cursor: Option<String> },
     RefreshPermissions { generation: u64, session: String, snapshot_seq: u64 },
     RefreshForms { generation: u64, session: String, snapshot_seq: u64 },
@@ -114,9 +115,8 @@ impl PendingCall {
             Self::SyncForms { generation, .. } if *generation == current => {
                 Some(Request::Forms { session: root?.to_owned() })
             }
-            Self::RecheckChild { generation, session, path } if *generation == current => {
-                let id = path.last().map_or(Some(session.as_str()), |v| v["parentID"].as_str())?;
-                Some(Request::Session { session: id.to_owned() })
+            Self::RecheckChild { generation, session } if *generation == current => {
+                Some(Request::Session { session: session.clone() })
             }
             Self::Children { generation, parent, cursor } if *generation == current => {
                 Some(children_request(parent, cursor.clone()))
@@ -1209,12 +1209,14 @@ impl Chat {
             && self.connected
             && !self.session_missing
             && (matches!(error, RequestError::NotSent) || (attempt + 1 < HISTORY_ATTEMPTS && !initial_asks))
+            // Only retry an ancestry GET if it never left the local queue.
+            && (!matches!(call, PendingCall::RecheckChild { .. }) ||
+                (matches!(error, RequestError::NotSent) && attempt + 1 < HISTORY_ATTEMPTS))
             && self.can_read_child(&call)
             && let Some(request) = call.retry_read(self.generation, self.session.as_deref())
         {
             let delay = Duration::from_millis(500) * (1 << attempt.min(3));
-            // Separate targets can be checking the same parent.
-            self.read_retries.retain(|(_, _, r, c)| *r != request || c.child_read() != call.child_read());
+            self.read_retries.retain(|(_, _, r, _)| *r != request);
             self.read_retries.push((now + delay, attempt + 1, request, call));
             return;
         }
@@ -1549,11 +1551,9 @@ impl Chat {
                     }
                 }
             }
-            PendingCall::RecheckChild { generation, session, path } => {
-                if generation == self.generation
-                    && let Ok(body) = result
-                {
-                    self.check_ancestry(session, path, body, effects);
+            PendingCall::RecheckChild { generation, session } => {
+                if generation == self.generation {
+                    self.finish_ancestry_lookup(session, result.as_ref().ok(), effects);
                 }
             }
             PendingCall::Children { generation, parent, cursor } => {

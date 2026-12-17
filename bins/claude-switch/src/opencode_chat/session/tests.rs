@@ -4493,3 +4493,99 @@ fn child_queue_resumes_an_interrupted_child_missing_from_the_new_listing() {
     );
     assert_eq!(h.ask_key("per_old").session, "ses_old");
 }
+
+fn linked_tasks(count: usize) -> Value {
+    let messages = (0..count.div_ceil(128))
+        .map(|n| {
+            let calls = (n * 128..count.min((n + 1) * 128))
+                .map(|i| {
+                    json!({
+                        "type":"tool","id":format!("call_{i}"),"name":"subagent","state":{"status":"completed",
+                        "metadata":{"sessionID":format!("ses_leaf_{i}"),"status":"running"}}
+                    })
+                })
+                .collect::<Vec<_>>();
+            json!({"type":"assistant","id":format!("msg_{n}"),"content":calls})
+        })
+        .collect::<Vec<_>>();
+    json!({"data":messages})
+}
+
+#[test]
+fn child_queue_shares_fifteen_ancestors_across_512_links() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (history, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+    h.reply_all_sync_empty("ses_root");
+    h.reply(history, Ok(linked_tasks(512)));
+    let mut fetched = HashSet::new();
+    let padding = "x".repeat(12 * 1024);
+    while let Some((ticket, req)) = h.take_call(|r| {
+        matches!(
+            r,
+            Request::Session { .. } | Request::Children { .. } | Request::Permissions { .. } | Request::Forms { .. }
+        )
+    }) {
+        assert!(h.pending_child_reads() < 12);
+        let (walks, staged, edges) = h.chat.child_reads.ancestry.counts();
+        assert!(walks <= 12 && staged <= 12 * 16 && edges <= 527);
+        let body = if let Request::Session { session } = req {
+            assert!(fetched.insert(session.clone()), "duplicate ancestry request for {session}");
+            let parent = match session.strip_prefix("ses_branch_").map(|n| n.parse::<usize>().unwrap()) {
+                Some(15) => "ses_root".to_owned(),
+                Some(i) => format!("ses_branch_{}", i + 1),
+                None => "ses_branch_1".to_owned(),
+            };
+            json!({"data":{"id":session,"parentID":parent,"agent":"general","title":session,
+                "cost":0.25,"outcome":"succeeded","time":{"busy":1,"idle":2},"extra":padding}})
+        } else {
+            json!({"data":[]})
+        };
+        h.reply(ticket, Ok(body));
+    }
+    assert_eq!(fetched.len(), 527);
+    assert_eq!(h.chat.child_reads.ancestry.counts(), (0, 0, 527));
+    let rows = &h.status.panels.children;
+    assert_eq!(rows.len(), 527);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.id.starts_with("ses_leaf_")
+                && r.title == r.id
+                && r.state == crate::opencode_chat::panels::ChildState::Finished)
+            .count(),
+        512
+    );
+    assert_eq!(h.status.panels.context.descendant_cost_nanos, 527 * 250_000_000);
+}
+
+#[test]
+fn child_queue_caches_unreachable_and_foreign_ancestry_until_next_sync() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    for generation in 1..=2 {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (history, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).unwrap();
+        assert_eq!(h.pending_child_reads(), 0, "do not walk the previous transcript during sync");
+        h.reply_all_sync_empty("ses_root");
+        h.reply(history, Ok(linked_tasks(48)));
+        let mut seen = HashSet::new();
+        while let Some((ticket, Request::Session { session })) = h.take_call(|r| matches!(r, Request::Session { .. })) {
+            assert!(seen.insert(session.clone()));
+            let reply = match session.as_str() {
+                "ses_lost" => Err(RequestError::Lost),
+                "ses_foreign" => Ok(json!({"data":{"id":session}})),
+                _ => {
+                    let index = session.trim_start_matches("ses_leaf_").parse::<usize>().unwrap();
+                    let parent = if index % 2 == 0 { "ses_lost" } else { "ses_foreign" };
+                    Ok(json!({"data":{"id":session,"parentID":parent,"cost":1}}))
+                }
+            };
+            h.reply(ticket, reply);
+        }
+        assert_eq!(seen.len(), 50);
+        assert!(h.chat.read_retries.is_empty());
+        assert_eq!(h.chat.child_reads.ancestry.counts(), (0, 0, 50));
+        assert_eq!(h.pending_child_reads(), 0);
+        assert!(h.status.panels.children.is_empty());
+        assert_eq!(h.status.panels.context.descendant_cost_nanos, 0);
+    }
+}

@@ -129,6 +129,10 @@ Paths are relative to `bins/claude-switch/src/`.
   older, empty list reply lands: the worker keeps the request but publishes the stale absence, so the view
   settles the draft as closed and recreates an empty field. The answer stays in Review unfinished work, but
   editing is interrupted. Needs a slow list reply.
+- **Unlikely** — `opencode_chat/session/ancestry.rs`. Open a task outside the
+  listed child pages and lose its session lookup. If the transcript link
+  stays unchanged, the row can show Unknown until another listing confirms
+  it or the next sync retries it. Failed lookups are shared for one sync.
 - **Unlikely** — `opencode_chat/session/child_reads.rs`. Open a tree with more
   than 512 settled children while every root history request fails. Trimming
   waits for sync to finish so buffered events and unseen task links stay safe.
@@ -384,7 +388,9 @@ Memory, CPU, sessions, first checks:
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.
   Switch checks missing task links beyond the ninth page by following their
-  parents. It finishes discovery before dropping inactive rows, even without
+  parents. Up to 12 links share each ancestry lookup in a batch. Later
+  batches reuse the same parent records for the rest of the sync.
+  Switch finishes discovery before dropping inactive rows, even without
   an end time. The total includes older costs and Switch can deduplicate the
   most recent 4,096 evictions. Rediscovering an older child can count it again.
   An earlier result no longer ends a reused child's current run.
