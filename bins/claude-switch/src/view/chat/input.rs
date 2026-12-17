@@ -565,8 +565,8 @@ impl AppState {
                 // Session view shows the same agents, so the terminal's agent list is read here too:
                 // without it an agent the list shows running read "Unknown" once its transcript went
                 // quiet (owner, 2026-12-16).
-                let listed = super::question::listed_agents(&pane.model, &tab.term.screen);
-                redraw |= listed.is_some_and(|listed| pane.model.set_listed(listed)) && shown;
+                redraw |= super::question::sync_listed(pane, &tab.term) && shown;
+                let chat = &mut pane.chat;
                 if goal {
                     chat.settle_hidden(&pane.model.chat, &tab.term, &tab.program_title, now);
                 }
@@ -580,8 +580,8 @@ impl AppState {
             // The card first: the gate asks it whether it answers the pending call's menu.
             let card = chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
             // What the terminal's agent list says about the agents, for every place they show.
-            let listed = super::question::listed_agents(&pane.model, &tab.term.screen);
-            let card = card | listed.is_some_and(|listed| pane.model.set_listed(listed));
+            let card = card | super::question::sync_listed(pane, &tab.term);
+            let chat = &mut pane.chat;
             let idle = chat.screen_idle(&tab.term, now);
             let asks = chat.screen_asks(&tab.term.screen);
             chat.settle(idle, super::submission::screen::working(&tab.term.screen), asks, now);

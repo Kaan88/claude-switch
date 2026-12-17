@@ -7,8 +7,8 @@
 //! under the input can say it is still running: a row
 //! whose status starts with how long it has run is running, "stopped …" stopped. That list shows
 //! background agents only. A pending tool call or an unanswered model call, made since the tab's
-//! Claude Code started, also shows an agent is running while that process runs; if neither tells,
-//! recent transcript writes suggest it. An exited parent rules out running.
+//! Claude Code attached to the session, also shows an agent is running while that process runs;
+//! if neither tells, recent transcript writes suggest it. An exited parent rules out running.
 
 use claude_switch_core::transcript::{AgentEnd, EndSource, Subagent, WaitSource};
 use mdshared_ui::gfx::Rgb;
@@ -41,6 +41,9 @@ pub fn colour(agent: &Subagent) -> Rgb {
 pub enum Listed {
     Running,
     Stopped,
+    /// The list showed it stopped, its row was cleared since, and it wrote nothing newer
+    /// (`Model::listed_state`; never read from the screen).
+    StoppedEarlier,
 }
 
 /// The process behind a tab attached to this session, not a guess from its transcript.
@@ -48,6 +51,8 @@ pub enum Listed {
 pub(super) enum Parent {
     #[default]
     Unverified,
+    /// Running since this time (Unix ms): when the process attached to the session, its start or
+    /// a later `/resume` into it (`Pane::sync_parent`).
     Running(i64),
     Exited,
 }
@@ -155,6 +160,11 @@ impl Status {
             (Some(Listed::Stopped), _) => {
                 status(State::Stopped, "Stopped", "The terminal's agent list shows it stopped.")
             }
+            (Some(Listed::StoppedEarlier), _) => status(
+                State::Stopped,
+                "Stopped",
+                "The terminal's agent list showed it stopped, and it has written nothing since.",
+            ),
             (Some(Listed::Running), _) => {
                 status(State::Running, "Running", "The terminal's agent list shows it running.")
             }
@@ -416,6 +426,39 @@ mod tests {
         assert!(!model.agent_holds(&old));
         model.set_agent_parent(Parent::Exited);
         assert!(!model.agent_holds(&waiting), "its Claude Code exited");
+    }
+
+    /// Review (2026-12-17): an agent stopped with a model call outstanding may leave no end mark.
+    /// The stop the list showed stands once its row is cleared, until the agent writes a newer
+    /// record; the unanswered call alone must not make it Running again for its parent's life.
+    #[test]
+    fn a_cleared_stopped_row_stays_stopped_until_a_newer_record() {
+        use crate::view::model::{Model, Source};
+        let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+        let start = claude_switch_core::transcript::timestamp_ms("2026-12-16T09:00:00.000Z").unwrap();
+        let mut stopped = Subagent {
+            request_ms: Some(start + 60_000),
+            last_activity_at: Some("2026-12-16T09:00:59.000Z".into()),
+            ..agent(None)
+        };
+        model.agents.push(stopped.clone());
+        model.set_agent_parent(Parent::Running(start));
+        assert_eq!(model.agent_status(&stopped).state, State::Running, "its call is unanswered");
+        assert!(model.set_listed([(stopped.id.clone(), Listed::Stopped)].into()));
+        assert_eq!(model.agent_status(&stopped).state, State::Stopped);
+        // Its row cleared ("x to clear"): the list no longer names it.
+        assert!(model.set_listed(Default::default()));
+        let status = model.agent_status(&stopped);
+        assert_eq!((status.state, status.word), (State::Stopped, "Stopped"), "{}", status.why);
+        assert!(status.why.contains("showed it stopped"), "{}", status.why);
+        assert!(!model.agent_holds(&stopped));
+        // An end recorded since tells how it ended.
+        let ended = Subagent { end: Some((AgentEnd::Interrupted, EndSource::Stop)), ..stopped.clone() };
+        assert_eq!(model.agent_status(&ended).word, "Interrupted");
+        // Resumed: a newer record and a new call.
+        stopped.last_activity_at = Some("2026-12-16T09:05:00.000Z".into());
+        stopped.request_ms = Some(start + 300_000);
+        assert_eq!(model.agent_status(&stopped).state, State::Running);
     }
 
     #[test]

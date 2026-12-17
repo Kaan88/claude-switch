@@ -468,6 +468,12 @@ pub struct Chat {
     popups: popups::Popups,
     cli_report: submission::CliReport,
     output_epoch: u64,
+    /// What the terminal's agent list was last read at (`question::sync_listed`): the terminal's
+    /// change count, the output epoch and the agents' names. While they hold, it is not read again.
+    listed_read: Option<(u64, u64, u64)>,
+    /// Tests: how many times the agent list was read.
+    #[cfg(test)]
+    pub(super) list_reads: usize,
     sample: Option<(u64, Option<(u64, ChatPhase)>)>,
     fresh: bool,
     require_prompt: Option<Option<u64>>,
@@ -1095,6 +1101,8 @@ impl Chat {
     /// `end` is the followed transcript's length then: only records after it count as new.
     pub(super) fn followed(&mut self, info: &ChatInfo, end: u64) {
         question::disarm_handover_read(self, "the tab followed another session");
+        // Another session's agents: its model has not read the list yet.
+        self.listed_read = None;
         self.interrupt_submission();
         self.forget_queued();
         // Messages entered into the old session's turns: their offsets are another file's.

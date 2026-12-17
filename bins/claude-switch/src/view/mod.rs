@@ -111,6 +111,12 @@ pub struct Pane {
     /// then as a gone process's (verification V2-N2, 2026-12-01). One pane per process: a
     /// relaunch makes a new pane, and this starts empty again.
     attached: std::collections::HashMap<String, u64>,
+    /// Per session (lowercase id), when this tab's process first attached to it (Unix ms):
+    /// `i64::MIN` for the session it showed first or a new one it went on in (`/clear`), which are
+    /// its own from its start; the time it followed an existing transcript (`/resume`) otherwise.
+    /// A call or a task in that session from before then was another process's, which will never
+    /// answer it (`sync_parent`). A `/resume` away and back keeps the first time.
+    attached_ms: std::collections::HashMap<String, i64>,
     /// The process was launched as a new chat (no session): the first session it shows is its
     /// own from the start, also when its first verified read comes late (round 2, V2-N2). Holds
     /// the launch time (Unix seconds): a session it `/resume`d before that read is not its own
@@ -300,18 +306,21 @@ impl Pane {
         // for, nor a new chat whose transcript was never written.
         let verified = self.verified_path.is_some() && !self.chat.identity_unverified;
         let previous = self.pinned_id().filter(|_| verified).map(str::to_owned);
-        let (end, attached) = match source.probe(id) {
-            model::Probe::Found(path) => {
-                (std::fs::symlink_metadata(&path).map_or(u64::MAX, |m| m.len()), file_len(&path))
-            }
+        let (end, attached, since) = match source.probe(id) {
+            model::Probe::Found(path) => (
+                std::fs::symlink_metadata(&path).map_or(u64::MAX, |m| m.len()),
+                file_len(&path),
+                claude_switch_core::usage::now_ms() as i64,
+            ),
             // A session the CLI has yet to write (`/clear`, compaction) continues this one; an
             // existing transcript (`/resume`) is another conversation and is not linked.
             model::Probe::Missing(_) => {
                 self.continued = previous.map(|old| (id.to_owned(), old));
-                (0, Some(0))
+                (0, Some(0), i64::MIN)
             }
             model::Probe::Rejected => return false,
         };
+        self.attached_ms.entry(id.to_ascii_lowercase()).or_insert(since);
         let wake = self.wake.clone();
         let knowledge = self.model.mcp_knowledge.clone();
         self.model =
@@ -399,7 +408,10 @@ impl Pane {
                 None => awaiting.then_some(0),
             };
             self.attached_at = match self.pinned_id().map(str::to_owned) {
-                Some(id) => self.attach_point(&id, at),
+                Some(id) => {
+                    self.attached_ms.entry(id.to_ascii_lowercase()).or_insert(i64::MIN);
+                    self.attach_point(&id, at)
+                }
                 None => at,
             };
         }
@@ -427,7 +439,10 @@ impl Pane {
         let parent = if term.ended.is_some() || (term.pty.is_some() && !running) {
             Parent::Exited
         } else if (self.verified_transcript().is_some() || self.chat.awaiting_transcript) && running {
-            Parent::Running(term.started_ms)
+            // Since this process attached to the session: a `/resume` into a session another
+            // process left a call open in does not make that call this process's.
+            let since = self.pinned_id().and_then(|id| self.attached_ms.get(&id.to_ascii_lowercase()));
+            Parent::Running(term.started_ms.max(since.copied().unwrap_or(i64::MIN)))
         } else {
             Parent::Unverified
         };
@@ -696,6 +711,7 @@ impl AppState {
             verified_path: None,
             attached_at: None,
             attached: Default::default(),
+            attached_ms: Default::default(),
             launched_new: None,
             ui,
             working: Default::default(),

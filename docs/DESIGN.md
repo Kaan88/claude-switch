@@ -1077,11 +1077,19 @@ Code's "[Request interrupted by user]"). History paged in later can settle an ag
 agent list under the input outranks the files (a row whose status starts with its running time is
 running, "stopped …" stopped). A row counts only when it is the list's
 only one with its type and description and the transcript knows exactly one such agent. The input
-with no list under it clears what the list said; a screen that covers the input keeps it. The
-list is read with Chat on and off (Session view shows the same agents).
+with no list under it clears what the list said; a screen that covers the input keeps it, but a
+Running row read before an end was recorded gives way to that end (a newer reading wins again,
+as for a resumed agent). After a stop the input's hint row offers "↓ to resume subagent" over the
+same list: its rows are read, never driven. A stop the list showed stands once its row is
+cleared, until the agent writes a newer record or its end is recorded: a stop may leave no mark,
+and a call it left unanswered must not make it Running again. The list is read with Chat on and
+off (Session view shows the same agents), and parsed again only when the terminal drew something
+or the agents changed, never for a session with no agents.
 If neither the list nor a recorded end tells, an unfinished tool call in the agent's own transcript
 shows it as Running as long as the verified session's tab process is alive and the call dates
-from that process. Resuming a session doesn't restart a call left open by the previous process.
+from when that process attached to the session: its start, or for a session it moved into with
+`/resume` the time it followed it there (a `/resume` away and back keeps the first). Resuming a
+session, in a new process or the same one, doesn't restart a call left open by another process.
 For a call without a timestamp the reader uses file creation, or the last poll before the record
 was appended. A later write does not change a call's date. Calls are matched to results by tool
 use id, so one result doesn't close other calls in the same batch. A model call with no answer

@@ -1163,14 +1163,86 @@ fn the_agent_list_is_read_with_chat_off_too() {
         pane.model.agents.iter().map(|a| pane.model.agent_status(a).state).collect::<Vec<_>>()
     };
     assert_eq!(states(&mut f), [State::Unknown, State::Unknown], "quiet files alone tell nothing");
-    f.tab().term.screen = recorded(AGENTS_IDLE);
+    f.show(AGENTS_IDLE, now);
     assert!(f.app.progress_chat_tabs(now, true), "the shown tab repaints");
     assert_eq!(states(&mut f), [State::Running, State::Running]);
     assert!(f.writes().is_empty(), "read only");
     // The input with no list under it clears what the list said, as in Chat.
-    f.tab().term.screen = recorded(PROMPT_IDLE);
+    f.show(PROMPT_IDLE, now);
     f.app.progress_chat_tabs(now + STEP, true);
     assert_eq!(states(&mut f), [State::Unknown, State::Unknown]);
+}
+
+/// Review (2026-12-17): a Running row read from the list gives way to newer evidence of an end.
+/// After a stop the list stays under the hint "↓ to resume subagent", which is read for its rows;
+/// a screen that cannot be read keeps the last rows, but an end recorded since outranks a Running
+/// one, also for the gates. A newer reading wins again (an agent resumed).
+#[test]
+fn a_running_row_gives_way_to_a_later_stop_or_end() {
+    use claude_switch_core::transcript::{AgentEnd, EndSource};
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    f.agent("First pinger");
+    f.agent("Second pinger");
+    f.chat().enabled = false;
+    let states = |f: &mut Fixture| {
+        let pane = f.tab().pane.as_ref().unwrap();
+        pane.model.agents.iter().map(|a| pane.model.agent_status(a).word).collect::<Vec<_>>()
+    };
+    let holds = |f: &mut Fixture| {
+        let pane = f.tab().pane.as_ref().unwrap();
+        pane.model.agents.iter().map(|a| pane.model.agent_holds(a)).collect::<Vec<_>>()
+    };
+    f.show(AGENTS_IDLE, now);
+    f.app.progress_chat_tabs(now, true);
+    assert_eq!(states(&mut f), ["Running", "Running"]);
+    f.show(AGENTS_CLOSED, now);
+    f.app.progress_chat_tabs(now + STEP, true);
+    assert_eq!(states(&mut f), ["Running", "Stopped"], "the list under the resume hint");
+    assert_eq!(holds(&mut f), [true, false]);
+    // A question covers the input: the rows stand, until the first agent's end is recorded.
+    f.show(ASK_SINGLE, now);
+    f.app.progress_chat_tabs(now + STEP * 2, true);
+    assert_eq!(states(&mut f), ["Running", "Stopped"]);
+    f.tab().pane.as_mut().unwrap().model.agents[0].end = Some((AgentEnd::Failed, EndSource::Notification));
+    assert_eq!(states(&mut f), ["Failed", "Stopped"]);
+    assert_eq!(holds(&mut f), [false, false]);
+    // A newer reading that shows it running is newer than that end.
+    f.show(AGENTS_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP * 3, true);
+    assert_eq!(states(&mut f), ["Running", "Running"]);
+}
+
+/// Review (2026-12-17): the list is parsed again only when the terminal drew something or the
+/// agents changed, and never for a session with no agents (it ran on every chat tick: pointer
+/// moves, animation wakes).
+#[test]
+fn the_agent_list_is_read_once_per_screen_and_not_without_agents() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    for chat in [false, true] {
+        let mut f = Fixture::idle();
+        f.chat().enabled = chat;
+        f.show(AGENTS_IDLE, now);
+        for i in 0..3 {
+            f.app.progress_chat_tabs(now + STEP * i, true);
+        }
+        assert_eq!(f.chat().list_reads, 0, "no agents, nothing read (Chat {chat})");
+        f.agent("First pinger");
+        f.agent("Second pinger");
+        for i in 3..6 {
+            f.app.progress_chat_tabs(now + STEP * i, true);
+        }
+        assert_eq!(f.chat().list_reads, 1, "one read for one screen (Chat {chat})");
+        f.agent("Third pinger");
+        f.app.progress_chat_tabs(now + STEP * 6, true);
+        assert_eq!(f.chat().list_reads, 2, "the agents changed (Chat {chat})");
+        f.show(AGENTS_CLOSED, now);
+        f.app.progress_chat_tabs(now + STEP * 7, true);
+        f.app.progress_chat_tabs(now + STEP * 8, true);
+        assert_eq!(f.chat().list_reads, 3, "the screen changed (Chat {chat})");
+    }
 }
 
 #[test]

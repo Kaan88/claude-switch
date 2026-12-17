@@ -131,9 +131,10 @@ pub(super) fn row_agent<'a>(model: &'a Model, list: &AgentList, i: usize) -> Opt
 
 /// The agents the CLI's list shows, by id, running or stopped: `None` when the screen cannot tell
 /// (something covers the input, or the list is in a state Chat does not read), empty when the
-/// input shows with no list under it.
+/// input shows with no list under it. The list under the hint row that offers to resume a stopped
+/// agent is read too: its rows still say which agents run.
 pub(super) fn listed(model: &Model, screen: &Screen) -> Option<BTreeMap<String, Listed>> {
-    let Some(list) = screens::agent_list(screen) else {
+    let Some(list) = screens::agent_list_states(screen) else {
         return screens::no_agent_list(screen).then(BTreeMap::new);
     };
     let mut listed = BTreeMap::new();

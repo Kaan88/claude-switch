@@ -665,6 +665,41 @@ fn a_resume_away_and_back_keeps_where_the_process_first_attached() {
     assert_eq!(pane.attached_at(), Some(first), "A from where this process first attached");
 }
 
+/// Review (2026-12-17): a `/resume` in a running process into a session another process left a
+/// model call open in (that process crashed) does not make the call this process's: a call counts
+/// from when this process attached to the session, not from when it started. A `/resume` away and
+/// back keeps its first time.
+#[test]
+fn a_resume_into_another_process_session_does_not_inherit_its_open_call() {
+    use crate::view::agent_status::State;
+    use claude_switch_core::transcript::Subagent;
+    let mut f = Fixture::new("resume-call", |root| model::Source::File(handover_transcript(root, root, A)));
+    let root = f.root.clone();
+    f.transcript(A, &root);
+    f.transcript(B, &root);
+    let now = claude_switch_core::usage::now_ms() as i64;
+    let started = now - 20 * 60_000;
+    f.tab().term.started_ms = started;
+    f.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let state = |f: &mut Fixture, sent: i64| {
+        let tab = f.tab();
+        let pane = tab.pane.as_mut().unwrap();
+        pane.sync_parent(&tab.term);
+        let agent = Subagent { id: "scout".into(), request_ms: Some(sent), ..Default::default() };
+        pane.model.agent_status(&agent).state
+    };
+    assert!(f.tab().apply_live_identity(Some(A)));
+    assert_eq!(state(&mut f, now - 10 * 60_000), State::Running, "sent by this process, in its own session");
+    // Another process sent it in B ten minutes ago and crashed; this one resumes B now.
+    f.tab().apply_live_identity(Some(B));
+    assert_eq!(f.tab().pane.as_ref().unwrap().pinned_id(), Some(B));
+    assert_eq!(state(&mut f, now - 10 * 60_000), State::Unknown, "another process's call");
+    assert_eq!(state(&mut f, claude_switch_core::usage::now_ms() as i64 + 1_000), State::Running);
+    // Back to A: its own from its start.
+    f.tab().apply_live_identity(Some(A));
+    assert_eq!(state(&mut f, now - 10 * 60_000), State::Running);
+}
+
 /// Verification round 2, V2-N2: a new chat whose first verified read comes after its first turn
 /// was written takes its session from the start, not from the file's length then.
 #[test]

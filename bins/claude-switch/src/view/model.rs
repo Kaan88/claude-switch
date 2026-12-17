@@ -11,7 +11,8 @@ use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
 use claude_switch_core::transcript::{
-    Changes, Item, ItemId, ItemKind, NoticeKind, Picture, Reader, Subagent, Task, TaskStatus, ToolState,
+    AgentEnd, Changes, EndSource, Item, ItemId, ItemKind, NoticeKind, Picture, Reader, Subagent, Task, TaskStatus,
+    ToolState,
 };
 use mdshared_text::image::Image;
 use mdshared_ui::thumbs::MemoryCache;
@@ -367,6 +368,14 @@ pub struct Model {
     /// The agents the terminal's agent list shows, by id, as Chat last read it (only while the
     /// session runs in this tab).
     pub listed: BTreeMap<String, Listed>,
+    /// Per agent the list read, its recorded end at that read: an end recorded since is newer
+    /// evidence than a Running row (`listed_state`). `None` for an agent the transcript did not
+    /// know yet.
+    listed_ends: BTreeMap<String, Option<Option<(AgentEnd, EndSource)>>>,
+    /// Agents the list showed stopped, with their newest record's time then: once the row is
+    /// cleared, the stop stands until a newer record shows the agent resumed (a stop may leave no
+    /// end mark, and an unanswered call must not make it Running again).
+    stopped_seen: BTreeMap<String, Option<String>>,
     parent: super::agent_status::Parent,
     pub tasks: Vec<Task>,
     pub agent: Option<String>,
@@ -519,6 +528,8 @@ impl Model {
             agents: vec![],
             agent_roster: 0,
             listed: BTreeMap::new(),
+            listed_ends: BTreeMap::new(),
+            stopped_seen: BTreeMap::new(),
             parent: Default::default(),
             tasks: vec![],
             agent: None,
@@ -733,7 +744,28 @@ impl Model {
     }
     /// What Chat says about an agent: see `agent_status`.
     pub fn agent_status(&self, agent: &Subagent) -> Status {
-        Status::of(agent, self.listed.get(&agent.id).copied(), self.parent)
+        Status::of(agent, self.listed_state(agent), self.parent)
+    }
+
+    /// What the terminal's agent list says about `agent`, as far as it still holds: a Running row
+    /// gives way to an end recorded since it was read (the list may not be readable again, as
+    /// under a question or an unknown hint row), and a stopped row since cleared stays a stop until
+    /// the agent writes a newer record.
+    pub fn listed_state(&self, agent: &Subagent) -> Option<Listed> {
+        match self.listed.get(&agent.id) {
+            Some(Listed::Running)
+                if agent.end.is_some() && self.listed_ends.get(&agent.id).is_some_and(|at| *at != Some(agent.end)) =>
+            {
+                None
+            }
+            Some(&state) => Some(state),
+            None if agent.end.is_none()
+                && self.stopped_seen.get(&agent.id).is_some_and(|at| *at == agent.last_activity_at) =>
+            {
+                Some(Listed::StoppedEarlier)
+            }
+            None => None,
+        }
     }
 
     pub(super) fn replace_agents(&mut self, next: Vec<Subagent>) {
@@ -744,8 +776,8 @@ impl Model {
     }
 
     /// Whether an MCP task still runs: no end is recorded, and the Claude Code that started it is
-    /// not known to be gone. A task begun before this tab's process started, or whose process
-    /// exited, will never write its end (as for an agent, `agent_status::Status::of`; review of
+    /// not known to be gone. A task begun before this tab's process attached to the session, or
+    /// whose process exited, will never write its end (as for an agent, `agent_status::Status::of`; review of
     /// 2026-12-01, F53).
     pub fn mcp_running(&self, task: &claude_switch_core::transcript::McpTask) -> bool {
         use super::agent_status::Parent;
@@ -788,7 +820,7 @@ impl Model {
     }
 
     pub fn recorded_agent_status(&self, agent: &Subagent) -> Status {
-        Status::recorded(agent, self.listed.get(&agent.id).copied())
+        Status::recorded(agent, self.listed_state(agent))
     }
 
     /// Whether an agent holds the goal, handover and send gates: running by explicit evidence
@@ -803,10 +835,25 @@ impl Model {
 
     /// The terminal's agent list as just read; true when that changed what Chat shows.
     pub fn set_listed(&mut self, listed: BTreeMap<String, Listed>) -> bool {
-        if self.listed == listed {
+        let agent = |id: &str| self.agents.iter().find(|a| a.id == id);
+        let ends: BTreeMap<_, _> = listed.keys().map(|id| (id.clone(), agent(id).map(|a| a.end))).collect();
+        let mut stopped = self.stopped_seen.clone();
+        for (id, state) in &listed {
+            match state {
+                Listed::Stopped => {
+                    stopped.insert(id.clone(), agent(id).and_then(|a| a.last_activity_at.clone()));
+                }
+                _ => {
+                    stopped.remove(id);
+                }
+            }
+        }
+        if self.listed == listed && self.listed_ends == ends && self.stopped_seen == stopped {
             return false;
         }
         self.listed = listed;
+        self.listed_ends = ends;
+        self.stopped_seen = stopped;
         self.refresh_running_agents();
         self.revision += 1;
         true
@@ -846,6 +893,8 @@ impl Model {
             agents: vec![],
             agent_roster: 0,
             listed: BTreeMap::new(),
+            listed_ends: BTreeMap::new(),
+            stopped_seen: BTreeMap::new(),
             parent: Default::default(),
             tasks: vec![],
             agent: None,
