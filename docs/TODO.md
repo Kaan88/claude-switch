@@ -91,6 +91,12 @@ OpenCode paste card review, 2026-12-17 (paths relative to `bins/claude-switch/sr
   paste spans as the draft has bytes, so restoring it allocates more than needed.
 - **Unlikely** — `opencode_chat_tab.rs:984`. The optional HTML clipboard read can still retry for up to 100 ms if
   the clipboard becomes busy right after the plain-text read succeeded.
+"Open as…" review, 2026-12-17 (paths relative to `crates/core/src/`):
+
+- **Unlikely (safe)** — `duplicates.rs:494–512`. The copy check's message digest includes metadata such as
+  `requestSessionId`; an older background-fork recording shows that field changing. If Claude Code's CLI
+  `--fork-session` does the same, "Copy and continue" always keeps the original (with its warning) instead
+  of recycling it. Normalise more fields only after a real recording confirms what a fork changes.
 
 v0.1.26 release re-check, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
 
