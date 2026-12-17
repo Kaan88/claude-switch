@@ -10,8 +10,8 @@ use crate::state::{AppState, MenuKind, Msg, Target};
 use crate::tabs::Tab;
 
 /// The editor menu's Undo and Redo ids; Cut, Copy, Paste and Select all are 0 to 3.
-const UNDO: u32 = 4;
-const REDO: u32 = 5;
+pub(super) const UNDO: u32 = 4;
+pub(super) const REDO: u32 = 5;
 /// The editor menu's entry for the goal Switch keeps (`goal`).
 const GOAL: u32 = 6;
 /// "Paste as plain text" (rich paste off for one paste).
@@ -117,22 +117,7 @@ impl AppState {
         chat.agent_box = pane.model.agent.is_some();
         match mode {
             MenuMode::Goal => {}
-            MenuMode::Editor => {
-                match index {
-                    0 if !chat.editor_locked() => chat.editor_copy(true),
-                    1 => chat.editor_copy(false),
-                    2 if !chat.editor_locked() => chat.paste_clipboard(false),
-                    PASTE_PLAIN if !chat.editor_locked() => chat.paste_plain(),
-                    3 => chat.editor.select_all(),
-                    UNDO | REDO if !chat.editor_locked() => {
-                        chat.undo_or_redo(index == REDO);
-                    }
-                    _ => (),
-                }
-                if matches!(index, 0 | 2 | PASTE_PLAIN | UNDO | REDO) {
-                    self.chat_editor_changed();
-                }
-            }
+            MenuMode::Editor => self.chat_edit_menu_chosen(index),
             MenuMode::Attach if !chat.locked() => {
                 if index == 0 {
                     let cwd = self.tabs.shown().unwrap().pane.as_ref().unwrap().cwd.clone();
@@ -192,11 +177,40 @@ impl AppState {
         }
     }
 
+    /// An item of the message box's edit menu (`MenuMode::Editor`). Undo and redo bring the draft
+    /// back as it was: a `!` at its start stays text and shell mode stays as it is.
+    pub(super) fn chat_edit_menu_chosen(&mut self, index: u32) {
+        let Some(chat) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()).map(|p| &mut p.chat) else { return };
+        match index {
+            0 if !chat.editor_locked() => chat.editor_copy(true),
+            1 => chat.editor_copy(false),
+            2 if !chat.editor_locked() => chat.paste_clipboard(false),
+            PASTE_PLAIN if !chat.editor_locked() => chat.paste_plain(),
+            3 => chat.editor.select_all(),
+            UNDO | REDO if !chat.editor_locked() => {
+                chat.undo_or_redo(index == REDO);
+            }
+            _ => (),
+        }
+        if matches!(index, 0 | 2 | PASTE_PLAIN | UNDO | REDO) {
+            self.chat_draft_changed(!matches!(index, UNDO | REDO));
+        }
+    }
+
     pub(super) fn chat_editor_changed(&mut self) {
+        self.chat_draft_changed(true);
+    }
+
+    /// After the draft changed. With `shell`, a draft that now starts with `!` turns the box to
+    /// shell mode (`Chat::shell_from_text`); an addition at its end (Quote reply) passes false,
+    /// so it never changes the mode or the draft's start.
+    pub(super) fn chat_draft_changed(&mut self, shell: bool) {
         let Some(chat) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()).map(|p| &mut p.chat) else { return };
         chat.clear_clipboard_offer();
         chat.recall.cancel_load();
-        chat.shell_from_text();
+        if shell {
+            chat.shell_from_text();
+        }
         if chat.error.is_some_and(super::submission::control_error)
             && super::submission::control_refusal(&chat.editor.text).is_none()
         {

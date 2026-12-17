@@ -1130,6 +1130,77 @@ fn long_conversation_scroll_copy_links_expand_and_find_work() {
 }
 
 #[test]
+fn quote_reply_from_the_conversation_menu_quotes_the_selection_in_the_box() {
+    use crate::view::quote::{addition, block};
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    for draft in ["", "keep me"] {
+        let port = FakePort::new();
+        port.push_status(ready_status());
+        port.push(Update::Items {
+            message_ids: Default::default(),
+            reset: true,
+            upsert: sample_items(),
+            remove: Vec::new(),
+        });
+        let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), draft.into());
+        let now = Instant::now();
+        let plain = draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
+        let (x, y) = pane.ui.prompt_point().expect("prompt visible");
+
+        // No selection: the menu has no Quote reply (Copy, Select all, Copy message, Undo).
+        pane.pointer_press(x, y, Button::Right, 1, Mods::default(), now);
+        assert!(pane.conv_menu.is_some());
+        pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+        assert!(pane.ui.select_everything());
+        let selection = pane.ui.selected_text().unwrap();
+
+        // With one, Quote reply follows Copy. The menu is drawn over the conversation.
+        pane.pointer_press(x, y, Button::Right, 1, Mods::default(), now);
+        let shown = draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
+        let menu = pane.conv_menu.as_ref().unwrap().drawn_bounds();
+        assert!(menu.w > 80.0 && menu.h > 3.0 * 20.0, "{menu:?}");
+        let (mut changed, mut all) = (0, 0);
+        for py in menu.y as usize..menu.bottom() as usize {
+            for px in menu.x as usize..menu.right() as usize {
+                let at = (py * plain.width as usize + px) * 4;
+                all += 1;
+                changed += usize::from(plain.pixels[at..at + 4] != shown.pixels[at..at + 4]);
+            }
+        }
+        assert!(changed * 2 > all, "the menu is drawn: {changed} of {all} pixels changed");
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+        let ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert_eq!(ev, Some(PaneEvent::Redraw), "nothing copied");
+        assert!(pane.conv_menu.is_none());
+
+        // The draft kept, a blank line, the quote, an empty line; the box has the keyboard.
+        let quoted = format!("{draft}{}", addition(draft, &selection));
+        assert_eq!(pane.draft(), quoted);
+        if draft.is_empty() {
+            assert_eq!(quoted, format!("{}\n\n", block(&selection)));
+        } else {
+            assert!(quoted.starts_with("keep me\n\n> "), "{quoted:?}");
+        }
+        assert!(!pane.ui.focused, "the box, not the conversation, takes the keys");
+        // The caret is on the line below the quote: typing goes there.
+        pane.text("X", now);
+        assert_eq!(pane.draft(), format!("{quoted}X"));
+        // Undo takes the typing back, then the whole quote in one step.
+        pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+        assert_eq!(pane.draft(), quoted);
+        pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+        assert_eq!(pane.draft(), draft);
+
+        // A subagent's transcript is read-only: Quote reply is greyed and does nothing.
+        pane.model.agent = Some("explore".into());
+        assert!(!pane.takes_quote());
+        assert_eq!(pane.quote_reply(now), Some(PaneEvent::Redraw));
+        assert_eq!(pane.draft(), draft);
+    }
+}
+
+#[test]
 fn lost_press_cancels_held_buttons_and_notifies_asks() {
     let port = FakePort::new();
     let mut st = ready_status();

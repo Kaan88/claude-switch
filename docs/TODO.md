@@ -65,10 +65,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   app beside it showed a "4 scripts · 8 shells" chip. Also seen: an earlier, finished group still read "Running 1
   command · Thinking" (stale state?). Wanted: the working row names what runs now (command line, script or tool,
   with its time), and running shells come first in the Shells tab, marked as running.
-- **Quote reply from selected text** (owner, 2026-12-17, later). Selecting text in a chat message should offer a
-  simple "Quote reply" that puts the selection into the message box as a Markdown quote (`> ` on each line, then an
-  empty line and the cursor below it). Claude tabs' Chat and the OpenCode chat alike; plain text only, no extra
-  formatting.
 - **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
@@ -482,6 +478,8 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Quote reply from selected text** (owner, 2026-12-17). The conversation menu's "Quote reply" adds the selection,
+  as Copy gives it, to the end of the message box as a `> ` quote, in Claude tabs' Chat and the OpenCode chat.
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.

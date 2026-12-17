@@ -137,6 +137,20 @@ pub(super) fn chip_slash(control: Control) -> Option<&'static str> {
     }
 }
 
+/// What a key the message box took did (`Chat::box_key`).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BoxKey {
+    /// Enter: send the draft.
+    Send,
+    /// The field's own key; whether the draft changed. The field alone is drawn.
+    Field(bool),
+    /// Undo or redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z); whether the draft changed. The draft comes
+    /// back as it was, so a `!` at its start stays text (`AppState::chat_box_key`).
+    Restored(bool),
+    /// Shell mode left, or a held Enter's repeat that does nothing.
+    Other,
+}
+
 /// What a key does while a card stands in the composer's place.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Docked {
@@ -235,6 +249,26 @@ impl AppState {
             chat.paste_clipboard(false);
             self.chat_editor_changed();
         }
+        true
+    }
+
+    /// The conversation menu's Quote reply in the shown tab `tab`: the conversation's selection,
+    /// as Copy gives it, quoted at the end of the message box, which takes the keyboard (from the
+    /// Session panel and from Find). The box's mode and the draft's start stay as they were: a
+    /// draft that starts with `!` outside shell mode keeps it as text. False when nothing is
+    /// selected or the box cannot take it.
+    pub(in crate::view) fn chat_quote(&mut self, tab: u64) -> bool {
+        if self.tabs.active != Some(tab) {
+            return false;
+        }
+        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return false };
+        let Some(selection) = pane.ui.selected_text() else { return false };
+        if !pane.chat.quote(&selection) {
+            return false;
+        }
+        self.clear_session_text_focus();
+        self.blur_chat_find();
+        self.chat_draft_changed(false);
         true
     }
 
@@ -757,27 +791,32 @@ impl AppState {
         {
             return true;
         }
+        if self.chat_box_key(k) {
+            self.chat_control(cx, Control::Send);
+        }
+        true
+    }
+
+    /// A key for the message box itself (`Chat::box_key`) and what follows a change of the draft.
+    /// True when it is Enter to send, which the caller does. Undo and redo bring a draft back as
+    /// it was: one that starts with `!` keeps it as text and shell mode stays as it is.
+    pub(super) fn chat_box_key(&mut self, k: &KeyPress) -> bool {
         self.clear_session_text_focus();
-        let Some(tab) = self.tabs.shown_mut() else { return true };
-        let pane = tab.pane.as_mut().expect("Chat pane");
-        let chat = &mut pane.chat;
-        let changed = match k.name.as_ref() {
-            Some(KeyName::Backspace) if mods.none() && chat.editor.text.is_empty() && chat.leave_shell() => false,
-            Some(KeyName::Enter) if !mods.shift && !mods.ctrl && !mods.alt => {
-                self.chat_control(cx, Control::Send);
-                false
-            }
-            name => {
+        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return false };
+        let (changed, shell) = match pane.chat.box_key(&pane.model, k) {
+            BoxKey::Send => return true,
+            BoxKey::Other => (false, true),
+            key @ (BoxKey::Field(changed) | BoxKey::Restored(changed)) => {
                 // Typing, deleting, moving the caret or the selection: the field alone is drawn
                 // when that is all that changed (`typing::KeyFrame::Field`).
                 self.typing.frame = crate::typing::KeyFrame::Field;
-                chat.editor_key(&pane.model, name, mods, k.text.as_deref())
+                (changed, matches!(key, BoxKey::Field(_)))
             }
         };
         if changed {
-            self.chat_editor_changed();
+            self.chat_draft_changed(shell);
         }
-        true
+        false
     }
 
     /// Ctrl+Shift+F (Command+F on a Mac) while the conversation has the keyboard: search in the
@@ -1458,6 +1497,32 @@ impl crate::view::Pane {
 }
 
 impl Chat {
+    /// A key for the message box itself, once the popups, the cards and the shortcuts passed it
+    /// on (`AppState::chat_key`). A held Enter's repeats never send, as in the OpenCode chat: the
+    /// press before them may have chosen a menu item (Quote reply puts a quote in the box, and
+    /// the next repeat would send it with the draft).
+    pub(super) fn box_key(&mut self, model: &Model, k: &KeyPress) -> BoxKey {
+        let mods = k.mods;
+        match k.name.as_ref() {
+            Some(KeyName::Backspace) if mods.none() && self.editor.text.is_empty() && self.leave_shell() => {
+                BoxKey::Other
+            }
+            Some(KeyName::Enter) if !mods.shift && !mods.ctrl && !mods.alt => {
+                if k.repeat {
+                    BoxKey::Other
+                } else {
+                    BoxKey::Send
+                }
+            }
+            name => {
+                // The same keys `editor_key` undoes and redoes with.
+                let restore = mods.ctrl && !mods.alt && matches!(name, Some(KeyName::Char('z' | 'Z' | 'y' | 'Y')));
+                let changed = self.editor_key(model, name, mods, k.text.as_deref());
+                if restore { BoxKey::Restored(changed) } else { BoxKey::Field(changed) }
+            }
+        }
+    }
+
     /// A key for the message box (Enter to send is the caller's). Modifiers reach the editor
     /// whole: Shift extends, Ctrl moves and deletes by word. Up and Down recall earlier prompts
     /// only without modifiers. Returns whether the draft changed.
@@ -1630,6 +1695,33 @@ impl Chat {
         self.chip_page = self.attachment_pages() - 1;
         self.error = None;
         self.retry = None;
+    }
+
+    /// The message box can take a Quote reply now: Chat is on and its draft is shown and editable
+    /// (no card in its place, no turn holding it). Not a shell line either, where the quote's `>`
+    /// would send the rest of the line into a file.
+    pub(in crate::view) fn takes_quote(&self) -> bool {
+        self.enabled && !self.editor_locked() && !self.question.docked() && !self.shell_mode
+    }
+
+    /// Quote reply (`view::quote`): the selection as a quote at the end of the draft, kept as one
+    /// undo step, with the caret below it and the keyboard in the box. False when the box cannot
+    /// take it.
+    pub(super) fn quote(&mut self, selection: &str) -> bool {
+        if !self.takes_quote() || selection.is_empty() {
+            return false;
+        }
+        self.recall.end();
+        self.release_shell_keys();
+        self.commands.open = false;
+        self.popups.close();
+        self.drawer_focus = false;
+        self.question.focus = false;
+        self.question.focus_target = None;
+        self.question.form.active_field = None;
+        let added = crate::view::quote::addition(&self.editor.text, selection);
+        self.editor.append(&added);
+        true
     }
 
     fn add_picture(&mut self, picture: Chip) {

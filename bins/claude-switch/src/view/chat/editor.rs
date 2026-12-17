@@ -245,6 +245,17 @@ impl ComposerEditor {
         self.record(before, Kind::Typing, text);
     }
 
+    /// `text` at the end of the draft whatever the caret and selection were, the caret after it
+    /// (Quote reply): one undo step, never joined to typing, that brings the caret back too.
+    pub fn append(&mut self, text: &str) {
+        let before = self.snapshot();
+        let end = self.inner.text.len();
+        self.inner.move_to(end, false);
+        self.replace_selection(text);
+        self.record(before, Kind::Other, "");
+        self.history.close_step();
+    }
+
     fn put(&mut self, text: &str) {
         let text = typed(text);
         if text.is_empty() {

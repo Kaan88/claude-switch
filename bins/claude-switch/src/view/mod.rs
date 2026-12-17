@@ -15,6 +15,7 @@ mod outputs;
 mod pasted;
 mod pictures;
 mod preview;
+mod quote;
 pub mod reader;
 mod scroll;
 mod segment;

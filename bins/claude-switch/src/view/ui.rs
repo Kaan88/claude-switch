@@ -30,6 +30,7 @@ use super::working::{Footer, Turn};
 pub use markdown::{Panel, Reading};
 use rows::{HEAD, Id, Row, Rows, Style, Tone};
 use scroll::{Drag, GUTTER, Scrollbar, Surface, Visibility};
+pub(in crate::view) use select::QUOTE;
 use viewer::Overlay;
 
 /// Kept by the tab across pane replacements. No anchor means follow the end.
