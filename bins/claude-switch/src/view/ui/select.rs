@@ -5,7 +5,8 @@
 //! relayout that appends a message. Copy joins the selected part of each row with a blank line.
 //! The right-click menu offers Copy and Select all and, over a message, Copy message (its Markdown
 //! source); over a typed prompt in a Chat tab, Rewind to here…
-//! (`chat::question::rewind`). Code blocks carry their own Copy button (`paint`).
+//! (`chat::question::rewind`). With a selection it offers Quote reply too (`view::quote`), greyed
+//! where no message box can take it. Code blocks carry their own Copy button (`paint`).
 
 use std::ops::Range;
 
@@ -58,6 +59,8 @@ pub(super) const SELECT_ALL: u32 = 1;
 pub(super) const COPY_MESSAGE: u32 = 2;
 /// Over a prompt in a Chat tab: rewind the session to before it, through the CLI.
 pub(super) const REWIND: u32 = 4;
+/// With a selection: quote it in the message box (`view::quote`); the caller does it.
+pub(in crate::view) const QUOTE: u32 = 5;
 
 fn text_of(row: &Row) -> Option<&str> {
     row.body.as_ref().map(|b| b.text())
@@ -204,8 +207,10 @@ impl Ui {
         (matches!(row.id, Id::Message(_)) && row.body.is_some() && x >= frame.x && x < frame.right()).then_some(row)
     }
 
-    /// A right press at `(x, y)`: the menu's items, or `None` outside the conversation.
-    pub(in crate::view) fn context_menu(&mut self, x: f32, y: f32) -> Option<Vec<Item<u32>>> {
+    /// A right press at `(x, y)`: the menu's items, or `None` outside the conversation. Quote
+    /// reply is there only with a selection, and greyed unless `quote` (the message box can take
+    /// it).
+    pub(in crate::view) fn context_menu(&mut self, x: f32, y: f32, quote: bool) -> Option<Vec<Item<u32>>> {
         if self.overlay_open() || !self.body.contains(x, y) {
             return None;
         }
@@ -214,10 +219,12 @@ impl Ui {
         self.start = None;
         self.pressed = None;
         self.menu_row = self.message_at(x, y).map(|r| r.id.clone());
-        let mut items = vec![
-            Item::new(COPY, "Copy").enabled(self.selected_text().is_some()),
-            Item::new(SELECT_ALL, "Select all").enabled(self.rows.iter().any(|r| r.body.is_some())),
-        ];
+        let selected = self.selected_text().is_some();
+        let mut items = vec![Item::new(COPY, "Copy").enabled(selected)];
+        if selected {
+            items.push(Item::new(QUOTE, "Quote reply").enabled(quote));
+        }
+        items.push(Item::new(SELECT_ALL, "Select all").enabled(self.rows.iter().any(|r| r.body.is_some())));
         if self.menu_row.is_some() {
             items.push(Item::new(COPY_MESSAGE, "Copy message").sep());
         }
@@ -237,10 +244,11 @@ impl Ui {
         self.rows.iter().find(|r| r.id == *id)?.copy_source()
     }
 
-    /// The text an item of the menu copies, or `None` for Select all.
+    /// The text an item of the menu copies, or `None` for Select all and Quote reply.
     pub(in crate::view) fn menu_text(&mut self, id: u32) -> Option<String> {
         match id {
             COPY => self.selected_text(),
+            QUOTE => None,
             COPY_MESSAGE => self.message_source(self.menu_row.as_ref()?).map(str::to_owned),
             _ => {
                 self.select_all();
@@ -260,7 +268,9 @@ impl AppState {
             return false;
         }
         let Some(pane) = self.shown_pane(width) else { return false };
-        let Some(mut items) = pane.ui.context_menu(x, y) else { return false };
+        // The Session panel beside a terminal has no message box: Quote reply is greyed there.
+        let quote = pane.chat.takes_quote();
+        let Some(mut items) = pane.ui.context_menu(x, y, quote) else { return false };
         // Rewind goes through the tab's own CLI, from a prompt the user typed.
         let prompt = pane.ui.menu_item().and_then(|id| pane.model.items.get(&id)).is_some_and(|item| {
             // Only what the CLI's rewind list shows: never a slash command.
@@ -279,6 +289,10 @@ impl AppState {
 
     pub fn conversation_menu_chosen(&mut self, cx: &mut Cx<'_, Msg>, tab: u64, id: u32) {
         if self.tabs.active != Some(tab) {
+            return;
+        }
+        if id == QUOTE {
+            self.chat_quote(tab);
             return;
         }
         let width = self.session_view.area.w;
@@ -406,9 +420,13 @@ mod tests {
             .position(|r| matches!(r.id, Id::Message(_)) && r.body.as_ref().is_some_and(|b| b.raw() != b.text()))
             .expect("an answer with Markdown");
         let (x, y) = at(&ui, answer, 4.0);
-        let items = ui.context_menu(x, y).unwrap();
+        let items = ui.context_menu(x, y, true).unwrap();
         let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, ["Copy", "Select all", "Copy message"]);
+        assert_eq!(labels, ["Copy", "Quote reply", "Select all", "Copy message"]);
+        assert!(items[1].enabled);
+        let greyed = ui.context_menu(x, y, false).unwrap();
+        assert!(greyed[0].enabled && !greyed[1].enabled, "no message box to take it: greyed");
+        assert_eq!(ui.menu_text(QUOTE), None, "Quote reply copies nothing");
         let body = ui.rows[answer].body.as_ref().unwrap();
         let (text, raw) = (body.text().to_owned(), body.raw().to_owned());
         assert_eq!(ui.menu_text(COPY_MESSAGE).as_deref(), Some(raw.as_str()));
@@ -420,7 +438,11 @@ mod tests {
         let id = ui.rows[answer].id.clone();
         ui.selection = Some(Selection::within(id, 0, 5));
         assert_eq!(ui.menu_text(COPY).as_deref(), Some(&text[..5]), "inside one block, the words");
-        assert!(ui.context_menu(view.right() + 10.0, 5.0).is_none());
+        assert!(ui.context_menu(view.right() + 10.0, 5.0, true).is_none());
+        // Nothing selected: no Quote reply at all.
+        ui.selection = None;
+        let labels: Vec<_> = ui.context_menu(x, y, true).unwrap().into_iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Copy", "Select all", "Copy message"]);
 
         // Code blocks carry their own Copy button with the code alone.
         let code: Vec<_> = ui

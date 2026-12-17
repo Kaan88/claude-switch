@@ -1665,6 +1665,25 @@ impl OpenCodePane {
         }
     }
 
+    /// The box can take a Quote reply: not a subagent's read-only transcript, and drawn.
+    fn takes_quote(&self) -> bool {
+        self.model.agent.is_none() && self.composer.takes_quote()
+    }
+
+    /// The conversation menu's Quote reply: the selection, as Copy gives it, quoted at the end of
+    /// the box (`view::quote`), which takes the keyboard from the conversation, a card or Find.
+    fn quote_reply(&mut self, now: Instant) -> Option<PaneEvent> {
+        let Some(selection) = self.ui.selected_text().filter(|_| self.takes_quote()) else {
+            return Some(PaneEvent::Redraw);
+        };
+        let action = self.composer.quote(&selection);
+        if matches!(action, ComposerAction::Inserted) {
+            self.asks.clear_focus();
+            self.blur_find();
+        }
+        self.handle_composer_action(action, now).or(Some(PaneEvent::Redraw))
+    }
+
     fn handle_composer_action(&mut self, action: ComposerAction, now: Instant) -> Option<PaneEvent> {
         if self.model.agent.is_some() {
             return None;
@@ -2163,6 +2182,9 @@ impl OpenCodePane {
                         }
                         return Some(PaneEvent::Redraw);
                     }
+                    if id == crate::view::ui::QUOTE {
+                        return self.quote_reply(now);
+                    }
                     if let Some(text) = self.ui.menu_text(id) {
                         return Some(PaneEvent::Copy(text));
                     }
@@ -2293,7 +2315,8 @@ impl OpenCodePane {
         // 8. Conversation area.
         if self.layout.conv.contains(x, y) {
             if button == Button::Right {
-                if let Some(mut items) = self.ui.context_menu(x, y) {
+                let quote = self.takes_quote();
+                if let Some(mut items) = self.ui.context_menu(x, y, quote) {
                     let is_user_prompt =
                         self.ui.menu_item().and_then(|id| self.model.items.get(&id)).is_some_and(|item| {
                             matches!(
@@ -2519,6 +2542,9 @@ impl OpenCodePane {
                                     self.open_revert_for_item(item_id, now);
                                 }
                                 return Some(PaneEvent::Redraw);
+                            }
+                            if id == crate::view::ui::QUOTE {
+                                return self.quote_reply(now);
                             }
                             if let Some(text) = self.ui.menu_text(id) {
                                 return Some(PaneEvent::Copy(text));

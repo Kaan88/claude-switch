@@ -339,6 +339,11 @@ impl Composer {
         self.inserted()
     }
 
+    /// Plain text with no card in it at the selection, as one undo step (Quote reply).
+    pub(super) fn insert_plain(&mut self, text: &str) -> bool {
+        self.insert_snapshot(text, Snapshot::default())
+    }
+
     fn insert_snapshot(&mut self, display: &str, inserted: Snapshot) -> bool {
         let result = self.edit(|e| if e.insert(display) { Outcome::Edited } else { Outcome::Unused });
         if result != Outcome::Edited {

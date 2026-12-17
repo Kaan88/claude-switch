@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Quote reply.** Select text in a chat message, right-click and choose Quote reply: the text goes into the message box as a quote (each line starting with `>`), with the cursor ready below it. A draft you already started is kept, and Ctrl+Z takes the quote back. Works in Claude tabs' Chat and the OpenCode chat.
+
 ## 0.1.27 (2026-12-17)
 
 - **Tabs show when they are working.** A Claude tab's star, in the account's colour, turns while Claude works and rests when it is done; an OpenCode chat tab shows a moving dot sphere while it works and OpenCode's logo when idle. Reduce motion keeps the marks still, with a fuller mark for working. Sessions, Workers and Codex keep their own icons, also on narrow tabs.

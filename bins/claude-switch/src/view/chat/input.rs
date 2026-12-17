@@ -238,6 +238,23 @@ impl AppState {
         true
     }
 
+    /// The conversation menu's Quote reply in the shown tab `tab`: the conversation's selection,
+    /// as Copy gives it, quoted at the end of the message box, which takes the keyboard. False
+    /// when nothing is selected or the box cannot take it.
+    pub(in crate::view) fn chat_quote(&mut self, tab: u64) -> bool {
+        if self.tabs.active != Some(tab) {
+            return false;
+        }
+        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return false };
+        let Some(selection) = pane.ui.selected_text() else { return false };
+        if !pane.chat.quote(&selection) {
+            return false;
+        }
+        self.clear_session_text_focus();
+        self.chat_editor_changed();
+        true
+    }
+
     pub fn chat_active(&self) -> bool {
         self.tabs.shown().and_then(|tab| tab.pane.as_ref()).is_some_and(|pane| pane.chat.enabled)
     }
@@ -1630,6 +1647,33 @@ impl Chat {
         self.chip_page = self.attachment_pages() - 1;
         self.error = None;
         self.retry = None;
+    }
+
+    /// The message box can take a Quote reply now: Chat is on and its draft is shown and editable
+    /// (no card in its place, no turn holding it). Not a shell line either, where the quote's `>`
+    /// would send the rest of the line into a file.
+    pub(in crate::view) fn takes_quote(&self) -> bool {
+        self.enabled && !self.editor_locked() && !self.question.docked() && !self.shell_mode
+    }
+
+    /// Quote reply (`view::quote`): the selection as a quote at the end of the draft, kept as one
+    /// undo step, with the caret below it and the keyboard in the box. False when the box cannot
+    /// take it.
+    fn quote(&mut self, selection: &str) -> bool {
+        if !self.takes_quote() || selection.is_empty() {
+            return false;
+        }
+        self.recall.end();
+        self.release_shell_keys();
+        self.commands.open = false;
+        self.popups.close();
+        self.drawer_focus = false;
+        self.question.focus = false;
+        self.question.focus_target = None;
+        self.question.form.active_field = None;
+        let added = crate::view::quote::addition(&self.editor.text, selection);
+        self.editor.append(&added);
+        true
     }
 
     fn add_picture(&mut self, picture: Chip) {

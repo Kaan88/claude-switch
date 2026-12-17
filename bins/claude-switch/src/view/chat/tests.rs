@@ -1121,6 +1121,85 @@ fn ctrl_c_copies_the_conversations_selection_unless_the_message_box_has_one() {
     assert!(copy(pane, 'c', ctrl).0, "a caret is no selection");
 }
 
+#[test]
+fn quote_reply_quotes_the_selection_at_the_end_of_the_box_as_one_undo_step() {
+    use crate::view::quote::{addition, block};
+    use mdshared_text::bitmap::Bitmap;
+    use mdshared_ui::gfx::{Gfx, Painter};
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let source = model::Source::File(demo.path().into());
+    let (wake, events) = std::sync::mpsc::channel();
+    let mut model = model::Model::new(source.clone(), demo.cwd().into(), move || {
+        let _ = wake.send(());
+    });
+    model.poll();
+    events.recv_timeout(Duration::from_secs(5)).expect("the transcript was read");
+    assert!(model.collect());
+    let mut app = demo_app_with_pane(source, demo.cwd().into());
+    let tab = app.tabs.active.unwrap();
+    let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+    let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(700, 500));
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    pane.chat.enabled = true;
+    pane.ui.set_chat(true);
+    let area = Rect::new(0.0, 0.0, 700.0, 500.0);
+    pane.ui.draw(&mut p, &mdshared_ui::theme::DARK, area, &mut model, (-1.0, -1.0), Instant::now(), false);
+
+    // Nothing selected: nothing to quote.
+    assert!(!app.chat_quote(tab));
+    let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+    assert!(pane.chat.editor.text.is_empty());
+    assert!(pane.ui.select_everything());
+    let selection = pane.ui.selected_text().unwrap();
+    assert!(selection.contains("\n\n"), "the demo's messages, a blank line between them");
+
+    // An empty box: the quote, an empty line, the caret below, and the keyboard in the box.
+    app.session_view.text_focus = true;
+    pane_chat(&mut app).drawer_focus = true;
+    assert!(app.chat_quote(tab));
+    let chat = pane_chat(&mut app);
+    let quoted = format!("{}\n\n", block(&selection));
+    assert_eq!(chat.editor.text, quoted);
+    assert!(quoted.starts_with("> ") && quoted.contains("\n>\n"), "{quoted:?}");
+    assert_eq!((chat.editor.caret, chat.editor.selection()), (quoted.len(), quoted.len()..quoted.len()));
+    assert!(!chat.drawer_focus);
+    assert!(!app.session_view.text_focus && app.chat_takes_input(), "the box has the keyboard");
+    assert!(pane_chat(&mut app).editor.undo());
+    assert!(pane_chat(&mut app).editor.text.is_empty(), "one undo takes the whole quote back");
+
+    // A draft is kept, with the quote after it, whatever the caret was.
+    let chat = pane_chat(&mut app);
+    chat.editor.set("my draft".into());
+    chat.editor.move_to(2, false);
+    assert!(app.chat_quote(tab));
+    let chat = pane_chat(&mut app);
+    let whole = format!("my draft{}", addition("my draft", &selection));
+    assert_eq!(chat.editor.text, whole);
+    assert!(whole.starts_with("my draft\n\n> "));
+    assert_eq!(chat.editor.caret, whole.len(), "the caret below the quote");
+    assert!(chat.editor.undo());
+    assert_eq!((chat.editor.text.as_str(), chat.editor.caret), ("my draft", 2), "the draft and its caret");
+
+    // Where the box cannot take it, nothing changes: a shell line (where `>` redirects), and
+    // the Session panel beside a terminal (Chat off).
+    let chat = pane_chat(&mut app);
+    chat.shell_mode = true;
+    assert!(!chat.takes_quote());
+    assert!(!app.chat_quote(tab));
+    let chat = pane_chat(&mut app);
+    chat.shell_mode = false;
+    chat.enabled = false;
+    assert!(!chat.takes_quote());
+    assert!(!app.chat_quote(tab));
+    assert_eq!(pane_chat(&mut app).editor.text, "my draft");
+    pane_chat(&mut app).enabled = true;
+    assert!(!app.chat_quote(tab + 1), "not the shown tab");
+}
+
+fn pane_chat(app: &mut crate::state::AppState) -> &mut super::Chat {
+    &mut app.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat
+}
+
 /// The demo window with a Chat pane over `source`.
 fn demo_app_with_pane(source: model::Source, cwd: std::path::PathBuf) -> crate::state::AppState {
     let mut app = demo();
