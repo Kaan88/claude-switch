@@ -474,6 +474,7 @@ pub(crate) struct PanelTracker {
     root_cost_nanos: u64,
     descendant_costs: HashMap<String, u64>,
     descendant_total: u128,
+    expired_count: usize,
     children_pages_loaded: HashMap<String, usize>,
     revert_message_id: Option<String>,
 
@@ -591,6 +592,14 @@ impl PanelTracker {
     pub fn forget_child(&mut self, id: &str) {
         // Costs belong to the whole tree, including rows no longer in memory.
         self.children_pages_loaded.remove(id);
+    }
+
+    // The contribution stays in descendant_total. Once the recent eviction
+    // window expires we can no longer deduplicate this session on rediscovery.
+    pub fn expire_child(&mut self, id: &str) {
+        if self.descendant_costs.remove(id).is_some() {
+            self.expired_count = self.expired_count.saturating_add(1);
+        }
     }
 
     pub fn register_child(&mut self, child_id: &str, cost: Option<u64>) {
@@ -897,7 +906,7 @@ impl PanelTracker {
         let desc_sum: u64 = u64::try_from(self.descendant_total).unwrap_or(u64::MAX);
         self.context.root_cost_nanos = self.root_cost_nanos;
         self.context.descendant_cost_nanos = desc_sum;
-        self.context.descendant_count = self.descendant_costs.len();
+        self.context.descendant_count = self.expired_count.saturating_add(self.descendant_costs.len());
         self.context.total_cost_nanos = self.root_cost_nanos.saturating_add(desc_sum);
     }
 

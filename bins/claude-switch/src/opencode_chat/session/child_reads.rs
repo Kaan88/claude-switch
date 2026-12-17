@@ -32,6 +32,7 @@ impl Chat {
     pub(super) fn reset_child_reads(&mut self) {
         self.child_reads.interrupted = !self.child_reads.queue.is_empty();
         self.child_reads.queue.clear();
+        self.child_reads.linked.clear();
         self.conversation.links_changed = true;
         self.pending_calls.retain(|_, c| c.child_read().is_none());
         // Preserve service order. On repeated reconnects the same first
@@ -41,7 +42,10 @@ impl Chat {
     pub(super) fn can_read_child(&self, call: &PendingCall) -> bool {
         let owned = |id: &str| self.asks.is_owned_session(self.session.as_deref(), id);
         match call {
-            PendingCall::RecheckChild { session, .. } => self.children.archived.get(session).is_some_and(|p| owned(p)),
+            PendingCall::RecheckChild { session, .. } => {
+                !owned(session)
+                    && (self.child_reads.linked.contains(session) || self.children.archived.contains_key(session))
+            }
             _ => call.child_read().is_none_or(owned),
         }
     }
@@ -66,11 +70,52 @@ impl Chat {
             .iter_mut()
             .find(|(c, _)| c.child_read() == Some(id) && std::mem::discriminant(c) == std::mem::discriminant(&call))
         {
-            if attempt == 0 {
+            if attempt == 0 && !matches!(call, PendingCall::RecheckChild { .. }) {
                 *slot = (call, attempt);
             }
         } else {
             self.child_reads.queue.push_back((call, attempt));
+        }
+    }
+
+    // Each lookup carries its own unverified chain, leaf first. On a failed
+    // read the whole chain drops. Only adopt from a confirmed parent down.
+    pub(super) fn check_ancestry(
+        &mut self,
+        session: String,
+        mut path: Vec<Value>,
+        mut body: Value,
+        effects: &mut Vec<Effect>,
+    ) {
+        let child = body.get_mut("data").map(Value::take).unwrap_or(body);
+        let expected = path.last().map_or(session.as_str(), |v| v["parentID"].as_str().unwrap_or_default());
+        let Some(parent) = child["parentID"].as_str().filter(|p| crate::opencode_chat_tab::valid_id(p)) else { return };
+        if child["id"] != expected
+            || parent == expected
+            || path.iter().any(|v| v["id"] == parent)
+            || self.children.archived.get(expected).is_some_and(|old| old != parent)
+        {
+            return;
+        }
+        if !self.asks.is_owned_session(self.session.as_deref(), parent) {
+            // Bound both the number and size of unverified session records.
+            if path.len() >= 15 || child.to_string().len() > 16 * 1024 {
+                return;
+            }
+            path.push(child);
+            self.enqueue_read(effects, PendingCall::RecheckChild { generation: self.generation, session, path }, 0);
+            return;
+        }
+        path.push(child);
+        for row in path.into_iter().rev() {
+            let (Some(id), Some(parent)) = (row["id"].as_str(), row["parentID"].as_str()) else { return };
+            if self.asks.register_child(self.session.as_deref(), id, parent, row["title"].as_str()) {
+                self.children.read_details(id, parent, &row);
+                self.panels.register_child(id, row.get("cost").and_then(parse_cost_nanos));
+                self.refresh_child(id.to_owned(), effects);
+            } else if !self.children.rows.iter().any(|r| r.id == id && r.parent == parent) {
+                return;
+            }
         }
     }
 
@@ -86,41 +131,57 @@ impl Chat {
             if let Some(reader) = &mut self.children.open {
                 reader.conversation.links_changed = false;
             }
-            let linked = &mut self.child_reads.linked;
-            linked.clear();
-            linked.extend(self.conversation.linked_children().map(str::to_owned));
-            if let Some(reader) = &self.children.open {
-                linked.extend(reader.conversation.linked_children().map(str::to_owned));
+            let linked: HashSet<_> = self
+                .conversation
+                .linked_children()
+                .chain(self.children.open.iter().flat_map(|r| r.conversation.linked_children()))
+                .filter(|id| crate::opencode_chat_tab::valid_id(id))
+                .map(str::to_owned)
+                .collect();
+            for id in linked.difference(&self.child_reads.linked) {
+                if !self.asks.is_owned_session(self.session.as_deref(), id) {
+                    self.children.wanted.insert(id.clone());
+                }
             }
-            for id in linked.iter() {
-                self.children.request_path(id);
-            }
+            self.child_reads.linked = linked;
             self.child_reads.review_history = true;
         }
-        let trim = self.sync.is_none() && self.children.needs_trim(&self.asks, self.child_reads.review_history);
-        self.child_reads.review_history = self.sync.is_some();
-        if !self.children.wanted.is_empty() || trim {
-            let mut busy: HashSet<_> = self
+        for session in std::mem::take(&mut self.children.wanted) {
+            if !self
+                .pending_calls
+                .values()
+                .chain(self.read_retries.iter().map(|(_, _, _, c)| c))
+                .any(|c| c.child_read() == Some(&session))
+            {
+                self.enqueue_read(
+                    effects,
+                    PendingCall::RecheckChild { generation: self.generation, session, path: vec![] },
+                    0,
+                );
+            }
+        }
+        // Batch protection scans during bursts, then trim the tail as the queue drains.
+        let batch = self.child_reads.queue.is_empty() || self.child_reads.turn.is_multiple_of(64);
+        if batch && self.sync.is_none() && self.children.needs_trim(&self.asks, self.child_reads.review_history) {
+            let busy = self
                 .pending_calls
                 .values()
                 .chain(self.child_reads.queue.iter().map(|(c, _)| c))
                 .chain(self.read_retries.iter().map(|(_, _, _, c)| c))
                 .filter_map(PendingCall::child_read)
                 .map(str::to_owned)
+                .chain(self.child_reads.linked.iter().cloned())
                 .collect();
-            for session in self.children.wanted.difference(&busy).cloned().collect::<Vec<_>>() {
-                self.enqueue_read(effects, PendingCall::RecheckChild { generation: self.generation, session }, 0);
+            for id in self.children.trim(&self.asks, busy) {
+                self.asks.forget_child(&id);
+                self.panels.forget_child(&id);
+                self.child_reads.last_served.remove(&id);
             }
-            if trim {
-                busy.extend(self.children.wanted.iter().cloned());
-                busy.extend(self.child_reads.linked.iter().cloned());
-                for id in self.children.trim(&self.asks, busy) {
-                    self.asks.forget_child(&id);
-                    self.panels.forget_child(&id);
-                    self.child_reads.last_served.remove(&id);
-                }
+            while let Some(id) = self.children.expire_oldest() {
+                self.panels.expire_child(&id);
             }
         }
+        self.child_reads.review_history = self.sync.is_some() || !batch;
         if self.child_reads.queue.is_empty() {
             return;
         }
@@ -144,7 +205,8 @@ impl Chat {
             .chain(self.children.rows.iter().filter(|r| r.state.active()).map(|r| r.id.as_str()))
             .map(str::to_owned)
             .collect();
-        for _ in busy..limit {
+        let mut in_flight = busy;
+        while in_flight < limit {
             let reads = &mut self.child_reads;
             // Three priority slots, then one for the least recently served
             // child regardless of activity. Equal priorities drain FIFO.
@@ -156,12 +218,19 @@ impl Chat {
                 break;
             };
             let (call, attempt) = reads.queue.remove(idx).unwrap();
-            let id = call.child_read().unwrap();
-            reads.turn += 1;
-            if !reads.queue.iter().any(|(c, _)| c.child_read() == Some(id)) {
-                reads.last_served.insert(id.to_owned(), reads.turn);
+            if !self.can_read_child(&call) {
+                continue;
             }
             let Some(request) = call.retry_read(self.generation, self.session.as_deref()) else { continue };
+            let id = call.child_read().unwrap();
+            let reads = &mut self.child_reads;
+            reads.turn += 1;
+            in_flight += 1;
+            if !matches!(call, PendingCall::RecheckChild { .. })
+                && !reads.queue.iter().any(|(c, _)| c.child_read() == Some(id))
+            {
+                reads.last_served.insert(id.to_owned(), reads.turn);
+            }
             let ticket = self.call(effects, request, call);
             if attempt > 0 {
                 self.read_attempts.insert(ticket, attempt);

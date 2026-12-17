@@ -76,7 +76,7 @@ enum PendingCall {
     EarlierMessages { generation: u64 },
     FetchMessage { generation: u64, id: String, for_outbox_check: bool },
     ChildHistory { generation: u64, id: String, earlier: bool, seq: u64 },
-    RecheckChild { generation: u64, session: String },
+    RecheckChild { generation: u64, session: String, path: Vec<Value> },
     Children { generation: u64, parent: String, cursor: Option<String> },
     RefreshPermissions { generation: u64, session: String, snapshot_seq: u64 },
     RefreshForms { generation: u64, session: String, snapshot_seq: u64 },
@@ -114,8 +114,9 @@ impl PendingCall {
             Self::SyncForms { generation, .. } if *generation == current => {
                 Some(Request::Forms { session: root?.to_owned() })
             }
-            Self::RecheckChild { generation, session } if *generation == current => {
-                Some(Request::Session { session: session.clone() })
+            Self::RecheckChild { generation, session, path } if *generation == current => {
+                let id = path.last().map_or(Some(session.as_str()), |v| v["parentID"].as_str())?;
+                Some(Request::Session { session: id.to_owned() })
             }
             Self::Children { generation, parent, cursor } if *generation == current => {
                 Some(children_request(parent, cursor.clone()))
@@ -1212,7 +1213,8 @@ impl Chat {
             && let Some(request) = call.retry_read(self.generation, self.session.as_deref())
         {
             let delay = Duration::from_millis(500) * (1 << attempt.min(3));
-            self.read_retries.retain(|(_, _, r, _)| *r != request);
+            // Separate targets can be checking the same parent.
+            self.read_retries.retain(|(_, _, r, c)| *r != request || c.child_read() != call.child_read());
             self.read_retries.push((now + delay, attempt + 1, request, call));
             return;
         }
@@ -1547,23 +1549,11 @@ impl Chat {
                     }
                 }
             }
-            PendingCall::RecheckChild { generation, session } => {
-                if generation != self.generation {
-                    return;
-                }
-                self.children.wanted.remove(&session);
-                if let Ok(body) = result
-                    && let Some(parent) = self.children.archived.get(&session).cloned()
+            PendingCall::RecheckChild { generation, session, path } => {
+                if generation == self.generation
+                    && let Ok(body) = result
                 {
-                    let child = body.get("data").unwrap_or(&body);
-                    if child["id"] == session
-                        && child["parentID"] == parent
-                        && self.asks.register_child(self.session.as_deref(), &session, &parent, child["title"].as_str())
-                    {
-                        self.children.read_details(&session, &parent, child);
-                        self.panels.register_child(&session, child.get("cost").and_then(parse_cost_nanos));
-                        self.refresh_child(session, effects);
-                    }
+                    self.check_ancestry(session, path, body, effects);
                 }
             }
             PendingCall::Children { generation, parent, cursor } => {
@@ -1575,8 +1565,12 @@ impl Chat {
                 {
                     let child_ids = self.asks.apply_children_snapshot(self.session.as_deref(), &parent, &body);
                     let panel_actions = self.panels.apply_children_page(&parent, &body);
+                    let mut refresh = self.children.read_page(&parent, cursor.is_none(), &body, &child_ids);
+                    if self.is_main_session(Some(&parent)) && panel_actions.fetch_children.is_empty() {
+                        refresh.extend(self.children.unfinished(&self.asks));
+                    }
                     self.dispatch_panel_actions(panel_actions, effects);
-                    for id in self.children.read_page(&parent, cursor.is_none(), &body, &child_ids) {
+                    for id in refresh {
                         self.refresh_child(id, effects);
                     }
                 }

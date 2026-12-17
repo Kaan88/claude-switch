@@ -383,8 +383,10 @@ Memory, CPU, sessions, first checks:
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.
-  Switch keeps task links and their ancestors, finishes discovery before
-  dropping old rows, and counts each child's cost once across rediscovery.
+  Switch checks missing task links beyond the ninth page by following their
+  parents. It finishes discovery before dropping inactive rows, even without
+  an end time. The total includes older costs and Switch can deduplicate the
+  most recent 4,096 evictions. Rediscovering an older child can count it again.
   An earlier result no longer ends a reused child's current run.
 
 - **OpenCode subagents shown as Unknown.** Switch now matches confirmed children

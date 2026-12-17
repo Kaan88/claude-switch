@@ -4,8 +4,9 @@ use super::*;
 use crate::opencode_chat::panels::{Child, ChildState as State, MAX_CHILDREN_PER_PAGE};
 use std::sync::Arc;
 
-// Only fully discovered, unreferenced terminal rows count against history.
+// Only fully discovered, unreferenced inactive rows count against history.
 const HISTORY: usize = 512;
+const ARCHIVE: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Children {
@@ -17,6 +18,7 @@ pub(super) struct Children {
     discovered: HashSet<String>,
     // Eviction retains only the verified edge, never a row or an ask label.
     pub(super) archived: HashMap<String, String>,
+    archive_order: VecDeque<String>,
     pub(super) wanted: HashSet<String>,
     empty_leaves: HashSet<String>,
     reusable: HashSet<String>,
@@ -84,11 +86,12 @@ impl Children {
             let id = &row.id;
             by_id.insert(id.as_str(), row);
             *counts.entry(row.parent.as_str()).or_insert(0usize) += 1;
-            if row.ended.is_none()
-                || row.state.active()
+            if row.state.active()
+                || self.is_active(id)
                 || !self.discovered.contains(id)
-                || !(self.reusable.contains(id)
-                    || (asks.lists.permissions.contains_key(id) && asks.lists.forms.contains_key(id)))
+                || (self.queried.contains(id)
+                    && !self.reusable.contains(id)
+                    && !(asks.lists.permissions.contains_key(id) && asks.lists.forms.contains_key(id)))
             {
                 pinned.insert(id.clone());
             }
@@ -119,12 +122,13 @@ impl Children {
         use std::cmp::Reverse;
         let mut leaves: std::collections::BinaryHeap<_> = history
             .filter(|r| !counts.contains_key(r.id.as_str()))
-            .map(|r| Reverse((r.ended, r.id.as_str())))
+            .map(|r| Reverse((r.ended.unwrap_or(r.started), r.id.as_str())))
             .collect();
         let mut removed = HashSet::new();
         while removed.len() < excess {
             let Some(Reverse((_, id))) = leaves.pop() else { break };
             removed.insert(id.to_owned());
+            self.archive_order.push_back(id.to_owned());
             let parent = by_id[id].parent.as_str();
             let remaining = counts.get_mut(parent).unwrap();
             *remaining -= 1;
@@ -132,7 +136,7 @@ impl Children {
                 && !protected.contains(parent)
                 && let Some(row) = by_id.get(parent)
             {
-                leaves.push(Reverse((row.ended, parent)));
+                leaves.push(Reverse((row.ended.unwrap_or(row.started), parent)));
             }
         }
         self.rows.retain(|r| {
@@ -155,19 +159,28 @@ impl Children {
         removed
     }
 
+    pub fn expire_oldest(&mut self) -> Option<String> {
+        if self.archive_order.len() <= ARCHIVE {
+            return None;
+        }
+        let id = self.archive_order.pop_front()?;
+        self.archived.remove(&id);
+        self.active.remove(&id);
+        self.wanted.remove(&id);
+        Some(id)
+    }
+
     pub fn rediscover(&mut self, id: &str) {
+        self.queried.insert(id.to_owned());
         self.discovered.remove(id);
         self.reusable.remove(id);
         self.empty_leaves.remove(id);
     }
 
-    // Restore retired paths from the root down. An event alone is never
-    // proof of membership, even for an id seen on a previous connection.
+    // Only a known retired id can trigger a lookup from a server-wide event.
     pub fn request_path(&mut self, id: &str) {
-        let mut current = id;
-        while let Some(parent) = self.archived.get(current) {
-            self.wanted.insert(current.to_owned());
-            current = parent;
+        if self.archived.contains_key(id) {
+            self.wanted.insert(id.to_owned());
         }
     }
 
@@ -175,8 +188,14 @@ impl Children {
     // Branches still need a lookup: a grandchild can change independently.
     pub fn reconnecting(&mut self, asks: &AsksState) {
         self.active.clear();
+        // A complete lookup stays complete even if the new first nine pages
+        // no longer contain this child. A new probe invalidates it above.
+        self.discovered.retain(|id| {
+            !self.queried.contains(id)
+                || self.reusable.contains(id)
+                || (asks.lists.permissions.contains_key(id) && asks.lists.forms.contains_key(id))
+        });
         self.queried.clear();
-        self.discovered.clear();
         self.reusable.retain(|id| self.empty_leaves.contains(id));
         let pending: HashSet<_> = asks.pending_sessions().collect();
         for row in &self.rows {
@@ -191,6 +210,20 @@ impl Children {
             }
         }
     }
+    // A reconnect can move a retained child past the last root page.
+    // Finish interrupted probes and reconcile any outstanding requests.
+    pub fn unfinished(&self, asks: &AsksState) -> Vec<String> {
+        let pending: HashSet<_> = asks.pending_sessions().collect();
+        self.rows
+            .iter()
+            .filter(|r| {
+                !self.queried.contains(&r.id)
+                    && (!self.discovered.contains(&r.id) || r.state.active() || pending.contains(r.id.as_str()))
+            })
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
     pub fn read_page(&mut self, parent: &str, first: bool, body: &Value, confirmed: &[String]) -> Vec<String> {
         let mut refresh = vec![];
         let Some(data) = body["data"].as_array() else { return refresh };
@@ -293,7 +326,9 @@ impl Children {
         if self.rows.iter().any(|r| r.id == id) {
             return;
         }
-        self.archived.remove(id);
+        if self.archived.remove(id).is_some() {
+            self.archive_order.retain(|old| old != id);
+        }
         self.wanted.remove(id);
         let started = created.or_else(|| v["time"]["created"].as_i64()).unwrap_or_default();
         let mut row = Child {
