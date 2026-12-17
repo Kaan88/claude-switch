@@ -12,6 +12,31 @@ use std::time::{Duration, Instant};
 use super::readme_shots::{IDLE, Size, chat_window, settled_at, show, tab, window};
 use crate::dialogs::{self, Dialog};
 
+#[test]
+#[ignore = "offscreen Open as account cards in both views"]
+fn open_as_frames() {
+    let dir = PathBuf::from(std::env::var_os("CS_OPEN_AS_SHOTS").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let demo = crate::demo::Transcript::new_showcase(None).unwrap();
+    let now = Instant::now() + Duration::from_secs(1);
+    for (view, chat) in [("chat", true), ("terminal", false)] {
+        let (mut st, id) = chat_window(true, &demo);
+        let screen = IDLE.replace("2.1.332", "2.1.346").replace("~\\Desktop\\trail-planner",
+            "~\\Desktop\\trail-planner\n\n  This session belongs to another account. Send a message to see your options.");
+        let at = show(&mut st, id, &screen, now);
+        tab(&mut st, id).pane.as_mut().unwrap().restore_chat_layout(chat);
+        let mut approval = st.resume_approval("original", "work", None);
+        approval.login = claude_switch_core::accounts::LiveUuid::Known(Some("work-id".into()));
+        approval.transcript_owner = Some("main-id".into());
+        let copy = crate::actions::AccountCopy::new(&approval, claude_switch_core::App::Cli, chat, None).unwrap();
+        st.account_copy_card(copy, Some("main".into()), None);
+        for scale in [1.0, 1.5] {
+            let frame = settled_at(&mut st, at, Size { w: 1100.0, h: 700.0, scale });
+            frame.write_png(&dir.join(format!("open-as-{view}-{}.png", (scale * 100.0) as u32))).unwrap();
+        }
+    }
+}
+
 /// Text a terminal has to draw right: accented, Turkish, CJK, emoji, box drawing, a combining
 /// mark, and the SGR styles Claude Code uses.
 #[cfg(unix)]

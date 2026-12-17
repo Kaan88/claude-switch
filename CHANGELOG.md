@@ -6,6 +6,7 @@
 - OpenCode subagents keep their names and status in the timeline and Agents panel in long sessions and when you open a chat mid-run.
 - Long pastes in OpenCode chat appear as cards in the message box and in the conversation.
 - Claude’s question card stays put when you tick a box, and Submit and Next appear as buttons.
+- Open as… now offers to continue a copy under the chosen account without sending a message.
 
 ## 0.1.26 (2026-12-17)
 

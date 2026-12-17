@@ -47,6 +47,7 @@ pub(crate) const OPEN_AS_OTHER: u32 = 11;
 pub(crate) const NEW_CHAT_DRAFT: u32 = 12;
 pub(crate) const CLOSE_REVIEW_TAB: u32 = 13;
 pub(crate) const DISCARD_ANSWERS: u32 = 14;
+pub(crate) const OPEN_OWNER: u32 = 15;
 pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
@@ -70,6 +71,7 @@ const ACT_SEPARATE: u32 = 8;
 /// What a confirmation leads to.
 #[derive(Clone, Debug)]
 pub enum Pending {
+    AccountCopy(Box<crate::actions::AccountCopy>),
     ReviewOpenCode {
         tab: u64,
         answers: bool,
@@ -545,7 +547,10 @@ pub fn draw_with(
     match &mut dialog {
         Dialog::Confirm { title, text, ok, then } => {
             let stop = matches!(then, Pending::SwitchTerminal { turn: Some(_), .. });
-            let width: f32 = if matches!(then, Pending::UnknownOwner { .. } | Pending::ReviewOpenCode { .. }) {
+            let width: f32 = if matches!(
+                then,
+                Pending::UnknownOwner { .. } | Pending::ReviewOpenCode { .. } | Pending::AccountCopy(_)
+            ) {
                 580.0
             } else if stop {
                 520.0
@@ -652,6 +657,11 @@ pub fn draw_with(
 pub(crate) fn confirm_buttons<'a>(ok: &'a str, then: &'a Pending) -> Vec<(&'a str, bool, u32)> {
     let primary = then.ok_is_primary();
     let mut buttons = vec![(ok, primary, OK)];
+    if let Pending::AccountCopy(copy) = then
+        && let Some((_, label)) = &copy.owner
+    {
+        buttons.push((label, false, OPEN_OWNER));
+    }
     if let Pending::ReviewOpenCode { answers, .. } = then {
         buttons.push(("Copy to new chat", false, NEW_CHAT_DRAFT));
         if *answers {
@@ -909,7 +919,8 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (CLOSE_REVIEW_TAB, Pending::ReviewOpenCode { tab, answers: false }) => st.ask_close_tab(tab),
             (DISCARD_ANSWERS, Pending::ReviewOpenCode { tab, answers: true }) => st.ask_discard_opencode_answers(tab),
             (OK, Pending::DiscardOpenCodeAnswers(tab)) => st.discard_opencode_answers(tab, &text),
-            (OK, then @ Pending::Open { .. }) => st.run_folder_pending(now, then),
+            (OPEN_OWNER, Pending::AccountCopy(copy)) => st.open_original_owner(now, *copy),
+            (OK, then @ (Pending::Open { .. } | Pending::AccountCopy(_))) => st.run_folder_pending(now, then),
             (OK, Pending::OpenFallback { id, account, app, folder, owner, login }) => {
                 st.open_fallback(now, &id, &account, app, folder, (owner, login))
             }

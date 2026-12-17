@@ -312,6 +312,155 @@ mod tests {
         (st, scratch, id.to_owned())
     }
 
+    #[test]
+    fn open_as_346_wrapped_notices_need_a_foreign_owner_and_cancel_sends_nothing() {
+        use crate::dialogs::{self, Dialog};
+        for (chat, text) in [
+            (true, "This session belongs to another account. Send a message to see your options."),
+            (
+                false,
+                "This session belongs to another account, so nothing was sent. Send a message to choose which account to use.",
+            ),
+        ] {
+            let (mut st, _scratch, id) = real_owner_app("notice346", Some("u-main"));
+            st.refresh_launch_profiles_for_test();
+            let session = &st.sessions[st.by_id[&id]];
+            let file = session.file.clone();
+            let original = std::fs::read(&file).unwrap();
+            let mut pane = st.new_session_pane(crate::view::model::Source::File(file.clone()), session.cwd.clone());
+            pane.restore_chat_layout(chat);
+            let mut term = crate::term::Term::empty((45, 12));
+            term.screen.feed(format!("Claude Code v2.1.346\r\n{text}\r\n> ").as_bytes());
+            let tab = st.tabs.open(
+                crate::tabs::NewTab {
+                    label: "Conversation".into(),
+                    color: [0; 3],
+                    session: Some(id.clone()),
+                    account: Some("work".into()),
+                },
+                term,
+            );
+            let approval = st.resume_approval(&id, "work", None);
+            let t = st.tabs.get_mut(tab).unwrap();
+            t.pane = Some(pane);
+            t.resume_approval = Some(approval);
+            let i = st.by_id[&id];
+            st.sessions[i].owner_uuid = Some("u-work".into());
+            assert!(!st.offer_noticed_copy(), "a quoted notice cannot change accounts");
+            st.sessions[i].owner_uuid = Some("u-main".into());
+            assert!(st.offer_noticed_copy());
+            assert!(matches!(&st.dialog, Some(Dialog::Confirm { then: Pending::AccountCopy(_), text, .. })
+                if text.contains("Main") && text.contains("Work")));
+            dialogs::click(&mut st, Instant::now(), dialogs::CANCEL, 0.0);
+            assert!(!st.offer_noticed_copy());
+            assert!(st.dialog.is_none() && st.compact.account_forks.is_empty());
+            assert_eq!(std::fs::read(file).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn open_as_346_json_forks_without_a_prompt_and_adopts_the_verified_copy() {
+        use crate::dialogs::{self, Dialog};
+        use claude_switch_stream::wire::{Outgoing, Request};
+        let (mut st, _scratch, id) = real_owner_app("open-as346", Some("u-work"));
+        st.refresh_launch_profiles_for_test();
+        let i = st.by_id[&id];
+        let file = st.sessions[i].file.clone();
+        let original =
+            std::fs::read_to_string(&file).unwrap().replace("\"type\":\"user\"", "\"type\":\"user\",\"uuid\":\"last\"");
+        std::fs::write(&file, &original).unwrap();
+        st.toggle_pin(i);
+        let title = st.title_of(&st.sessions[i]).to_owned();
+        st.config.embedded_terminal = true;
+        st.config.chat.trust(&st.sessions[i].cwd);
+        let fake = std::sync::Arc::new(claude_switch_stream::fake::Fake::new());
+        st.streams.fake = Some(fake.clone());
+        let now = Instant::now();
+        st.open_json(now, &id, "main".into());
+        st.settle_profile_jobs(now);
+        assert!(matches!(&st.dialog, Some(Dialog::Confirm { then: Pending::AccountCopy(_), .. })));
+        assert!(st.tabs.is_empty() && st.streams.spawned.is_none());
+        dialogs::click(&mut st, now, dialogs::OK, 0.0);
+        st.settle_profile_jobs(now);
+        let spawn = st
+            .streams
+            .spawned
+            .as_ref()
+            .unwrap_or_else(|| panic!("expected fake fork: {:?}", st.info.as_ref().map(|info| info.message())));
+        let copy = st.tabs.shown().unwrap().session.clone().unwrap();
+        assert_ne!(id, copy);
+        assert!(spawn.args.windows(5).any(|args| args == ["--resume", &id, "--fork-session", "--session-id", &copy]));
+        assert!(!spawn.args.iter().any(|a| a == "--"));
+        st.drain_stream_tabs(now);
+        let sent = fake.take_sent();
+        let [Outgoing::Request { request_id, body: Request::Initialize }] = &sent[..] else {
+            panic!("only initialize")
+        };
+        fake.push(&serde_json::json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{"claude_code_version":"2.1.346"}}}).to_string());
+        st.drain_stream_tabs(now);
+        assert!(!fake.take_sent().iter().any(|o| matches!(o, Outgoing::Say { .. })));
+        assert!(!st.adopt_account_copies());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let dest = file.with_file_name(format!("{copy}.jsonl"));
+        let fork = serde_json::json!({"type":"derived-from","sessions":[{"via":"fork","id":id}]});
+        let copied =
+            original.replace("u-work", "u-main").replace("\"uuid\":", &format!("\"sessionId\":\"{copy}\",\"uuid\":"));
+        std::fs::write(&dest, format!("{fork}\n{copied}")).unwrap();
+        let mut new = st.sessions[i].clone();
+        new.file = dest;
+        new.id = copy.clone();
+        new.owner_uuid = Some("u-main".into());
+        st.by_id.insert(copy.clone(), st.sessions.len());
+        st.sessions.push(new);
+        st.running_ids.insert(id.clone());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !st.adopt_account_copies() {
+            assert!(Instant::now() < deadline && !st.compact.copy_checks.is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(st.marks.handed_over_to(&id), Some(copy.as_str()));
+        assert_eq!(st.marks.name(&copy), Some(title.as_str()));
+        assert!(st.marks.pinned(&copy));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), original, "open original is kept");
+    }
+
+    #[test]
+    fn open_as_346_owner_button_resumes_the_original_without_a_fork() {
+        use crate::dialogs;
+        let (mut st, _scratch, id) = real_owner_app("open-owner346", Some("u-main"));
+        st.config.embedded_terminal = true;
+        st.config.chat.trust(&st.sessions[st.by_id[&id]].cwd);
+        st.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let now = Instant::now();
+        st.open_json(now, &id, "work".into());
+        st.settle_profile_jobs(now);
+        dialogs::click(&mut st, now, dialogs::OPEN_OWNER, 0.0);
+        st.settle_profile_jobs(now);
+        let spawn = st.streams.spawned.as_ref().expect("resume with the original login");
+        assert!(spawn.args.windows(2).any(|args| args == ["--resume", &id]));
+        assert!(!spawn.args.iter().any(|arg| arg == "--fork-session"));
+        assert_eq!(st.tabs.shown().unwrap().account.as_deref(), Some("main"));
+        assert!(st.compact.account_forks.is_empty());
+    }
+
+    #[test]
+    fn open_as_346_desktop_offers_cli_copy_and_rechecks_the_chosen_login() {
+        use crate::dialogs::{self, Dialog};
+        let (mut st, _scratch, id) = real_owner_app("desktop346", Some("u-main"));
+        let now = Instant::now();
+        st.open_now(now, &id, "work", App::Desktop, false, false);
+        st.settle_profile_jobs(now);
+        let Some(Dialog::Confirm { then, ok, text, .. }) = &st.dialog else { panic!("expected account card") };
+        assert!(text.contains("Desktop") && ok.contains("CLI"));
+        assert!(dialogs::confirm_buttons(ok, then).contains(&("Open as Main", false, dialogs::OPEN_OWNER)));
+        let profile = claude_switch_core::accounts::claude_json(st.source.roots().unwrap(), &st.config.accounts[1]);
+        std::fs::write(profile, r#"{"oauthAccount":{"accountUuid":"u-replaced"}}"#).unwrap();
+        dialogs::click(&mut st, now, dialogs::OK, 0.0);
+        st.settle_profile_jobs(now);
+        assert!(st.info.as_ref().unwrap().message().contains("approved login"));
+        assert!(st.tabs.is_empty() && st.compact.account_forks.is_empty());
+    }
+
     /// The owner's case (2026-12-11) and Finding 1: the owner comes from the background scan
     /// cached on `Session`, never by reading the transcript on the window thread.
     #[test]
