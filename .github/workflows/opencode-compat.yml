@@ -33,12 +33,14 @@ jobs:
         id: find
         env:
           REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$REF" =~ ^[0-9A-Za-z._/-]{0,200}$ ]] || exit 1
           # The repository also publishes other packages (process-daemon-v*, cli-rs-v*), and releases/latest can
           # point at one of them: take the newest stable OpenCode release, tagged vX.Y.Z, from the list instead.
-          tag="$(curl -fsSL --max-time 30 'https://api.github.com/repos/anomalyco/opencode/releases?per_page=50' \
+          tag="$(curl -fsSL --max-time 30 -H "Authorization: Bearer $GH_TOKEN" \
+            'https://api.github.com/repos/anomalyco/opencode/releases?per_page=50' \
             | jq -r '[.[] | select((.draft or .prerelease) | not) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | first // empty')"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || exit 1
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
@@ -87,6 +89,8 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           ONLY: ${{ inputs.only }}
+          # Only for compat.py's calls to api.github.com (rate limit); it removes it from its environment at once.
+          OPENCODE_COMPAT_GITHUB_TOKEN: ${{ github.token }}
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'compat'
           pwsh -NoProfile -File tools/opencode-compat.ps1 -Version $env:VERSION -Only "$env:ONLY" -Out $out
