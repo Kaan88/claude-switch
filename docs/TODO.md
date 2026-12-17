@@ -74,6 +74,15 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+Re-check, 2026-12-17. Line numbers refer to the reviewed revision.
+
+- **Fixed** — `attention.rs:101–124,192–199`. Viewing a marked tab during a disconnected sync
+  cleared the mark while leaving the request unseen. Clearing a visible mark now acknowledges
+  the known requests even while the server temporarily hides the cards.
+- **Fixed** — `attention.rs:591–595`, `resume_tabs.rs:616–624`. Switching to Terminal and back,
+  then leaving before pending requests reloaded, could repeat a toast. The tab and its saved
+  terminal row now retain request acknowledgements for the same session.
+
 Astra review, 2026-12-17. All three fixed in this branch. Line numbers refer to the reviewed revision.
 
 - **Fixed** — `attention.rs:74,93–100`. Starting a parent turn cleared the mark for an unseen

@@ -182,11 +182,14 @@ pub trait ChatPane {
         Cursor::Default
     }
 
-    /// None follows the latest message.
+    #[cfg(test)]
     fn reading_offset(&self) -> Option<f32> {
         None
     }
-    fn restore_reading(&mut self, _offset: f32) {}
+    fn anchor(&self) -> Option<crate::view::ChatAnchor> {
+        None
+    }
+    fn restore_anchor(&mut self, _anchor: &mut Option<crate::view::ChatAnchor>) {}
 
     /// Latest server state after draining updates, including for background tabs.
     fn attention_status(&self) -> Option<&crate::opencode_chat::types::Status> {
@@ -609,13 +612,15 @@ impl AppState {
         }
         let draft = pane.draft();
         let session = session.filter(|_| !pane.session_missing());
-        let offset = session.clone().zip(pane.reading_offset());
+        let anchor = pane.anchor();
         let start = session.clone().map_or(crate::opencode_tab::Start::Fresh, crate::opencode_tab::Start::Session);
         match self.opencode_term(&attach.folder, &start) {
             Ok(term) => {
                 let tab = self.tabs.get_mut(id).unwrap();
                 tab.term = term;
-                tab.parked_offset = offset;
+                tab.chat_anchor = anchor;
+                // Park request identities, without carrying a running turn into the terminal.
+                tab.attention.restore_requests(tab.attention.request_marks());
                 tab.park_answers();
                 tab.opencode_chat = None;
                 tab.pending_opencode = None;
@@ -637,6 +642,7 @@ impl AppState {
         let mut separate = false;
         let saved = tab.parked_work();
         let mut draft = None;
+        let same_session = saved.as_ref().is_some_and(|(a, _)| a.session == attach.session);
         if let Some((saved, text)) = saved {
             if saved.session == attach.session {
                 // Restore the work only. The previous planned ID may already
@@ -668,15 +674,10 @@ impl AppState {
         if tab.flipping == Some(Transition::Attaching) {
             tab.park_answers();
         }
-        let offset = tab
-            .parked_offset
-            .as_ref()
-            .filter(|(sid, _)| Some(sid) == attach.session.as_ref())
-            .map(|(_, offset)| *offset);
-        let mut pane = self.new_chat_pane(attach, draft);
-        if let Some(offset) = offset {
-            pane.restore_reading(offset);
+        if !same_session {
+            tab.attention.restore_requests(Default::default());
         }
+        let mut pane = self.new_chat_pane(attach, draft);
         pane.focus(Instant::now(), self.window_focused && self.tabs.active == Some(id));
         let tab = self.tabs.get_mut(id).unwrap();
         tab.parked_chat = None;
@@ -698,11 +699,14 @@ impl AppState {
             self.checkpoint_opencode(id, now);
             return;
         }
-        if tab.flipping != Some(Transition::Attaching) || !pane.attached() {
+        if tab.flipping == Some(Transition::Picking) || !pane.attached() {
+            return;
+        }
+        pane.restore_anchor(&mut tab.chat_anchor);
+        if tab.flipping != Some(Transition::Attaching) {
             return;
         }
         tab.flipping = None;
-        tab.parked_offset = None;
         tab.pending_opencode = None;
         tab.term = Term::empty(self.grid);
         tab.program_title.clear();

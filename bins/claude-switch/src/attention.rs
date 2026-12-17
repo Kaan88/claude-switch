@@ -189,7 +189,7 @@ impl TabAttention {
         let bell = self.bell.take();
         waiting |= bell.is_some();
         let seen = visible || bell == Some(true);
-        if seen && let Some(old) = self.opencode.as_mut().filter(|old| !old.suspended) {
+        if seen && let Some(old) = self.opencode.as_mut().filter(|old| !old.suspended || self.marked) {
             for seen in old.requests.values_mut() {
                 *seen = true;
             }
@@ -589,7 +589,6 @@ impl AppState {
             });
             let before = tab.attention.marked;
             if tab.opencode.is_some() && !tab.is_opencode_chat() {
-                tab.attention.opencode = None;
                 // No transcript to re-arm it. Coalesce bells until seen.
                 tab.attention.consumed = tab.attention.marked;
             }

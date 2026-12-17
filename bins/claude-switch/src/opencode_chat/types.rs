@@ -393,6 +393,11 @@ pub struct Status {
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
     pub request_lists: std::sync::Arc<RequestLists>,
+    /// Local projection offsets can change when the newest page is loaded again.
+    pub message_ids: std::sync::Arc<std::collections::BTreeMap<u64, String>>,
+    /// Changes on reconnect or a page reply, even if it contained no new items.
+    pub earlier_result: u64,
+    pub earlier_failed: bool,
     /// Older messages can be loaded ([`Command::Earlier`]).
     pub has_earlier: bool,
     /// The conversation was read at least once (it may be empty).

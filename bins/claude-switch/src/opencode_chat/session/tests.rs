@@ -1699,6 +1699,7 @@ fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
     }
     assert!(h.status.has_earlier);
     let m2_id_before = *h.items.keys().next().unwrap();
+    let before = h.status.earlier_result;
 
     h.feed(Input::Command(Command::Earlier));
     let (et, req) = h.take_call(|r| matches!(r, Request::Messages { cursor: Some(_), .. })).expect("earlier call");
@@ -1711,6 +1712,9 @@ fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
         })),
     );
     assert!(!h.status.has_earlier);
+    assert_eq!(h.status.message_ids[&m2_id_before.offset], "m2");
+    assert_eq!(h.status.message_ids[&h.items.keys().next().unwrap().offset], "m1");
+    assert_eq!(h.status.earlier_result, before + 1);
     assert_eq!(h.resets, 0, "Earlier must not trigger reset");
     let keys: Vec<ItemId> = h.items.keys().copied().collect();
     assert_eq!(keys.len(), 2);

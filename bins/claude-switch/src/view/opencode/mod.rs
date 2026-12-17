@@ -2824,11 +2824,44 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    #[cfg(test)]
     fn reading_offset(&self) -> Option<f32> {
         self.ui.reading_offset()
     }
-    fn restore_reading(&mut self, offset: f32) {
-        self.ui.restore_reading(offset);
+
+    fn anchor(&self) -> Option<crate::view::ChatAnchor> {
+        let mut anchor = self.ui.anchor(self.status.session.as_deref()?)?;
+        anchor.message = Some(self.status.message_ids.get(&anchor.item().offset)?.clone());
+        Some(anchor)
+    }
+
+    fn restore_anchor(&mut self, pending: &mut Option<crate::view::ChatAnchor>) {
+        const MAX_PAGES: u8 = 10;
+        let Some(mut anchor) = pending.take() else { return };
+        self.ui.suspend_motion();
+        if self.status.session.as_ref() != Some(&anchor.session) {
+            return;
+        }
+        let Some(message) = anchor.message.as_ref() else { return };
+        if let Some((&offset, _)) = self.status.message_ids.iter().find(|(_, id)| *id == message) {
+            anchor.item().offset = offset;
+            self.ui.restore_anchor(anchor);
+            return;
+        }
+        if anchor.waiting == Some(self.status.earlier_result) {
+            *pending = Some(anchor);
+        } else if self.status.has_earlier
+            && anchor.pages < MAX_PAGES
+            && !(anchor.pages > 0 && self.status.earlier_failed)
+        {
+            self.model.earlier();
+            self.flush_earlier();
+            if self.earlier_pending {
+                anchor.pages += 1;
+                anchor.waiting = Some(self.status.earlier_result);
+                *pending = Some(anchor);
+            }
+        }
     }
 
     fn attention_status(&self) -> Option<&Status> {

@@ -229,6 +229,9 @@ pub struct Chat {
     connected: bool,
     generation: u64,
     run: RunState,
+    message_ids: std::sync::Arc<std::collections::BTreeMap<u64, String>>,
+    earlier_result: u64,
+    earlier_failed: bool,
     turn_number: u64,
     deleted: bool,
     loaded: bool,
@@ -306,6 +309,9 @@ impl Chat {
             connected: false,
             generation: 0,
             run: RunState::Idle,
+            message_ids: Default::default(),
+            earlier_result: 0,
+            earlier_failed: false,
             turn_number: 0,
             deleted: false,
             loaded,
@@ -439,6 +445,10 @@ impl Chat {
             return;
         }
         self.end_listing_on_disconnect();
+        // A reconnect cancels old page requests. Let a parked reader retry
+        // against the new cursor when synchronization completes.
+        self.earlier_result += 1;
+        self.earlier_failed = false;
         self.generation = generation;
         self.connected = true;
         self.session_metadata_retry_at = None;
@@ -1412,6 +1422,8 @@ impl Chat {
                 if generation != self.generation {
                     return;
                 }
+                self.earlier_result += 1;
+                self.earlier_failed = result.is_err();
                 match result {
                     Ok(body) => {
                         self.children.history(self.session.as_deref().unwrap_or_default(), &body);
@@ -3130,6 +3142,9 @@ impl Chat {
             },
             request_lists: self.asks.lists.clone(),
             asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
+            earlier_result: self.earlier_result,
+            earlier_failed: self.earlier_failed,
+            message_ids: self.message_ids.clone(),
             has_earlier: self
                 .children
                 .open
@@ -3183,8 +3198,18 @@ impl Chat {
     }
 
     fn flush_updates(&mut self, effects: &mut Vec<Effect>) {
-        if let Some(items_update) = self.visible().take_update() {
-            effects.push(Effect::Update(items_update));
+        if let Some(update) = self.visible().take_update() {
+            // Share the wire ID index across deltas. Offsets are local to one attachment.
+            if let Update::Items { reset, upsert, remove } = &update
+                && (*reset
+                    || !remove.is_empty()
+                    || upsert.iter().any(|(id, _)| !self.message_ids.contains_key(&id.offset)))
+            {
+                self.message_ids = std::sync::Arc::new(
+                    self.visible().messages().iter().map(|m| (m.offset, m.id.clone())).collect(),
+                );
+            }
+            effects.push(Effect::Update(update));
         }
         // A first prompt that definitely failed belongs in the composer. A lost
         // reply is still an outbox operation and must be reconciled under its ID.

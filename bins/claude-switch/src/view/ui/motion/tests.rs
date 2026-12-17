@@ -35,6 +35,7 @@ pub(in crate::view) fn measure_scroll(
             let mut intervals = Vec::new();
             let mut n = 0;
             let mut frames = 0;
+            let (mut streak, mut longest) = (0, 0);
             loop {
                 let due = wake.map_or(input_at, |at: Instant| at.min(input_at));
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -42,7 +43,8 @@ pub(in crate::view) fn measure_scroll(
                 if now - start >= Duration::from_secs(1) {
                     break;
                 }
-                let input = if now >= input_at {
+                let animation_frame = now < input_at;
+                let input = if !animation_frame {
                     n += 1;
                     input_at = start + Duration::from_secs_f64(n as f64 / if case == "precise" { 60. } else { 10. });
                     match case {
@@ -56,6 +58,13 @@ pub(in crate::view) fn measure_scroll(
                 let (y, next, cost) = paint(now, input);
                 wake = next;
                 costs.push(cost);
+                // Only count consecutive draws driven by the host between inputs.
+                if y != last && animation_frame {
+                    streak += 1;
+                    longest = longest.max(streak);
+                } else {
+                    streak = 0;
+                }
                 if y != last {
                     if let Some(t) = prev {
                         intervals.push(now - t);
@@ -66,6 +75,12 @@ pub(in crate::view) fn measure_scroll(
                 }
             }
             assert!(frames > 1, "{name} {case}");
+            if case != "precise" {
+                assert!(
+                    longest >= 4 && frames > 2 * n,
+                    "{name} {case}: {frames} changes for {n} inputs, streak {longest}"
+                );
+            }
             let stats = |mut v: Vec<Duration>| {
                 v.sort();
                 (v[v.len() / 2], v[v.len() * 95 / 100])

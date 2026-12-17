@@ -259,7 +259,16 @@ impl AppState {
             .shown()
             .map(|t| (super::drawer_panes::labels(t), t.focused_pane()))
             .filter(|(entries, _)| !entries.is_empty());
-        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
+        let Some(tab) = self.tabs.shown_mut() else { return frame };
+        let Some(pane) = tab.pane.as_mut() else { return frame };
+        if pane.model.loaded
+            && tab.memory.asleep().is_none()
+            && !tab.stream.as_ref().is_some_and(|s| s.waiting.is_some())
+            && let Some(anchor) = tab.chat_anchor.take()
+            && pane.pinned_id() == Some(anchor.session.as_str())
+        {
+            pane.ui.restore_anchor(anchor);
+        }
         let chat = &mut pane.chat;
         // The box grows with the draft: wrap it at the box's width, then lay out for its rows.
         let before = chat.editor.rows.len();

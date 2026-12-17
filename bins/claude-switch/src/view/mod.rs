@@ -19,7 +19,7 @@ mod segment;
 mod shells;
 mod text;
 mod ui;
-pub(crate) use ui::{Reading, motion::draw_chat_frame};
+pub(crate) use ui::{ChatAnchor, Reading, motion::draw_chat_frame};
 mod working;
 
 use std::path::{Path, PathBuf};

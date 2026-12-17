@@ -29,6 +29,7 @@ const WIN_H: f32 = 640.0;
 
 #[derive(Clone, Default)]
 struct ShotPort {
+    earlier: Arc<std::sync::atomic::AtomicUsize>,
     updates: Arc<Mutex<VecDeque<Update>>>,
 }
 
@@ -39,7 +40,10 @@ impl ShotPort {
 }
 
 impl Port for ShotPort {
-    fn send(&self, _command: Command) -> bool {
+    fn send(&self, command: Command) -> bool {
+        if matches!(command, Command::Earlier) {
+            self.earlier.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         true
     }
 
@@ -385,6 +389,75 @@ fn review_timer_leaves_status_for_the_hub_wake() {
 }
 
 #[test]
+fn anchor_pages_back_to_the_wire_message_after_reattaching() {
+    use crate::opencode_chat_tab::ChatPane;
+    use std::sync::atomic::Ordering::Relaxed;
+    fn page(port: &ShotPort, first: u64, end: u64, total: u64, base: u64, result: u64) {
+        let upsert = (first..end)
+            .map(|i| {
+                (
+                    ItemId { offset: base + i, block: 0 },
+                    Item {
+                        timestamp: None,
+                        kind: ItemKind::Prompt {
+                            text: format!("Passage {i}"),
+                            uuid: Some(format!("m{i}")),
+                            pastes: vec![],
+                            pictures: vec![],
+                            synthetic: false,
+                            queued: false,
+                        },
+                    },
+                )
+            })
+            .collect();
+        port.push(Update::Items { reset: result == 0, upsert, remove: vec![] });
+        port.push(Update::Status(Box::new(Status {
+            message_ids: Arc::new((first..total).map(|i| (base + i, format!("m{i}"))).collect()),
+            has_earlier: first > 0,
+            earlier_result: result,
+            ..base_status()
+        })));
+    }
+    let port = ShotPort::default();
+    let mut old = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
+    page(&port, 100, 200, 200, 0, 0);
+    old.drain();
+    old.model.earlier();
+    old.flush_earlier();
+    assert_eq!(port.earlier.load(Relaxed), 1);
+    page(&port, 0, 100, 200, 0, 1);
+    old.drain();
+    render_pane(&mut old, &DARK);
+    assert!(old.ui.wheel(300., 200., 1e7));
+    assert!(old.ui.wheel(300., 200., -300.));
+    let mut anchor = old.anchor();
+    let key = anchor.as_ref().unwrap().message.clone();
+    let delta = anchor.as_ref().unwrap().delta;
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
+    // Another 25 prompts arrived while in Terminal. All local offsets changed.
+    for (first, end, result) in [(125, 225, 0), (25, 125, 1), (0, 25, 2)] {
+        page(&port, first, end, 225, 500, result);
+        pane.drain();
+        pane.restore_anchor(&mut anchor);
+        pane.restore_anchor(&mut anchor);
+        render_pane(&mut pane, &DARK);
+        assert_eq!(port.earlier.load(Relaxed), if first == 125 { 2 } else { 3 });
+    }
+    assert!(anchor.is_none());
+    assert_eq!(pane.anchor().unwrap().message, key);
+    assert_eq!(pane.anchor().unwrap().delta, delta);
+    let mut missing = old.anchor();
+    missing.as_mut().unwrap().message = Some("deleted".into());
+    let mut fresh = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
+    page(&port, 0, 100, 100, 0, 0);
+    fresh.drain();
+    fresh.restore_anchor(&mut missing);
+    render_pane(&mut fresh, &DARK);
+    assert!(missing.is_none() && fresh.reading_offset().is_none());
+}
+
+#[test]
 fn review_opencode_terminal_round_trip() {
     use crate::opencode_chat::types::{Attach, SessionTarget};
     use crate::opencode_chat_tab::HostAction;
@@ -396,6 +469,7 @@ fn review_opencode_terminal_round_trip() {
             let mut pane = OpenCodePane::with_attach(Box::new(ShotPort::default()), a, String::new());
             pane.status = base_status();
             pane.status.loaded = true;
+            pane.status.message_ids = Arc::new((0..20).map(|i| (i, format!("m{i}"))).collect());
             crate::view::ui::motion::ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
             render_pane(&mut pane, &DARK);
             Box::new(pane)

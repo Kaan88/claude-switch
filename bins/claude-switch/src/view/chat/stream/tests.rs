@@ -937,6 +937,57 @@ fn claude_scroll_pacing() {
 }
 
 #[test]
+fn anchor_resume_discards_the_previous_terminal_session() {
+    use crate::view::ui::motion::ScrollInput;
+    let scratch = crate::testing::Scratch::created("cs-reading-resume");
+    let (mut app, _, id) = resting_app();
+    let cwd = std::env::temp_dir();
+    let dir = crate::view::model::project(&scratch, &cwd);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = "11111111-2222-3333-4444-555555555555";
+    let line = serde_json::json!({"type":"user","cwd":cwd,"message":{"role":"user","content":"hello"}});
+    std::fs::write(dir.join(format!("{other}.jsonl")), format!("{line}\n")).unwrap();
+    let mut pane = app.new_session_pane(crate::view::model::Source::File(dir.join(format!("{SID}.jsonl"))), cwd);
+    pane.restore_chat_layout(true);
+    let seed = |pane: &mut crate::view::Pane| {
+        pane.model.loaded = true;
+        ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
+    };
+    seed(&mut pane);
+    tab(&mut app).stream = None;
+    tab(&mut app).pane = Some(pane);
+    draw_anchor(&mut app);
+    assert!(tab(&mut app).pane.as_mut().unwrap().ui.wheel(300., 200., 200.));
+    assert!(app.apply_chat_layout(id, false, Instant::now()));
+    assert!(tab(&mut app).chat_anchor.is_some());
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    assert!(pane.follow(other, false));
+    seed(pane);
+    assert!(app.apply_chat_layout(id, true, Instant::now()));
+    draw_anchor(&mut app);
+    assert!(tab(&mut app).pane.as_ref().unwrap().ui.reading_offset().is_none());
+}
+
+fn draw_anchor(app: &mut AppState) {
+    let mut bmp = mdshared_text::Bitmap::new(880, 480);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let area = mdshared_ui::gfx::Rect::new(0., 0., 880., 480.);
+    app.layout_chat(area);
+    assert!(
+        app.draw_chat_with(
+            &mut mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.),
+            area,
+            &mdshared_ui::theme::DARK,
+            Instant::now(),
+            true,
+            true
+        )
+        .1
+        .is_none()
+    );
+}
+
+#[test]
 fn review_claude_terminal_round_trip() {
     for following in [true, false] {
         let (mut app, _fake, id) = resting_app();
@@ -1116,8 +1167,16 @@ fn a_new_json_tab_accepts_its_first_owner_while_asleep_between_engines() {
     pane.chat.identity_unverified = false;
     pane.chat.awaiting_transcript = false;
     assert_eq!(app.sleep_hold(id, now), None);
-    assert!(app.move_for_layout(id, false, now));
-    app.tabs.get_mut(id).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+    use crate::view::ui::motion::ScrollInput;
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    pane.ui.set_chat(true);
+    ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
+    draw_anchor(&mut app);
+    let ui = &mut tab(&mut app).pane.as_mut().unwrap().ui;
+    assert!(ui.wheel(300., 200., 200.));
+    let old = ui.offset();
+    assert!(app.apply_chat_layout(id, false, now));
+    assert!(tab(&mut app).chat_anchor.is_some());
     app.finish_leaving(now);
     assert!(app.tabs.get(id).unwrap().memory.asleep().is_some());
     assert!(fake.was_left());
@@ -1130,6 +1189,22 @@ fn a_new_json_tab_accepts_its_first_owner_while_asleep_between_engines() {
     let t = app.tabs.get(id).unwrap();
     assert!(t.term.pty.is_some());
     assert_eq!(t.resume_approval.as_ref().unwrap().transcript_owner.as_deref(), Some("u-work"));
+    // The test terminal has no interactive Claude prompt. Simulate its clean exit.
+    let t = tab(&mut app);
+    t.term = crate::term::Term::empty((80, 24));
+    t.memory.put_asleep_for_move(session.clone(), "work".into(), None);
+    app.streams.fake = Some(Arc::new(Fake::new()));
+    // Age the fixture launch beyond the duplicate-launch guard.
+    let history = claude_switch_core::launch::history_file(app.source.roots().unwrap());
+    std::fs::write(history, serde_json::json!({(session.clone()):{"account":"work","at":1}}).to_string()).unwrap();
+    assert!(app.apply_chat_layout(id, true, now));
+    assert!(app.wake_tab(id, now));
+    assert!(tab(&mut app).stream.is_some());
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    pane.model.loaded = true;
+    ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
+    draw_anchor(&mut app);
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().ui.reading_offset(), Some(old));
 }
 
 fn switch_during_turn() -> (AppState, Arc<Fake>, u64) {

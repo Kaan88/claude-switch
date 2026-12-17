@@ -335,6 +335,7 @@ impl AppState {
             if enabled {
                 pane.ui.chat_conversation(&mut pane.model);
             } else {
+                tab.chat_anchor = pane.pinned_id().and_then(|sid| pane.ui.anchor(sid));
                 pane.ui.set_chat(false);
             }
         }

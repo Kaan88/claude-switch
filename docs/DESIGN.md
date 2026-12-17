@@ -909,7 +909,11 @@ from the new screen, off. A `/model`, `/effort` (also `/effort ultracode`)
 or `/add-dir` given to the process (its records since it attached) holds sleep too (verification of
 F23: a wake would silently go back to the default model or effort). Not kept over a sleep:
 "allow for this session" answers (more prompts, never fewer), the undo history, the caret, the
-panel choice and the scroll position.
+panel choice and the scroll position. An explicit Chat to Terminal switch is an exception.
+The tab holds the session ID, the top transcript item and the offset within it across engine
+changes. A follower has no saved item. Returning to Chat follows the bottom immediately if
+the session changed or the item is missing. OpenCode resolves its server message ID against
+the new pane's local offsets, requesting up to ten earlier pages if needed.
 Sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, Enter a second
 later, and the program is dropped when it has gone or 8 seconds after the Enter (closing the tab's
 own TerminateProcess ending only as the fallback), so its SessionEnd hook and its saves run. Both

@@ -32,6 +32,25 @@ use rows::{HEAD, Id, Row, Rows, Style, Tone};
 use scroll::{Drag, GUTTER, Scrollbar, Surface, Visibility};
 use viewer::Overlay;
 
+/// Kept by the tab across pane replacements. No anchor means follow the end.
+pub(crate) struct ChatAnchor {
+    pub session: String,
+    row: Id,
+    pub(super) delta: f32,
+    pub message: Option<String>,
+    pub pages: u8,
+    pub waiting: Option<u64>,
+}
+
+impl ChatAnchor {
+    pub(in crate::view) fn item(&mut self) -> &mut ItemId {
+        match &mut self.row {
+            Id::Message(id) | Id::Tool(id) | Id::Group(id) | Id::Files(id) | Id::Outputs(id) => id,
+            _ => unreachable!("only transcript rows can be anchored"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
     #[default]
@@ -91,8 +110,7 @@ pub(super) struct ChatPosition {
 #[derive(Default)]
 pub struct Ui {
     pub(super) motion: motion::ChatMotion,
-    parked_offset: Option<f32>,
-    restore_offset: Option<f32>,
+    restore_row: Option<(Id, f32)>,
     /// The changed files the Details pages last listed, for the Files tab's count.
     file_count: Option<usize>,
     /// Extra height of the Session tab strip when running badges wrap.
@@ -291,22 +309,37 @@ impl Ui {
         self.motion = Default::default();
     }
 
+    #[cfg(test)]
     pub(in crate::view) fn reading_offset(&self) -> Option<f32> {
-        self.restore_offset.or_else(|| (!self.follow.active()).then_some(self.offset))
+        (!self.follow.active()).then_some(self.offset)
     }
 
-    pub(in crate::view) fn restore_reading(&mut self, offset: f32) {
-        self.restore_offset = Some(offset);
-        self.follow.pause();
+    pub(in crate::view) fn anchor(&self, session: &str) -> Option<ChatAnchor> {
+        if self.follow.active() || !self.chat || self.page != Page::Conversation {
+            return None;
+        }
+        let row = self.rows.get(self.rows.partition_point(|r| r.bottom() <= self.offset))?;
+        if matches!(row.id, Id::Empty | Id::Task(_)) {
+            return None;
+        }
+        Some(ChatAnchor {
+            session: session.to_owned(),
+            row: row.id.clone(),
+            delta: self.offset - row.top,
+            message: None,
+            pages: 0,
+            waiting: None,
+        })
+    }
+
+    pub(in crate::view) fn restore_anchor(&mut self, anchor: ChatAnchor) {
+        self.restore_row = Some((anchor.row, anchor.delta));
         self.suspend_motion();
     }
 
     pub fn set_chat(&mut self, chat: bool) {
         if self.chat != chat {
-            if !chat {
-                self.parked_offset = self.reading_offset();
-                self.restore_offset = None;
-            }
+            self.restore_row = None;
             self.chat = chat;
             self.motion = Default::default();
             self.cache = None;
@@ -405,9 +438,6 @@ impl Ui {
     pub fn chat_conversation(&mut self, model: &mut Model) {
         self.set_chat(true);
         self.show(Page::Conversation);
-        if let Some(offset) = self.parked_offset.take() {
-            self.restore_reading(offset);
-        }
         model.select_agent(None);
     }
 
@@ -880,11 +910,14 @@ impl Ui {
             self.offset = (row.top - 12.0).max(0.0);
             *pending = false;
         }
-        if m.loaded
-            && !self.rows.is_empty()
-            && let Some(offset) = self.restore_offset.take()
-        {
-            self.offset = offset;
+        if let Some((id, delta)) = self.restore_row.take() {
+            if let Some(row) = self.rows.iter().find(|r| r.id == id) {
+                // The message footer is part of the row too.
+                self.offset = (row.top + delta).min(row.bottom());
+                self.follow.pause();
+            } else {
+                self.follow.latest();
+            }
         }
         if let Some((offset, done)) = self.motion.wheel_offset(self.max) {
             self.offset = offset;
