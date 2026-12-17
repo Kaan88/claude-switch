@@ -819,6 +819,7 @@ pub fn draw(
             icon,
             x: gx,
             y: 23.,
+            top: 0.,
             under,
             waiting,
             working: tab.is_some_and(|t| t.working(s.active)),
@@ -827,7 +828,7 @@ pub fn draw(
         glyph.paint(p, pal, phase);
         // The tab floor can push a mark behind the right-hand mode buttons.
         if glyph.working && anim.animates() && gx + 8. <= avail + 2. * LEFT - 5. {
-            animated.push((*id, activity::Mark { y: top + 23., ..glyph }));
+            animated.push((*id, activity::Mark { top, ..glyph }));
         }
         let mark = anim.toggle(("tab-mark", id), s.active, document::HOVER);
         moving |= mark != f32::from(u8::from(s.active));

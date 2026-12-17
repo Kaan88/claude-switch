@@ -51,16 +51,28 @@ fn render(
     scale: f32,
     anim: &mut Animator,
 ) -> (Bitmap, Vec<i32>) {
+    render_at(tabs, gfx, pal, (w, 0.), scale, anim)
+}
+
+/// [`render`] with the strip `top` px down the window, as under the title bar.
+fn render_at(
+    tabs: &mut Tabs,
+    gfx: &mut Gfx,
+    pal: &Palette,
+    (w, top): (f32, f32),
+    scale: f32,
+    anim: &mut Animator,
+) -> (Bitmap, Vec<i32>) {
     let look = Look { hover: None, pressed: None, terminal: None, session_view: None, chat: None };
     let mut hits = Vec::new();
-    let mut bmp = Bitmap::new((w * scale) as u32, (STRIP_H * scale) as u32);
+    let mut bmp = Bitmap::new((w * scale) as u32, ((top + STRIP_H) * scale).ceil() as u32);
     anim.begin_frame(Instant::now());
     draw(
         &mut Painter::new(&mut bmp, gfx, scale),
         pal,
         anim,
         (tabs, &Default::default()),
-        strip_rect(0., w),
+        strip_rect(top, w),
         &look,
         &mut hits,
     );
@@ -110,11 +122,19 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
         for x in [20., 20.25, 20.5, 20.75] {
             for pal in [&DARK, &LIGHT] {
                 let under = pal.title;
-                let mut draw = |icon, phase: Option<f32>| {
+                let mut draw = |icon, phase: Option<f32>, under: Rgb| {
                     let side = (40. * scale) as u32;
                     let mut bmp = Bitmap::new(side, side);
-                    let mark =
-                        Mark { icon, x, y: 20., under, ink: pal.muted, working: phase.is_some(), waiting: false };
+                    let mark = Mark {
+                        icon,
+                        x,
+                        y: 20.,
+                        top: 0.,
+                        under,
+                        ink: pal.muted,
+                        working: phase.is_some(),
+                        waiting: false,
+                    };
                     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
                     p.fill(Rect::new(0., 0., 40., 40.), under);
                     mark.paint(&mut p, pal, phase.unwrap_or(0.));
@@ -124,28 +144,50 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
                 let diff = |px: &[u8]| (0..3).map(|i| px[2 - i].abs_diff(under[i])).max().unwrap();
                 // A grey star: ClearType fringes of a coloured one weigh one side more.
                 for phase in (0..30).map(|k| Some(k as f32 / 30.)).chain([None]) {
-                    let (bmp, _) = draw(Icon::Claude([128; 3]), phase);
+                    let (bmp, _) = draw(Icon::Claude([128; 3]), phase, under);
                     let (cx, cy) = ink_centroid(&bmp, diff);
                     let at = format!("{phase:?} {scale} {x} {cx} {cy}");
                     // Whole-pixel snapping leaves at most half a pixel; the float sums a little more.
                     assert!((cx - x * scale).abs() <= 0.501 && (cy - 20. * scale).abs() <= 0.501, "{at}");
                 }
-                let footprint = |bmp: &Bitmap| {
-                    let w = bmp.width as usize;
-                    let lit = bmp.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, px)| diff(&px[..]) > 0);
-                    let mut b = (usize::MAX, usize::MAX, 0, 0);
-                    for (i, _) in lit {
-                        b = (b.0.min(i % w), b.1.min(i / w), b.2.max(i % w + 1), b.3.max(i / w + 1));
-                    }
-                    (b.0 as i32, b.1 as i32, b.2 as i32, b.3 as i32)
+                // Which pixels the ball covers, and how bright it gets. The grey ball
+                // never matches magenta, and its green channel is its own light.
+                let mut ball = |phase: Option<f32>| {
+                    let (bmp, area) = draw(Icon::OpenCode, phase, [255, 0, 255]);
+                    let px = bmp.pixels.as_chunks::<4>().0;
+                    let mask: Vec<bool> = px.iter().map(|px| px[..3] != [255, 0, 255]).collect();
+                    let brightest = px.iter().map(|px| px[1]).max().unwrap();
+                    (mask, brightest, area, bmp.width as usize)
                 };
-                let (idle, area) = draw(Icon::OpenCode, None);
-                let (working, _) = draw(Icon::OpenCode, Some(0.));
-                let idle = footprint(&idle);
-                assert_eq!(idle, footprint(&working), "{scale} {x}");
-                assert!(idle.0 >= area.0 && idle.1 >= area.1 && idle.2 <= area.2 && idle.3 <= area.3, "{scale} {x}");
+                let (idle, idle_max, area, w) = ball(None);
+                let (working, working_max, _, _) = ball(Some(0.));
+                assert!(idle == working, "{scale} {x}");
+                assert!(idle.iter().any(|&m| m), "{scale} {x}");
+                for (i, _) in idle.iter().enumerate().filter(|(_, m)| **m) {
+                    let (i, j) = ((i % w) as i32, (i / w) as i32);
+                    assert!(i >= area.0 && j >= area.1 && i < area.2 && j < area.3, "{scale} {x}");
+                }
+                assert!(idle_max + 40 < working_max, "{scale} {x}: idle is unlit");
             }
         }
+    }
+}
+
+// The animation repaints a mark exactly as the full strip draws it, also at
+// a scale where the strip's top falls between device pixels (126 DPI).
+#[test]
+fn tab_activity_repaint_matches_the_full_draw_below_the_title_bar() {
+    let mut gfx = Gfx::new();
+    for scale in [1.3125, 1.25, 1.5, 1.75] {
+        let mut tabs = samples();
+        let mut anim = Animator::new();
+        tabs.activity.elapsed = Duration::from_millis(600);
+        let (mut first, _) = render_at(&mut tabs, &mut gfx, &DARK, (304., TITLE_H), scale, &mut anim);
+        tabs.activity.elapsed = Duration::from_millis(250);
+        let (whole, _) = render_at(&mut tabs, &mut gfx, &DARK, (304., TITLE_H), scale, &mut anim);
+        let mut p = Painter::new(&mut first, &mut gfx, scale);
+        assert!(tabs.activity.repaint(&mut p, &DARK, tabs.activity.bounds().unwrap(), |_| {}));
+        assert!(first.pixels == whole.pixels, "{scale}");
     }
 }
 
@@ -188,7 +230,7 @@ fn tab_activity_repaints_only_working_marks_and_stops() {
         assert!(!tabs.activity.repaint(&mut p, &DARK, r, |_| {}));
     }
     let batch = tabs.activity.bounds().unwrap();
-    assert_eq!((batch.w, batch.h), (216., 16.));
+    assert_eq!((batch.w, batch.h), (216., 18.));
     assert!(tabs.activity.repaint(&mut p, &DARK, batch, |_| {}));
     let (whole, _) = render(&mut tabs, &mut gfx, &DARK, 304., 2., &mut anim);
     assert!(first.pixels == whole.pixels);

@@ -55,10 +55,11 @@ impl Activity {
 
     // Marks are collected left to right on one row. Request a single host
     // frame, then touch only the individual squares in its retained bitmap.
+    // A pixel above and below covers the strip's own rounding of `top`.
     pub(super) fn bounds(&self) -> Option<Rect> {
         let first = self.marks.first()?.1.area();
         let last = self.marks.last()?.1.area();
-        Some(Rect::new(first.x, first.y, last.right() - first.x, first.h))
+        Some(Rect::new(first.x, first.y - 1., last.right() - first.x, first.h + 2.))
     }
 
     pub(crate) fn repaint(&self, p: &mut Painter, pal: &Palette, damage: Rect, overlay: impl Fn(&mut Painter)) -> bool {
@@ -73,8 +74,11 @@ impl Activity {
         }
         let phase = self.phase(true);
         for (_, m) in &self.marks {
-            let clip = p.clip(m.area());
+            // Offset by the strip's top as the full draw does, so both round alike.
+            let origin = p.offset(0., m.top);
+            let clip = p.clip(m.square());
             m.paint(p, pal, phase);
+            p.restore_offset(origin);
             overlay(p);
             p.restore(clip);
         }
@@ -143,6 +147,8 @@ pub(crate) struct Mark {
     pub(super) icon: Icon,
     pub(super) x: f32,
     pub(super) y: f32,
+    /// The strip's top in the window; `y` is within the strip.
+    pub(super) top: f32,
     pub(super) under: Rgb,
     pub(super) ink: Rgb,
     pub(super) working: bool,
@@ -150,12 +156,18 @@ pub(crate) struct Mark {
 }
 
 impl Mark {
+    /// The mark's square in the window.
     pub(super) fn area(self) -> Rect {
+        Rect { y: self.top + self.y - 8., ..self.square() }
+    }
+
+    /// The mark's square within the strip, where [`paint`](Self::paint) draws.
+    fn square(self) -> Rect {
         Rect::new(self.x - 8., self.y - 8., 16., 16.)
     }
 
     pub(super) fn paint(self, p: &mut Painter, pal: &Palette, phase: f32) {
-        let r = self.area();
+        let r = self.square();
         p.fill(r, self.under);
         match self.icon {
             Icon::Sessions => p.icon(glyph::OUTLINE, 13., self.x, self.y, self.ink),

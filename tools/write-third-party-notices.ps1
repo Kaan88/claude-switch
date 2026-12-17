@@ -254,4 +254,4 @@ for ($i = 0; $i -lt $texts.Count; $i++) {
 }
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $outPath))
 [IO.File]::WriteAllText($outPath, ($lines -join "`n") + "`n", $utf8)
-Write-Host "Wrote $($packages.Count) crates and $($assetList.notices.Count + 1) asset notices to $outPath."
+Write-Host "Wrote $($packages.Count) crates and $($assetList.notices.Count) asset notices to $outPath."
