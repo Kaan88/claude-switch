@@ -7,7 +7,8 @@
 //! under the input can say it is still running: a row
 //! whose status starts with how long it has run is running, "stopped …" stopped. That list shows
 //! background agents only. A pending tool call or an unanswered model call, made since the tab's
-//! Claude Code attached to the session, also shows an agent is running while that process runs;
+//! Claude Code started, also shows an agent is running while that process runs (a model call only
+//! one made since it attached to the session, `Model::request_floor`);
 //! if neither tells, recent transcript writes suggest it. An exited parent rules out running.
 
 use claude_switch_core::transcript::{AgentEnd, EndSource, Subagent, WaitSource};
@@ -51,8 +52,7 @@ pub enum Listed {
 pub(super) enum Parent {
     #[default]
     Unverified,
-    /// Running since this time (Unix ms): when the process attached to the session, its start or
-    /// a later `/resume` into it (`Pane::sync_parent`).
+    /// Running since this time (Unix ms): the process's start.
     Running(i64),
     Exited,
 }
@@ -100,7 +100,13 @@ fn waiting_why(agent: &Subagent) -> &'static str {
 }
 
 impl Status {
+    #[cfg(test)]
     pub(super) fn of(agent: &Subagent, listed: Option<Listed>, parent: Parent) -> Self {
+        Self::with_floor(agent, listed, parent, i64::MIN)
+    }
+
+    /// `of`, counting only a model call sent at or after `floor` (`Model::request_floor`).
+    pub(super) fn with_floor(agent: &Subagent, listed: Option<Listed>, parent: Parent, floor: i64) -> Self {
         let listed = listed.filter(|&state| parent != Parent::Exited || state != Listed::Running);
         let mut recorded = Self::recorded(agent, listed);
         if agent.waiting && recorded.state == State::Running && listed == Some(Listed::Running) {
@@ -142,7 +148,7 @@ impl Status {
         let since = |at: Option<i64>| matches!(parent, Parent::Running(start) if at.is_some_and(|at| at >= start));
         let why = if since(agent.pending_call_ms) {
             "Its transcript shows a tool call without a result, and the tab's Claude Code process is still running."
-        } else if since(agent.request_ms) {
+        } else if since(agent.request_ms.filter(|&at| at >= floor)) {
             // The model may think for minutes before the answer's first write (Opus at high effort).
             "Its transcript shows a model call with no answer yet, and the tab's Claude Code process is still running."
         } else if agent.recently_written {
@@ -459,6 +465,37 @@ mod tests {
         stopped.last_activity_at = Some("2026-12-16T09:05:00.000Z".into());
         stopped.request_ms = Some(start + 300_000);
         assert_eq!(model.agent_status(&stopped).state, State::Running);
+    }
+
+    /// Re-check of 94c80dfa (2026-12-17): newer activity ends a stop the list showed, both while
+    /// the row still shows (the list covered, so not read again) and once it was cleared, and a new
+    /// model call alone is such activity (an `api-request` does not move the newest record's time).
+    #[test]
+    fn newer_activity_ends_a_shown_or_remembered_stop() {
+        use crate::view::model::{Model, Source};
+        let start = claude_switch_core::transcript::timestamp_ms("2026-12-16T09:00:00.000Z").unwrap();
+        let stopped = Subagent {
+            request_ms: Some(start + 60_000),
+            last_activity_at: Some("2026-12-16T09:00:59.000Z".into()),
+            ..agent(None)
+        };
+        let resumed = [
+            Subagent { last_activity_at: Some("2026-12-16T09:05:00.000Z".into()), ..stopped.clone() },
+            Subagent { request_ms: Some(start + 300_000), ..stopped.clone() },
+        ];
+        for cleared in [false, true] {
+            let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+            model.agents.push(stopped.clone());
+            model.set_agent_parent(Parent::Running(start));
+            model.set_listed([(stopped.id.clone(), Listed::Stopped)].into());
+            if cleared {
+                model.set_listed(Default::default());
+            }
+            assert_eq!(model.agent_status(&stopped).state, State::Stopped);
+            for agent in &resumed {
+                assert_eq!(model.agent_status(agent).state, State::Running, "cleared {cleared}: {agent:?}");
+            }
+        }
     }
 
     #[test]

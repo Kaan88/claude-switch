@@ -1175,8 +1175,8 @@ fn the_agent_list_is_read_with_chat_off_too() {
 
 /// Review (2026-12-17): a Running row read from the list gives way to newer evidence of an end.
 /// After a stop the list stays under the hint "↓ to resume subagent", which is read for its rows;
-/// a screen that cannot be read keeps the last rows, but an end recorded since outranks a Running
-/// one, also for the gates. A newer reading wins again (an agent resumed).
+/// a screen that cannot be read keeps the last rows, but an end recorded since the row turned
+/// Running outranks it, also for the gates. A row that turns Running again wins (resumed).
 #[test]
 fn a_running_row_gives_way_to_a_later_stop_or_end() {
     use claude_switch_core::transcript::{AgentEnd, EndSource};
@@ -1208,10 +1208,24 @@ fn a_running_row_gives_way_to_a_later_stop_or_end() {
     f.tab().pane.as_mut().unwrap().model.agents[0].end = Some((AgentEnd::Failed, EndSource::Notification));
     assert_eq!(states(&mut f), ["Failed", "Stopped"]);
     assert_eq!(holds(&mut f), [false, false]);
-    // A newer reading that shows it running is newer than that end.
+    // The same Running row read again once the question is gone is no newer than that end; the
+    // second row turned running again, which is.
+    f.show(AGENTS_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP * 3, true);
+    assert_eq!(states(&mut f), ["Failed", "Running"]);
+    // A row that turns running again after the list was gone is newer than the end (resumed).
+    f.show(PROMPT_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP * 3, true);
     f.show(AGENTS_IDLE, now);
     f.app.progress_chat_tabs(now + STEP * 3, true);
     assert_eq!(states(&mut f), ["Running", "Running"]);
+    // Re-check of 94c80dfa: once the row reads Running, other output (a title spinner) redrawing
+    // the same rows is no newer evidence than an end recorded since.
+    f.tab().pane.as_mut().unwrap().model.agents[0].end = Some((AgentEnd::Finished, EndSource::Notification));
+    f.chat().output(now, true, false);
+    f.app.progress_chat_tabs(now + STEP * 4, true);
+    assert_eq!(states(&mut f), ["Finished", "Running"]);
+    assert_eq!(holds(&mut f), [false, true]);
 }
 
 /// Review (2026-12-17): the list is parsed again only when the terminal drew something or the

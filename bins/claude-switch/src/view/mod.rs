@@ -111,12 +111,19 @@ pub struct Pane {
     /// then as a gone process's (verification V2-N2, 2026-12-01). One pane per process: a
     /// relaunch makes a new pane, and this starts empty again.
     attached: std::collections::HashMap<String, u64>,
-    /// Per session (lowercase id), when this tab's process first attached to it (Unix ms):
+    /// Per session (lowercase id), from when a model call in it is this tab's process's (Unix ms):
     /// `i64::MIN` for the session it showed first or a new one it went on in (`/clear`), which are
-    /// its own from its start; the time it followed an existing transcript (`/resume`) otherwise.
-    /// A call or a task in that session from before then was another process's, which will never
-    /// answer it (`sync_parent`). A `/resume` away and back keeps the first time.
+    /// its own from its start; for an existing transcript it moved into (`/resume`), the last time
+    /// the live record still named the session before, as the move came after that. An earlier
+    /// call was another process's, which will never answer it (`Model::request_floor`). A
+    /// `/resume` away and back keeps the first time.
     attached_ms: std::collections::HashMap<String, i64>,
+    /// When the live record was last seen naming the session this pane reads (Unix ms): at an
+    /// identity check, or a running poll that found the records unchanged (`note_named`).
+    named_ms: Option<i64>,
+    /// Per session (lowercase id), the agent stops the terminal's list showed there
+    /// (`Model::take_stops`), kept while the pane reads another session.
+    stops: std::collections::HashMap<String, std::collections::BTreeMap<String, model::AgentSeen>>,
     /// The process was launched as a new chat (no session): the first session it shows is its
     /// own from the start, also when its first verified read comes late (round 2, V2-N2). Holds
     /// the launch time (Unix seconds): a session it `/resume`d before that read is not its own
@@ -310,7 +317,7 @@ impl Pane {
             model::Probe::Found(path) => (
                 std::fs::symlink_metadata(&path).map_or(u64::MAX, |m| m.len()),
                 file_len(&path),
-                claude_switch_core::usage::now_ms() as i64,
+                self.named_ms.unwrap_or(i64::MIN),
             ),
             // A session the CLI has yet to write (`/clear`, compaction) continues this one; an
             // existing transcript (`/resume`) is another conversation and is not linked.
@@ -323,9 +330,16 @@ impl Pane {
         self.attached_ms.entry(id.to_ascii_lowercase()).or_insert(since);
         let wake = self.wake.clone();
         let knowledge = self.model.mcp_knowledge.clone();
+        if let Some(old) = self.pinned_id().map(str::to_ascii_lowercase) {
+            let stops = self.model.take_stops();
+            self.stops.insert(old, stops);
+        }
         self.model =
             model::Model::after(source.clone(), self.cwd.clone(), self.model.generation, handover, move || wake());
         self.model.mcp_knowledge = knowledge;
+        if let Some(stops) = self.stops.remove(&id.to_ascii_lowercase()) {
+            self.model.keep_stops(stops);
+        }
         self.transcript_source = source;
         self.verified_path = None;
         self.attached_at = self.attach_point(id, attached);
@@ -415,6 +429,9 @@ impl Pane {
                 None => at,
             };
         }
+        if found.is_some() && !refused {
+            self.note_named(claude_switch_core::usage::now_ms() as i64);
+        }
         let changed = followed
             || self.chat.identity_unverified != unverified
             || self.chat.awaiting_transcript != awaiting
@@ -439,14 +456,21 @@ impl Pane {
         let parent = if term.ended.is_some() || (term.pty.is_some() && !running) {
             Parent::Exited
         } else if (self.verified_transcript().is_some() || self.chat.awaiting_transcript) && running {
-            // Since this process attached to the session: a `/resume` into a session another
-            // process left a call open in does not make that call this process's.
-            let since = self.pinned_id().and_then(|id| self.attached_ms.get(&id.to_ascii_lowercase()));
-            Parent::Running(term.started_ms.max(since.copied().unwrap_or(i64::MIN)))
+            Parent::Running(term.started_ms)
         } else {
             Parent::Unverified
         };
-        self.model.set_agent_parent(parent)
+        // A `/resume` into a session another process left a model call open in does not make that
+        // call this process's. Only that evidence: the background work a `/resume` carries into
+        // the session keeps the process's start.
+        let floor = self.pinned_id().and_then(|id| self.attached_ms.get(&id.to_ascii_lowercase()));
+        let floor = self.model.set_request_floor(floor.copied().unwrap_or(i64::MIN));
+        self.model.set_agent_parent(parent) | floor
+    }
+
+    /// The live record still names the session this pane reads, as at `now` (Unix ms).
+    pub(crate) fn note_named(&mut self, now: i64) {
+        self.named_ms = Some(now);
     }
 
     /// See [`Pane::attached_at`]: `None` until the session is verified.
@@ -712,6 +736,8 @@ impl AppState {
             attached_at: None,
             attached: Default::default(),
             attached_ms: Default::default(),
+            named_ms: None,
+            stops: Default::default(),
             launched_new: None,
             ui,
             working: Default::default(),

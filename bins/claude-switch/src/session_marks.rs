@@ -79,6 +79,15 @@ impl AppState {
         self.running = running;
         if running_changed {
             self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
+        } else {
+            // The records are as when each tab was last identified: its session is still named,
+            // and a later move to another session (`/resume`) comes after now.
+            let now = claude_switch_core::usage::now_ms() as i64;
+            for pane in self.tabs.list.iter_mut().filter_map(|tab| tab.pane.as_mut()) {
+                if pane.pinned_id().is_some_and(|id| self.running_ids.iter().any(|r| r.eq_ignore_ascii_case(id))) {
+                    pane.note_named(now);
+                }
+            }
         }
         // The Claude Code version of a tab's new process, and one whose record was not written
         // yet at the last look (`cc_update::versions`).

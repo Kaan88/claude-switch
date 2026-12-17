@@ -1077,25 +1077,30 @@ Code's "[Request interrupted by user]"). History paged in later can settle an ag
 agent list under the input outranks the files (a row whose status starts with its running time is
 running, "stopped …" stopped). A row counts only when it is the list's
 only one with its type and description and the transcript knows exactly one such agent. The input
-with no list under it clears what the list said; a screen that covers the input keeps it, but a
-Running row read before an end was recorded gives way to that end (a newer reading wins again,
-as for a resumed agent). After a stop the input's hint row offers "↓ to resume subagent" over the
+with no list under it clears what the list said; a screen that covers the input keeps it. A row
+is compared with the agent as it was when the row took its state, not when the list was last
+redrawn (other output redraws it): a Running row gives way to an end recorded since, and a
+stopped row to any newer record or model call; a row that changes state is new evidence again
+(an agent resumed). After a stop the input's hint row offers "↓ to resume subagent" over the
 same list: its rows are read, never driven. A stop the list showed stands once its row is
-cleared, until the agent writes a newer record or its end is recorded: a stop may leave no mark,
-and a call it left unanswered must not make it Running again. The list is read with Chat on and
-off (Session view shows the same agents), and parsed again only when the terminal drew something
-or the agents changed, never for a session with no agents.
+cleared, until the agent records something newer (a record or a model call) or its end is
+recorded: a stop may leave no mark, and a call it left unanswered must not make it Running
+again. Those stops are kept per session for the tab's process, across a `/resume` away and back.
+The list is read with Chat on and off (Session view shows the same agents), and parsed again
+only when the terminal drew something or the agents changed, never for a session with no agents.
 If neither the list nor a recorded end tells, an unfinished tool call in the agent's own transcript
 shows it as Running as long as the verified session's tab process is alive and the call dates
-from when that process attached to the session: its start, or for a session it moved into with
-`/resume` the time it followed it there (a `/resume` away and back keeps the first). Resuming a
-session, in a new process or the same one, doesn't restart a call left open by another process.
+from that process. Resuming a session doesn't restart a call left open by the previous process.
 For a call without a timestamp the reader uses file creation, or the last poll before the record
 was appended. A later write does not change a call's date. Calls are matched to results by tool
 use id, so one result doesn't close other calls in the same batch. A model call with no answer
 yet (an `api-request` record, which Claude Code writes as it sends each call, with no assistant
 or user record after it) shows the agent as Running the same way: the model may think for
-minutes without a write. Otherwise a
+minutes without a write. For a session the process moved into with `/resume`, a model call
+counts only from the last time the live record was seen naming the session before (the move came
+after that; a `/resume` away and back keeps the first time), so a call another process left open
+there does not read as live. Only model calls are cut there: the background work a `/resume`
+carries into the session (monitors, MCP tasks) keeps the process's start. Otherwise a
 write to the agent's transcript in the past two minutes suggests it is still running. A background
 launch alone cannot tell whether an agent survived a closed session. Once the tab's process exits,
 neither a pending call, a recent write, nor a stale Running row can keep the agent marked Running.

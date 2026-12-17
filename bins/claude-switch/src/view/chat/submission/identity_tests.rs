@@ -700,6 +700,61 @@ fn a_resume_into_another_process_session_does_not_inherit_its_open_call() {
     assert_eq!(state(&mut f, now - 10 * 60_000), State::Running);
 }
 
+/// Re-check of 94c80dfa (2026-12-17). Only a model call is cut at a `/resume`: an MCP task this
+/// process started before it, which the background journal carries into the session it moved to
+/// with its start, still runs. A call made after the live record was last seen naming the old
+/// session may be this process's own (the move came after that look), so it counts. And a stop
+/// the agent list showed in a session stands after a `/resume` away and back.
+#[test]
+fn a_resume_cuts_only_older_model_calls_and_keeps_the_stops_seen() {
+    use crate::view::agent_status::{Listed, State};
+    use claude_switch_core::transcript::{ItemId, McpStatus, McpTask, Subagent};
+    let mut f = Fixture::new("resume-carry", |root| model::Source::File(handover_transcript(root, root, A)));
+    let root = f.root.clone();
+    f.transcript(A, &root);
+    f.transcript(B, &root);
+    let started = claude_switch_core::usage::now_ms() as i64 - 20 * 60_000;
+    f.tab().term.started_ms = started;
+    f.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let sync = |f: &mut Fixture| {
+        let tab = f.tab();
+        tab.pane.as_mut().unwrap().sync_parent(&tab.term);
+    };
+    assert!(f.tab().apply_live_identity(Some(A)));
+    // Sent after the last look that named A, before the move to B was seen.
+    let sent = claude_switch_core::usage::now_ms() as i64;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    f.tab().apply_live_identity(Some(B));
+    sync(&mut f);
+    let task = McpTask {
+        tool: ItemId { offset: 0, block: 0 },
+        id: "t".into(),
+        job: "j".into(),
+        name: "server/tool".into(),
+        worker_call: None,
+        status: McpStatus::Running,
+        start_ms: Some(started + 60_000),
+        end_ms: None,
+        summary: None,
+        result: None,
+        expires_ms: None,
+    };
+    let pane = f.tab().pane.as_mut().unwrap();
+    assert!(pane.model.mcp_running(&task), "carried work keeps the process's start");
+    let scout = Subagent { id: "scout".into(), request_ms: Some(sent), ..Default::default() };
+    assert_eq!(pane.model.agent_status(&scout).state, State::Running, "made in the window before the move was seen");
+    // The list shows it stopped, then its row is cleared; away to A and back to B.
+    pane.model.agents.push(scout.clone());
+    pane.model.set_listed([("scout".into(), Listed::Stopped)].into());
+    pane.model.set_listed(Default::default());
+    assert_eq!(pane.model.agent_status(&scout).state, State::Stopped);
+    f.tab().apply_live_identity(Some(A));
+    f.tab().apply_live_identity(Some(B));
+    sync(&mut f);
+    let pane = f.tab().pane.as_ref().unwrap();
+    assert_eq!(pane.model.agent_status(&scout).state, State::Stopped, "the stop seen in B stands");
+}
+
 /// Verification round 2, V2-N2: a new chat whose first verified read comes after its first turn
 /// was written takes its session from the start, not from the file's length then.
 #[test]
