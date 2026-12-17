@@ -576,6 +576,18 @@ fn opencode_compact_shots() {
                 false,
                 true,
             );
+            if kind == "agent" {
+                // The short-window editor hint used to paint over the middle of
+                // this read-only transcript, even at the full window size.
+                let stride = bmp.width as usize * 4;
+                for row in bmp.pixels.chunks_exact(stride).skip((H * scale / 2.) as usize - 20).take(40) {
+                    let blank = &row[0..4];
+                    assert!(
+                        row[..(250. * scale) as usize * 4].as_chunks::<4>().0.iter().all(|p| p == blank),
+                        "unexpected overlay on the child transcript at {scale}"
+                    );
+                }
+            }
             bmp.write_png(&dir.join(format!("{kind}-{}.png", (scale * 100.) as u32))).unwrap();
         }
     }

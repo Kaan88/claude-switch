@@ -807,7 +807,9 @@ impl OpenCodePane {
         if let Some(message) = self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             lines.push((message.to_owned(), false));
         }
-        if let Some(message) = self.composer.limit_notice() {
+        if self.model.agent.is_none()
+            && let Some(message) = self.composer.limit_notice()
+        {
             lines.push((message.to_owned(), true));
         }
         // Without a live request the recovery notice has its own card.
@@ -944,12 +946,7 @@ impl OpenCodePane {
                 };
                 let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_cards };
                 let conv_r = Rect::new(main_area.x, main_area.y, main_area.w, (conv_bottom - main_area.y).max(0.0));
-                let notice_r = Rect::new(
-                    composer_layout.box_frame.x + 8.0,
-                    notice_y - 2.0,
-                    (composer_layout.box_frame.w - 16.0).max(0.0),
-                    notice_line_h,
-                );
+                let notice_r = Rect::new(bx + 8.0, notice_y - 2.0, (bw - 16.0).max(0.0), notice_line_h);
                 (conv_r, Rect::default(), out_r, asks_r, rev_r, comp_top, notice_r)
             };
 
@@ -988,7 +985,7 @@ impl OpenCodePane {
             self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
         } else {
             self.outgoing_hits.clear();
-            if !has_permission {
+            if self.model.agent.is_none() && !has_permission {
                 p.text(
                     Face::Ui,
                     12.0,
