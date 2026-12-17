@@ -8,6 +8,8 @@ use crate::state::AppState;
 pub(crate) const CANCELLED: &str = "you cancelled it before /clear";
 /// The reason an in-place compaction the user cancelled stopped with.
 pub(crate) const COMPACT_CANCELLED: &str = "you cancelled it before /compact";
+/// The reason an in-flight handover stopped when "Where it continues" changed.
+pub(crate) const DESTINATION_CHANGED: &str = "you changed where it continues";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {

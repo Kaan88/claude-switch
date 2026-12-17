@@ -949,11 +949,17 @@ impl TabAuto {
         }
     }
 
-    /// Re-arms polling and hook line/ask state after the tab's effective destination changed.
+    /// Re-arms polling and hook state after the tab's effective destination changed.
+    /// Resets `forced` alongside removing the Force hook file so a hard-limit turn is still
+    /// stopped on the next poll if it remains over the limit.
     pub(crate) fn on_destination_changed(&mut self) {
         self.stamp = None;
         self.told = None;
         self.hook_ask = None;
+        self.forced = None;
+        self.kept = None;
+        self.background = None;
+        self.blocked = None;
     }
 
     #[cfg(test)]
@@ -2307,6 +2313,49 @@ impl AppState {
         self.auto_retry(tab, &of.id);
     }
 
+    /// Called whenever tab `id`'s effective "Where it continues" destination changed (per-tab
+    /// override or global Settings). Cancels any in-flight handover on this tab (summary writing,
+    /// waiting on background/note, or `/clear`/`/compact` not yet entered), clears stale hook
+    /// files, and re-arms the watcher for the new choice without downgrading to ask-first.
+    pub(crate) fn on_tab_destination_changed(&mut self, id: u64, now: Instant) {
+        const CANCEL_MSG: &str = "Cancelled: you changed where it continues.";
+        let (session, was_waiting) = match self.tabs.get_mut(id) {
+            Some(tab) => {
+                let waiting = tab.auto.background.is_some() || tab.auto.note.is_some();
+                tab.auto.on_destination_changed();
+                tab.drop_rollover_note(now);
+                (tab.resume_id.clone(), waiting)
+            }
+            None => return,
+        };
+        if let Some(session) = session {
+            self.forget_rollover_hints(&session);
+        }
+        let mut cancelled_any = false;
+        if let Some(Making { tab, job, mut card, session: of, .. }) = self.compact.auto.making.take_if(|m| m.tab == id)
+        {
+            job.cancel();
+            card.stop(CANCEL_MSG);
+            if let Some(t) = self.tabs.get_mut(tab) {
+                t.handover_card = Some(card);
+            }
+            self.auto_retry(tab, &of.id);
+            self.toast(CANCEL_MSG.into(), now);
+            cancelled_any = true;
+        }
+        let cancellable_in_place = self.tabs.get(id).and_then(|t| t.in_place.as_ref()).is_some_and(|job| {
+            job.stage == crate::handover_in_place::Stage::Clear
+                || job.stage == crate::handover_in_place::Stage::Follow && !job.seen.clear_entered
+        });
+        if cancellable_in_place {
+            self.in_place_failed(id, crate::handover_progress::DESTINATION_CHANGED);
+            cancelled_any = true;
+        }
+        if was_waiting && !cancelled_any {
+            self.toast(CANCEL_MSG.into(), now);
+        }
+    }
+
     /// An automatic handover for this tab is being written.
     pub(crate) fn auto_handover_making(&self, tab: u64) -> bool {
         self.compact.auto.making.as_ref().is_some_and(|making| making.tab == tab)
@@ -3089,36 +3138,16 @@ impl AppState {
                 return None;
             }
             Ok(Some((text, basis))) => {
-                let global = self.config.compact.continue_in();
-                let current_compact =
-                    self.tabs.get(tab).is_some_and(|t| rollover_compact_in_place(global, t, &session.id));
-                let current_in_place = self.tabs.get(tab).is_some_and(|t| rollover_in_place(global, t, &session.id));
-                let _ = in_place;
-                if current_compact {
-                    let percent = self.tabs.get(tab).and_then(|t| t.handover_card.as_ref().and_then(|c| c.percent));
-                    if let Some(t) = self.tabs.get_mut(tab) {
-                        t.auto.note = None;
-                        t.auto.kept = None;
+                if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
+                    card.advance(HandoverPhase::Save, now);
+                }
+                match self.auto_blocked(tab, &session.id) {
+                    Some(why) => {
+                        self.auto_kept(tab, &session.id, why, &text);
+                        return None;
                     }
-                    self.start_compact_in_place(tab, &session, "automatic, compact in place", true, percent)
-                        .map(|()| true)
-                } else {
-                    if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
-                        card.advance(HandoverPhase::Save, now);
-                    }
-                    match self.auto_blocked(tab, &session.id) {
-                        Some(why) => {
-                            self.auto_kept(tab, &session.id, why, &text);
-                            return None;
-                        }
-                        None => self.open_auto_handover(
-                            (tab, current_in_place),
-                            &session,
-                            (&from, &account),
-                            &text,
-                            basis,
-                            sampled,
-                        ),
+                    None => {
+                        self.open_auto_handover((tab, in_place), &session, (&from, &account), &text, basis, sampled)
                     }
                 }
             }
@@ -5704,6 +5733,50 @@ ROLLOVER: READY",
         leave_hints(tab, &at(441_000, true), &band, &Decision::AskNote { percent: 44 }, (&dir, true, false, true));
         assert!(!waiting(&dir, S, Hint::Force));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destination_change_resets_forced_so_hard_limit_rearms_force_hint() {
+        use crate::rollover_hook::waiting;
+        use crate::{tabs::NewTab, term::Term};
+        use rollover::{Decision, Hint};
+        const S: &str = "aaaaaaaa-0000-4000-8000-0000000000c9";
+        let scratch = crate::testing::Scratch::created("cs-dest-reset-forced");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let dir = crate::rollover_hook::state_dir(&roots).unwrap();
+        let mut st = AppState::new(Source::Real(roots), Some(false), Default::default());
+        st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(S.into()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let pane =
+            st.new_session_pane(crate::view::model::Source::File(scratch.join("s.jsonl")), scratch.to_path_buf());
+        {
+            let tab = st.tabs.get_mut(id).unwrap();
+            tab.pane = Some(pane);
+            tab.resume_id = Some(S.into());
+        }
+        let band = rollover::band(1_000_000, 400_000);
+        let at = |context| Sample { session: S.into(), ..sample(context, false) };
+
+        // Hard limit reached during FreshSession: Hint::Force written and `forced` set.
+        let tab = st.tabs.get_mut(id).unwrap();
+        assert!(
+            leave_hints(tab, &at(440_000), &band, &Decision::Force { percent: 44 }, (&dir, true, false, false))
+                .is_some()
+        );
+        assert!(waiting(&dir, S, Hint::Force));
+        assert_eq!(tab.auto.forced.as_deref(), Some(S));
+
+        // Destination changes mid-turn: Force file is removed AND `forced` is cleared.
+        st.set_tab_continue_in(Instant::now(), id, Some(ContinueIn::SameSession));
+        assert!(!waiting(&dir, S, Hint::Force), "old Force file removed");
+        assert_eq!(st.tabs.get(id).unwrap().auto.forced, None, "forced flag reset with the file");
+
+        // Next poll still over the hard limit: Force file is written again so the turn still stops.
+        let tab = st.tabs.get_mut(id).unwrap();
+        let toast = leave_hints(tab, &at(445_000), &band, &Decision::Force { percent: 44 }, (&dir, true, false, true));
+        assert!(toast.as_deref().is_some_and(|t| t.contains("compacts in place")), "{toast:?}");
+        assert!(waiting(&dir, S, Hint::Force), "force hint re-armed after destination change");
     }
 
     #[test]

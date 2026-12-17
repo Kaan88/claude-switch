@@ -941,9 +941,13 @@ impl AppState {
                 crate::auto_handover::Stamp::covered_to(basis)
             }
         };
-        let result = if let Some(tab) = compact_target {
-            let how = if skill { "command, from Claude Code, compact in place" } else { "command, compact in place" };
-            self.start_compact_in_place(tab, &request.session, how, false, None).map(|()| Outcome::Compacting)
+        let result = if compact_target.is_some() {
+            // Version-4 summary requests never `/clear` a `SameSession` tab and never return the
+            // new `compacting` reply that older CLIs do not understand; only `CompactProbe`
+            // (`handover_compact_requested`) starts `/compact` and replies `compacting`.
+            Err("This tab is set to \"This tab, same session\". Run /compact directly or retry from Claude Switch \
+                 instead of opening a fresh-session handover."
+                .into())
         } else if let Some((tab, basis)) = target {
             let names = (request.from.clone(), request.name.clone());
             self.continue_in_place(tab, &request.session, names, &request.text, (request.file.clone(), basis)).map(

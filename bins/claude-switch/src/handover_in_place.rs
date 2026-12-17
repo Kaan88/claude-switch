@@ -831,10 +831,15 @@ impl AppState {
             crate::view::chat::rest_blocker(given).filter(|_| automatic && self.auto_count_try(tab, &job.from_session))
         });
         // The user's own Cancel: nothing to ask about or retry by itself (it would pop straight back).
-        let cancelled =
-            given == crate::handover_progress::CANCELLED || given == crate::handover_progress::COMPACT_CANCELLED;
+        // A destination change cancels in-flight work and re-arms immediately for the new choice
+        // without downgrading the tab to ask-first.
+        let dest_changed = given == crate::handover_progress::DESTINATION_CHANGED;
+        let cancelled = dest_changed
+            || given == crate::handover_progress::CANCELLED
+            || given == crate::handover_progress::COMPACT_CANCELLED;
         match blocker {
             Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
+            None if dest_changed => self.auto_retry(tab, &job.from_session),
             // An automatic one the user cancelled is watched again, asking first, but only once
             // the context has grown (`rollover::REGROW`): not at once (review M1).
             None if cancelled && automatic => self.auto_rearm_after_cancel(tab, &job.from_session),
@@ -842,8 +847,9 @@ impl AppState {
             None => self.auto_ask_again(tab, &job.from_session),
         }
         let mut reason = reason.to_owned();
-        // A summary still in memory was paid for: keep it while it still covers the session.
-        if let Some(pending) = &job.pending_auto {
+        // A summary still in memory was paid for: keep it while it still covers the session,
+        // unless the handover was cancelled because the user changed where it continues.
+        if !dest_changed && let Some(pending) = &job.pending_auto {
             if !pending.current() {
                 reason.push_str(", and the session changed after the summary was made, so it was not kept");
             } else if let crate::source::Source::Real(roots) = &self.source
@@ -874,8 +880,13 @@ impl AppState {
             });
         }
         let compact_in_place = job.seen.compact_in_place;
-        let mut text =
-            if compact_in_place { format!("Stopped because {reason}.") } else { failure_text(&reason, &job.saved) };
+        let mut text = if dest_changed {
+            "Cancelled: you changed where it continues.".to_owned()
+        } else if compact_in_place {
+            format!("Stopped because {reason}.")
+        } else {
+            failure_text(&reason, &job.saved)
+        };
         // `/clear` ran, or may have: an empty session is no use, so the handover's first message
         // waits in the new session's message box for one Send (never sent by itself), now when
         // the tab shows that session, or once it does (`Offer`). That Send finishes it as the
@@ -937,7 +948,9 @@ impl AppState {
             t.handover_card = Some(card);
         }
         if cancelled {
-            let text = if compact_in_place {
+            let text = if dest_changed {
+                "Cancelled: you changed where it continues."
+            } else if compact_in_place {
                 if automatic {
                     "Compaction cancelled. Switch will ask again later, once the context has grown."
                 } else {

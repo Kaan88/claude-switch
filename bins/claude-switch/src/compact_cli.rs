@@ -236,6 +236,27 @@ fn ready_writer(
     Ok((model, program))
 }
 
+/// Only an explicit `UseSummary` reply or no running window may fall back to writing a summary;
+/// `NoAnswer` or an error after the probe must not risk starting a second handover when the
+/// window may already have started `/compact`.
+fn interpret_probe_reply(sent: handover_pipe::Sent) -> Result<bool, Failed> {
+    match sent {
+        handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::Compacting)) => Ok(true),
+        handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::UseSummary)) | handover_pipe::Sent::NotRunning => {
+            Ok(false)
+        }
+        handover_pipe::Sent::Shown(message) => Err(Failed { message, shown: true }),
+        handover_pipe::Sent::Answered(Err(message)) | handover_pipe::Sent::NoAnswer(message) => {
+            Err(Failed { message, shown: false })
+        }
+        handover_pipe::Sent::Answered(Ok(_)) => Err(Failed {
+            message: "The running Claude Switch did not confirm whether to compact in place or write a handover."
+                .into(),
+            shown: false,
+        }),
+    }
+}
+
 /// Asks the running window whether `session` should compact in place (`SameSession`) before
 /// spending time on or requiring a summary writer. Returns `Ok(true)` when compaction started.
 fn try_compact_in_place(sr: &SessionReady, options: &Options, caller: &Caller) -> Result<bool, Failed> {
@@ -249,14 +270,7 @@ fn try_compact_in_place(sr: &SessionReady, options: &Options, caller: &Caller) -
         skill: caller.skill,
     };
     let payload = encode_compact_probe(&probe)?;
-    match handover_pipe::send(&payload) {
-        handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::Compacting)) => Ok(true),
-        handover_pipe::Sent::Shown(message) => Err(Failed { message, shown: true }),
-        handover_pipe::Sent::Answered(Ok(_))
-        | handover_pipe::Sent::Answered(Err(_))
-        | handover_pipe::Sent::NoAnswer(_)
-        | handover_pipe::Sent::NotRunning => Ok(false),
-    }
+    interpret_probe_reply(handover_pipe::send(&payload))
 }
 
 /// The account whose CLI folder is `config_dir` (the `CLAUDE_CONFIG_DIR` a tab of a further
@@ -361,11 +375,9 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
             );
             return Ok(None);
         }
-        handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::Compacting)) => {
-            eprintln!("Claude Switch: compacting this session in place (/compact, same session ID).");
-            return Ok(None);
-        }
-        handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::Shown | handover_pipe::Outcome::UseSummary)) => {
+        handover_pipe::Sent::Answered(Ok(
+            handover_pipe::Outcome::Compacting | handover_pipe::Outcome::Shown | handover_pipe::Outcome::UseSummary,
+        )) => {
             return Err("The running Claude Switch did not confirm opening a Claude tab.".into());
         }
         handover_pipe::Sent::NoAnswer(message) => return Err(message.into()),
@@ -997,5 +1009,21 @@ mod tests {
             ))),
             handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::UseSummary))
         );
+    }
+
+    #[test]
+    fn probe_fallback_only_allows_use_summary_or_not_running() {
+        use handover_pipe::{Outcome, Sent};
+        assert_eq!(interpret_probe_reply(Sent::Answered(Ok(Outcome::Compacting))).ok(), Some(true));
+        assert_eq!(interpret_probe_reply(Sent::Answered(Ok(Outcome::UseSummary))).ok(), Some(false));
+        assert_eq!(interpret_probe_reply(Sent::NotRunning).ok(), Some(false));
+        // Uncertain or failed replies must NOT fall back to writing a summary.
+        let no_answer = interpret_probe_reply(Sent::NoAnswer("timed out".into())).unwrap_err();
+        assert!(!no_answer.shown && no_answer.message.contains("timed out"));
+        let err = interpret_probe_reply(Sent::Answered(Err("unknown outcome".into()))).unwrap_err();
+        assert!(!err.shown && err.message.contains("unknown outcome"));
+        let shown = interpret_probe_reply(Sent::Shown("already continuing".into())).unwrap_err();
+        assert!(shown.shown && shown.message.contains("already continuing"));
+        assert!(interpret_probe_reply(Sent::Answered(Ok(Outcome::InPlace))).is_err());
     }
 }

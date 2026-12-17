@@ -771,22 +771,15 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
                 update_handover_prefs(st, |prefs| prefs.set_continue_in(mode));
                 let now = std::time::Instant::now();
                 let new_global = st.config.compact.continue_in();
-                let mut forget = Vec::new();
-                for tab in &mut st.tabs.list {
-                    let old_eff = tab.effective_continue_in(old_global);
-                    let new_eff = tab.effective_continue_in(new_global);
-                    if old_eff != new_eff {
-                        tab.auto.on_destination_changed();
-                        if let Some(session) = tab.resume_id.clone() {
-                            forget.push(session);
-                        }
-                    }
-                    if new_eff == claude_switch_core::compact::ContinueIn::SameSession {
-                        tab.drop_rollover_note(now);
-                    }
-                }
-                for session in forget {
-                    st.forget_rollover_hints(&session);
+                let affected: Vec<u64> = st
+                    .tabs
+                    .list
+                    .iter()
+                    .filter(|tab| tab.effective_continue_in(old_global) != tab.effective_continue_in(new_global))
+                    .map(|tab| tab.id)
+                    .collect();
+                for id in affected {
+                    st.on_tab_destination_changed(id, now);
                 }
             }
         }

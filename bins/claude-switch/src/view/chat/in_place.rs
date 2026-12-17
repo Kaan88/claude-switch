@@ -316,9 +316,6 @@ enum Step {
     Done(String),
     /// In-place `/compact` finished (`compact_boundary` recorded in the same session's JSONL).
     Compacted,
-    /// Before `/clear` was typed, the tab's destination changed to "This tab, same session":
-    /// drop the fresh-session job and start `/compact` instead.
-    SwitchToCompact,
 }
 
 impl AppState {
@@ -503,42 +500,6 @@ impl AppState {
                 Step::Compacted => {
                     self.in_place_compacted(id);
                     changed = true;
-                }
-                Step::SwitchToCompact => {
-                    if let Some(job) = self.tabs.get_mut(id).and_then(|t| t.in_place.take()) {
-                        if !job.saved.as_os_str().is_empty() {
-                            self.in_place_settled(&job);
-                        }
-                        let automatic = job.pending_auto.is_some() || job.auto_basis.is_some();
-                        let percent = job.seen.progress.as_ref().and_then(|c| c.percent);
-                        let session =
-                            self.by_id.get(&job.from_session).and_then(|&i| self.sessions.get(i)).cloned().or_else(
-                                || {
-                                    let file = self.tabs.get(id)?.pane.as_ref()?.verified_transcript()?;
-                                    claude_switch_core::sessions::read_transcript(file)
-                                },
-                            );
-                        let how = if automatic { "automatic, compact in place" } else { "dialog, compact in place" };
-                        let started = match session {
-                            Some(session) => self.start_compact_in_place(id, &session, how, automatic, percent),
-                            None => Err("Could not read this session's transcript for compaction.".into()),
-                        };
-                        if let Err(why) = started {
-                            let mut card = job
-                                .seen
-                                .progress
-                                .clone()
-                                .unwrap_or_else(|| crate::handover_progress::Card::for_job(&job));
-                            card.stop(&format!("Stopped because {why}"));
-                            if let Some(t) = self.tabs.get_mut(id) {
-                                t.handover_card = Some(card);
-                            }
-                            if automatic {
-                                self.auto_ask_again(id, &job.from_session);
-                            }
-                        }
-                        changed = true;
-                    }
                 }
             }
         }
@@ -933,7 +894,6 @@ impl AppState {
         // (owner, 2026-12-03). Only the drawer's keyboard is the shown tab's alone.
         let shown = self.tabs.active == Some(id);
         let demo = self.source.is_demo();
-        let global_continue = self.config.compact.continue_in();
         let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
         let Some(job) = &tab.in_place else { return Step::Wait };
         // Demo tabs run no program; their Chat view simulates the writes.
@@ -1043,12 +1003,6 @@ impl AppState {
                     } else {
                         "the tab started another session before /clear"
                     });
-                }
-                if !job.seen.compact_in_place
-                    && tab.effective_continue_in(global_continue)
-                        == claude_switch_core::compact::ContinueIn::SameSession
-                {
-                    return Step::SwitchToCompact;
                 }
                 if pane.chat.error == Some(super::submission::FULLSCREEN) {
                     return Step::Fail(FULLSCREEN);
@@ -4407,7 +4361,7 @@ Asked for.",
     }
 
     #[test]
-    fn handover_requested_on_same_session_tab_starts_compact_in_place_not_clear() {
+    fn handover_requested_v4_on_same_session_tab_refuses_without_clearing_or_compacting_reply() {
         use claude_switch_core::compact::ContinueIn;
         let mut r = Real::new("pipe-same-session");
         r.st.config.compact.set_continue_in(ContinueIn::SameSession);
@@ -4430,10 +4384,9 @@ Asked for.",
             skill: true,
             marks: None,
         };
-        let outcome = r.st.handover_requested(req).unwrap();
-        assert_eq!(outcome, crate::handover_pipe::Outcome::Compacting);
-        let job = r.tab().in_place.as_ref().expect("in-place job started");
-        assert!(job.seen.compact_in_place, "pipe request must compact in place, never /clear");
+        let err = r.st.handover_requested(req).unwrap_err();
+        assert!(err.contains("same session"), "refuses with a v4-compatible shown error: {err}");
+        assert!(r.tab().in_place.is_none(), "never clears or starts /clear on a SameSession tab");
     }
 
     #[test]
@@ -4462,44 +4415,97 @@ Asked for.",
     }
 
     #[test]
-    fn switching_to_same_session_while_auto_summary_runs_compacts_instead_of_clearing() {
+    fn destination_change_during_auto_summary_cancels_silently_without_downgrade_and_rearms_for_new_destination() {
         use claude_switch_core::compact::ContinueIn;
-        let mut r = Real::new("switch-during-summary");
+        let mut r = Real::new("cancel-during-summary");
         let now = Instant::now();
         let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
         let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
         let stamp = crate::auto_handover::stamp(&file).unwrap();
         r.st.config.compact.set_continue_in(ContinueIn::FreshSession);
-        r.st.finished_auto_summary(r.id, session, "## Goal\n\nContinue.", stamp);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        r.st.finished_auto_summary(r.id, session.clone(), "## Goal\n\nContinue.", stamp);
+        assert!(r.st.auto_summary_pending());
 
-        // User switches the tab to SameSession before the finished summary is applied.
-        r.tab().auto.set_continue_in(Some(ContinueIn::SameSession));
+        // Changing destination cancels the in-flight summary cleanly: no /clear, no downgrade to ask-first.
+        r.st.set_tab_continue_in(now, r.id, Some(ContinueIn::SameSession));
+        assert!(!r.st.auto_summary_pending(), "in-flight summary dropped");
+        assert!(r.tab().in_place.is_none(), "no /clear started");
+        assert!(r.chat().writes.is_empty(), "nothing typed");
+        assert!(!r.tab().auto.ask, "must not downgrade to ask-first");
+        assert_eq!(r.tab().auto.done, None, "watcher re-armed for the next handover");
+        let stopped = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("");
+        assert_eq!(stopped, "Cancelled: you changed where it continues.");
+
+        // Polling finished summaries afterwards is a silent no-op (no auto_failed, no downgrade).
         r.st.take_auto_handover(now);
-        let job = r.tab().in_place.as_ref().expect("compaction job started");
-        assert!(job.seen.compact_in_place, "must start /compact instead of /clear");
-        assert!(job.prompt.is_empty(), "summary dropped, not queued as first message");
+        assert!(!r.tab().auto.ask);
+        assert!(r.tab().in_place.is_none());
+
+        // Next handover uses the new destination (`SameSession`).
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(40)).unwrap();
+        assert!(r.tab().in_place.as_ref().unwrap().seen.compact_in_place);
     }
 
     #[test]
-    fn switching_to_same_session_before_clear_switches_job_to_compact() {
+    fn destination_change_after_clear_typed_before_enter_withdraws_and_never_enters() {
         use claude_switch_core::compact::ContinueIn;
-        let mut r = Real::new("switch-before-clear");
+        let mut r = Real::new("cancel-typed-clear");
         let now = Instant::now();
         let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
         let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
         let saved = r.root.join("handover.md");
         std::fs::write(&saved, "## Goal\n\nContinue.").unwrap();
         r.st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        // Use a non-demo scripted terminal so echo + Ctrl+U withdrawal runs through the real gate.
+        r.tab().term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        r.chat().demo = false;
+        r.chat().scripted = true;
+        let rule = "─".repeat(80);
+        let idle = format!("\x1b[?2004h\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\x1b[2;3H");
+        r.tab().term.feed(idle.as_bytes());
+        r.chat().last_output = Some(now - super::super::QUIET);
+
         r.st.continue_in_place(r.id, &session, ("Old".into(), "New".into()), "## Goal\n\nContinue.", (saved, 1000))
             .unwrap();
-        assert!(!r.tab().in_place.as_ref().unwrap().seen.compact_in_place);
+        // Tick 1: types `/clear` into the PTY and waits for its echo before Enter.
+        r.st.in_place_tick(now);
+        assert_eq!(r.chat().writes, [b"/clear".to_vec()]);
+        assert_eq!(r.stage(), Some(Stage::Follow));
+        assert!(!r.tab().in_place.as_ref().unwrap().seen.clear_entered);
 
-        // Switch destination to SameSession before `/clear` is typed.
-        r.tab().auto.set_continue_in(Some(ContinueIn::SameSession));
-        assert!(r.st.in_place_tick(now));
-        let job = r.tab().in_place.as_ref().expect("switched to compact-in-place job");
-        assert!(job.seen.compact_in_place, "must switch to /compact instead of typing /clear");
-        assert!(r.chat().writes.is_empty(), "no /clear typed");
+        // Claude Code echoes `/clear` on its input line (not entered yet).
+        let echoed = format!("\x1b[2J\x1b[H{rule}\r\n❯ /clear\r\n{rule}\x1b[2;9H");
+        r.tab().term.feed(echoed.as_bytes());
+        r.chat().output_epoch = r.chat().output_epoch.wrapping_add(1);
+        r.chat().last_output = Some(now);
+
+        // User switches destination to SameSession BEFORE Enter is pressed!
+        let later = now + super::super::QUIET;
+        r.st.set_tab_continue_in(later, r.id, Some(ContinueIn::SameSession));
+        assert!(r.tab().in_place.is_none(), "in-place job cancelled");
+        assert!(!r.tab().auto.ask, "no downgrade to ask-first");
+        assert_eq!(r.tab().auto.done, None, "watcher re-armed");
+        let stopped = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("");
+        assert_eq!(stopped, "Cancelled: you changed where it continues.");
+
+        // Advance the gate: it MUST withdraw `/clear` with Ctrl+U and NEVER write Enter (`\r`).
+        AppState::advance_submission(r.tab(), later, true);
+        let settled = later + super::super::QUIET;
+        AppState::advance_submission(r.tab(), settled, true);
+        assert!(
+            !r.chat().writes.iter().any(|w| w == b"\r"),
+            "Enter must never be sent after destination change: {:?}",
+            r.chat().writes
+        );
+        assert!(
+            r.chat().writes.iter().any(|w| w == b"\x15"),
+            "typed /clear must be withdrawn with Ctrl+U: {:?}",
+            r.chat().writes
+        );
     }
 
     #[test]

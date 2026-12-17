@@ -444,7 +444,8 @@ pub fn hook_reply(
                 );
             }
             let line = take(session, Hint::Line)?;
-            let line: String = line.trim().chars().take(400).collect();
+            // Must fit the full `hook_line` (~620 chars) without truncating instructions.
+            let line: String = line.trim().chars().take(1000).collect();
             (!line.is_empty()).then(|| {
                 json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}}).to_string()
             })
@@ -792,6 +793,25 @@ mod tests {
         // A session ID that is no UUID names no file.
         let bad = json!({"session_id": "../x"});
         assert_eq!(hook_reply(HookEvent::PostToolUse, &bad, |_, _| Some("x".into())), None);
+    }
+
+    #[test]
+    fn hook_reply_delivers_full_hook_line_without_truncation() {
+        let b = band(1_000_000, 400_000);
+        let input = serde_json::json!({"session_id": S, "hook_event_name": "PostToolUse"});
+        for full in [hook_line(370_000, &b, false), hook_line(400_000, &b, true), compact_hook_line(370_000, &b)] {
+            let reply =
+                hook_reply(HookEvent::PostToolUse, &input, |_, hint| (hint == Hint::Line).then(|| full.clone()))
+                    .expect("hook_reply must deliver the line");
+            let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            let delivered = parsed["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+            assert_eq!(delivered, full, "delivered text must not be truncated");
+            assert!(delivered.contains(MARKER), "delivered text must keep marker: {delivered}");
+        }
+        assert!(
+            hook_line(370_000, &b, false).chars().count() > 400,
+            "regression guard: hook_line exceeds the old 400-char limit"
+        );
     }
 
     #[test]

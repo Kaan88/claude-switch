@@ -490,12 +490,12 @@ impl AppState {
         let old_effective = tab.effective_continue_in(global);
         tab.auto.set_continue_in(continue_in);
         let new_effective = tab.effective_continue_in(global);
-        let session = (old_effective != new_effective).then(|| tab.resume_id.clone()).flatten();
-        if new_effective == ContinueIn::SameSession {
+        if old_effective != new_effective {
+            self.on_tab_destination_changed(id, now);
+        } else if new_effective == ContinueIn::SameSession
+            && let Some(tab) = self.tabs.get_mut(id)
+        {
             tab.drop_rollover_note(now);
-        }
-        if let Some(session) = session {
-            self.forget_rollover_hints(&session);
         }
         self.autosave_soon(now);
     }
