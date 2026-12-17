@@ -263,6 +263,8 @@ pub struct OpenCodePane {
     blink: Option<Duration>,
     turn_started: Option<Instant>,
     working_deadline: Option<Instant>,
+    /// The working row's "what runs now", kept between frames.
+    working_detail: activity::Detail,
     terminal_colours: Option<Scheme>,
     diff_colours: Option<look::Diff>,
     high_contrast: bool,
@@ -356,6 +358,7 @@ impl OpenCodePane {
             blink: Some(Duration::from_millis(530)),
             turn_started: None,
             working_deadline: None,
+            working_detail: activity::Detail::default(),
             terminal_colours: None,
             diff_colours: None,
             high_contrast: false,
@@ -1300,7 +1303,7 @@ impl OpenCodePane {
         {
             let waiting = self.model.agent.is_none();
             self.ui.set_working(waiting.then(|| Footer { label: "Waiting for subagents".into(), stop: None }));
-            self.ui.set_working_detail(None);
+            self.clear_working_detail();
             self.working_deadline = None;
             return;
         }
@@ -1318,16 +1321,24 @@ impl OpenCodePane {
             };
             self.ui.set_working(Some(Footer { label, stop: None }));
             // What runs now, timed on the same redraws as the turn's own timer.
-            let working = self.status.run == RunState::Running && !compacting;
-            self.ui.set_working_detail(
-                working.then(|| activity::line(&self.status.activity, activity::now_ms())).flatten(),
-            );
+            if self.status.run == RunState::Running && !compacting {
+                if let Some(detail) = self.working_detail.update(&self.status.activity, now) {
+                    self.ui.set_working_detail(detail);
+                }
+            } else {
+                self.clear_working_detail();
+            }
             self.working_deadline = (!asking && self.window_focused).then(|| since + Duration::from_secs(age + 1));
         } else {
             self.ui.set_working(None);
-            self.ui.set_working_detail(None);
+            self.clear_working_detail();
             self.working_deadline = None;
         }
+    }
+
+    fn clear_working_detail(&mut self) {
+        self.working_detail.reset();
+        self.ui.set_working_detail(None);
     }
 
     fn measure_outgoing(&self, p: &mut Painter, col_w: f32) -> Vec<OutgoingRowLayout> {

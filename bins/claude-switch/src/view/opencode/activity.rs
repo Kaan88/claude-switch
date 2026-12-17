@@ -2,6 +2,8 @@
 //! newest running command, script or tool with its own time, how many more run beside it, or
 //! "Thinking" while only the model works.
 
+use std::time::Instant;
+
 use crate::opencode_chat::types::{Activity, StepKind};
 
 /// Characters of a command or script line kept, so the time and the count after it still fit
@@ -46,16 +48,60 @@ fn shorten(title: &str) -> String {
 }
 
 /// Now on the wall clock, in Unix ms (the clock OpenCode stamps its times with).
-pub(super) fn now_ms() -> i64 {
+fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The working row's detail as last made, kept while the activity and the seconds it shows stay
+/// the same: the row is drawn every frame of a turn.
+#[derive(Default)]
+pub(super) struct Detail {
+    activity: Activity,
+    /// The wall clock (Unix ms) at an instant, read when the activity last changed; later frames
+    /// tell the time from their own instant.
+    clock: Option<(Instant, i64)>,
+    secs: Option<i64>,
+    made: bool,
+}
+
+impl Detail {
+    /// The detail when it changed since the last call, None while it reads the same.
+    pub(super) fn update(&mut self, activity: &Activity, now: Instant) -> Option<Option<String>> {
+        let changed = !self.made || self.activity != *activity;
+        if changed {
+            self.activity.clone_from(activity);
+        }
+        let now_ms = match self.clock {
+            Some((at, ms)) if !changed => {
+                ms.saturating_add(i64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(i64::MAX))
+            }
+            _ => {
+                let ms = now_ms();
+                self.clock = Some((now, ms));
+                ms
+            }
+        };
+        let secs = activity.steps.first().and_then(|s| s.started).map(|s| now_ms.saturating_sub(s).max(0) / 1000);
+        if !changed && secs == self.secs {
+            return None;
+        }
+        (self.secs, self.made) = (secs, true);
+        Some(line(activity, now_ms))
+    }
+
+    /// The row went away: the next turn's detail is made afresh.
+    pub(super) fn reset(&mut self) {
+        self.made = false;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::opencode_chat::types::Step;
+    use std::time::Duration;
 
     const NOW: i64 = 1_800_000_000_000;
 
@@ -99,6 +145,29 @@ mod tests {
             line(&Activity { steps, writing: false }, NOW).as_deref(),
             Some("Running gh run watch 123 · 4s, and 2 more")
         );
+    }
+
+    #[test]
+    fn the_detail_is_made_again_only_when_the_activity_or_its_shown_seconds_change() {
+        let start = Instant::now();
+        let started = now_ms() - 3_400;
+        let running = |title: &str| Activity {
+            steps: vec![Step { kind: StepKind::Command, title: title.into(), started: Some(started) }],
+            writing: false,
+        };
+        let mut detail = Detail::default();
+        let first = detail.update(&running("cargo test"), start).expect("made at first");
+        assert!(first.as_deref().is_some_and(|l| l.starts_with("Running cargo test · 3s")), "{first:?}");
+        assert_eq!(detail.update(&running("cargo test"), start), None, "same frame");
+        assert_eq!(detail.update(&running("cargo test"), start + Duration::from_millis(300)), None, "same second");
+        let later = detail.update(&running("cargo test"), start + Duration::from_millis(700)).expect("next second");
+        assert!(later.as_deref().is_some_and(|l| l.starts_with("Running cargo test · 4s")), "{later:?}");
+        assert!(detail.update(&running("npm test"), start + Duration::from_millis(800)).is_some(), "new activity");
+        // Thinking has no time: made once.
+        assert_eq!(detail.update(&Activity::default(), start), Some(Some("Thinking".into())));
+        assert_eq!(detail.update(&Activity::default(), start + Duration::from_secs(5)), None);
+        detail.reset();
+        assert_eq!(detail.update(&Activity::default(), start), Some(Some("Thinking".into())), "after a reset");
     }
 
     #[test]

@@ -19,15 +19,22 @@ and scripts, including Code Mode's inner shell calls. The panel keeps up to 512 
 and puts running work first, newest first, each with its time. OpenCode's own shell and
 job events say which shells still run after the call that started them (a command left in
 the background); a running job with no call in the loaded history gets a row of its own.
-After a reconnect, a shell is no longer shown running until OpenCode says so again. Command
-output stays in the transcript. Context and cost, Magic Context and MCP remain below the
-selected tab.
+A shell's time starts when the shell does, after any permission wait. A shell never outlives
+the evidence of its end, even when both of OpenCode's end events are lost: one still in its
+call's foreground runs while the call does, and ends with the call's exit code. For a shell
+or script in the background, Switch reads OpenCode's list of running background jobs
+(`GET /api/experimental/job`) when its call ends, when the turn ends, after a reconnect and
+at least every two minutes while one runs; what the list leaves out has ended. OpenCode 2.5.1
+leaves foreground shells out of that list. Command output stays in the transcript. Context
+and cost, Magic Context and MCP remain below the selected tab.
 
 While a turn works, the working line names what runs now after its timer: the newest running
 command (its first line), script or tool with its own time, "and N more" when several run, or
-"Thinking" while only the model works. Inside a script it is the call running in it. A call
-still open when its step or turn ends missed its end event, so Switch reads the history again
-to show how it ended; an ended call never reads as running again.
+"Thinking" while only the model works. Inside a script it is each call running in it, and each
+shell the script started that its list does not show yet. A call still open when its step or
+turn ends missed its end event, so Switch reads the history again to show how it ended, once
+more if a read was already out; an ended call never reads as running again, and a history read
+taken before a call started cannot remove it.
 
 The Agents tab lists up to 64 confirmed descendants, including nested agents. Switch
 checks parent links on creation and walks paginated child lists on attach and reconnect.

@@ -81,6 +81,10 @@ pub(crate) struct ToolPart {
     pub created_ms: Option<i64>,
     pub ran_ms: Option<i64>,
     pub completed_ms: Option<i64>,
+    /// A shell call's final `metadata.status` and `exit`: "running" when the call returned and
+    /// left its shell running in the background, an exit code when the shell ended with it.
+    pub shell_status: Option<String>,
+    pub shell_exit: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +117,19 @@ impl ToolPart {
         matches!(self.status, WireToolStatus::Completed | WireToolStatus::Error)
     }
 
+    /// A settled shell call (not a script) whose own end says its shell ended with it: OpenCode
+    /// gives the exit code, or a final status other than "running" (a shell moved to the
+    /// background). `Some(true)` when it failed.
+    pub(super) fn shell_ended(&self) -> Option<bool> {
+        if !self.is_settled() || self.is_codemode() {
+            return None;
+        }
+        let ended = self.shell_exit.is_some() || self.shell_status.as_deref().is_some_and(|s| s != "running");
+        let failed =
+            self.status == WireToolStatus::Error || self.metadata_error || self.shell_exit.is_some_and(|e| e != 0);
+        ended.then_some(failed)
+    }
+
     pub(super) fn duration_ms(&self) -> Option<u64> {
         let end = self.completed_ms?;
         let start = self.ran_ms.or(self.created_ms)?;
@@ -129,6 +146,12 @@ impl ToolPart {
         }
         if let Some(err) = meta.get("error").and_then(Value::as_bool) {
             self.metadata_error = err;
+        }
+        if let Some(status) = meta.get("status").and_then(Value::as_str).filter(|s| s.len() <= 32) {
+            self.shell_status = Some(status.to_owned());
+        }
+        if let Some(exit) = meta.get("exit").and_then(Value::as_i64) {
+            self.shell_exit = Some(exit);
         }
         if let Some(calls) = meta.get("toolCalls").and_then(Value::as_array) {
             self.inner_calls = parse_inner_calls(calls);

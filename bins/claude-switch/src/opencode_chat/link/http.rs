@@ -417,6 +417,14 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
                 body: None,
             })
         }
+        Request::Jobs { session } => {
+            validate_id(session)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Get,
+                path_and_query: format!("/api/experimental/job?sessionID={}&status=running", percent_encode(session)),
+                body: None,
+            })
+        }
         Request::Active => {
             Ok(EncodedRequest { method: HttpMethod::Get, path_and_query: "/api/session/active".into(), body: None })
         }

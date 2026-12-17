@@ -892,6 +892,10 @@ pub enum Request {
     Inbox {
         session: String,
     },
+    /// OpenCode's running shells and scripts of a session (`GET /api/experimental/job`).
+    Jobs {
+        session: String,
+    },
     Active,
     /// `delivery` is left out (OpenCode's default, "steer").
     Prompt {

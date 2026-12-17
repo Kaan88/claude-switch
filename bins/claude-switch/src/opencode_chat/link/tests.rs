@@ -182,6 +182,10 @@ fn all_request_encodings_match_recorded_contract_including_windows_paths() {
         encode_request(&Request::Messages { session: "ses_001".into(), cursor: Some("cur+1/2=".into()) }).unwrap();
     assert_eq!(msgs_next.path_and_query, "/api/session/ses_001/message?cursor=cur%2B1%2F2%3D&limit=100");
 
+    let jobs = encode_request(&Request::Jobs { session: "ses_0 1".into() }).unwrap();
+    assert_eq!((jobs.method, jobs.body), (HttpMethod::Get, None));
+    assert_eq!(jobs.path_and_query, "/api/experimental/job?sessionID=ses_0%201&status=running");
+
     let prompt =
         encode_request(&Request::Prompt { session: "ses_001".into(), id: "msg_001".into(), text: "hello".into() })
             .unwrap();

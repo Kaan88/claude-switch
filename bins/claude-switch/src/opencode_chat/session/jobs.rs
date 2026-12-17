@@ -22,19 +22,91 @@ pub(crate) struct Job {
     pub state: ChildState,
     pub started: Option<i64>,
     pub ended: Option<i64>,
+    /// [`Jobs::mark`]'s count when this chat first heard of it: a list of running jobs read
+    /// after that names it if it still runs.
+    known: u64,
+    /// Its call has ended and OpenCode's list was asked whether it still runs.
+    pub(super) asked: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Jobs {
     /// Oldest first.
     list: Vec<Job>,
+    marks: u64,
 }
 
 impl Jobs {
     /// The event stream broke: an exit may have been missed, so a job still marked running is
-    /// no longer known to run. Finished ones keep their times.
-    pub(crate) fn forget_running(&mut self) {
+    /// no longer known to run. Finished ones keep their times. Returns whether any was running.
+    pub(crate) fn forget_running(&mut self) -> bool {
+        let before = self.list.len();
         self.list.retain(|job| !job.state.active());
+        self.list.len() != before
+    }
+
+    /// The point a read of OpenCode's running jobs is sent at, for [`Jobs::apply_list`].
+    pub(crate) fn mark(&mut self) -> u64 {
+        self.marks += 1;
+        self.marks - 1
+    }
+
+    /// Applies OpenCode's list of this session's running background jobs
+    /// (`GET /api/experimental/job`), read after `mark`. The list leaves out a shell or script
+    /// still in its call's `foreground` (OpenCode 2.5.1), whose call says it runs; any other job
+    /// known before `mark` that the list leaves out has ended, even if both of its end events
+    /// were lost. One the list names and this chat lacks is added. Returns whether anything
+    /// changed.
+    pub(crate) fn apply_list(
+        &mut self,
+        body: &Value,
+        mark: u64,
+        main: impl Fn(&str) -> bool,
+        foreground: impl Fn(&Job) -> bool,
+    ) -> bool {
+        let Some(items) = body.get("data").and_then(Value::as_array) else { return false };
+        let mut changed = false;
+        let mut listed = Vec::with_capacity(items.len());
+        for info in items.iter().filter(|i| i["status"].as_str().is_none_or(|s| state_of(s).active())) {
+            changed |= self.on_event("experimental.job.updated", &serde_json::json!({ "info": info }), None, &main);
+            let script = info["kind"].as_str() == Some("codemode");
+            let id = if script { info["id"].as_str() } else { info["shellID"].as_str().or(info["id"].as_str()) };
+            listed.extend(id.map(|id| (script, id.to_owned())));
+        }
+        for job in &mut self.list {
+            if job.state.active()
+                && job.known <= mark
+                && !listed.iter().any(|(s, id)| *s == job.script && *id == job.id)
+                && !foreground(job)
+            {
+                // How it ended is not known; its call's row keeps its own state.
+                job.state = ChildState::Unknown;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// OpenCode refused to list its jobs: a background job known before the read is no longer
+    /// known to run (one in its call's `foreground` runs while the call does).
+    pub(crate) fn forget_running_known_by(&mut self, mark: u64, foreground: impl Fn(&Job) -> bool) {
+        self.list.retain(|job| !job.state.active() || job.known > mark || foreground(job));
+    }
+
+    /// The history says how a shell's call ended and that its shell ended with it.
+    pub(crate) fn end_shell(&mut self, id: &str, state: ChildState, at: Option<i64>) -> bool {
+        let Some(job) = self.list.iter_mut().find(|j| !j.script && j.id == id && j.state.active()) else {
+            return false;
+        };
+        job.state = state;
+        job.ended = job.ended.or(at);
+        true
+    }
+
+    pub(crate) fn set_asked(&mut self, script: bool, id: &str) {
+        if let Some(job) = self.list.iter_mut().find(|j| j.script == script && j.id == id) {
+            job.asked = true;
+        }
     }
 
     pub(crate) fn running(&self) -> impl Iterator<Item = &Job> {
@@ -71,8 +143,20 @@ impl Jobs {
                     state: state_of(info["status"].as_str().unwrap_or("running")),
                     started: info["time"]["started"].as_i64().or(created_ms),
                     ended: info["time"]["completed"].as_i64(),
+                    known: 0,
+                    asked: false,
                 };
                 self.upsert(job)
+            }
+            // OpenCode's own app drops a shell on either; a deleted shell no longer runs.
+            "shell.deleted" => {
+                let Some(id) = data["id"].as_str() else { return false };
+                let Some(job) = self.list.iter_mut().find(|j| !j.script && j.id == id && j.state.active()) else {
+                    return false;
+                };
+                job.state = ChildState::Stopped;
+                job.ended = created_ms;
+                true
             }
             "shell.exited" => {
                 let Some(id) = data["id"].as_str() else { return false };
@@ -106,6 +190,8 @@ impl Jobs {
                     state: state_of(info["status"].as_str().unwrap_or("running")),
                     started: info["time"]["started"].as_i64().or_else(|| known.and_then(|j| j.started)),
                     ended: info["time"]["completed"].as_i64(),
+                    known: 0,
+                    asked: false,
                 };
                 self.upsert(job)
             }
@@ -113,16 +199,18 @@ impl Jobs {
         }
     }
 
-    fn upsert(&mut self, job: Job) -> bool {
+    fn upsert(&mut self, mut job: Job) -> bool {
         if let Some(old) = self.list.iter_mut().find(|j| j.script == job.script && j.id == job.id) {
             // A job's end is final: a late "running" does not bring it back.
             if !old.state.active() && job.state.active() {
                 return false;
             }
+            (job.known, job.asked) = (old.known, old.asked);
             let changed = *old != job;
             *old = job;
             return changed;
         }
+        job.known = self.marks;
         self.list.push(job);
         while self.list.len() > MAX_JOBS {
             match self.list.iter().position(|j| !j.state.active()) {
