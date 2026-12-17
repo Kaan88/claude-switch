@@ -473,7 +473,7 @@ fn hash_str(h: &mut Context, s: &str) {
 
 /// Validate and hash a conversation record for duplicate and account-copy
 /// checks. The type is part of the digest, even for identical message bodies.
-pub(crate) fn record_digest(v: &Value) -> Option<[u8; 32]> {
+fn record_digest(v: &Value) -> Option<[u8; 32]> {
     let recognized = match v["type"].as_str()? {
         "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
         "attachment" => !v["attachment"].is_null(),
@@ -488,6 +488,23 @@ pub(crate) fn record_digest(v: &Value) -> Option<[u8; 32]> {
     let mut h = Context::new(&SHA256);
     hash_record(v, &mut h);
     Some(finish_sha256(h))
+}
+
+/// Account forks preserve identity and links. Include the fields that the
+/// duplicate matcher checks separately, even on records without a UUID.
+/// Only known bookkeeping can be skipped. Unknown or invalid records fail proof.
+pub(crate) fn fork_digest(v: &Value) -> Result<Option<[u8; 32]>, ()> {
+    let kind = v["type"].as_str().ok_or(())?;
+    if is_bookkeeping(kind, v) {
+        return Ok(None);
+    }
+    let mut h = Context::new(&SHA256);
+    h.update(&record_digest(v).ok_or(())?);
+    for field in ["uuid", "cwd"].into_iter().chain(RECORD_LINKS) {
+        record_id(v, field).ok_or(())?;
+        hash_value(&v[field], &mut h);
+    }
+    Ok(Some(finish_sha256(h)))
 }
 
 /// Hashes the record, excluding copy-specific fields and fields compared by the matcher.
