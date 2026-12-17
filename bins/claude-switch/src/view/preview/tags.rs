@@ -89,14 +89,16 @@ fn candidates(text: &str, open: Option<usize>) -> Vec<Range<usize>> {
     out
 }
 
-/// The ranges of `text` the candidates `hide` picks take out: each with a space beside it, as if
-/// the tag had never been written, when `may_take` allows that space to go.
+/// The ranges of `text` the candidates `hide` picks take out, with the candidate each is for:
+/// each with a space beside it, as if the tag had never been written, when `may_take` allows that
+/// space to go. `closes` says a tag stands right before a closing emphasis mark.
 fn strip(
     text: &str,
     candidates: &[Range<usize>],
     mut hide: impl FnMut(usize) -> bool,
     may_take: impl Fn(usize) -> bool,
-) -> Vec<Range<usize>> {
+    closes: impl Fn(usize) -> bool,
+) -> Vec<(usize, Range<usize>)> {
     let mut out = String::new();
     let mut removed = Vec::new();
     let mut from = 0;
@@ -109,15 +111,17 @@ fn strip(
         let left = out.ends_with(' ') && may_take(tag.start - 1);
         let trim_left = tag.start > from
             && left
-            // Before a closing mark too, so `**bold §1§**` keeps its closing mark against the word.
-            && (after.is_empty() || after.starts_with(['\n', '\r', '.', ',', ':', ';', '!', '?', '*', '_', '~', ']', ')']));
+            && (after.is_empty()
+                || after.starts_with(['\n', '\r', '.', ',', ':', ';', '!', '?', ']', ')'])
+                // Before a closing emphasis mark too (`**bold §1§**`), where the parse says it closes.
+                || closes(i) && after.starts_with(['*', '_', '~']));
         if trim_left {
             out.pop();
         }
         // After a space, a line start or an opening mark (`[`, `**`), the space after the tag goes.
         let opens = out.is_empty() || out.ends_with(|c: char| c.is_whitespace() || "[(*_~".contains(c));
         let to = tag.end + usize::from(!trim_left && after.starts_with(' ') && opens && may_take(tag.end));
-        removed.push(tag.start - usize::from(trim_left)..to);
+        removed.push((i, tag.start - usize::from(trim_left)..to));
         from = to;
     }
     removed
@@ -544,23 +548,19 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
         .collect();
     wanted.sort_unstable();
     let places = written_at(doc, source, &wanted);
-    let mut links: Vec<Range<usize>> = doc
-        .spans
-        .iter()
-        .filter(|s| matches!(s.kind, SpanKind::Link(_)))
-        .map(|s| s.start as usize..s.end as usize)
-        .collect();
-    links.sort_unstable_by_key(|r| r.start);
-    // The labels of the reference definitions (`[label]: address`).
-    let keys: Vec<&str> = source
-        .lines()
-        .filter_map(|line| {
-            let line = line.strip_prefix("   ").or(line.strip_prefix("  ")).or(line.strip_prefix(' ')).unwrap_or(line);
-            let (key, _) = line.strip_prefix('[')?.split_once("]:")?;
-            Some(key)
-        })
-        .collect();
-    let mut taken = vec![false; written.len()];
+    let spans_of = |kind: fn(&SpanKind) -> bool| {
+        let mut spans: Vec<Range<usize>> =
+            doc.spans.iter().filter(|s| kind(&s.kind)).map(|s| s.start as usize..s.end as usize).collect();
+        spans.sort_unstable_by_key(|r| (r.start, r.end));
+        spans
+    };
+    let links = spans_of(|k| matches!(k, SpanKind::Link(_)));
+    let emphasis =
+        spans_of(|k| matches!(k, SpanKind::Emphasis | SpanKind::Strong | SpanKind::Strike | SpanKind::Underline));
+    let mut ends: Vec<usize> = emphasis.iter().map(|r| r.end).collect();
+    ends.sort_unstable();
+    // Each written tag that is hidden: where it is drawn.
+    let mut taken: Vec<Option<Range<usize>>> = vec![None; written.len()];
     let mut drawn = Vec::new();
     for (a, b, tags) in &runs {
         let found = |t: &Range<usize>| -> Option<usize> {
@@ -573,13 +573,13 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
                 return open.map(|_| written.len() - 1);
             }
             let tag = text[at.clone()].trim_end();
-            // A reference link's label is its key too: taking the tag out would part it from its
-            // definition, so it stays, drawn and copied.
-            if meets(&links, &at) && keys.iter().any(|key| key.contains(tag)) {
-                return None;
-            }
             let place = places[wanted.binary_search(&at.start).ok()?]?;
             let w = written.binary_search_by_key(&place, |w| w.start).ok()?;
+            // A shortcut or collapsed reference link's label is its key too: taking the tag out
+            // would part it from its definition, so it stays, drawn and copied.
+            if meets(&links, &at) && keyed_label(&source[place..]) {
+                return None;
+            }
             source[place..].starts_with(tag).then_some(w)
         };
         let found: Vec<Option<usize>> = tags.iter().map(found).collect();
@@ -587,10 +587,11 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
         let removed = strip(
             &text[*a..*b],
             tags,
-            |i| found[i].inspect(|&w| taken[w] = true).is_some(),
+            |i| found[i].inspect(|&w| taken[w] = Some(a + tags[i].start..a + tags[i].end)).is_some(),
             |p| !meets(&literal, &(a + p..a + p + 1)),
+            |_| false,
         );
-        drawn.extend(removed.into_iter().map(|r| a + r.start..a + r.end));
+        drawn.extend(removed.into_iter().map(|(_, r)| a + r.start..a + r.end));
     }
     if drawn.is_empty() {
         return None;
@@ -603,7 +604,19 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
         .map(|b| b.line)
         .collect();
     firsts.sort_unstable();
-    let lines = copied(source, &written, &taken, &firsts);
+    // What the parse says about the emphasis around each hidden tag: whether a mark right after it
+    // closes a span, and whether a span held nothing but the tag.
+    let shapes: Vec<Option<Shape>> = taken
+        .iter()
+        .map(|at| {
+            let at = at.as_ref()?;
+            let closes = ends.binary_search(&at.end).is_ok();
+            let first = emphasis.partition_point(|r| r.start < at.start);
+            let emptied = emphasis[first..].iter().take_while(|r| r.start < at.end).any(|r| r.end <= at.end);
+            Some(Shape { closes, emptied })
+        })
+        .collect();
+    let lines = copied(source, &written, &shapes, &firsts);
     let blank = |s: &str| s.chars().all(|c| c.is_whitespace() || SPACER.contains(c));
     let mut from = 0;
     let mut empty = doc.images.is_empty();
@@ -620,9 +633,16 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
 /// does: where a tag no longer stands before a line's content, `~~~`, `#`, `>` or `- ` there would
 /// start a block the drawing does not have, so they get a backslash; the line after a dropped
 /// first line of a paragraph takes that line's indentation, so it does not become code.
-fn copied(source: &str, written: &[Range<usize>], taken: &[bool], firsts: &[u32]) -> Vec<(u32, Option<String>)> {
-    let removed = strip(source, written, |i| taken[i], |_| true);
-    let mut removed = without_empty_marks(source, removed).into_iter().peekable();
+fn copied(
+    source: &str,
+    written: &[Range<usize>],
+    shapes: &[Option<Shape>],
+    firsts: &[u32],
+) -> Vec<(u32, Option<String>)> {
+    let closes = |i: usize| shapes[i].is_some_and(|s| s.closes);
+    let removed = strip(source, written, |i| shapes[i].is_some(), |_| true, closes);
+    let emptied = |i: usize| shapes[i].is_some_and(|s| s.emptied);
+    let mut removed = without_empty_marks(source, removed, emptied).into_iter().peekable();
     let mut out = Vec::new();
     // The quote marks and indentation of a paragraph's first line that only held tags.
     let mut carry: Option<String> = None;
@@ -680,20 +700,33 @@ fn copied(source: &str, written: &[Range<usize>], taken: &[bool], firsts: &[u32]
     out
 }
 
-/// `removed`, each widened by the emphasis or strike marks left around it with nothing inside
-/// (`**§1§**`) and a space beside them, as [`strip`] takes one beside a tag.
-fn without_empty_marks(source: &str, removed: Vec<Range<usize>>) -> Vec<Range<usize>> {
+/// What the parse says about the emphasis around a hidden tag.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// An emphasis or strike span ends right after the tag: the mark there closes it.
+    closes: bool,
+    /// A span held nothing but the tag: its marks are left empty without it.
+    emptied: bool,
+}
+
+/// `removed` sorted and apart, each widened by the emphasis or strike marks a span that held
+/// nothing but its tag leaves around it (`**§1§**`, `emptied`), and a space beside them, as
+/// [`strip`] takes one beside a tag.
+fn without_empty_marks(
+    source: &str,
+    removed: Vec<(usize, Range<usize>)>,
+    emptied: impl Fn(usize) -> bool,
+) -> Vec<Range<usize>> {
     const MARKS: [char; 3] = ['*', '_', '~'];
     let mut out: Vec<Range<usize>> = Vec::with_capacity(removed.len());
-    for mut r in removed {
-        let floor = out.last().map_or(0, |p| p.end);
-        let before = &source[floor..r.start];
+    for (i, mut r) in removed {
+        let before = &source[..r.start];
         let after = &source[r.end..];
         let open = &before[before.trim_end_matches(MARKS).len()..];
         let close = &after[..after.len() - after.trim_start_matches(MARKS).len()];
-        if !open.is_empty() && open.len() == close.len() && open.chars().rev().eq(close.chars()) {
+        if emptied(i) && !open.is_empty() && open.len() == close.len() && open.chars().rev().eq(close.chars()) {
             r = r.start - open.len()..r.end + close.len();
-            let (before, after) = (&source[floor..r.start], &source[r.end..]);
+            let (before, after) = (&source[..r.start], &source[r.end..]);
             if before.ends_with(' ')
                 && (after.is_empty() || after.starts_with(['\n', '\r', '.', ',', ':', ';', '!', '?']))
             {
@@ -704,7 +737,38 @@ fn without_empty_marks(source: &str, removed: Vec<Range<usize>>) -> Vec<Range<us
         }
         out.push(r);
     }
-    out
+    // Widened ranges may meet: one range each, in order.
+    out.sort_unstable_by_key(|r| r.start);
+    let mut apart: Vec<Range<usize>> = Vec::with_capacity(out.len());
+    for r in out {
+        match apart.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => apart.push(r),
+        }
+    }
+    apart
+}
+
+/// Whether the link label that goes on at the start of `s` (just after a tag in it) is a
+/// reference's key: a shortcut `[label]` or collapsed `[label][]` link. An inline link's
+/// `[label](…)` and a full reference's `[text][key]` are only text. Unknown is a key.
+fn keyed_label(s: &str) -> bool {
+    let mut depth = 0;
+    let mut escaped = false;
+    for (i, c) in s.char_indices().take(1000) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' => depth += 1,
+            ']' if depth > 0 => depth -= 1,
+            ']' => {
+                let rest = &s[i + 1..];
+                return !(rest.starts_with('(') || rest.starts_with('[') && !rest.starts_with("[]"));
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn with_escape(prefix: &str, rest: &str, at: Option<usize>) -> String {
@@ -1011,6 +1075,12 @@ mod tests {
             ("**_§1§_** next", "next"),
             ("Keep **§1§ bold**", "Keep **bold**"),
             ("a *§1§* b *§2§*", "a b"),
+            ("**§1§** §2§.", "."),
+            ("Try **§1§bold**", "Try **bold**"),
+            ("Try §1§**bold**", "Try **bold**"),
+            ("**bold §1§** rest", "**bold** rest"),
+            // Not emphasis: the marks are drawn, so they stay.
+            ("Keep **§1§ **", "Keep ****"),
         ] {
             let (doc, copied) = read(raw, false);
             assert_eq!(copied, copy, "{raw:?}");
@@ -1043,8 +1113,13 @@ mod tests {
         let (doc, copy) = read(raw, false);
         assert!(doc.text.contains("Docs §1§") && !doc.text.contains("§2§"), "{:?}", doc.text);
         assert_eq!(copy, raw.replace(" §2§", ""));
-        // An inline link's label is only text.
+        // An inline link's label is only text, and so is a full reference's.
         assert_eq!(copied("[Docs §1§](https://e.test)"), "[Docs](https://e.test)");
+        let raw = "[Docs §1§][ref]\n\n[ref]: /x\n[Other §1§]: /y";
+        assert_eq!(copied(raw), raw.replacen(" §1§]", "]", 1));
+        // A definition-shaped line in code is no definition.
+        let raw = "[Docs §1§](/u)\n\n```\n[Docs §1§]: /x\n```";
+        assert_eq!(copied(raw), raw.replacen(" §1§]", "]", 1));
     }
 
     #[test]
@@ -1066,6 +1141,87 @@ mod tests {
                     "{unit:?} x{reps}: {looked} bytes looked at for {}",
                     raw.len()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn any_mix_of_tags_and_markup_reads_without_panic_and_keeps_its_words() {
+        const PIECES: [&str; 37] = [
+            "§1§",
+            "§12§",
+            "[dropped §3§]",
+            "§",
+            "**§2§**",
+            ".",
+            "!",
+            "*",
+            "**",
+            "_",
+            "~~",
+            "`",
+            "[",
+            "]",
+            "(",
+            ")",
+            "<",
+            ">",
+            "&",
+            "&amp;",
+            ":",
+            ":smile:",
+            "#",
+            " ",
+            "  ",
+            "\n",
+            "\r\n",
+            "\n\n",
+            "日本",
+            "é",
+            "x",
+            "word",
+            "- ",
+            "> ",
+            "1. ",
+            "|",
+            "\\",
+        ];
+        // Words outside tags, in order: what no copy may lose.
+        let words = |s: &str| {
+            let mut out = String::new();
+            let mut rest = s;
+            while let Some(c) = rest.chars().next() {
+                if let Some(n) = label(rest) {
+                    rest = &rest[n..];
+                    continue;
+                }
+                if c.is_alphanumeric() && c != '§' {
+                    out.push(c);
+                }
+                rest = &rest[c.len_utf8()..];
+            }
+            out
+        };
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // Half the cases from a few pieces only, so tags meet marks, spaces and stops often.
+        const DENSE: [&str; 12] = ["§1§", "**§2§**", " ", ".", "**", "*", "_", "`", "[", "](u)", "x", "\n"];
+        for case in 0..20_000 {
+            let pieces: &[&str] = if case % 2 == 0 { &DENSE } else { &PIECES };
+            let raw: String = (0..1 + next(12)).map(|_| pieces[next(pieces.len())]).collect();
+            for streaming in [false, true] {
+                let mut doc = safe_document(&raw);
+                let Some(hidden) = decide(&doc, &raw, streaming) else { continue };
+                hidden.hide(&mut doc);
+                let copy: String = hidden.copy_lines(&raw).flat_map(|(_, body, eol)| [body, eol]).collect();
+                if !streaming {
+                    assert_eq!(words(&copy), words(&raw), "{raw:?} copied as {copy:?}");
+                }
             }
         }
     }
