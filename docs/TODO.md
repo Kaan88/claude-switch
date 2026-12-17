@@ -70,6 +70,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 Paths are relative to `bins/claude-switch/src/`.
 
+- **Unlikely (medium)** — `opencode_chat/session/asks.rs:333,366`, `view/opencode/asks.rs:645–679,711–722`.
+  A child request arrives after its list read started and the user starts typing an answer before the
+  older, empty list reply lands: the worker keeps the request but publishes the stale absence, so the view
+  settles the draft as closed and recreates an empty field. The answer stays in Review unfinished work, but
+  editing is interrupted. Needs a slow list reply.
 - **Unlikely** — `view/ui.rs`. Open a child while an earlier root page is loading,
   or change the window width substantially while reading a child. Back restores
   the root pixel offset, which can now point at a different message. After both
