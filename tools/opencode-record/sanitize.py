@@ -203,8 +203,9 @@ MAX_FIXTURE_BYTES = 200 * 1024
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Windows user path", re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+", re.IGNORECASE)),
     ("URL-encoded Windows user path", re.compile(r"[A-Za-z]%3A(%5C|%2F)+Users(%5C|%2F)+", re.IGNORECASE)),
-    ("macOS user path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
-    ("Linux user path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
+    # Not after a token: "<TEMP_ROOT>/home/.opencode/" is the isolated server's own home, already replaced.
+    ("macOS user path", re.compile(r"(?<!>)/Users/[A-Za-z0-9._-]+/")),
+    ("Linux user path", re.compile(r"(?<!>)/home/[A-Za-z0-9._-]+/")),
     ("AppData path", re.compile(r"AppData[\\/]+(Local|Roaming)", re.IGNORECASE)),
     ("Temp record dir leak", re.compile(r"opencode-record-[A-Za-z0-9_-]+")),
     ("Basic auth header", re.compile(r"Basic\s+[A-Za-z0-9+/=]{8,}")),
