@@ -33,11 +33,18 @@ pub(crate) struct Job {
     /// [`Jobs::mark`]'s count when it was seen out of its call's foreground: a list read after
     /// that names it while it runs.
     background: Option<u64>,
+    /// `call` was found by the job's start, not named by OpenCode's run ID.
+    call_inferred: bool,
 }
 
 impl Job {
     pub(crate) fn in_background(&self) -> bool {
         self.background.is_some()
+    }
+
+    /// An end event ended it (not only a list's silence).
+    pub(crate) fn ended_for_good(&self) -> bool {
+        !self.state.active() && self.state != ChildState::Unknown
     }
 }
 
@@ -127,7 +134,7 @@ impl Jobs {
     }
 
     /// Ties a Code Mode run (a script job's ID) to the script call it runs for
-    /// (`session.tool.durable`).
+    /// (`session.tool.durable`). This is OpenCode's word: it replaces a call found by the start.
     pub(crate) fn link_run(&mut self, run: &str, call: &str) {
         if !self.runs.iter().any(|(r, _)| r == run) {
             self.runs.push((run.to_owned(), call.to_owned()));
@@ -135,13 +142,27 @@ impl Jobs {
                 self.runs.remove(0);
             }
         }
-        self.set_call(run, call);
+        if let Some(job) = self.list.iter_mut().find(|j| j.script && j.id == run) {
+            (job.call, job.call_inferred) = (Some(call.to_owned()), false);
+        }
     }
 
-    /// A Code Mode job's script call, found by other means (its start).
-    pub(crate) fn set_call(&mut self, run: &str, call: &str) {
+    /// A Code Mode job's script call, found by its start (no run ID named one).
+    pub(crate) fn infer_call(&mut self, run: &str, call: &str) {
         if let Some(job) = self.list.iter_mut().find(|j| j.script && j.id == run && j.call.is_none()) {
-            job.call = Some(call.to_owned());
+            (job.call, job.call_inferred) = (Some(call.to_owned()), true);
+        }
+    }
+
+    /// A job a reconnect left `Unknown` whose call then said it went to the background (its
+    /// final `metadata.status` is "running"): it runs until OpenCode's list says otherwise.
+    pub(crate) fn revive(&mut self, script: bool, id: &str) -> bool {
+        match self.list.iter_mut().find(|j| j.script == script && j.id == id) {
+            Some(job) if job.state == ChildState::Unknown && job.background.is_none() => {
+                job.state = ChildState::Running;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -180,6 +201,7 @@ impl Jobs {
                     started: info["time"]["started"].as_i64().or(created_ms),
                     ended: info["time"]["completed"].as_i64(),
                     background: None,
+                    call_inferred: false,
                 };
                 self.upsert(job)
             }
@@ -230,6 +252,7 @@ impl Jobs {
                     started: info["time"]["started"].as_i64().or_else(|| known.and_then(|j| j.started)),
                     ended: info["time"]["completed"].as_i64(),
                     background: None,
+                    call_inferred: false,
                 };
                 self.upsert(job)
             }
@@ -242,13 +265,20 @@ impl Jobs {
             job.call = self.runs.iter().find(|(run, _)| *run == job.id).map(|(_, call)| call.clone());
         }
         if let Some(old) = self.list.iter_mut().find(|j| j.script == job.script && j.id == job.id) {
-            // An end event is final: a late "running" does not bring it back. A job only a list
-            // ended (Unknown) runs again when a later list or event says so.
-            if !old.state.active() && old.state != ChildState::Unknown && job.state.active() {
-                return false;
+            // An end event is final: a late "running" does not bring it back, and a generic
+            // job completion after a shell's exit (07-stop-interrupt: killed, then "completed")
+            // does not replace how it ended. A job only a list ended (Unknown) runs again when a
+            // later list or event says so.
+            if !old.state.active() && old.state != ChildState::Unknown {
+                if job.state.active() {
+                    return false;
+                }
+                (job.state, job.ended) = (old.state, old.ended.or(job.ended));
             }
             job.background = old.background;
-            job.call = job.call.or_else(|| old.call.clone());
+            if job.call.is_none() {
+                (job.call, job.call_inferred) = (old.call.clone(), old.call_inferred);
+            }
             let changed = *old != job;
             *old = job;
             return changed;

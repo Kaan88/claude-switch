@@ -85,6 +85,11 @@ pub(crate) struct ToolPart {
     /// left its shell running in the background, an exit code when the shell ended with it.
     pub shell_status: Option<String>,
     pub shell_exit: Option<i64>,
+    /// The shell this call runs (`metadata.shellID` of its progress).
+    pub shell_id: Option<String>,
+    /// View only: the turn ended and this call's own shell had exited, so the working line and
+    /// the Shells tab no longer count it as running. Its status waits for the history's word.
+    pub shell_gone: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,6 +157,9 @@ impl ToolPart {
         }
         if let Some(exit) = meta.get("exit").and_then(Value::as_i64) {
             self.shell_exit = Some(exit);
+        }
+        if let Some(id) = meta.get("shellID").and_then(Value::as_str).filter(|s| s.len() <= 128) {
+            self.shell_id = Some(id.to_owned());
         }
         if let Some(calls) = meta.get("toolCalls").and_then(Value::as_array) {
             self.inner_calls = parse_inner_calls(calls);

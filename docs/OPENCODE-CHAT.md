@@ -22,15 +22,19 @@ the background); a running job with no call in the loaded history gets a row of 
 A shell's time starts when the shell does, after any permission wait. A shell never outlives
 the evidence of its end, even when both of OpenCode's end events are lost. One in its call's
 foreground (for a script's shell, while that script or its Code Mode job runs) runs while the
-call does, ends with the call's exit code, and its known exit ends a call left open at the
-turn's end. In the background, OpenCode's list of running background jobs
+call does and ends with the call's exit code. A shell's own exit never decides how its call
+ended: a call whose shell (by its shell ID) exited but whose end event was lost only stops
+counting as running at the turn's end, and the history read gives its outcome and output. A
+shell's specific exit (such as killed) stays when a generic job completion follows it. In the background, OpenCode's list of running background jobs
 (`GET /api/experimental/job`; 2.5.1 leaves foreground shells out) is the authority: Switch
 reads it when a session opens or syncs again, when a job goes to the background, when the turn
 ends and every two minutes while one runs there. A list read after a job went to the background
-that leaves it out ends it; a later one naming it brings it back. A failed read is retried
-after 5 seconds, doubling up to two minutes; a server without the list (404 or 405) shows no
-background job as running. A script's Code Mode job is tied to its call by the run ID OpenCode
-gives (or, without one, by its start). Command output stays in the transcript. Context and
+that leaves it out ends it; a later one naming it brings it back, as does a call that moves
+its shell to the background after a reconnect. A failed read is retried after 5 seconds,
+doubling up to two minutes, while a background job remains; a server without the list (404 or
+405) shows no background job as running. A script's Code Mode job is tied to its call by the
+run ID OpenCode gives, which replaces a call found by the job's start; two scripts that
+started within the same moment pair with neither. Command output stays in the transcript. Context and
 cost, Magic Context and MCP remain below the selected tab.
 
 While a turn works, the working line names what runs now after its timer: the newest running

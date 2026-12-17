@@ -404,6 +404,8 @@ impl Conversation {
                 let AssistantPartKind::Tool(tool) = &part.kind else { continue };
                 let state = match tool.status {
                     WireToolStatus::Streaming => continue,
+                    // Its shell exited at the turn's end; how the call ended waits for history.
+                    WireToolStatus::Running if tool.shell_gone => State::Unknown,
                     WireToolStatus::Running => State::Running,
                     WireToolStatus::Completed
                         if !tool.metadata_error && !tool.inner_calls.iter().any(|c| c.status == "error") =>
@@ -490,7 +492,7 @@ impl Conversation {
             }
             for part in a.parts.iter().rev() {
                 let AssistantPartKind::Tool(tool) = &part.kind else { continue };
-                if tool.status != WireToolStatus::Running {
+                if tool.status != WireToolStatus::Running || tool.shell_gone {
                     continue;
                 }
                 let started = tool.ran_ms.or(tool.created_ms);
@@ -550,10 +552,11 @@ impl Conversation {
         &self.messages
     }
 
-    /// The Code Mode script call that started within a moment of `started` (a Code Mode job
+    /// The one Code Mode script call that started within a moment of `started` (a Code Mode job
     /// whose run no call named), leaving out calls in `taken`.
     pub(super) fn script_call_near(&self, started: i64, taken: &[&str]) -> Option<String> {
-        self.messages
+        let near = self
+            .messages
             .iter()
             .filter_map(|msg| match &msg.body {
                 MessageBody::Assistant(a) => Some(a.parts.iter()),
@@ -567,32 +570,30 @@ impl Conversation {
                 _ => None,
             })
             .filter(|&(_, gap)| gap <= 3000)
-            .min_by_key(|&(_, gap)| gap)
             .map(|(tool, _)| tool.id.clone())
+            .collect::<Vec<_>>();
+        // Two scripts that started together cannot be told apart: neither is taken.
+        match &near[..] {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
     }
 
-    /// A shell call whose end event was lost, at its turn's end: it ended as its shell did.
-    pub(super) fn settle_shell_call(&mut self, call: &str, failed: bool, at: Option<i64>) {
-        let Some(id) = self.messages.iter().rev().find_map(|msg| match &msg.body {
-            MessageBody::Assistant(a) => a
-                .parts
-                .iter()
-                .any(|p| matches!(&p.kind, AssistantPartKind::Tool(t) if t.id == call && !t.is_settled() && !t.is_codemode()))
-                .then(|| msg.id.clone()),
-            _ => None,
-        }) else {
-            return;
-        };
-        let Some(a) = self.assistant_mut(&id) else { return };
-        for part in &mut a.parts {
-            if let AssistantPartKind::Tool(tool) = &mut part.kind
-                && tool.id == call
-            {
-                tool.status = if failed { WireToolStatus::Error } else { WireToolStatus::Completed };
-                tool.completed_ms = tool.completed_ms.or(at);
+    /// The turn ended and the shell `shell` had exited, but its call's end event was lost: the
+    /// call no longer counts as running in the working line and the Shells tab. Its status and
+    /// output wait for the history; this is no live change that would make that read stale.
+    pub(super) fn mark_shell_gone(&mut self, shell: &str) {
+        for msg in &mut self.messages {
+            let MessageBody::Assistant(a) = &mut msg.body else { continue };
+            for part in &mut a.parts {
+                if let AssistantPartKind::Tool(tool) = &mut part.kind
+                    && !tool.is_settled()
+                    && tool.shell_id.as_deref() == Some(shell)
+                {
+                    tool.shell_gone = true;
+                }
             }
         }
-        self.touch(&id);
     }
 
     /// The loaded tool call with this ID, newest message first.
@@ -2125,6 +2126,8 @@ fn merge_wire_part(
                 if tool.inner_calls.is_empty() && !prev.inner_calls.is_empty() && !tool.is_settled() {
                     tool.inner_calls = prev.inner_calls;
                 }
+                tool.shell_id = tool.shell_id.or(prev.shell_id);
+                tool.shell_gone = prev.shell_gone && !tool.is_settled();
             }
             AssistantPart { key, slot, kind: AssistantPartKind::Tool(tool) }
         }

@@ -120,16 +120,6 @@ fn in_foreground(conversation: &Conversation, jobs: &jobs::Jobs, job: &jobs::Job
     !job.script && tool.is_codemode() && jobs.running().any(|j| j.script && j.call.as_deref() == Some(call))
 }
 
-/// Whether a shell's end event says it failed; None while it has none.
-fn job_failed(state: crate::opencode_chat::panels::ChildState) -> Option<bool> {
-    use crate::opencode_chat::panels::ChildState as State;
-    match state {
-        State::Finished => Some(false),
-        State::Failed | State::Stopped => Some(true),
-        _ => None,
-    }
-}
-
 fn children_request(parent: &str, cursor: Option<String>) -> Request {
     match cursor {
         Some(cursor) => Request::ChildrenPage { parent: parent.into(), cursor },
@@ -978,12 +968,10 @@ impl Chat {
                             .unwrap_or_else(|| format!("idle_{outcome}"));
                         self.conversation.record_execution_end_notice(synthetic_id, outcome, step_err, created_ms);
                     }
-                    // OpenCode settles every call before the turn ends: a shell call whose end
-                    // event was lost ended as its shell did.
-                    for job in self.jobs.all().iter().filter(|j| !j.script) {
-                        if let (Some(call), Some(failed)) = (job.call.as_deref(), job_failed(job.state)) {
-                            self.conversation.settle_shell_call(call, failed, job.ended);
-                        }
+                    // A call whose own shell (by its shell ID) has exited no longer counts as
+                    // running; the history read below says how it ended.
+                    for job in self.jobs.all().iter().filter(|j| !j.script && j.ended_for_good()) {
+                        self.conversation.mark_shell_gone(&job.id);
                     }
                     if self.conversation.has_unsettled_tools(None) {
                         self.refresh_unsettled_tools(effects);
@@ -1635,7 +1623,8 @@ impl Chat {
                     // A passing failure: keep the jobs as they are and ask again, backing off.
                     Err(_) => {
                         self.jobs_failures = self.jobs_failures.saturating_add(1);
-                        let delay = JOB_RETRY_DELAY.saturating_mul(1 << self.jobs_failures.min(5).saturating_sub(1));
+                        let doublings = self.jobs_failures.saturating_sub(1).min(5);
+                        let delay = JOB_RETRY_DELAY.saturating_mul(1 << doublings);
                         self.jobs_check_at = Some(now + delay.min(JOB_CHECK_INTERVAL));
                     }
                 }
@@ -3486,20 +3475,41 @@ impl Chat {
             let taken: Vec<&str> =
                 self.jobs.all().iter().filter(|j| j.script).filter_map(|j| j.call.as_deref()).collect();
             if let Some(call) = self.conversation.script_call_near(started, &taken) {
-                self.jobs.set_call(&run, &call);
+                self.jobs.infer_call(&run, &call);
             }
         }
         let mut ask = false;
+        // A reconnect left a shell Unknown; its call then said it moved to the background.
+        let revived: Vec<String> = self
+            .jobs
+            .all()
+            .iter()
+            .filter(|j| !j.script && j.state == super::panels::ChildState::Unknown && !j.in_background())
+            .filter(|j| {
+                j.call.as_deref().and_then(|c| self.conversation.tool_call(c)).is_some_and(|t| {
+                    t.is_settled()
+                        && t.shell_status.as_deref() == Some("running")
+                        && t.shell_id.as_deref().is_none_or(|s| s == j.id)
+                })
+            })
+            .map(|j| j.id.clone())
+            .collect();
+        for id in revived {
+            self.jobs.revive(false, &id);
+        }
         let running: Vec<(bool, String)> = self.jobs.running().map(|j| (j.script, j.id.clone())).collect();
         for (script, id) in running {
             let Some(job) = self.jobs.all().iter().find(|j| j.script == script && j.id == id) else { continue };
             if in_foreground(&self.conversation, &self.jobs, job) {
                 continue;
             }
+            // The call's end speaks for this shell only when it is this shell's call (a provider
+            // can reuse a call ID in a retried message).
             let ended = job
                 .call
                 .as_deref()
                 .and_then(|c| self.conversation.tool_call(c))
+                .filter(|t| t.shell_id.as_deref().is_none_or(|s| s == job.id))
                 .and_then(|t| Some((t.shell_ended()?, t.completed_ms)));
             match ended {
                 Some((failed, at)) if !script => {
@@ -3515,10 +3525,10 @@ impl Chat {
         } else if ask {
             self.read_jobs(effects);
         }
-        let background = self.jobs.running().any(|j| j.in_background());
-        if !background && self.jobs_failures == 0 {
-            self.jobs_check_at = None;
-        } else if self.jobs_check_at.is_none() && background {
+        // Nothing in the background: nothing to check or retry.
+        if !self.jobs.running().any(|j| j.in_background()) {
+            (self.jobs_check_at, self.jobs_failures) = (None, 0);
+        } else if self.jobs_check_at.is_none() {
             self.jobs_check_at = Some(now + JOB_CHECK_INTERVAL);
         }
     }

@@ -5211,31 +5211,191 @@ fn the_check_is_disarmed_when_the_last_background_job_exits() {
     assert!(h.take_call(|r| matches!(r, Request::Jobs { .. })).is_none());
 }
 
-#[test]
-fn a_known_shell_exit_ends_its_call_at_the_turns_end_when_its_end_event_is_lost() {
-    // 07-stop-interrupt: the shell is killed, its call's `session.tool.failed` is lost, and the
-    // history read cannot say more.
-    let mut h = working("ses_001");
+/// 07-stop-interrupt's shell: called, its progress names the shell, then the shell is killed.
+fn killed_shell(h: &mut Harness, msg: &str, call_id: &str, shell: &str, at: i64) {
     let command = "python -c \"import time; time.sleep(15)\"";
-    call(&mut h, "msg_1", "call_1", "shell", json!({"command": command}), 10);
-    live(&mut h, "shell.created", 11, shell_job("sh_1", "call_1", command, 11));
-    live(&mut h, "shell.exited", 20, json!({"id": "sh_1", "status": "killed"}));
+    call(h, msg, call_id, "shell", json!({"command": command}), at);
+    live(h, "shell.created", at + 1, shell_job(shell, call_id, command, at + 1));
+    ended(h, "session.tool.progress", msg, call_id, at + 1, json!({"shellID": shell}));
+    live(h, "shell.exited", at + 5, json!({"id": shell, "status": "killed"}));
+}
+
+fn interrupted(h: &mut Harness, msg: &str, at: i64) {
+    live(
+        h,
+        "session.step.failed",
+        at,
+        json!({"sessionID": "ses_001", "assistantMessageID": msg, "error": {"type": "aborted", "message": "Step interrupted"}}),
+    );
+    live(h, "session.execution.interrupted", at, json!({"sessionID": "ses_001", "reason": "user"}));
+}
+
+#[test]
+fn a_killed_shell_stays_killed_when_a_generic_job_completion_follows() {
+    use crate::opencode_chat::panels::ChildState;
+    // 07-stop-interrupt.jsonl:37-42: shell.exited (killed), experimental.job.updated
+    // (completed) for the same shell, then session.tool.failed.
+    let mut h = working("ses_001");
+    killed_shell(&mut h, "msg_1", "call_1", "sh_1", 10);
+    let update = json!({"info": {"kind": "shell", "id": "sh_1", "sessionID": "ses_001", "status": "completed", "title": "python", "time": {"started": 11, "completed": 16}, "shellID": "sh_1", "command": "python"}});
+    live(&mut h, "experimental.job.updated", 16, update);
+    assert_eq!(h.chat.jobs.all()[0].state, ChildState::Stopped);
     live(
         &mut h,
-        "session.step.failed",
-        21,
-        json!({"sessionID": "ses_001", "assistantMessageID": "msg_1", "error": {"type": "aborted", "message": "Step interrupted"}}),
+        "session.tool.failed",
+        17,
+        json!({"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_1", "error": {"type": "tool.execution", "message": "Command interrupted by the user"}}),
     );
-    live(&mut h, "session.execution.interrupted", 21, json!({"sessionID": "ses_001", "reason": "user"}));
+    interrupted(&mut h, "msg_1", 18);
     assert_eq!(tool_states(&h), [("Bash".to_owned(), ToolState::Failed)]);
-    if let Some((read, _)) = h.take_call(|r| matches!(r, Request::Messages { cursor: None, .. })) {
-        h.reply(read, Err(RequestError::Unreadable("cut".into())));
-    }
+    assert_eq!(h.chat.jobs.all()[0].state, ChildState::Stopped);
+}
+
+#[test]
+fn a_known_shell_exit_stops_a_lost_calls_running_but_only_history_says_how_it_ended() {
+    use crate::opencode_chat::panels::ChildState;
+    // The same sequence with session.tool.failed lost: nothing is marked successful (or failed)
+    // by inference; the call stops counting as running and the history read gives its end.
+    let mut h = working("ses_001");
+    killed_shell(&mut h, "msg_1", "call_1", "sh_1", 10);
+    let update = json!({"info": {"kind": "shell", "id": "sh_1", "sessionID": "ses_001", "status": "completed", "shellID": "sh_1", "command": "python"}});
+    live(&mut h, "experimental.job.updated", 16, update);
+    interrupted(&mut h, "msg_1", 18);
+    assert_eq!(tool_states(&h), [("Bash".to_owned(), ToolState::Running)], "its status waits for the history");
     assert!(h.status.panels.shells.iter().all(|s| !s.state.active()), "{:?}", h.status.panels.shells);
-    assert!(!tool_states(&h).iter().any(|(_, s)| *s == ToolState::Running));
-    // A later history read with the call's real end still wins.
-    live(&mut h, "session.execution.started", 30, json!({"sessionID": "ses_001"}));
-    live(&mut h, "session.execution.succeeded", 31, json!({"sessionID": "ses_001"}));
+    assert_eq!(h.status.panels.shells[0].state, ChildState::Unknown);
+    // The recovery read is still sent, and its reply (arriving after the turn's end) is applied.
+    let (read, _) = h.take_call(|r| matches!(r, Request::Messages { cursor: None, .. })).expect("history read");
+    let tool = json!({"type": "tool", "id": "call_1", "name": "shell", "state": {"status": "error", "input": {"command": "python"}, "error": {"type": "tool.execution", "message": "Command interrupted by the user"}}, "time": {"created": 10, "ran": 10, "completed": 17}});
+    h.reply(read, Ok(history_with("msg_1", tool)));
+    assert_eq!(tool_states(&h), [("Bash".to_owned(), ToolState::Failed)]);
+    let output = h.items.values().find_map(|i| match &i.kind {
+        ItemKind::Tool { card, .. } => Some(format!("{card:?}")),
+        _ => None,
+    });
+    assert!(output.is_some_and(|o| o.contains("interrupted by the user")), "the real error arrives");
+    assert_eq!(h.status.panels.shells[0].state, ChildState::Failed);
+
+    // A failed read leaves nothing running either.
+    let mut h = working("ses_001");
+    killed_shell(&mut h, "msg_1", "call_1", "sh_1", 10);
+    interrupted(&mut h, "msg_1", 18);
+    let (read, _) = h.take_call(|r| matches!(r, Request::Messages { cursor: None, .. })).expect("history read");
+    h.reply(read, Err(RequestError::Unreadable("cut".into())));
+    assert!(h.status.panels.shells.iter().all(|s| !s.state.active()), "{:?}", h.status.panels.shells);
+}
+
+#[test]
+fn a_retried_calls_running_shell_is_not_ended_by_the_earlier_attempts_exit() {
+    // Attempt one's shell (sh_1) was killed; the retried message reuses the call ID with its
+    // own shell (sh_2), whose end the turn's end does not know.
+    let mut h = working("ses_001");
+    killed_shell(&mut h, "msg_1", "call_1", "sh_1", 10);
+    live(
+        &mut h,
+        "session.tool.failed",
+        16,
+        json!({"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_1", "error": {"type": "aborted", "message": "x"}}),
+    );
+    live(&mut h, "session.step.started", 20, json!({"sessionID": "ses_001", "assistantMessageID": "msg_2"}));
+    call(&mut h, "msg_2", "call_1", "shell", json!({"command": "python"}), 21);
+    live(&mut h, "shell.created", 22, shell_job("sh_2", "call_1", "python", 22));
+    ended(&mut h, "session.tool.progress", "msg_2", "call_1", 22, json!({"shellID": "sh_2"}));
+    interrupted(&mut h, "msg_2", 30);
+    let running: Vec<_> = h.status.panels.shells.iter().filter(|s| s.state.active()).map(|s| s.started).collect();
+    assert_eq!(running, [Some(22)], "{:?}", h.status.panels.shells);
+}
+
+#[test]
+fn a_shell_unknown_after_a_reconnect_comes_back_when_its_call_moves_it_to_the_background() {
+    let mut h = working("ses_001");
+    call(&mut h, "msg_1", "call_1", "shell", json!({"command": "gh run watch 7"}), 10);
+    live(&mut h, "shell.created", 11, shell_job("sh_1", "call_1", "gh run watch 7", 11));
+    h.feed(Input::Link(LinkState::Lost));
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    let running = json!({"type": "tool", "id": "call_1", "name": "shell", "state": {"status": "running", "input": {"command": "gh run watch 7"}}, "time": {"created": 10, "ran": 10}});
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, request) in pending {
+        if matches!(request, Request::Messages { .. }) {
+            h.reply(ticket, Ok(history_with("msg_1", running.clone())));
+        } else if request == Request::Active {
+            h.reply(ticket, Ok(json!({"data": {"ses_001": {"type": "running"}}})));
+        } else {
+            h.pending.push((ticket, request));
+        }
+    }
+    h.reply_all_sync_empty("ses_001");
+    // The list read after the sync leaves out the foreground shell.
+    let (list, _) = h.take_call(|r| matches!(r, Request::Jobs { .. })).expect("read after the sync");
+    h.reply(list, Ok(listed(&[])));
+    assert!(running_titles(&h).contains(&"gh run watch 7".to_owned()), "its call still runs");
+    // The call returns and leaves its shell running in the background.
+    let data = json!({"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_1", "metadata": {"status": "running", "shellID": "sh_1"}});
+    let event = json!({"type": "session.tool.success", "created": 20, "data": data});
+    h.feed(Input::Event { generation: 2, event });
+    let (list, _) = h.take_call(|r| matches!(r, Request::Jobs { .. })).expect("the list is asked");
+    h.reply(list, Ok(listed(&[("sh_1", "gh run watch 7")])));
+    assert_eq!(running_titles(&h), ["gh run watch 7"]);
+}
+
+#[test]
+fn a_run_id_replaces_a_script_found_by_its_start_and_two_close_starts_pair_neither() {
+    let script = |id: &str, started: i64| json!({"info": {"kind": "codemode", "id": id, "sessionID": "ses_001", "status": "running", "title": "Code Mode script", "time": {"started": started}}});
+    let call_of = |h: &Harness, run: &str| h.chat.jobs.all().iter().find(|j| j.id == run).and_then(|j| j.call.clone());
+    // Two scripts 40 ms apart and a job 10 ms after the second: which one is not known.
+    let mut h = working("ses_001");
+    call(&mut h, "msg_1", "call_a", "execute", json!({"code": "a"}), 1_000);
+    call(&mut h, "msg_1", "call_b", "execute", json!({"code": "b"}), 1_040);
+    live(&mut h, "experimental.job.updated", 1_050, script("cm_a", 1_050));
+    assert_eq!(call_of(&h, "cm_a"), None);
+    // OpenCode's run ID names it.
+    live(
+        &mut h,
+        "session.tool.durable",
+        1_060,
+        json!({"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_a", "data": {"runID": "cm_a"}}),
+    );
+    assert_eq!(call_of(&h, "cm_a").as_deref(), Some("call_a"));
+
+    // One script near: taken by its start, then corrected by the run ID.
+    let mut h = working("ses_001");
+    call(&mut h, "msg_1", "call_b", "execute", json!({"code": "b"}), 1_040);
+    live(&mut h, "experimental.job.updated", 1_050, script("cm_a", 1_050));
+    assert_eq!(call_of(&h, "cm_a").as_deref(), Some("call_b"));
+    call(&mut h, "msg_1", "call_a", "execute", json!({"code": "a"}), 1_000);
+    live(
+        &mut h,
+        "session.tool.durable",
+        1_060,
+        json!({"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_a", "data": {"runID": "cm_a"}}),
+    );
+    assert_eq!(call_of(&h, "cm_a").as_deref(), Some("call_a"));
+}
+
+#[test]
+fn a_failing_list_is_not_retried_once_no_background_job_remains() {
+    let mut h = working("ses_001");
+    live(&mut h, "shell.created", 11, shell_job("sh_1", "call_1", "gh run watch 7", 11));
+    let busy = || RequestError::Refused { status: 503, tag: String::new(), message: "busy".into() };
+    // The back-off doubles from 5 seconds up to two minutes.
+    let mut delays = Vec::new();
+    for _ in 0..7 {
+        let (list, _) = h.take_call(|r| matches!(r, Request::Jobs { .. })).expect("asked");
+        h.reply(list, Err(busy()));
+        let at = h.chat.jobs_check_at.expect("retry armed");
+        delays.push(at.duration_since(h.now).as_secs());
+        h.advance(at.duration_since(h.now));
+        h.feed(Input::Tick);
+    }
+    assert_eq!(delays, [5, 10, 20, 40, 80, 120, 120]);
+    let (list, _) = h.take_call(|r| matches!(r, Request::Jobs { .. })).expect("asked");
+    h.reply(list, Err(busy()));
+    // The last background job exits: the failing server is no longer asked.
+    live(&mut h, "shell.exited", 900, json!({"id": "sh_1", "exit": 0, "status": "exited"}));
+    assert_eq!(h.chat.jobs_check_at, None);
+    h.advance(Duration::from_secs(600));
+    h.feed(Input::Tick);
+    assert!(h.take_call(|r| matches!(r, Request::Jobs { .. })).is_none());
 }
 
 #[test]
