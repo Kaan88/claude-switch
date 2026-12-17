@@ -465,6 +465,25 @@ fn details_and_tabs_stay_above_scrolling_cards() {
 }
 
 #[test]
+fn agent_scroll_range_ends_at_the_last_card_edge() {
+    let mut pane = busy_panel();
+    render_at(&mut pane, true, H, 1.);
+    let viewport = pane.panel.cards.viewport;
+    assert_eq!(viewport.h, super::CHILD_H);
+    pane.wheel(viewport.cx(), viewport.cy(), 0., -10000., Instant::now());
+    render_at(&mut pane, true, H, 1.);
+    assert_eq!(hit_y(&pane, PanelHit::Child(19)), viewport.y);
+    assert_eq!(pane.panel.child_rect().unwrap().h, super::CHILD_H);
+
+    pane.status.panels.children.truncate(1);
+    render_at(&mut pane, true, H, 1.);
+    assert_eq!(pane.panel.cards.viewport.h, super::CHILD_H);
+    assert_eq!(pane.panel.cards.max, 0.);
+    assert_eq!(pane.panel.cards.offset, 0.);
+    assert!(pane.panel.cards.bar.is_none());
+}
+
+#[test]
 fn exact_region_boundaries_and_scroll_anchors() {
     let mut panel = super::SidePanel::default();
     let body = |h| Rect::new(8., 39., 279., h);

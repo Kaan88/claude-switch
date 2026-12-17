@@ -766,8 +766,7 @@ impl SidePanel {
                 }
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
-                    let frame = Rect::new(r.x, r.y, r.w, r.h - agent_card::GAP);
-                    let hot = add_hit(frame, PanelHit::Child(*i)) || panels.viewing.as_ref() == Some(&c.id);
+                    let hot = add_hit(r, PanelHit::Child(*i)) || panels.viewing.as_ref() == Some(&c.id);
                     let model = c
                         .model
                         .as_ref()
@@ -789,7 +788,7 @@ impl SidePanel {
                         (c.started > 0).then_some(c.started),
                         c.ended,
                     );
-                    draw_card(p, pal, frame, card, hot, true);
+                    draw_card(p, pal, r, card, hot, true);
                 }
                 RailRow::Shell(i) => {
                     let shell = &panels.shells[*i];
@@ -800,8 +799,7 @@ impl SidePanel {
                         shell.started,
                         shell.ended,
                     );
-                    let frame = Rect::new(r.x, r.y, r.w, r.h - agent_card::GAP);
-                    draw_card(p, pal, frame, card, false, false);
+                    draw_card(p, pal, r, card, false, false);
                 }
                 RailRow::Todo { index, label, status, expanded } => {
                     let row_r = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
@@ -976,12 +974,12 @@ impl SidePanel {
                 (!c.state.active(), std::cmp::Reverse(c.started))
             });
             for i in order {
-                out.push(CHILD_H + agent_card::GAP, RailRow::Child(i));
+                out.push_card(CHILD_H, RailRow::Child(i));
             }
         }
         if side == Side::Shells {
             for i in 0..panels.shells.len() {
-                out.push(agent_card::HEAD + agent_card::BOTTOM + agent_card::GAP + 21., RailRow::Shell(i));
+                out.push_card(agent_card::HEAD + agent_card::BOTTOM + 21., RailRow::Shell(i));
             }
         }
         if side == Side::Tasks && !panels.todos.is_empty() {
@@ -1376,6 +1374,13 @@ struct RailRows {
 }
 
 impl RailRows {
+    fn push_card(&mut self, h: f32, row: RailRow) {
+        if !self.items.is_empty() {
+            self.height += agent_card::GAP;
+        }
+        self.push(h, row);
+    }
+
     fn push(&mut self, h: f32, row: RailRow) {
         self.items.push((self.height, h, row));
         self.height += h;
