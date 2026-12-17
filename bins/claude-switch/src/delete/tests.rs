@@ -493,7 +493,7 @@ fn queued_handover_delete_rechecks_coverage_under_lock() {
     let mut text = std::fs::read_to_string(&r.transcript).unwrap();
     text.push_str("{\"type\":\"user\",\"uuid\":\"u-late\",\"message\":{\"role\":\"user\",\"content\":\"late\"}}\n");
     put(&r.transcript, &text);
-    let guard = DeleteGuard { canonical: Some(canonical), stamp: None, coverage: Some(stamp), carry_copy: None };
+    let guard = DeleteGuard { canonical: Some(canonical), coverage: Some(stamp), ..Default::default() };
     r.st.start_delete_guarded(now, ID, "Old".into(), true, Some("The handover session started."), guard);
     r.st.settle_delete_jobs(now);
     assert!(r.transcript.is_file(), "late turn must be caught under the delete lock");
@@ -975,6 +975,9 @@ fn account_fork(complete: bool, provenance: bool) -> (Real, u64) {
     }
     copied.push(turn(NEW, "last", complete.then_some("first")));
     put(&dest, &lines(copied));
+    put(&dest.with_extension("").join("subagents/agent-1.jsonl"), "{}\n");
+    put(&r.folder.join("tool-results/result.txt"), "output");
+    put(&dest.with_extension("").join("tool-results/result.txt"), "output");
     let mut copy = session(&r.st, NEW, &dest);
     copy.owner_uuid = Some("b".into());
     r.st.by_id.insert(NEW.into(), r.st.sessions.len());
@@ -1089,6 +1092,56 @@ fn closed_account_fork_cannot_adopt_before_or_after_verification_starts() {
 }
 
 #[test]
+fn account_fork_keeps_the_original_when_saved_files_are_missing_or_different() {
+    for missing_output in [true, false] {
+        let (mut r, _) = account_fork(true, true);
+        let folder = r.folder.with_file_name(NEW);
+        if missing_output {
+            std::fs::remove_file(folder.join("tool-results/result.txt")).unwrap();
+        } else {
+            put(&folder.join("subagents/agent-1.jsonl"), "[]\n");
+        }
+        r.st.toggle_pin(0);
+        finish_account_fork(&mut r);
+        r.kept();
+        assert!(r.st.marks.pinned(NEW));
+        assert!(r.st.marks.handed_over_to(ID).is_none());
+        assert_eq!(std::fs::read_to_string(r.folder.join("tool-results/result.txt")).unwrap(), "output");
+        let message = r.info().1;
+        assert!(message.contains("saved tool outputs") && message.contains("subagent transcripts"), "{message}");
+    }
+}
+
+#[test]
+fn account_fork_rechecks_saved_files_under_the_delete_lock() {
+    let (mut r, _) = account_fork(true, true);
+    let original = r.st.sessions[0].clone();
+    let copy = r.st.sessions[r.st.by_id[NEW]].clone();
+    let before = crate::auto_handover::stamp(&original.file).unwrap();
+    let verified = crate::auto_handover::stamp(&copy.file).unwrap();
+    assert!(claude_switch_core::duplicates::sibling_folder_covered(&original.file, &copy.file));
+    put(&r.folder.join("tool-results/late.txt"), "late");
+    r.st.adopt_copy(&original, &copy, before, verified);
+    r.kept();
+    assert!(r.info().1.contains("saved tool outputs"));
+}
+
+#[test]
+fn account_fork_with_a_matching_uuid_but_no_message_keeps_the_original() {
+    let (mut r, _) = account_fork(true, true);
+    let dest = &r.st.sessions[r.st.by_id[NEW]].file;
+    let text = std::fs::read_to_string(dest).unwrap();
+    let mut records: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let first = records.iter_mut().find(|r| r["uuid"] == "first").unwrap();
+    first["message"].as_object_mut().unwrap().remove("content").unwrap();
+    put(dest, &records.iter().map(|r| format!("{r}\n")).collect::<String>());
+    finish_account_fork(&mut r);
+    r.kept();
+    assert!(r.st.marks.handed_over_to(ID).is_none());
+    assert!(r.info().1.contains("full conversation history"));
+}
+
+#[test]
 fn incomplete_account_forks_get_the_name_and_pin_but_never_recycle() {
     for (complete, provenance) in [(false, false), (false, true), (true, false)] {
         let (mut r, _) = account_fork(complete, provenance);
@@ -1129,7 +1182,7 @@ fn an_adopted_account_copy_deletes_the_original_only_as_it_was_checked() {
 {\"type\":\"user\",\"message\":{\"content\":\"more\"}}
 ",
     );
-    r.st.adopt_copy(&original, &copy, stamp);
+    r.st.adopt_copy(&original, &copy, stamp, crate::auto_handover::stamp(&copy_file).unwrap());
     r.kept();
     assert_eq!(r.st.marks.name(NEW), Some(title.as_str()), "named as the original");
     assert_eq!(r.st.marks.handed_over_to(ID), Some(NEW));
@@ -1144,7 +1197,8 @@ fn an_adopted_account_copy_deletes_the_original_only_as_it_was_checked() {
     );
     let copy = session(&r.st, NEW, &copy_file);
     let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
-    r.st.adopt_copy(&original, &copy, stamp);
+    put(&copy_file.with_extension("").join("subagents/agent-1.jsonl"), "{}\n");
+    r.st.adopt_copy(&original, &copy, stamp, crate::auto_handover::stamp(&copy_file).unwrap());
     r.deleted();
 }
 

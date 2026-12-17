@@ -133,6 +133,30 @@ fn a_rewind_to_the_first_prompt_hides_the_whole_earlier_conversation() {
 }
 
 #[test]
+fn copy_coverage_requires_valid_matching_message_types_and_normalized_content() {
+    let history = |record: &Value| {
+        let mut h = ConversationHistory::default();
+        h.record(0, record);
+        h
+    };
+    let original = json!({"type":"assistant","uuid":"a","parentUuid":null,"sessionId":"old","timestamp":"then",
+        "message":{"role":"assistant","content":[{"type":"text","text":"answer"}]}});
+    let copy = json!({"type":"assistant","uuid":"a","parentUuid":null,"sessionId":"new","timestamp":"now",
+        "message":{"content":[{"text":"answer","type":"text"}],"role":"assistant"}});
+    assert!(history(&copy).covers(&mut history(&original)));
+    let mut changed = copy.clone();
+    changed["type"] = json!("user");
+    assert!(!history(&changed).covers(&mut history(&original)));
+    let mut changed = copy.clone();
+    changed["message"]["content"][0]["text"] = json!("different");
+    assert!(!history(&changed).covers(&mut history(&original)));
+    let mut missing = copy;
+    missing["message"].as_object_mut().unwrap().remove("content");
+    assert!(!history(&missing).covers(&mut history(&original)));
+    assert!(!history(&missing).covers(&mut history(&missing)));
+}
+
+#[test]
 fn a_rewind_before_the_first_turn_leaves_no_history_to_prove_a_copy() {
     let mut original = ConversationHistory::default();
     original.record(0, &json!({"type":"system","uuid":"start","parentUuid":null}));

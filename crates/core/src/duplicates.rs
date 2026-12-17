@@ -337,17 +337,7 @@ impl Transcript {
         if is_bookkeeping(kind, v) {
             return true;
         }
-        let metadata = matches!(kind, "custom-title" | "last-prompt" | "agent-setting");
-        let recognized = match kind {
-            "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
-            "attachment" => !v["attachment"].is_null(),
-            "system" => v["subtype"].as_str().is_some_and(|s| CONVERSATION_SYSTEM.contains(&s)),
-            "queue-operation" => v["operation"].as_str() == Some("enqueue"),
-            _ => metadata,
-        };
-        if !recognized {
-            return false;
-        }
+        let Some(digest) = record_digest(v) else { return false };
         let cwd = if v["cwd"].is_null() {
             None
         } else {
@@ -368,11 +358,9 @@ impl Transcript {
             let Some(id) = record_id(v, field) else { return false };
             *slot = id.map(Box::from);
         }
-        let mut h = Context::new(&SHA256);
-        hash_record(v, &mut h);
-        self.turns.push(Record { digest: finish_sha256(h), cwd, uuid, links });
+        self.turns.push(Record { digest, cwd, uuid, links });
 
-        if metadata {
+        if matches!(kind, "custom-title" | "last-prompt" | "agent-setting") {
             return true;
         }
 
@@ -481,6 +469,25 @@ fn finish_sha256(context: Context) -> [u8; 32] {
 fn hash_str(h: &mut Context, s: &str) {
     h.update(&(s.len() as u64).to_le_bytes());
     h.update(s.as_bytes());
+}
+
+/// Validate and hash a conversation record for duplicate and account-copy
+/// checks. The type is part of the digest, even for identical message bodies.
+pub(crate) fn record_digest(v: &Value) -> Option<[u8; 32]> {
+    let recognized = match v["type"].as_str()? {
+        "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
+        "attachment" => !v["attachment"].is_null(),
+        "system" => v["subtype"].as_str().is_some_and(|s| CONVERSATION_SYSTEM.contains(&s)),
+        "queue-operation" => v["operation"].as_str() == Some("enqueue"),
+        "custom-title" | "last-prompt" | "agent-setting" => true,
+        _ => false,
+    };
+    if !recognized {
+        return None;
+    }
+    let mut h = Context::new(&SHA256);
+    hash_record(v, &mut h);
+    Some(finish_sha256(h))
 }
 
 /// Hashes the record, excluding copy-specific fields and fields compared by the matcher.

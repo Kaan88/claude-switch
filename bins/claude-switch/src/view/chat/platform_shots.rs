@@ -34,6 +34,19 @@ fn open_as_frames() {
             let frame = settled_at(&mut st, at, Size { w: 1100.0, h: 700.0, scale });
             frame.write_png(&dir.join(format!("open-as-{view}-{}.png", (scale * 100.0) as u32))).unwrap();
         }
+        if chat {
+            st.dialog = None;
+            st.report_delete(
+                at,
+                "Fix the flaky cache test",
+                crate::delete::Deleted::Kept(crate::account_copy::FILES_UNVERIFIED.into()),
+                Some("The copy has the session’s name and pin."),
+            );
+            for scale in [1.0, 1.5] {
+                let frame = settled_at(&mut st, at, Size { w: 1100.0, h: 700.0, scale });
+                frame.write_png(&dir.join(format!("open-as-kept-{}.png", (scale * 100.0) as u32))).unwrap();
+            }
+        }
     }
 }
 

@@ -46,6 +46,9 @@ pub struct DeleteGuard {
     pub canonical: Option<PathBuf>,
     pub stamp: Option<FileStamp>,
     pub coverage: Option<crate::auto_handover::Stamp>,
+    /// The account copy's transcript and its stamp at verification. Sibling
+    /// files can change without either transcript changing.
+    pub account_copy: Option<(PathBuf, crate::auto_handover::Stamp)>,
     pub carry_copy: Option<CarryCopy>,
 }
 
@@ -509,6 +512,14 @@ impl AppState {
                         return Err("The original transcript changed before deletion. Nothing was deleted.".into());
                     }
                 }
+                if let Some((copy, verified)) = &guard.account_copy {
+                    if !claude_switch_core::duplicates::sibling_folder_covered(&worker_file, copy) {
+                        return Err(crate::account_copy::FILES_UNVERIFIED.into());
+                    }
+                    if crate::auto_handover::stamp(copy) != Some(*verified) {
+                        return Err("The copy changed after Switch verified its history.".into());
+                    }
+                }
                 if let Some(cov_stamp) = guard.coverage {
                     let ok = if cov_stamp.allows_skill_tail() {
                         crate::auto_handover::covers_skill_tail(&worker_file, cov_stamp)
@@ -876,12 +887,12 @@ impl AppState {
                 let guard = DeleteGuard {
                     canonical: Some(canonical),
                     stamp: Some(stamp),
-                    coverage: None,
                     carry_copy: Some(CarryCopy {
                         title: job.title.clone(),
                         copy: job.copy.clone(),
                         copy_file: job.copy_file.clone(),
                     }),
+                    ..Default::default()
                 };
                 self.start_delete_guarded(now, &job.original, job.title, true, Some("The copy is open."), guard);
                 shown = true;

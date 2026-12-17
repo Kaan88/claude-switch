@@ -4244,10 +4244,13 @@ resume. A pending fork travels with the tab's saved approval. Closing the tab ca
 `account_copy.rs` checks the live tab before verification and again before adoption. For an
 external terminal, the same process must be the only live match for the allocated session id,
 account and folder on both checks. Recycling requires the requested id, both owners, an
-unchanged source, matching fork provenance and every user and assistant UUID retained by the
-transcript reader, including parallel tool results and turns bypassed by a late recap. The
-worker gives a partial copy three seconds to finish, retrying up to four changed versions.
-If it recognizes the copy but cannot prove its history, Switch transfers the name and pin and
+unchanged source, matching fork provenance and every user and assistant record retained by the
+transcript reader, including parallel tool results and turns bypassed by a late recap. Each must
+match by UUID and the duplicate checker's normalized digest, which includes the message type.
+The worker gives a partial transcript three seconds to finish, retrying up to four changed versions.
+The duplicate checker also requires a byte-identical file at the same relative path for every
+file in the original session folder. Switch checks this again under the delete lock. If it recognizes
+the copy but cannot verify the history or saved files, Switch transfers the name and pin and
 explains why it kept the original. Ordinary forks stay independent.
 
 Only an

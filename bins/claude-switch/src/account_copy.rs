@@ -4,7 +4,7 @@
 //! list showed both. When a tab follows such a copy, Switch treats it as the same session: the
 //! copy takes the original's name and pin, the original is marked as continued there and goes to
 //! the Recycle Bin once the copy is verified (its transcript is there, owned by another account,
-//! and holds the active conversation) and the original is unchanged since.
+//! and holds the active conversation and saved files) and the original is unchanged since.
 use std::path::Path;
 
 use crate::auto_handover::{Stamp, stamp};
@@ -152,7 +152,10 @@ const HEAD: u64 = 64 * 1024;
 enum Verification {
     Complete(Stamp),
     Keep,
+    KeepFiles,
 }
+
+pub(crate) const FILES_UNVERIFIED: &str = "Switch could not verify that the copy has all the original session’s files, including saved tool outputs and subagent transcripts.";
 
 fn account_copy(original: &Path, copy: &Path) -> Option<Verification> {
     verified_copy(original, copy, None)
@@ -187,7 +190,11 @@ fn verified_copy(original: &Path, copy: &Path, expected: Option<&Requested>) -> 
         && (expected.is_none() || new.via == ["fork"])
         && new.history.covers(&mut old.history)
     {
-        return Some(Verification::Complete(before));
+        return Some(if claude_switch_core::duplicates::sibling_folder_covered(original, copy) {
+            Verification::Complete(before)
+        } else {
+            Verification::KeepFiles
+        });
     }
 
     // Recognize a partial fork by provenance and overlap. Without provenance
@@ -221,7 +228,9 @@ fn check_written_copy(
             Some(r) => verified_copy(original, copy, Some(r)),
             None => account_copy(original, copy),
         };
-        if attempt == 4 || matches!(result, Some(Verification::Complete(_))) || (result.is_none() && deadline.is_none())
+        if attempt == 4
+            || matches!(result, Some(Verification::Complete(_) | Verification::KeepFiles))
+            || (result.is_none() && deadline.is_none())
         {
             return Some((result?, before));
         }
@@ -378,8 +387,13 @@ impl AppState {
                 Origin::Followed(_) => {}
             }
             match result {
-                Verification::Complete(stamp) => self.adopt_copy(&original, &copy, stamp),
-                Verification::Keep => self.adopt_name_only(&original, &copy),
+                Verification::Complete(stamp) => self.adopt_copy(&original, &copy, stamp, verified),
+                Verification::KeepFiles => self.adopt_name_only(&original, &copy, FILES_UNVERIFIED),
+                Verification::Keep => self.adopt_name_only(
+                    &original,
+                    &copy,
+                    "Switch could not verify the fork’s origin and full conversation history.",
+                ),
             }
             changed = true;
         }
@@ -401,7 +415,12 @@ impl AppState {
         changed
     }
 
-    fn adopt_name_only(&mut self, original: &claude_switch_core::Session, copy: &claude_switch_core::Session) {
+    fn adopt_name_only(
+        &mut self,
+        original: &claude_switch_core::Session,
+        copy: &claude_switch_core::Session,
+        why: &str,
+    ) {
         if let Err(e) = self.refresh_marks() {
             self.error("Could not read session marks", e);
             return;
@@ -415,9 +434,7 @@ impl AppState {
         self.report_delete(
             std::time::Instant::now(),
             &title,
-            crate::delete::Deleted::Kept(
-                "Switch could not verify the fork’s origin and full conversation history.".into(),
-            ),
+            crate::delete::Deleted::Kept(why.into()),
             Some("The copy has the session’s name and pin."),
         );
     }
@@ -441,6 +458,7 @@ impl AppState {
         original: &claude_switch_core::Session,
         copy: &claude_switch_core::Session,
         stamp: crate::auto_handover::Stamp,
+        verified: Stamp,
     ) {
         if let Err(e) = self.refresh_marks() {
             self.error("Could not read session marks", e);
@@ -450,7 +468,12 @@ impl AppState {
         self.carry_to_copy(&original.id, &title, &copy.id, &copy.file);
         if self.original_unchanged(&original.id, stamp) {
             let canonical = std::fs::canonicalize(&original.file).ok();
-            let guard = crate::delete::DeleteGuard { canonical, stamp: None, coverage: Some(stamp), carry_copy: None };
+            let guard = crate::delete::DeleteGuard {
+                canonical,
+                coverage: Some(stamp),
+                account_copy: Some((copy.file.clone(), verified)),
+                ..Default::default()
+            };
             self.start_delete_guarded(
                 std::time::Instant::now(),
                 &original.id,
@@ -494,9 +517,9 @@ mod tests {
         check_retained_turns(
             &[
                 json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"content":"one"}}),
-                json!({"type":"assistant","uuid":"a1","parentUuid":"u1"}),
+                json!({"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"content":"first"}}),
                 json!({"type":"user","uuid":"u2","parentUuid":"a1","message":{"content":"two"}}),
-                json!({"type":"assistant","uuid":"a2","parentUuid":"u2"}),
+                json!({"type":"assistant","uuid":"a2","parentUuid":"u2","message":{"content":"second"}}),
                 json!({"type":"system","subtype":"away_summary","uuid":"n","parentUuid":"a1"}),
             ],
             2..4,
@@ -509,11 +532,11 @@ mod tests {
         check_retained_turns(
             &[
                 json!({"type":"user","uuid":"u","parentUuid":null,"message":{"content":"run both"}}),
-                json!({"type":"assistant","uuid":"c1","parentUuid":"u"}),
-                json!({"type":"assistant","uuid":"c2","parentUuid":"c1"}),
+                json!({"type":"assistant","uuid":"c1","parentUuid":"u","message":{"content":[{"type":"tool_use","id":"t1"}]}}),
+                json!({"type":"assistant","uuid":"c2","parentUuid":"c1","message":{"content":[{"type":"tool_use","id":"t2"}]}}),
                 json!({"type":"user","uuid":"r1","parentUuid":"c1","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}),
                 json!({"type":"user","uuid":"r2","parentUuid":"c2","message":{"content":[{"type":"tool_result","tool_use_id":"t2"}]}}),
-                json!({"type":"assistant","uuid":"a","parentUuid":"r2"}),
+                json!({"type":"assistant","uuid":"a","parentUuid":"r2","message":{"content":"both ran"}}),
             ],
             3..4,
         );
@@ -554,9 +577,11 @@ mod tests {
         let dir = crate::testing::Scratch::created("account-chain");
         let original = dir.join("old.jsonl");
         let copy = dir.join("new.jsonl");
-        let user = json!({"type":"user","uuid":"u","parentUuid":null,"sessionId":"new"});
-        let reply = json!({"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"new"});
-        let last = json!({"type":"user","uuid":"last","parentUuid":"boundary","sessionId":"new"});
+        let user = json!({"type":"user","uuid":"u","parentUuid":null,"sessionId":"new","message":{"content":"hello"}});
+        let reply =
+            json!({"type":"assistant","uuid":"a","parentUuid":"u","sessionId":"new","message":{"content":"reply"}});
+        let last =
+            json!({"type":"user","uuid":"last","parentUuid":"boundary","sessionId":"new","message":{"content":"last"}});
         let boundary = json!({"type":"system","uuid":"boundary","parentUuid":null,"logicalParentUuid":"a"});
         let mut source = vec![
             owner("a"),

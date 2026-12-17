@@ -284,7 +284,7 @@ impl Active {
 #[derive(Default)]
 pub struct ConversationHistory {
     active: Active,
-    turns: Vec<String>,
+    turns: Vec<(String, Option<[u8; 32]>)>,
     uncertain: bool,
 }
 
@@ -328,14 +328,18 @@ impl ConversationHistory {
         }
         if turn {
             self.uncertain |= value.get("parentUuid").is_none();
-            self.turns.push(id.into());
+            self.turns.push((id.into(), crate::duplicates::record_digest(value)));
         }
     }
 
     /// All retained user and assistant UUIDs, in transcript order.
     pub fn retained(&mut self) -> impl Iterator<Item = &str> {
+        self.retained_messages().map(|(id, _)| id.as_str())
+    }
+
+    fn retained_messages(&mut self) -> impl Iterator<Item = &(String, Option<[u8; 32]>)> {
         self.active.finish();
-        self.turns.iter().filter(|id| !self.active.hides(self.active.nodes[*id].offset)).map(String::as_str)
+        self.turns.iter().filter(|(id, _)| !self.active.hides(self.active.nodes[id].offset))
     }
 
     /// Require the retained turns in order and consistent links where the two
@@ -345,9 +349,11 @@ impl ConversationHistory {
             return false;
         }
         let covered = {
-            let mut copied = self.retained();
-            let mut retained = original.retained().peekable();
-            retained.peek().is_some() && retained.all(|id| copied.any(|other| other == id))
+            let mut copied = self.retained_messages();
+            let mut retained = original.retained_messages().peekable();
+            // A UUID alone can identify a partial fork. Two invalid records
+            // must never compare equal as evidence for recycling.
+            retained.peek().is_some() && retained.all(|turn| turn.1.is_some() && copied.any(|other| other == turn))
         };
         covered
             && original.active.nodes.iter().all(|(id, node)| {
