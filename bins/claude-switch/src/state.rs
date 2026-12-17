@@ -352,6 +352,13 @@ pub struct AppState {
     pub scan_job: Option<Job<Scan>>,
     pub running_job: Option<Job<crate::source::ActivityScan>>,
     pub running_ids: HashSet<String>,
+    /// When each running record was last read (Unix ms), by process: the scan that read it.
+    /// A tab's session is known named as of its own record's read, not of a later scan of
+    /// another process (`identify_tabs`, `Pane::note_named`).
+    pub running_seen: HashMap<u32, i64>,
+    /// When the running scan in flight (`running_job`) and the full scan (`scan_job`) started.
+    running_scan_ms: Option<i64>,
+    full_scan_ms: Option<i64>,
     /// Lowercase session ids seen at more than one distinct physical path across accounts.
     pub ambiguous_ids: HashSet<String>,
     /// Each session's last verified account from the launch history, by lowercase id, with the
@@ -570,6 +577,9 @@ impl AppState {
             scan_job: None,
             running_job: None,
             running_ids: HashSet::new(),
+            running_seen: HashMap::new(),
+            running_scan_ms: None,
+            full_scan_ms: None,
             ambiguous_ids: HashSet::new(),
             last_accounts: Default::default(),
             scanned: false,
@@ -749,6 +759,7 @@ impl AppState {
         .ok();
         if self.scan_job.is_some() {
             self.last_scan = Some(now);
+            self.full_scan_ms = Some(claude_switch_core::usage::now_ms() as i64);
             self.load_opencode_history();
         }
     }
@@ -774,8 +785,26 @@ impl AppState {
             .chain(self.selected.clone())
             .collect();
         let processes = self.wants_processes();
+        self.running_scan_ms = Some(claude_switch_core::usage::now_ms() as i64);
         self.running_job =
             Job::start(self.wake_fn(), move |_, _| source.activity(&config, files, watch, processes)).ok();
+    }
+
+    /// The running records of `pids` (all of them for `None`) were read at `at` (Unix ms).
+    pub(crate) fn note_running_seen(&mut self, pids: Option<&[u32]>, at: i64) {
+        match pids {
+            None => self.running_seen = self.running.iter().map(|r| (r.pid, at)).collect(),
+            Some(pids) => {
+                let present: HashSet<u32> = self.running.iter().map(|r| r.pid).collect();
+                self.running_seen.retain(|pid, _| present.contains(pid));
+                self.running_seen.extend(pids.iter().filter(|pid| present.contains(pid)).map(|&pid| (pid, at)));
+            }
+        }
+    }
+
+    /// The running poll's scan, for `apply_activity`: when it started, or now.
+    pub(crate) fn take_running_scan_ms(&mut self) -> i64 {
+        self.running_scan_ms.take().unwrap_or_else(|| claude_switch_core::usage::now_ms() as i64)
     }
 
     /// Takes what finished jobs give. True when something changed.
@@ -837,6 +866,8 @@ impl AppState {
         self.cancel_related();
         self.grouping.related_index = scan.related;
         self.running = scan.running;
+        let at = self.full_scan_ms.take().unwrap_or_else(|| claude_switch_core::usage::now_ms() as i64);
+        self.note_running_seen(None, at);
         self.ambiguous_ids = scan.ambiguous_ids;
         self.index_running();
         self.statuses = scan.statuses.into_iter().collect();

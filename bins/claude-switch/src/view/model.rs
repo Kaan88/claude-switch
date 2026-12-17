@@ -11,7 +11,8 @@ use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
 use claude_switch_core::transcript::{
-    Changes, Item, ItemId, ItemKind, NoticeKind, Picture, Reader, Subagent, Task, TaskStatus, ToolState,
+    AgentEnd, Changes, EndSource, Item, ItemId, ItemKind, NoticeKind, Picture, Reader, Subagent, Task, TaskStatus,
+    ToolState,
 };
 use mdshared_text::image::Image;
 use mdshared_ui::thumbs::MemoryCache;
@@ -355,6 +356,47 @@ impl RunningCounts {
     }
 }
 
+/// An agent as it was when the terminal's list showed its row in a state: its recorded end, its
+/// newest record's time and its unanswered model call then, and when the row was seen so (Unix
+/// ms). Record times, not the order the reader delivered them in, tell what is newer: a reader
+/// that idled catches up later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSeen {
+    end: Option<(AgentEnd, EndSource)>,
+    activity: Option<i64>,
+    request: Option<i64>,
+    at: i64,
+}
+
+fn activity_ms(agent: &Subagent) -> Option<i64> {
+    agent.last_activity_at.as_deref().and_then(claude_switch_core::transcript::timestamp_ms)
+}
+
+impl AgentSeen {
+    fn of(agent: &Subagent, at: i64) -> Self {
+        Self { end: agent.end, activity: activity_ms(agent), request: agent.request_ms, at }
+    }
+
+    /// An end recorded since the row turned Running: another kind, or the same kind once the
+    /// agent wrote newer records (it ran again and ended again) and its own file shows no call or
+    /// model request open. An old end the files still hold (a sidecar's mark, with no newer
+    /// notification known) is no second end while the agent visibly works.
+    fn ended_since(&self, agent: &Subagent) -> bool {
+        let again = activity_ms(agent).is_some_and(|at| self.activity.is_none_or(|was| at > was))
+            && !agent.tool_pending
+            && agent.request_ms.is_none();
+        agent.end.is_some() && (agent.end != self.end || again)
+    }
+
+    /// The agent recorded something after the stop was seen: a record or a model call that is
+    /// new since then and dated later (one written before it and read late is no resumption, and
+    /// one already there is none either, whatever its date says).
+    fn active_since(&self, agent: &Subagent) -> bool {
+        let later = |now: Option<i64>, was: Option<i64>| now.is_some_and(|at| at > self.at) && now != was;
+        later(activity_ms(agent), self.activity) || later(agent.request_ms, self.request)
+    }
+}
+
 pub struct Model {
     pub(super) awaiting_monitors: bool,
     pub(super) running: RunningCounts,
@@ -367,6 +409,19 @@ pub struct Model {
     /// The agents the terminal's agent list shows, by id, as Chat last read it (only while the
     /// session runs in this tab).
     pub listed: BTreeMap<String, Listed>,
+    /// Per agent the list shows, the agent as it was when its row took its state (`AgentSeen`):
+    /// evidence newer than that outranks the row (`listed_state`). A row read again with the same
+    /// state keeps it: other output redrawing the list is no newer evidence. `None` for an agent
+    /// the transcript did not know yet.
+    listed_seen: BTreeMap<String, Option<AgentSeen>>,
+    /// Agents the list showed stopped, as they were then: once the row is cleared, the stop stands
+    /// until the agent records something newer (a stop may leave no end mark, and an unanswered
+    /// call must not make it Running again). Kept per session for the process's life (`Pane`).
+    stopped_seen: BTreeMap<String, AgentSeen>,
+    /// A model call sent before this time (Unix ms) is another process's: the tab's process
+    /// attached to the session later, by `/resume` (`Pane::sync_parent`). Only that evidence is
+    /// cut there; the background work a `/resume` carries keeps the process's start.
+    request_floor: i64,
     parent: super::agent_status::Parent,
     pub tasks: Vec<Task>,
     pub agent: Option<String>,
@@ -519,6 +574,9 @@ impl Model {
             agents: vec![],
             agent_roster: 0,
             listed: BTreeMap::new(),
+            listed_seen: BTreeMap::new(),
+            stopped_seen: BTreeMap::new(),
+            request_floor: i64::MIN,
             parent: Default::default(),
             tasks: vec![],
             agent: None,
@@ -733,7 +791,50 @@ impl Model {
     }
     /// What Chat says about an agent: see `agent_status`.
     pub fn agent_status(&self, agent: &Subagent) -> Status {
-        Status::of(agent, self.listed.get(&agent.id).copied(), self.parent)
+        Status::with_floor(agent, self.listed_state(agent), self.parent, self.request_floor)
+    }
+
+    /// What the terminal's agent list says about `agent`, as far as it still holds: a Running row
+    /// gives way to an end recorded since the row took that state, a stopped row to a record or
+    /// model call dated after the stop was seen (the list may not be readable again, as under a
+    /// question), and a stopped row since cleared stays a stop until such newer activity.
+    pub fn listed_state(&self, agent: &Subagent) -> Option<Listed> {
+        let seen = self.listed_seen.get(&agent.id).and_then(Option::as_ref);
+        match self.listed.get(&agent.id) {
+            Some(Listed::Running) if seen.is_some_and(|seen| seen.ended_since(agent)) => None,
+            Some(Listed::Stopped) if seen.is_some_and(|seen| seen.active_since(agent)) => None,
+            Some(&state) => Some(state),
+            None if agent.end.is_none()
+                && self.stopped_seen.get(&agent.id).is_some_and(|seen| !seen.active_since(agent)) =>
+            {
+                Some(Listed::StoppedEarlier)
+            }
+            None => None,
+        }
+    }
+
+    /// See `request_floor`; true when it changed.
+    pub(super) fn set_request_floor(&mut self, floor: i64) -> bool {
+        if self.request_floor == floor {
+            return false;
+        }
+        self.request_floor = floor;
+        self.refresh_running_agents();
+        self.revision += 1;
+        true
+    }
+
+    /// The stops the list showed in this session (`stopped_seen`), for the pane to keep while it
+    /// reads another session.
+    pub(super) fn take_stops(&mut self) -> BTreeMap<String, AgentSeen> {
+        std::mem::take(&mut self.stopped_seen)
+    }
+
+    /// Stops kept from an earlier visit of this session (`take_stops`).
+    pub(super) fn keep_stops(&mut self, stops: BTreeMap<String, AgentSeen>) {
+        self.stopped_seen = stops;
+        self.refresh_running_agents();
+        self.revision += 1;
     }
 
     pub(super) fn replace_agents(&mut self, next: Vec<Subagent>) {
@@ -788,7 +889,7 @@ impl Model {
     }
 
     pub fn recorded_agent_status(&self, agent: &Subagent) -> Status {
-        Status::recorded(agent, self.listed.get(&agent.id).copied())
+        Status::recorded(agent, self.listed_state(agent))
     }
 
     /// Whether an agent holds the goal, handover and send gates: running by explicit evidence
@@ -803,10 +904,37 @@ impl Model {
 
     /// The terminal's agent list as just read; true when that changed what Chat shows.
     pub fn set_listed(&mut self, listed: BTreeMap<String, Listed>) -> bool {
-        if self.listed == listed {
+        self.set_listed_at(listed, claude_switch_core::usage::now_ms() as i64)
+    }
+
+    /// `set_listed`, the list read at `now` (Unix ms).
+    pub(super) fn set_listed_at(&mut self, listed: BTreeMap<String, Listed>, now: i64) -> bool {
+        let mut seen = BTreeMap::new();
+        let mut stopped = self.stopped_seen.clone();
+        for (id, state) in &listed {
+            // The same state as before: what it was compared with stands.
+            let kept = self.listed.get(id).filter(|&old| old == state).and_then(|_| self.listed_seen.get(id).cloned());
+            let now = match kept {
+                Some(Some(kept)) => Some(kept),
+                _ => self.agents.iter().find(|a| &a.id == id).map(|a| AgentSeen::of(a, now)),
+            };
+            match (state, &now) {
+                (Listed::Stopped, Some(now)) => {
+                    stopped.insert(id.clone(), now.clone());
+                }
+                (Listed::Stopped, None) => {}
+                _ => {
+                    stopped.remove(id);
+                }
+            }
+            seen.insert(id.clone(), now);
+        }
+        if self.listed == listed && self.listed_seen == seen && self.stopped_seen == stopped {
             return false;
         }
         self.listed = listed;
+        self.listed_seen = seen;
+        self.stopped_seen = stopped;
         self.refresh_running_agents();
         self.revision += 1;
         true
@@ -846,6 +974,9 @@ impl Model {
             agents: vec![],
             agent_roster: 0,
             listed: BTreeMap::new(),
+            listed_seen: BTreeMap::new(),
+            stopped_seen: BTreeMap::new(),
+            request_floor: i64::MIN,
             parent: Default::default(),
             tasks: vec![],
             agent: None,

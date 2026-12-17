@@ -180,3 +180,72 @@ fn merged_records_replace_those_of_the_same_processes_in_a_scans_order() {
     super::merge_running(&mut running, &[5], Vec::new());
     assert!(!running.iter().any(|r| r.pid == 5), "a record that is gone is let go");
 }
+
+/// Re-check of 79b6a388 (2026-12-17): a running poll that finds the records unchanged dates a
+/// tab's session as named only from the tab's own process's record. Another process naming the
+/// session the tab's own record no longer names does not.
+#[test]
+fn an_unchanged_poll_dates_only_a_tab_whose_own_record_names_its_session() {
+    let scratch = crate::testing::Scratch::created("cs-identity-unchanged");
+    let cwd = scratch.to_path_buf();
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let cli = scratch.join("cli");
+    let (tab, pid) = sleeping_tab(&mut app, &cli, &cwd);
+    let transcript = crate::view::handover_transcript(&cli, &cwd, A);
+    let pane = app.new_session_pane(crate::view::model::Source::File(transcript), cwd.clone());
+    app.tabs.get_mut(tab).unwrap().pane = Some(pane);
+    let named = |app: &AppState| app.tabs.get(tab).unwrap().pane.as_ref().unwrap().named_ms();
+    let poll = |app: &mut AppState, running: Vec<Running>| {
+        app.apply_activity(crate::source::ActivityScan { running, updates: Vec::new(), processes: None })
+    };
+    let other = Running { pid: pid + 100_000, ..record(pid, &cwd) };
+    app.running = vec![other.clone()];
+    app.running_ids = [A.to_owned()].into();
+    poll(&mut app, vec![other.clone()]);
+    assert_eq!(named(&app), None, "another process names the session, not this tab's");
+    let own = vec![other, record(pid, &cwd)];
+    app.running = own.clone();
+    let before = claude_switch_core::usage::now_ms() as i64;
+    poll(&mut app, own);
+    assert!(named(&app).is_some_and(|at| at >= before), "its own record, read by this poll");
+
+    let _ = app.tabs.get(tab).unwrap().term.pty.as_ref().unwrap().kill();
+    app.tabs.list.clear();
+}
+
+/// Re-check of 79b6a388 (2026-12-17): a synchronous read of the records is dated from when it
+/// started, not from when it returned.
+#[test]
+fn a_synchronous_read_is_dated_from_its_start() {
+    let before = claude_switch_core::usage::now_ms() as i64;
+    let ((), at) = super::timed(|| std::thread::sleep(Duration::from_millis(60)));
+    let after = claude_switch_core::usage::now_ms() as i64;
+    assert!(at >= before && at <= after - 50, "{before} {at} {after}");
+}
+
+/// Re-check of a2bc7d4c (2026-12-17): rereading one tab's records (a rename or an identity check
+/// in that tab) leaves when every other process's record was read as it was, so re-identifying
+/// the other tabs from the merged records does not make their stale identity look fresh.
+#[test]
+fn a_record_read_for_another_process_leaves_this_ones_read_time() {
+    let at = |id: &str, pid| Running {
+        session_id: id.into(),
+        pid,
+        app: App::Cli,
+        account: "main".into(),
+        cwd: Default::default(),
+        version: None,
+    };
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.running = vec![at("a", 5), at("b", 9)];
+    app.note_running_seen(None, 100);
+    super::merge_running(&mut app.running, &[9], vec![at("b2", 9)]);
+    app.note_running_seen(Some(&[9]), 200);
+    let seen = |id, pid: u32| super::live_seen(&app.running, &app.running_seen, id, |p| p == pid);
+    assert_eq!(seen("a", 5), Some(100), "the other tab's record keeps its read time");
+    assert_eq!(seen("b2", 9), Some(200));
+    assert_eq!(seen("a", 9), None, "another process's record says nothing of this tab");
+    super::merge_running(&mut app.running, &[5], Vec::new());
+    app.note_running_seen(Some(&[5]), 300);
+    assert!(!app.running_seen.contains_key(&5), "a record that is gone is let go");
+}

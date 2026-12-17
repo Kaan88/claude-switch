@@ -325,7 +325,32 @@ fn has_rows(rows: &[String], text: &str) -> bool {
         })
 }
 
+/// Reads what the terminal's agent list says into the model, for every place agents show; true
+/// when that changed what shows. The screen is parsed again only once the terminal drew something
+/// or the agents' names changed since the last read, and never for a session with no agents.
+pub(in crate::view::chat) fn sync_listed(pane: &mut crate::view::Pane, term: &crate::term::Term) -> bool {
+    use std::hash::{Hash, Hasher};
+    if pane.model.agents.is_empty() {
+        return false;
+    }
+    let mut names = std::hash::DefaultHasher::new();
+    for agent in &pane.model.agents {
+        (&agent.id, &agent.agent_type, &agent.description).hash(&mut names);
+    }
+    let key = (term.changes, pane.chat.output_epoch, names.finish());
+    if pane.chat.listed_read == Some(key) {
+        return false;
+    }
+    pane.chat.listed_read = Some(key);
+    #[cfg(test)]
+    {
+        pane.chat.list_reads += 1;
+    }
+    background::listed(&pane.model, &term.screen).is_some_and(|listed| pane.model.set_listed(listed))
+}
+
 /// The agents the terminal's list shows: see `background::listed`.
+#[cfg(test)]
 pub(super) fn listed_agents(
     model: &Model,
     screen: &Screen,

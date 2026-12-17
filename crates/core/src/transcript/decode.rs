@@ -5,6 +5,9 @@ pub(super) struct AgentCalls {
     /// Claude Code may write the blocks of one assistant message as separate records.
     message: Option<String>,
     pending: HashMap<String, Option<i64>>,
+    /// When the newest model call with no answer yet was sent (its `api-request` record's time,
+    /// or the known lower bound for an undated one).
+    request: Option<i64>,
 }
 
 impl AgentCalls {
@@ -14,6 +17,10 @@ impl AgentCalls {
 
     pub(super) fn newest_pending_ms(&self) -> Option<i64> {
         self.pending.values().flatten().copied().max()
+    }
+
+    pub(super) fn request_ms(&self) -> Option<i64> {
+        self.request
     }
 
     fn begin_message(&mut self, id: Option<&str>) {
@@ -31,7 +38,8 @@ impl AgentCalls {
 /// Claude Code's "[Request interrupted by user]" an Esc; anything else means it was mid-step.
 /// `turn_ended` is set by a tool result flagged `toolEndsTurn` (a hand-back call that ends the
 /// agent's turn with no text after it) and cleared by the agent's next assistant or user record (attachments and
-/// system records leave it set).
+/// system records leave it set). An `api-request` record is a model call sent; the agent's next
+/// assistant or user record answers or ends it.
 pub(super) fn agent_line(
     info: &mut Subagent,
     end: &mut Option<AgentEnd>,
@@ -40,7 +48,12 @@ pub(super) fn agent_line(
     floor_ms: Option<i64>,
     bytes: &[u8],
 ) {
-    let Some((kind, line)) = message_line_with_meta(bytes) else { return };
+    let Some((kind, line)) = message_line_with_meta(bytes) else {
+        if let Some(sent) = request_sent(bytes) {
+            tools.request = sent.or(floor_ms);
+        }
+        return;
+    };
     let message = &line["message"];
     let content = &message["content"];
     let mut has_result = false;
@@ -54,6 +67,9 @@ pub(super) fn agent_line(
     }
     if flag(&line, "isMeta") {
         return;
+    }
+    if matches!(kind, LineKind::Assistant | LineKind::User) {
+        tools.request = None;
     }
     if let Some(time) = line["timestamp"].as_str() {
         info.started_at.get_or_insert_with(|| time.into());
@@ -93,6 +109,24 @@ pub(super) fn agent_line(
         }
         LineKind::System | LineKind::Attachment => {}
     }
+}
+
+/// An `api-request` record: Claude Code (2.1.325 to 2.1.340 seen) writes one into an agent's
+/// transcript as it sends a model call (`type`, `timestamp`, `id`, `params`, `tail`, ...), and the
+/// answer's assistant record names that `id` in `requestRef`. Its time; `Some(None)` when undated.
+fn request_sent(bytes: &[u8]) -> Option<Option<i64>> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        #[serde(rename = "type")]
+        kind: String,
+        timestamp: Option<String>,
+    }
+    // Most other records (blobs, shapes) are skipped without parsing.
+    if !bytes.windows(13).any(|w| w == b"\"api-request\"") {
+        return None;
+    }
+    let request: Request = serde_json::from_slice(bytes).ok()?;
+    (request.kind == "api-request").then(|| request.timestamp.as_deref().and_then(timestamp_ms))
 }
 
 pub(super) enum Plan {

@@ -77,8 +77,26 @@ impl AppState {
     ) -> bool {
         let running_changed = self.running != running;
         self.running = running;
+        let seen = self.take_running_scan_ms();
+        self.note_running_seen(None, seen);
         if running_changed {
             self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
+        } else {
+            // Every record was read by this scan and is as when each tab was last identified: a
+            // tab whose own process's record still names its session had it named at the scan,
+            // and a later move to another session (`/resume`) comes after it.
+            let named: Vec<(usize, i64)> = self
+                .tabs
+                .list
+                .iter()
+                .enumerate()
+                .filter_map(|(i, tab)| Some((i, self.own_record_seen(tab)?)))
+                .collect();
+            for (i, at) in named {
+                if let Some(pane) = self.tabs.list[i].pane.as_mut() {
+                    pane.note_named(at);
+                }
+            }
         }
         // The Claude Code version of a tab's new process, and one whose record was not written
         // yet at the last look (`cc_update::versions`).

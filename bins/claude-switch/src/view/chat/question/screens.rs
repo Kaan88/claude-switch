@@ -49,6 +49,9 @@ const LIST_SELECT: &str = "↑/↓ to select";
 const LIST_VIEW: &str = "enter to view";
 const LIST_STOP: &str = "x to stop";
 const LIST_CLEAR: &str = "x to clear";
+/// The input's hint row after an agent was stopped (2.1.332, `agents_closed`), with the list
+/// under it: read for the agents' states, never driven.
+const LIST_RESUME: &str = "↓ to resume subagent";
 /// The empty input's placeholder while Claude Code shows an agent, before its name.
 const VIEWING: &str = "Message @";
 /// How many rows above its footer a panel's card copies when it cannot tell where the panel
@@ -2034,6 +2037,16 @@ fn agent_row(row: &str) -> Option<(bool, AgentRow)> {
 
 /// The agent list under the input box, and where its keys are; `None` for anything else.
 pub(super) fn agent_list(screen: &Screen) -> Option<AgentList> {
+    list_under_input(screen, false)
+}
+
+/// The agent list as read for its rows' states only: also under the hint row offering to resume
+/// a stopped agent, which Chat never drives the list from (`agent_list` says `None` there).
+pub(super) fn agent_list_states(screen: &Screen) -> Option<AgentList> {
+    list_under_input(screen, true)
+}
+
+fn list_under_input(screen: &Screen, resume: bool) -> Option<AgentList> {
     let (_, bottom) = input_box(screen)?;
     // The hint row ends with the effort ("◐ medium · /effort") after a gap, also while the list
     // has the keys (2.1.332, `agent-message`): only what comes before the gap is the hint.
@@ -2052,6 +2065,7 @@ pub(super) fn agent_list(screen: &Screen) -> Option<AgentList> {
         _ if parts.iter().any(|p| p == LIST_MANAGE || p.starts_with(&format!("{LIST_MANAGE} "))) => ListKeys::Input,
         // Manual mode replaces the manage hint while editing an agent message.
         _ if has("esc to stop") && hint.contains("manual mode on") => ListKeys::Input,
+        _ if resume && has(LIST_RESUME) => ListKeys::Input,
         _ => return None,
     };
     // A notice (usage, a tip) may sit between the hint row and the list.

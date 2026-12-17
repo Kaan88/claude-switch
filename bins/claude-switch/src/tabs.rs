@@ -279,10 +279,23 @@ impl Tab {
     }
 
     pub(crate) fn apply_live_identity(&mut self, found: Option<&str>) -> bool {
+        self.apply_live_identity_seen(found, Some(claude_switch_core::usage::now_ms() as i64))
+    }
+
+    /// As [`apply_live_identity`](Self::apply_live_identity), for a record read at `seen` (Unix
+    /// ms): the session it names is known named as of then (`Pane::note_named`).
+    pub(crate) fn apply_live_identity_seen(&mut self, found: Option<&str>, seen: Option<i64>) -> bool {
         if let Some(pane) = &mut self.pane {
             pane.note_live_record(found);
         }
-        self.apply_identity(found)
+        let changed = self.apply_identity(found);
+        if let (Some(pane), Some(found), Some(seen)) = (&mut self.pane, found, seen) {
+            let named = pane.live_session(Some(found)).unwrap_or_else(|| found.to_owned());
+            if pane.pinned_id().is_some_and(|pin| pin.eq_ignore_ascii_case(&named)) {
+                pane.note_named(seen);
+            }
+        }
+        changed
     }
 
     /// A handover whose `/clear` ran is held here for a reason the user can end (`Held`): its

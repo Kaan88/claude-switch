@@ -197,7 +197,7 @@ fn plan(tab: &Tab, now: Instant) -> Result<Step, &'static str> {
     if pane.model.agent_status(agent).ended() {
         return Err(ENDED);
     }
-    if pane.model.listed.get(&agent.id) != Some(&Listed::Running) {
+    if pane.model.listed_state(agent) != Some(Listed::Running) {
         return Err(UNLISTED);
     }
     let bytes = crate::view::chat::submission::send_bytes(&[], text).ok_or(crate::view::chat::submission::BAD_TEXT)?;

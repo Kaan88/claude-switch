@@ -1146,6 +1146,119 @@ fn the_agent_list_tells_running_and_stopped_agents_by_their_transcript_ids() {
     assert!(!listed(&mut f, AGENTS_IDLE).unwrap().contains_key("a-First pinger"));
 }
 
+/// Session view (Chat off) shows the same agents: the terminal's list is read there too, so an
+/// agent it shows running does not read "Unknown" once its transcript goes quiet (owner,
+/// 2026-12-16).
+#[test]
+fn the_agent_list_is_read_with_chat_off_too() {
+    use crate::view::agent_status::State;
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    f.agent("First pinger");
+    f.agent("Second pinger");
+    f.chat().enabled = false;
+    let states = |f: &mut Fixture| {
+        let pane = f.tab().pane.as_ref().unwrap();
+        pane.model.agents.iter().map(|a| pane.model.agent_status(a).state).collect::<Vec<_>>()
+    };
+    assert_eq!(states(&mut f), [State::Unknown, State::Unknown], "quiet files alone tell nothing");
+    f.show(AGENTS_IDLE, now);
+    assert!(f.app.progress_chat_tabs(now, true), "the shown tab repaints");
+    assert_eq!(states(&mut f), [State::Running, State::Running]);
+    assert!(f.writes().is_empty(), "read only");
+    // The input with no list under it clears what the list said, as in Chat.
+    f.show(PROMPT_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP, true);
+    assert_eq!(states(&mut f), [State::Unknown, State::Unknown]);
+}
+
+/// Review (2026-12-17): a Running row read from the list gives way to newer evidence of an end.
+/// After a stop the list stays under the hint "↓ to resume subagent", which is read for its rows;
+/// a screen that cannot be read keeps the last rows, but an end recorded since the row turned
+/// Running outranks it, also for the gates. A row that turns Running again wins (resumed).
+#[test]
+fn a_running_row_gives_way_to_a_later_stop_or_end() {
+    use claude_switch_core::transcript::{AgentEnd, EndSource};
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    f.agent("First pinger");
+    f.agent("Second pinger");
+    f.chat().enabled = false;
+    let states = |f: &mut Fixture| {
+        let pane = f.tab().pane.as_ref().unwrap();
+        pane.model.agents.iter().map(|a| pane.model.agent_status(a).word).collect::<Vec<_>>()
+    };
+    let holds = |f: &mut Fixture| {
+        let pane = f.tab().pane.as_ref().unwrap();
+        pane.model.agents.iter().map(|a| pane.model.agent_holds(a)).collect::<Vec<_>>()
+    };
+    f.show(AGENTS_IDLE, now);
+    f.app.progress_chat_tabs(now, true);
+    assert_eq!(states(&mut f), ["Running", "Running"]);
+    f.show(AGENTS_CLOSED, now);
+    f.app.progress_chat_tabs(now + STEP, true);
+    assert_eq!(states(&mut f), ["Running", "Stopped"], "the list under the resume hint");
+    assert_eq!(holds(&mut f), [true, false]);
+    // A question covers the input: the rows stand, until the first agent's end is recorded.
+    f.show(ASK_SINGLE, now);
+    f.app.progress_chat_tabs(now + STEP * 2, true);
+    assert_eq!(states(&mut f), ["Running", "Stopped"]);
+    f.tab().pane.as_mut().unwrap().model.agents[0].end = Some((AgentEnd::Failed, EndSource::Notification));
+    assert_eq!(states(&mut f), ["Failed", "Stopped"]);
+    assert_eq!(holds(&mut f), [false, false]);
+    // The same Running row read again once the question is gone is no newer than that end; the
+    // second row turned running again, which is.
+    f.show(AGENTS_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP * 3, true);
+    assert_eq!(states(&mut f), ["Failed", "Running"]);
+    // A row that turns running again after the list was gone is newer than the end (resumed).
+    f.show(PROMPT_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP * 3, true);
+    f.show(AGENTS_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP * 3, true);
+    assert_eq!(states(&mut f), ["Running", "Running"]);
+    // Re-check of 94c80dfa: once the row reads Running, other output (a title spinner) redrawing
+    // the same rows is no newer evidence than an end recorded since.
+    f.tab().pane.as_mut().unwrap().model.agents[0].end = Some((AgentEnd::Finished, EndSource::Notification));
+    f.chat().output(now, true, false);
+    f.app.progress_chat_tabs(now + STEP * 4, true);
+    assert_eq!(states(&mut f), ["Finished", "Running"]);
+    assert_eq!(holds(&mut f), [false, true]);
+}
+
+/// Review (2026-12-17): the list is parsed again only when the terminal drew something or the
+/// agents changed, and never for a session with no agents (it ran on every chat tick: pointer
+/// moves, animation wakes).
+#[test]
+fn the_agent_list_is_read_once_per_screen_and_not_without_agents() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    for chat in [false, true] {
+        let mut f = Fixture::idle();
+        f.chat().enabled = chat;
+        f.show(AGENTS_IDLE, now);
+        for i in 0..3 {
+            f.app.progress_chat_tabs(now + STEP * i, true);
+        }
+        assert_eq!(f.chat().list_reads, 0, "no agents, nothing read (Chat {chat})");
+        f.agent("First pinger");
+        f.agent("Second pinger");
+        for i in 3..6 {
+            f.app.progress_chat_tabs(now + STEP * i, true);
+        }
+        assert_eq!(f.chat().list_reads, 1, "one read for one screen (Chat {chat})");
+        f.agent("Third pinger");
+        f.app.progress_chat_tabs(now + STEP * 6, true);
+        assert_eq!(f.chat().list_reads, 2, "the agents changed (Chat {chat})");
+        f.show(AGENTS_CLOSED, now);
+        f.app.progress_chat_tabs(now + STEP * 7, true);
+        f.app.progress_chat_tabs(now + STEP * 8, true);
+        assert_eq!(f.chat().list_reads, 3, "the screen changed (Chat {chat})");
+    }
+}
+
 #[test]
 fn stop_agent_walks_the_list_one_checked_key_at_a_time() {
     use screens::recorded::*;
