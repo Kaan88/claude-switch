@@ -21,6 +21,12 @@ pub(super) struct Ancestry {
 }
 
 impl Ancestry {
+    pub(super) fn forget_child(&mut self, id: &str) {
+        // A verified edge alone cannot reconstruct the evicted display row.
+        self.edges.remove(id);
+        self.rows.remove(id);
+    }
+
     pub fn loading(&self, id: &str) -> bool {
         self.waiters.contains_key(id)
     }

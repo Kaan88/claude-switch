@@ -475,7 +475,7 @@ fn agent_scroll_range_ends_at_the_last_card_edge() {
     assert_eq!(viewport.h, super::CHILD_H);
     pane.wheel(viewport.cx(), viewport.cy(), 0., -10000., Instant::now());
     render_at(&mut pane, true, H, 1.);
-    assert_eq!(hit_y(&pane, PanelHit::Child(19)), viewport.y);
+    assert_eq!(hit_y(&pane, PanelHit::Child("child_19".into())), viewport.y);
     assert_eq!(pane.panel.child_rect().unwrap().h, super::CHILD_H);
 
     Arc::make_mut(&mut pane.status.panels.children).truncate(1);
@@ -582,7 +582,7 @@ fn magic_arrival_and_resizing_keep_the_same_partial_card() {
         let first = pane.panel.child_rect().unwrap();
         assert!((first.h - (super::CHILD_H - 40.)).abs() < 0.001);
         assert_eq!(first.y, pane.panel.cards.viewport.y);
-        assert_eq!(pane.panel.hit(first.cx(), first.cy()), Some(PanelHit::Child(3)));
+        assert_eq!(pane.panel.hit(first.cx(), first.cy()), Some(&PanelHit::Child("child_3".into())));
     };
     check(&mut pane, H);
     pane.status.panels.magic_sidebar = magic;
@@ -624,12 +624,12 @@ fn short_panel_scrolls_from_context_to_last_card() {
     let mut pane = busy_panel();
     render_at(&mut pane, true, 190., 1.);
     let context = PanelHit::Fold(Section::Context);
-    let top = hit_y(&pane, context);
+    let top = hit_y(&pane, context.clone());
     let rail = pane.panel.rail_rect;
     pane.panel.wheel(rail.cx(), rail.cy(), -10000.);
     render_at(&mut pane, true, 190., 1.);
     assert!(!pane.panel.hits.iter().any(|(_, h)| *h == context));
-    assert!(hit_y(&pane, PanelHit::Child(19)) > top);
+    assert!(hit_y(&pane, PanelHit::Child("child_19".into())) > top);
     pane.panel.wheel(rail.cx(), rail.cy(), 10000.);
     render_at(&mut pane, true, 190., 1.);
     assert_eq!(hit_y(&pane, context), top);

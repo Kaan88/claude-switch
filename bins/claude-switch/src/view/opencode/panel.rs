@@ -80,13 +80,13 @@ pub(super) enum PanelEvent {
     Command(Command),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PanelHit {
     ToggleChip,
     CloseRail,
     Tab(Side),
     Fold(Section),
-    Child(usize),
+    Child(String),
     Todo(usize),
     File(usize),
     RefreshDiff,
@@ -296,8 +296,8 @@ impl SidePanel {
         None
     }
 
-    fn hit(&self, x: f32, y: f32) -> Option<PanelHit> {
-        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+    fn hit(&self, x: f32, y: f32) -> Option<&PanelHit> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h)
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> PanelEvent {
@@ -313,8 +313,8 @@ impl SidePanel {
             }
         }
         let next = self.hit(x, y);
-        if next != self.hover {
-            self.hover = next;
+        if next != self.hover.as_ref() {
+            self.hover = next.cloned();
             return PanelEvent::Redraw;
         }
         PanelEvent::None
@@ -350,7 +350,7 @@ impl SidePanel {
             }
         }
         if let Some(h) = self.hit(x, y) {
-            self.pressed = Some(h);
+            self.pressed = Some(h.clone());
             return Some(PanelEvent::Redraw);
         }
         Some(PanelEvent::None)
@@ -379,7 +379,7 @@ impl SidePanel {
             return Some(PanelEvent::Redraw);
         }
         let pressed = self.pressed.take()?;
-        if self.hit(x, y) != Some(pressed) {
+        if self.hit(x, y) != Some(&pressed) {
             return Some(PanelEvent::Redraw);
         }
         match pressed {
@@ -404,9 +404,11 @@ impl SidePanel {
                 }
                 Some(PanelEvent::Redraw)
             }
-            PanelHit::Child(idx) => {
-                Some(PanelEvent::Command(Command::ViewChild(Some(panels.children.get(idx)?.id.clone()))))
+            // The snapshot may have changed even before the next draw updates the hits.
+            PanelHit::Child(id) if panels.children.iter().any(|c| c.id == id) => {
+                Some(PanelEvent::Command(Command::ViewChild(Some(id))))
             }
+            PanelHit::Child(_) => Some(PanelEvent::Redraw),
             PanelHit::Todo(idx) => {
                 if !self.expanded_todos.remove(&idx) {
                     self.expanded_todos.insert(idx);
@@ -606,8 +608,8 @@ impl SidePanel {
                 r,
                 State {
                     selected: self.selected(panels) == side,
-                    hot: self.hover == Some(hit),
-                    pressed: self.pressed == Some(hit),
+                    hot: self.hover.as_ref() == Some(&hit),
+                    pressed: self.pressed.as_ref() == Some(&hit),
                 },
             );
             let y = r.y.max(start);
@@ -623,7 +625,7 @@ impl SidePanel {
         for (region, hit) in [(&mut self.details, PanelHit::DetailsScroll), (&mut self.cards, PanelHit::CardsScroll)] {
             if let Some(bar) = region.bar {
                 let dragging = region.grab.is_some();
-                let hot = dragging || (allow_hover && self.hover == Some(hit));
+                let hot = dragging || (allow_hover && self.hover.as_ref() == Some(&hit));
                 let alpha = region.visibility.observe(region.offset, hot, now, motion);
                 // Keep a cue for details that continue below the fold.
                 let alpha = if hit == PanelHit::DetailsScroll || self.shared_prefix.is_some() {
@@ -691,10 +693,11 @@ impl SidePanel {
         let mut add_hit = |r: Rect, hit: PanelHit| -> bool {
             let y = r.y.max(body.y);
             let h = r.bottom().min(body.bottom()) - y;
+            let hot = allow_hover && self.hover.as_ref() == Some(&hit);
             if h > 0.0 {
                 self.hits.push((Rect::new(r.x, y, r.w, h), hit));
             }
-            allow_hover && self.hover == Some(hit)
+            hot
         };
 
         for (y, h, row) in &rows.items {
@@ -766,7 +769,7 @@ impl SidePanel {
                 }
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
-                    let hot = add_hit(r, PanelHit::Child(*i)) || panels.viewing.as_ref() == Some(&c.id);
+                    let hot = add_hit(r, PanelHit::Child(c.id.clone())) || panels.viewing.as_ref() == Some(&c.id);
                     let model = c
                         .model
                         .as_ref()
@@ -911,7 +914,7 @@ impl SidePanel {
                 RailRow::RetryButton { label, hit } => {
                     let bw = (p.measure(Face::Semibold, 11.0, label) + 16.0).ceil();
                     let br = Rect::new(r.x + 6.0, r.y + 2.0, bw.min((r.w - 12.0).max(0.0)), 22.0);
-                    let hot = add_hit(br, *hit);
+                    let hot = add_hit(br, hit.clone());
                     p.frame(br, 5.0, if hot { pal.hover } else { pal.bar }, look::edge(pal));
                     p.text_center(Face::Semibold, 11.0, br, label, pal.text);
                 }

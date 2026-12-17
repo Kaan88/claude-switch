@@ -3184,6 +3184,38 @@ fn find_returns_to_the_root_draft_when_opened_from_the_composer() {
 }
 
 #[test]
+fn an_evicted_agent_card_cannot_open_its_replacement() {
+    use crate::opencode_chat::panels::Child;
+    let now = Instant::now();
+    for repaint in [false, true] {
+        let port = FakePort::new();
+        let mut pane = navigation_pane(&port, now);
+        let mut status = ready_status();
+        Arc::make_mut(&mut status.panels.children).push(Child { id: "ses_old".into(), ..Default::default() });
+        port.push_status(status.clone());
+        pane.drain();
+        let draw = |pane: &mut OpenCodePane| draw_frame(pane, &dark_pal(), 1100., 700., 1., now);
+        draw(&mut pane);
+        let agents = pane.panel.tab_rect(crate::view::chat::Side::Agents).unwrap();
+        click(&mut pane, agents, now);
+        draw(&mut pane);
+        let r = pane.panel.child_rect().unwrap();
+        pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), now);
+        Arc::make_mut(&mut status.panels.children)[0].id = "ses_new".into();
+        port.push_status(status);
+        pane.drain();
+        if repaint {
+            draw(&mut pane);
+        }
+        pane.pointer_release(r.cx(), r.cy(), Button::Left, Mods::default(), now);
+        assert!(port.take_commands().is_empty());
+        draw(&mut pane);
+        click(&mut pane, r, now);
+        assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_new".into()))]);
+    }
+}
+
+#[test]
 fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
     use crate::opencode_chat::panels::Child;
     use crate::view::chat::Side;

@@ -4448,6 +4448,37 @@ fn child_queue_no_end_timestamp_does_not_pin_old_generations() {
 }
 
 #[test]
+fn evicting_a_verified_child_requires_a_fresh_lookup_for_its_details() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    h.chat.children.archived.insert("ses_old".into(), "ses_root".into());
+    for title in ["Original", "Recovered"] {
+        h.chat.children.request_path("ses_old");
+        h.feed(Input::Tick);
+        let (check, _) = h.take_call(|r| matches!(r, Request::Session { session } if session=="ses_old")).unwrap();
+        h.reply(check, Ok(json!({"data":{"id":"ses_old","parentID":"ses_root","agent":"reviewer","title":title}})));
+        let row = h.status.panels.children.iter().find(|r| r.id == "ses_old").unwrap();
+        assert_eq!((row.name.as_str(), row.title.as_str()), ("reviewer", title));
+        if title == "Original" {
+            let empty = json!({"data":[]});
+            while let Some((ticket, _)) = h.take_call(|r| {
+                matches!(r, Request::Children { .. } | Request::Permissions { .. } | Request::Forms { .. })
+            }) {
+                h.reply(ticket, Ok(empty.clone()));
+            }
+            for i in 1..=512 {
+                let id = format!("ses_{i}");
+                h.chat.children.confirm(&id, "ses_root", &Value::Null, Some(i));
+                h.chat.children.read_page(&id, true, &empty, &[]);
+            }
+            h.feed(Input::Tick);
+            assert!(h.chat.children.archived.contains_key("ses_old"));
+        }
+    }
+}
+
+#[test]
 fn child_queue_limits_recent_ancestry_and_cost_records() {
     let mut h = Harness::new(attach_session("ses_root"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
