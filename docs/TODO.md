@@ -54,6 +54,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Quote reply from selected text** (owner, 2026-12-17, later). Selecting text in a chat message should offer a
+  simple "Quote reply" that puts the selection into the message box as a Markdown quote (`> ` on each line, then an
+  empty line and the cursor below it). Claude tabs' Chat and the OpenCode chat alike; plain text only, no extra
+  formatting.
 - **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
