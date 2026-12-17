@@ -147,8 +147,11 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
                     let (bmp, _) = draw(Icon::Claude([128; 3]), phase, under);
                     let (cx, cy) = ink_centroid(&bmp, diff);
                     let at = format!("{phase:?} {scale} {x} {cx} {cy}");
-                    // Whole-pixel snapping leaves at most half a pixel; the float sums a little more.
-                    assert!((cx - x * scale).abs() <= 0.501 && (cy - 20. * scale).abs() <= 0.501, "{at}");
+                    // Whole-pixel snapping leaves at most half a pixel by ink_centre's own
+                    // measure (white on black). Weighing the same pixels by their difference
+                    // from the tab colour moves the centre by under 0.05 px more (0.03 with
+                    // DirectWrite, 0.043 with Linux's renderer): the star is drawn identically.
+                    assert!((cx - x * scale).abs() <= 0.56 && (cy - 20. * scale).abs() <= 0.56, "{at}");
                 }
                 // Which pixels the ball covers, and how bright it gets. The grey ball
                 // never matches magenta, and its green channel is its own light.
