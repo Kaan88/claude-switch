@@ -517,9 +517,10 @@ Memory, CPU, sessions, first checks:
   hides them in the text it draws, per run of text each block holds (table cells too), never in code, HTML or link
   destinations. While a reply streams, an unfinished tag at its end (`[dro`, `§12`) waits for the rest; so does half
   a tag left where a reply was cut at 2 MiB, but only when the reply as written can still end in one. Which tags are
-  hidden is decided once per reply text and stream state, in the renderer's own reading of the reply, and kept apart
-  from the layout; the drawing, Copy and selections all come from that one decision, and a copy reads as Markdown the
-  way the drawing does (a tag glued to `~~~` leaves no fence behind). What is stored and sent is unchanged.
+  hidden is decided once per reply text and stream state, in the renderer's own reading of the reply (walking the
+  source past code marks, emphasis, links and escapes), and kept with the reply, apart from the layout; the drawing,
+  Copy and selections all come from that one decision, and a copy reads as Markdown the way the drawing does (a tag
+  glued to `~~~` leaves no fence behind). What is stored and sent is unchanged.
 
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active

@@ -22,8 +22,8 @@ pub(super) mod tags;
 enum Mode<'a> {
     Normal,
     Sent,
-    /// An OpenCode reply as written, and whether it is still arriving.
-    OpenCode(&'a str, bool),
+    /// An OpenCode reply as written, and its decision about Magic Context tags.
+    OpenCode(&'a str, &'a tags::Slot),
 }
 
 /// A paragraph that holds only this is the room kept above a code block for its header.
@@ -88,7 +88,7 @@ pub struct Preview {
     /// the Markdown a selection across blocks copies. Empty for a sent message (it is copied as typed).
     source: String,
     /// For an OpenCode reply that hides Magic Context tags: what it hides, decided once for the
-    /// drawing and every copy ([`tags::decided`]). Its source then stands for `source`.
+    /// drawing and every copy ([`tags::Slot`]).
     tags: Option<Rc<tags::Hidden>>,
     inserted: Vec<u32>,
     /// How wide its content is, in logical px: the widest line, or the whole width when a block
@@ -115,12 +115,10 @@ thread_local! {
 }
 
 /// What hiding Magic Context tags takes from an OpenCode reply, read as the conversation draws it
-/// (with header room): decided once for its text and stream state.
-fn reply_tags(raw: &str, streaming: bool) -> Option<Rc<tags::Hidden>> {
-    tags::decided(raw, streaming, || {
-        let (spaced, _) = with_header_room(raw);
-        tags::decide(&safe_document(&spaced), &spaced, streaming)
-    })
+/// (with header room). Kept in the reply's [`tags::Slot`].
+fn reply_decision(raw: &str, streaming: bool) -> Option<tags::Hidden> {
+    let (spaced, _) = with_header_room(raw);
+    tags::decide(&safe_document(&spaced), &spaced, streaming)
 }
 
 fn safe_document(raw: &str) -> Document {
@@ -1408,7 +1406,7 @@ impl Preview {
         width: f32,
         size: f32,
         files: Option<&links::Files>,
-        opencode: Option<bool>,
+        opencode: Option<&tags::Slot>,
     ) -> Self {
         let (spaced, inserted) = with_header_room(raw);
         Self::build(
@@ -1418,7 +1416,7 @@ impl Preview {
             width,
             files,
             &inserted,
-            opencode.map_or(Mode::Normal, |streaming| Mode::OpenCode(raw, streaming)),
+            opencode.map_or(Mode::Normal, |slot| Mode::OpenCode(raw, slot)),
         )
     }
 
@@ -1439,7 +1437,7 @@ impl Preview {
         // Which tags are hidden is decided once, from this reading of the reply, and kept apart
         // from the layout: the drawing, Copy and a selection across blocks leave out the same ones.
         let tags = match mode {
-            Mode::OpenCode(reply, streaming) => tags::decided(reply, streaming, || tags::decide(&doc, raw, streaming)),
+            Mode::OpenCode(reply, slot) => slot.get(reply, || tags::decide(&doc, raw, slot.streaming)),
             _ => None,
         };
         if let Some(tags) = &tags {
@@ -1517,7 +1515,7 @@ impl Preview {
             (top, end.unwrap_or(end_of_page).ceil().max(top), code, widest)
         });
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let source = if sent || tags.is_some() { String::new() } else { raw.to_owned() };
+        let source = if sent { String::new() } else { raw.to_owned() };
         Self {
             id,
             doc,
@@ -1558,12 +1556,17 @@ impl Preview {
         &self.doc.text
     }
 
-    /// The Markdown a selection across blocks copies from, and the lines of it no copy has.
-    fn markdown_source(&self) -> (&str, &[u32]) {
-        match &self.tags {
-            Some(tags) => (&tags.source, &tags.gone),
-            None => (&self.source, &[]),
-        }
+    /// The lines of the Markdown a copy has: number, text and line break. Without the room kept
+    /// for code headers, and for an OpenCode reply without the tags its drawing hides.
+    fn copy_lines(&self) -> Box<dyn Iterator<Item = (u32, &str, &str)> + '_> {
+        let lines: Box<dyn Iterator<Item = (u32, &str, &str)>> = match &self.tags {
+            Some(tags) => Box::new(tags.copy_lines(&self.source)),
+            None => Box::new(self.source.split_inclusive('\n').enumerate().map(|(i, line)| {
+                let body = line.trim_end_matches(['\n', '\r']);
+                (i as u32 + 1, body, &line[body.len()..])
+            })),
+        };
+        Box::new(lines.filter(|&(n, ..)| !self.spacer(n)))
     }
 
     /// The lines kept for a code header: no copy has them.
@@ -1574,12 +1577,8 @@ impl Preview {
     /// What Copy gives for a whole OpenCode reply that hides tags: the reply as written without
     /// them, from the same decision as the drawing. `None` when it hides none.
     pub(super) fn copy_all(&self) -> Option<String> {
-        let tags = self.tags.as_ref()?;
-        let kept = |&(i, _): &(usize, &str)| {
-            let n = i as u32 + 1;
-            !self.spacer(n) && tags.gone.binary_search(&n).is_err()
-        };
-        Some(tags.source.split_inclusive('\n').enumerate().filter(kept).map(|(_, line)| line).collect())
+        self.tags.as_ref()?;
+        Some(self.copy_lines().flat_map(|(_, body, eol)| [body, eol]).collect())
     }
 
     /// Renderer selection rectangles in the same logical coordinates as `code_blocks`.
@@ -1599,8 +1598,7 @@ impl Preview {
     /// so that lists, bold and code survive a paste. `None` inside one block, where the selected
     /// words are what the user means.
     fn markdown_of(&self, range: &Range<usize>) -> Option<String> {
-        let (source, gone) = self.markdown_source();
-        if source.is_empty() || range.is_empty() {
+        if self.source.is_empty() || range.is_empty() {
             return None;
         }
         let blocks = &self.doc.blocks;
@@ -1631,13 +1629,8 @@ impl Preview {
             .get(after..)
             .and_then(|rest| rest.iter().find(|b| b.line > blocks[last].line))
             .map_or(u32::MAX, |next| next.line.saturating_sub(1));
-        let mut lines: Vec<&str> = Vec::new();
-        for (i, line) in source.split_inclusive('\n').enumerate() {
-            let n = i as u32 + 1;
-            if n >= from && n <= to && !self.spacer(n) && gone.binary_search(&n).is_err() {
-                lines.push(line.trim_end_matches(['\n', '\r']));
-            }
-        }
+        let mut lines: Vec<&str> =
+            self.copy_lines().filter(|&(n, ..)| n >= from && n <= to).map(|(_, body, _)| body).collect();
         while lines.last().is_some_and(|l| l.trim().is_empty()) {
             lines.pop();
         }

@@ -662,6 +662,27 @@ fn opencode_a_tag_glued_to_a_fence_copies_as_drawn() {
 }
 
 #[test]
+fn opencode_relayout_never_decides_an_unchanged_reply_again() {
+    use crate::view::preview::tags::DECISIONS;
+    let mut model = Model::in_memory();
+    let answer = |s: String| Item { timestamp: None, kind: ItemKind::Assistant { markdown: s, thought: false } };
+    // More tagged replies than any small cache would hold, each needing a full decision.
+    model.set_items((0..80u64).map(|i| (ItemId { offset: i, block: 0 }, answer(format!("`code` §{i}§ reply {i}")))));
+    let mut ui = new_chat_ui(&DARK);
+    let count = || DECISIONS.with(std::cell::Cell::get);
+    draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
+    let first = count();
+    for (pal, width, scale) in [(&DARK, 700.0, 1.0), (&LIGHT, 700.0, 1.0), (&LIGHT, 900.0, 1.5), (&DARK, 800.0, 1.0)] {
+        draw_ui(&mut ui, &mut model, pal, width, 600.0, scale);
+    }
+    assert_eq!(count(), first, "a resize, scale or theme change reuses every reply's decision");
+    assert!(ui.rows.iter().filter_map(|r| r.body.as_ref()).all(|b| !b.text().contains('§')));
+    assert_eq!(model.tag_slots.len(), 80);
+    model.remove_item(ItemId { offset: 3, block: 0 });
+    assert_eq!(model.tag_slots.len(), 79, "a decision goes with its reply");
+}
+
+#[test]
 fn opencode_selection_copy_never_ends_in_an_unfinished_tag() {
     let mut model = Model::in_memory();
     model.set_streaming(&[ID_ANSWER]);

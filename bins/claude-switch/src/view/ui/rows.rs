@@ -319,6 +319,8 @@ pub(super) struct Actions {
 #[derive(Default)]
 pub(super) struct MessageActions {
     opencode: Option<BTreeSet<ItemId>>,
+    /// Each OpenCode reply's decision about Magic Context tags, kept in the model.
+    tag_slots: BTreeMap<ItemId, std::rc::Rc<super::super::preview::tags::Slot>>,
     /// Off in the Session view and in a subagent's transcript (its items are not the session's).
     pub on: bool,
     /// Rewind to here: Claude Code transcripts (and opt-in in-memory chats).
@@ -345,8 +347,9 @@ impl MessageActions {
         }
         let (answers, newest) = answer_actions(&m.items);
         let opencode = m.is_memory().then(|| m.streaming.clone());
+        let tag_slots = if m.is_memory() { m.tag_slots.clone() } else { BTreeMap::new() };
         if m.agent.is_some() {
-            return Self { answers, opencode, ..Self::default() };
+            return Self { answers, opencode, tag_slots, ..Self::default() };
         }
         let (rewind, branch) = if m.is_memory() {
             (false, BTreeSet::new())
@@ -356,6 +359,7 @@ impl MessageActions {
         Self {
             on: true,
             opencode,
+            tag_slots,
             rewind,
             rewind_all_prompts: false,
             newest,
@@ -874,8 +878,10 @@ impl Rows<'_> {
                 width,
                 size,
                 Some(files.unwrap_or(&empty)),
-                match kind {
-                    BodyKind::OpenCode(open) => Some(open),
+                match (kind, id) {
+                    (BodyKind::OpenCode(_), Id::Message(item) | Id::Tool(item)) => {
+                        self.actions.tag_slots.get(item).map(|s| &**s)
+                    }
                     _ => None,
                 },
             )))

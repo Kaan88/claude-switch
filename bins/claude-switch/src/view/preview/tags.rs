@@ -1,10 +1,11 @@
 //! Magic Context labels in OpenCode answers and reasoning only.
 //!
-//! What a reply hides is decided once for its text and stream state ([`decided`]), in one pass
-//! over the renderer's own reading of it, and kept: the drawing, Copy, a selection's Copy and the
-//! wait for the rest of a tag still arriving all come from that one [`Hidden`].
-use std::cell::RefCell;
-use std::collections::VecDeque;
+//! What a reply hides is decided once for its text and stream state, in one pass over the
+//! renderer's own reading of it, and kept with the reply in the model ([`Slot`]): the drawing,
+//! Copy, a selection's Copy and the wait for the rest of a tag still arriving all come from that
+//! one [`Hidden`], whatever the layout.
+use std::cell::OnceCell;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -12,9 +13,6 @@ use super::{BlockKind, Document, SPACER, SpanKind};
 use crate::opencode_chat::session::reducer::PART_TRUNCATED_SUFFIX;
 
 const DROPPED: &str = "[dropped ";
-/// Decisions kept for replies laid out again or shown again, newest first, and the text they hold.
-const KEPT: usize = 64;
-const KEPT_BYTES: usize = 8 << 20;
 
 fn digits(s: &str) -> usize {
     s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len()
@@ -180,14 +178,15 @@ fn from_html(doc: &Document, block: usize) -> bool {
     doc.marks.get(first).is_none_or(|m| m.text >= text.end)
 }
 
-/// What hiding takes from one reply, decided once from the renderer's own reading of it.
+/// What hiding takes from one reply, decided once from the renderer's own reading of it. It holds
+/// only what changes: the reply's text stays with the reply.
 pub(super) struct Hidden {
     /// What leaves the drawn text, sorted: ranges of `Document::text` as the reply was parsed.
     drawn: Vec<Range<usize>>,
-    /// The source the reply was parsed from without the hidden tags, line for line.
-    pub(super) source: String,
-    /// The lines of `source`, from 1, that held nothing but hidden tags: no copy has them.
-    pub(super) gone: Vec<u32>,
+    /// The lines of the source (from 1) that read otherwise without the hidden tags, sorted:
+    /// their new text without the line break, or `None` for a line no copy has (it held nothing
+    /// but hidden tags).
+    lines: Vec<(u32, Option<String>)>,
     /// Nothing of the reply is left to draw.
     empty: bool,
 }
@@ -227,98 +226,249 @@ impl Hidden {
             remap(&mut m.text);
         }
     }
+
+    /// The lines of `source` (the text [`decide`] read) a copy has, without the hidden tags: the
+    /// line's number, its text and its line break.
+    pub(super) fn copy_lines<'a>(&'a self, source: &'a str) -> impl Iterator<Item = (u32, &'a str, &'a str)> + 'a {
+        source.split_inclusive('\n').enumerate().filter_map(|(i, line)| {
+            let n = i as u32 + 1;
+            let body = line.trim_end_matches(['\n', '\r']);
+            let eol = &line[body.len()..];
+            match self.lines.binary_search_by_key(&n, |(at, _)| *at) {
+                Ok(at) => self.lines[at].1.as_deref().map(|text| (n, text, eol)),
+                Err(_) => Some((n, body, eol)),
+            }
+        })
+    }
+
+    #[cfg(test)]
+    fn stored(&self) -> usize {
+        size_of::<Self>()
+            + self.drawn.len() * size_of::<Range<usize>>()
+            + self
+                .lines
+                .iter()
+                .map(|(_, l)| size_of::<(u32, Option<String>)>() + l.as_ref().map_or(0, String::len))
+                .sum::<usize>()
+    }
+}
+
+/// One reply's decision in one stream state. The model keeps it with the reply and drops it when
+/// the reply's text or state changes or the reply goes; whichever needs it first (the row check
+/// or the layout) fills it, and every layout after that reuses it.
+pub(in crate::view) struct Slot {
+    pub(super) streaming: bool,
+    text: u64,
+    hidden: OnceCell<Option<Rc<Hidden>>>,
+}
+
+impl Slot {
+    /// `None` when nothing in `raw` can be hidden.
+    pub(in crate::view) fn new(raw: &str, streaming: bool) -> Option<Rc<Slot>> {
+        (raw.contains('§') || open_end(raw, streaming).is_some())
+            .then(|| Rc::new(Slot { streaming, text: fingerprint(raw), hidden: OnceCell::new() }))
+    }
+
+    /// The decision for `raw`, made by `decide` the first time. A slot read with another text
+    /// (never, as the model keeps them) decides afresh and keeps nothing.
+    pub(super) fn get(&self, raw: &str, decide: impl FnOnce() -> Option<Hidden>) -> Option<Rc<Hidden>> {
+        if fingerprint(raw) != self.text {
+            return decide().map(Rc::new);
+        }
+        self.hidden.get_or_init(|| decide().map(Rc::new)).clone()
+    }
+}
+
+fn fingerprint(raw: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    raw.hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How many times [`decide`] ran on this thread.
-    pub(super) static DECISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`decide`] ran on this thread, and how many steps [`walk`] took.
+    pub(in crate::view) static DECISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A reply's text, whether it was still arriving, and what it hides.
-type Decision = (String, bool, Option<Rc<Hidden>>);
-
-thread_local! {
-    static DECIDED: RefCell<VecDeque<Decision>> = const { RefCell::new(VecDeque::new()) };
-}
-
-/// What hiding takes from the reply `raw` in this stream state, kept apart from any layout:
-/// `decide` runs only the first time, and a reply laid out again (another width, scale or theme)
-/// or checked for a row reuses its decision.
-pub(super) fn decided(raw: &str, streaming: bool, decide: impl FnOnce() -> Option<Hidden>) -> Option<Rc<Hidden>> {
-    if open_end(raw, streaming).is_none() && !raw.contains('§') {
-        return None;
-    }
-    let found = DECIDED.with_borrow_mut(|kept| {
-        let at = kept.iter().position(|(text, open, _)| *open == streaming && text == raw)?;
-        let entry = kept.remove(at)?;
-        let hidden = entry.2.clone();
-        kept.push_front(entry);
-        Some(hidden)
-    });
-    if let Some(hidden) = found {
-        return hidden;
-    }
-    let hidden = decide().map(Rc::new);
-    DECIDED.with_borrow_mut(|kept| {
-        kept.push_front((raw.to_owned(), streaming, hidden.clone()));
-        let mut bytes = 0;
-        let keep = kept
-            .iter()
-            .take_while(|(text, ..)| {
-                bytes += text.len();
-                bytes <= KEPT_BYTES
-            })
-            .count()
-            .clamp(1, KEPT);
-        kept.truncate(keep);
-    });
-    hidden
-}
-
-/// Where each line of `source` starts.
-fn line_starts(source: &str) -> Vec<usize> {
-    std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect()
-}
-
-/// Which of the tags `written` in `source` is the one drawn at `at` of `doc.text`, when that is
-/// certain. The renderer's source marks say where a piece of drawn text is written; around the
-/// tag, the drawn piece and the written text must hold that tag equally often (a link's address,
-/// a title or an attribute with the same tag makes it uncertain, and then it stays).
-fn locate(doc: &Document, source: &str, lines: &[usize], written: &[Range<usize>], at: Range<usize>) -> Option<usize> {
-    let text = doc.text.as_str();
-    let tag = text[at.clone()].trim_end();
-    let i = doc.marks.partition_point(|m| m.text as usize <= at.start).checked_sub(1)?;
-    let place = |m: &mdview_core::model::LineMark| {
-        let p = lines.get(m.line.checked_sub(1)? as usize)? + m.col as usize;
-        (p <= source.len() && source.is_char_boundary(p)).then_some(p)
+/// The length of a character reference (`&amp;`, `&#167;`, `&#xA7;`) at the start of `s`.
+fn entity(s: &str) -> Option<usize> {
+    let body = s.strip_prefix('&')?;
+    let end = body.find(';')?;
+    let name = &body[..end];
+    let ok = match name.strip_prefix('#') {
+        Some(n) => match n.strip_prefix(['x', 'X']) {
+            Some(hex) => (1..=6).contains(&hex.len()) && hex.chars().all(|c| c.is_ascii_hexdigit()),
+            None => (1..=7).contains(&n.len()) && n.chars().all(|c| c.is_ascii_digit()),
+        },
+        None => {
+            (2..=32).contains(&name.len())
+                && name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && name.chars().all(|c| c.is_ascii_alphanumeric())
+        }
     };
-    let mark = &doc.marks[i];
-    let from = place(mark)?;
-    let line_end = source[from..].find('\n').map_or(source.len(), |n| from + n);
-    let (text_end, to) = match doc.marks.get(i + 1) {
-        Some(next) => (next.text as usize, place(next).filter(|&p| p > from).unwrap_or(line_end)),
-        None => (text.len(), source.len()),
-    };
-    let piece = mark.text as usize;
-    // The mark is where this text is written, unless the parser made the text (an entity).
-    if text[piece..].chars().next() != source[from..].chars().next() {
-        return None;
-    }
-    let drawn: Vec<usize> = text[piece..text_end].match_indices(tag).map(|(p, _)| piece + p).collect();
-    let k = drawn.iter().position(|&p| p == at.start)?;
-    let places: Vec<usize> = source[from..to].match_indices(tag).map(|(p, _)| from + p).collect();
-    if places.len() != drawn.len() {
-        return None;
-    }
-    written.binary_search_by_key(&places[k], |w| w.start).ok()
+    ok.then_some(end + 2)
 }
 
-/// Which tags `doc`, the renderer's reading of `source`, hides, and what `source` is without
+/// The end of the bracketed or parenthesised part opening at the start of `s` (`[…]`, `(…)`).
+fn closing(s: &str) -> Option<usize> {
+    let (open, close) = if s.starts_with('(') { ('(', ')') } else { ('[', ']') };
+    let mut depth = 0;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            _ if c == open => depth += 1,
+            _ if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// How much of `s` (not in code) is Markdown the parser consumed without drawing it, before the
+/// drawn character `c`: emphasis and code marks, a link's address and title, an image, a
+/// footnote mark, an escape's backslash, an HTML tag or comment. `None` when `s` does not start
+/// with such markup.
+fn markup(s: &str, c: char) -> Option<usize> {
+    let first = s.chars().next()?;
+    Some(match first {
+        '\\' if s[1..].starts_with('\n') || s[1..].starts_with(|n: char| n.is_ascii_punctuation()) => 1,
+        '*' | '_' | '~' | '$' | '#' | '|' | '>' => 1,
+        '[' if s.starts_with("[^") => closing(s)?,
+        '[' => 1,
+        '!' if s.starts_with("![") => {
+            let alt = closing(&s[1..])? + 1;
+            alt + if s[alt..].starts_with(['(', '[']) { closing(&s[alt..])? } else { 0 }
+        }
+        ']' if s[1..].starts_with(['(', '[']) => 1 + closing(&s[1..])?,
+        ']' => 1,
+        '<' if s.starts_with("<!--") => s.find("-->")? + 3,
+        '<' => {
+            let inner = &s[1..s.find('>')?];
+            // An autolink shows its address: only the brackets go.
+            let autolink = !inner.contains(char::is_whitespace) && inner.contains([':', '@']);
+            if autolink { 1 } else { inner.len() + 2 }
+        }
+        ':' if !c.is_ascii() => {
+            // An emoji shortcode.
+            let end = s[1..].find(':')? + 2;
+            s[1..end - 1].chars().all(|x| x.is_ascii_alphanumeric() || "_+-".contains(x)).then_some(end)?
+        }
+        _ => return None,
+    })
+}
+
+/// Where each drawn place in `wanted` (sorted, from `t` on) is written in `source`, walking the
+/// drawn `text` and `source` together from a mark that says `t` is written at `s`. The walk skips
+/// what the parser consumed (code and emphasis marks, link addresses and titles, images, HTML,
+/// escapes); a character the parser made (from an entity or a shortcode) is written nowhere, and
+/// where the walk loses its way the places after it are not known: `None`.
+fn walk(source: &str, mut s: usize, text: &str, mut t: usize, wanted: &[usize], out: &mut Vec<Option<usize>>) {
+    let mut w = 0;
+    // The length of the backtick run that opened the code span the walk is in.
+    let mut code: Option<usize> = None;
+    let ticks = |at: usize| source[at..].len() - source[at..].trim_start_matches('`').len();
+    while w < wanted.len() {
+        #[cfg(test)]
+        WALKED.with(|n| n.set(n.get() + 1));
+        while w < wanted.len() && wanted[w] < t {
+            out.push(None);
+            w += 1;
+        }
+        let (Some(c), Some(sc)) = (text[t..].chars().next(), source[s..].chars().next()) else { break };
+        if w == wanted.len() {
+            break;
+        }
+        if code.is_none()
+            && let Some(n) = entity(&source[s..])
+            && !text[t..].starts_with(&source[s..s + n])
+        {
+            // Made by the parser: written nowhere as drawn.
+            s += n;
+            t += c.len_utf8();
+            continue;
+        }
+        if sc == c && (code.is_some() || sc != '\\' || markup(&source[s..], c).is_none()) {
+            if wanted[w] == t {
+                out.push(Some(s));
+                w += 1;
+            }
+            s += c.len_utf8();
+            t += c.len_utf8();
+            continue;
+        }
+        if c.is_whitespace() {
+            t += text[t..].len() - text[t..].trim_start().len();
+            let rest = &source[s..];
+            s +=
+                rest.len() - rest.trim_start_matches(|x: char| x.is_whitespace() || (code.is_none() && x == '|')).len();
+            continue;
+        }
+        if sc.is_whitespace() {
+            s += sc.len_utf8();
+            continue;
+        }
+        if sc == '`' {
+            let n = ticks(s);
+            match code {
+                None => code = Some(n),
+                Some(open) if open == n => code = None,
+                Some(_) => break,
+            }
+            s += n;
+            continue;
+        }
+        if code.is_some() {
+            break;
+        }
+        match markup(&source[s..], c) {
+            Some(n) if sc == ':' => {
+                s += n;
+                t += text[t..].len() - text[t..].trim_start_matches(|x: char| !x.is_ascii()).len();
+            }
+            Some(n) => s += n,
+            None => break,
+        }
+    }
+    out.resize(out.len() + wanted.len() - w, None);
+}
+
+/// Where each drawn place in `wanted` (sorted) of `doc.text` is written in `source`, walking from
+/// the renderer's source mark before it; each stretch between two marks is walked once.
+fn written_at(doc: &Document, source: &str, wanted: &[usize]) -> Vec<Option<usize>> {
+    let lines: Vec<usize> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let mut out = Vec::with_capacity(wanted.len());
+    let mut at = 0;
+    while at < wanted.len() {
+        let mark = doc.marks.partition_point(|m| m.text as usize <= wanted[at]);
+        let next = doc.marks.get(mark).map_or(usize::MAX, |m| m.text as usize);
+        let group = at + wanted[at..].partition_point(|&p| p < next);
+        let from = mark.checked_sub(1).map(|i| &doc.marks[i]).and_then(|m| {
+            let p = lines.get(m.line.checked_sub(1)? as usize)? + m.col as usize;
+            (p <= source.len() && source.is_char_boundary(p)).then_some((p, m.text as usize))
+        });
+        match from {
+            Some((s, t)) => walk(source, s, &doc.text, t, &wanted[at..group], &mut out),
+            None => out.resize(group, None),
+        }
+        at = group;
+    }
+    out
+}
+
+/// Which tags `doc`, the renderer's reading of `source`, hides, and how `source` reads without
 /// them; `None` when it hides none. A tag is hidden where the drawing shows it as ordinary text
-/// (not in code, inline code, an autolink or HTML) and where it is written is certain, so the
-/// drawing and every copy leave out the same tags. One still arriving at the end waits only when
-/// `source` itself ends in what can still become a tag.
+/// (not in code, inline code, an autolink or HTML) and it is written there as drawn (not made
+/// from entities, not in a link's address), so the drawing and every copy leave out the same
+/// tags. One still arriving waits only when `source` itself ends in what can still become a tag.
 pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hidden> {
     #[cfg(test)]
     DECISIONS.with(|n| n.set(n.get() + 1));
@@ -333,30 +483,15 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
     let text = doc.text.as_str();
     let open_drawn = open.and_then(|_| open_end(text, streaming));
     let literal = literal_spans(doc);
-    let lines = line_starts(source);
-    let mut taken = vec![false; written.len()];
-    let mut drawn = Vec::new();
+    // The runs of text each block holds itself, outside code and HTML, and the tags in each.
+    let mut runs = Vec::new();
     let mut prose = |a: usize, b: usize| {
-        if a >= b || !text[a..b].contains(['§', '[']) {
-            return;
+        if a < b && text[a..b].contains(['§', '[']) {
+            let tags = candidates(&text[a..b], open_drawn.filter(|&end| a < end && end <= b).map(|end| end - a));
+            if !tags.is_empty() {
+                runs.push((a, b, tags));
+            }
         }
-        let run = &text[a..b];
-        let tags = candidates(run, open_drawn.filter(|&end| a < end && end <= b).map(|end| end - a));
-        let found: Vec<Option<usize>> = tags
-            .iter()
-            .map(|t| {
-                let at = a + t.start..a + t.end;
-                if meets(&literal, &at) { None } else { locate(doc, source, &lines, &written, at) }
-            })
-            .collect();
-        // A space inside inline code is the code's own.
-        let removed = strip(
-            run,
-            &tags,
-            |i| found[i].inspect(|&w| taken[w] = true).is_some(),
-            |p| !meets(&literal, &(a + p..a + p + 1)),
-        );
-        drawn.extend(removed.into_iter().map(|r| a + r.start..a + r.end));
     };
     for (i, b) in doc.blocks.iter().enumerate() {
         if matches!(b.kind, BlockKind::CodeBlock { .. }) || from_html(doc, i) {
@@ -373,6 +508,42 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
         }
         prose(at, b.text.end as usize);
     }
+    // Where each tag shown as text is written.
+    let mut wanted: Vec<usize> = runs
+        .iter()
+        .flat_map(|(a, _, tags)| tags.iter().map(move |t| a + t.start..a + t.end))
+        .filter(|at| !meets(&literal, at))
+        .map(|at| at.start)
+        .collect();
+    wanted.sort_unstable();
+    let places = written_at(doc, source, &wanted);
+    let mut taken = vec![false; written.len()];
+    let mut drawn = Vec::new();
+    for (a, b, tags) in &runs {
+        let found = |t: &Range<usize>| -> Option<usize> {
+            let at = a + t.start..a + t.end;
+            if meets(&literal, &at) {
+                return None;
+            }
+            // The tag still arriving is the source's own unfinished tail: the raw text decides.
+            if open_drawn.is_some_and(|end| at.start < end && at.end >= end) {
+                return open.map(|_| written.len() - 1);
+            }
+            let place = places[wanted.binary_search(&at.start).ok()?]?;
+            let tag = text[at].trim_end();
+            let w = written.binary_search_by_key(&place, |w| w.start).ok()?;
+            source[place..].starts_with(tag).then_some(w)
+        };
+        let found: Vec<Option<usize>> = tags.iter().map(found).collect();
+        // A space inside inline code is the code's own.
+        let removed = strip(
+            &text[*a..*b],
+            tags,
+            |i| found[i].inspect(|&w| taken[w] = true).is_some(),
+            |p| !meets(&literal, &(a + p..a + p + 1)),
+        );
+        drawn.extend(removed.into_iter().map(|r| a + r.start..a + r.end));
+    }
     if drawn.is_empty() {
         return None;
     }
@@ -384,7 +555,7 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
         .map(|b| b.line)
         .collect();
     firsts.sort_unstable();
-    let (source, gone) = copied(source, &written, &taken, &firsts);
+    let lines = copied(source, &written, &taken, &firsts);
     let blank = |s: &str| s.chars().all(|c| c.is_whitespace() || SPACER.contains(c));
     let mut from = 0;
     let mut empty = doc.images.is_empty();
@@ -393,26 +564,25 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
         from = r.end;
     }
     empty &= blank(&text[from..]);
-    Some(Hidden { drawn, source, gone, empty })
+    Some(Hidden { drawn, lines, empty })
 }
 
-/// `source` without the `taken` tags, line for line, and the lines left with nothing but them,
-/// which no copy has. The copy reads as the drawing does: where a tag no longer stands before a
-/// line's content, `~~~`, `#`, `>` or `- ` there would start a block the drawing does not have,
-/// so they get a backslash; the line after a dropped first line of a paragraph takes that line's
-/// indentation, so it does not become code.
-fn copied(source: &str, written: &[Range<usize>], taken: &[bool], firsts: &[u32]) -> (String, Vec<u32>) {
+/// How the lines of `source` read without the `taken` tags: each changed line's new text, or
+/// `None` for a line left with nothing but them, which no copy has. The copy reads as the drawing
+/// does: where a tag no longer stands before a line's content, `~~~`, `#`, `>` or `- ` there would
+/// start a block the drawing does not have, so they get a backslash; the line after a dropped
+/// first line of a paragraph takes that line's indentation, so it does not become code.
+fn copied(source: &str, written: &[Range<usize>], taken: &[bool], firsts: &[u32]) -> Vec<(u32, Option<String>)> {
     let mut removed = strip(source, written, |i| taken[i], |_| true).into_iter().peekable();
-    let mut out = String::with_capacity(source.len());
-    let mut gone = Vec::new();
+    let mut out = Vec::new();
     // The quote marks and indentation of a paragraph's first line that only held tags.
     let mut carry: Option<String> = None;
     let mut at = 0;
     for (i, line) in source.split_inclusive('\n').enumerate() {
         let n = i as u32 + 1;
         let body = line.trim_end_matches(['\n', '\r']);
-        let (eol, end) = (&line[body.len()..], at + body.len());
-        let mut kept = String::with_capacity(body.len());
+        let end = at + body.len();
+        let mut kept = String::new();
         let mut cut = None;
         let mut from = at;
         while let Some(r) = removed.next_if(|r| r.start < at + line.len()) {
@@ -421,36 +591,44 @@ fn copied(source: &str, written: &[Range<usize>], taken: &[bool], firsts: &[u32]
             cut.get_or_insert(kept.len());
             from = r.end.clamp(start, end);
         }
-        kept.push_str(&source[from..end]);
+        let line_start = at;
         at += line.len();
-        let mut kept = match cut {
+        let kept = match cut {
             None if body.trim().is_empty() => {
                 carry = None;
-                out.push_str(line);
                 continue;
             }
-            None => kept,
-            Some(_) if kept.chars().all(|c| c.is_whitespace() || c == '>') => {
-                gone.push(n);
-                if carry.is_none() && firsts.binary_search(&n).is_ok() {
-                    carry = Some(kept);
+            None => match carry.take() {
+                Some(prefix) => carried(&prefix, body),
+                None => continue,
+            },
+            Some(_) => {
+                kept.push_str(&source[from..end]);
+                if kept.chars().all(|c| c.is_whitespace() || c == '>') {
+                    out.push((n, None));
+                    if carry.is_none() && firsts.binary_search(&n).is_ok() {
+                        carry = Some(kept);
+                    }
+                    continue;
                 }
-                out.push_str(line);
-                continue;
+                let cut = cut.unwrap_or_default();
+                let kept = if container(&kept[..cut]) {
+                    let rest = kept[cut..].trim_start_matches([' ', '\t']);
+                    with_escape(&kept[..cut], rest, opens_block(rest))
+                } else {
+                    kept
+                };
+                match carry.take() {
+                    Some(prefix) => carried(&prefix, &kept),
+                    None => kept,
+                }
             }
-            Some(cut) if container(&kept[..cut]) => {
-                let rest = kept[cut..].trim_start_matches([' ', '\t']);
-                with_escape(&kept[..cut], rest, opens_block(rest))
-            }
-            Some(_) => kept,
         };
-        if let Some(prefix) = carry.take() {
-            kept = carried(&prefix, &kept);
+        if kept != source[line_start..end] {
+            out.push((n, Some(kept)));
         }
-        out.push_str(&kept);
-        out.push_str(eol);
     }
-    (out, gone)
+    out
 }
 
 fn with_escape(prefix: &str, rest: &str, at: Option<usize>) -> String {
@@ -550,10 +728,10 @@ fn ordered(s: &str) -> Option<(usize, bool)> {
         .then(|| (n, s[..n].parse::<u32>() == Ok(1)))
 }
 
-pub(in crate::view) fn empty(raw: &str, streaming: bool) -> bool {
-    if !raw.contains('§') && open_end(raw, streaming).is_none() {
-        return raw.trim().is_empty();
-    }
+/// Whether nothing of the reply `raw` is left to draw; `slot` is its decision, when it may hide
+/// something.
+pub(in crate::view) fn empty(raw: &str, slot: Option<&Slot>) -> bool {
+    let Some(slot) = slot else { return raw.trim().is_empty() };
     // Most answers start with words, possibly after a label. Avoid reading the reply just to
     // decide visibility in that common case.
     let start = raw.trim_start();
@@ -561,7 +739,8 @@ pub(in crate::view) fn empty(raw: &str, streaming: bool) -> bool {
     if rest.trim_start().starts_with(char::is_alphanumeric) {
         return false;
     }
-    super::reply_tags(raw, streaming).map_or_else(|| raw.trim().is_empty(), |hidden| hidden.empty)
+    let hidden = slot.get(raw, || super::reply_decision(raw, slot.streaming));
+    hidden.map_or_else(|| raw.trim().is_empty(), |hidden| hidden.empty)
 }
 
 #[cfg(test)]
@@ -575,13 +754,7 @@ mod tests {
         let mut doc = safe_document(raw);
         let Some(hidden) = decide(&doc, raw, streaming) else { return (doc, raw.to_owned()) };
         hidden.hide(&mut doc);
-        let copy = hidden
-            .source
-            .split_inclusive('\n')
-            .enumerate()
-            .filter(|(i, _)| hidden.gone.binary_search(&(*i as u32 + 1)).is_err())
-            .map(|(_, line)| line)
-            .collect();
+        let copy = hidden.copy_lines(raw).flat_map(|(_, body, eol)| [body, eol]).collect();
         (doc, copy)
     }
 
@@ -680,10 +853,11 @@ mod tests {
         let raw = "§1§ Reused\n\n```sh\necho §2§\n```";
         let count = || DECISIONS.with(std::cell::Cell::get);
         let before = count();
-        assert!(!empty(raw, false));
+        let slot = Slot::new(raw, false).unwrap();
+        assert!(!empty(raw, Some(&slot)));
         let widths = [(&LIGHT, 1.0, 400.0), (&LIGHT, 1.0, 300.0), (&LIGHT, 2.0, 300.0), (&DARK, 1.5, 500.0)];
         for (pal, scale, width) in widths {
-            let p = Preview::with_code_headers(raw, pal, scale, width, 16.0, None, Some(false));
+            let p = Preview::with_code_headers(raw, pal, scale, width, 16.0, None, Some(&slot));
             assert_eq!(
                 p.text().trim_start_matches(|c: char| c.is_whitespace() || c == '\u{200b}').get(..6),
                 Some("Reused")
@@ -691,9 +865,66 @@ mod tests {
             assert_eq!(p.copy_all().as_deref(), Some("Reused\n\n```sh\necho §2§\n```"));
         }
         assert_eq!(count() - before, 1, "one decision for the reply, whatever its layout");
-        // Another stream state is another decision.
-        Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None, Some(true));
+        // Another stream state is another slot, and another decision.
+        Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None, Some(&Slot::new(raw, true).unwrap()));
         assert_eq!(count() - before, 2);
+    }
+
+    #[test]
+    fn tags_after_markup_are_found_where_they_are_written() {
+        for raw in [
+            "`foo` done §1§",
+            "**bold** and _it_ §1§",
+            "[docs](https://example.org/a_(b)) §1§",
+            "\\*not bold\\* §1§",
+            "x &amp; y §1§",
+            "a ![picture](p.png) b §1§",
+            "<span>q</span> §1§ <!-- note --> z",
+            "a :smile: §1§",
+            "~~gone~~ `a` *b* [c][d] §1§\n\n[d]: https://example.org",
+            "| `a` | **b** §1§ |\n|---|---|\n| [c](https://e.test) §2§ | d |",
+        ] {
+            let (doc, copy) = read(raw, false);
+            assert!(!doc.text.contains('§'), "{raw:?}: {:?}", doc.text);
+            assert_eq!(copy, raw.replace(" §1§", "").replace(" §2§", ""), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_tag_made_by_entities_or_in_an_address_is_not_taken_from_the_source() {
+        let raw = "See [x](https://e.test/§1§) &#167;1&#167;";
+        let (doc, copy) = read(raw, false);
+        assert_eq!(doc.text.trim_end(), "See x §1§");
+        assert_eq!(copy, raw);
+    }
+
+    #[test]
+    fn a_pending_tag_after_a_link_waits_by_the_raw_tail() {
+        for (raw, drawn) in [("See [docs](url) [", "See docs"), ("See [a](u) [dropped §1", "See a"), ("`x` §12", "x")]
+        {
+            let (doc, copy) = read(raw, true);
+            assert_eq!(doc.text.trim_end(), drawn, "{raw:?}");
+            assert!(!copy.ends_with(['[', '2', '1']), "{raw:?}: {copy:?}");
+        }
+    }
+
+    #[test]
+    fn a_decision_keeps_only_what_changes() {
+        let raw = format!("§1§ Start\n{}", "long line of text\n".repeat(60_000));
+        let doc = safe_document(&raw);
+        let hidden = decide(&doc, &raw, false).unwrap();
+        assert!(hidden.stored() < 1024, "{} bytes kept for a {} byte reply", hidden.stored(), raw.len());
+    }
+
+    #[test]
+    fn many_tags_on_one_line_are_found_in_one_walk() {
+        let line: String = (0..4000).map(|i| format!("w **§{}§** ", i % 3)).collect();
+        let doc = safe_document(&line);
+        let walked = || WALKED.with(std::cell::Cell::get);
+        let before = walked();
+        decide(&doc, &line, false).unwrap();
+        assert!(walked() - before <= line.len(), "{} steps for {} bytes", walked() - before, line.len());
+        assert!(!read(&line, false).0.text.contains('§'));
     }
 
     #[test]

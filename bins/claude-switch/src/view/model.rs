@@ -466,6 +466,9 @@ pub struct Model {
     // Keep invisible parts out of grouping and newest-answer selection. A
     // pending prefix may need to reappear when only the stream status changes.
     hidden_replies: BTreeMap<ItemId, Item>,
+    /// Each OpenCode reply's decision about Magic Context tags, for its text and stream state:
+    /// kept with the reply and dropped with it, so a layout never decides an unchanged reply again.
+    pub(super) tag_slots: BTreeMap<ItemId, std::rc::Rc<super::preview::tags::Slot>>,
     /// Set by `earlier()` on an in-memory model for its host (e.g. `OpenCodePane`) to take.
     earlier_requested: AtomicBool,
     session: Option<String>,
@@ -612,6 +615,7 @@ impl Model {
             in_memory: false,
             streaming: Default::default(),
             hidden_replies: Default::default(),
+            tag_slots: Default::default(),
             earlier_requested: AtomicBool::new(false),
             session: None,
             tx,
@@ -1014,6 +1018,7 @@ impl Model {
             in_memory: true,
             streaming: Default::default(),
             hidden_replies: Default::default(),
+            tag_slots: Default::default(),
             earlier_requested: AtomicBool::new(false),
             session: None,
             tx,
@@ -1036,6 +1041,7 @@ impl Model {
         self.inline_previews.clear();
         self.failed.clear();
         self.hidden_replies.clear();
+        self.tag_slots.clear();
         self.items = items.into_iter().filter_map(|(id, item)| self.visible_item(id, item)).collect();
         self.groups = group(&self.items);
         self.revision += 1;
@@ -1043,12 +1049,18 @@ impl Model {
 
     fn visible_item(&mut self, id: ItemId, item: Item) -> Option<(ItemId, Item)> {
         self.hidden_replies.remove(&id);
+        self.tag_slots.remove(&id);
         let raw = match &item.kind {
             ItemKind::Assistant { markdown, .. } => markdown,
             ItemKind::Notice { kind: NoticeKind::Thought, text } => text,
             _ => return Some((id, item)),
         };
-        if super::preview::tags::empty(raw, self.streaming.contains(&id)) {
+        let slot = super::preview::tags::Slot::new(raw, self.streaming.contains(&id));
+        let empty = super::preview::tags::empty(raw, slot.as_deref());
+        if let Some(slot) = slot {
+            self.tag_slots.insert(id, slot);
+        }
+        if empty {
             self.hidden_replies.insert(id, item);
             return None;
         }
@@ -1110,6 +1122,7 @@ impl Model {
     #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
     pub fn remove_item(&mut self, id: ItemId) -> Option<Item> {
         self.hidden_replies.remove(&id);
+        self.tag_slots.remove(&id);
         let removed = self.items.remove(&id)?;
         if !refs(&removed).is_empty() {
             self.forget_pictures(id);
