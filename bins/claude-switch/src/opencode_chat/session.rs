@@ -59,6 +59,9 @@ const GAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a shell or script may run without OpenCode's list confirming it still runs: its end
 /// events can be lost without the stream breaking.
 const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(120);
+/// The first retry after a failed read of that list; each further failure doubles it, up to
+/// [`JOB_CHECK_INTERVAL`].
+const JOB_RETRY_DELAY: Duration = Duration::from_secs(5);
 const SESSION_METADATA_RETRY: &str = "Could not verify OpenCode session and undo state. Retrying before sending.";
 const HISTORY_ATTEMPTS: u32 = 3;
 const SESSION_METADATA_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -105,16 +108,26 @@ enum PendingCall {
     RevertClear,
 }
 
-/// A shell or script still in its call's foreground: its call (for a Code Mode job, a script
-/// call) still runs, or, for a script's inner shell, a Code Mode job (`scripts_running`) the
-/// script may have moved to the background does. OpenCode lists only background jobs, and the
-/// call or the script says this one runs.
-fn in_foreground(conversation: &Conversation, script: bool, call: Option<&str>, scripts_running: bool) -> bool {
-    if script {
-        return conversation.script_running();
+/// A shell or script still in its call's foreground: its call still runs, or, for a script's
+/// inner shell, that script's Code Mode job does (a script moved to the background keeps its
+/// shells). OpenCode lists only background jobs; the call or the script says this one runs.
+fn in_foreground(conversation: &Conversation, jobs: &jobs::Jobs, job: &jobs::Job) -> bool {
+    let Some(call) = job.call.as_deref() else { return false };
+    let Some(tool) = conversation.tool_call(call) else { return false };
+    if !tool.is_settled() {
+        return true;
     }
-    call.and_then(|c| conversation.tool_call(c))
-        .is_some_and(|tool| !tool.is_settled() || tool.is_codemode() && scripts_running)
+    !job.script && tool.is_codemode() && jobs.running().any(|j| j.script && j.call.as_deref() == Some(call))
+}
+
+/// Whether a shell's end event says it failed; None while it has none.
+fn job_failed(state: crate::opencode_chat::panels::ChildState) -> Option<bool> {
+    use crate::opencode_chat::panels::ChildState as State;
+    match state {
+        State::Finished => Some(false),
+        State::Failed | State::Stopped => Some(true),
+        _ => None,
+    }
 }
 
 fn children_request(parent: &str, cursor: Option<String>) -> Request {
@@ -268,12 +281,15 @@ pub struct Chat {
     conversation: Conversation,
     /// OpenCode's shells and Code Mode scripts for this session (`shell.*`, `experimental.job.*`).
     jobs: jobs::Jobs,
-    /// When OpenCode's list of running jobs is read next, while any job runs.
+    /// When OpenCode's list of running jobs is read next: while a background job runs, or
+    /// after a failed read.
     jobs_check_at: Option<Instant>,
     /// A reason to read that list came while a read was in flight: read once more after it.
     jobs_again: bool,
-    /// A reconnect forgot running jobs: read the list once the session is in sync.
-    jobs_after_sync: bool,
+    /// Failed list reads in a row, for the retry's back-off.
+    jobs_failures: u32,
+    /// This server has no list of jobs (404 or 405).
+    jobs_unsupported: bool,
     /// A call still open at its step's or turn's end came while a history read was in flight,
     /// which can predate that end: read the history once more after it.
     unsettled_again: bool,
@@ -374,7 +390,8 @@ impl Chat {
             jobs: jobs::Jobs::default(),
             jobs_check_at: None,
             jobs_again: false,
-            jobs_after_sync: false,
+            jobs_failures: 0,
+            jobs_unsupported: false,
             unsettled_again: false,
             outbox,
             asks: AsksState::default(),
@@ -569,9 +586,11 @@ impl Chat {
         self.conversation.loading_earlier = false;
         // Exits sent while the stream was down are lost; do not show those shells as running
         // until OpenCode's list says they still do.
-        self.jobs_after_sync |= self.jobs.forget_running();
+        self.jobs.on_reconnect();
         self.jobs_check_at = None;
         self.jobs_again = false;
+        self.jobs_failures = 0;
+        self.jobs_unsupported = false;
         self.unsettled_again = false;
         self.in_flight_agent = None;
         self.in_flight_model = None;
@@ -959,6 +978,13 @@ impl Chat {
                             .unwrap_or_else(|| format!("idle_{outcome}"));
                         self.conversation.record_execution_end_notice(synthetic_id, outcome, step_err, created_ms);
                     }
+                    // OpenCode settles every call before the turn ends: a shell call whose end
+                    // event was lost ended as its shell did.
+                    for job in self.jobs.all().iter().filter(|j| !j.script) {
+                        if let (Some(call), Some(failed)) = (job.call.as_deref(), job_failed(job.state)) {
+                            self.conversation.settle_shell_call(call, failed, job.ended);
+                        }
+                    }
                     if self.conversation.has_unsettled_tools(None) {
                         self.refresh_unsettled_tools(effects);
                     }
@@ -1310,15 +1336,24 @@ impl Chat {
                 let main = self.session.clone();
                 self.jobs.on_event(ev_type, data, created_ms, |sid| main.as_deref() == Some(sid));
             }
+            // A Code Mode call names the run (the script's job) it started.
+            "session.tool.durable" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let (Some(call), Some(run)) =
+                        (data.get("id").and_then(Value::as_str), data["data"]["runID"].as_str())
+                {
+                    self.jobs.link_run(run, call);
+                }
+            }
             // Unknown or non-conversation events (instructions, tool.durable,
             // step.first-token, step.streamed, etc.) are safely ignored by the conversation
             // reducer.
             _ => {}
         }
-        if matches!(
-            ev_type,
-            "session.tool.success" | "session.tool.failed" | "shell.created" | "experimental.job.updated"
-        ) {
+        if matches!(ev_type, "session.tool.success" | "session.tool.failed" | "session.tool.durable")
+            || ev_type.starts_with("shell.")
+            || ev_type == "experimental.job.updated"
+        {
             self.reconcile_jobs(now, effects);
         }
         self.panels.on_event(now, ev_type, event, self.session.as_deref(), &self.conversation, self.model.as_ref());
@@ -1588,20 +1623,22 @@ impl Chat {
                 if generation != self.generation {
                     return;
                 }
-                let main = self.session.clone();
-                let conversation = &self.conversation;
-                let scripts = self.jobs.running().any(|j| j.script);
-                let foreground =
-                    |job: &jobs::Job| in_foreground(conversation, job.script, job.call.as_deref(), scripts);
+                self.jobs_check_at = None;
                 match result {
                     Ok(body) => {
-                        self.jobs.apply_list(&body, mark, |sid| main.as_deref() == Some(sid), foreground);
+                        let main = self.session.clone();
+                        self.jobs.apply_list(&body, mark, |sid| main.as_deref() == Some(sid));
+                        self.jobs_failures = 0;
                     }
-                    // A server without the list: what it cannot confirm is no longer known to run.
-                    Err(RequestError::Refused { .. }) => self.jobs.forget_running_known_by(mark, foreground),
-                    Err(_) => {}
+                    // This server has no list: a background job can no longer be known to run.
+                    Err(RequestError::Refused { status: 404 | 405, .. }) => self.jobs_unsupported = true,
+                    // A passing failure: keep the jobs as they are and ask again, backing off.
+                    Err(_) => {
+                        self.jobs_failures = self.jobs_failures.saturating_add(1);
+                        let delay = JOB_RETRY_DELAY.saturating_mul(1 << self.jobs_failures.min(5).saturating_sub(1));
+                        self.jobs_check_at = Some(now + delay.min(JOB_CHECK_INTERVAL));
+                    }
                 }
-                self.jobs_check_at = None;
                 if std::mem::take(&mut self.jobs_again) {
                     self.read_jobs(effects);
                 }
@@ -2318,9 +2355,8 @@ impl Chat {
         if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
             self.ensure_gap_poll_scheduled(now);
         }
-        if std::mem::take(&mut self.jobs_after_sync) {
-            self.read_jobs(effects);
-        }
+        // Background jobs started before this chat opened, or that ran on through an outage.
+        self.read_jobs(effects);
         self.reconcile_jobs(now, effects);
         self.dispatch_pending_selections(effects);
         let sync_panel_actions = self.panels.on_session_sync();
@@ -3420,7 +3456,7 @@ impl Chat {
     /// Reads OpenCode's list of this session's running jobs, one read at a time
     /// (`PendingCall::Jobs` holds the [`jobs::Jobs::mark`] it was sent at).
     fn read_jobs(&mut self, effects: &mut Vec<Effect>) {
-        if !self.connected {
+        if !self.connected || self.jobs_unsupported {
             return;
         }
         let generation = self.generation;
@@ -3435,41 +3471,54 @@ impl Chat {
     }
 
     /// A running job must not outlive the evidence of its end. One in its call's foreground runs
-    /// while the call does. A direct shell whose call ended with the shell's exit has ended; for
-    /// any other job whose call ended (a shell left in the background, a script's inner shell)
-    /// OpenCode's list of background jobs is asked once, and a background job is confirmed by
-    /// that list at least every [`JOB_CHECK_INTERVAL`].
+    /// while the call does, and a direct shell whose call ended with the shell's exit has ended.
+    /// Any other job is in the background, where OpenCode's list is the authority: it is read
+    /// when a job gets there and at least every [`JOB_CHECK_INTERVAL`] while one runs there.
     fn reconcile_jobs(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        // A Code Mode job whose run no call named: the script call that started with it.
+        let unlinked: Vec<(String, i64)> = self
+            .jobs
+            .running()
+            .filter(|j| j.script && j.call.is_none())
+            .filter_map(|j| Some((j.id.clone(), j.started?)))
+            .collect();
+        for (run, started) in unlinked {
+            let taken: Vec<&str> =
+                self.jobs.all().iter().filter(|j| j.script).filter_map(|j| j.call.as_deref()).collect();
+            if let Some(call) = self.conversation.script_call_near(started, &taken) {
+                self.jobs.set_call(&run, &call);
+            }
+        }
         let mut ask = false;
-        let running: Vec<(bool, String, Option<String>, bool)> =
-            self.jobs.running().map(|j| (j.script, j.id.clone(), j.call.clone(), j.asked)).collect();
-        for (script, id, call, asked) in &running {
-            let Some(tool) = call.as_deref().and_then(|c| self.conversation.tool_call(c)) else { continue };
-            if !tool.is_settled() {
+        let running: Vec<(bool, String)> = self.jobs.running().map(|j| (j.script, j.id.clone())).collect();
+        for (script, id) in running {
+            let Some(job) = self.jobs.all().iter().find(|j| j.script == script && j.id == id) else { continue };
+            if in_foreground(&self.conversation, &self.jobs, job) {
                 continue;
             }
-            match tool.shell_ended() {
-                Some(failed) if !script => {
+            let ended = job
+                .call
+                .as_deref()
+                .and_then(|c| self.conversation.tool_call(c))
+                .and_then(|t| Some((t.shell_ended()?, t.completed_ms)));
+            match ended {
+                Some((failed, at)) if !script => {
                     let state =
                         if failed { super::panels::ChildState::Failed } else { super::panels::ChildState::Finished };
-                    self.jobs.end_shell(id, state, tool.completed_ms);
+                    self.jobs.end_shell(&id, state, at);
                 }
-                _ if !asked => {
-                    self.jobs.set_asked(*script, id);
-                    ask = true;
-                }
-                _ => {}
+                _ => ask |= self.jobs.set_background(script, &id),
             }
         }
-        if ask {
+        if self.jobs_unsupported {
+            self.jobs.forget_background();
+        } else if ask {
             self.read_jobs(effects);
         }
-        let scripts = self.jobs.running().any(|j| j.script);
-        let background =
-            self.jobs.running().any(|j| !in_foreground(&self.conversation, j.script, j.call.as_deref(), scripts));
-        if !background {
+        let background = self.jobs.running().any(|j| j.in_background());
+        if !background && self.jobs_failures == 0 {
             self.jobs_check_at = None;
-        } else if self.jobs_check_at.is_none() {
+        } else if self.jobs_check_at.is_none() && background {
             self.jobs_check_at = Some(now + JOB_CHECK_INTERVAL);
         }
     }

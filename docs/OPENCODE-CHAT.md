@@ -20,18 +20,24 @@ and puts running work first, newest first, each with its time. OpenCode's own sh
 job events say which shells still run after the call that started them (a command left in
 the background); a running job with no call in the loaded history gets a row of its own.
 A shell's time starts when the shell does, after any permission wait. A shell never outlives
-the evidence of its end, even when both of OpenCode's end events are lost: one still in its
-call's foreground runs while the call does, and ends with the call's exit code. For a shell
-or script in the background, Switch reads OpenCode's list of running background jobs
-(`GET /api/experimental/job`) when its call ends, when the turn ends, after a reconnect and
-at least every two minutes while one runs; what the list leaves out has ended. OpenCode 2.5.1
-leaves foreground shells out of that list. Command output stays in the transcript. Context
-and cost, Magic Context and MCP remain below the selected tab.
+the evidence of its end, even when both of OpenCode's end events are lost. One in its call's
+foreground (for a script's shell, while that script or its Code Mode job runs) runs while the
+call does, ends with the call's exit code, and its known exit ends a call left open at the
+turn's end. In the background, OpenCode's list of running background jobs
+(`GET /api/experimental/job`; 2.5.1 leaves foreground shells out) is the authority: Switch
+reads it when a session opens or syncs again, when a job goes to the background, when the turn
+ends and every two minutes while one runs there. A list read after a job went to the background
+that leaves it out ends it; a later one naming it brings it back. A failed read is retried
+after 5 seconds, doubling up to two minutes; a server without the list (404 or 405) shows no
+background job as running. A script's Code Mode job is tied to its call by the run ID OpenCode
+gives (or, without one, by its start). Command output stays in the transcript. Context and
+cost, Magic Context and MCP remain below the selected tab.
 
 While a turn works, the working line names what runs now after its timer: the newest running
 command (its first line), script or tool with its own time, "and N more" when several run, or
 "Thinking" while only the model works. Inside a script it is each call running in it, and each
-shell the script started that its list does not show yet. A call still open when its step or
+shell the script started that its list does not show yet; a shell pairs only with a running
+call of its own command. A call still open when its step or
 turn ends missed its end event, so Switch reads the history again to show how it ended, once
 more if a read was already out; an ended call never reads as running again, and a history read
 taken before a call started cannot remove it.

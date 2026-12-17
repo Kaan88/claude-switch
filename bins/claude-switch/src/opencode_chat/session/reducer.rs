@@ -329,7 +329,8 @@ impl Conversation {
     /// The most recent shell and script calls, including the calls inside
     /// Code Mode. A final outer result supersedes stale running progress.
     /// OpenCode's jobs say which of them still run after their call settled (a shell left in
-    /// the background); a running job with no call here gets a row of its own. Running ones
+    /// the background); a job pairs with its call's row, and a running one with none here gets
+    /// a row of its own. Running ones
     /// come first, newest first; the rest stay newest first.
     pub(super) fn shells(&self, jobs: &super::jobs::Jobs) -> Vec<crate::opencode_chat::panels::Shell> {
         use crate::opencode_chat::panels::{ChildState as State, Shell};
@@ -338,22 +339,20 @@ impl Conversation {
         let rows = calls.len();
         let mut matched = vec![false; rows];
         for job in jobs.all() {
-            let found = if job.script {
-                // Code Mode jobs name no call: the script that started within a moment of it.
-                (0..rows)
-                    .filter(|&i| !matched[i] && result[i].script && calls[i].1)
-                    .filter_map(|i| Some((i, (result[i].started? - job.started?).abs())))
-                    .filter(|&(_, gap)| gap <= 3000)
-                    .min_by_key(|&(_, gap)| gap)
-                    .map(|(i, _)| i)
+            // Its call's row (a script's own; a shell's with the same command), never a running
+            // row for a job that has ended.
+            let pairs = |&i: &usize| {
+                !matched[i]
+                    && result[i].script == job.script
+                    && job.call.as_deref() == Some(calls[i].0.as_str())
+                    && (!job.script || calls[i].1)
+                    && (job.state.active() || !result[i].state.active())
+            };
+            let mut candidates = (0..rows).filter(pairs);
+            let found = if job.script || job.title.is_empty() {
+                candidates.next()
             } else {
-                let same_call =
-                    |i: &usize| !matched[*i] && !result[*i].script && job.call.as_deref() == Some(calls[*i].0.as_str());
-                let candidates: Vec<usize> = (0..rows).filter(same_call).collect();
-                match candidates[..] {
-                    [only] => Some(only),
-                    _ => candidates.into_iter().find(|&i| result[i].title == job.title),
-                }
+                candidates.find(|&i| result[i].title == job.title)
             };
             match found {
                 Some(i) => {
@@ -476,7 +475,6 @@ impl Conversation {
         let mut steps: Vec<Step> = Vec::new();
         // The jobs a running call stands for (OpenCode's record of the shell it started).
         let mut used: Vec<&str> = Vec::new();
-        let mut script_running = false;
         let mut writing = None;
         let end =
             self.revert_boundary.as_deref().and_then(|id| self.index.get(id).copied()).unwrap_or(self.messages.len());
@@ -495,19 +493,20 @@ impl Conversation {
                 if tool.status != WireToolStatus::Running {
                     continue;
                 }
-                script_running |= tool.is_codemode();
                 let started = tool.ran_ms.or(tool.created_ms);
                 let before = steps.len();
                 if tool.is_codemode() {
+                    // This call stands for its own Code Mode job.
+                    used.extend(
+                        jobs.running()
+                            .filter(|j| j.script && j.call.as_deref() == Some(tool.id.as_str()))
+                            .map(|j| j.id.as_str()),
+                    );
                     for call in tool.inner_calls.iter().filter(|c| c.status == "running") {
                         let mut inner = step(&call.tool, call.input.as_ref(), started);
                         if inner.kind == StepKind::Command
-                            && let Some(job) = take_shell(jobs, &mut used, &tool.id, Some(&inner.title))
+                            && let Some(job) = take_shell(jobs, &mut used, &tool.id, &inner.title)
                         {
-                            // Its exit came before the script's next list.
-                            if !job.state.active() {
-                                continue;
-                            }
                             inner.started = job.started.or(started);
                         }
                         steps.push(inner);
@@ -523,7 +522,7 @@ impl Conversation {
                     // A command's time runs from its shell's start, not from the call (which
                     // can wait for a permission first).
                     if own.kind == StepKind::Command
-                        && let Some(job) = take_shell(jobs, &mut used, &tool.id, None)
+                        && let Some(job) = take_shell(jobs, &mut used, &tool.id, &own.title)
                     {
                         own.started = job.started.or(started);
                     }
@@ -532,8 +531,13 @@ impl Conversation {
             }
         }
         for job in jobs.running() {
-            // A running script call is the Code Mode job itself (its job names no call).
-            if used.contains(&job.id.as_str()) || job.script && script_running {
+            // A script in the background is shown by the shells it runs, when it has any.
+            let shells_shown = job.script
+                && job
+                    .call
+                    .as_deref()
+                    .is_some_and(|c| jobs.running().any(|j| !j.script && j.call.as_deref() == Some(c)));
+            if used.contains(&job.id.as_str()) || shells_shown {
                 continue;
             }
             let kind = if job.script { StepKind::Script } else { StepKind::Command };
@@ -546,15 +550,49 @@ impl Conversation {
         &self.messages
     }
 
-    /// A Code Mode script call still runs.
-    pub(super) fn script_running(&self) -> bool {
-        self.messages.iter().rev().any(|msg| match &msg.body {
-            MessageBody::Assistant(a) => a.parts.iter().any(|p| match &p.kind {
-                AssistantPartKind::Tool(tool) => tool.is_codemode() && !tool.is_settled(),
-                _ => false,
-            }),
-            _ => false,
-        })
+    /// The Code Mode script call that started within a moment of `started` (a Code Mode job
+    /// whose run no call named), leaving out calls in `taken`.
+    pub(super) fn script_call_near(&self, started: i64, taken: &[&str]) -> Option<String> {
+        self.messages
+            .iter()
+            .filter_map(|msg| match &msg.body {
+                MessageBody::Assistant(a) => Some(a.parts.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|p| match &p.kind {
+                AssistantPartKind::Tool(tool) if tool.is_codemode() && !taken.contains(&tool.id.as_str()) => {
+                    Some((tool, (tool.ran_ms.or(tool.created_ms)? - started).abs()))
+                }
+                _ => None,
+            })
+            .filter(|&(_, gap)| gap <= 3000)
+            .min_by_key(|&(_, gap)| gap)
+            .map(|(tool, _)| tool.id.clone())
+    }
+
+    /// A shell call whose end event was lost, at its turn's end: it ended as its shell did.
+    pub(super) fn settle_shell_call(&mut self, call: &str, failed: bool, at: Option<i64>) {
+        let Some(id) = self.messages.iter().rev().find_map(|msg| match &msg.body {
+            MessageBody::Assistant(a) => a
+                .parts
+                .iter()
+                .any(|p| matches!(&p.kind, AssistantPartKind::Tool(t) if t.id == call && !t.is_settled() && !t.is_codemode()))
+                .then(|| msg.id.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(a) = self.assistant_mut(&id) else { return };
+        for part in &mut a.parts {
+            if let AssistantPartKind::Tool(tool) = &mut part.kind
+                && tool.id == call
+            {
+                tool.status = if failed { WireToolStatus::Error } else { WireToolStatus::Completed };
+                tool.completed_ms = tool.completed_ms.or(at);
+            }
+        }
+        self.touch(&id);
     }
 
     /// The loaded tool call with this ID, newest message first.
@@ -2162,18 +2200,19 @@ fn civil_from_days(z: i64) -> Option<(i64, u32, u32)> {
     Some((year, m as u32, d as u32))
 }
 
-/// The shell a running call started (`call`), matched once: a direct shell's one, or, with
-/// `title`, the one of a script's inner call running that command.
+/// The running shell a running call started (`call`) for this command, matched once: a direct
+/// shell's own, or the one of a script's inner call. An ended shell never stands for a running
+/// call (a provider can reuse a call ID in a retried message).
 fn take_shell<'a>(
     jobs: &'a super::jobs::Jobs,
     used: &mut Vec<&'a str>,
     call: &str,
-    title: Option<&str>,
+    title: &str,
 ) -> Option<&'a super::jobs::Job> {
-    let job = jobs.all().iter().find(|j| {
+    let job = jobs.running().find(|j| {
         !j.script
             && j.call.as_deref() == Some(call)
-            && title.is_none_or(|t| j.title == t)
+            && (j.title.is_empty() || title.is_empty() || j.title == title)
             && !used.contains(&j.id.as_str())
     })?;
     used.push(&job.id);
