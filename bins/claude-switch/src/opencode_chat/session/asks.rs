@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::opencode_chat::panels::MAX_CHILDREN_PER_PAGE;
 use crate::opencode_chat::types::{
     AgentInfo, Ask, AskKey, AskKind, Choice, Decision, Field, FieldKind, FormAsk, ModelInfo, ModelRef, PermissionAsk,
     RequestList, RequestLists, RequestOutcome,
 };
 
-const MAX_CHILDREN: usize = 64;
 const MAX_ASKS: usize = 128;
 const MAX_SETTLED_REMEMBERED: usize = 512;
 const MAX_RESOURCES: usize = 256;
@@ -132,18 +132,20 @@ impl AsksState {
         parent_id: &str,
         label: Option<&str>,
     ) -> bool {
-        if child_id.is_empty() || root == Some(child_id) || !self.is_owned_session(root, parent_id) {
+        if child_id.is_empty()
+            || child_id.len() > 512
+            || root == Some(child_id)
+            || !self.is_owned_session(root, parent_id)
+        {
             return false;
         }
-        let clean_label = label.filter(|s| !s.trim().is_empty()).unwrap_or(child_id).to_owned();
+        let clean_label: String =
+            label.filter(|s| !s.trim().is_empty()).unwrap_or(child_id).chars().take(512).collect();
         if let Some(existing) = self.children.get_mut(child_id) {
             if !clean_label.is_empty() && *existing == child_id && clean_label != child_id {
                 *existing = clean_label.clone();
                 self.refresh_subagent_labels(child_id, &clean_label);
             }
-            return false;
-        }
-        if self.children.len() >= MAX_CHILDREN {
             return false;
         }
         self.children.insert(child_id.to_owned(), clean_label);
@@ -160,7 +162,7 @@ impl AsksState {
     ) -> Vec<String> {
         let Some(arr) = extract_data_array(body) else { return Vec::new() };
         let mut child_ids = Vec::new();
-        for item in arr.iter().take(MAX_CHILDREN) {
+        for item in arr.iter().take(MAX_CHILDREN_PER_PAGE) {
             let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
             let Some(parent) = item.get("parentID").and_then(Value::as_str) else { continue };
             // Verify ancestry strictly: never adopt an unverified session.

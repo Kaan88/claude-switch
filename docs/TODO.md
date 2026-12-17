@@ -129,10 +129,6 @@ Paths are relative to `bins/claude-switch/src/`.
   older, empty list reply lands: the worker keeps the request but publishes the stale absence, so the view
   settles the draft as closed and recreates an empty field. The answer stays in Review unfinished work, but
   editing is interrupted. Needs a slow list reply.
-- **Unlikely** — `opencode_chat/session/children.rs`. With more than 128 sessions
-  active on one server, the global active snapshot cache can fill before it
-  reaches this root's children. A running child can appear Unknown, including
-  when ancestry is confirmed after the snapshot.
 - **Unlikely** — `opencode_chat/session/children.rs`. If a previously empty child
   gains a grandchild while disconnected without a change in `time.updated`,
   reconnect can reuse the old empty lookup and miss the new descendant.
@@ -375,6 +371,10 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **OpenCode subagents shown as Unknown.** Switch now matches confirmed children
+  beyond the first 64 and checks the full active snapshot, even when the child
+  list arrives later. Tested with 13 parallel subagents on OpenCode 2.5.1.
 
 - **OpenCode Back from a child** restores the root message and offset within it
   using the same session and message anchor as Chat ⇄ Terminal. An offscreen test

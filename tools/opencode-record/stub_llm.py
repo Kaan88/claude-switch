@@ -613,6 +613,26 @@ class StubLLMServer:
                     self._stream_text(model, cmpl_id, text_chunks=["Handled queued prompt."], delay_s=0.05)
                     return
 
+                if tag == "parallel":
+                    if tool_count:
+                        self._stream_text(model, cmpl_id, text_chunks=["All launched."])
+                        return
+                    self._start_sse()
+                    calls = []
+                    for i in range(13):
+                        args = {"agent": "general", "description": f"Check workflow {i+1}",
+                                "prompt": "[SCENARIO:parallel-child] Check this workflow."}
+                        calls.append({"index": i, "id": stub.next_call_id(), "type": "function",
+                                      "function": {"name": "subagent", "arguments": json.dumps(args)}})
+                    self._write_chunk({"id": cmpl_id, "object": "chat.completion.chunk", "created": 1700000000,
+                                       "model": model, "choices": [{"index": 0, "finish_reason": None,
+                                       "delta": {"role": "assistant", "tool_calls": calls}}]})
+                    self._finish_sse(model, cmpl_id, "tool_calls")
+                    return
+                if tag == "parallel-child":
+                    self._stream_text(model, cmpl_id, text_chunks=["Checking. "] * 10, delay_s=1)
+                    return
+
                 if tag and tag.startswith("subagent:"):
                     sub_agent = tag.split(":", 1)[1]
                     if tool_count == 0:

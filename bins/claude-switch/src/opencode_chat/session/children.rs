@@ -1,7 +1,11 @@
 //! Only confirmed descendants get rows. A history reply can precede the ancestry
 //! lookup, so retain bounded, timestamped evidence separately from membership.
 use super::*;
-use crate::opencode_chat::panels::{Child, ChildState as State};
+use crate::opencode_chat::panels::{Child, ChildState as State, MAX_CHILDREN_PER_PAGE};
+
+// Limit speculative permission, form and descendant reads per sync. A long-lived
+// tab must still accept newly confirmed children after exhausting this budget.
+const MAX_CHILD_PROBES: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Children {
@@ -13,6 +17,7 @@ pub(super) struct Children {
     empty_leaves: HashSet<String>,
     reusable: HashSet<String>,
     queried: HashSet<String>,
+    deferred: HashSet<String>,
     facts: Vec<(String, String, i64, State)>,
     pub open: Option<Reader>,
 }
@@ -27,7 +32,7 @@ pub(super) struct Reader {
 fn state(s: &Value) -> State {
     match s.as_str() {
         Some("running") => State::Running,
-        Some("completed") => State::Finished,
+        Some("completed" | "succeeded") => State::Finished,
         Some("failed" | "error") => State::Failed,
         Some("interrupted" | "cancelled" | "canceled") => State::Stopped,
         Some("waiting") => State::Waiting,
@@ -38,7 +43,9 @@ impl Children {
     // Only reuse a complete, unchanged leaf with no pending requests.
     // Branches still need a lookup: a grandchild can change independently.
     pub fn reconnecting(&mut self, asks: &AsksState) {
+        self.active.clear();
         self.queried.clear();
+        self.deferred.clear();
         self.reusable.retain(|id| self.empty_leaves.contains(id));
         let pending = asks.snapshot();
         for row in &self.rows {
@@ -61,12 +68,27 @@ impl Children {
         } else {
             self.empty_leaves.remove(parent);
         }
-        for child in data.iter().take(64) {
+        for child in data.iter().take(MAX_CHILDREN_PER_PAGE) {
             let Some(id) = child["id"].as_str() else { continue };
             if child["parentID"] != parent || !confirmed.iter().any(|c| c == id) {
                 continue;
             }
             self.confirm(id, parent, child, None);
+            // A result can be outside the loaded message page. Only a settled
+            // execution is evidence here: busy timestamps survive server crashes.
+            if let Some(idle) = child["time"]["idle"].as_i64()
+                && idle >= child["time"]["busy"].as_i64().unwrap_or_default()
+                && !self.active.contains_key(id)
+                && matches!(child["outcome"].as_str(), Some("succeeded" | "failed" | "interrupted"))
+            {
+                self.record(parent, id, idle, state(&child["outcome"]));
+            }
+            if self.queried.len() >= MAX_CHILD_PROBES && !self.is_active(id) {
+                if !self.queried.contains(id) {
+                    self.deferred.insert(id.to_owned());
+                }
+                continue;
+            }
             if !self.queried.insert(id.to_owned()) {
                 continue;
             }
@@ -88,17 +110,21 @@ impl Children {
     }
     pub fn active_snapshot(&mut self, map: &serde_json::Map<String, Value>) -> Vec<String> {
         let mut refresh = vec![];
+        // This response is byte-bounded by the transport and covers the entire
+        // server. Any ID can turn out to belong to a later child page.
         self.active = map
             .iter()
             .filter(|(_, v)| matches!(v["type"].as_str(), Some("running" | "retry")))
-            .take(128)
+            .filter(|(id, _)| !id.is_empty() && id.len() <= 512)
             .map(|(id, _)| (id.clone(), (State::Running, None)))
             .collect();
         // Busy timestamps and old launch records survive a server crash.
         self.facts.retain(|(_, _, _, s)| !s.active());
         for row in &mut self.rows {
             if self.active.contains_key(&row.id) {
-                if self.reusable.remove(&row.id) && self.queried.contains(&row.id) {
+                let reused = self.reusable.remove(&row.id) && self.queried.contains(&row.id);
+                if self.deferred.remove(&row.id) || reused {
+                    self.queried.insert(row.id.clone());
                     self.empty_leaves.remove(&row.id);
                     refresh.push(row.id.clone());
                 }

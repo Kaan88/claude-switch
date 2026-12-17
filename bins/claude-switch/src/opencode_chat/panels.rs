@@ -23,7 +23,7 @@ const MAX_MCP_SERVERS: usize = 128;
 const MAX_TODOS: usize = 256;
 const MAX_DIFF_FILES: usize = 256;
 const MAX_PATCH_BYTES: usize = 512 * 1024;
-const MAX_DESCENDANTS: usize = 64;
+pub(super) const MAX_CHILDREN_PER_PAGE: usize = 64;
 const MAX_CHILD_PAGES: usize = 8;
 
 /// Coalescing debounce for bursty `mcp.status.changed` events at server startup.
@@ -435,7 +435,7 @@ pub fn parse_children_costs(body: &Value, expected_parent: &str) -> (Vec<(String
         return (Vec::new(), None);
     };
     let mut rows = Vec::new();
-    for item in arr.iter().take(MAX_DESCENDANTS) {
+    for item in arr.iter().take(MAX_CHILDREN_PER_PAGE) {
         let Some(obj) = item.as_object() else { continue };
         let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
         if obj.get("parentID").and_then(Value::as_str) != Some(expected_parent) {
@@ -574,16 +574,13 @@ impl PanelTracker {
         let (rows, next_cursor) = parse_children_costs(body, parent);
         let mut actions = PanelActions::default();
         for (cid, cost) in rows {
-            if self.known_descendants.contains(&cid) || self.known_descendants.len() < MAX_DESCENDANTS {
-                self.known_descendants.insert(cid.clone());
-                if let Some(c) = cost {
-                    self.descendant_costs.insert(cid.clone(), c);
-                }
+            self.known_descendants.insert(cid.clone());
+            if let Some(c) = cost {
+                self.descendant_costs.insert(cid, c);
             }
         }
         if let Some(cursor) = next_cursor
             && self.children_pages_loaded < MAX_CHILD_PAGES
-            && self.known_descendants.len() < MAX_DESCENDANTS
         {
             self.children_pages_loaded += 1;
             actions.fetch_children.push((parent.to_owned(), Some(cursor)));
@@ -593,7 +590,7 @@ impl PanelTracker {
     }
 
     pub fn register_child(&mut self, child_id: &str, cost: Option<u64>) {
-        if child_id.is_empty() || self.known_descendants.len() >= MAX_DESCENDANTS {
+        if child_id.is_empty() {
             return;
         }
         self.known_descendants.insert(child_id.to_owned());
