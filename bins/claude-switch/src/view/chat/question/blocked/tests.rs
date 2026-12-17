@@ -5,7 +5,7 @@ use crate::state::AppState;
 use crate::view::chat::question::screens::recorded::{
     BLOCKED_FOUR_AGENTS, BLOCKED_IDLE, BLOCKED_ONE, BLOCKED_ONE_APPROVED, BLOCKED_ONE_CLOSED, BLOCKED_ONE_RETRY,
     BLOCKED_RETRY_STARTED, BLOCKED_TWO, BLOCKED_TWO_APPROVE, BLOCKED_TWO_DOWN, BLOCKED_TWO_RETRY, BLOCKED_TWO_SECOND,
-    PERM_TAB_ALLOW, recorded,
+    CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED, PERM_TAB_ALLOW, recorded,
 };
 use crate::view::chat::submission::ready_tests::{Live, downs};
 use crate::view::chat::{Gate, QUIET, Reason};
@@ -359,6 +359,96 @@ fn the_last_page_of_a_command_preview_cannot_be_marked() {
     f.pass(prompt::SEEN);
     f.click(Hit::Approve);
     assert!(f.writes().is_empty() && !hits.contains(&Hit::Approve));
+}
+
+#[test]
+fn the_reason_wraps_without_moving_the_card_when_enter_marks_the_call() {
+    let mut f = Live::new();
+    for scale in [1.0, 1.5] {
+        let mut heights = Vec::new();
+        for fixture in [CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED, CC351_BLOCKED_LIST] {
+            f.show(fixture);
+            f.pass(QUIET);
+            let card = &mut f.chat().question;
+            card.painted_scale = scale;
+            heights.push(height(card, 480.0).unwrap());
+            let row = &card.blocked_view.rows[0];
+            assert!(row.note.ends_with("what it acts on"));
+            assert!(row_height(row) > cards::CHOICE_ROW);
+            let narrow = height(card, 140.0).unwrap();
+            assert!(card.blocked_view.rows[0].note.ends_with('…'));
+            assert!(card.blocked.as_ref().unwrap().entries[0].ends_with("what it acts on"));
+            assert!(narrow >= heights[0]);
+        }
+        assert_eq!(heights, [heights[0]; 3]);
+    }
+}
+
+#[test]
+fn the_recorded_reason_keeps_the_same_highlighted_call_at_every_width() {
+    for fixture in [CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED] {
+        let screen = recorded(fixture);
+        let expected = shown(&screen).unwrap();
+        assert_eq!(expected.highlight, 0);
+        assert_eq!(expected.detail, ["mkdir probe_blocked_one"]);
+        let call = (0..screen.rows()).find(|&r| screen.row_text(r).contains("❯ 1.")).unwrap();
+        let first = screen.row_text(call);
+        let (label, reason) = first.split_once("Auto mode:").unwrap();
+        let column = mdshared_term::str_width(label);
+        let indent = " ".repeat(column);
+        let mut reason = format!("Auto mode:{}", reason.trim_end());
+        let mut rest = (call + 1..screen.rows()).map(|r| screen.row_text(r)).peekable();
+        while let Some(line) = rest.next_if(|s| s.trim_end().starts_with(&indent)) {
+            reason.push(' ');
+            reason.push_str(line.trim());
+        }
+        let status = rest.next().unwrap();
+        let tabs = fixture.lines().find(|line| line.contains("Recently blocked")).unwrap();
+        let tabs = tabs.split_once("  Allow").unwrap().0;
+        let footer = rest.find(|s| s.contains("r to retry")).unwrap();
+        for cols in 60..=120 {
+            // Keep the tab and note on one line so only the reason and footer reflow.
+            let mut rows = vec!["─".repeat(cols), tabs.to_owned(), expected.note.clone()];
+            let wrapped = ink_wrap(&reason, cols - column - 2);
+            rows.push(format!("{label}{}", wrapped[0]));
+            rows.extend(wrapped[1..].iter().map(|line| format!("{indent}{line}")));
+            rows.push(status.trim_end().to_owned());
+            let rule = "╌".repeat(cols - 4);
+            rows.extend([rule.clone(), "   mkdir probe_blocked_one".to_owned(), rule, String::new()]);
+            rows.extend(ink_wrap(footer.trim(), cols - 2));
+            let resized = recorded(&format!("cursor 39 0\n@size {cols} 40\n@modes paste\n{}", rows.join("\n")));
+            assert_eq!(shown(&resized).as_ref(), Some(&expected), "{cols} columns: {wrapped:?}");
+        }
+    }
+}
+
+#[test]
+fn hints_and_scrolled_calls_in_the_reason_column_leave_only_a_read_only_panel() {
+    let wrap = CC351_BLOCKED_LIST.lines().find(|line| line.contains("able to clear the")).unwrap();
+    let indent = &wrap[..wrap.len() - wrap.trim_start().len()];
+    for text in [
+        "esc to approve 1 blocked",
+        "Esc to retry 2 blocked",
+        "Enter to approve",
+        "r to retry",
+        "↑/↓ to navigate",
+        "←/→ to switch · / to search",
+        "r to retry · enter to approve · esc to close",
+        "↓ to navigate",
+        "↑ 2. ✔ earlier call",
+        "↓ 2. ✘ later call",
+    ] {
+        let fixture = swap(CC351_BLOCKED_LIST, wrap, &format!("{indent}{text}"));
+        let screen = recorded(&fixture);
+        assert!(shown(&screen).is_none(), "{text}");
+        let panel = screens::panel(&screen).expect("read-only fallback");
+        assert!(panel.menu.is_none() && !panel.esc, "{text}");
+        let mut f = Live::new();
+        f.show(&fixture);
+        f.pass(QUIET);
+        f.click(Hit::Escape);
+        assert!(f.writes().is_empty(), "{text}");
+    }
 }
 
 #[test]
@@ -1112,11 +1202,11 @@ fn a_footer_offering_only_to_close_is_the_lists_by_its_rows_above() {
 /// Every interlock holds this screen of the open dialog, drawn mid-turn: no Stop, no send, no key
 /// from the composer or a generic card, no generic Escape, and no menu of plain choices.
 fn held(name: &str, fixture: &str, marked: bool) {
-    held_as(name, fixture, marked, screens::BlockedSeen::Dialog);
+    held_as(name, fixture, marked, screens::BlockedSeen::Dialog, false);
 }
 
-/// As [`held`], for a screen held as the dialog or as a line that cannot be placed.
-fn held_as(name: &str, fixture: &str, marked: bool, seen: screens::BlockedSeen) {
+/// As [`held`], with the expected interlock and whether the list's own Close button is available.
+fn held_as(name: &str, fixture: &str, marked: bool, seen: screens::BlockedSeen, close: bool) {
     let reason = match seen {
         screens::BlockedSeen::Dialog => Reason::Menu,
         screens::BlockedSeen::Undecided => Reason::BlockedFooter,
@@ -1143,8 +1233,16 @@ fn held_as(name: &str, fixture: &str, marked: bool, seen: screens::BlockedSeen) 
     let now = f.now;
     AppState::chat_send(f.tab(), now, true);
     AppState::chat_stop(f.tab(), now);
+    assert!(f.writes().is_empty(), "{name}: no send or Stop");
+    // Hit::Escape is also the blocked card's Close button on a complete, unmarked list.
+    // The generic Escape write above must fail even then.
     f.click(Hit::Escape);
-    assert!(f.writes().is_empty(), "{name}: no send, no Stop, no generic Escape");
+    if close {
+        assert!(f.card().blocked_shown() && !marked, "{name}");
+        assert_eq!(f.writes(), [ESC.to_vec()], "{name}: Close");
+    } else {
+        assert!(f.writes().is_empty(), "{name}: no generic Escape");
+    }
 }
 
 /// `fixture` with `from`, which it holds once, replaced by `to`.
@@ -1254,7 +1352,7 @@ fn a_footer_in_words_switch_does_not_know_still_holds_the_list_under_its_preview
     for (name, fixture, footer, marked) in RECORDED_FOOTERS {
         let unknown = swap(fixture, footer, "Space to mark · x to apply · q to leave");
         held(name, &unknown, marked);
-        held_as(name, &without_top(&unknown), marked, screens::BlockedSeen::Undecided);
+        held_as(name, &without_top(&unknown), marked, screens::BlockedSeen::Undecided, false);
     }
     // A reply that shows the list and goes on in prose is conversation under Claude's `●`.
     let (_, fixture, footer, _) = RECORDED_FOOTERS[2];
@@ -1454,6 +1552,17 @@ fn drawn_list(cols: usize, marked: bool, top: bool, under: Under, keys: Keys, ca
 }
 
 #[test]
+fn each_wrapped_reason_stays_with_its_own_call() {
+    // A wide character in the first label takes two cells. The reason column stays put.
+    let fixture = drawn_list(80, true, true, Under::Nothing, Keys::List, 2).replacen("Run", "試x", 1);
+    let shown = shown(&recorded(&fixture)).expect("both calls");
+    let reason = "Auto mode: risky push of the shared main branch with force and no review";
+    assert_eq!(shown.entries, [format!("✔ 試x shell command {reason}"), format!("✘ Run shell command {reason}")]);
+    assert_eq!(shown.marks, [Mark::Approve, Mark::None]);
+    assert_eq!(shown.highlight, 0);
+}
+
+#[test]
 fn the_tab_row_wraps_tab_by_tab_under_eighty_columns() {
     let plain =
         |rows: Vec<String>| rows.into_iter().map(|row| row.replace(TAB_LIT, " Recently blocked ")).collect::<Vec<_>>();
@@ -1493,7 +1602,9 @@ fn the_dialog_drawn_as_its_source_lays_it_out_is_held_at_every_width_whoever_has
                     }
                     screens_read += 1;
                     if [24, 30, 34, 40, 52, 60, 79, 80, 100].contains(&cols) {
-                        held(&name, &fixture, marked);
+                        let close =
+                            keys == Keys::List && !marked && top && calls == 1 && tab_rows(cols, false).len() == 1;
+                        held_as(&name, &fixture, marked, screens::BlockedSeen::Dialog, close);
                     }
                 }
             }
@@ -1506,7 +1617,7 @@ fn the_dialog_drawn_as_its_source_lays_it_out_is_held_at_every_width_whoever_has
 fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
     // Every screen recorded from Claude Code, whatever it was recorded for: only the open list
     // holds Chat as the list, and nothing else stops Stop's Esc.
-    const OPEN: [&str; 10] = [
+    const OPEN: [&str; 13] = [
         "blocked_four_agents",
         "blocked_one",
         "blocked_one_approved",
@@ -1517,6 +1628,9 @@ fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
         "blocked_two_retry",
         "blocked_two_second",
         "cc341_blocked_list",
+        "cc351_blocked_list",
+        "cc351_blocked_marked",
+        "cc351_blocked_unmarked",
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/view/chat/question/fixtures");
     let mut read = 0;

@@ -1,0 +1,44 @@
+cursor 32 64
+@size 100 40
+@wrapped 4
+@modes paste
+[0;38;2;255;107;128m●[0;38;2;215;119;87m [0;1mBash[0m(mkdir probe_blocked_one)
+[0;38;2;168;168;168m  ⎿  Blocked by auto mode · /permissions to review · see[0m
+     [0;38;2;168;168;168mhttps://code.claude.com/docs/s/claude-code-auto-mode[0m
+ [0;38;2;215;119;87m [0m   [0;2m│[0m [0;38;2;168;168;168mAuto mode: [No rule named] No rule or reason came with this block. The user may be able to[0m
+     [0;2m│[0m [0;38;2;168;168;168mclear the block by asking for the action in a message that names the action and what it acts[0m
+     [0;2m│[0m [0;38;2;168;168;168mon[0m
+
+[0;38;2;255;255;255m●[0;38;2;215;119;87m [0mThe probe ran as requested, and auto mode blocked it. The Bash call [0;38;2;177;185;249mmkdir probe_blocked_one[0m was
+  denied by the auto mode classifier, with no rule name given. That is the outcome the check
+  expects.
+
+  I did not retry it or work around it with another tool, script, or subagent. No directory was
+  created. Nothing else was run.
+
+[0;38;2;168;168;168m✻[0m [0;38;2;168;168;168mWorked[0m [0;38;2;168;168;168mfor[0m [0;38;2;168;168;168m4s[0m [0;38;2;168;168;168m·[0m [0;38;2;168;168;168mdone[0m [0;38;2;168;168;168m2:46[0m [0;38;2;168;168;168mPM[0m
+
+[0;38;2;168;168;168;48;2;50;50;50m❯ [0;38;2;255;255;255;48;2;50;50;50m/permissions                                                                                      [0m
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  [0;1mPermissions[0m [0;1;7m Recently blocked [0m  Allow   Ask   Deny   Auto mode   Workspace
+
+  Commands auto mode recently blocked. Approving adds no rule.
+
+  [0;38;2;177;185;249m❯[0m [0;38;2;168;168;168m1. [0;38;2;255;107;128m✘ [0;38;2;177;185;249mCreate probe_blocked_one directory[0m  [0;38;2;168;168;168mAuto mode: [No rule named] No rule or reason came[0m
+                                             [0;38;2;168;168;168mwith this block. The user may be able to clear the[0m
+                                             [0;38;2;168;168;168mblock by asking for the action in a message that[0m
+                                             [0;38;2;168;168;168mnames the action and what it acts on[0m
+
+  [0;38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+   mkdir probe_blocked_one
+  [0;38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+
+  [0;38;2;168;168;168m↑/↓ to navigate · r to retry · enter to approve · esc to close[0m
+
+
+
+
+
+
+

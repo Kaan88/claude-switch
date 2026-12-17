@@ -479,9 +479,10 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
         }
         // A card read from the screen alone over the showcase: a form's question, a plain menu, a
         // read-only panel, the list of blocked calls.
-        "form" | "menu" | "panel" | "blocked" | "preview-screen" => {
+        "form" | "menu" | "panel" | "blocked" | "blocked-reason" | "blocked-marked" | "preview-screen" => {
             use crate::view::chat::question::screens::recorded::{
-                BLOCKED_TWO, MENU_MODEL, PANEL_USAGE, PLAIN_FORM, PREVIEW_ASKED,
+                BLOCKED_TWO, CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED, MENU_MODEL, PANEL_USAGE, PLAIN_FORM,
+                PREVIEW_ASKED,
             };
             let screen = match state {
                 "form" => PLAIN_FORM,
@@ -489,6 +490,8 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
                 "preview-screen" => PREVIEW_ASKED,
                 "menu" => MENU_MODEL,
                 "panel" => PANEL_USAGE,
+                "blocked-reason" => CC351_BLOCKED_LIST,
+                "blocked-marked" => CC351_BLOCKED_MARKED,
                 _ => BLOCKED_TWO,
             };
             let demo = Transcript::new_showcase(Some(BENCH)).unwrap();
@@ -830,6 +833,8 @@ fn chat_shots() {
         "panes",
         "panes-shell",
         "panes-asking",
+        "blocked-reason",
+        "blocked-marked",
     ];
     for (n, state) in states.into_iter().enumerate().filter(|(_, state)| want(state)) {
         let sizes = match state {
@@ -839,12 +844,15 @@ fn chat_shots() {
             _ => [(WIDE, "wide"), (NARROW, "narrow")],
         };
         // The question cards at both common scales, wide and narrow.
-        let more: &[(Size, &str)] =
-            if state.starts_with("preview") || state.starts_with("form-") || state == "rewind-choices" {
-                &[(WIDE_100, "wide-100"), (NARROW_150, "narrow-150")]
-            } else {
-                &[]
-            };
+        let more: &[(Size, &str)] = if state.starts_with("preview")
+            || state.starts_with("form-")
+            || state.starts_with("blocked")
+            || state == "rewind-choices"
+        {
+            &[(WIDE_100, "wide-100"), (NARROW_150, "narrow-150")]
+        } else {
+            &[]
+        };
         let sizes: Vec<(Size, &str)> = sizes.into_iter().chain(more.iter().copied()).collect();
         for (size, width) in sizes {
             for (dark, theme) in [(true, "dark"), (false, "light")] {

@@ -1311,6 +1311,19 @@ fn footer_hint(text: &str) -> bool {
     })
 }
 
+/// Inside a wrapped reason, even "able to clear" fits the loose shape of a footer
+/// hint. Require a key from the dialog, including when only one hint fits the row.
+fn blocked_reason_hint(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    footer_closing(&lower)
+        || lower.split(" · ").any(|hint| {
+            hint.split_once(" to ").is_some_and(|(key, action)| {
+                matches!(key, "esc" | "escape" | "enter" | "r" | "↑/↓" | "↑" | "↓" | "←/→" | "/" | "ctrl+g")
+                    && !action.is_empty()
+            })
+        })
+}
+
 /// What the dialog shows in its footer's place for a moment after one Ctrl+C or Ctrl+D there:
 /// "Press Ctrl-C again to close". Esc still does what it did.
 fn footer_closing(lower: &str) -> bool {
@@ -1808,7 +1821,7 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
         let text = text.trim_end();
         text.chars().count() >= screen.cols() && solid_rule(text)
     })?;
-    let mut at = (top + 1..footer).filter(|&row| !lines[row].is_empty());
+    let mut at = (top + 1..footer).filter(|&row| !lines[row].is_empty()).peekable();
     let tabs = at.next()?;
     (lines[tabs].starts_with("Permissions") && selected_tab(screen, tabs, false) == BLOCKED_TAB).then_some(())?;
     let note = lines[at.next()?].clone();
@@ -1825,7 +1838,34 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
                 words if words.contains(BLOCKED_RETRY_MARK) => Mark::Retry,
                 _ => Mark::Approve,
             };
-            entries.push(Entry { row: next, highlighted: *highlighted, text: rest.to_owned() });
+            let mut entry = Entry { row: next, highlighted: *highlighted, text: rest.to_owned() };
+            // The classifier's reason wraps in its own column (2.1.351). Read the column
+            // before clean collapses the gap after the label. Only adjacent rows aligned
+            // with the reason belong to this call, never a mark, notice or status row.
+            if let Some((label, _)) = screen.row_text(next).split_once("  Auto mode:") {
+                let column = mdshared_term::str_width(label) + 2;
+                while let Some(&row) = at.peek() {
+                    let (lit, part) = &rows[row];
+                    let raw = screen.row_text(row);
+                    if row != next + 1 || raw.find(|c| c != ' ') != Some(column) {
+                        break;
+                    }
+                    if *lit
+                        || numbered(part).is_some()
+                        || part.starts_with(BLOCKED_MARKS)
+                        || list_row(screen, part, row)
+                        || blocked_pending(part).is_some()
+                        || blocked_reason_hint(part)
+                        || rule(part)
+                    {
+                        return None;
+                    }
+                    entry.text.push(' ');
+                    entry.text.push_str(part);
+                    next = at.next()?;
+                }
+            }
+            entries.push(entry);
             marks.push(mark);
         } else if let Some(will) = blocked_pending(text).filter(|_| pending.is_none() && !highlighted) {
             pending = Some(will);
@@ -1863,7 +1903,8 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
     let (n, action) = if retries > 0 { (retries, "retry") } else { (approvals, "approve") };
     let calls = if n == 1 { "call" } else { "calls" };
     let consistent = if n == 0 {
-        esc == "close" && pending.is_none()
+        // Close writes Esc directly. Even a hint split across reason rows must veto it.
+        esc == "close" && pending.is_none() && !esc_may_apply_marks(screen)
     } else if retries > 0 && esc.eq_ignore_ascii_case(BLOCKED_TELL) {
         pending == Some(format!("Esc will tell Claude about {n} blocked {calls} at your next prompt"))
     } else {

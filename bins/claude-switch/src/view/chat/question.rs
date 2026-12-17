@@ -3604,7 +3604,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         (chat.question.rewind.as_ref().map(|r| old(rewind::height(r))), true)
     } else if screen_prompt {
         (Some(prompt::height(&mut chat.question, frame.w)), true)
-    } else if let Some(inside) = blocked::height(&chat.question) {
+    } else if let Some(inside) = blocked::height(&mut chat.question, inner_w) {
         (Some(old(inside)), true)
     } else if let Some(parts) = &parts {
         (Some(cards::height(parts, cards::Density::Roomy)), true)
