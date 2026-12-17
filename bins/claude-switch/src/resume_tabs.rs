@@ -57,6 +57,7 @@ pub use drawing::draw_toasts;
 /// Saved state of a native OpenCode chat tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenCodeChatRow {
+    requests: crate::attention::RequestMarks,
     session: Option<String>,
     planned_session: Option<String>,
     project: Option<String>,
@@ -614,6 +615,7 @@ impl crate::tabs::Tab {
 
 fn parked_row((a, draft): (crate::opencode_chat::types::Attach, Option<String>)) -> OpenCodeChatRow {
     OpenCodeChatRow {
+        requests: Default::default(),
         session: a.session,
         planned_session: a.planned_session,
         project: a.project,
@@ -632,9 +634,26 @@ fn read_chat(row: &Value) -> OpenCodeChatRow {
     let project = row["projectID"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
     let draft = row["draft"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let unsent = decode_oc_unsent(&row["unsent"]);
-    OpenCodeChatRow { session, planned_session, project, draft, unsent }
+    let requests = row["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let id = |key: &str| r[key].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
+            Some(((id("sessionID")?, id("id")?, r["form"].as_bool()?), r["seen"].as_bool()?))
+        })
+        .collect();
+    OpenCodeChatRow { requests, session, planned_session, project, draft, unsent }
 }
 fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow) {
+    if !oc.requests.is_empty() {
+        obj["requests"] = Value::Array(
+            oc.requests
+                .iter()
+                .map(|((session, id, form), seen)| json!({"sessionID":session,"id":id,"form":form,"seen":seen}))
+                .collect(),
+        );
+    }
     if let Some(sid) = oc.session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
         obj["sessionID"] = json!(sid);
     } else if let Some(psid) = oc.planned_session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
@@ -1006,7 +1025,14 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                 {
                     return Some(Entry { active: tabs.active == Some(t.id), ..saved });
                 }
-                let chat = OpenCodeChatRow { session, planned_session, project, draft, unsent };
+                let chat = OpenCodeChatRow {
+                    requests: t.attention.request_marks(),
+                    session,
+                    planned_session,
+                    project,
+                    draft,
+                    unsent,
+                };
                 return Some(Entry::opencode_chat(attach.folder, tabs.active == Some(t.id), chat, 0));
             }
             match &t.opencode {
@@ -2626,7 +2652,11 @@ impl AppState {
             return Ok(tab.id);
         }
         if let Some((attach, draft)) = item.saved_chat() {
-            return self.open_opencode_chat_tab(attach, draft);
+            let id = self.open_opencode_chat_tab(attach, draft)?;
+            if let Some(chat) = &item.opencode_chat {
+                self.tabs.get_mut(id).unwrap().attention.restore_requests(chat.requests.clone());
+            }
+            return Ok(id);
         }
         let id = self.browse_project_chat(item.cwd.clone(), item.opencode_companion.clone())?;
         if item.parked_chat.is_some() {
@@ -3794,6 +3824,56 @@ mod tests {
     }
 
     #[test]
+    fn review_restart_restores_request_acknowledgement() {
+        use crate::opencode_chat::types::{Ask, AskKey, Attach, PermissionAsk, Status};
+        let mut status = Status::default();
+        status.asks.push(Ask::Permission(PermissionAsk {
+            key: AskKey { session: "ses_child".into(), id: "per_one".into(), revision: 1 },
+            subagent: None,
+            action: "read".into(),
+            resources: vec![],
+            save: vec![],
+            message: None,
+            incomplete: false,
+        }));
+        for seen in [true, false] {
+            let mut app = AppState::new(Source::Demo, None, Default::default());
+            app.apply_scan(crate::demo::scan(&app.config));
+            let id = app
+                .open_opencode_chat_tab(
+                    Attach {
+                        folder: app.sessions[0].cwd.clone(),
+                        session: Some("ses_root".into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let tab = app.tabs.get_mut(id).unwrap();
+            assert!(tab.attention.observe_chat(&status, false));
+            if seen {
+                assert!(!tab.attention.observe_chat(&status, true));
+            }
+            let saved = encode(snapshot(&app.tabs));
+            drop(app);
+            let mut fresh = AppState::new(Source::Demo, None, Default::default());
+            let row = decode(&saved).pop_front().unwrap();
+            let id = fresh.reopen_opencode_chat(&row).unwrap();
+            let tab = fresh.tabs.get_mut(id).unwrap();
+            // The root sync can complete before the confirmed child's list.
+            assert!(!tab.attention.observe_chat(&Status::default(), false));
+            assert!(!tab.attention.marked);
+            assert!(!tab.attention.observe_chat(&status, false), "old request toasted again");
+            let running =
+                Status { turn_number: 1, run: crate::opencode_chat::types::RunState::Running, ..status.clone() };
+            assert!(!tab.attention.observe_chat(&running, false));
+            assert_eq!(tab.attention.marked, !seen);
+            assert!(!tab.attention.observe_chat(&status, true));
+            assert!(!tab.attention.marked);
+        }
+    }
+
+    #[test]
     fn duplicate_chat_work_stays_separate_through_decode_union_and_restore() {
         use crate::opencode_chat::types::{Attach, Unsent};
 
@@ -3839,6 +3919,7 @@ mod tests {
             folder.clone(),
             true,
             OpenCodeChatRow {
+                requests: Default::default(),
                 session: Some("ses_u".into()),
                 planned_session: None,
                 project: None,
@@ -3851,6 +3932,7 @@ mod tests {
             folder.clone(),
             false,
             OpenCodeChatRow {
+                requests: Default::default(),
                 session: Some("ses_u".into()),
                 planned_session: None,
                 project: Some("proj_u".into()),
@@ -3879,6 +3961,7 @@ mod tests {
             folder,
             false,
             OpenCodeChatRow {
+                requests: Default::default(),
                 session: Some("ses_open".into()),
                 planned_session: None,
                 project: None,
@@ -3909,6 +3992,7 @@ mod tests {
             folder.clone(),
             true,
             OpenCodeChatRow {
+                requests: Default::default(),
                 session: Some("ses_big".into()),
                 planned_session: None,
                 project: None,
@@ -3921,6 +4005,7 @@ mod tests {
             folder,
             false,
             OpenCodeChatRow {
+                requests: Default::default(),
                 session: Some("ses_big".into()),
                 planned_session: None,
                 project: None,
@@ -3965,7 +4050,14 @@ mod tests {
             Entry::opencode_chat(
                 folder.clone(),
                 true,
-                OpenCodeChatRow { session: Some(id.into()), planned_session: None, project: None, draft, unsent },
+                OpenCodeChatRow {
+                    requests: Default::default(),
+                    session: Some(id.into()),
+                    planned_session: None,
+                    project: None,
+                    draft,
+                    unsent,
+                },
                 0,
             )
         };
@@ -4301,6 +4393,7 @@ mod tests {
             let folder = std::env::temp_dir();
             let terminal = app.open_opencode_tab(&folder, crate::opencode_tab::Start::Session("ses_A".into())).unwrap();
             let chat = OpenCodeChatRow {
+                requests: Default::default(),
                 session: Some("ses_A".into()),
                 planned_session: None,
                 project: None,
@@ -4587,6 +4680,7 @@ mod tests {
                         folder.clone(),
                         false,
                         OpenCodeChatRow {
+                            requests: Default::default(),
                             session: Some("ses_latest".into()),
                             planned_session: None,
                             project: Some("proj".into()),

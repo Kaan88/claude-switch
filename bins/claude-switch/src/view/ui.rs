@@ -91,6 +91,8 @@ pub(super) struct ChatPosition {
 #[derive(Default)]
 pub struct Ui {
     pub(super) motion: motion::ChatMotion,
+    parked_offset: Option<f32>,
+    restore_offset: Option<f32>,
     /// The changed files the Details pages last listed, for the Files tab's count.
     file_count: Option<usize>,
     /// Extra height of the Session tab strip when running badges wrap.
@@ -289,8 +291,22 @@ impl Ui {
         self.motion = Default::default();
     }
 
+    pub(in crate::view) fn reading_offset(&self) -> Option<f32> {
+        self.restore_offset.or_else(|| (!self.follow.active()).then_some(self.offset))
+    }
+
+    pub(in crate::view) fn restore_reading(&mut self, offset: f32) {
+        self.restore_offset = Some(offset);
+        self.follow.pause();
+        self.suspend_motion();
+    }
+
     pub fn set_chat(&mut self, chat: bool) {
         if self.chat != chat {
+            if !chat {
+                self.parked_offset = self.reading_offset();
+                self.restore_offset = None;
+            }
             self.chat = chat;
             self.motion = Default::default();
             self.cache = None;
@@ -389,6 +405,9 @@ impl Ui {
     pub fn chat_conversation(&mut self, model: &mut Model) {
         self.set_chat(true);
         self.show(Page::Conversation);
+        if let Some(offset) = self.parked_offset.take() {
+            self.restore_reading(offset);
+        }
         model.select_agent(None);
     }
 
@@ -860,6 +879,12 @@ impl Ui {
         {
             self.offset = (row.top - 12.0).max(0.0);
             *pending = false;
+        }
+        if m.loaded
+            && !self.rows.is_empty()
+            && let Some(offset) = self.restore_offset.take()
+        {
+            self.offset = offset;
         }
         if let Some((offset, done)) = self.motion.wheel_offset(self.max) {
             self.offset = offset;

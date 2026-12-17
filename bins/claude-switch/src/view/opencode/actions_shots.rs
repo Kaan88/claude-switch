@@ -375,6 +375,73 @@ fn opencode_scroll_pacing() {
 }
 
 #[test]
+fn review_timer_leaves_status_for_the_hub_wake() {
+    let port = ShotPort::default();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    port.push(Update::Status(Box::new(Status { deleted: true, ..base_status() })));
+    pane.tick(Instant::now());
+    assert!(pane.drain());
+    assert!(pane.status.deleted);
+}
+
+#[test]
+fn review_opencode_terminal_round_trip() {
+    use crate::opencode_chat::types::{Attach, SessionTarget};
+    use crate::opencode_chat_tab::HostAction;
+    for following in [true, false] {
+        let mut app = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+        let folder = app.sessions[0].cwd.clone();
+        app.opencode_pane_factory = Some(Box::new(move |a, _, _| {
+            let mut pane = OpenCodePane::with_attach(Box::new(ShotPort::default()), a, String::new());
+            pane.status = base_status();
+            pane.status.loaded = true;
+            crate::view::ui::motion::ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
+            render_pane(&mut pane, &DARK);
+            Box::new(pane)
+        }));
+        let id = app
+            .open_opencode_chat_tab(
+                Attach { folder: folder.clone(), session: Some("ses_demo".into()), ..Default::default() },
+                None,
+            )
+            .unwrap();
+        let pane = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        if !following {
+            assert!(pane.wheel(Instant::now(), 300., 200., 0., 200., true));
+        }
+        let old = pane.reading_offset();
+        assert_eq!(old.is_none(), following);
+        app.confirm_open_opencode_terminal(id, "ses_demo".into(), folder, true);
+        assert!(!app.tabs.get(id).unwrap().is_opencode_chat());
+        app.flip_opencode(id);
+        app.apply_opencode_actions(
+            id,
+            Instant::now(),
+            vec![HostAction::OpenSession(Some(SessionTarget { id: "ses_demo".into(), project: None }))],
+        );
+        let pane = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        let mut bmp = Bitmap::new(1760, 1280);
+        let mut gfx = Gfx::new();
+        let scheme = crate::termtheme::scheme("auto", &DARK);
+        let ctx = crate::opencode_chat_tab::DrawCtx {
+            now: Instant::now(),
+            mouse: (-1., -1.),
+            focused: true,
+            usage_open: false,
+            motion: true,
+            blink: None,
+            diff: crate::view::look::Diff::from_ansi(&scheme.ansi),
+            scheme,
+            reading: Default::default(),
+            high_contrast: false,
+        };
+        assert!(!pane.draw(&mut Painter::new(&mut bmp, &mut gfx, SCALE), &DARK, Rect::new(0., 0., WIN_W, WIN_H), ctx));
+        assert_eq!(pane.reading_offset(), old);
+    }
+}
+
+#[test]
 fn opencode_working_frames() {
     let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
     pane.status = base_status();

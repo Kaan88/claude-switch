@@ -48,7 +48,10 @@ the chat or a confirmed subagent, the end of a running turn (including failure),
 deleted session can mark a background tab or a tab in an unfocused window. The notice
 uses the tab name and “Waiting for you”. It includes no question, answer or error details.
 Looking at the tab clears its mark. Answering or rejecting the last request also clears
-it, as does starting the next turn. Terminal mode relies on a bell from OpenCode.
+it. Starting the next turn clears a completion mark while preserving unseen requests.
+On restart, the saved tab remembers outstanding request IDs, their sessions, kinds and whether
+they were seen. An unseen request gets its mark back when confirmed, without a second notice.
+Terminal mode relies on a bell from OpenCode.
 
 ## Opening a session
 

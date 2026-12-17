@@ -557,7 +557,9 @@ impl Ui {
             && !self.markdown.as_ref().is_some_and(|p| p.bounds.contains(x, y))
             && let Some(changed) = self.motion.notch(self.offset, self.max, dy)
         {
-            if changed {
+            if self.motion.targets_bottom() {
+                self.follow.latest();
+            } else if changed {
                 self.follow.pause();
             }
             return changed;

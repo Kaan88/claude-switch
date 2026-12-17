@@ -182,6 +182,12 @@ pub trait ChatPane {
         Cursor::Default
     }
 
+    /// None follows the latest message.
+    fn reading_offset(&self) -> Option<f32> {
+        None
+    }
+    fn restore_reading(&mut self, _offset: f32) {}
+
     /// Latest server state after draining updates, including for background tabs.
     fn attention_status(&self) -> Option<&crate::opencode_chat::types::Status> {
         None
@@ -603,11 +609,13 @@ impl AppState {
         }
         let draft = pane.draft();
         let session = session.filter(|_| !pane.session_missing());
+        let offset = session.clone().zip(pane.reading_offset());
         let start = session.clone().map_or(crate::opencode_tab::Start::Fresh, crate::opencode_tab::Start::Session);
         match self.opencode_term(&attach.folder, &start) {
             Ok(term) => {
                 let tab = self.tabs.get_mut(id).unwrap();
                 tab.term = term;
+                tab.parked_offset = offset;
                 tab.park_answers();
                 tab.opencode_chat = None;
                 tab.pending_opencode = None;
@@ -660,7 +668,15 @@ impl AppState {
         if tab.flipping == Some(Transition::Attaching) {
             tab.park_answers();
         }
+        let offset = tab
+            .parked_offset
+            .as_ref()
+            .filter(|(sid, _)| Some(sid) == attach.session.as_ref())
+            .map(|(_, offset)| *offset);
         let mut pane = self.new_chat_pane(attach, draft);
+        if let Some(offset) = offset {
+            pane.restore_reading(offset);
+        }
         pane.focus(Instant::now(), self.window_focused && self.tabs.active == Some(id));
         let tab = self.tabs.get_mut(id).unwrap();
         tab.parked_chat = None;
@@ -686,6 +702,7 @@ impl AppState {
             return;
         }
         tab.flipping = None;
+        tab.parked_offset = None;
         tab.pending_opencode = None;
         tab.term = Term::empty(self.grid);
         tab.program_title.clear();
@@ -1102,12 +1119,10 @@ impl AppState {
         for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.opencode_chat else { continue };
             let d = pane.drain(now);
-            if d.changed
-                && let Some(status) = pane.attention_status()
-            {
+            if let Some(status) = pane.attention_status() {
                 let marked = tab.attention.marked;
                 let attended = self.window_focused && !self.notifications.hidden && active == Some(tab.id);
-                tab.attention.chat_status(status, attended);
+                save |= tab.attention.chat_status(status, attended);
                 strip_changed |= marked != tab.attention.marked;
             }
             advance.push(tab.id);

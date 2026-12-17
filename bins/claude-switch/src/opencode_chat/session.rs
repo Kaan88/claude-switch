@@ -649,6 +649,15 @@ impl Chat {
         self.apply_event(now, &event, effects);
     }
 
+    // A single snapshot reply can replay both edges of a run.
+    fn start_run(&mut self) {
+        if self.run != RunState::Running {
+            self.turn_number += 1;
+            self.deleted = false;
+            self.run = RunState::Running;
+        }
+    }
+
     fn apply_event(&mut self, now: Instant, event: &Value, effects: &mut Vec<Effect>) {
         let Some(obj) = event.as_object() else { return };
         if let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
@@ -749,7 +758,7 @@ impl Chat {
                         self.notice = None;
                     }
                     if self.run != RunState::Stopping {
-                        self.run = RunState::Running;
+                        self.start_run();
                     }
                 }
             }
@@ -816,7 +825,7 @@ impl Chat {
                         (None, None) => "Retrying after provider error.".to_owned(),
                     });
                     if self.run != RunState::Stopping {
-                        self.run = RunState::Running;
+                        self.start_run();
                     }
                 }
             }
@@ -824,7 +833,7 @@ impl Chat {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
                     self.actions.on_compaction_started(data);
                     if self.run != RunState::Stopping {
-                        self.run = RunState::Running;
+                        self.start_run();
                     }
                 }
             }
@@ -940,20 +949,20 @@ impl Chat {
                 {
                     let started_ms = data.get("started").and_then(Value::as_i64).or(created_ms);
                     let step_model = data.get("model").and_then(parse_model_ref);
+                    transcript.on_step_started(mid, step_model.clone(), started_ms);
                     if !selected {
                         if let Some(agent) = data.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                             self.agent = Some(agent.to_owned());
                         }
 
-                        if let Some(model) = step_model.clone() {
+                        if let Some(model) = step_model {
                             self.model = Some(model);
                         }
                         if self.run == RunState::Idle || self.run == RunState::Broken {
-                            self.run = RunState::Running;
+                            self.start_run();
                             self.notice = None;
                         }
                     }
-                    transcript.on_step_started(mid, step_model, started_ms);
                 }
             }
             "session.step.ended" => {
@@ -2161,7 +2170,7 @@ impl Chat {
                 self.notice = None;
             }
             if self.run != RunState::Stopping {
-                self.run = RunState::Running;
+                self.start_run();
             }
         } else if self.conversation.has_open_turn() {
             // Reconnected to an open turn that is no longer active (server stopped/crashed):
@@ -3227,7 +3236,6 @@ impl Machine for Chat {
 
     fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let running = matches!(self.run, RunState::Running | RunState::Stopping);
         match input {
             Input::Connected { generation, version } => self.handle_connected(now, generation, version, &mut effects),
             Input::Link(link) => self.handle_link(link, &mut effects),
@@ -3237,10 +3245,6 @@ impl Machine for Chat {
             Input::Tick => self.handle_tick(now, &mut effects),
             Input::Resync => self.handle_resync(),
             Input::MagicContextReply { seq, reply } => self.panels.apply_magic_reply(seq, reply),
-        }
-        if !running && self.run == RunState::Running {
-            self.turn_number += 1;
-            self.deleted = false;
         }
         let oldest_snapshot = self
             .pending_calls

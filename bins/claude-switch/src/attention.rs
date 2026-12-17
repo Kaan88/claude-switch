@@ -14,14 +14,21 @@ use crate::tray::{self, Event, Tray};
 use crate::tray_menu::{self, Choice};
 use crate::usage_warnings::Topic;
 
-use crate::opencode_chat::types::{Ask, AskKind, RunState, Status};
+use crate::opencode_chat::types::{Ask, RunState, Status};
+
+/// (asking session, request ID, is form) -> seen. No request contents.
+pub(crate) type RequestMarks = std::collections::BTreeMap<(String, String, bool), bool>;
 
 #[derive(Default)]
 struct OpenCodeAttention {
     turn: u64,
     running: bool,
     deleted: bool,
-    requests: std::collections::HashSet<(AskKind, String, String)>,
+    requests: RequestMarks,
+    suspended: bool,
+    // Confirmed child lists can arrive after the root snapshot.
+    restoring: RequestMarks,
+    restore_mark: bool,
 }
 
 pub struct TabAttention {
@@ -61,10 +68,22 @@ impl TabAttention {
     }
 
     pub(crate) fn pending_signal(&self) -> bool {
-        self.bell.is_some()
+        self.bell.is_some() || self.opencode.as_ref().is_some_and(|o| o.restore_mark)
     }
 
-    pub(crate) fn chat_status(&mut self, status: &Status, attended: bool) {
+    pub(crate) fn request_marks(&self) -> RequestMarks {
+        let Some(o) = &self.opencode else { return RequestMarks::new() };
+        let mut marks = o.restoring.clone();
+        marks.extend(o.requests.clone());
+        marks
+    }
+
+    pub(crate) fn restore_requests(&mut self, requests: RequestMarks) {
+        self.opencode =
+            Some(Box::new(OpenCodeAttention { restoring: requests, suspended: true, ..Default::default() }));
+    }
+
+    pub(crate) fn chat_status(&mut self, status: &Status, attended: bool) -> bool {
         let old = self.opencode.get_or_insert_with(Default::default);
         let running = matches!(status.run, RunState::Running | RunState::Stopping);
         let new_turn = old.turn != status.turn_number;
@@ -78,22 +97,34 @@ impl TabAttention {
 
         // Sync temporarily hides cards. A new revision after reconnect is
         // still the same request, and child sessions may reuse a root ID.
-        if !status.session_sync_pending && !status.wrong_location && !deleted {
-            let requests: std::collections::HashSet<_> = status
+        let mut save = false;
+        old.suspended = status.session_sync_pending || status.wrong_location || deleted;
+        if !old.suspended {
+            let requests: RequestMarks = status
                 .asks
                 .iter()
                 .map(|ask| {
-                    let kind = match ask {
-                        Ask::Permission(_) => AskKind::Permission,
-                        Ask::Form(_) => AskKind::Form,
-                    };
-                    (kind, ask.key().session.clone(), ask.id().to_owned())
+                    let key = (ask.key().session.clone(), ask.id().to_owned(), matches!(ask, Ask::Form(_)));
+                    let restored = old.restoring.remove(&key);
+                    old.restore_mark |= restored == Some(false) && !attended;
+                    let seen = old.requests.get(&key).copied().or(restored);
+                    alert |= seen.is_none();
+                    (key, attended || seen == Some(true))
                 })
                 .collect();
-            alert |= !requests.is_subset(&old.requests);
-            clear |= requests.is_empty() && !old.requests.is_empty();
+            save = requests != old.requests;
+            let unseen = requests.values().any(|seen| !*seen);
+            let was_unseen = old.requests.values().any(|seen| !*seen);
+            clear |= was_unseen && !unseen;
+            old.restoring.retain(|(session, id, form), _| {
+                let lists = &status.request_lists;
+                let rows = if *form { &lists.forms } else { &lists.permissions };
+                rows.get(session).is_none_or(|list| list.ids.contains(id))
+            });
             old.requests = requests;
         }
+        // A parent restarting does not answer its child's question.
+        clear &= old.requests.values().all(|seen| *seen);
         if clear || alert {
             self.marked = false;
             self.consumed = false;
@@ -102,6 +133,7 @@ impl TabAttention {
         if alert {
             self.signal(attended);
         }
+        save
     }
 
     pub fn terminal(&mut self, screen: &mut mdshared_term::Screen, output: bool, attended: bool) -> bool {
@@ -151,9 +183,17 @@ impl TabAttention {
             waiting = turn.waiting && fresh;
             self.stamp = stamp;
         }
+        if let Some(old) = &mut self.opencode {
+            self.marked |= std::mem::take(&mut old.restore_mark);
+        }
         let bell = self.bell.take();
         waiting |= bell.is_some();
         let seen = visible || bell == Some(true);
+        if seen && let Some(old) = self.opencode.as_mut().filter(|old| !old.suspended) {
+            for seen in old.requests.values_mut() {
+                *seen = true;
+            }
+        }
         if seen || mode == Attention::Off {
             self.marked = false;
         }
@@ -533,6 +573,7 @@ impl AppState {
             sampled_bells = std::mem::take(&mut self.notifications.watched_bells);
         }
         let mut notices = Vec::new();
+        let mut save_seen = false;
         let mut changed = false;
         for tab in &mut self.tabs.list {
             let visible = present && self.tabs.active == Some(tab.id);
@@ -565,6 +606,7 @@ impl AppState {
             } else {
                 None
             };
+            save_seen |= visible && before && tab.is_opencode_chat();
             if tab.attention.observe(sample, visible || held == Some(true), mode) {
                 notices.push(tab.id);
             }
@@ -572,6 +614,9 @@ impl AppState {
                 tab.attention.bell = held;
             }
             changed |= before != tab.attention.marked;
+        }
+        if save_seen {
+            self.autosave_soon(now);
         }
         let due = self.notifications.next.is_none_or(|at| at <= now);
         let bell = self.tabs.list.iter().any(|tab| tab.attention.bell.is_some());

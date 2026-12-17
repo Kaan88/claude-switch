@@ -87,6 +87,7 @@ impl Entrance {
 /// spring on those same frames, without sharing targets across tabs.
 #[derive(Default)]
 struct Wheel {
+    to_bottom: bool,
     scroll: mdshared_ui::scroll::SmoothScroll,
     anim: anim::Animator,
 }
@@ -212,6 +213,7 @@ impl ChatMotion {
             wheel
         });
         let changed = wheel.scroll.scroll_by(-dy, max, 0.);
+        wheel.to_bottom = wheel.scroll.target() >= max - 1.;
         if changed {
             self.glide = None;
             self.bottom = None;
@@ -219,8 +221,16 @@ impl ChatMotion {
         Some(changed)
     }
 
+    pub(super) fn targets_bottom(&self) -> bool {
+        self.wheel.as_ref().is_some_and(|wheel| wheel.to_bottom)
+    }
+
     pub(super) fn wheel_offset(&mut self, max: f32) -> Option<(f32, bool)> {
         let wheel = self.wheel.as_mut()?;
+        if wheel.to_bottom {
+            // Keep the destination attached to the end while streaming.
+            wheel.scroll.scroll_to(max, max, 0.);
+        }
         wheel.anim.begin_frame(self.now?);
         let offset = wheel.scroll.offset(&mut wheel.anim, "wheel", max, 0.);
         let done = wheel.scroll.at_rest(&wheel.anim, "wheel");
@@ -382,4 +392,4 @@ impl Layers {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(in crate::view) use tests::{check_frames, measure_scroll, working_frames, working_prompt};
+pub(in crate::view) use tests::{ScrollInput, check_frames, measure_scroll, working_frames, working_prompt};

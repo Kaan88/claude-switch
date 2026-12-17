@@ -937,6 +937,48 @@ fn claude_scroll_pacing() {
 }
 
 #[test]
+fn review_claude_terminal_round_trip() {
+    for following in [true, false] {
+        let (mut app, _fake, id) = resting_app();
+        let pane = tab(&mut app).pane.as_mut().unwrap();
+        pane.ui.set_chat(true);
+        use crate::view::ui::motion::ScrollInput;
+        ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
+        let mut bmp = mdshared_text::Bitmap::new(880, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut draw = |app: &mut AppState| {
+            let area = mdshared_ui::gfx::Rect::new(0., 0., 880., 480.);
+            app.layout_chat(area);
+            assert!(
+                app.draw_chat_with(
+                    &mut mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.),
+                    area,
+                    &mdshared_ui::theme::DARK,
+                    Instant::now(),
+                    true,
+                    true
+                )
+                .1
+                .is_none()
+            );
+        };
+        draw(&mut app);
+        let ui = &mut tab(&mut app).pane.as_mut().unwrap().ui;
+        if !following {
+            assert!(ui.wheel(300., 200., 200.));
+        }
+        let old = ui.offset();
+        assert!(old > 0.);
+        assert!(app.set_tab_chat(id, false));
+        assert!(app.set_tab_chat(id, true));
+        draw(&mut app);
+        let ui = &tab(&mut app).pane.as_ref().unwrap().ui;
+        assert_eq!(ui.offset(), old);
+        assert_eq!(ui.reading_offset().is_none(), following);
+    }
+}
+
+#[test]
 fn claude_working_frames() {
     let (mut app, _fake, _) = resting_app();
     crate::view::ui::motion::working_prompt(&mut tab(&mut app).pane.as_mut().unwrap().model);

@@ -4719,7 +4719,10 @@ tail cannot reliably be distinguished from the previous turn.
 OpenCode uses the same visibility check, settings and “Waiting for you” notice. The chat
 reports outstanding permissions and questions from its own session and confirmed children.
 The request kind, session and ID survive a revision or reconnect. Seeing the tab or settling
-the last request clears the mark. Starting work clears the previous turn's mark. A running
+the last request clears the mark. Saved chat rows keep the asking session, request ID, kind
+and seen flag. Confirmed unseen requests regain a mark on restore without a repeat toast,
+even when the child list arrives later. Starting work clears the previous turn's mark but
+keeps an outstanding unseen request marked. A running
 turn becoming idle or broken and deletion of the session also request attention. The turn
 number travels with the status so a fast turn can finish between two paints. Opening idle
 history is quiet. An OpenCode terminal supplies only bells, coalesced until seen. It has no

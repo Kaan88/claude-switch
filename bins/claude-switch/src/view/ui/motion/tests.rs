@@ -25,7 +25,7 @@ pub(in crate::view) fn measure_scroll(
                 });
                 (offset, host.end_frame(), start.elapsed())
             };
-            paint(Instant::now(), ScrollInput::Seed);
+            paint(Instant::now(), ScrollInput::Seed(2000));
             let (mut last, _, _) = paint(Instant::now(), ScrollInput::None);
             let start = Instant::now();
             let mut input_at = start;
@@ -80,7 +80,7 @@ pub(in crate::view) fn measure_scroll(
 }
 
 pub(in crate::view) enum ScrollInput {
-    Seed,
+    Seed(u64),
     Wheel(f32, bool),
     Stream(usize),
     None,
@@ -95,10 +95,10 @@ impl ScrollInput {
             )
         };
         match self {
-            Self::Seed => {
+            Self::Seed(count) => {
                 ui.suspend_motion();
                 ui.wheel(300., 200., -1e7);
-                model.set_items((0..2000).map(|i| {
+                model.set_items((0..count).map(|i| {
                     item(i, format!("Module **{i}** checked. See `src/module_{i}.rs` for the complete implementation."))
                 }));
             }
@@ -399,6 +399,9 @@ fn wheel_and_follow_use_the_display_clock_and_release_it_at_rest() {
                     motion.begin(now, enabled, &model, 0, None);
                     let offset =
                         if wheel { motion.wheel_offset(500.).unwrap().0 } else { motion.follow(600., true, false) };
+                    if changed > 0 && motion.moving() {
+                        assert_ne!(last, offset, "stalled at {hz} Hz");
+                    }
                     if last != offset {
                         changed += 1;
                     }
@@ -415,6 +418,49 @@ fn wheel_and_follow_use_the_display_clock_and_release_it_at_rest() {
             assert!(!motion.moving());
         }
     }
+}
+
+#[test]
+fn review_wheel_tracks_a_growing_bottom() {
+    let mut ui = super::super::Ui::default();
+    ui.set_chat(true);
+    let mut model = Model::in_memory();
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(680, 300);
+    let now = Instant::now();
+    let mut frame = |ui: &mut super::super::Ui, ms, input: ScrollInput| {
+        input.apply(ui, &mut model);
+        let at = now + Duration::from_millis(ms);
+        ui.motion.begin(at, true, &model, 0, None);
+        ui.draw(
+            &mut Painter::new(&mut bmp, &mut gfx, 1.),
+            &mdshared_ui::theme::DARK,
+            Rect::new(0., 0., 680., 300.),
+            &mut model,
+            (-1., -1.),
+            at,
+            true,
+        );
+    };
+    frame(&mut ui, 0, ScrollInput::Seed(20));
+    let bottom = ui.max;
+    assert!(ui.wheel_input(100., 100., 40., true));
+    assert!(ui.wheel_input(100., 100., -48., false));
+    frame(&mut ui, 1, ScrollInput::None);
+    frame(&mut ui, 32, ScrollInput::Stream(4));
+    assert!(ui.max > bottom);
+    let mut previous = ui.offset;
+    for i in 3..=60 {
+        frame(&mut ui, i * 1000 / 60, ScrollInput::None);
+        if i <= 7 {
+            assert!(ui.offset > previous, "wheel stalled at frame {i}");
+            assert!(ui.motion.moving());
+        }
+        previous = ui.offset;
+    }
+    assert!(!ui.motion.moving());
+    assert!(ui.follow.active());
+    assert_eq!(ui.offset, ui.max);
 }
 
 #[test]

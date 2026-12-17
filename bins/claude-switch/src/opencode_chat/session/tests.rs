@@ -176,6 +176,17 @@ fn opencode_attention_requests_are_once_per_kind_session_and_id() {
 }
 
 #[test]
+fn review_buffered_turn_notifies() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    for event in ["session.execution.started", "session.execution.succeeded"] {
+        h.feed(Input::Event { generation: 1, event: json!({"id":event,"type":event,"data":{"sessionID":"ses_root"}}) });
+    }
+    h.reply_all_sync_empty("ses_root");
+    assert!(crate::attention::TabAttention::default().observe_chat(&h.status, false));
+}
+
+#[test]
 fn opencode_attention_ends_errors_restart_and_deletion() {
     let mut h = Harness::new(attach_session("ses_root"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });

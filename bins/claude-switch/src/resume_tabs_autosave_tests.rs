@@ -3224,6 +3224,7 @@ fn parked_terminal() -> Entry {
     let mut row = Entry::opencode(std::env::temp_dir(), true);
     row.opencode_companion = Some("ses_parked".into());
     row.parked_chat = Some(super::super::OpenCodeChatRow {
+        requests: Default::default(),
         session: row.opencode_companion.clone(),
         planned_session: None,
         project: None,

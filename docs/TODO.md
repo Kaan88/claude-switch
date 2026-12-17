@@ -74,6 +74,17 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+Astra review, 2026-12-17. All three fixed in this branch. Line numbers refer to the reviewed revision.
+
+- **Fixed** — `attention.rs:74,93–100`. Starting a parent turn cleared the mark for an unseen
+  child request. Its unchanged ID prevented a second notice. The mark now stays until seen or settled.
+- **Fixed** — `view/opencode/mod.rs:659–660`, `opencode_chat_tab.rs:1061–1067,1104–1111`.
+  A paint timer due just before a hub wake could drain the status before attention saw it.
+  The timer leaves queued updates for the hub wake.
+- **Fixed** — `opencode_chat/session.rs:1953–1956,3044–3058`. A run starting and finishing
+  during one buffered sync replay left the turn number unchanged. Each transition to running
+  now advances it, including those inside replay.
+
 Paths are relative to `bins/claude-switch/src/`.
 
 - **Unlikely (medium)** — `opencode_chat/session/asks.rs:333,366`, `view/opencode/asks.rs:645–679,711–722`.

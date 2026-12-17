@@ -681,8 +681,8 @@ impl OpenCodePane {
     }
 
     pub fn tick(&mut self, now: Instant) -> bool {
-        let mut changed = self.drain();
-        changed |= self.composer.tick(now);
+        // Leave port updates for the hub wake, where the tab observes attention.
+        let mut changed = self.composer.tick(now);
         if let Some(ev) = self.asks.tick(now) {
             changed |= self.handle_ask_event(Some(ev)).is_some();
         }
@@ -2824,6 +2824,13 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 }
 
 impl ChatPane for OpenCodePane {
+    fn reading_offset(&self) -> Option<f32> {
+        self.ui.reading_offset()
+    }
+    fn restore_reading(&mut self, offset: f32) {
+        self.ui.restore_reading(offset);
+    }
+
     fn attention_status(&self) -> Option<&Status> {
         Some(&self.status)
     }
