@@ -133,6 +133,9 @@ Paths are relative to `bins/claude-switch/src/`.
   listed child pages and lose its session lookup. If the transcript link
   stays unchanged, the row can show Unknown until another listing confirms
   it or the next sync retries it. Failed lookups are shared for one sync.
+- **Unlikely** — `opencode_chat/session/ancestry.rs:94–96`. One sync allows at
+  most 8,192 ancestry lookups; past that, further unverified task links wait
+  for another listing or the next sync and show Unknown meanwhile.
 - **Unlikely** — `opencode_chat/session/child_reads.rs`. Open a tree with more
   than 512 settled children while every root history request fails. Trimming
   waits for sync to finish so buffered events and unseen task links stay safe.
