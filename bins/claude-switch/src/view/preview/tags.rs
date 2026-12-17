@@ -91,13 +91,13 @@ fn candidates(text: &str, open: Option<usize>) -> Vec<Range<usize>> {
 
 /// The ranges of `text` the candidates `hide` picks take out, with the candidate each is for:
 /// each with a space beside it, as if the tag had never been written, when `may_take` allows that
-/// space to go. `closes` says a tag stands right before a closing emphasis mark.
+/// space to go. `shape` says which emphasis marks beside a tag open or close a span with it.
 fn strip(
     text: &str,
     candidates: &[Range<usize>],
     mut hide: impl FnMut(usize) -> bool,
     may_take: impl Fn(usize) -> bool,
-    closes: impl Fn(usize) -> bool,
+    shape: impl Fn(usize) -> Option<Shape>,
 ) -> Vec<(usize, Range<usize>)> {
     let mut out = String::new();
     let mut removed = Vec::new();
@@ -114,12 +114,15 @@ fn strip(
             && (after.is_empty()
                 || after.starts_with(['\n', '\r', '.', ',', ':', ';', '!', '?', ']', ')'])
                 // Before a closing emphasis mark too (`**bold §1§**`), where the parse says it closes.
-                || closes(i) && after.starts_with(['*', '_', '~']));
+                || shape(i).is_some_and(|s| s.closes) && after.starts_with(['*', '_', '~']));
         if trim_left {
             out.pop();
         }
-        // After a space, a line start or an opening mark (`[`, `**`), the space after the tag goes.
-        let opens = out.is_empty() || out.ends_with(|c: char| c.is_whitespace() || "[(*_~".contains(c));
+        // After a space, a line start or an opening mark (`[`, or `**` where the parse says it opens
+        // a span with the tag; never one that closes a span before it), the space after the tag goes.
+        let opens = out.is_empty()
+            || out.ends_with(|c: char| c.is_whitespace() || "[(".contains(c))
+            || shape(i).is_some_and(|s| s.opens) && out.ends_with(['*', '_', '~']);
         let to = tag.end + usize::from(!trim_left && after.starts_with(' ') && opens && may_take(tag.end));
         removed.push((i, tag.start - usize::from(trim_left)..to));
         from = to;
@@ -589,7 +592,7 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
             tags,
             |i| found[i].inspect(|&w| taken[w] = Some(a + tags[i].start..a + tags[i].end)).is_some(),
             |p| !meets(&literal, &(a + p..a + p + 1)),
-            |_| false,
+            |_| None,
         );
         drawn.extend(removed.into_iter().map(|(_, r)| a + r.start..a + r.end));
     }
@@ -604,16 +607,17 @@ pub(super) fn decide(doc: &Document, source: &str, streaming: bool) -> Option<Hi
         .map(|b| b.line)
         .collect();
     firsts.sort_unstable();
-    // What the parse says about the emphasis around each hidden tag: whether a mark right after it
-    // closes a span, and whether a span held nothing but the tag.
+    // What the parse says about the emphasis around each hidden tag: whether a mark right before it
+    // opens a span and one right after it closes one, and whether a span held nothing but the tag.
     let shapes: Vec<Option<Shape>> = taken
         .iter()
         .map(|at| {
             let at = at.as_ref()?;
             let closes = ends.binary_search(&at.end).is_ok();
             let first = emphasis.partition_point(|r| r.start < at.start);
+            let opens = emphasis.get(first).is_some_and(|r| r.start == at.start);
             let emptied = emphasis[first..].iter().take_while(|r| r.start < at.end).any(|r| r.end <= at.end);
-            Some(Shape { closes, emptied })
+            Some(Shape { opens, closes, emptied })
         })
         .collect();
     let lines = copied(source, &written, &shapes, &firsts);
@@ -639,8 +643,7 @@ fn copied(
     shapes: &[Option<Shape>],
     firsts: &[u32],
 ) -> Vec<(u32, Option<String>)> {
-    let closes = |i: usize| shapes[i].is_some_and(|s| s.closes);
-    let removed = strip(source, written, |i| shapes[i].is_some(), |_| true, closes);
+    let removed = strip(source, written, |i| shapes[i].is_some(), |_| true, |i| shapes[i]);
     let emptied = |i: usize| shapes[i].is_some_and(|s| s.emptied);
     let mut removed = without_empty_marks(source, removed, emptied).into_iter().peekable();
     let mut out = Vec::new();
@@ -703,6 +706,8 @@ fn copied(
 /// What the parse says about the emphasis around a hidden tag.
 #[derive(Clone, Copy)]
 struct Shape {
+    /// An emphasis or strike span starts with the tag: the mark before it opens that span.
+    opens: bool,
     /// An emphasis or strike span ends right after the tag: the mark there closes it.
     closes: bool,
     /// A span held nothing but the tag: its marks are left empty without it.
@@ -1079,8 +1084,12 @@ mod tests {
             ("Try **§1§bold**", "Try **bold**"),
             ("Try §1§**bold**", "Try **bold**"),
             ("**bold §1§** rest", "**bold** rest"),
-            // Not emphasis: the marks are drawn, so they stay.
-            ("Keep **§1§ **", "Keep ****"),
+            // A mark that closes a span before the tag opens nothing: the space after the tag stays.
+            ("Use **Git**§1§ for this.", "Use **Git** for this."),
+            ("Use _Git_§1§ and ~~old~~§2§ now", "Use _Git_ and ~~old~~ now"),
+            ("Use **§1§ Git** for this.", "Use **Git** for this."),
+            // Not emphasis: the marks and the space are drawn, so they stay.
+            ("Keep **§1§ **", "Keep ** **"),
         ] {
             let (doc, copied) = read(raw, false);
             assert_eq!(copied, copy, "{raw:?}");
