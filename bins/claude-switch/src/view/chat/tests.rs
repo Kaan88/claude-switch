@@ -1121,9 +1121,9 @@ fn ctrl_c_copies_the_conversations_selection_unless_the_message_box_has_one() {
     assert!(copy(pane, 'c', ctrl).0, "a caret is no selection");
 }
 
-#[test]
-fn quote_reply_quotes_the_selection_at_the_end_of_the_box_as_one_undo_step() {
-    use crate::view::quote::{addition, block};
+/// A Chat tab over the demo transcript with its conversation drawn: the window and the tab.
+/// With `select`, the whole conversation is selected and its text returned.
+fn quote_app(select: bool) -> (crate::state::AppState, u64, Option<String>) {
     use mdshared_text::bitmap::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
     let demo = crate::demo::Transcript::new_chat().unwrap();
@@ -1144,6 +1144,17 @@ fn quote_reply_quotes_the_selection_at_the_end_of_the_box_as_one_undo_step() {
     pane.ui.set_chat(true);
     let area = Rect::new(0.0, 0.0, 700.0, 500.0);
     pane.ui.draw(&mut p, &mdshared_ui::theme::DARK, area, &mut model, (-1.0, -1.0), Instant::now(), false);
+    let selection = select.then(|| {
+        assert!(pane.ui.select_everything());
+        pane.ui.selected_text().unwrap()
+    });
+    (app, tab, selection)
+}
+
+#[test]
+fn quote_reply_quotes_the_selection_at_the_end_of_the_box_as_one_undo_step() {
+    use crate::view::quote::{addition, block};
+    let (mut app, tab, _) = quote_app(false);
 
     // Nothing selected: nothing to quote.
     assert!(!app.chat_quote(tab));
@@ -1194,6 +1205,63 @@ fn quote_reply_quotes_the_selection_at_the_end_of_the_box_as_one_undo_step() {
     assert_eq!(pane_chat(&mut app).editor.text, "my draft");
     pane_chat(&mut app).enabled = true;
     assert!(!app.chat_quote(tab + 1), "not the shown tab");
+}
+
+#[test]
+fn a_held_enter_after_quote_reply_never_sends() {
+    use super::input::BoxKey;
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::KeyName;
+    let (mut app, tab, _) = quote_app(true);
+    pane_chat(&mut app).editor.set("my draft".into());
+    // The menu's Enter chose Quote reply; the key's repeats then reach the message box.
+    assert!(app.chat_quote(tab));
+    let quoted = pane_chat(&mut app).editor.text.clone();
+    let enter = |repeat| KeyPress { name: Some(KeyName::Enter), mods: Default::default(), text: None, repeat };
+    let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+    for _ in 0..3 {
+        assert_eq!(pane.chat.box_key(&pane.model, &enter(true)), BoxKey::Other, "a repeat never sends");
+    }
+    assert_eq!(pane.chat.editor.text, quoted, "and changes nothing");
+    assert_eq!(pane.chat.box_key(&pane.model, &enter(false)), BoxKey::Send, "a new press sends");
+    let shift = KeyPress { mods: mdshared_ui::keys::Mods { shift: true, ..Default::default() }, ..enter(true) };
+    assert!(matches!(pane.chat.box_key(&pane.model, &shift), BoxKey::Field(true)), "Shift+Enter still breaks lines");
+}
+
+#[test]
+fn quote_reply_takes_the_keyboard_from_find() {
+    let (mut app, tab, _) = quote_app(true);
+    app.open_find();
+    let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+    assert!(pane.ui.find().is_some_and(|f| f.focused), "Find has the keyboard");
+    assert!(app.chat_quote(tab));
+    let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+    let find = pane.ui.find().expect("the bar stays open");
+    assert!(!find.focused, "typing goes into the message box, not Find");
+}
+
+#[test]
+fn quote_reply_keeps_a_leading_bang_as_text_outside_shell_mode() {
+    let (mut app, tab, Some(selection)) = quote_app(true) else { unreachable!() };
+    // Shell mode was on while "!example" was typed, then left with its mark: the `!` is text.
+    let chat = pane_chat(&mut app);
+    chat.editor.set("!example".into());
+    assert!(!chat.shell_mode);
+    assert!(app.chat_quote(tab));
+    let chat = pane_chat(&mut app);
+    assert!(!chat.shell_mode, "the quote does not turn shell mode on");
+    let whole = format!("!example{}", crate::view::quote::addition("!example", &selection));
+    assert_eq!(chat.editor.text, whole, "the draft's `!` stays");
+    assert!(chat.editor.undo());
+    assert_eq!((chat.editor.text.as_str(), chat.shell_mode), ("!example", false), "one undo step");
+}
+
+#[test]
+fn quote_reply_quotes_each_line_of_unicode_separated_text() {
+    let (mut app, _, _) = quote_app(false);
+    let chat = pane_chat(&mut app);
+    assert!(chat.quote("one\u{2028}two\u{2029}three"));
+    assert_eq!(chat.editor.text, "> one\n> two\n> three\n\n");
 }
 
 fn pane_chat(app: &mut crate::state::AppState) -> &mut super::Chat {

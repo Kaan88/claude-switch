@@ -1665,9 +1665,10 @@ impl OpenCodePane {
         }
     }
 
-    /// The box can take a Quote reply: not a subagent's read-only transcript, and drawn.
+    /// The box can take a Quote reply of the selection: not a subagent's read-only transcript,
+    /// drawn, and with room for the quote under the draft limit.
     fn takes_quote(&self) -> bool {
-        self.model.agent.is_none() && self.composer.takes_quote()
+        self.model.agent.is_none() && self.ui.selected_text().is_some_and(|s| self.composer.takes_quote(&s))
     }
 
     /// The conversation menu's Quote reply: the selection, as Copy gives it, quoted at the end of

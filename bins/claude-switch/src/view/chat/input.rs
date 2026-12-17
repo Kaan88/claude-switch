@@ -137,6 +137,17 @@ pub(super) fn chip_slash(control: Control) -> Option<&'static str> {
     }
 }
 
+/// What a key the message box took did (`Chat::box_key`).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BoxKey {
+    /// Enter: send the draft.
+    Send,
+    /// The field's own key; whether the draft changed. The field alone is drawn.
+    Field(bool),
+    /// Shell mode left, or a held Enter's repeat that does nothing.
+    Other,
+}
+
 /// What a key does while a card stands in the composer's place.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Docked {
@@ -239,8 +250,10 @@ impl AppState {
     }
 
     /// The conversation menu's Quote reply in the shown tab `tab`: the conversation's selection,
-    /// as Copy gives it, quoted at the end of the message box, which takes the keyboard. False
-    /// when nothing is selected or the box cannot take it.
+    /// as Copy gives it, quoted at the end of the message box, which takes the keyboard (from the
+    /// Session panel and from Find). The box's mode and the draft's start stay as they were: a
+    /// draft that starts with `!` outside shell mode keeps it as text. False when nothing is
+    /// selected or the box cannot take it.
     pub(in crate::view) fn chat_quote(&mut self, tab: u64) -> bool {
         if self.tabs.active != Some(tab) {
             return false;
@@ -251,7 +264,8 @@ impl AppState {
             return false;
         }
         self.clear_session_text_focus();
-        self.chat_editor_changed();
+        self.blur_chat_find();
+        self.chat_draft_changed(false);
         true
     }
 
@@ -777,19 +791,18 @@ impl AppState {
         self.clear_session_text_focus();
         let Some(tab) = self.tabs.shown_mut() else { return true };
         let pane = tab.pane.as_mut().expect("Chat pane");
-        let chat = &mut pane.chat;
-        let changed = match k.name.as_ref() {
-            Some(KeyName::Backspace) if mods.none() && chat.editor.text.is_empty() && chat.leave_shell() => false,
-            Some(KeyName::Enter) if !mods.shift && !mods.ctrl && !mods.alt => {
+        let changed = match pane.chat.box_key(&pane.model, k) {
+            BoxKey::Send => {
                 self.chat_control(cx, Control::Send);
                 false
             }
-            name => {
+            BoxKey::Field(changed) => {
                 // Typing, deleting, moving the caret or the selection: the field alone is drawn
                 // when that is all that changed (`typing::KeyFrame::Field`).
                 self.typing.frame = crate::typing::KeyFrame::Field;
-                chat.editor_key(&pane.model, name, mods, k.text.as_deref())
+                changed
             }
+            BoxKey::Other => false,
         };
         if changed {
             self.chat_editor_changed();
@@ -1475,6 +1488,27 @@ impl crate::view::Pane {
 }
 
 impl Chat {
+    /// A key for the message box itself, once the popups, the cards and the shortcuts passed it
+    /// on (`AppState::chat_key`). A held Enter's repeats never send, as in the OpenCode chat: the
+    /// press before them may have chosen a menu item (Quote reply puts a quote in the box, and
+    /// the next repeat would send it with the draft).
+    pub(super) fn box_key(&mut self, model: &Model, k: &KeyPress) -> BoxKey {
+        let mods = k.mods;
+        match k.name.as_ref() {
+            Some(KeyName::Backspace) if mods.none() && self.editor.text.is_empty() && self.leave_shell() => {
+                BoxKey::Other
+            }
+            Some(KeyName::Enter) if !mods.shift && !mods.ctrl && !mods.alt => {
+                if k.repeat {
+                    BoxKey::Other
+                } else {
+                    BoxKey::Send
+                }
+            }
+            name => BoxKey::Field(self.editor_key(model, name, mods, k.text.as_deref())),
+        }
+    }
+
     /// A key for the message box (Enter to send is the caller's). Modifiers reach the editor
     /// whole: Shift extends, Ctrl moves and deletes by word. Up and Down recall earlier prompts
     /// only without modifiers. Returns whether the draft changed.
@@ -1659,7 +1693,7 @@ impl Chat {
     /// Quote reply (`view::quote`): the selection as a quote at the end of the draft, kept as one
     /// undo step, with the caret below it and the keyboard in the box. False when the box cannot
     /// take it.
-    fn quote(&mut self, selection: &str) -> bool {
+    pub(super) fn quote(&mut self, selection: &str) -> bool {
         if !self.takes_quote() || selection.is_empty() {
             return false;
         }

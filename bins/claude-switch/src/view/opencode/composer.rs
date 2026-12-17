@@ -302,16 +302,18 @@ impl Composer {
         true
     }
 
-    /// The box can take a Quote reply: it is drawn with room for a line.
-    pub fn takes_quote(&self) -> bool {
+    /// The box can take a Quote reply of `selection`: it is drawn with room for a line, and the
+    /// quote fits under the draft limit.
+    pub fn takes_quote(&self, selection: &str) -> bool {
         !self.hidden
+            && !self.would_exceed_draft_limit_at_end(crate::view::quote::addition(self.editor.text(), selection).len())
     }
 
     /// Quote reply (`view::quote`): `selection` quoted at the end of the draft whatever the caret
-    /// was, the caret after it, as one undo step. A quote over the draft limit is refused with the
-    /// limit's notice, as a paste is.
+    /// was, the caret after it, as one undo step that brings the caret and selection back. A quote
+    /// over the draft limit is refused with the limit's notice, as a paste is.
     pub fn quote(&mut self, selection: &str) -> ComposerAction {
-        if !self.takes_quote() || selection.is_empty() {
+        if self.hidden || selection.is_empty() {
             return ComposerAction::Unused;
         }
         let added = crate::view::quote::addition(self.editor.text(), selection);
@@ -319,9 +321,7 @@ impl Composer {
             self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
             return ComposerAction::Redraw;
         }
-        let end = self.editor.text().len();
-        self.editor.set_caret(end);
-        if !self.insert_plain(&added) {
+        if !self.append_plain(&added) {
             return ComposerAction::Unused;
         }
         self.editor.end_undo_step();

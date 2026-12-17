@@ -255,7 +255,11 @@ impl Composer {
     /// A normal editor change replaces one span, ending at the new caret.
     /// The unchanged suffix tells us its old end, even for Ctrl+Delete.
     pub(super) fn edit(&mut self, f: impl FnOnce(&mut TextArea) -> Outcome) -> Outcome {
-        let start = self.editor.selection().start;
+        self.edit_from(self.editor.selection().start, f)
+    }
+
+    /// As [`edit`](Self::edit), for a change that starts at `start` and not at the selection.
+    fn edit_from(&mut self, start: usize, f: impl FnOnce(&mut TextArea) -> Outcome) -> Outcome {
         let old = self.editor.text().len();
         let outcome = f(&mut self.editor);
         let mut restored = false;
@@ -339,9 +343,13 @@ impl Composer {
         self.inserted()
     }
 
-    /// Plain text with no card in it at the selection, as one undo step (Quote reply).
-    pub(super) fn insert_plain(&mut self, text: &str) -> bool {
-        self.insert_snapshot(text, Snapshot::default())
+    /// Plain text with no card in it at the end of the draft, the caret after it, as one undo
+    /// step (Quote reply). The caret and selection stay where they were until the text goes in,
+    /// so undo brings them back.
+    pub(super) fn append_plain(&mut self, text: &str) -> bool {
+        let end = self.editor.text().len();
+        let added = |e: &mut TextArea| if e.replace_range(end..end, text) { Outcome::Edited } else { Outcome::Unused };
+        self.edit_from(end, added) == Outcome::Edited
     }
 
     fn insert_snapshot(&mut self, display: &str, inserted: Snapshot) -> bool {
@@ -559,6 +567,49 @@ mod tests {
         c.paste_text(" more".into(), None, true);
         assert_eq!(c.limit_notice(), None);
         assert_eq!(c.text(), "draft more");
+    }
+
+    #[test]
+    fn quote_reply_undo_brings_back_the_caret_the_selection_and_cards() {
+        let mut c = Composer::new("hello world".into());
+        c.editor.select_range(2..5);
+        assert!(matches!(c.quote("said"), ComposerAction::Inserted));
+        assert_eq!(c.text(), "hello world\n\n> said\n\n");
+        let end = c.text().len();
+        assert_eq!(c.editor.selection(), end..end, "the caret below the quote");
+        undo(&mut c);
+        assert_eq!(c.text(), "hello world");
+        assert_eq!(c.editor.selection(), 2..5, "the selection as it was");
+
+        // A card after the caret keeps its text through the quote and its undo.
+        let mut c = Composer::new(Default::default());
+        c.insert_text("a\nb\nc\nd", true);
+        c.editor.set_caret(0);
+        assert!(matches!(c.quote("x"), ComposerAction::Inserted));
+        assert_eq!(c.prompt().full, "a\nb\nc\nd\n\n> x\n\n");
+        assert_eq!(c.prompt().pastes.len(), 1);
+        undo(&mut c);
+        assert_eq!(c.prompt().full, "a\nb\nc\nd");
+        assert_eq!(c.prompt().pastes.len(), 1);
+        assert_eq!(c.editor.selection(), 0..0);
+    }
+
+    #[test]
+    fn quote_reply_is_offered_only_when_the_quote_fits_under_the_draft_limit() {
+        use super::super::MAX_DRAFT_BYTES;
+        // "\n\n> x\n\n" is 7 bytes after a draft.
+        let c = Composer::new("a".repeat(MAX_DRAFT_BYTES - 7).as_str().into());
+        assert!(c.takes_quote("x"));
+        assert!(!c.takes_quote("xy"), "one byte over the limit");
+        let c = Composer::new("a".repeat(MAX_DRAFT_BYTES).as_str().into());
+        assert!(!c.takes_quote("x"), "a draft at the limit takes no quote");
+    }
+
+    #[test]
+    fn quote_reply_quotes_each_line_of_unicode_separated_text() {
+        let mut c = Composer::new(Default::default());
+        assert!(matches!(c.quote("one\u{2028}two\u{2029}three\u{85}four"), ComposerAction::Inserted));
+        assert_eq!(c.text(), "> one\n> two\n> three\n> four\n\n");
     }
 
     #[test]

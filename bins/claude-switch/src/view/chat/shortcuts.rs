@@ -193,10 +193,19 @@ impl AppState {
     }
 
     pub(super) fn chat_editor_changed(&mut self) {
+        self.chat_draft_changed(true);
+    }
+
+    /// After the draft changed. With `shell`, a draft that now starts with `!` turns the box to
+    /// shell mode (`Chat::shell_from_text`); an addition at its end (Quote reply) passes false,
+    /// so it never changes the mode or the draft's start.
+    pub(super) fn chat_draft_changed(&mut self, shell: bool) {
         let Some(chat) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()).map(|p| &mut p.chat) else { return };
         chat.clear_clipboard_offer();
         chat.recall.cancel_load();
-        chat.shell_from_text();
+        if shell {
+            chat.shell_from_text();
+        }
         if chat.error.is_some_and(super::submission::control_error)
             && super::submission::control_refusal(&chat.editor.text).is_none()
         {

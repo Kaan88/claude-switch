@@ -4,11 +4,13 @@
 //! its end, after a blank line. Claude tabs' Chat (`ui::select`) and the OpenCode chat share it.
 
 /// The selection as a quote block, with no line break after its last line. Windows and old Mac
-/// line breaks count as one; line breaks at the end of the selection are dropped, so the block
-/// does not end in an empty `>` line.
+/// line breaks count as one, and the Unicode line and paragraph separators and NEL are line
+/// breaks too (the message boxes turn them into one, so each needs its own `> `). Only the one
+/// line break Copy may end with is dropped; empty lines the selection ends with are quoted.
 pub(in crate::view) fn block(selection: &str) -> String {
-    let text = selection.replace("\r\n", "\n").replace('\r', "\n");
-    text.trim_end_matches('\n')
+    let text = selection.replace("\r\n", "\n").replace(['\r', '\u{2028}', '\u{2029}', '\u{85}'], "\n");
+    text.strip_suffix('\n')
+        .unwrap_or(&text)
         .split('\n')
         .map(|line| if line.is_empty() { ">".to_owned() } else { format!("> {line}") })
         .collect::<Vec<_>>()
@@ -53,11 +55,20 @@ mod tests {
     }
 
     #[test]
-    fn trailing_line_breaks_and_windows_breaks_do_not_add_lines() {
+    fn only_the_final_line_break_goes_and_windows_breaks_do_not_add_lines() {
         assert_eq!(block("ends with a break\n"), "> ends with a break");
-        assert_eq!(block("two\n\n"), "> two");
+        // A selected empty line after the text is kept, quoted.
+        assert_eq!(block("first\n\n"), "> first\n>");
+        assert_eq!(block("two\n\n\n"), "> two\n>\n>");
         assert_eq!(block("one\r\ntwo\r\n\r\nthree\r\n"), "> one\n> two\n>\n> three");
         assert_eq!(block("old\rmac"), "> old\n> mac");
+    }
+
+    #[test]
+    fn unicode_line_and_paragraph_separators_are_line_breaks() {
+        assert_eq!(block("one\u{2028}two"), "> one\n> two");
+        assert_eq!(block("one\u{2029}\u{2029}two"), "> one\n>\n> two");
+        assert_eq!(block("one\u{85}two\u{2028}"), "> one\n> two");
     }
 
     #[test]
