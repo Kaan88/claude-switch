@@ -73,7 +73,6 @@ pub struct Cache {
     pub(crate) left_deletes: Vec<(String, String, crate::auto_handover::Stamp)>,
     /// Checks of a tab's new session for being a copy to another account (`account_copy`).
     pub(crate) copy_checks: Vec<crate::account_copy::CopyCheck>,
-    pub(crate) account_forks: Vec<crate::account_copy::Requested>,
     /// Paid summaries that could not be written. Retry the file save on exit, never the send.
     pub(crate) unsaved: Vec<(String, String)>,
     models: Option<Vec<String>>,

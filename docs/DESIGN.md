@@ -4239,8 +4239,13 @@ instructions for continuing on the current sign-in give Switch a prompt-free pat
 terminal and JSON mode, `--resume <original> --fork-session --session-id <copy>`. The Desktop
 link takes only a session id, so Switch offers the copy in CLI. A live terminal notice can also
 bring up the card when the indexed owner and approved login confirm the mismatch.
-`account_copy.rs` checks the requested id, both owners, the unchanged source and the last turn
-before adopting the fork. Ordinary forks stay independent.
+Saved tabs with a different owner ask the same question even if an older version approved the
+resume. A pending fork travels with the tab's saved approval. Closing the tab cancels adoption.
+`account_copy.rs` checks the live tab before verification and again before adoption. Recycling
+requires the requested id, both owners, an unchanged source, matching fork provenance and every
+user and assistant UUID on the active chain. If Switch recognizes the copy but cannot prove its
+history, it transfers the name and pin and explains why it kept the original. Ordinary forks
+stay independent.
 
 Only an
 automatic switch to the session's owner keeps the folder's default account (storing only the app

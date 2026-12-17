@@ -353,7 +353,10 @@ mod tests {
                 if text.contains("Main") && text.contains("Work")));
             dialogs::click(&mut st, Instant::now(), dialogs::CANCEL, 0.0);
             assert!(!st.offer_noticed_copy());
-            assert!(st.dialog.is_none() && st.compact.account_forks.is_empty());
+            assert!(
+                st.dialog.is_none()
+                    && st.tabs.shown().unwrap().resume_approval.as_ref().unwrap().account_copy.is_none()
+            );
             assert_eq!(std::fs::read(file).unwrap(), original);
         }
     }
@@ -363,11 +366,14 @@ mod tests {
         use crate::dialogs::{self, Dialog};
         use claude_switch_stream::wire::{Outgoing, Request};
         let (mut st, _scratch, id) = real_owner_app("open-as346", Some("u-work"));
+        // No published compatibility list in this fixture. Keep the reported 2.1.346 process.
+        st.config.updates.claude_code = false;
         st.refresh_launch_profiles_for_test();
         let i = st.by_id[&id];
         let file = st.sessions[i].file.clone();
-        let original =
-            std::fs::read_to_string(&file).unwrap().replace("\"type\":\"user\"", "\"type\":\"user\",\"uuid\":\"last\"");
+        let original = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\"type\":\"user\"", "\"type\":\"user\",\"uuid\":\"last\",\"parentUuid\":null");
         std::fs::write(&file, &original).unwrap();
         st.toggle_pin(i);
         let title = st.title_of(&st.sessions[i]).to_owned();
@@ -402,7 +408,7 @@ mod tests {
         assert!(!st.adopt_account_copies());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         let dest = file.with_file_name(format!("{copy}.jsonl"));
-        let fork = serde_json::json!({"type":"derived-from","sessions":[{"via":"fork","id":id}]});
+        let fork = serde_json::json!({"type":"derived-from","sessionId":copy,"sessions":[{"via":"fork","id":id}]});
         let copied =
             original.replace("u-work", "u-main").replace("\"uuid\":", &format!("\"sessionId\":\"{copy}\",\"uuid\":"));
         std::fs::write(&dest, format!("{fork}\n{copied}")).unwrap();
@@ -413,6 +419,8 @@ mod tests {
         st.by_id.insert(copy.clone(), st.sessions.len());
         st.sessions.push(new);
         st.running_ids.insert(id.clone());
+        let t = st.tabs.shown().unwrap();
+        assert!(t.term.running() && t.resume_approval.as_ref().unwrap().account_copy.is_some());
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while !st.adopt_account_copies() {
             assert!(Instant::now() < deadline && !st.compact.copy_checks.is_empty());
@@ -440,7 +448,7 @@ mod tests {
         assert!(spawn.args.windows(2).any(|args| args == ["--resume", &id]));
         assert!(!spawn.args.iter().any(|arg| arg == "--fork-session"));
         assert_eq!(st.tabs.shown().unwrap().account.as_deref(), Some("main"));
-        assert!(st.compact.account_forks.is_empty());
+        assert!(st.tabs.shown().unwrap().resume_approval.as_ref().unwrap().account_copy.is_none());
     }
 
     #[test]
@@ -458,7 +466,7 @@ mod tests {
         dialogs::click(&mut st, now, dialogs::OK, 0.0);
         st.settle_profile_jobs(now);
         assert!(st.info.as_ref().unwrap().message().contains("approved login"));
-        assert!(st.tabs.is_empty() && st.compact.account_forks.is_empty());
+        assert!(st.tabs.is_empty() && st.compact.copy_checks.is_empty());
     }
 
     /// The owner's case (2026-12-11) and Finding 1: the owner comes from the background scan

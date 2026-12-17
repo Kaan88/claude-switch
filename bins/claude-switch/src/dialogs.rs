@@ -919,6 +919,12 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (CLOSE_REVIEW_TAB, Pending::ReviewOpenCode { tab, answers: false }) => st.ask_close_tab(tab),
             (DISCARD_ANSWERS, Pending::ReviewOpenCode { tab, answers: true }) => st.ask_discard_opencode_answers(tab),
             (OK, Pending::DiscardOpenCodeAnswers(tab)) => st.discard_opencode_answers(tab, &text),
+            (OPEN_OWNER, Pending::AccountCopy(copy)) if copy.restoring => {
+                if let Some((slug, _)) = copy.owner {
+                    st.restore_as_owner(now, slug);
+                }
+            }
+            (OK | CANCEL, Pending::AccountCopy(copy)) if copy.restoring => st.confirm_restore_tab(now, id == OK),
             (OPEN_OWNER, Pending::AccountCopy(copy)) => st.open_original_owner(now, *copy),
             (OK, then @ (Pending::Open { .. } | Pending::AccountCopy(_))) => st.run_folder_pending(now, then),
             (OK, Pending::OpenFallback { id, account, app, folder, owner, login }) => {

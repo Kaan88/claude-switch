@@ -280,6 +280,16 @@ const IDENTITY_HOLD: Duration = Duration::from_secs(90);
 pub(crate) struct Stamp(std::time::SystemTime, u64);
 
 impl Stamp {
+    /// A pending account fork must check the original stamp even after a restart.
+    pub(crate) fn saved(self) -> serde_json::Value {
+        serde_json::json!([self.0, self.1])
+    }
+
+    pub(crate) fn read_saved(value: &serde_json::Value) -> Option<Self> {
+        let (time, bytes) = serde_json::from_value(value.clone()).ok()?;
+        Some(Self(time, bytes))
+    }
+
     /// The transcript as a summary read it: its first `len` bytes. [`covers`] then accepts the
     /// same length, or only bookkeeping appended past it.
     pub(crate) fn covered_to(len: u64) -> Self {

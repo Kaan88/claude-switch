@@ -5,6 +5,7 @@ use claude_switch_core::accounts::LiveUuid;
 
 #[derive(Clone, Debug)]
 pub struct AccountCopy {
+    pub(crate) restoring: bool,
     pub(super) approval: ResumeApproval,
     app: App,
     json: bool,
@@ -30,7 +31,7 @@ fn different(login: &LiveUuid, owner: &str) -> bool {
     matches!(login, LiveUuid::Known(Some(uuid)) if uuid != owner)
 }
 
-pub(super) fn foreign_resume(approval: &ResumeApproval) -> bool {
+pub(crate) fn foreign_resume(approval: &ResumeApproval) -> bool {
     approval.source.is_none()
         && approval.transcript_owner.as_deref().is_some_and(|owner| different(&approval.login, owner))
 }
@@ -49,7 +50,7 @@ impl AccountCopy {
         if let LiveUuid::Known(uuid) = &approval.login {
             approval.owner.clone_from(uuid);
         }
-        Some(Self { approval, app, json, folder, owner: None })
+        Some(Self { approval, app, json, folder, owner: None, restoring: false })
     }
 }
 
@@ -188,27 +189,23 @@ impl AppState {
             Ok(id) => id,
             Err(e) => return self.error("Not opened", e),
         };
-        let approval = copy.approval.for_copy(&copy_id);
+        let approval = copy.approval.for_account_copy(&session, &copy_id);
         let launch = match self.prepare_copy(&session, &approval) {
             Ok(l) => l,
             Err(r) => return self.refused("Not copied", r),
         };
         let account = approval.account.clone();
-        let pending = crate::account_copy::Requested::new(&session, &approval);
         let done = format!("Opened a copy of “{}” as {}", self.title_of(&session), self.account_name(&account));
         let start = |st: &mut Self| st.start_with_result(now, &launch, Some(approval), Some(&account), done, None);
         let started = if copy.json { self.start_json_once(now, self.json_once_refused(), start) } else { start(self) };
-        if let Ok(tab) = started {
-            if let Some(pending) = pending {
-                self.compact.account_forks.push(pending);
-            }
-            if !copy.json {
-                self.save_open_folders(
-                    tab,
-                    &account,
-                    OpenFolders { session: copy_id, picked: None, default: Some((session.cwd, App::Cli, false)) },
-                );
-            }
+        if let Ok(tab) = started
+            && !copy.json
+        {
+            self.save_open_folders(
+                tab,
+                &account,
+                OpenFolders { session: copy_id, picked: None, default: Some((session.cwd, App::Cli, false)) },
+            );
         }
     }
 }

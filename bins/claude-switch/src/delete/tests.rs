@@ -951,6 +951,104 @@ fn the_destructive_pair_is_in_the_error_ink_and_no_other_row_is() {
     assert_eq!(menu.items[2].id, COPY_DELETE);
 }
 
+/// A requested fork under the destination login, with a fake running program
+/// and the same isolated bin as the ordinary delete checks.
+fn account_fork(complete: bool, provenance: bool) -> (Real, u64) {
+    use serde_json::json;
+    let mut r = real("account-fork");
+    let turn = |session: &str, uuid: &str, parent: Option<&str>| {
+        json!({
+            "type":"user", "sessionId":session, "uuid":uuid, "parentUuid":parent, "message":{"role":"user","content":uuid}
+        })
+    };
+    let owner = |uuid: &str| json!({"type":"session-owner","accountUuid":uuid});
+    let lines = |records: Vec<serde_json::Value>| records.into_iter().map(|r| format!("{r}\n")).collect::<String>();
+    put(&r.transcript, &lines(vec![owner("a"), turn(ID, "first", None), turn(ID, "last", Some("first"))]));
+    r.st.sessions[0].owner_uuid = Some("a".into());
+    let dest = r.transcript.with_file_name(format!("{NEW}.jsonl"));
+    let mut copied = vec![owner("b")];
+    if provenance {
+        copied.push(json!({"type":"derived-from","sessionId":NEW,"sessions":[{"id":ID,"via":"fork"}]}));
+    }
+    if complete {
+        copied.push(turn(NEW, "first", None));
+    }
+    copied.push(turn(NEW, "last", complete.then_some("first")));
+    put(&dest, &lines(copied));
+    let mut copy = session(&r.st, NEW, &dest);
+    copy.owner_uuid = Some("b".into());
+    r.st.by_id.insert(NEW.into(), r.st.sessions.len());
+    r.st.sessions.push(copy);
+    let mut approval = r.st.resume_approval(ID, "main", None);
+    approval.login = claude_switch_core::accounts::LiveUuid::Known(Some("b".into()));
+    let mut approval = approval.for_account_copy(&r.st.sessions[0], NEW);
+    approval.copy_started();
+    let mut term = crate::term::Term::empty((80, 24));
+    term.program = Some(Arc::new(claude_switch_stream::fake::Fake::new()));
+    let id = r.st.tabs.open(
+        crate::tabs::NewTab {
+            label: "test".into(),
+            color: [0; 3],
+            session: Some(NEW.into()),
+            account: Some("main".into()),
+        },
+        term,
+    );
+    let tab = r.st.tabs.get_mut(id).unwrap();
+    tab.expected_owner = approval.owner.clone();
+    tab.resume_approval = Some(approval);
+    (r, id)
+}
+
+fn finish_account_fork(r: &mut Real) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !r.st.adopt_account_copies() {
+        assert!(Instant::now() < deadline && !r.st.compact.copy_checks.is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn closed_account_fork_cannot_adopt_before_or_after_verification_starts() {
+    for started in [false, true] {
+        let (mut r, tab) = account_fork(true, true);
+        if started {
+            assert!(!r.st.adopt_account_copies());
+            assert_eq!(r.st.compact.copy_checks.len(), 1);
+        }
+        r.st.tabs.close(tab);
+        assert!(!r.st.adopt_account_copies());
+        assert!(r.st.compact.copy_checks.is_empty());
+        assert!(r.st.marks.parent(NEW).is_none());
+        r.kept();
+    }
+    let (mut r, tab) = account_fork(true, true);
+    assert!(!r.st.adopt_account_copies());
+    r.st.tabs.get_mut(tab).unwrap().term.program = None;
+    assert!(!r.st.adopt_account_copies());
+    assert!(r.st.compact.copy_checks.is_empty());
+    assert!(r.st.tabs.get(tab).unwrap().resume_approval.as_ref().unwrap().account_copy.is_none());
+    r.kept();
+}
+
+#[test]
+fn incomplete_account_forks_get_the_name_and_pin_but_never_recycle() {
+    for (complete, provenance) in [(false, false), (false, true), (true, false)] {
+        let (mut r, _) = account_fork(complete, provenance);
+        r.st.toggle_pin(0);
+        let title = r.st.title_of(&r.st.sessions[0]).to_owned();
+        finish_account_fork(&mut r);
+        r.kept();
+        assert!(r.st.marks.pinned(NEW));
+        assert_eq!(r.st.marks.name(NEW), Some(title.as_str()));
+        assert!(r.st.marks.handed_over_to(ID).is_none());
+        assert!(r.info().1.contains("full conversation history"));
+    }
+    let (mut r, _) = account_fork(true, true);
+    finish_account_fork(&mut r);
+    r.deleted();
+}
+
 /// A tab went on in Claude Code's copy for another account: the copy takes the name, and the
 /// original goes to the Recycle Bin only if unchanged since the check read it (review of
 /// `fix/handover-dups`, 6).

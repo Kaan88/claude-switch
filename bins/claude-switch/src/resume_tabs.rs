@@ -166,6 +166,8 @@ pub struct ResumeApproval {
     pub(crate) login: LiveUuid,
     /// The transcript owner for which the user explicitly accepted a fallback.
     pub(crate) fallback_for: Option<String>,
+    /// Bound to this tab's destination even after the fork process has started.
+    pub(crate) account_copy: Option<Box<crate::account_copy::Requested>>,
 }
 
 impl ResumeApproval {
@@ -186,6 +188,7 @@ impl ResumeApproval {
 
     pub(crate) fn follow_running_session(&mut self, session: &str, owner: Option<&str>) {
         if self.session != session {
+            self.account_copy = None;
             self.session = session.into();
             self.transcript_owner = None;
             self.fallback_for = None;
@@ -232,7 +235,7 @@ impl SavedApproval {
             _ => None,
         };
         let approval = || {
-            Some(ResumeApproval {
+            let mut approval = ResumeApproval {
                 session: session.into(),
                 source: match saved.get("sourceSession") {
                     None | Some(Value::Null) => None,
@@ -243,7 +246,11 @@ impl SavedApproval {
                 transcript_owner: nullable("transcriptOwner")?,
                 login: LiveUuid::Known(nullable("login")?),
                 fallback_for: nullable("fallbackFor")?,
-            })
+                account_copy: None,
+            };
+            approval.account_copy =
+                crate::account_copy::Requested::read(&saved["accountCopy"], &approval).map(Box::new);
+            Some(approval)
         };
         Some(approval().map_or(Self::Withdrawn, Self::Approved))
     }
@@ -252,8 +259,12 @@ impl SavedApproval {
         if let Self::Approved(approval) = self
             && let LiveUuid::Known(login) = &approval.login
         {
-            return json!({"login": login, "transcriptOwner": approval.transcript_owner,
+            let mut saved = json!({"login": login, "transcriptOwner": approval.transcript_owner,
                 "fallbackFor": approval.fallback_for, "sourceSession": approval.source});
+            if let Some(request) = &approval.account_copy {
+                saved["accountCopy"] = request.saved();
+            }
+            return saved;
         }
         Value::String("withdrawn".into())
     }
@@ -1131,7 +1142,9 @@ fn draft_of_tab(t: &crate::tabs::Tab) -> Option<Draft> {
 /// (`launched`) the id it was opened with or last verified as.
 fn saved_id(t: &crate::tabs::Tab, launched: bool) -> Option<&String> {
     let kept = t.session.as_ref().or(t.last_verified.as_ref()).filter(|_| launched);
-    t.resume_id.as_ref().or(kept).filter(|id| valid_id(id))
+    // A terminal fork knows its allocated destination before its first PID record.
+    let fork = t.resume_approval.as_ref().filter(|a| a.account_copy.is_some() && !t.resume_withdrawn);
+    t.resume_id.as_ref().or(kept).or_else(|| fork.map(|a| &a.session)).filter(|id| valid_id(id))
 }
 
 /// How long a Claude tab may run without a known session before a line about it is written to
@@ -1414,6 +1427,7 @@ impl AppState {
             transcript_owner: self.indexed_owner(session).map(str::to_owned),
             login: self.resume_login_uuid(account).unwrap_or(LiveUuid::Unknown),
             fallback_for: None,
+            account_copy: None,
         }
     }
 
@@ -1958,7 +1972,16 @@ impl AppState {
                     return;
                 }
             }
-            let entry = self.restore.pending.pop_front().unwrap();
+            let mut entry = self.restore.pending.pop_front().unwrap();
+            // The last autosave may predate spawn. Once that exact destination
+            // exists, resume it and verify the original instead of forking twice.
+            if let Some(SavedApproval::Approved(a)) = &mut entry.approval
+                && a.account_copy.is_some()
+                && a.source.is_some()
+                && self.by_id.contains_key(&entry.id)
+            {
+                a.copy_started();
+            }
             if self.autosave.unread {
                 self.restore.answered_unread.insert(entry.answer_key());
             }
@@ -1977,6 +2000,15 @@ impl AppState {
                     let previous = self.restore.approved.get(&entry.target());
                     if !previous.is_some_and(|approval| approval.matches(&entry)) {
                         let (approval, changed) = self.restore_binding(&entry);
+                        if let Some(mut copy) = crate::actions::AccountCopy::new(&approval, App::Cli, false, None) {
+                            copy.restoring = true;
+                            let owner = self.session_owner(&entry.id);
+                            let warning = self.resume_warning(&session, &entry.account, App::Cli);
+                            self.restore.waiting = Some(entry);
+                            self.restore.offered_approval = Some(approval);
+                            self.account_copy_card(copy, owner, warning.as_ref().map(|(_, text)| text.as_str()));
+                            return;
+                        }
                         let warning = self.resume_warning(&session, &entry.account, App::Cli).or_else(|| {
                             (changed || previous.is_some()).then(|| {
                                 (
@@ -2073,6 +2105,23 @@ impl AppState {
         true
     }
 
+    pub(crate) fn restore_as_owner(&mut self, now: Instant, account: String) {
+        let Some(offered) = self.restore.offered_approval.as_ref() else { return };
+        let mut approval = offered.clone();
+        approval.account.clone_from(&account);
+        approval.owner.clone_from(&approval.transcript_owner);
+        approval.login = LiveUuid::Known(approval.owner.clone());
+        approval.fallback_for = None;
+        if let Some(row) = self.restore.waiting.as_mut() {
+            row.account = account;
+            row.expected_owner.clone_from(&approval.owner);
+            row.approval = Some(SavedApproval::Approved(approval.clone()));
+            row.folder_default = None;
+        }
+        self.restore.offered_approval = Some(approval);
+        self.confirm_restore_tab(now, true);
+    }
+
     pub fn confirm_restore_tab(&mut self, now: Instant, proceed: bool) {
         if proceed
             && let Some(account) = self.restore.waiting.as_ref().map(|row| row.account.clone())
@@ -2081,10 +2130,23 @@ impl AppState {
             return;
         }
         let offered = self.restore.offered_approval.take();
-        if let Some(entry) = self.restore.waiting.take() {
-            if let Some(approval) = offered.filter(|_| proceed) {
+        if let Some(mut entry) = self.restore.waiting.take() {
+            if let Some(mut approval) = offered.filter(|_| proceed) {
                 match self.check_restore(&entry) {
                     Ok(session) => {
+                        if crate::actions::foreign_resume(&approval) {
+                            let copy = match crate::compact_open::session_id() {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    self.restore_failed(&entry, &error.to_string());
+                                    return self.next_restore_tab(now);
+                                }
+                            };
+                            approval = approval.for_account_copy(&session, &copy);
+                            entry.id = copy;
+                            entry.expected_owner.clone_from(&approval.owner);
+                            entry.approval = Some(SavedApproval::Approved(approval.clone()));
+                        }
                         self.restore.approved.insert(entry.target(), RestoreApproval::for_entry(&entry, approval));
                         if let Some(pause) = self.try_restore(&entry, &session) {
                             self.pause_restore(entry, pause);
@@ -2128,9 +2190,16 @@ impl AppState {
     fn restore_binding(&self, item: &Entry) -> (ResumeApproval, bool) {
         if let Some(SavedApproval::Approved(approval)) = &item.approval
             && approval.matches(&item.id, &item.account, item.expected_owner.as_deref())
-            && self.check_resume_approval(approval).is_ok()
         {
-            return (approval.clone(), false);
+            let mut approval = approval.clone();
+            // Saved immediately after spawn, before the scan saw the fork's owner.
+            if approval.account_copy.is_some() && approval.source.is_none() {
+                approval.follow_running_session(&item.id, self.indexed_owner(&item.id));
+            }
+            if self.check_resume_approval(&approval).is_ok() {
+                let foreign = crate::actions::foreign_resume(&approval);
+                return (approval, foreign);
+            }
         }
         let expected = if item.approval.is_none() { item.expected_owner.as_deref() } else { None };
         let approval = match &item.approval {
@@ -2157,6 +2226,14 @@ impl AppState {
             }
             approval
         };
+        if crate::actions::foreign_resume(&approval) {
+            let reason = self
+                .check_resume_approval(&approval)
+                .err()
+                .map_or_else(|| "The saved session needs account confirmation.".to_owned(), |e| e.to_string());
+            self.restore_failed(item, &reason);
+            return None;
+        }
         let mut session = session.clone();
         if item.chosen_folder.is_some() {
             if !item.cwd.is_dir() {

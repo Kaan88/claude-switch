@@ -23,6 +23,7 @@ use crate::state::{AppState, Focus, MenuKind, Msg};
 
 mod account;
 pub use account::AccountCopy;
+pub(crate) use account::foreign_resume;
 
 /// [`crate::state::Target::Info`] id of "Check again" after an incomplete running check.
 pub const CHECK_AGAIN: u32 = 0x4700_0100;
@@ -1302,6 +1303,7 @@ impl AppState {
             transcript_owner: Some(owner.clone()),
             login,
             fallback_for: Some(owner),
+            account_copy: None,
         };
         let waiting_json = self
             .tab_of_session(id)
