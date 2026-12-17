@@ -184,7 +184,7 @@ pub(crate) fn rollover_ask_waits_for_jobs(tab: &crate::tabs::Tab) -> bool {
 }
 
 /// Where the session's transcript ends now; what is recorded later is at or past it.
-pub(super) fn transcript_end(pane: &crate::view::Pane) -> u64 {
+pub(crate) fn transcript_end(pane: &crate::view::Pane) -> u64 {
     pane.transcript_end()
         .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)))
 }
@@ -1510,7 +1510,7 @@ impl AppState {
         let Some(Note::Ask { session, percent, since }) = tab.auto.note.clone() else { return false };
         // The same mode the hook's line and ask name (`auto_handover`): a new process also when
         // this tab cannot continue in place.
-        let new_tab = !crate::auto_handover::rollover_in_place(self.config.compact.new_tab, tab, &session);
+        let new_tab = !crate::auto_handover::rollover_in_place(self.config.compact.continue_in(), tab, &session);
         if now >= since + ASK_WAIT {
             // It could not be sent in time (Chat off, a draft left in the box, the window busy):
             // the rollover goes on without a note, as the fixed mode would have (review F5).

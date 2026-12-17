@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Compact in place ("This tab, same session").** Settings › Handovers and the per-tab Hand over at… menu now offer **This tab, same session**, which runs `/compact` through the slash-command gate without starting a new session so Chrome tab groups and background jobs stay attached; token handover steps extend to 1M with model-specific per-tab hints, and **Claude Code's own compaction** reflects the account's `autoCompactEnabled` setting.
 - Answers and messages are drawn with the same text renderer as the rest of the window: on Windows through DirectWrite, with glyphs fitted to the pixel grid vertically and slanted italics in fonts that have no italic. Text in the chat may look slightly different.
 - On Windows, the title bar keeps Switch's light or dark look after any Windows settings change; it went back to the system's mode.
 - On Linux under X11, the first window opens at its full size (it opened 72 px smaller each way), and a tray icon goes away at once when Switch closes. From the newer shared toolkit.

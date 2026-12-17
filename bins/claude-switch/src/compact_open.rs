@@ -518,6 +518,7 @@ impl AppState {
         if let Ok(tab) = result {
             let source = self.tabs.by_session(&request.parent, |t| t.id != tab).map(|t| t.id);
             let carried_point = source.and_then(|s| self.tabs.get(s)).and_then(|t| t.auto.point);
+            let carried_continue_in = source.and_then(|s| self.tabs.get(s)).and_then(|t| t.auto.continue_in);
             let carried_chain = carried_chain
                 .or_else(|| source.and_then(|s| self.tabs.get(s)).map(|t| t.auto.chain.carry(&request.parent)))
                 .unwrap_or_else(|| claude_switch_core::rollover::Chain::following(&request.parent));
@@ -530,6 +531,9 @@ impl AppState {
             if let Some(t) = self.tabs.get_mut(tab) {
                 if carried_point.is_some() {
                     t.auto.point = carried_point;
+                }
+                if carried_continue_in.is_some() {
+                    t.auto.continue_in = carried_continue_in;
                 }
                 t.auto.chain = carried_chain;
             }
@@ -1217,6 +1221,7 @@ mod tests {
             crate::term::Term::empty((80, 24)),
         );
         st.tabs.get_mut(source_tab).unwrap().auto.set_point(Some(compact::HardPoint::Tokens(400_000)));
+        st.tabs.get_mut(source_tab).unwrap().auto.set_continue_in(Some(compact::ContinueIn::NewTab));
         st.tabs.get_mut(source_tab).unwrap().auto.chain.rolled(&parent, std::time::Instant::now());
         let request = NewHandover {
             launch: launch::shell(&root),
@@ -1234,6 +1239,7 @@ mod tests {
         st.open_handover_tab(request).unwrap();
         let successor = st.tabs.by_session(&id, |t| t.id != source_tab).expect("successor tab opened");
         assert_eq!(successor.auto.point, Some(compact::HardPoint::Tokens(400_000)));
+        assert_eq!(successor.auto.continue_in, Some(compact::ContinueIn::NewTab));
         let mut chain = successor.auto.chain.clone();
         chain.observe(&id, 150_000);
         assert!(!chain.grown(&id, 169_999), "carried chain guards successor until +20K from first sample");

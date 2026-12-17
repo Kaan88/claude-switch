@@ -178,28 +178,32 @@ fn tokens_at(percent: u8) -> String {
         .join(" · ")
 }
 
-/// Where Claude Code would compact for the current account, read from its `settings.json` and
-/// environment (`autoCompactWindow` per model and top level, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
-/// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`): the page's summary, and where each number comes from.
+/// Whether Claude Code's own compaction is on for the current account (`autoCompactEnabled` in its
+/// `.claude.json`) and where it would compact for Opus, read live from `settings.json` and env
+/// (`autoCompactWindow` per model and top level, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
+/// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
 fn claude_points(st: &AppState) -> (String, String) {
-    use crate::auto_handover::{account_limits, model_label, point, tokens_label};
+    use crate::auto_handover::{CLAUDE_PERCENT, account_limits, point, tokens_label};
     let account = st.current();
-    let shown: Vec<String> = SHOWN_MODELS
-        .iter()
-        .map(|model| {
-            let limits = account_limits(&account.cli_dir, Some(model));
-            let (window, at) = point(Some(model), 0, &limits, HardPoint::Claude);
-            format!("{} at {} of {}", model_label(model), tokens_label(at), tokens_label(window))
-        })
-        .collect();
-    let limits = account_limits(&account.cli_dir, Some(SHOWN_MODELS[0]));
-    let source = match (limits.window, limits.percent) {
-        (None, None) => "its defaults".to_owned(),
-        (Some(w), None) => format!("{} window", tokens_label(w)),
-        (None, Some(p)) => format!("override {p}%"),
-        (Some(w), Some(p)) => format!("{} window, {p}%", tokens_label(w)),
+    let enabled = match &st.source {
+        crate::source::Source::Real(roots) => claude_switch_core::accounts::auto_compact_enabled(roots, account),
+        crate::source::Source::Demo => true,
     };
-    (shown.join(" · "), format!("{}: {source}. Other tabs only.", account.name))
+    let limits = account_limits(&account.cli_dir, Some(SHOWN_MODELS[0]));
+    let (window, at) = point(Some(SHOWN_MODELS[0]), 0, &limits, HardPoint::Claude);
+    let opus_point = tokens_label(at);
+    let window_label = tokens_label(window);
+    let pct = limits.percent.filter(|p| (1..=100).contains(p)).map_or(CLAUDE_PERCENT, |p| p.min(CLAUDE_PERCENT));
+    let detail = match (limits.window, limits.percent) {
+        (None, None) => format!("{pct}% of {window_label}, its defaults"),
+        _ => format!("{pct}% of this account's {window_label} window"),
+    };
+    let help = if enabled {
+        format!("Compacts at {opus_point} ({detail}) in tabs without automatic handover.")
+    } else {
+        format!("Off in Claude Code; on would compact at {opus_point} ({detail}), other tabs.")
+    };
+    (if enabled { "On" } else { "Off" }.to_owned(), help)
 }
 
 /// The hard point's choices: token counts (the default 250K among them), then percentages of
@@ -512,7 +516,21 @@ fn handovers(st: &AppState) -> Vec<Row> {
     let point_labels: Vec<&str> = point_labels.iter().map(String::as_str).collect();
     let point_value = points.iter().position(|p| *p == st.config.compact.auto_point).unwrap_or(0);
     let point_help = match st.config.compact.auto_point {
-        HardPoint::Tokens(_) => "Never earlier.".to_owned(),
+        HardPoint::Tokens(t) => {
+            let small_cap =
+                crate::auto_handover::model_window(Some(SHOWN_MODELS[1]), 0, &crate::auto_handover::Limits::default())
+                    * u64::from(crate::auto_handover::CLAUDE_PERCENT)
+                    / 100;
+            if t > small_cap {
+                format!(
+                    "Never earlier. {} tabs stop at {}.",
+                    crate::auto_handover::model_label(SHOWN_MODELS[1]),
+                    crate::auto_handover::tokens_label(small_cap),
+                )
+            } else {
+                "Never earlier.".to_owned()
+            }
+        }
         HardPoint::Percent(p) => tokens_at(p),
         HardPoint::Claude => "Claude Code's own point.".to_owned(),
     };
@@ -551,9 +569,24 @@ fn handovers(st: &AppState) -> Vec<Row> {
         (true, None) => "Tested when chosen; Claude if it fails.",
         (false, None) => "Claude Haiku, on the session's account.",
     };
+    let continue_in = prefs.continue_in();
+    let continue_help = match continue_in {
+        claude_switch_core::compact::ContinueIn::FreshSession => {
+            "/clear + handover note. Chrome tabs stay with old session."
+        }
+        claude_switch_core::compact::ContinueIn::SameSession => {
+            "/compact in place. Keeps Chrome tabs and background jobs."
+        }
+        claude_switch_core::compact::ContinueIn::NewTab => "Opens a new tab with the handover as the first message.",
+    };
     let mut rows = vec![
-        Row::choice(SET_CONTINUE_IN, "Where it continues", &["This tab", "A new tab"], usize::from(prefs.new_tab))
-            .help("This tab: /clear, then the handover as the first message."),
+        Row::choice(
+            SET_CONTINUE_IN,
+            "Where it continues",
+            &claude_switch_core::compact::ContinueIn::OPTIONS.map(|(_, _, label)| label),
+            continue_in.index(),
+        )
+        .help(continue_help),
         Row::choice(SET_HANDOVER_MODEL, "Summary written by", &writer_labels, writer_value).help(writer_help),
     ];
     rows.extend(focus_rows);
@@ -572,7 +605,7 @@ fn handovers(st: &AppState) -> Vec<Row> {
         )
         .help("Tabs started from now on, same account."),
         Row::choice(SET_AUTO_PERCENT, "Hand over at", &point_labels, point_value).help(point_help),
-        Row::choice(CLAUDE_POINT, "Claude Code would compact", &[claude_point.as_str()], 0).help(claude_help),
+        Row::choice(CLAUDE_POINT, "Claude Code's own compaction", &[claude_point.as_str()], 0).help(claude_help),
         Row::choice(
             SET_ROLLOVER_TRIGGER,
             "Automatic handover moment",
@@ -733,7 +766,9 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             }
         }
         Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(i) } if !st.config_damaged => {
-            update_handover_prefs(st, |prefs| prefs.new_tab = i == 1);
+            if let Some(&(mode, _, _)) = claude_switch_core::compact::ContinueIn::OPTIONS.get(i) {
+                update_handover_prefs(st, |prefs| prefs.set_continue_in(mode));
+            }
         }
         Outcome::Changed { id, value: Value::Text(text) }
             if !st.config_damaged && focus_kind_of(id).is_some_and(|(_, reset)| !reset) =>
@@ -1388,9 +1423,13 @@ mod tests {
         st.dialog = Some(settings(&mut st, Some(HANDOVERS)));
         let ids: Vec<_> = current(&st).form.rows().iter().filter_map(Row::id).collect();
         assert_eq!(ids[..2], [SET_CONTINUE_IN, SET_HANDOVER_MODEL], "where it continues comes first");
-        assert_eq!(current(&st).form.value(SET_CONTINUE_IN), Some(Value::Choice(0)), "this tab by default");
+        assert_eq!(current(&st).form.value(SET_CONTINUE_IN), Some(Value::Choice(0)), "this tab fresh by default");
         settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(1) });
-        assert!(st.config.compact.new_tab);
+        assert_eq!(st.config.compact.continue_in(), claude_switch_core::compact::ContinueIn::SameSession);
+        assert!(!st.config.compact.new_tab && st.config.compact.compact_in_place);
+        settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(2) });
+        assert_eq!(st.config.compact.continue_in(), claude_switch_core::compact::ContinueIn::NewTab);
+        assert!(st.config.compact.new_tab && !st.config.compact.compact_in_place);
         let Some(Value::Text(text)) = current(&st).form.value(SET_DEFAULT_FOCUS) else { panic!("a text row") };
         assert_eq!(text, FocusKind::Default.built_in());
         settings_outcome(
@@ -1423,6 +1462,48 @@ mod tests {
         assert_eq!(options, [claude_switch_core::helpers::CLAUDE_LABEL, "deepseek/deepseek-flash"]);
         settings_outcome(&mut st, Outcome::Changed { id: SET_HANDOVER_MODEL, value: Value::Choice(3) });
         assert_eq!(st.config.compact.model, "deepseek/deepseek-flash", "an index outside the list changes nothing");
+    }
+
+    #[test]
+    fn handover_page_shows_three_continue_choices_updated_point_labels_and_claude_compaction_row() {
+        use claude_switch_core::Roots;
+        let scratch = crate::testing::Scratch::created("cs-settings-handover-rows");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.home.join(".claude")).unwrap();
+        std::fs::write(roots.home.join(".claude.json"), r#"{"autoCompactEnabled":false}"#).unwrap();
+        std::fs::write(roots.home.join(".claude").join("settings.json"), r#"{"autoCompactWindow":400000}"#).unwrap();
+        let mut st = AppState::new(Source::Real(roots.clone()), None, WindowFile::default());
+        st.dialog = Some(settings(&mut st, Some(HANDOVERS)));
+
+        let row_of = |st: &AppState, id: u32| current(st).form.rows().iter().find(|r| r.id() == Some(id)).cloned();
+        let Some(Row::Choice { options, help, .. }) = row_of(&st, SET_CONTINUE_IN) else { panic!() };
+        assert_eq!(options, ["This tab, fresh session", "This tab, same session", "A new tab"]);
+        assert!(help.contains("/clear") && help.contains("Chrome tabs"), "{help}");
+        settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(1) });
+        let Some(Row::Choice { help, .. }) = row_of(&st, SET_CONTINUE_IN) else { panic!() };
+        assert!(help.contains("/compact") && help.contains("Chrome tabs and background jobs"), "{help}");
+
+        let Some(Row::Choice { options, help, .. }) = row_of(&st, SET_AUTO_PERCENT) else { panic!() };
+        assert!(options.iter().any(|o| o == "1M tokens"), "{options:?}");
+        assert!(options.iter().any(|o| o == "40% of the tab's model context"), "{options:?}");
+        assert_eq!(options.last().map(String::as_str), Some("Just before Claude Code would compact"));
+        assert!(help.contains("Never earlier.") && help.contains("Sonnet 4.6 tabs stop at 190K."), "{help}");
+
+        // Off in `.claude.json` with 400K window in `settings.json`: no account name or email in text.
+        let Some(Row::Choice { label, options, help, .. }) = row_of(&st, CLAUDE_POINT) else { panic!() };
+        assert_eq!(label, "Claude Code's own compaction");
+        assert_eq!(options, ["Off"]);
+        assert!(help.starts_with("Off in Claude Code"), "{help}");
+        assert!(help.contains("380K") && help.contains("95% of this account's 400K window"), "{help}");
+        assert!(!help.contains(&st.current().name), "no account name in help: {help}");
+
+        // Switched On in `.claude.json` with no custom window: defaults wording.
+        std::fs::write(roots.home.join(".claude.json"), r#"{"autoCompactEnabled":true}"#).unwrap();
+        std::fs::write(roots.home.join(".claude").join("settings.json"), "{}").unwrap();
+        refresh_handover_page(&mut st);
+        let Some(Row::Choice { options, help, .. }) = row_of(&st, CLAUDE_POINT) else { panic!() };
+        assert_eq!(options, ["On"]);
+        assert!(help.starts_with("Compacts at 950K") && help.contains("its defaults"), "{help}");
     }
 
     #[test]

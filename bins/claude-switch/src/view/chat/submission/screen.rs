@@ -234,14 +234,9 @@ pub(in crate::view) fn clean_prompt(screen: &Screen) -> bool {
     prompt(screen).as_deref() == Some("")
 }
 
-/// A guarded /clear is six ASCII cells on one row, with the cursor just past it. The general
-/// paste reader ignores wrapping and surrounding whitespace; neither is safe evidence here.
-pub(super) fn exact_clear(screen: &Screen) -> bool {
-    exact_command(screen, "/clear")
-}
-
-/// The input holds exactly `command` (short, ASCII) on one row with the cursor just past it, as
-/// for [`exact_clear`]; sleeping's `/exit` is read so before its Enter (review V3-N1).
+/// The input holds exactly `command` (short, ASCII) on one row with the cursor just past it.
+/// Used for guarded handover slash commands (`/clear`, `/compact`) and sleeping's `/exit`
+/// before its Enter (review V3-N1).
 pub(in crate::view::chat) fn exact_command(screen: &Screen, command: &str) -> bool {
     let cursor = screen.cursor();
     if prompt(screen).as_deref() != Some(command) {

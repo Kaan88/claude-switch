@@ -17,6 +17,7 @@ pub(crate) enum Phase {
     Save,
     Fresh,
     Send,
+    Compact,
 }
 
 impl Phase {
@@ -29,6 +30,7 @@ impl Phase {
             Self::Save => "Waiting to save the handover",
             Self::Fresh => "Starting a fresh session",
             Self::Send => "Sending the first message",
+            Self::Compact => "Compacting",
         }
     }
 
@@ -39,6 +41,7 @@ impl Phase {
             Self::Summary => "Prepared the summary",
             Self::Save => "Saved the handover",
             Self::Fresh => "Started the fresh session",
+            Self::Compact => "Compacted",
             _ => self.label(),
         }
     }
@@ -92,10 +95,14 @@ impl Card {
     }
 
     pub fn for_job(job: &InPlace) -> Self {
-        let phase = match job.stage {
-            Stage::Clear if job.pending_auto.is_some() => Phase::Save,
-            Stage::Clear | Stage::Follow => Phase::Fresh,
-            Stage::Prompt | Stage::Sending => Phase::Send,
+        let phase = if job.seen.compact_in_place {
+            Phase::Compact
+        } else {
+            match job.stage {
+                Stage::Clear if job.pending_auto.is_some() => Phase::Save,
+                Stage::Clear | Stage::Follow => Phase::Fresh,
+                Stage::Prompt | Stage::Sending => Phase::Send,
+            }
         };
         Self::new(&job.from_session, phase, job.since)
     }

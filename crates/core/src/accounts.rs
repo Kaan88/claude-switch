@@ -41,6 +41,18 @@ pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path
     Some(trusted_paths(json.get("projects")?)?.contains_folder(folder))
 }
 
+/// Whether Claude Code's own automatic compaction is enabled for `account` (`autoCompactEnabled`
+/// in its `.claude.json`). Defaults to `true` when the key or file is absent or unreadable.
+pub fn auto_compact_enabled(roots: &Roots, account: &Account) -> bool {
+    let Ok(bytes) = crate::read_bounded(&claude_json(roots, account), CLAUDE_JSON_LIMIT) else {
+        return true;
+    };
+    let Some(json) = crate::settings_sync::parse_object(&bytes) else {
+        return true;
+    };
+    json.get("autoCompactEnabled").and_then(serde_json::Value::as_bool).unwrap_or(true)
+}
+
 #[derive(Clone, Debug, Default)]
 struct TrustedPaths(std::sync::Arc<HashSet<String>>);
 

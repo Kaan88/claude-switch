@@ -1244,7 +1244,11 @@ impl AppState {
             } else if may_write
                 && !unsettled
                 && chat.output_epoch != wait.stamp.epoch
-                && if guard.is_some() { screen::exact_clear(&tab.term.screen) } else { shown_exactly(tab, &wait.line) }
+                && if guard.is_some() {
+                    screen::exact_command(&tab.term.screen, &wait.line)
+                } else {
+                    shown_exactly(tab, &wait.line)
+                }
             {
                 Some(Ok(()))
             } else {
@@ -1255,7 +1259,7 @@ impl AppState {
                 let shows = if wait.rename {
                     screen::rename_echo(screen, &wait.line)
                 } else if guard.is_some() {
-                    screen::exact_clear(screen)
+                    screen::exact_command(screen, &wait.line)
                 } else {
                     shown_exactly(tab, &wait.line)
                 };
@@ -1938,7 +1942,7 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         && pane.model.chat.delivery > owned.stamp.delivery;
     let layout = if owned.rename { screen::rename_layout(screen, &owned.line) } else { None };
     let exactly = if chat.job_clear.is_some() {
-        screen::exact_clear(screen)
+        screen::exact_command(screen, &owned.line)
     } else if owned.rename {
         layout.is_some()
     } else {
@@ -2686,8 +2690,10 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
         if !rename {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             chat.queue = None;
-            let own_clear =
-                matches!(&input.completion, Completion::Command { line, from_editor: false } if line == "/clear");
+            let own_clear = matches!(
+                &input.completion,
+                Completion::Command { line, from_editor: false } if line == "/clear" || line == "/compact"
+            );
             if let Some(clear) = chat.job_clear.as_mut().filter(|_| own_clear) {
                 // The handover's /clear: no Press Enter for it later. The caller takes the line
                 // back off; `settle_job_clear` says what became of it.
@@ -2714,7 +2720,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
     // count as the other job's Enter (review C5, 2026-12-03).
     let text = tab.pane.as_ref().map_or("", |pane| pane.chat.editor.text.as_str());
     let job_own = own && tab.in_place.as_ref().is_some_and(|job| job.is_prompt(text));
-    if command == Some("/clear")
+    if matches!(command, Some("/clear" | "/compact"))
         && let Some(job) = &mut tab.in_place
         && tab.pane.as_ref().and_then(|p| p.chat.job_clear.as_ref()).is_some_and(|clear| clear.guard.job == job.token)
     {

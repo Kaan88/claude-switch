@@ -692,6 +692,16 @@ impl Compact {
             self.error("The terminal's session changed or could not be verified. Nothing was sent.".into());
             return;
         }
+        let account = self.accounts.get(self.account).map(|a| a.0.as_str());
+        if self.import.is_none()
+            && let Some(tab) = st.compact_in_place_target(&self.session.id, account, self.source_tab)
+        {
+            match st.start_compact_in_place(tab, &self.session, "dialog, compact in place", false, None) {
+                Ok(()) => self.acted = true,
+                Err(why) => self.error(why),
+            }
+            return;
+        }
         let Some(model) = self.models.get(self.model).cloned() else { return };
         if model == CLAUDE_ENTRY {
             return self.make_with_claude(st);
@@ -1044,7 +1054,7 @@ impl Compact {
             CANCEL => return false,
             OK if matches!(self.phase, Phase::Setup | Phase::Consent) => {
                 self.make(st, self.phase == Phase::Consent);
-                if self.generating {
+                if self.generating || self.acted {
                     return false;
                 }
             }

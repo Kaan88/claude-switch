@@ -56,6 +56,8 @@ pub struct ChatInfo {
     pub compacted: bool,
     /// While `compacted`: the size the compaction left (`compactMetadata.postTokens`), if known.
     pub compacted_size: Option<u64>,
+    /// Byte offset of the newest `compact_boundary` system record in the transcript.
+    pub compact_boundary_at: Option<u64>,
     /// The newest "Set effort level to …" a local command printed, whoever typed it, with its
     /// offset.
     pub effort_report: Option<(u64, String)>,
@@ -233,6 +235,9 @@ impl ChatInfo {
     /// the `compact_boundary` record with its `compactMetadata`; else the summary that follows it,
     /// which keeps the boundary's size.
     pub(super) fn compaction(&mut self, at: u64, boundary: Option<&Value>) {
+        if boundary.is_some() && self.compact_boundary_at.is_none_or(|old| at > old) {
+            self.compact_boundary_at = Some(at);
+        }
         if self.compacted_at.is_none_or(|old| at > old) {
             let after_boundary = self.compacted;
             self.compacted_at = Some(at);

@@ -34,6 +34,30 @@ fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
     assert_eq!(Preferences::read(&agent.json()), agent);
     let new_tab = Preferences { new_tab: true, ..Default::default() };
     assert_eq!(Preferences::read(&new_tab.json()), new_tab);
+    assert_eq!(new_tab.continue_in(), ContinueIn::NewTab);
+    // Backward-compatible storage for the three-way "Where it continues" choice:
+    // - old configs (`continueIn: "thisTab"/"newTab"` or `new_tab: true/false`) map cleanly;
+    // - written JSON keeps `continueIn` as `"thisTab"` / `"newTab"` so older Switch builds see a sane value.
+    assert_eq!(
+        Preferences::read(&serde_json::json!({"continueIn": "thisTab"})).continue_in(),
+        ContinueIn::FreshSession
+    );
+    assert_eq!(Preferences::read(&serde_json::json!({"continueIn": "newTab"})).continue_in(), ContinueIn::NewTab);
+    assert_eq!(Preferences::read(&serde_json::json!({"new_tab": true})).continue_in(), ContinueIn::NewTab);
+    assert_eq!(Preferences::read(&serde_json::json!({"new_tab": false})).continue_in(), ContinueIn::FreshSession);
+    let mut same = Preferences::default();
+    same.set_continue_in(ContinueIn::SameSession);
+    let same_json = same.json();
+    assert_eq!(same_json["continueIn"], "thisTab");
+    assert_eq!(same_json["compactInPlace"], true);
+    assert_eq!(Preferences::read(&same_json), same);
+    assert_eq!(Preferences::read(&same_json).continue_in(), ContinueIn::SameSession);
+    for mode in [ContinueIn::FreshSession, ContinueIn::SameSession, ContinueIn::NewTab] {
+        assert_eq!(ContinueIn::from_json(&mode.to_json()), Some(mode));
+    }
+    let one_m = Preferences { auto_point: HardPoint::Tokens(1_000_000), ..Default::default() };
+    assert_eq!(Preferences::read(&one_m.json()), one_m, "1M token point is kept across saves");
+    assert_eq!(HardPoint::from_json(&HardPoint::Tokens(1_000_000).to_json()), Some(HardPoint::Tokens(1_000_000)));
     let told = Preferences { auto_point: HardPoint::Percent(40), scale_told: true, ..Default::default() };
     assert_eq!(Preferences::read(&told.json()), told);
     let owner = read(serde_json::json!({"mode": "automatic", "percent": 40, "soft": 20, "quietMinutes": 10}));

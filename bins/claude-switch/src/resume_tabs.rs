@@ -153,6 +153,8 @@ struct Entry {
     folder_default: Option<(PathBuf, App, bool)>,
     /// Per-tab automatic handover point override (`TabAuto::point`); `None` uses the setting.
     handover_point: Option<claude_switch_core::compact::HardPoint>,
+    /// Per-tab "Where it continues" override (`TabAuto::continue_in`); `None` uses the setting.
+    handover_continue_in: Option<claude_switch_core::compact::ContinueIn>,
 }
 
 type RestoreTarget = (String, String);
@@ -518,6 +520,7 @@ impl Entry {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         }
     }
 
@@ -806,6 +809,9 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
                     handover_point: row
                         .get("handoverPoint")
                         .and_then(claude_switch_core::compact::HardPoint::from_json),
+                    handover_continue_in: row
+                        .get("handoverContinueIn")
+                        .and_then(claude_switch_core::compact::ContinueIn::from_json),
                     ..Entry::opencode(cwd, active)
                 });
             }
@@ -842,6 +848,9 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
                     handover_point: row
                         .get("handoverPoint")
                         .and_then(claude_switch_core::compact::HardPoint::from_json),
+                    handover_continue_in: row
+                        .get("handoverContinueIn")
+                        .and_then(claude_switch_core::compact::ContinueIn::from_json),
                 },
             )
         })();
@@ -923,6 +932,9 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                 if let Some(point) = row.handover_point.filter(|_| !row.opencode) {
                     v["handoverPoint"] = point.to_json();
                 }
+                if let Some(continue_in) = row.handover_continue_in.filter(|_| !row.opencode) {
+                    v["handoverContinueIn"] = continue_in.to_json();
+                }
                 if let Some(owner) = row.expected_owner.filter(|o| !o.is_empty() && !row.opencode && !row.id.is_empty())
                 {
                     v["expectedOwner"] = json!(owner);
@@ -1003,6 +1015,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             chosen_folder: t.open_folders.as_ref().map(crate::actions::OpenFolders::remembers_choice),
             folder_default: t.open_folders.as_ref().and_then(|folders| folders.default.clone()),
             handover_point: t.auto.point,
+            handover_continue_in: t.auto.continue_in,
         })
     };
     // The exit's save keeps only verified sessions, with one exception: a tab whose session is
@@ -1032,6 +1045,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             chosen_folder: t.open_folders.as_ref().map(crate::actions::OpenFolders::remembers_choice),
             folder_default: t.open_folders.as_ref().and_then(|folders| folders.default.clone()),
             handover_point: t.auto.point,
+            handover_continue_in: t.auto.continue_in,
             ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
@@ -1053,6 +1067,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             opencode: false,
             engine: crate::stream_tab::SavedEngine::of(t),
             handover_point: t.auto.point,
+            handover_continue_in: t.auto.continue_in,
             ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
@@ -1659,6 +1674,7 @@ impl AppState {
                     chosen_folder: None,
                     folder_default: None,
                     handover_point: None,
+                    handover_continue_in: None,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -2374,6 +2390,9 @@ impl AppState {
         if let Some(point) = item.handover_point {
             tab.auto.point = Some(point);
         }
+        if let Some(continue_in) = item.handover_continue_in {
+            tab.auto.continue_in = Some(continue_in);
+        }
         if let Some((name, after_handover)) = &item.rename
             && tab.cli_rename.is_none()
         {
@@ -3048,6 +3067,7 @@ mod tests {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -3100,6 +3120,7 @@ mod tests {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         };
         app.restore.pending = [entry.clone()].into();
         assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
@@ -3164,6 +3185,7 @@ mod tests {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -3206,6 +3228,7 @@ mod tests {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -3246,6 +3269,7 @@ mod tests {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -3422,6 +3446,7 @@ mod tests {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -3482,6 +3507,7 @@ mod tests {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -3608,6 +3634,7 @@ mod tests {
             chosen_folder: None,
             folder_default: None,
             handover_point: None,
+            handover_continue_in: None,
         }
     }
 
@@ -3822,6 +3849,11 @@ mod tests {
         );
         app.tabs.get_mut(tab_a).unwrap().cwd = Some(folder.clone());
         app.tabs.get_mut(tab_a).unwrap().auto.set_point(Some(HardPoint::Percent(40)));
+        app.tabs
+            .get_mut(tab_a)
+            .unwrap()
+            .auto
+            .set_continue_in(Some(claude_switch_core::compact::ContinueIn::SameSession));
         let tab_b = app.tabs.open(
             NewTab { label: "b".into(), color: [0; 3], session: Some(B.into()), account: Some("main".into()) },
             Term::empty((8, 4)),
@@ -3832,15 +3864,21 @@ mod tests {
         let decoded = decode(&encode(saved));
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].handover_point, Some(HardPoint::Percent(40)));
+        assert_eq!(decoded[0].handover_continue_in, Some(claude_switch_core::compact::ContinueIn::SameSession));
         assert_eq!(decoded[1].handover_point, None);
+        assert_eq!(decoded[1].handover_continue_in, None);
 
-        // Restoring the decoded entry applies the saved per-tab override to the reopened tab.
+        // Restoring the decoded entry applies the saved per-tab overrides to the reopened tab.
         let reopened = app.tabs.open(
             NewTab { label: "reopened".into(), color: [0; 3], session: Some(A.into()), account: Some("main".into()) },
             Term::empty((8, 4)),
         );
         app.restore_tab_extras(reopened, &decoded[0]);
         assert_eq!(app.tabs.get(reopened).unwrap().auto.point, Some(HardPoint::Percent(40)));
+        assert_eq!(
+            app.tabs.get(reopened).unwrap().auto.continue_in,
+            Some(claude_switch_core::compact::ContinueIn::SameSession)
+        );
     }
 
     #[test]

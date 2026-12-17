@@ -224,6 +224,16 @@ impl Chain {
         self.base = None;
     }
 
+    /// Re-arms the growth guard for a same-session compaction (`/compact`), where the session ID
+    /// stays unchanged: clears `from` so a later rollover counts again and sets the baseline from
+    /// the post-compaction context when known.
+    pub fn rearm_same_session(&mut self, session: &str, context: Option<u64>) {
+        if self.from.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(session)) {
+            self.from = None;
+        }
+        self.base = context.map(|c| (session.to_owned(), c));
+    }
+
     /// A sample of `session` at `context`: the first one after a rollover sets the base.
     pub fn observe(&mut self, session: &str, context: u64) {
         if self.from.as_deref().is_some_and(|from| !from.eq_ignore_ascii_case(session))

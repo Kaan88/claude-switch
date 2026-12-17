@@ -301,6 +301,8 @@ enum Step {
     /// The tab followed the CLI to this new session: link it now (`in_place_link`).
     Followed(String),
     Done(String),
+    /// In-place `/compact` finished (`compact_boundary` recorded in the same session's JSONL).
+    Compacted,
 }
 
 impl AppState {
@@ -480,6 +482,10 @@ impl AppState {
                 }
                 Step::Done(new) => {
                     self.in_place_done(id, &new);
+                    changed = true;
+                }
+                Step::Compacted => {
+                    self.in_place_compacted(id);
                     changed = true;
                 }
             }
@@ -818,7 +824,9 @@ impl AppState {
         let held = if !running || stream {
             None
         } else if !may_write {
-            Some(Held::Window)
+            // Once `/compact` was entered, nothing more is written; we only watch for its boundary.
+            (!(job.seen.compact_in_place && job.stage == Stage::Follow && job.seen.clear_entered))
+                .then_some(Held::Window)
         } else if job.stage == Stage::Prompt && terminal {
             Some(Held::Terminal)
         } else if job.stage == Stage::Prompt && drawer {
@@ -899,7 +907,11 @@ impl AppState {
             // The same once `/clear` was entered and the tab has not yet followed it: a live record
             // read late (a slow scan, a record being rewritten) is no reason to stop with the
             // session cleared. Stopped after that, the handover waits for the box (`Offer`).
-            if job.stage == Stage::Follow && job.seen.clear_entered && !job.seen.follow_retried {
+            if job.stage == Stage::Follow
+                && !job.seen.compact_in_place
+                && job.seen.clear_entered
+                && !job.seen.follow_retried
+            {
                 let job = tab.in_place.as_mut().unwrap();
                 job.seen.follow_retried = true;
                 job.since = now;
@@ -931,7 +943,11 @@ impl AppState {
                     return Step::Wait;
                 }
                 if current.as_deref() != Some(from.as_str()) {
-                    return Step::Fail("the tab started another session before /clear");
+                    return Step::Fail(if job.seen.compact_in_place {
+                        "the tab started another session before /compact"
+                    } else {
+                        "the tab started another session before /clear"
+                    });
                 }
                 if pane.chat.error == Some(super::submission::FULLSCREEN) {
                     return Step::Fail(FULLSCREEN);
@@ -954,7 +970,7 @@ impl AppState {
                     Some(Cover::Unsettled) => return Step::Wait,
                     _ => {}
                 }
-                if pane.model.chat.prompt.is_some_and(|at| at >= job.basis) {
+                if !job.seen.compact_in_place && pane.model.chat.prompt.is_some_and(|at| at >= job.basis) {
                     return Step::Fail(STALE);
                 }
                 // A refusal the gate retries by itself clears once the prompt is idle. Any other
@@ -1003,14 +1019,20 @@ impl AppState {
                         _ => {}
                     }
                 }
-                // The gate checks it again in the tick that types /clear and in the one of its Enter.
+                // The gate checks it again in the tick that types /clear (or /compact) and in the one of its Enter.
+                let compact_in_place = tab.in_place.as_ref().unwrap().seen.compact_in_place;
+                if compact_in_place {
+                    let floor = super::goal::transcript_end(pane);
+                    tab.in_place.as_mut().unwrap().seen.compact_floor = floor;
+                }
                 let job = tab.in_place.as_ref().unwrap();
+                let command = if compact_in_place { "/compact" } else { "/clear" };
                 let guard = super::ClearGuard { job: job.token, basis: job.auto_basis.clone() };
                 if let Some(pane) = tab.pane.as_mut() {
                     pane.chat.clear_guard = Some(guard);
                     pane.chat.clear_withheld = None;
                 }
-                self.chat_confirm_slash_in_tab(now, id, Some(from), "/clear", false);
+                self.chat_confirm_slash_in_tab(now, id, Some(from), command, false);
                 let Some(tab) = self.tabs.get_mut(id) else { return Step::Wait };
                 let withheld = tab.pane.as_mut().and_then(|pane| {
                     pane.chat.clear_guard = None; // For that call only.
@@ -1063,6 +1085,18 @@ impl AppState {
                     && typed.is_some_and(|at| now >= at + crate::handover_in_place::ENTER_WAIT)
                 {
                     return Step::Fail(NOT_ENTERED);
+                }
+                let job = tab.in_place.as_ref().unwrap();
+                if job.seen.compact_in_place {
+                    if !unverified && current.as_deref() != Some(from.as_str()) {
+                        return Step::Fail("the tab started another session while waiting for /compact");
+                    }
+                    if job.seen.clear_entered
+                        && pane.model.chat.compact_boundary_at.is_some_and(|at| at >= job.seen.compact_floor)
+                    {
+                        return Step::Compacted;
+                    }
+                    return Step::Wait;
                 }
                 match followed(pane, current.as_deref(), &from) {
                     Some(new) => {
@@ -1192,6 +1226,9 @@ impl AppState {
 
 /// What the "Handover waiting" bar says for a job held for `why`.
 fn held_text(job: &crate::handover_in_place::InPlace, why: crate::handover_in_place::Held) -> String {
+    if job.seen.compact_in_place {
+        return format!("The conversation of \"{}\" is waiting for /compact. {}", job.from_name, why.remedy());
+    }
     let state = if job.stage == Stage::Follow { "is waiting for /clear" } else { "was cleared" };
     format!(
         "The conversation of \"{}\" {state} and its handover has not been sent yet. {} The handover is saved at {}.",
@@ -4162,5 +4199,90 @@ Asked for.",
         r.chat().editor.set(String::new());
         r.st.in_place_tick(now + FOLLOW_WAIT * 2);
         assert!(r.st.handover_continuing(OLD).is_none());
+    }
+
+    #[test]
+    fn compact_in_place_types_compact_completes_on_boundary_without_session_change_and_rearms_watcher() {
+        use claude_switch_core::compact::ContinueIn;
+        use std::io::Write;
+
+        let mut r = Real::new("compact-in-place");
+        let now = Instant::now();
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        // Seed an earlier compact_boundary before the command is typed so we verify only a
+        // subsequent boundary completes this compaction.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":100000,"postTokens":20000}}}}"#
+            )
+            .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"assistant","message":{{"role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{{"input_tokens":260000}}}}}}"#
+            )
+            .unwrap();
+        }
+        catch_up(&mut r.st, r.id);
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(26)).unwrap();
+        assert_eq!(r.stage(), Some(Stage::Clear));
+        let card = r.st.progress_card(r.st.tabs.get(r.id).unwrap()).expect("compacting card");
+        assert_eq!(card.current, crate::handover_progress::Phase::Compact);
+        assert_eq!(card.current.label(), "Compacting");
+
+        // Tick 1: types `/compact` (never `/clear`, no handover note).
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec()]);
+        assert_eq!(r.stage(), Some(Stage::Follow));
+
+        // Let the gate confirm the echoed `/compact` on the CLI screen and press Enter.
+        r.settle(now);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()]);
+        assert!(r.tab().in_place.as_ref().unwrap().seen.clear_entered);
+
+        // Before a new compact_boundary is written, the earlier one must NOT complete the job.
+        assert!(!r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_some());
+
+        // Claude Code finishes compacting and writes a new compact_boundary in the same session.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":260000,"postTokens":22000}}}}"#
+            )
+            .unwrap();
+        }
+        catch_up(&mut r.st, r.id);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none(), "compaction completed");
+        assert_eq!(r.tab().resume_id.as_deref(), Some(OLD), "session ID stayed the same");
+        assert!(r.st.marks.handed_over_to(OLD).is_none(), "no successor link recorded");
+        assert!(r.st.marks.parent(OLD).is_none(), "no parent link recorded");
+        assert_eq!(r.tab().auto.done, None, "auto-handover watcher re-armed for the same session");
+        assert!(r.tab().auto.regrow.is_some(), "growth guard prevents firing again immediately");
+        assert!(
+            !r.tab().auto.regrown(OLD, 22_000, (1_000_000, 250_000)),
+            "does not fire again immediately at post-compaction size"
+        );
+        assert!(
+            r.tab().auto.regrown(OLD, 250_000, (1_000_000, 250_000)),
+            "fires again once context grows back to threshold"
+        );
+
+        // JSON/stream tabs fall back from SameSession to FreshSession.
+        let mut tab = r.st.tabs.list.remove(0);
+        assert_eq!(tab.effective_continue_in(ContinueIn::SameSession), ContinueIn::SameSession);
+        let link: std::sync::Arc<dyn claude_switch_stream::child::Link + Sync> =
+            std::sync::Arc::new(claude_switch_stream::fake::Fake::new());
+        tab.stream = Some(crate::stream_tab::StreamTab::new(link, None, None));
+        assert_eq!(tab.effective_continue_in(ContinueIn::SameSession), ContinueIn::FreshSession);
+        r.st.tabs.list.push(tab);
     }
 }

@@ -105,7 +105,11 @@ impl AppState {
     /// The Handover chip when its skill is not installed: Switch's own handover dialog for the
     /// shown tab instead of a command Claude Code would not know. False when the skill is there.
     pub(super) fn handover_chip_dialog(&mut self) -> bool {
-        if self.handover_plugin_ready() {
+        let same_session = self.tabs.shown().is_some_and(|t| {
+            t.effective_continue_in(self.config.compact.continue_in())
+                == claude_switch_core::compact::ContinueIn::SameSession
+        });
+        if !same_session && self.handover_plugin_ready() {
             return false;
         }
         if let Some(id) = self.tabs.shown().map(|t| t.id) {
@@ -201,7 +205,8 @@ impl AppState {
             let point = tab.auto.effective_point(self.config.compact.auto_point);
             let label = crate::auto_handover::point_short_label(point);
             let source = if tab.auto.point.is_some() { "this tab's override" } else { "setting" };
-            return Some(format!("Hand over at {label} ({source}) · Right-click to change"));
+            let dest = tab.auto.continue_in.map(|c| format!(" · {}", c.label())).unwrap_or_default();
+            return Some(format!("Hand over at {label} ({source}){dest} · Right-click to change"));
         }
         let Target::Chat(Control::Detail(hit)) = target else { return None };
         let pane = tab.pane.as_ref()?;
