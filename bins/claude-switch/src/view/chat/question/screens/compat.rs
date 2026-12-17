@@ -1026,10 +1026,16 @@ const RECORDED_346: [(&str, &str, &str); 9] = [
     ("effort-ultracode", "panel_on", include_str!("../fixtures/cc346_effort_panel_on.ansi")),
 ];
 
+const RECORDED_351: [(&str, &str, &str); 3] = [
+    ("blocked", "list", CC351_BLOCKED_LIST),
+    ("blocked", "marked", CC351_BLOCKED_MARKED),
+    ("blocked", "unmarked", CC351_BLOCKED_UNMARKED),
+];
+
 #[test]
 fn the_recorded_fixtures_read_as_their_scripts_expect() {
     let dir = crate::testing::unique("cs-compat-recorded");
-    for (script, state, text) in RECORDED_336.into_iter().chain(RECORDED_341).chain(RECORDED_346) {
+    for (script, state, text) in RECORDED_336.into_iter().chain(RECORDED_341).chain(RECORDED_346).chain(RECORDED_351) {
         let folder = dir.join(script);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(format!("{state}.ansi")), text).unwrap();

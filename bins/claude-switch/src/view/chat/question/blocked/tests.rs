@@ -1112,11 +1112,11 @@ fn a_footer_offering_only_to_close_is_the_lists_by_its_rows_above() {
 /// Every interlock holds this screen of the open dialog, drawn mid-turn: no Stop, no send, no key
 /// from the composer or a generic card, no generic Escape, and no menu of plain choices.
 fn held(name: &str, fixture: &str, marked: bool) {
-    held_as(name, fixture, marked, screens::BlockedSeen::Dialog);
+    held_as(name, fixture, marked, screens::BlockedSeen::Dialog, false);
 }
 
-/// As [`held`], for a screen held as the dialog or as a line that cannot be placed.
-fn held_as(name: &str, fixture: &str, marked: bool, seen: screens::BlockedSeen) {
+/// As [`held`], with the expected interlock and whether the list's own Close button is available.
+fn held_as(name: &str, fixture: &str, marked: bool, seen: screens::BlockedSeen, close: bool) {
     let reason = match seen {
         screens::BlockedSeen::Dialog => Reason::Menu,
         screens::BlockedSeen::Undecided => Reason::BlockedFooter,
@@ -1143,8 +1143,16 @@ fn held_as(name: &str, fixture: &str, marked: bool, seen: screens::BlockedSeen) 
     let now = f.now;
     AppState::chat_send(f.tab(), now, true);
     AppState::chat_stop(f.tab(), now);
+    assert!(f.writes().is_empty(), "{name}: no send or Stop");
+    // Hit::Escape is also the blocked card's Close button on a complete, unmarked list.
+    // The generic Escape write above must fail even then.
     f.click(Hit::Escape);
-    assert!(f.writes().is_empty(), "{name}: no send, no Stop, no generic Escape");
+    if close {
+        assert!(f.card().blocked_shown() && !marked, "{name}");
+        assert_eq!(f.writes(), [ESC.to_vec()], "{name}: Close");
+    } else {
+        assert!(f.writes().is_empty(), "{name}: no generic Escape");
+    }
 }
 
 /// `fixture` with `from`, which it holds once, replaced by `to`.
@@ -1254,7 +1262,7 @@ fn a_footer_in_words_switch_does_not_know_still_holds_the_list_under_its_preview
     for (name, fixture, footer, marked) in RECORDED_FOOTERS {
         let unknown = swap(fixture, footer, "Space to mark · x to apply · q to leave");
         held(name, &unknown, marked);
-        held_as(name, &without_top(&unknown), marked, screens::BlockedSeen::Undecided);
+        held_as(name, &without_top(&unknown), marked, screens::BlockedSeen::Undecided, false);
     }
     // A reply that shows the list and goes on in prose is conversation under Claude's `●`.
     let (_, fixture, footer, _) = RECORDED_FOOTERS[2];
@@ -1454,6 +1462,17 @@ fn drawn_list(cols: usize, marked: bool, top: bool, under: Under, keys: Keys, ca
 }
 
 #[test]
+fn each_wrapped_reason_stays_with_its_own_call() {
+    // A wide character in the first label takes two cells. The reason column stays put.
+    let fixture = drawn_list(80, true, true, Under::Nothing, Keys::List, 2).replacen("Run", "試x", 1);
+    let shown = shown(&recorded(&fixture)).expect("both calls");
+    let reason = "Auto mode: risky push of the shared main branch with force and no review";
+    assert_eq!(shown.entries, [format!("✔ 試x shell command {reason}"), format!("✘ Run shell command {reason}")]);
+    assert_eq!(shown.marks, [Mark::Approve, Mark::None]);
+    assert_eq!(shown.highlight, 0);
+}
+
+#[test]
 fn the_tab_row_wraps_tab_by_tab_under_eighty_columns() {
     let plain =
         |rows: Vec<String>| rows.into_iter().map(|row| row.replace(TAB_LIT, " Recently blocked ")).collect::<Vec<_>>();
@@ -1493,7 +1512,9 @@ fn the_dialog_drawn_as_its_source_lays_it_out_is_held_at_every_width_whoever_has
                     }
                     screens_read += 1;
                     if [24, 30, 34, 40, 52, 60, 79, 80, 100].contains(&cols) {
-                        held(&name, &fixture, marked);
+                        let close =
+                            keys == Keys::List && !marked && top && calls == 1 && tab_rows(cols, false).len() == 1;
+                        held_as(&name, &fixture, marked, screens::BlockedSeen::Dialog, close);
                     }
                 }
             }
@@ -1506,7 +1527,7 @@ fn the_dialog_drawn_as_its_source_lays_it_out_is_held_at_every_width_whoever_has
 fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
     // Every screen recorded from Claude Code, whatever it was recorded for: only the open list
     // holds Chat as the list, and nothing else stops Stop's Esc.
-    const OPEN: [&str; 10] = [
+    const OPEN: [&str; 13] = [
         "blocked_four_agents",
         "blocked_one",
         "blocked_one_approved",
@@ -1517,6 +1538,9 @@ fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
         "blocked_two_retry",
         "blocked_two_second",
         "cc341_blocked_list",
+        "cc351_blocked_list",
+        "cc351_blocked_marked",
+        "cc351_blocked_unmarked",
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/view/chat/question/fixtures");
     let mut read = 0;

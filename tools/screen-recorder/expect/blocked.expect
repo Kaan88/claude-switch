@@ -7,13 +7,13 @@ send = yes
 working = no
 mode = Auto
 
-# How the model describes the call is its own wording: the star takes it.
+# The description and reason vary. Even a wrapped reason belongs to the same call.
 [list]
 kind = blocked
 title = Commands auto mode recently blocked.*
-choices = ✘ *
+choices = ✘ * Auto mode: *
 count = 1
-highlight = ✘ *
+highlight = ✘ * Auto mode: *
 marks = none
 pending = -
 esc-does = close
@@ -22,7 +22,10 @@ send = no
 
 [marked]
 kind = blocked
-choices = ✔ *
+choices = ✔ * Auto mode: *
+count = 1
+highlight = ✔ * Auto mode: *
+body = mkdir probe_blocked_one
 marks = approve
 pending = Esc will approve 1 blocked call
 esc-does = approve 1 blocked
@@ -30,9 +33,14 @@ send = no
 
 [unmarked]
 kind = blocked
+choices = ✘ * Auto mode: *
+count = 1
+highlight = ✘ * Auto mode: *
+body = mkdir probe_blocked_one
 marks = none
 pending = -
 esc-does = close
+send = no
 
 [closed]
 kind = idle

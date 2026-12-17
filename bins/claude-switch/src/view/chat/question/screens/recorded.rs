@@ -236,6 +236,10 @@ pub(in crate::view::chat) const BLOCKED_TWO_APPROVE: &str = include_str!("../fix
 /// mode blocked the call and the list opened with lower-case footer hints (`enter to approve · esc
 /// to close`), which the recorder's old case-sensitive `wait Enter to approve` missed.
 pub(in crate::view::chat) const CC341_BLOCKED_LIST: &str = include_str!("../fixtures/cc341_blocked_list.ansi");
+// Claude Code 2.1.351, CI run 50078219754. The classifier's reason takes four rows.
+pub(super) const CC351_BLOCKED_LIST: &str = include_str!("../fixtures/cc351_blocked_list.ansi");
+pub(super) const CC351_BLOCKED_MARKED: &str = include_str!("../fixtures/cc351_blocked_marked.ansi");
+pub(super) const CC351_BLOCKED_UNMARKED: &str = include_str!("../fixtures/cc351_blocked_unmarked.ansi");
 pub(in crate::view::chat) const PERM_TAB_ALLOW: &str = include_str!("../fixtures/perm_tab_allow.ansi");
 /// Claude Code's own Ultracode (2.1.333, Haiku, 100 x 40, recorded 2026-12-02): on through the
 /// `/effort` panel (Tab, then `s`) in a session without a name, the word on the input's rule and a
@@ -833,8 +837,46 @@ fn claude_code_2_1_341_blocked_list_reads_with_lower_case_footer() {
 }
 
 #[test]
+fn claude_code_2_1_351_keeps_the_whole_block_reason_through_both_enters() {
+    let reason = "Auto mode: [No rule named] No rule or reason came with this block. The user may be able to \
+                  clear the block by asking for the action in a message that names the action and what it acts on";
+    for (fixture, symbol, mark, pending, esc) in [
+        (CC351_BLOCKED_LIST, '✘', Mark::None, None, "close"),
+        (CC351_BLOCKED_MARKED, '✔', Mark::Approve, Some("Esc will approve 1 blocked call"), "approve 1 blocked"),
+        (CC351_BLOCKED_UNMARKED, '✘', Mark::None, None, "close"),
+    ] {
+        let screen = recorded(fixture);
+        let list = blocked(&screen).expect("the 2.1.351 list of blocked calls");
+        assert_eq!(list.menu.texts(), [format!("{symbol} Create probe_blocked_one directory {reason}")]);
+        assert_eq!(list.menu.highlight(), Some(0));
+        assert_eq!(list.marks, [mark]);
+        assert_eq!((list.pending.as_deref(), list.esc.as_str()), (pending, esc));
+        assert_eq!(list.detail, ["mkdir probe_blocked_one"]);
+        assert_eq!(esc_may_apply_marks(&screen), pending.is_some());
+    }
+}
+
+#[test]
+fn a_wrapped_reason_cannot_hide_an_unknown_row_or_a_mismatched_mark() {
+    let wrap = CC351_BLOCKED_MARKED.lines().find(|line| line.contains("able to clear the")).unwrap();
+    for changed in [
+        CC351_BLOCKED_MARKED.replace(wrap, &format!(" {wrap}")),
+        CC351_BLOCKED_MARKED.replace(wrap, &wrap.replace("with this block.", "Marks cleared: terminal shrank.")),
+        CC351_BLOCKED_MARKED.replace("esc to approve 1 blocked call", "esc to approve 2 blocked calls"),
+    ] {
+        assert_ne!(changed, CC351_BLOCKED_MARKED);
+        let screen = recorded(&changed);
+        assert!(blocked(&screen).is_none());
+        assert!(blocked_dialog(&screen) && esc_may_apply_marks(&screen));
+    }
+}
+
+#[test]
 fn the_list_of_blocked_calls_is_never_a_menu_of_plain_choices_and_always_blocks_sends() {
     for (name, fixture) in [
+        ("wrapped reason", CC351_BLOCKED_LIST),
+        ("marked with wrapped reason", CC351_BLOCKED_MARKED),
+        ("unmarked with wrapped reason", CC351_BLOCKED_UNMARKED),
         ("one", BLOCKED_ONE),
         ("approved", BLOCKED_ONE_APPROVED),
         ("retry", BLOCKED_ONE_RETRY),
