@@ -183,7 +183,7 @@ fn opencode_not_starting_the_next_turn_is_said_and_the_message_stays_queued() {
     tick_after(&mut h, Duration::from_millis(1));
     assert!(!h.status.sending_now);
     assert_eq!(h.status.notice.as_deref(), Some(STILL_QUEUED));
-    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert_eq!(h.status.outgoing[0].state, SendState::Held, "nothing runs: it can be sent again");
     assert_eq!((h.prompt_count(), h.cancel_count()), (1, 0));
 }
 
@@ -254,4 +254,112 @@ fn send_now_needs_a_running_step_and_a_queued_message() {
     h.feed(Input::Command(Command::Stop));
     assert!(send_now(&mut h, &ids[0]).is_none());
     assert_eq!(interrupts(&h), 1);
+}
+
+// ---- Messages left waiting by Stop ----------------------------------------------------------
+
+/// Stop with `texts` waiting: OpenCode keeps them in its inbox and does not send them.
+fn stopped_with_waiting(texts: &[PromptText]) -> (Harness, Vec<String>) {
+    let (mut h, ids) = running_with_queued(texts);
+    h.feed(Input::Command(Command::Stop));
+    let (stop, _) = h.take_call(|r| matches!(r, Request::Interrupt { .. })).expect("Stop");
+    h.reply(stop, Ok(json!({"interrupted": true})));
+    execution(&mut h, "stopped", "interrupted");
+    assert_eq!(h.status.run, RunState::Idle);
+    (h, ids)
+}
+
+fn prompts_in_order(h: &Harness) -> Vec<String> {
+    h.items
+        .values()
+        .filter_map(|i| match &i.kind {
+            ItemKind::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn stop_leaves_waiting_messages_held_and_nothing_sends_them_by_itself() {
+    let (mut h, _) = stopped_with_waiting(&["first".into(), "second".into()]);
+    assert!(h.status.outgoing.iter().all(|o| o.state == SendState::Held), "{:?}", h.status.outgoing);
+    for _ in 0..6 {
+        tick_after(&mut h, Duration::from_secs(10));
+    }
+    assert!(h.status.outgoing.iter().all(|o| o.state == SendState::Held));
+    assert_eq!((h.prompt_count(), h.cancel_count()), (2, 0));
+    assert!(!h.all_calls.iter().any(|r| matches!(r, Request::InterruptResume { .. })));
+    assert!(h.put_backs.is_empty());
+}
+
+#[test]
+fn send_now_after_stop_starts_a_turn_with_the_held_messages_once_in_order() {
+    let (mut h, ids) = stopped_with_waiting(&["first".into(), "second".into()]);
+    let ticket = send_now(&mut h, &ids[1]).expect("Send now on a held message while idle");
+    assert_eq!(h.status.run, RunState::Idle, "nothing to stop");
+    assert!(h.status.sending_now);
+    assert!(send_now(&mut h, &ids[0]).is_none(), "one at a time");
+    // On an idle session OpenCode answers "nothing interrupted" and starts the turn.
+    h.reply(ticket, Ok(json!({"interrupted": false})));
+    assert!(h.take_call(|r| matches!(r, Request::Active)).is_some());
+    execution(&mut h, "next", "started");
+    delivered(&mut h, &ids[0]);
+    delivered(&mut h, &ids[1]);
+    execution(&mut h, "done", "succeeded");
+    assert!(h.status.outgoing.is_empty() && !h.status.sending_now);
+    assert_eq!(prompts_in_order(&h), ["first", "second"]);
+    assert_eq!((h.prompt_count(), h.cancel_count(), interrupts(&h)), (2, 0, 2));
+    assert_eq!(h.status.notice, None);
+}
+
+#[test]
+fn a_send_now_after_stop_that_fails_leaves_them_held_to_try_again() {
+    let (mut h, ids) = stopped_with_waiting(&["first".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.reply(ticket, Err(RequestError::NotSent));
+    assert_eq!(h.status.run, RunState::Idle);
+    assert_eq!(h.status.notice.as_deref(), Some(NOT_SENT));
+    assert_eq!(h.status.outgoing[0].state, SendState::Held);
+    assert!(send_now(&mut h, &ids[0]).is_some());
+}
+
+#[test]
+fn take_back_after_stop_returns_the_held_message_once() {
+    let (mut h, ids) = stopped_with_waiting(&["first".into(), "second".into()]);
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: ids[0].clone() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { id, .. } if *id == ids[0])).unwrap();
+    h.reply(cancel, Ok(json!(null)));
+    assert_eq!(h.put_backs, ["first"]);
+    assert_eq!(h.status.outgoing.len(), 1);
+    assert_eq!(h.status.outgoing[0].state, SendState::Held, "the other one stays held");
+}
+
+#[test]
+fn a_new_message_after_stop_goes_in_after_the_held_one_and_the_rows_show_that_order() {
+    let (mut h, ids) = stopped_with_waiting(&["held".into()]);
+    let new = new_message_id();
+    h.feed(Input::Command(Command::Send { operation: 2, id: new.clone(), text: "new".into() }));
+    let order: Vec<_> = h.status.outgoing.iter().map(|o| (o.id.clone(), o.state.clone())).collect();
+    assert_eq!(order, [(ids[0].clone(), SendState::Held), (new.clone(), SendState::Sending)]);
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::Prompt { id, .. } if *id == new)).unwrap();
+    h.reply(ticket, Ok(json!({"data": {"id": new}})));
+    // OpenCode wakes for the new message and takes the held one first.
+    execution(&mut h, "next", "started");
+    assert!(h.status.outgoing.iter().all(|o| o.state == SendState::Queued));
+    delivered(&mut h, &ids[0]);
+    delivered(&mut h, &new);
+    assert_eq!(prompts_in_order(&h), ["held", "new"]);
+    assert_eq!(h.prompt_count(), 2);
+}
+
+#[test]
+fn a_turn_that_ends_normally_holds_nothing() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    delivered(&mut h, &ids[0]);
+    execution(&mut h, "done", "succeeded");
+    assert!(h.status.outgoing.is_empty());
+    // A message the server still holds after a normal end is not marked by the end itself.
+    let (mut h, _) = running_with_queued(&["late".into()]);
+    execution(&mut h, "done", "succeeded");
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
 }

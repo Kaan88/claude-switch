@@ -106,6 +106,11 @@ impl OutboxEntry {
     }
 }
 
+/// In OpenCode's inbox, with no Take back on its way.
+pub(super) fn is_waiting(entry: &OutboxEntry) -> bool {
+    matches!(entry.phase, OutPhase::Queued { .. }) && entry.wish.is_none()
+}
+
 /// Result of resolving or mutating an outbox entry.
 #[derive(Default)]
 pub(super) struct OutboxActions {

@@ -438,6 +438,9 @@ pub enum SendState {
     Sending,
     /// The server has it and gives it to the model when the current step ends.
     Queued,
+    /// The server has it, but the turn was stopped (or broke off) before it went in, and OpenCode
+    /// does not send it by itself: it goes in on Send now, or ahead of the next message.
+    Held,
     /// Take Back was requested and awaits confirmation; the text stays here until delivery or
     /// cancellation is confirmed so the window can persist it.
     Cancelling,
@@ -755,7 +758,8 @@ pub enum Command {
     Stop,
     /// "Stop and send now" on queued message `id`: cuts off the current step as Stop does, and
     /// OpenCode then starts the next turn with every waiting message. OpenCode has no way to hand
-    /// a message to a step that is still running (Claude Code's `chat:sendNow`).
+    /// a message to a step that is still running (Claude Code's `chat:sendNow`). For a message held
+    /// after a Stop, nothing runs and it only starts the turn.
     SendNow {
         id: String,
     },

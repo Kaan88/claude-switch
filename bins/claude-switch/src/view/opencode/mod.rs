@@ -71,6 +71,12 @@ const SEND_NOW_LABEL: &str = "Stop and send now";
 const SEND_NOW_TIP: &str = "Cuts off OpenCode's current step, as Stop does, and starts the next turn with the waiting \
                             messages. Only while OpenCode is working.";
 const SEND_NOW_NOTE: &str = "Stopping the step to send it now…";
+/// A message left waiting by Stop: OpenCode does not send it by itself, and nor does Switch.
+const HELD_LABEL: &str = "Send now";
+const HELD_TIP: &str = "Starts a new turn with the waiting messages, in order. Otherwise they go in, first, with your \
+                        next message.";
+const HELD_NOTE: &str = "Not sent: stopped before it went in. Your next message sends it first.";
+const HELD_SENDING_NOTE: &str = "Sending it now…";
 /// Widest a wrapped tooltip gets.
 const TIP_W: f32 = 320.0;
 
@@ -1168,8 +1174,8 @@ impl OpenCodePane {
             self.tip.hide();
             return;
         };
-        mdshared_ui::overlay::Bubble::tip_wrapped(p, SEND_NOW_TIP, anchor, area.right(), area.bottom(), TIP_W)
-            .draw(p, pal);
+        let text = self.tip_text(&key);
+        mdshared_ui::overlay::Bubble::tip_wrapped(p, text, anchor, area.right(), area.bottom(), TIP_W).draw(p, pal);
     }
 
     fn is_welcome(&self) -> bool {
@@ -1321,6 +1327,14 @@ impl OpenCodePane {
                         (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
                     ],
                 ),
+                SendState::Held => (
+                    if self.status.sending_now { HELD_SENDING_NOTE } else { HELD_NOTE }.to_owned(),
+                    false,
+                    vec![
+                        (OutgoingHit::SendNow(item.id.clone()), HELD_LABEL),
+                        (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
+                    ],
+                ),
                 SendState::Cancelling => ("Taking back…".to_owned(), false, Vec::new()),
                 SendState::CancelUnconfirmed => (
                     "Could not confirm Take Back.".to_owned(),
@@ -1383,6 +1397,7 @@ impl OpenCodePane {
                 },
                 strip_label: match effective_state {
                     SendState::Queued => Some("Queued"),
+                    SendState::Held => Some("Not sent"),
                     SendState::Uncertain | SendState::CancelUnconfirmed => Some("Not confirmed"),
                     SendState::Failed(_) => Some("Unsent"),
                     _ => None,
@@ -2085,11 +2100,18 @@ impl OpenCodePane {
     fn outgoing_enabled(&self, hit: &OutgoingHit) -> bool {
         match hit {
             OutgoingHit::SendNow(id) => {
+                let run = &self.status.run;
                 matches!(self.status.link, LinkState::Ready { .. })
-                    && self.status.run == RunState::Running
                     && !self.status.sending_now
                     && !self.has_pending_or_staged_take_back(id)
-                    && self.status.outgoing.iter().any(|o| o.id == *id && o.state == SendState::Queued)
+                    && self.status.outgoing.iter().any(|o| {
+                        o.id == *id
+                            && match o.state {
+                                SendState::Queued => *run == RunState::Running,
+                                SendState::Held => matches!(run, RunState::Idle | RunState::Broken),
+                                _ => false,
+                            }
+                    })
             }
             _ => true,
         }
@@ -2098,7 +2120,16 @@ impl OpenCodePane {
     /// The tooltip anchor of a drawn button, enabled or not.
     fn tip_under(&self, x: f32, y: f32) -> Option<Over<OutgoingHit>> {
         let (anchor, key) = self.outgoing_tips.iter().rev().find(|(r, _)| r.contains(x, y))?;
-        Some(Over { key: key.clone(), text: SEND_NOW_TIP.to_owned(), anchor: *anchor })
+        Some(Over { key: key.clone(), text: self.tip_text(key).to_owned(), anchor: *anchor })
+    }
+
+    /// What a Send now does depends on whether a step runs: for a held message it stops nothing.
+    fn tip_text(&self, hit: &OutgoingHit) -> &'static str {
+        let held = |id: &String| self.status.outgoing.iter().any(|o| o.id == *id && o.state == SendState::Held);
+        match hit {
+            OutgoingHit::SendNow(id) if held(id) => HELD_TIP,
+            _ => SEND_NOW_TIP,
+        }
     }
 
     fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {

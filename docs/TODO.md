@@ -80,13 +80,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   `[dropped` prefix flashing while streaming, tags left in later table cells by the renderer's sparse source marks,
   the fence-after-indented-line case) and unlikely ones (selection Copy of an unfinished tag, a tag cut by the 2 MiB
   truncation). Finish there.
-- **A message queued before Stop never goes in by itself** (2026-12-17, found while building Send now).
-  Seen on OpenCode 2.5.1 (`live_04` asserts it): send during a running tool, press Stop; the run ends
-  and the message stays in OpenCode's inbox, undelivered, until the next prompt sends it ahead of
-  that one. The row still says "Queued: goes in after the current step" and Stop and send now is
-  greyed out (nothing runs). Say what is true there, and offer a way to send it (an
-  `interrupt?resume=true` on an idle session, or Take back and send); check on a live server first
-  what `resume=true` does on an idle session.
 - **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
   (`bins/claude-switch/src/run.rs:598`) failed once on #108's head 550cc5ae in the local Windows release tests: running
   `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
@@ -531,6 +524,15 @@ Memory, CPU, sessions, first checks:
   Take back during it with pictures and paste cards, Take back losing the race, not running),
   `view/opencode/tests/send_now.rs`, `live_27`. A turn that OpenCode does not resume is reported
   after 5 s and the message stays queued; that case was only seen in unit tests.
+  Found on the way and fixed in the same branch: a message queued before a plain Stop (or a crash)
+  never went in by itself while its row said "goes in after the current step". Such a message is
+  now held: its row says "Not sent: stopped before it went in. Your next message sends it first."
+  and offers **Send now** while idle (the same `interrupt?resume=true`, which on an idle 2.5.1
+  session answers `interrupted: false` and starts a turn that delivers each waiting message once, in
+  order; on an idle session with an empty inbox it starts nothing). Nothing sends it unasked: the
+  user pressed Stop. A new message typed after Stop goes in after the held ones, as OpenCode
+  orders it, and the rows show them in that order. Tests: the held cases in the same files and
+  `live_27` (Send now after Stop, Take back after Stop, a new message after Stop), `live_04`.
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.

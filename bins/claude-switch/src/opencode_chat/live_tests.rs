@@ -660,8 +660,8 @@ fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
         .status
         .outgoing
         .iter()
-        .find(|o| o.state == SendState::Queued && o.text.contains("Stay queued across Stop."))
-        .expect("queued message must stay queued after Stop")
+        .find(|o| o.state == SendState::Held && o.text.contains("Stay queued across Stop."))
+        .expect("queued message must stay waiting (held) after Stop")
         .id
         .clone();
     assert_eq!(win.count_prompt("Stay queued across Stop."), 0, "queued message must not have been delivered");
@@ -1741,18 +1741,56 @@ fn live_27_stop_and_send_now_cuts_the_step_and_each_waiting_message_goes_in_once
         assert_eq!((user(&first), user(&second)), (1, 1));
     }
 
-    // With nothing running there is nothing to stop: the message stays queued.
-    win.send_text("[SCENARIO:slow-tool] Send now after Stop.");
-    win.wait_until(TIMEOUT, "tool running", |w| w.status.run == RunState::Running && !w.tool_items().is_empty());
-    let waiting = win.send_text("[SCENARIO:plain] Send now waits for nothing.");
-    win.wait_until(TIMEOUT, "queued", |w| w.status.outgoing.iter().any(|o| o.state == SendState::Queued));
-    win.send(Command::Stop);
-    win.wait_until(TIMEOUT, "stopped", |w| w.status.run == RunState::Idle);
-    win.send(Command::SendNow { id: waiting.clone() });
-    win.wait_until(TIMEOUT, "refused with a notice", |w| w.status.notice.is_some());
-    assert!(!win.status.sending_now);
-    assert_eq!(win.status.outgoing[0].state, SendState::Queued);
-    win.send(Command::TakeBack { operation: 2, id: waiting });
-    win.wait_until(TIMEOUT, "taken back", |w| w.status.outgoing.is_empty());
-    assert_eq!(win.count_prompt("Send now waits for nothing."), 0);
+    // After a plain Stop the waiting messages stay in OpenCode's inbox: held, never sent unasked.
+    let stop_turn = |win: &mut WindowChat, label: &str| -> Vec<String> {
+        win.send_text(&format!("[SCENARIO:slow-tool] After Stop {label} turn."));
+        win.wait_until(TIMEOUT, "tool running", |w| w.status.run == RunState::Running && !w.tool_items().is_empty());
+        let ids = vec![
+            win.send_text(&format!("[SCENARIO:plain] After Stop {label} first.")),
+            win.send_text(&format!("[SCENARIO:plain] After Stop {label} second.")),
+        ];
+        win.wait_until(TIMEOUT, "both queued", |w| {
+            w.status.outgoing.iter().filter(|o| o.state == SendState::Queued).count() == 2
+        });
+        win.send(Command::Stop);
+        win.wait_until(TIMEOUT, "stopped with both held", |w| {
+            w.status.run == RunState::Idle
+                && w.status.outgoing.iter().filter(|o| o.state == SendState::Held).count() == 2
+        });
+        ids
+    };
+    let ids = stop_turn(&mut win, "send");
+    std::thread::sleep(Duration::from_secs(3));
+    win.drain();
+    assert_eq!(win.count_prompt("After Stop send first."), 0, "not sent by itself");
+    assert_eq!(win.status.outgoing.len(), 2);
+    win.send(Command::SendNow { id: ids[0].clone() });
+    win.wait_until(TIMEOUT, "both sent by Send now, once, and the turn done", |w| {
+        w.status.outgoing.is_empty()
+            && !w.status.sending_now
+            && w.status.run == RunState::Idle
+            && w.count_prompt("After Stop send first.") == 1
+            && w.count_prompt("After Stop send second.") == 1
+    });
+    assert_eq!(win.status.notice, None);
+    let prompts = win.prompt_texts();
+    let at = |needle: &str| prompts.iter().position(|t| t.contains(needle)).unwrap();
+    assert!(at("After Stop send first.") < at("After Stop send second."), "{prompts:?}");
+
+    // A new message typed after Stop: OpenCode takes the held ones first, in the order shown.
+    let ids = stop_turn(&mut win, "new");
+    win.send(Command::TakeBack { operation: 3, id: ids[1].clone() });
+    win.wait_until(TIMEOUT, "second taken back", |w| w.put_backs.iter().any(|t| t.contains("After Stop new second.")));
+    win.send_text("[SCENARIO:plain] After Stop new message.");
+    win.wait_until(TIMEOUT, "held one and the new one delivered", |w| {
+        w.status.outgoing.is_empty()
+            && w.status.run == RunState::Idle
+            && w.count_prompt("After Stop new first.") == 1
+            && w.count_prompt("After Stop new message.") == 1
+    });
+    assert_eq!(win.count_prompt("After Stop new second."), 0, "taken back, never sent");
+    let prompts = win.prompt_texts();
+    let at = |needle: &str| prompts.iter().position(|t| t.contains(needle)).unwrap();
+    assert!(at("After Stop new first.") < at("After Stop new message."), "{prompts:?}");
+    assert_eq!(win.put_backs.iter().filter(|t| t.contains("After Stop new second.")).count(), 1);
 }

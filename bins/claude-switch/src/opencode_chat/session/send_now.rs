@@ -7,6 +7,9 @@
 //! no text of its own during it: the messages stay in OpenCode's inbox until they are delivered,
 //! so nothing can be lost or sent twice, and Take back works throughout.
 //!
+//! The same call on an idle session starts a turn with what waits: that is Send now for a message
+//! held after a plain Stop, which OpenCode never sends by itself (`Chat::held`).
+//!
 //! This keeps what the pane needs to know while that happens, and when to stop waiting.
 
 use std::time::{Duration, Instant};

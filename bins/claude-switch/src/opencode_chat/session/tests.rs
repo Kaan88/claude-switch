@@ -730,7 +730,8 @@ fn assert_recordings(version: &str, dir: &Path, names: &[&str]) {
                 );
                 assert_eq!(h.status.outgoing.len(), 1, "{version}/11: waiting inbox prompt kept in outgoing");
                 assert_eq!(h.status.outgoing[0].id, "msg_003");
-                assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+                // Nothing goes on by itself: the waiting message is held until the user sends it.
+                assert_eq!(h.status.outgoing[0].state, SendState::Held);
             }
             "12-subagent.jsonl" => {
                 assert!(h.status.asks.is_empty(), "{version}/12: child permission settled");
@@ -1325,7 +1326,7 @@ fn stop_emits_interrupt_stays_stopping_until_confirmed_and_leaves_queued_untouch
     });
     assert_eq!(h.status.run, RunState::Idle);
     assert_eq!(h.status.outgoing.len(), 1, "queued message still intact after Stop");
-    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert_eq!(h.status.outgoing[0].state, SendState::Held, "OpenCode does not send it by itself");
 }
 
 #[test]

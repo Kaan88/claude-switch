@@ -8,6 +8,7 @@
 - **A message of only "3." (or "-", "#", ">") shows whole.** It was drawn as an empty Markdown list item, heading or quote in a bubble as wide as the conversation and too short for its line, so the "3" lost its bottom and looked like another script's letter; such a message is now shown as typed, and an answer that ends in an empty list item ("2." while it streams) keeps its last number whole.
 - The OpenCode chat no longer shows Magic Context's `§N§` tags in answers and reasoning, also in tables and while an answer is still arriving. Tags in code stay, and Copy gives what you see.
 - **Stop and send now in the OpenCode chat.** A message waiting during a turn now has a "Stop and send now" button: it cuts off OpenCode's current step, as Stop does, and the waiting messages go in at once as the next turn, each once. OpenCode cannot hand a message to a step that is still running as Claude Code's Send now does, so the button says it stops. It is greyed out while nothing runs, Tab reaches it, and its tooltip says what it does.
+- A message waiting when you press Stop in the OpenCode chat no longer claims it "goes in after the current step": OpenCode keeps it but does not send it by itself. Its row now says it was not sent and offers Send now beside Take back; otherwise it goes in, first, with your next message.
 
 ## 0.1.27 (2026-12-17)
 

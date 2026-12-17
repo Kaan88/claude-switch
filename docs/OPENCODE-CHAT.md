@@ -219,6 +219,10 @@ through `tools/opencode-record/live.py` only.
    messages stay in OpenCode's inbox until delivered, so Switch holds no text meanwhile and Take back
    still works. The button says it stops: OpenCode has no way to hand a message to a running step, as
    Claude Code's `chat:sendNow` does (owner, 2026-12-17). Offered only while a step runs.
+7. **A message waiting when a turn is stopped is held.** OpenCode keeps it in the inbox and does not
+   send it by itself (nor after a crash), and Switch does not either: the user pressed Stop. Its row
+   says "Not sent" and offers **Send now** (the same call; on an idle session it starts a turn with
+   the waiting messages) beside Take back. A new message goes in after the held ones.
 
 ## Cut from the full plan (kept there)
 

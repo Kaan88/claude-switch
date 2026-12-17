@@ -1876,7 +1876,7 @@ pub(super) fn state_infobar(status: &Status) -> Option<InfoBar> {
             }
             match status.run {
                 RunState::Broken => {
-                    let queued = status.outgoing.iter().any(|o| matches!(o.state, SendState::Queued));
+                    let queued = status.outgoing.iter().any(|o| matches!(o.state, SendState::Queued | SendState::Held));
                     let text = if queued {
                         "The last turn broke off before it finished. Waiting messages stayed queued."
                     } else {

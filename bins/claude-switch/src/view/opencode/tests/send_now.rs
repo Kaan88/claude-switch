@@ -105,3 +105,39 @@ fn its_tip_shows_after_the_delay_enabled_or_not_and_a_press_hides_it() {
         assert!(pane.tip.waiting().is_none());
     }
 }
+
+#[test]
+fn a_message_held_after_stop_says_so_and_offers_send_now_while_idle() {
+    use crate::view::opencode::{HELD_LABEL, HELD_NOTE, HELD_TIP};
+    let now = Instant::now();
+    let mut st = queued(RunState::Idle, false);
+    st.outgoing[0].state = SendState::Held;
+    let (mut pane, port) = pane_with(st.clone(), now);
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let rows = {
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.measure_outgoing(&mut p, 600.0)
+    };
+    assert_eq!(rows[0].note, HELD_NOTE);
+    assert!(rows[0].buttons.iter().any(|(_, label, _)| *label == HELD_LABEL));
+    assert_eq!(rows[0].strip_label, Some("Not sent"));
+    assert!(HELD_NOTE.starts_with("Not sent") && !HELD_TIP.contains("Stop"), "{HELD_TIP}");
+    // The plain queued row beside it cannot be sent now: nothing runs.
+    assert!(pane.outgoing_hit_rect(&send_now("q2")).is_none());
+    let r = pane.outgoing_hit_rect(&send_now("q1")).expect("enabled while idle");
+    pane.pointer_move(r.cx(), r.cy(), now);
+    let due = pane.next_deadline().unwrap();
+    pane.tick(due);
+    assert_eq!(pane.tip.shown().map(|o| o.text.as_str()), Some(HELD_TIP));
+    click(&mut pane, r, due);
+    assert_eq!(port.take_commands(), vec![Command::SendNow { id: "q1".into() }]);
+
+    // While it goes, or while a step runs, the held row's button waits.
+    for (run, sending_now) in [(RunState::Idle, true), (RunState::Running, false)] {
+        st.run = run;
+        st.sending_now = sending_now;
+        let (pane, _) = pane_with(st.clone(), now);
+        assert!(pane.outgoing_hit_rect(&send_now("q1")).is_none());
+    }
+}
