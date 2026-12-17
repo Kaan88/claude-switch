@@ -1093,7 +1093,7 @@ pub trait Machine: Send {
     }
 
     /// Recheck ordered writes against state that may have changed since their effects were emitted.
-    fn validate_dispatch(&self, _request: &Request) -> Result<(), RequestError> {
+    fn validate_dispatch(&self, _ticket: u64, _request: &Request) -> Result<(), RequestError> {
         Ok(())
     }
 }

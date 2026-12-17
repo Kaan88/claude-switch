@@ -96,6 +96,9 @@ fn its_tip_shows_after_the_delay_enabled_or_not_and_a_press_hides_it() {
         let r = tip_rect(&pane, "q1");
         pane.pointer_move(r.cx(), r.cy(), now);
         assert!(pane.tip.shown().is_none());
+        // Frames drawn while it waits (entering redraws; a turn streams) keep it waiting.
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        assert!(pane.tip.waiting().is_some(), "a redraw must not cancel the waiting tip");
         let due = pane.next_deadline().expect("the tip waits");
         assert!(pane.tick(due));
         assert_eq!(pane.tip.shown().map(|o| o.text.as_str()), Some(SEND_NOW_TIP));

@@ -518,9 +518,9 @@ fn a_send_now_that_became_unsafe_while_queued_in_the_hub_is_dropped_before_dispa
     // A permission arrives while the interrupt waits behind an earlier write.
     let (mut h, ids) = running_with_queued(&["waiting".into()]);
     let ticket = send_now(&mut h, &ids[0]).unwrap();
-    assert!(h.chat.validate_dispatch(&interrupt_resume()).is_ok());
+    assert!(h.chat.validate_dispatch(ticket, &interrupt_resume()).is_ok());
     ask_permission(&mut h);
-    let refused = h.chat.validate_dispatch(&interrupt_resume()).expect_err("must not go now");
+    let refused = h.chat.validate_dispatch(ticket, &interrupt_resume()).expect_err("must not go now");
     h.reply(ticket, Err(refused));
     assert!(!h.status.sending_now);
     assert_eq!(h.status.run, RunState::Running);
@@ -528,23 +528,23 @@ fn a_send_now_that_became_unsafe_while_queued_in_the_hub_is_dropped_before_dispa
 
     // The step it was to stop ended meanwhile.
     let (mut h, ids) = running_with_queued(&["waiting".into()]);
-    send_now(&mut h, &ids[0]).unwrap();
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
     execution(&mut h, "done", "succeeded");
-    assert!(h.chat.validate_dispatch(&interrupt_resume()).is_err());
+    assert!(h.chat.validate_dispatch(ticket, &interrupt_resume()).is_err());
 
     // An idle Send now, and a turn started meanwhile.
     let (mut h, ids) = stopped_with_waiting(&["held".into()]);
-    send_now(&mut h, &ids[0]).unwrap();
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
     execution(&mut h, "other", "started");
-    assert!(h.chat.validate_dispatch(&interrupt_resume()).is_err(), "it would cut off that turn");
+    assert!(h.chat.validate_dispatch(ticket, &interrupt_resume()).is_err(), "it would cut off that turn");
 
     // Its messages were all taken back meanwhile.
     let (mut h, ids) = stopped_with_waiting(&["held".into()]);
-    send_now(&mut h, &ids[0]).unwrap();
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
     h.feed(Input::Command(Command::TakeBack { operation: 2, id: ids[0].clone() }));
     let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
     h.reply(cancel, Ok(json!(null)));
-    assert!(h.chat.validate_dispatch(&interrupt_resume()).is_err());
+    assert!(h.chat.validate_dispatch(ticket, &interrupt_resume()).is_err());
 }
 
 #[test]
@@ -634,4 +634,39 @@ fn an_idle_send_now_keeps_its_rows_held_so_they_say_nothing_is_stopped() {
     send_now(&mut h, &ids[0]).unwrap();
     assert!(h.status.sending_now);
     assert_eq!(h.status.outgoing[0].state, SendState::Held);
+}
+
+// ---- Round 3 --------------------------------------------------------------------------------
+
+#[test]
+fn an_answer_without_a_clear_interrupted_does_not_leave_the_chat_stopping() {
+    let (mut h, ids) = running_with_queued(&["waiting".into()]);
+    let ticket = send_now(&mut h, &ids[0]).unwrap();
+    h.reply(ticket, Ok(Value::Null));
+    assert_eq!(h.status.run, RunState::Running, "an empty answer confirms nothing");
+    assert!(h.take_call(|r| matches!(r, Request::Active)).is_some(), "the run state is read again");
+
+    // The same for a plain Stop: the run state is read again.
+    let (mut h, _) = running_with_queued(&[]);
+    h.feed(Input::Command(Command::Stop));
+    let (stop, _) = h.take_call(|r| matches!(r, Request::Interrupt { .. })).unwrap();
+    h.reply(stop, Ok(json!({"unexpected": 1})));
+    assert!(h.take_call(|r| matches!(r, Request::Active)).is_some());
+}
+
+#[test]
+fn a_stale_queued_interrupt_is_not_validated_by_a_newer_send_now() {
+    let (mut h, ids) = running_with_queued(&["first".into()]);
+    let stale = send_now(&mut h, &ids[0]).unwrap();
+    // The first goes in by itself; a newer Send now starts while the old interrupt still waits.
+    execution(&mut h, "stopped", "interrupted");
+    execution(&mut h, "next", "started");
+    delivered(&mut h, &ids[0]);
+    let id = new_message_id();
+    h.feed(Input::Command(Command::Send { operation: 2, id: id.clone(), text: "second".into() }));
+    let (prompt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(prompt, Ok(json!({"data": {"id": id}})));
+    let current = send_now(&mut h, &id).unwrap();
+    assert!(h.chat.validate_dispatch(current, &interrupt_resume()).is_ok());
+    assert!(h.chat.validate_dispatch(stale, &interrupt_resume()).is_err(), "only its own interrupt goes");
 }

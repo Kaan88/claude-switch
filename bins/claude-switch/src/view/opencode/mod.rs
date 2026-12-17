@@ -1206,7 +1206,10 @@ impl OpenCodePane {
             }
         };
         let Some((anchor, text)) = tip else {
-            self.tip.hide();
+            // A shown tip whose button is gone goes; one still waiting for its delay stays.
+            if self.tip.shown().is_some() {
+                self.tip.hide();
+            }
             return;
         };
         mdshared_ui::overlay::Bubble::tip_wrapped(p, text, anchor, area.right(), area.bottom(), TIP_W).draw(p, pal);

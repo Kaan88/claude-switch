@@ -1750,8 +1750,9 @@ impl Chat {
                 // usable while it runs, even if the Send now itself is gone meanwhile.
                 if self.send_now_stop == Some(ticket) {
                     self.send_now_stop = None;
+                    // Only an explicit `interrupted: true` confirms it.
                     let interrupted =
-                        matches!(&result, Ok(body) if body.get("interrupted").and_then(Value::as_bool) != Some(false));
+                        matches!(&result, Ok(body) if body.get("interrupted").and_then(Value::as_bool) == Some(true));
                     if !interrupted && self.run == RunState::Stopping {
                         self.run = RunState::Running;
                     }
@@ -2323,7 +2324,8 @@ impl Chat {
     /// when the answer leaves it open.
     fn interrupt_answered(&mut self, result: &Result<Value, RequestError>, effects: &mut Vec<Effect>) {
         let refresh = match result {
-            Ok(body) => body.get("interrupted").and_then(Value::as_bool) == Some(false),
+            // Anything but an explicit `interrupted: true` leaves it open.
+            Ok(body) => body.get("interrupted").and_then(Value::as_bool) != Some(true),
             Err(RequestError::Refused { status, tag, message }) => {
                 self.notice = Some(format_refusal(*status, tag, message));
                 if !self.connected {
@@ -3574,11 +3576,14 @@ impl Machine for Chat {
         Some((self.folder.clone(), self.project.clone()))
     }
 
-    fn validate_dispatch(&self, request: &Request) -> Result<(), RequestError> {
+    fn validate_dispatch(&self, ticket: u64, request: &Request) -> Result<(), RequestError> {
         if self.wrong_location {
             return Err(RevertWriteBlock::Unverified.error());
         }
-        if matches!(request, Request::InterruptResume { .. }) && self.send_now_unsafe().is_err() {
+        // Only the current Send now's own interrupt may go, and only while it is still safe.
+        if matches!(request, Request::InterruptResume { .. })
+            && (self.send_now.as_ref().is_none_or(|s| s.ticket() != ticket) || self.send_now_unsafe().is_err())
+        {
             return Err(RequestError::NotSent);
         }
         let Some((session, precondition)) = request.revert_precondition() else { return Ok(()) };

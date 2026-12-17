@@ -1249,7 +1249,7 @@ impl Coordinator {
                 .push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(item.discard_error()) }));
             return;
         }
-        if let Err(error) = chat.machine.validate_dispatch(&item.request) {
+        if let Err(error) = chat.machine.validate_dispatch(item.ticket, &item.request) {
             self.local_inputs.push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(error) }));
             return;
         }
