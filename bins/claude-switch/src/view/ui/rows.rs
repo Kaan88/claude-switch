@@ -590,7 +590,7 @@ pub(super) struct Row {
 impl Row {
     /// What Copy gives for the row's message: all of it, its pastes too.
     pub fn copy_source(&self) -> Option<&str> {
-        self.source.as_deref().or_else(|| self.body.as_ref().map(Body::raw))
+        self.source.as_deref().or_else(|| self.body.as_ref().map(Body::copy_text))
     }
 
     /// The text Find searches in a message whose long pastes are cards: what it shows, then each
@@ -641,6 +641,8 @@ pub(super) struct Body {
     width: f32,
     layout: Layout,
     pub files: Files,
+    /// What Copy gives when it is not `raw`: an OpenCode reply without the tags it hides.
+    copy: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -672,6 +674,11 @@ impl Body {
         &self.raw
     }
 
+    /// What Copy gives for the whole message.
+    fn copy_text(&self) -> &str {
+        self.copy.as_deref().unwrap_or(&self.raw)
+    }
+
     pub fn text(&self) -> &str {
         match &self.layout {
             Layout::Plain(_) => &self.raw,
@@ -682,14 +689,10 @@ impl Body {
 
     /// The bytes selected from this row, excluding synthetic header space.
     pub fn copy_range(&self, range: std::ops::Range<usize>) -> String {
-        let text = match &self.layout {
+        match &self.layout {
             Layout::Markdown(t) => t.copy_range(range),
             _ => self.text()[range].to_owned(),
-        };
-        if let BodyKind::OpenCode(_) = self.kind {
-            return tags::copy(&text, false).unwrap_or(text);
         }
-        text
     }
 
     /// Where each line of a diff's text lies (top, bottom), wrapped continuations included.
@@ -837,7 +840,7 @@ impl Rows<'_> {
         let quiet = Palette { text: self.pal.muted, ..*self.pal };
         if kind == BodyKind::Grid {
             let layout = Layout::Grid(Box::new(Grid::new(raw, self.cells, width)));
-            return Body { raw: raw.to_owned(), kind, width, layout, files: Files::new() };
+            return Body { raw: raw.to_owned(), kind, width, layout, files: Files::new(), copy: None };
         }
         // A message the user sent with Markdown in it, rendered as answers are;
         // `raw` stays what was sent, for Copy, Branch and every comparison.
@@ -854,7 +857,14 @@ impl Rows<'_> {
             )
         {
             let layout = Layout::Markdown(Box::new(sent));
-            return Body { raw: raw.to_owned(), kind, width, layout, files: files.cloned().unwrap_or_default() };
+            return Body {
+                raw: raw.to_owned(),
+                kind,
+                width,
+                layout,
+                files: files.cloned().unwrap_or_default(),
+                copy: None,
+            };
         }
         let layout = if matches!(kind, BodyKind::Markdown | BodyKind::OpenCode(_)) {
             // In the conversation a fenced block has a header: the language and Copy.
@@ -876,7 +886,14 @@ impl Rows<'_> {
                 // Wrapped at the column (a long word or URL breaks anywhere), and spaced as rows.
                 let layout = TextLayout::spaced(raw, self.pal, self.scale, width, 12.0, DIFF_SPACING);
                 let files = files.cloned().unwrap_or_default();
-                return Body { raw: raw.to_owned(), kind, width, layout: Layout::Plain(Box::new(layout)), files };
+                return Body {
+                    raw: raw.to_owned(),
+                    kind,
+                    width,
+                    layout: Layout::Plain(Box::new(layout)),
+                    files,
+                    copy: None,
+                };
             }
             Layout::Plain(Box::new(TextLayout::new(
                 raw,
@@ -890,7 +907,12 @@ impl Rows<'_> {
                 mono,
             )))
         };
-        Body { raw: raw.to_owned(), kind, width, layout, files: files.cloned().unwrap_or_default() }
+        // An OpenCode reply copies as shown: without the tags it hides.
+        let copy = match (&layout, kind) {
+            (Layout::Markdown(p), BodyKind::OpenCode(open)) => p.hidden_tags().and_then(|h| tags::apply(raw, open, h)),
+            _ => None,
+        };
+        Body { raw: raw.to_owned(), kind, width, layout, files: files.cloned().unwrap_or_default(), copy }
     }
 
     fn row(&self, id: Id, style: Style) -> Row {
@@ -1146,12 +1168,9 @@ impl Rows<'_> {
     }
 
     fn reply(&mut self, row: &mut Row, id: ItemId, raw: &str, files: Option<&Files>) {
-        let kind = if let Some(streaming) = &self.actions.opencode {
-            let open = streaming.contains(&id);
-            row.source = tags::copy(raw, open);
-            BodyKind::OpenCode(open)
-        } else {
-            BodyKind::Markdown
+        let kind = match &self.actions.opencode {
+            Some(streaming) => BodyKind::OpenCode(streaming.contains(&id)),
+            None => BodyKind::Markdown,
         };
         row.body = Some(self.shape(&row.id, raw, row.geo.tw, kind, files));
     }

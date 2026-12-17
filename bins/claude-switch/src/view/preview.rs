@@ -85,6 +85,8 @@ pub struct Preview {
     /// What the document was parsed from, and the lines of it that [`with_header_room`] inserted:
     /// the Markdown a selection across blocks copies. Empty for a sent message (it is copied as typed).
     source: String,
+    /// For an OpenCode reply, which of its Magic Context tags the drawing hides ([`tags::hidden`]).
+    hidden: Option<Vec<bool>>,
     inserted: Vec<u32>,
     /// How wide its content is, in logical px: the widest line, or the whole width when a block
     /// fills it (a code box). Measured only for a sent message ([`Preview::sent`]).
@@ -92,7 +94,6 @@ pub struct Preview {
 }
 
 struct CodePosition {
-    copy: Option<String>,
     block: u32,
     top: f32,
     height: f32,
@@ -1423,8 +1424,11 @@ impl Preview {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut doc = safe_document(raw);
         let sent = matches!(mode, Mode::Sent);
+        // Which tags are hidden, so that Copy and a selection across blocks give what is shown.
+        let mut hidden = None;
         if let Mode::OpenCode(streaming) = mode {
-            tags::hide(&mut doc, raw, streaming);
+            tags::hide(&mut doc, streaming);
+            hidden = tags::hidden(raw, streaming);
         }
         let spacers = doc
             .blocks
@@ -1489,12 +1493,7 @@ impl Preview {
                     let room = before
                         .filter(|b| inserted.binary_search(&doc.blocks[b.block as usize].line).is_ok())
                         .map_or(0.0, |before| (b.y - before.y) / scale);
-                    let copy = if matches!(mode, Mode::OpenCode(_)) {
-                        tags::copy(doc.text_of(block.text), false)
-                    } else {
-                        None
-                    };
-                    Some(CodePosition { block: b.block, top: b.y, height: b.height / scale, room, copy })
+                    Some(CodePosition { block: b.block, top: b.y, height: b.height / scale, room })
                 })
                 .collect::<Vec<_>>();
             let (widest, end, first) = if sent { extent(r, &doc, &options) } else { (width, None, None) };
@@ -1503,7 +1502,11 @@ impl Preview {
             (top, end.unwrap_or(end_of_page).ceil().max(top), code, widest)
         });
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let source = if sent { String::new() } else { raw.to_owned() };
+        let source = match (&hidden, mode) {
+            (_, Mode::Sent) => String::new(),
+            (Some(h), Mode::OpenCode(streaming)) => tags::apply(raw, streaming, h).unwrap_or_else(|| raw.to_owned()),
+            _ => raw.to_owned(),
+        };
         Self {
             id,
             doc,
@@ -1516,6 +1519,7 @@ impl Preview {
             code,
             widest,
             source,
+            hidden,
             inserted: inserted.to_vec(),
         }
     }
@@ -1541,6 +1545,11 @@ impl Preview {
 
     pub fn text(&self) -> &str {
         &self.doc.text
+    }
+
+    /// Which Magic Context tags an OpenCode reply's drawing hides, for [`tags::apply`].
+    pub(super) fn hidden_tags(&self) -> Option<&[bool]> {
+        self.hidden.as_deref()
     }
 
     /// Renderer selection rectangles in the same logical coordinates as `code_blocks`.
@@ -1648,7 +1657,7 @@ impl Preview {
         self.code.iter().filter_map(|pos| {
             let block = self.doc.blocks.get(pos.block as usize)?;
             let BlockKind::CodeBlock { lang } = block.kind else { return None };
-            let code = pos.copy.as_deref().unwrap_or_else(|| self.doc.text_of(block.text));
+            let code = self.doc.text.get(block.text.usize())?;
             Some(CodeBlock { top: pos.top, height: pos.height, code, lang: self.doc.str(lang).trim(), room: pos.room })
         })
     }

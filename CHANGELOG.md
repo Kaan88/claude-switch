@@ -8,6 +8,7 @@
 - **A message of only "3." (or "-", "#", ">") shows whole.** It was drawn as an empty Markdown list item, heading or quote in a bubble as wide as the conversation and too short for its line, so the "3" lost its bottom and looked like another script's letter; such a message is now shown as typed, and an answer that ends in an empty list item ("2." while it streams) keeps its last number whole.
 - OpenCode chat hides Magic Context tags in replies and copied text, except in code.
 - OpenCode chat hides Magic Context tags in replies and keeps them visible in code examples.
+- The OpenCode chat no longer shows Magic Context's `§N§` tags in answers and reasoning, also in tables and while an answer is still arriving. Tags in code stay, and Copy gives what you see.
 
 ## 0.1.27 (2026-12-17)
 

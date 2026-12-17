@@ -25,7 +25,8 @@ pub(super) const CHAT_MEMORY_BUDGET: usize = 32 * 1024 * 1024;
 /// Maximum parts retained inside any single assistant message.
 pub(super) const MAX_PARTS_PER_MESSAGE: usize = 256;
 const MAX_PART_TEXT_BYTES: usize = 2 * 1024 * 1024;
-const PART_TRUNCATED_SUFFIX: &str = "\n… (message truncated)";
+/// The chat hides half a Magic Context tag left before this (`view::preview::tags`).
+pub(crate) const PART_TRUNCATED_SUFFIX: &str = "\n… (message truncated)";
 const PARTS_TRUNCATED_NOTICE: &str = "Earlier parts of this response were trimmed to stay within the memory limit.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

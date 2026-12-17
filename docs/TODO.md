@@ -70,6 +70,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   `[dropped` prefix flashing while streaming, tags left in later table cells by the renderer's sparse source marks,
   the fence-after-indented-line case) and unlikely ones (selection Copy of an unfinished tag, a tag cut by the 2 MiB
   truncation). Finish there.
+- **Typing "3" shows a wrong glyph in the message box** (owner, 2026-12-17, later). In a Claude tab, and also in an
+  OpenCode chat, typing `3` showed a character like Devanagari/Gujarati (२/ર) instead of "3". Both message boxes
+  share the editor and text drawing, so look there: font fallback or glyph lookup for that character (maybe only the
+  first character typed). First check other digits and letters, both themes and scales.
 - **Send now in the OpenCode chat** (owner, 2026-12-17, later). A message sent during an OpenCode turn is
   steered in at the next step boundary ("Queued: goes in after the current step", only Take back). Claude tabs' Send now
   is Claude Code's `chat:sendNow`: it hands the queue to the running turn at once and moves a running command to the
@@ -489,6 +493,13 @@ Memory, CPU, sessions, first checks:
   renderer itself now gives an empty item its marker's line (markdown-viewer-rs branch `fix/empty-list-item-height`,
   3061d5d0, pinned here; no PR yet), so an answer ending in "2." while it streams keeps its number whole too. Not
   seen in the running app.
+- **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17). The chat's Markdown renderer
+  hides them in the text it draws, per run of text each block holds (table cells too), never in code, HTML or link
+  destinations. While a reply streams, an unfinished tag at its end (`[dro`, `§12`) waits for the rest; so does half
+  a tag left where a reply was cut at 2 MiB. Copy and selections give what is shown: which tags are hidden is read
+  from the renderer's own parse of the reply, so code after an indented line keeps its tags. What is stored and sent
+  is unchanged.
+
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.
