@@ -106,6 +106,21 @@ impl OutboxEntry {
     }
 }
 
+/// In OpenCode's inbox, with no Take back on its way.
+pub(super) fn is_waiting(entry: &OutboxEntry) -> bool {
+    matches!(entry.phase, OutPhase::Queued { .. }) && entry.wish.is_none()
+}
+
+/// A Take back that OpenCode has not settled yet.
+pub(super) fn is_taking_back(entry: &OutboxEntry) -> bool {
+    entry.wants_cancel() || matches!(entry.phase, OutPhase::Cancelling { .. })
+}
+
+/// Not in OpenCode's inbox yet, but going there.
+pub(super) fn is_on_its_way(entry: &OutboxEntry) -> bool {
+    matches!(entry.phase, OutPhase::WaitingForSession | OutPhase::WaitingToSend { .. } | OutPhase::InFlight { .. })
+}
+
 /// Result of resolving or mutating an outbox entry.
 #[derive(Default)]
 pub(super) struct OutboxActions {

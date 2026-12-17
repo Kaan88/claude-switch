@@ -1249,7 +1249,7 @@ impl Coordinator {
                 .push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(item.discard_error()) }));
             return;
         }
-        if let Err(error) = chat.machine.validate_dispatch(&item.request) {
+        if let Err(error) = chat.machine.validate_dispatch(item.ticket, &item.request) {
             self.local_inputs.push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(error) }));
             return;
         }
@@ -1613,6 +1613,9 @@ fn is_ordered_mutation(request: &Request) -> bool {
         Request::CreateSession { .. }
             | Request::Prompt { .. }
             | Request::CommitRevertPrompt { .. }
+            // Send now resumes the inbox: a prompt sent after it must not reach OpenCode first
+            // and start a turn that its interrupt would then cut off.
+            | Request::InterruptResume { .. }
             | Request::SetAgent { .. }
             | Request::SetModel { .. }
             | Request::RunCommand { .. }

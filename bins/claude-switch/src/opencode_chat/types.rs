@@ -438,6 +438,9 @@ pub enum SendState {
     Sending,
     /// The server has it and gives it to the model when the current step ends.
     Queued,
+    /// The server has it, but the turn was stopped (or broke off) before it went in, and OpenCode
+    /// does not send it by itself: it goes in on Send now, or ahead of the next message.
+    Held,
     /// Take Back was requested and awaits confirmation; the text stays here until delivery or
     /// cancellation is confirmed so the window can persist it.
     Cancelling,
@@ -657,6 +660,9 @@ pub struct Status {
     pub revert: Option<RevertInfo>,
     pub revert_busy: Option<RevertBusy>,
     pub outgoing: Vec<Outgoing>,
+    /// A "Stop and send now" is on its way: the step is being cut off so that the waiting
+    /// messages go in as the next turn.
+    pub sending_now: bool,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
@@ -750,6 +756,13 @@ pub enum Command {
         id: String,
     },
     Stop,
+    /// "Stop and send now" on queued message `id`: cuts off the current step as Stop does, and
+    /// OpenCode then starts the next turn with every waiting message. OpenCode has no way to hand
+    /// a message to a step that is still running (Claude Code's `chat:sendNow`). For a message held
+    /// after a Stop, nothing runs and it only starts the turn.
+    SendNow {
+        id: String,
+    },
     Earlier,
     Agent(String),
     Model(ModelRef),
@@ -864,6 +877,11 @@ pub enum Request {
     Interrupt {
         session: String,
     },
+    /// Interrupt with `resume=true`: the step ends as with [`Request::Interrupt`] and OpenCode
+    /// starts the next turn with what waits in the inbox, each item delivered once.
+    InterruptResume {
+        session: String,
+    },
     Agents {
         folder: PathBuf,
     },
@@ -964,9 +982,10 @@ impl Request {
     pub(crate) fn revert_precondition(&self) -> Option<(&str, RevertPrecondition<'_>)> {
         match self {
             Self::RevertStage { session, .. } => Some((session, RevertPrecondition::Stage)),
-            Self::Prompt { session, .. } | Self::RunCommand { session, .. } | Self::Compact { session } => {
-                Some((session, RevertPrecondition::Unstaged))
-            }
+            Self::Prompt { session, .. }
+            | Self::RunCommand { session, .. }
+            | Self::Compact { session }
+            | Self::InterruptResume { session } => Some((session, RevertPrecondition::Unstaged)),
             Self::CommitRevertPrompt { session, expected, .. } | Self::RevertClear { session, expected } => {
                 Some((session, RevertPrecondition::Confirmed(expected)))
             }
@@ -1074,7 +1093,7 @@ pub trait Machine: Send {
     }
 
     /// Recheck ordered writes against state that may have changed since their effects were emitted.
-    fn validate_dispatch(&self, _request: &Request) -> Result<(), RequestError> {
+    fn validate_dispatch(&self, _ticket: u64, _request: &Request) -> Result<(), RequestError> {
         Ok(())
     }
 }

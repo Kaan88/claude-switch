@@ -377,6 +377,21 @@ class StubLLMServer:
                     )
                     return
 
+                if tag == "slow-error":
+                    # Fails after a pause, so a message can be queued while the step runs.
+                    time.sleep(2.0)
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "message": "Stub simulated provider error (400)",
+                                "type": "invalid_request_error",
+                                "code": "stub_error",
+                            }
+                        },
+                    )
+                    return
+
                 if tag == "reasoning-and-text":
                     self._stream_text(
                         model,

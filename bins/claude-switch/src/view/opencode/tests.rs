@@ -1,4 +1,5 @@
 mod mouse;
+mod send_now;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -2110,8 +2111,8 @@ fn outgoing_room_rejects_a_partly_clipped_button() {
     let mut bmp = Bitmap::new(400, 100);
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let clip = Rect::new(0.0, 0.0, 400.0, super::OUTGOING_BTN_H - 0.5);
-    let button = (OutgoingHit::TakeBack("hidden".into()), "Take back", 80.0);
-    pane.draw_outgoing_buttons(&mut p, &dark_pal(), clip, 0.0, &[button], (360.0, 10.0));
+    let button = super::OutButton::new(OutgoingHit::TakeBack("hidden".into()), "Take back", 80.0);
+    pane.draw_outgoing_buttons(&mut p, &dark_pal(), clip, 0.0, vec![button], (360.0, 10.0));
     assert!(pane.hit_outgoing(360.0, 10.0).is_none());
 }
 
@@ -2443,6 +2444,7 @@ fn outgoing_room_permission_and_strip_controls() {
         queue_key(&mut pane, KeyName::Enter, now);
         assert_eq!(pane.outgoing_first, 1);
         queue_frame(&mut pane, scale, now, "");
+        // Stop and send now is greyed out while the form waits: Tab skips it.
         queue_key(&mut pane, KeyName::Tab, now);
         queue_key(&mut pane, KeyName::Enter, now);
         assert_eq!(port.take_commands(), vec![Command::TakeBack { operation: 1, id: "2".into() }]);

@@ -65,12 +65,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
   keep the failed try's recordings and see what the idle screen showed.
-- **Send now in the OpenCode chat** (owner, 2026-12-17, later). A message sent during an OpenCode turn is
-  steered in at the next step boundary ("Queued: goes in after the current step", only Take back). Claude tabs' Send now
-  is Claude Code's `chat:sendNow`: it hands the queue to the running turn at once and moves a running command to the
-  background, without stopping anything. OpenCode has no such call, so its Send now could only stop the current step
-  (like Stop) and start a new turn with the message: say so on the button, never promise Claude's behaviour. First
-  check on a live OpenCode 2.5.1 that an interrupted turn delivers the waiting inbox item at once and drops nothing.
 - **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
   (`bins/claude-switch/src/run.rs:598`) failed once on #108's head 550cc5ae in the local Windows release tests: running
   `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
@@ -502,6 +496,45 @@ Memory, CPU, sessions, first checks:
   Copy and selections all come from that one decision, and a copy reads as Markdown the way the drawing does (a tag
   glued to `~~~` leaves no fence behind). What is stored and sent is unchanged.
 
+- **Send now in the OpenCode chat** (owner, 2026-12-17). A queued row has **Stop and send now**
+  beside Take back: `interrupt?resume=true` cuts off the step as Stop does, and OpenCode starts the
+  next turn with every waiting message. Checked first on a live OpenCode 2.5.1 with the stub model:
+  after Stop (`resume=false`) a waiting message stays in the inbox, undelivered for the 10 s watched,
+  until the next prompt (then once, ahead of it); with `resume=true` each waiting message went in once,
+  in order, about 250 ms after the call, during a running tool and during streamed text. So the
+  messages stay in OpenCode's inbox throughout: nothing is taken back and sent again, nothing is
+  held by Switch, and Take back keeps working. Greyed out unless a step runs; Tab and Enter reach it;
+  a tooltip says it cuts off the step as Stop does. Tests: `session/tests/send_now.rs` (accepted,
+  not sent, refused, no answer then lost, connection lost, turn ending by itself, no next turn,
+  Take back during it with pictures and paste cards, Take back losing the race, not running),
+  `view/opencode/tests/send_now.rs`, `live_27`. A turn that OpenCode does not resume is reported
+  after 5 s and the message stays queued; that case was only seen in unit tests.
+  Found on the way and fixed in the same branch: a message queued before a plain Stop (or a crash)
+  never went in by itself while its row said "goes in after the current step". Such a message is
+  now held: its row says "Not sent: stopped before it went in. Your next message sends it first."
+  and offers **Send now** while idle (the same `interrupt?resume=true`, which on an idle 2.5.1
+  session answers `interrupted: false` and starts a turn that delivers each waiting message once, in
+  order; on an idle session with an empty inbox it starts nothing). Nothing sends it unasked: the
+  user pressed Stop. A new message typed after Stop goes in after the held ones, as OpenCode
+  orders it, and the rows show them in that order. Tests: the held cases in the same files and
+  `live_27` (Send now after Stop, Take back after Stop, a new message after Stop), `live_04`.
+  Review of bdedec35, fixed with a test each that failed before: Send now waits while a permission
+  or question is open and while a Take back is unsettled (both layers, the tooltip says why); a
+  lost or unconfirmed interrupt, or a reconnect, no longer leaves the chat Stopping; the hub
+  orders a prompt after Send now's interrupt (`hub/tests.rs`), and an idle Send now waits for a
+  message on its way; held is derived from the waiting messages and whether the session stands
+  still (a message accepted after the interrupted event, and a refused Take back, stay held); a
+  late answer settles only its own Send now (ticket); the 5 s warning goes when the message goes
+  in after all; rows carry their Send now state from measurement into drawing. A failed step is
+  not held: checked live with a new stub scenario `slow-error` (OpenCode sends the waiting message
+  on), now part of `live_27`, whose waits are scoped to the current turn.
+  Re-check of ce87ce2e, fixed the same way: a Send now waiting in the hub is checked again right
+  before it goes (no question, no open Take back, its messages still waiting, the same run) and
+  dropped with a notice otherwise; any answer to its interrupt settles Stopping, even after the
+  Send now is gone; held comes back when a run-starting call is known not to have started a run
+  (a lost send found absent, a refused slash command); a run-state read older than a run start or
+  end is not applied; asking again clears the earlier warning; an idle Send now says it is
+  sending, not stopping; buttons move into the frame's hit lists instead of being copied.
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.

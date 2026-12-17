@@ -11,6 +11,8 @@ use crate::opencode_chat::types::{
     RunState, SendState, Status, Unsent, Update,
 };
 
+mod send_now;
+
 // ---- Test harness & Pane mirror ----------------------------------------------------------------
 
 struct Harness {
@@ -728,7 +730,8 @@ fn assert_recordings(version: &str, dir: &Path, names: &[&str]) {
                 );
                 assert_eq!(h.status.outgoing.len(), 1, "{version}/11: waiting inbox prompt kept in outgoing");
                 assert_eq!(h.status.outgoing[0].id, "msg_003");
-                assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+                // Nothing goes on by itself: the waiting message is held until the user sends it.
+                assert_eq!(h.status.outgoing[0].state, SendState::Held);
             }
             "12-subagent.jsonl" => {
                 assert!(h.status.asks.is_empty(), "{version}/12: child permission settled");
@@ -1323,7 +1326,7 @@ fn stop_emits_interrupt_stays_stopping_until_confirmed_and_leaves_queued_untouch
     });
     assert_eq!(h.status.run, RunState::Idle);
     assert_eq!(h.status.outgoing.len(), 1, "queued message still intact after Stop");
-    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert_eq!(h.status.outgoing[0].state, SendState::Held, "OpenCode does not send it by itself");
 }
 
 #[test]
@@ -2448,8 +2451,9 @@ fn finding_3_adopt_reconciles_under_saved_ids_without_autosend_or_duplicates() {
             {"id": "msg_in_server_inbox", "type": "user", "payload": {"text": "server queued"}}
         ]})),
     );
-    // `msg_in_server_inbox` becomes Queued; `msg_truly_missing` proceeds to Message check.
-    assert_eq!(h.status.outgoing.iter().find(|o| o.id == "msg_in_server_inbox").unwrap().state, SendState::Queued);
+    // `msg_in_server_inbox` is waiting on an idle session, which does not send it by itself:
+    // held; `msg_truly_missing` proceeds to Message check.
+    assert_eq!(h.status.outgoing.iter().find(|o| o.id == "msg_in_server_inbox").unwrap().state, SendState::Held);
     let (mt, _) = h
         .take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_truly_missing"))
         .expect("Message check for absent adopted ID");

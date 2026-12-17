@@ -660,8 +660,8 @@ fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
         .status
         .outgoing
         .iter()
-        .find(|o| o.state == SendState::Queued && o.text.contains("Stay queued across Stop."))
-        .expect("queued message must stay queued after Stop")
+        .find(|o| o.state == SendState::Held && o.text.contains("Stay queued across Stop."))
+        .expect("queued message must stay waiting (held) after Stop")
         .id
         .clone();
     assert_eq!(win.count_prompt("Stay queued across Stop."), 0, "queued message must not have been delivered");
@@ -1682,4 +1682,132 @@ fn live_25_paste_card() {
 #[ignore = "run through tools/opencode-record/live.py"]
 fn live_26_pictures() {
     ui::pictures();
+}
+
+#[test]
+#[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
+fn live_27_stop_and_send_now_cuts_the_step_and_each_waiting_message_goes_in_once() {
+    let (reg, workspace) = guard::server("main");
+    let raw = raw_client(&reg);
+    let hub = Hub::with_config(live_hub_config(reg));
+    let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
+    win.wait_ready();
+
+    // Once during a 15 s tool, once during slowly streamed text.
+    for (label, scenario) in [("tool", "slow-tool"), ("text", "slow-answer")] {
+        // This turn's own tool card or text, not an earlier one.
+        let chunks = |w: &WindowChat| w.assistant_texts().iter().filter(|t| t.contains("chunk-02")).count();
+        let before = (win.tool_items().len(), chunks(&win));
+        win.send_text(&format!("[SCENARIO:{scenario}] Send now {label} turn."));
+        win.wait_until(TIMEOUT, "step running", |w| {
+            w.status.run == RunState::Running && (w.tool_items().len() > before.0 || chunks(w) > before.1)
+        });
+        let first = format!("[SCENARIO:plain] Send now {label} first.");
+        let second = format!("[SCENARIO:plain] Send now {label} second.");
+        let first_id = win.send_text(&first);
+        win.send_text(&second);
+        win.wait_until(TIMEOUT, "both queued", |w| {
+            w.status.outgoing.iter().filter(|o| o.state == SendState::Queued).count() == 2
+        });
+
+        let asked = Instant::now();
+        win.send(Command::SendNow { id: first_id });
+        win.wait_until(TIMEOUT, "both delivered as the next turn and that turn done", |w| {
+            w.status.outgoing.is_empty()
+                && !w.status.sending_now
+                && w.status.run == RunState::Idle
+                && w.count_prompt(&first) == 1
+                && w.count_prompt(&second) == 1
+        });
+        assert!(asked.elapsed() < Duration::from_secs(8), "it did not wait for the step: {:?}", asked.elapsed());
+        assert_eq!(win.count_assistant("Slow tool ended."), 0, "the step was cut off");
+        assert!(win.put_backs.is_empty(), "nothing came back to the box: {:?}", win.put_backs);
+        assert_eq!(win.status.notice, None);
+        let prompts = win.prompt_texts();
+        let at = |needle: &str| prompts.iter().position(|t| t.contains(needle)).unwrap();
+        assert!(at(&format!("{label} turn.")) < at(&first) && at(&first) < at(&second), "{prompts:?}");
+
+        // OpenCode holds nothing more and has each message once.
+        let session = win.status.session.clone().unwrap();
+        let inbox = raw.call(&Request::Inbox { session: session.clone() }, &CancelHandle::new()).expect("inbox");
+        assert_eq!(inbox["data"], json!([]), "{inbox}");
+        let history = raw.call(&Request::Messages { session, cursor: None }, &CancelHandle::new()).expect("history");
+        let user = |needle: &str| {
+            history["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["type"] == "user" && m.to_string().contains(needle))
+                .count()
+        };
+        assert_eq!((user(&first), user(&second)), (1, 1));
+    }
+
+    // After a plain Stop the waiting messages stay in OpenCode's inbox: held, never sent unasked.
+    let stop_turn = |win: &mut WindowChat, label: &str| -> Vec<String> {
+        let tools = win.tool_items().len();
+        win.send_text(&format!("[SCENARIO:slow-tool] After Stop {label} turn."));
+        win.wait_until(TIMEOUT, "this turn's tool running", |w| {
+            w.status.run == RunState::Running && w.tool_items().len() > tools
+        });
+        let ids = vec![
+            win.send_text(&format!("[SCENARIO:plain] After Stop {label} first.")),
+            win.send_text(&format!("[SCENARIO:plain] After Stop {label} second.")),
+        ];
+        win.wait_until(TIMEOUT, "both queued", |w| {
+            w.status.outgoing.iter().filter(|o| o.state == SendState::Queued).count() == 2
+        });
+        win.send(Command::Stop);
+        win.wait_until(TIMEOUT, "stopped with both held", |w| {
+            w.status.run == RunState::Idle
+                && w.status.outgoing.iter().filter(|o| o.state == SendState::Held).count() == 2
+        });
+        ids
+    };
+    let ids = stop_turn(&mut win, "send");
+    std::thread::sleep(Duration::from_secs(3));
+    win.drain();
+    assert_eq!(win.count_prompt("After Stop send first."), 0, "not sent by itself");
+    assert_eq!(win.status.outgoing.len(), 2);
+    win.send(Command::SendNow { id: ids[0].clone() });
+    win.wait_until(TIMEOUT, "both sent by Send now, once, and the turn done", |w| {
+        w.status.outgoing.is_empty()
+            && !w.status.sending_now
+            && w.status.run == RunState::Idle
+            && w.count_prompt("After Stop send first.") == 1
+            && w.count_prompt("After Stop send second.") == 1
+    });
+    assert_eq!(win.status.notice, None);
+    let prompts = win.prompt_texts();
+    let at = |needle: &str| prompts.iter().position(|t| t.contains(needle)).unwrap();
+    assert!(at("After Stop send first.") < at("After Stop send second."), "{prompts:?}");
+
+    // A new message typed after Stop: OpenCode takes the held ones first, in the order shown.
+    let ids = stop_turn(&mut win, "new");
+    win.send(Command::TakeBack { operation: 3, id: ids[1].clone() });
+    win.wait_until(TIMEOUT, "second taken back", |w| w.put_backs.iter().any(|t| t.contains("After Stop new second.")));
+    win.send_text("[SCENARIO:plain] After Stop new message.");
+    win.wait_until(TIMEOUT, "held one and the new one delivered", |w| {
+        w.status.outgoing.is_empty()
+            && w.status.run == RunState::Idle
+            && w.count_prompt("After Stop new first.") == 1
+            && w.count_prompt("After Stop new message.") == 1
+    });
+    assert_eq!(win.count_prompt("After Stop new second."), 0, "taken back, never sent");
+    let prompts = win.prompt_texts();
+    let at = |needle: &str| prompts.iter().position(|t| t.contains(needle)).unwrap();
+    assert!(at("After Stop new first.") < at("After Stop new message."), "{prompts:?}");
+    assert_eq!(win.put_backs.iter().filter(|t| t.contains("After Stop new second.")).count(), 1);
+
+    // A step that fails at the provider: OpenCode goes on with what waits, so it is never held.
+    win.send_text("[SCENARIO:slow-error] After a failed step turn.");
+    win.wait_until(TIMEOUT, "failing step running", |w| w.status.run == RunState::Running);
+    win.send_text("[SCENARIO:plain] After a failed step waiting.");
+    win.wait_until(TIMEOUT, "queued", |w| w.status.outgoing.iter().any(|o| o.state == SendState::Queued));
+    win.wait_until(TIMEOUT, "sent on by OpenCode", |w| {
+        assert!(w.status.outgoing.iter().all(|o| o.state != SendState::Held), "{:?}", w.status.outgoing);
+        w.status.outgoing.is_empty()
+            && w.status.run == RunState::Idle
+            && w.count_prompt("After a failed step waiting.") == 1
+    });
 }

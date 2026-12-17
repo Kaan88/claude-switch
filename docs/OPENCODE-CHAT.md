@@ -214,6 +214,21 @@ through `tools/opencode-record/live.py` only.
 5. A message keeps one id for its whole life and is never sent again by itself. When the answer to a
    send is lost, look for the id in the messages and the inbox; if it is in neither, say so and let
    the user send it again. A resend can bring back a cancelled message.
+6. **Stop and send now** on a queued message is `interrupt?resume=true`: the step is cut off as Stop cuts
+   it off (`resume=false`), and OpenCode then starts the next turn with every message in the inbox. The
+   messages stay in OpenCode's inbox until delivered, so Switch holds no text meanwhile and Take back
+   still works. The button says it stops: OpenCode has no way to hand a message to a running step, as
+   Claude Code's `chat:sendNow` does (owner, 2026-12-17). Offered only while a step runs, and it
+   waits while a permission or question is open (stopping would cancel it) or a Take back is
+   unsettled (OpenCode resumes its whole inbox). The hub sends a prompt typed after it only once
+   the interrupt has been answered, so it never cuts off a turn that prompt starts.
+7. **A message waiting when a turn is stopped is held.** OpenCode keeps it in the inbox and does not
+   send it by itself (nor after a crash), and Switch does not either: the user pressed Stop. Its row
+   says "Not sent" and offers **Send now** (the same call; on an idle session it starts a turn with
+   the waiting messages) beside Take back. A new message goes in after the held ones; while it is
+   on its way, Send now waits for it. Held is worked out from the waiting messages and whether
+   the session stands still, never kept per message. After a step that fails at the provider,
+   OpenCode goes on with what waits (checked on 2.5.1), so that is not held.
 
 ## Cut from the full plan (kept there)
 

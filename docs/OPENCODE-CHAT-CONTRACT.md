@@ -145,6 +145,18 @@ hostnames, passwords, and dynamic IDs (`ses_`, `msg_`, `per_`, `psv_`, `frm_`, `
   - On `0.0.0-dev-1441` (Code Mode `execute`), `session.tool.failed` has `error.type: "aborted"`,
     `error.message: "Tool execution interrupted"`, and `metadata.toolCalls: [{tool: "shell", status: "interrupted", …}]`.
 
+- **With messages waiting in the inbox** (checked live on `2.5.1`, 2026-12-17, `live_04` and `live_27`;
+  not recorded as a fixture): after `interrupt?resume=false` the run ends and the waiting messages stay
+  in `GET /inbox`, not delivered, for as long as was watched (10 s), until the next prompt, which goes
+  in after them. `interrupt?resume=true` ends the step the same way (`session.execution.interrupted`)
+  and then starts a new run (`session.execution.started`) that delivers every waiting message once, in
+  order, about 250 ms after the call; `GET /inbox` is then `[]` and each message is in the history once.
+  On an idle session `interrupt?resume=true` answers `200 {"interrupted": false}` and, when messages
+  wait, starts a run that delivers each once, in order (about 40 ms); with an empty inbox it starts
+  nothing (no new run, no new history row). When a step fails at the provider (the stub's
+  `slow-error`, HTTP 400 after 2 s) with a message waiting, OpenCode delivers it and goes on by
+  itself; nothing is left in the inbox.
+
 ### 8. Second and third prompts while a turn runs (`08-inbox-steer-and-queue.jsonl`)
 - While Prompt 1 (`msg_001`) is running a ~1.8s tool in step 1 (`msg_002`):
   - Prompt 2 (`msg_003`, omitted `delivery`) is accepted as `delivery: "steer"` (`session.inbox.enqueued`).

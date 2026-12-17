@@ -446,6 +446,14 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
                 body: None,
             })
         }
+        Request::InterruptResume { session } => {
+            let s = encode_segment(session)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Post,
+                path_and_query: format!("/api/session/{s}/interrupt?resume=true"),
+                body: None,
+            })
+        }
         Request::Agents { folder } => {
             let dir = path_utf8(folder)?;
             Ok(EncodedRequest {
