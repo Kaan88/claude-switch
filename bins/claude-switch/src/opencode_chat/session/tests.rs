@@ -1752,6 +1752,51 @@ fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
 }
 
 #[test]
+fn magic_context_tags_never_flash_across_deltas() {
+    let mut chat = Conversation::default();
+    chat.on_text_started("a", 0, false, 1, None);
+    for c in "§11831§ [dropped §2§] ".chars() {
+        chat.on_text_delta("a", 0, false, &c.to_string(), 1, None);
+        assert!(chat.take_update().is_none(), "flashed at {c:?}");
+    }
+    chat.on_text_delta("a", 0, false, "See", 1, None);
+    let Some(Update::Items { upsert, .. }) = chat.take_update() else { panic!() };
+    assert!(matches!(&upsert[0].1.kind, ItemKind::Assistant { markdown, .. } if markdown == "See"));
+    for delta in [" §", "12", "§", " §5"] {
+        chat.on_text_delta("a", 0, false, delta, 1, None);
+        assert!(chat.take_update().is_none(), "flashed at {delta:?}");
+    }
+    chat.on_text_delta("a", 0, false, ".2 and §", 1, None);
+    let Some(Update::Items { upsert, .. }) = chat.take_update() else { panic!() };
+    assert!(matches!(&upsert[0].1.kind, ItemKind::Assistant { markdown, .. } if markdown == "See §5.2 and"));
+    let raw = "§11831§ [dropped §2§] See §12§ §5.2 and §";
+    let reducer::MessageBody::Assistant(a) = &chat.messages()[0].body else { panic!() };
+    assert!(matches!(&a.parts[0].kind, reducer::AssistantPartKind::Text(t) if t.text == raw));
+    chat.on_text_ended("a", 0, false, raw, None);
+    let Some(Update::Items { upsert, .. }) = chat.take_update() else { panic!() };
+    assert!(matches!(&upsert[0].1.kind, ItemKind::Assistant { markdown, .. } if markdown == "See §5.2 and §"));
+}
+
+pub(crate) fn projected_reply(raw: &str) -> Vec<(ItemId, Item)> {
+    let mut chat = Conversation::default();
+    chat.apply_newest_snapshot(
+        &json!({"data": [
+            {"id":"a","type":"assistant","finish":"stop","content":[
+                {"type":"reasoning","text":"§4§ Thinking"},
+                {"type":"text","text":raw}
+            ]},
+            {"id":"u","type":"user","text":"Keep §3§"}
+        ]}),
+        1,
+        None,
+    );
+    let Some(Update::Items { upsert, .. }) = chat.take_update() else { panic!() };
+    assert!(matches!(&upsert[0].1.kind, ItemKind::Prompt { text, .. } if text == "Keep §3§"));
+    assert!(matches!(&upsert[1].1.kind, ItemKind::Notice { kind: NoticeKind::Thought, text } if text == "Thinking"));
+    upsert
+}
+
+#[test]
 fn gapped_part_polls_message_on_tick_and_recovers_on_reply() {
     let mut h = Harness::new(attach_session("ses_001"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });

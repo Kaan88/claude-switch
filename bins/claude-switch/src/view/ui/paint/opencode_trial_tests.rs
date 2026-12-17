@@ -569,6 +569,18 @@ fn click(ui: &mut Ui, model: &mut Model, r: Rect) -> Release {
 }
 
 #[test]
+fn opencode_copy_keeps_magic_context_tags_only_in_code() {
+    let mut model = Model::in_memory();
+    model.set_items(crate::opencode_chat::session::tests::projected_reply(
+        "§1§\nUse [dropped §2§] `§3§` here.\n\n```txt\n§4§\n```",
+    ));
+    let mut ui = new_chat_ui(&DARK);
+    draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
+    let button = ui.hits.iter().rev().find(|(_, a)| matches!(a, Action::CopyMessage(_))).unwrap().0;
+    assert_eq!(click(&mut ui, &mut model, button), Release::Copy("Use `§3§` here.\n\n```txt\n§4§\n```".into()));
+}
+
+#[test]
 fn in_memory_opencode_conversation_matches_claude_layout_and_has_no_claude_identity() {
     let scratch = crate::testing::Scratch::created("cs-oc-compare");
     let mut oc = opencode_model();

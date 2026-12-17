@@ -1,6 +1,9 @@
 //! Conversation state: OpenCode messages to Switch `Item`s, stable `ItemId` allocation with
 //! room in front for older pages, server-order reconciliation, gap tracking, and memory bounds.
 
+mod tags;
+
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
@@ -38,6 +41,9 @@ pub(crate) enum PartKey {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextStreamPart {
     pub text: String,
+    // Projection visits the whole transcript. Cache only a changed display string,
+    // leaving the original available for deltas and snapshot reconciliation.
+    display: OnceCell<Option<String>>,
     /// Generation in which `.started` was observed; deltas append ONLY when this equals the
     /// current generation and `!gapped && !ended`.
     pub started_in_gen: Option<u64>,
@@ -47,7 +53,20 @@ pub(crate) struct TextStreamPart {
 
 impl TextStreamPart {
     fn new(started_in_gen: Option<u64>) -> Self {
-        Self { text: String::new(), started_in_gen, ended: false, gapped: false }
+        Self { text: String::new(), display: OnceCell::new(), started_in_gen, ended: false, gapped: false }
+    }
+
+    fn display_text(&self) -> &str {
+        self.display.get_or_init(|| tags::hide(&self.text, !self.ended)).as_deref().unwrap_or(&self.text)
+    }
+
+    fn finish(&mut self) {
+        if !self.ended {
+            // A pending tag prefix may be ordinary text after all.
+            self.display.take();
+        }
+        self.ended = true;
+        self.gapped = false;
     }
 
     fn append_delta(&mut self, generation: u64, delta: &str) -> bool {
@@ -56,6 +75,7 @@ impl TextStreamPart {
         }
         if self.started_in_gen == Some(generation) && !self.gapped {
             if self.text.len() < MAX_PART_TEXT_BYTES {
+                self.display.take();
                 let room = MAX_PART_TEXT_BYTES.saturating_sub(self.text.len());
                 if delta.len() <= room {
                     self.text.push_str(delta);
@@ -76,34 +96,28 @@ impl TextStreamPart {
         false
     }
 
-    fn set_ended(&mut self, full_text: &str) -> bool {
-        let bounded = bound_part_text(full_text);
-        let changed = self.text != bounded || !self.ended || self.gapped;
-        self.text = bounded;
-        self.ended = true;
-        self.gapped = false;
-        changed
-    }
-
-    fn apply_snapshot(&mut self, text: &str, completed: bool, current_gen: u64) -> bool {
+    fn set_text(&mut self, text: &str, completed: bool) -> bool {
         let bounded = bound_part_text(text);
         let mut changed = false;
         if self.text != bounded {
             self.text = bounded;
+            self.display.take();
             changed = true;
         }
-        if completed {
-            if !self.ended || self.gapped {
-                self.ended = true;
-                self.gapped = false;
-                changed = true;
-            }
-        } else if self.started_in_gen != Some(current_gen) {
+        if completed && (!self.ended || self.gapped) {
+            self.finish();
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply_snapshot(&mut self, text: &str, completed: bool, current_gen: u64) -> bool {
+        if !completed && self.started_in_gen != Some(current_gen) {
             // Open part came from a snapshot rather than a live `.started` in this generation:
             // mark gapped so subsequent offset-free deltas are never appended blindly.
             self.gapped = true;
         }
-        changed
+        self.set_text(text, completed)
     }
 }
 
@@ -615,8 +629,7 @@ impl Conversation {
             for part in &mut a.parts {
                 match &mut part.kind {
                     AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => {
-                        t.ended = true;
-                        t.gapped = false;
+                        t.finish();
                     }
                     AssistantPartKind::Tool(_) => {}
                 }
@@ -633,8 +646,7 @@ impl Conversation {
         for part in &mut a.parts {
             match &mut part.kind {
                 AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => {
-                    t.ended = true;
-                    t.gapped = false;
+                    t.finish();
                 }
                 AssistantPartKind::Tool(_) => {}
             }
@@ -656,10 +668,7 @@ impl Conversation {
         let part = a.ensure_text_part(key, is_reasoning, Some(generation));
         // Only start fresh if we haven't already started this exact part in this generation.
         if part.started_in_gen != Some(generation) {
-            part.started_in_gen = Some(generation);
-            part.gapped = false;
-            part.ended = false;
-            part.text.clear();
+            *part = TextStreamPart::new(Some(generation));
             self.dirty = true;
         }
         self.recompute_bytes_and_trim();
@@ -700,7 +709,7 @@ impl Conversation {
         let a = self.ensure_assistant(assistant_id, created_ms);
         let key = if is_reasoning { PartKey::Reasoning(ordinal) } else { PartKey::Text(ordinal) };
         let part = a.ensure_text_part(key, is_reasoning, None);
-        if part.set_ended(full_text) {
+        if part.set_text(full_text, true) {
             self.dirty = true;
         }
         self.recompute_bytes_and_trim();
@@ -1218,25 +1227,27 @@ impl Conversation {
                         let base = part.slot * PART_BLOCK_STRIDE;
                         match &part.kind {
                             AssistantPartKind::Reasoning(t) => {
-                                if !t.text.trim().is_empty() {
+                                let text = t.display_text();
+                                if !text.trim().is_empty() {
                                     // `NoticeKind::Thought` is how `rows.rs` and the trial render
                                     // collapsible, subdued reasoning blocks.
                                     out.insert(
                                         ItemId { offset: msg.offset, block: base },
                                         Item {
                                             timestamp: ts.clone(),
-                                            kind: ItemKind::Notice { kind: NoticeKind::Thought, text: t.text.clone() },
+                                            kind: ItemKind::Notice { kind: NoticeKind::Thought, text: text.to_owned() },
                                         },
                                     );
                                 }
                             }
                             AssistantPartKind::Text(t) => {
-                                if !t.text.is_empty() {
+                                let markdown = t.display_text();
+                                if !markdown.is_empty() {
                                     out.insert(
                                         ItemId { offset: msg.offset, block: base },
                                         Item {
                                             timestamp: ts.clone(),
-                                            kind: ItemKind::Assistant { markdown: t.text.clone(), thought: false },
+                                            kind: ItemKind::Assistant { markdown: markdown.to_owned(), thought: false },
                                         },
                                     );
                                 }

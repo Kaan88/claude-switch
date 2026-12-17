@@ -20,6 +20,7 @@ mdview-preview = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "
 mdview-render = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "3061d5d05b16b0821cbf9c28635aafcf404d0a0b" }
 mdview-core = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "3061d5d05b16b0821cbf9c28635aafcf404d0a0b" }
 png = "0.18"
+pulldown-cmark = { version = "0.13", default-features = false }
 # Whether two paths are one file (the native claude.exe, a running process's image).
 same-file = "1"
 getrandom = "0.4"
