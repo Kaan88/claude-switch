@@ -264,7 +264,15 @@ impl Draw<'_> {
             left.extend_from_slice(offers);
             right.push((label.as_str(), if shown.marked() { Hit::ApplyBlocked } else { Hit::Escape }));
         }
-        self.foot_focused(p, hits, Rect::new(inner.x, y, inner.w, cards::FOOT), &left, "", &right, focus_target);
+        self.foot_focused(
+            p,
+            hits,
+            Rect::new(inner.x, y, inner.w, cards::FOOT),
+            &left,
+            ("", false),
+            &right,
+            focus_target,
+        );
         for (i, _) in shown.entries.iter().enumerate() {
             if i != shown.highlight {
                 chat.question.push_focus_stop(Hit::Option(i), None);

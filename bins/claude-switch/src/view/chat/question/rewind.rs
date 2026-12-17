@@ -571,7 +571,15 @@ impl Draw<'_> {
         if rewind.choosing() {
             right.push(("Cancel (Esc)", Hit::Escape));
         }
-        self.foot_focused(p, hits, Rect::new(inner.x, y, inner.w, cards::FOOT), &[], status, &right, focus_target);
+        self.foot_focused(
+            p,
+            hits,
+            Rect::new(inner.x, y, inner.w, cards::FOOT),
+            &[],
+            (status, false),
+            &right,
+            focus_target,
+        );
         for (_, hit) in &right {
             chat.question.push_focus_stop(*hit, None);
         }

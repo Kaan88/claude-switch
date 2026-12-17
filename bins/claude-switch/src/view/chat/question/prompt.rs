@@ -722,7 +722,7 @@ impl Draw<'_> {
         if close {
             right.push(("Esc to cancel", Hit::Escape));
         }
-        self.foot_focused(p, hits, Rect::new(x, y, w, cards::FOOT), &[], "", &right, focus_target);
+        self.foot_focused(p, hits, Rect::new(x, y, w, cards::FOOT), &[], ("", false), &right, focus_target);
         if can_answer {
             for i in 0..prompt.choices.len() {
                 chat.question.push_focus_stop(Hit::Option(i), None);

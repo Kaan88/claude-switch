@@ -3247,6 +3247,127 @@ fn four_tabs_and_descriptions_are_read_without_the_call_even_with_permission_lik
     assert_eq!(Reason::Permission.label(), "Answer the permission question in the terminal.");
 }
 
+fn show_recording(f: &mut Fixture, fixture: &str, now: Instant) {
+    f.tab().term.screen = screens::recorded::recorded(fixture);
+    f.chat().output(now, true, false);
+    advance(f.tab(), now, true);
+}
+
+#[test]
+fn fast_screen_clicks_wait_for_each_tick_and_use_the_acknowledged_highlight() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    for second in [1, 2, 4] {
+        let mut f = Fixture::idle();
+        show_recording(&mut f, CC346_MULTI, now);
+        assert!(press(f.tab(), now, Hit::Option(1)));
+        assert!(press(f.tab(), now, Hit::Option(second)));
+        assert_eq!(f.writes(), [down(1)]);
+        show_recording(&mut f, CC346_MOVED, now);
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        let revision = f.chat().question.revision;
+        show_recording(&mut f, CC346_TICKED, now);
+        assert_eq!(f.chat().question.revision, revision, "the same click can span the echo");
+        if second == 1 {
+            assert_eq!(f.writes(), [b"\r".to_vec()]);
+            show_recording(&mut f, CC346_MOVED, now);
+        } else {
+            assert_eq!(f.writes(), [moves(1, second, &f.tab().term.screen)]);
+            if second == 4 {
+                show_recording(&mut f, CC346_SUBMIT, now);
+                assert_eq!(f.writes(), [b"\r".to_vec()]);
+                show_recording(&mut f, IDLE_NBSP, now);
+            } else {
+                let plum = CC346_TICKED.replace("> 2.", "  2.").replace("  3.", "> 3.");
+                show_recording(&mut f, &plum, now);
+                assert_eq!(f.writes(), [b"\r".to_vec()]);
+                show_recording(&mut f, &plum.replace("[ ] Plum", "[√] Plum"), now);
+            }
+        }
+        assert!(f.chat().question.step.is_none());
+        assert!(f.chat().question.queued.is_empty());
+        assert!(f.writes().is_empty());
+    }
+}
+
+#[test]
+fn a_queued_custom_answer_and_next_follow_the_last_tick_in_order() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    let on_plum = FORM_MULTI_PLUM.replace("[✔] Plum", "[ ] Plum");
+    show_recording(&mut f, &on_plum, now);
+    f.chat().question.field.set_text("Kiwi");
+    for hit in [Hit::Option(2), Hit::Answer, Hit::Option(4)] {
+        assert!(press(f.tab(), now, hit));
+    }
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    show_recording(&mut f, FORM_MULTI_PLUM, now);
+    assert_eq!(f.writes(), [down(1)]);
+    show_recording(&mut f, FORM_MULTI_TYPE, now);
+    assert_eq!(f.writes(), [b"Kiwi".to_vec()]);
+    show_recording(&mut f, FORM_MULTI_TYPED, now);
+    assert_eq!(f.writes(), [down(1)]);
+    show_recording(&mut f, FORM_MULTI_NEXT, now);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    show_recording(&mut f, FORM_SECOND, now);
+    assert!(f.chat().question.queued.is_empty());
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn a_wrong_or_late_tick_drops_queued_marks_and_submit() {
+    use screens::recorded::*;
+    for late in [false, true] {
+        let now = Instant::now();
+        let mut f = Fixture::idle();
+        show_recording(&mut f, CC346_MOVED, now);
+        for at in [1, 2, 4] {
+            assert!(press(f.tab(), now, Hit::Option(at)));
+        }
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        let card = &f.chat().question;
+        assert!(card.checked(card.menu.as_ref().unwrap(), 2, false));
+        if late {
+            advance(f.tab(), now + QUEUE_WAIT, true);
+            show_recording(&mut f, CC346_TICKED, now + QUEUE_WAIT);
+        } else {
+            show_recording(&mut f, &CC346_TICKED.replace("[ ] Apple", "[√] Apple"), now);
+        }
+        let card = &f.chat().question;
+        assert!(!card.checked(card.menu.as_ref().unwrap(), 2, false));
+        assert_eq!(card.error, Some(QUEUE_STOPPED));
+        assert!(card.queued.is_empty());
+        assert!(f.writes().is_empty());
+    }
+}
+
+#[test]
+fn next_discards_the_unadded_draft_without_replaying_the_form_entrance() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    show_recording(&mut f, FORM_MULTI, now);
+    let appearance = f.chat().question.appearance_gen;
+    f.chat().question.field.set_text("Kiwi");
+    assert!(press(f.tab(), now, Hit::Option(0)));
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    show_recording(&mut f, FORM_MULTI_APPLE, now);
+    assert_eq!(f.chat().question.field.text(), "Kiwi");
+    assert!(press(f.tab(), now, Hit::Option(4)));
+    assert_eq!(f.writes(), [moves(0, 4, &f.tab().term.screen)]);
+    let next = FORM_MULTI_APPLE.replace("❯ 1.", "  1.").replace("     Next", "❯    Next");
+    show_recording(&mut f, &next, now);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    f.chat().question.error = Some(DIGIT_FIRST);
+    show_recording(&mut f, FORM_SECOND, now);
+    let card = &f.chat().question;
+    assert_eq!(card.appearance_gen, appearance);
+    assert!(card.field.text().is_empty());
+    assert_eq!(card.error, None);
+    assert!(card.step.is_none());
+}
+
 #[test]
 fn screen_form_keys_follow_recorded_pages_and_submit_only_the_displayed_review() {
     use screens::recorded::*;

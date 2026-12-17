@@ -652,6 +652,9 @@ fn answer_status(chat: &Chat, parts: &mut Vec<Part>) -> &'static str {
         Some(Part::Status { text: WAITING, warn: false }) if chat.question.step.is_some() => {
             if chat.question.sending_at.is_some() { "" } else { WAITING }
         }
+        // Screen questions reserve a fixed body. Another row would be
+        // underneath the pinned footer, so all notices share its text slot.
+        Some(Part::Status { text, .. }) if chat.question.menu.as_ref().is_some_and(|m| m.question) => text,
         status => {
             parts.extend(status);
             ""
@@ -974,17 +977,6 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
     // foot: neither is listed again as a choice.
     let other = menu.other.map(|(at, _)| at);
     let about = menu.choices.iter().position(|choice| menu.question && chat_about(choice));
-    // Paint the pending value only over the original screen, never over a new
-    // question or an already updated box, even if the step hasn't retired yet.
-    let pending = card.step.as_ref().and_then(|step| {
-        let Then::Toggle(on) = step.then else { return None };
-        let same = match &step.subject {
-            Subject::ScreenForm(original) => original.as_ref() == menu,
-            Subject::Menu { title, choices } => *title == menu.title && *choices == menu.choices,
-            _ => false,
-        };
-        same.then_some((step.target, on))
-    });
     let rows = menu
         .choices
         .iter()
@@ -999,7 +991,7 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
                 wrapped: None,
                 note_h: None,
                 hit: Hit::Option(i),
-                on: pending.filter(|(at, _)| *at == i).map_or(ticked, |(_, on)| on),
+                on: card.checked(menu, i, ticked),
             }
         })
         .collect();
@@ -1448,7 +1440,7 @@ impl Draw<'_> {
         text: &str,
         right: &[(&str, Hit)],
     ) {
-        self.foot_focused(p, hits, r, left, text, right, None);
+        self.foot_focused(p, hits, r, left, (text, false), right, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1458,7 +1450,7 @@ impl Draw<'_> {
         hits: &mut Vec<(Rect, Target)>,
         r: Rect,
         left: &[(&str, Hit)],
-        text: &str,
+        (text, warn): (&str, bool),
         right: &[(&str, Hit)],
         focus_target: Option<Hit>,
     ) {
@@ -1478,7 +1470,8 @@ impl Draw<'_> {
         }
         if !text.is_empty() {
             let x = x + 8.0;
-            p.text(Face::Ui, 12.0, x, cy, text, self.pal.muted, (end - x - 8.0).max(0.0));
+            let ink = if warn { self.pal.warn } else { self.pal.muted };
+            p.text(Face::Ui, 12.0, x, cy, text, ink, (end - x - 8.0).max(0.0));
         }
     }
 
@@ -1940,7 +1933,16 @@ impl Draw<'_> {
                 p.text(Face::Ui, 12.0, x, y + STATUS_ROW / 2.0 - 2.0, text, ink, w);
             }
             Part::Foot { left, text, right } => {
-                self.foot_focused(p, hits, Rect::new(x, y, w, FOOT), left, text, right, chat.question.focus_target);
+                let warn = chat.question.error == Some(*text);
+                self.foot_focused(
+                    p,
+                    hits,
+                    Rect::new(x, y, w, FOOT),
+                    left,
+                    (text, warn),
+                    right,
+                    chat.question.focus_target,
+                );
             }
             Part::FormFoot { submit, left, text, right } => {
                 self.form_foot(
@@ -2004,6 +2006,69 @@ mod tests {
     use crate::view::chat::readme_shots::{self as shots, Size};
 
     const WINDOW: Size = Size { w: 1100.0, h: 820.0, scale: 1.0 };
+
+    #[test]
+    fn fast_clicks_and_validation_share_a_fixed_screen_card() {
+        use screens::recorded::{CC346_MOVED, CC346_MULTI, CC346_TICKED, recorded};
+        let demo = Transcript::new_showcase(None).unwrap();
+        for scale in [1.0, 1.5] {
+            let size = Size { scale, ..WINDOW };
+            let (mut st, id) = shots::chat_window(true, &demo);
+            shots::running(&mut st, id, "Waiting for your answer");
+            let t = shots::show(&mut st, id, CC346_MULTI, Instant::now() + Duration::from_secs(1));
+            let mut anim = mdshared_ui::anim::Animator::new();
+            // The first paint reports the window's DPI to the next layout.
+            let mut bmp = shots::frame_at(&mut st, &mut anim, t, size);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            shots::frame_onto(&mut st, &mut anim, t, size, &mut gfx, &mut bmp);
+            let rect = chat(&mut st, id).question.rect;
+            let plum = CC346_TICKED.replace("> 2.", "  2.").replace("  3.", "> 3.");
+            let both = plum.replace("[ ] Plum", "[√] Plum");
+            for (ms, screen) in [
+                (0, None),
+                (20, None),
+                (45, None),
+                (60, Some(CC346_MOVED)),
+                (85, Some(CC346_TICKED)),
+                (110, Some(plum.as_str())),
+                (150, Some(both.as_str())),
+                (180, None),
+                (500, None),
+            ] {
+                let now = t + ARM_DELAY + Duration::from_millis(ms);
+                let tab = shots::tab(&mut st, id);
+                if ms == 20 || ms == 45 {
+                    assert!(press(tab, now, Hit::Option(if ms == 20 { 1 } else { 2 })));
+                }
+                if let Some(screen) = screen {
+                    tab.term.screen = recorded(screen);
+                    tab.pane.as_mut().unwrap().chat.output(now, true, false);
+                }
+                if ms == 180 {
+                    tab.pane.as_mut().unwrap().chat.question.field.set_text("123 Pear");
+                    assert!(press(tab, now, Hit::Answer));
+                }
+                if ms == 500 {
+                    assert!(press(tab, now - SENDING_DELAY, Hit::Option(0)));
+                    assert!(press(tab, now, Hit::Answer));
+                }
+                advance(tab, now, true);
+                shots::frame_onto(&mut st, &mut anim, now, size, &mut gfx, &mut bmp);
+                let card = &chat(&mut st, id).question;
+                assert_eq!(card.rect, rect, "{ms} ms");
+                let parts = card.laid.as_ref().unwrap();
+                assert!(!parts.iter().any(|p| matches!(p, Part::Status { .. })));
+                let expected = if ms >= 180 { DIGIT_FIRST } else { "" };
+                assert!(matches!(parts.last(), Some(Part::Foot { text, .. }) if *text == expected), "{ms} ms");
+                assert!(
+                    parts.iter().any(|p| matches!(p, Part::Choices { rows, .. }
+                    if rows[1].on == (ms >= 20) && rows[2].on == (ms >= 45))),
+                    "{ms} ms"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_screen_toggle_stays_checked_and_still_through_navigation_and_acknowledgement() {
         use mdshared_ui::gfx::Gfx;
