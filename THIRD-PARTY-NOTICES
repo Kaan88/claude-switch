@@ -254,16 +254,16 @@ mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=
 mdshared-ui 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7)
   Repository LICENSE -> text 18
 
-mdview-core 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99)
+mdview-core 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b)
   Repository LICENSE -> text 18
 
-mdview-engine-proto 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99)
+mdview-engine-proto 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b)
   Repository LICENSE -> text 18
 
-mdview-preview 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99)
+mdview-preview 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b)
   Repository LICENSE -> text 18
 
-mdview-render 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99)
+mdview-render 1.1.0 [MIT] (git+https://github.com/Kaan88/markdown-viewer-rs?rev=3061d5d05b16b0821cbf9c28635aafcf404d0a0b#3061d5d05b16b0821cbf9c28635aafcf404d0a0b)
   Repository LICENSE -> text 18
 
 memchr 2.8.3 [Unlicense OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
