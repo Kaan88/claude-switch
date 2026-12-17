@@ -569,6 +569,176 @@ fn click(ui: &mut Ui, model: &mut Model, r: Rect) -> Release {
 }
 
 #[test]
+fn opencode_tags_never_steal_copy() {
+    let mut model = Model::in_memory();
+    model.compact = Some(Default::default());
+    let answer = |s: &str| Item { timestamp: None, kind: ItemKind::Assistant { markdown: s.into(), thought: false } };
+    model.set_items([
+        (ID_ANSWER, answer("§1§ Use [dropped §2§] `§3§` here.\n\n```txt\n§4§\n```")),
+        (ID_READ, answer("§5§\n [dropped §6§]")),
+        (ID_EDIT, Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Thought, text: "§7§".into() } }),
+    ]);
+    let mut ui = new_chat_ui(&DARK);
+    draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
+    assert_eq!(ui.rows.len(), 1);
+    let body = ui.rows[0].body.as_ref().unwrap();
+    assert!(body.text().contains("Use §3§ here.") && body.text().contains("§4§"));
+    let button = ui.hits.iter().find(|(_, a)| *a == Action::CopyMessage(ID_ANSWER)).unwrap().0;
+    // Copy gives what is shown: the tags in code stay, as they are drawn.
+    assert_eq!(click(&mut ui, &mut model, button), Release::Copy("Use `§3§` here.\n\n```txt\n§4§\n```".into()));
+}
+
+/// The reply as drawn, a selection of all of it, and what its Copy button gives.
+fn reply_as_shown(model: &mut Model, ui: &mut Ui, raw: &str) -> Option<(String, String, String)> {
+    model.upsert_item(
+        ID_ANSWER,
+        Item { timestamp: None, kind: ItemKind::Assistant { markdown: raw.into(), thought: false } },
+    );
+    draw_ui(ui, model, &DARK, 800.0, 600.0, 1.0);
+    let row = ui.rows.iter().find(|r| r.id == Id::Message(ID_ANSWER))?;
+    let body = row.body.as_ref()?;
+    Some((body.text().trim().to_owned(), body.copy_range(0..body.text().len()), row.copy_source()?.to_owned()))
+}
+
+#[test]
+fn opencode_streaming_holds_back_an_unfinished_dropped_prefix() {
+    let mut model = Model::in_memory();
+    model.set_streaming(&[ID_ANSWER]);
+    let mut ui = new_chat_ui(&DARK);
+    for raw in ["Hi [", "Hi [dro", "Hi [dropped", "Hi [dropped "] {
+        let (shown, selected, copied) = reply_as_shown(&mut model, &mut ui, raw).unwrap();
+        assert_eq!((shown.as_str(), selected.trim_end(), copied.as_str()), ("Hi", "Hi", "Hi"), "{raw:?}");
+    }
+    assert!(reply_as_shown(&mut model, &mut ui, "[dropp").is_none(), "only the start of a tag shows no row");
+    model.set_streaming(&[]);
+    let (shown, _, copied) = reply_as_shown(&mut model, &mut ui, "Hi [dropped").unwrap();
+    assert_eq!((shown.as_str(), copied.as_str()), ("Hi [dropped", "Hi [dropped"), "a finished reply shows its text");
+}
+
+#[test]
+fn opencode_tags_go_from_every_table_cell() {
+    let mut model = Model::in_memory();
+    let mut ui = new_chat_ui(&DARK);
+    let raw = "A | B\n---|---\n§1§ a | §2§ b\n§3§ c | x [dropped §4§] d\n\n| e | `§5§` |\n|---|---|\n| §6§ f | g §7§ |";
+    let (shown, selected, copied) = reply_as_shown(&mut model, &mut ui, raw).unwrap();
+    for text in [&shown, &selected, &copied] {
+        assert!(["§1§", "§2§", "§3§", "§4§", "§6§", "§7§"].iter().all(|t| !text.contains(t)), "{text:?}");
+        assert!(text.contains("§5§") && text.contains("x d"), "{text:?}");
+    }
+}
+
+#[test]
+fn opencode_fence_after_an_indented_line_keeps_code_tags_and_drops_prose_ones() {
+    let mut model = Model::in_memory();
+    let mut ui = new_chat_ui(&DARK);
+    for (raw, kept, gone) in [
+        ("    §1§\n```\n§2§\n```\n§3§ after", &["§1§", "§2§"][..], &["§3§"][..]),
+        ("text\n    §1§\n```\n§2§\n```\n§3§ after", &["§2§"], &["§1§", "§3§"]),
+        ("- item\n    §1§\n```\n§2§\n```\n§3§ after", &["§2§"], &["§1§", "§3§"]),
+        ("\t§1§\r\n~~~\r\n§2§\r\n~~~\r\n§3§ after", &["§1§", "§2§"], &["§3§"]),
+    ] {
+        let (shown, selected, copied) = reply_as_shown(&mut model, &mut ui, raw).unwrap();
+        for text in [&shown, &selected, &copied] {
+            assert!(
+                kept.iter().all(|t| text.contains(t)) && gone.iter().all(|t| !text.contains(t)),
+                "{raw:?}: {text:?}"
+            );
+            assert!(text.contains("after"), "{raw:?}: {text:?}");
+        }
+    }
+}
+
+#[test]
+fn opencode_a_tag_glued_to_a_fence_copies_as_drawn() {
+    let mut model = Model::in_memory();
+    let mut ui = new_chat_ui(&DARK);
+    let raw = "§1§~~~txt\n§2§\n    x\n~~~";
+    let (shown, selected, copied) = reply_as_shown(&mut model, &mut ui, raw).unwrap();
+    assert!(shown.starts_with("~~~txt x"), "{shown:?}");
+    // The drawing has no fence there, so neither has the copy: the code stays what is drawn.
+    assert_eq!(copied, "\\~~~txt\n    x\n~~~");
+    // A selection inside the one paragraph gives its drawn words.
+    assert!(selected.starts_with("~~~txt x") && !selected.contains('§'), "{selected:?}");
+}
+
+#[test]
+fn opencode_relayout_never_decides_an_unchanged_reply_again() {
+    use crate::view::preview::tags::DECISIONS;
+    let mut model = Model::in_memory();
+    let answer = |s: String| Item { timestamp: None, kind: ItemKind::Assistant { markdown: s, thought: false } };
+    // More tagged replies than any small cache would hold, each needing a full decision.
+    model.set_items((0..80u64).map(|i| (ItemId { offset: i, block: 0 }, answer(format!("`code` §{i}§ reply {i}")))));
+    let mut ui = new_chat_ui(&DARK);
+    let count = || DECISIONS.with(std::cell::Cell::get);
+    draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
+    let first = count();
+    for (pal, width, scale) in [(&DARK, 700.0, 1.0), (&LIGHT, 700.0, 1.0), (&LIGHT, 900.0, 1.5), (&DARK, 800.0, 1.0)] {
+        draw_ui(&mut ui, &mut model, pal, width, 600.0, scale);
+    }
+    assert_eq!(count(), first, "a resize, scale or theme change reuses every reply's decision");
+    assert!(ui.rows.iter().filter_map(|r| r.body.as_ref()).all(|b| !b.text().contains('§')));
+    assert_eq!(model.tag_slots.len(), 80);
+    model.remove_item(ItemId { offset: 3, block: 0 });
+    assert_eq!(model.tag_slots.len(), 79, "a decision goes with its reply");
+}
+
+#[test]
+fn opencode_selection_copy_never_ends_in_an_unfinished_tag() {
+    let mut model = Model::in_memory();
+    model.set_streaming(&[ID_ANSWER]);
+    let mut ui = new_chat_ui(&DARK);
+    for (raw, expected) in [
+        ("First.\n\nSecond [dropped §12", "First.\n\nSecond"),
+        ("First.\n\nSecond §12", "First.\n\nSecond"),
+        ("First.\n\n- Second [dropped §12§", "First.\n\n- Second"),
+        ("First.\n\nSecond [dro", "First.\n\nSecond"),
+    ] {
+        let (_, selected, copied) = reply_as_shown(&mut model, &mut ui, raw).unwrap();
+        assert_eq!((selected.as_str(), copied.as_str()), (expected, expected), "{raw:?}");
+    }
+}
+
+#[test]
+fn opencode_a_tag_cut_by_truncation_leaves_no_half() {
+    let mut model = Model::in_memory();
+    let mut ui = new_chat_ui(&DARK);
+    for cut in ["§118", "[dropped §11", "[dropped §11§", "[dropped"] {
+        let raw = format!("Long answer {cut}\n… (message truncated)");
+        let (shown, selected, copied) = reply_as_shown(&mut model, &mut ui, &raw).unwrap();
+        assert_eq!(shown, "Long answer … (message truncated)", "{cut:?}");
+        assert_eq!(copied, "Long answer\n… (message truncated)", "{cut:?}");
+        assert!(!selected.contains(cut), "{cut:?}: {selected:?}");
+    }
+}
+
+#[test]
+fn opencode_tags_split_across_deltas_and_literal_at_end() {
+    let mut model = Model::in_memory();
+    model.set_streaming(&[ID_ANSWER]);
+    let mut ui = new_chat_ui(&DARK);
+    for (raw, expected) in [
+        ("§", ""),
+        ("§118", ""),
+        ("§118§ Hi", "Hi"),
+        ("Hi [dropped §12", "Hi"),
+        ("Hi [dropped §12§] again", "Hi again"),
+        ("Hi §5.2", "Hi §5.2"),
+        ("Hi §", "Hi"),
+    ] {
+        model.upsert_item(
+            ID_ANSWER,
+            Item { timestamp: None, kind: ItemKind::Assistant { markdown: raw.into(), thought: false } },
+        );
+        draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
+        let shown = ui.rows.iter().find(|r| r.id == Id::Message(ID_ANSWER)).and_then(|r| r.body.as_ref());
+        assert_eq!(shown.map_or("", |b| b.text().trim()), expected, "{raw}");
+    }
+    model.set_streaming(&[]);
+    draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
+    assert_eq!(ui.rows[0].body.as_ref().unwrap().text().trim(), "Hi §");
+}
+
+#[test]
 fn in_memory_opencode_conversation_matches_claude_layout_and_has_no_claude_identity() {
     let scratch = crate::testing::Scratch::created("cs-oc-compare");
     let mut oc = opencode_model();

@@ -635,6 +635,8 @@ pub struct RequestList {
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
+    /// Unfinished answer and reasoning parts in the visible transcript.
+    pub streaming: Vec<ItemId>,
     pub link: LinkState,
     pub run: RunState,
     /// Survives adjacent status updates being coalesced, even a whole fast turn.

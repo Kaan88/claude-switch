@@ -3177,6 +3177,7 @@ impl Chat {
             copy
         });
         Status {
+            streaming: self.visible().streaming.clone(),
             link: self.link.clone(),
             run: self.run.clone(),
             turn_number: self.turn_number,

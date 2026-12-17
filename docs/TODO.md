@@ -65,11 +65,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
   keep the failed try's recordings and see what the idle screen showed.
-- **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17): branch
-  `fix/opencode-hide-magic-tags` (10fd4098) hides them in the renderer; its review still found likely gaps (a
-  `[dropped` prefix flashing while streaming, tags left in later table cells by the renderer's sparse source marks,
-  the fence-after-indented-line case) and unlikely ones (selection Copy of an unfinished tag, a tag cut by the 2 MiB
-  truncation). Finish there.
 - **Send now in the OpenCode chat** (owner, 2026-12-17, later). A message sent during an OpenCode turn is
   steered in at the next step boundary ("Queued: goes in after the current step", only Take back). Claude tabs' Send now
   is Claude Code's `chat:sendNow`: it hands the queue to the running turn at once and moves a running command to the
@@ -103,6 +98,15 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   (`bins/claude-switch/src/view/opencode/tests.rs:3242`) failed once in a full Windows run while several builders
   shared the machine; the re-run passed. Not yet read: find what it waits on and whether that wait can end before the
   overflowed queue is drained. Don't loosen the test.
+- **Windows test that once failed in a full run** (2026-12-17): `resume_tabs::tests::claude_restores_before_stalled_opencode_page_and_lookup_times_out`
+  (`bins/claude-switch/src/resume_tabs.rs:4560`, `row_text(0).contains("new session")` after Enter on the Retry
+  screen) failed once in the full Windows run on `fix/opencode-hide-magic-tags`'s ebc59608 while several builders
+  shared the machine; it passed 6/6 alone. Read so far: `wait_for_lookups` (`resume_tabs.rs:4359`) cannot return
+  before a finished lookup has drawn, since the drain that ends `Running` draws in the same call; it returns as soon
+  as the lookup ends in any state. So the retried lookup most likely ended as Retry or Confirm instead: its budget is
+  the test's 1 s (`test_opencode_budget`), and a drain more than 1 s after the job ended starts a second lookup that
+  has no scripted `/api/session` answer (the fake server's 404). Make the assertion print the row and the toast, then
+  check which; don't loosen the test.
 
 ## Logged review findings (not blocking)
 
@@ -489,6 +493,15 @@ Memory, CPU, sessions, first checks:
   renderer itself now gives an empty item its marker's line (markdown-viewer-rs branch `fix/empty-list-item-height`,
   3061d5d0, pinned here; no PR yet), so an answer ending in "2." while it streams keeps its number whole too. Not
   seen in the running app.
+- **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17). The chat's Markdown renderer
+  hides them in the text it draws, per run of text each block holds (table cells too), never in code, HTML or link
+  destinations. While a reply streams, an unfinished tag at its end (`[dro`, `§12`) waits for the rest; so does half
+  a tag left where a reply was cut at 2 MiB, but only when the reply as written can still end in one. Which tags are
+  hidden is decided once per reply text and stream state, in the renderer's own reading of the reply (walking the
+  source past code marks, emphasis, links and escapes), and kept with the reply, apart from the layout; the drawing,
+  Copy and selections all come from that one decision, and a copy reads as Markdown the way the drawing does (a tag
+  glued to `~~~` leaves no fence behind). What is stored and sent is unchanged.
+
 - **OpenCode child lookups in long chats.** Permission, question and descendant
   reads now drain in batches, including children beyond the first 64. Active
   children and unanswered requests stay visible when older history drops out.

@@ -1752,6 +1752,29 @@ fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
 }
 
 #[test]
+fn opencode_tags_stay_raw_and_stream_end_reaches_the_view_without_new_text() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    let raw = "§12§ Example §";
+    for kind in ["started", "delta", "ended"] {
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({"type":format!("session.text.{kind}"), "data":{
+                "sessionID":"ses_001", "assistantMessageID":"a", "ordinal":0, "delta":raw, "text":raw
+            }}),
+        });
+        if kind == "started" {
+            assert_eq!(h.status.streaming.len(), 1);
+        } else {
+            let (&id, item) = h.items.first_key_value().unwrap();
+            assert!(matches!(&item.kind, ItemKind::Assistant { markdown, .. } if markdown == raw));
+            assert_eq!(h.status.streaming.contains(&id), kind == "delta");
+        }
+    }
+}
+
+#[test]
 fn gapped_part_polls_message_on_tick_and_recovers_on_reply() {
     let mut h = Harness::new(attach_session("ses_001"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });

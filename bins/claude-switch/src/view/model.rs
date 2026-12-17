@@ -462,6 +462,13 @@ pub struct Model {
     /// True when items are pushed in memory instead of read from a Claude transcript file.
     pub(super) compact: Option<std::sync::Arc<Vec<crate::opencode_chat::panels::Child>>>,
     in_memory: bool,
+    pub(super) streaming: BTreeSet<ItemId>,
+    // Keep invisible parts out of grouping and newest-answer selection. A
+    // pending prefix may need to reappear when only the stream status changes.
+    hidden_replies: BTreeMap<ItemId, Item>,
+    /// Each OpenCode reply's decision about Magic Context tags, for its text and stream state:
+    /// kept with the reply and dropped with it, so a layout never decides an unchanged reply again.
+    pub(super) tag_slots: BTreeMap<ItemId, std::rc::Rc<super::preview::tags::Slot>>,
     /// Set by `earlier()` on an in-memory model for its host (e.g. `OpenCodePane`) to take.
     earlier_requested: AtomicBool,
     session: Option<String>,
@@ -606,6 +613,9 @@ impl Model {
             markdown: None,
             compact: None,
             in_memory: false,
+            streaming: Default::default(),
+            hidden_replies: Default::default(),
+            tag_slots: Default::default(),
             earlier_requested: AtomicBool::new(false),
             session: None,
             tx,
@@ -1006,6 +1016,9 @@ impl Model {
             markdown: None,
             compact: None,
             in_memory: true,
+            streaming: Default::default(),
+            hidden_replies: Default::default(),
+            tag_slots: Default::default(),
             earlier_requested: AtomicBool::new(false),
             session: None,
             tx,
@@ -1027,7 +1040,45 @@ impl Model {
         self.cache.remove_where(|_| true);
         self.inline_previews.clear();
         self.failed.clear();
-        self.items = items.into_iter().collect();
+        self.hidden_replies.clear();
+        self.tag_slots.clear();
+        self.items = items.into_iter().filter_map(|(id, item)| self.visible_item(id, item)).collect();
+        self.groups = group(&self.items);
+        self.revision += 1;
+    }
+
+    fn visible_item(&mut self, id: ItemId, item: Item) -> Option<(ItemId, Item)> {
+        self.hidden_replies.remove(&id);
+        self.tag_slots.remove(&id);
+        let raw = match &item.kind {
+            ItemKind::Assistant { markdown, .. } => markdown,
+            ItemKind::Notice { kind: NoticeKind::Thought, text } => text,
+            _ => return Some((id, item)),
+        };
+        let slot = super::preview::tags::Slot::new(raw, self.streaming.contains(&id));
+        let empty = super::preview::tags::empty(raw, slot.as_deref());
+        if let Some(slot) = slot {
+            self.tag_slots.insert(id, slot);
+        }
+        if empty {
+            self.hidden_replies.insert(id, item);
+            return None;
+        }
+        Some((id, item))
+    }
+
+    pub(super) fn set_streaming(&mut self, ids: &[ItemId]) {
+        if self.streaming.iter().eq(ids) {
+            return;
+        }
+        let old = std::mem::replace(&mut self.streaming, ids.iter().copied().collect());
+        for id in old.symmetric_difference(&self.streaming).copied().collect::<Vec<_>>() {
+            if let Some(item) = self.items.remove(&id).or_else(|| self.hidden_replies.remove(&id))
+                && let Some(entry) = self.visible_item(id, item)
+            {
+                self.items.insert(id, entry.1);
+            }
+        }
         self.groups = group(&self.items);
         self.revision += 1;
     }
@@ -1046,6 +1097,13 @@ impl Model {
         if self.items.get(&id) == Some(&item) {
             return;
         }
+        let Some((_, item)) = self.visible_item(id, item) else {
+            if self.items.remove(&id).is_some() {
+                self.groups = group(&self.items);
+                self.revision += 1;
+            }
+            return;
+        };
         let grouped = |item: &Item| {
             matches!(item.kind, ItemKind::Tool { .. } | ItemKind::Notice { kind: NoticeKind::Thought, .. })
         };
@@ -1063,6 +1121,8 @@ impl Model {
     /// Removes one item from an in-memory model.
     #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
     pub fn remove_item(&mut self, id: ItemId) -> Option<Item> {
+        self.hidden_replies.remove(&id);
+        self.tag_slots.remove(&id);
         let removed = self.items.remove(&id)?;
         if !refs(&removed).is_empty() {
             self.forget_pictures(id);

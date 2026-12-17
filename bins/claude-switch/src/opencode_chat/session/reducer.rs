@@ -25,7 +25,8 @@ pub(super) const CHAT_MEMORY_BUDGET: usize = 32 * 1024 * 1024;
 /// Maximum parts retained inside any single assistant message.
 pub(super) const MAX_PARTS_PER_MESSAGE: usize = 256;
 const MAX_PART_TEXT_BYTES: usize = 2 * 1024 * 1024;
-const PART_TRUNCATED_SUFFIX: &str = "\n… (message truncated)";
+/// The chat hides half a Magic Context tag left before this (`view::preview::tags`).
+pub(crate) const PART_TRUNCATED_SUFFIX: &str = "\n… (message truncated)";
 const PARTS_TRUNCATED_NOTICE: &str = "Earlier parts of this response were trimmed to stay within the memory limit.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -281,6 +282,8 @@ pub(crate) struct Conversation {
     /// Currently emitted items on the pane side.
     emitted: BTreeMap<ItemId, Item>,
     emitted_ids: std::sync::Arc<BTreeMap<u64, String>>,
+    /// A part can finish without changing its final text.
+    pub(super) streaming: Vec<ItemId>,
     /// Set when structural offset reassignment could not be avoided.
     force_reset: bool,
     /// Set whenever `messages` changed since the last `take_update`.
@@ -660,8 +663,9 @@ impl Conversation {
             part.gapped = false;
             part.ended = false;
             part.text.clear();
-            self.dirty = true;
         }
+        // Publish a new part's streaming state at start, before its first delta.
+        self.dirty = true;
         self.recompute_bytes_and_trim();
     }
 
@@ -1157,7 +1161,8 @@ impl Conversation {
         Some(Update::Items { message_ids: self.emitted_ids.clone(), reset: false, upsert, remove })
     }
 
-    fn project_all(&self) -> BTreeMap<ItemId, Item> {
+    fn project_all(&mut self) -> BTreeMap<ItemId, Item> {
+        self.streaming.clear();
         let mut out = BTreeMap::new();
         let mut prev_assistant_had_error = false;
         for msg in &self.messages {
@@ -1216,6 +1221,10 @@ impl Conversation {
                     }
                     for part in &a.parts {
                         let base = part.slot * PART_BLOCK_STRIDE;
+                        if matches!(&part.kind, AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) if !t.ended)
+                        {
+                            self.streaming.push(ItemId { offset: msg.offset, block: base });
+                        }
                         match &part.kind {
                             AssistantPartKind::Reasoning(t) => {
                                 if !t.text.trim().is_empty() {
