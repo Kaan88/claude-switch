@@ -2676,6 +2676,11 @@ mod history {
                 }),
             },
         );
+        if capacity.is_some() {
+            let active =
+                (0..10).map(|i| (format!("live_{i}"), json!({"type":"running"}))).collect::<serde_json::Map<_, _>>();
+            server.set_active_body(Some(json!({"data":active})));
+        }
         let mut panes = Vec::new();
         for i in 0..10 {
             let session = format!("ses_{i}");
@@ -2687,10 +2692,19 @@ mod history {
                     server.stub_empty_session_reads(&child);
                     server.on_next("GET",format!("/api/session/{child}/permission"),ResponseAction::Json{status:200,body:json!({"data":[{"id":format!("per_{child}"),"sessionID":child,"action":"shell","resources":["echo ok"],"save":[]}]})});
                     server.on_next("GET",format!("/api/session/{child}/form"),ResponseAction::Json{status:200,body:json!({"data":[{"id":format!("frm_{child}"),"sessionID":child,"title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}]})});
+                    let mut rows = vec![json!({"id":child,"parentID":parent})];
+                    if parent == session {
+                        let live = format!("live_{i}");
+                        let dead = format!("dead_{i}");
+                        server.stub_empty_session_reads(&live);
+                        server.stub_empty_session_reads(&dead);
+                        rows.push(json!({"id":live,"parentID":parent}));
+                        rows.push(json!({"id":dead,"parentID":parent,"time":{"busy":21}}));
+                    }
                     server.on_next(
                         "GET",
                         format!("/api/session?parentID={parent}"),
-                        ResponseAction::Json { status: 200, body: json!({"data":[{"id":child,"parentID":parent}]}) },
+                        ResponseAction::Json { status: 200, body: json!({"data":rows}) },
                     );
                 }
             }
@@ -2727,13 +2741,17 @@ mod history {
             for (i, pane) in panes.iter_mut().enumerate() {
                 loop {
                     pane.drain();
-                    if pane.status.panels.children.len() == 2
+                    if pane.status.panels.children.len() == 4
                         && pane.status.asks.len() == 4
                         && [format!("child_{i}"), format!("nested_{i}")].iter().all(|id| {
                             pane.status.request_lists.permissions.contains_key(id)
                                 && pane.status.request_lists.forms.contains_key(id)
                         })
                     {
+                        use crate::opencode_chat::panels::ChildState;
+                        let state = |id: String| pane.status.panels.children.iter().find(|r| r.id == id).unwrap().state;
+                        assert_eq!(state(format!("live_{i}")), ChildState::Running);
+                        assert_eq!(state(format!("dead_{i}")), ChildState::Unknown);
                         break;
                     }
                     assert!(Instant::now() < deadline, "missing child discovery or requests for {i}");

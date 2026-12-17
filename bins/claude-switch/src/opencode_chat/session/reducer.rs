@@ -650,13 +650,15 @@ impl Conversation {
         generation: u64,
         created_ms: Option<i64>,
     ) -> bool {
-        let a = self.ensure_assistant(assistant_id, created_ms);
+        let a = self.assistant_entry(assistant_id, created_ms, None);
         let key = if is_reasoning { PartKey::Reasoning(ordinal) } else { PartKey::Text(ordinal) };
         // Pass `None` for `started_in_gen` if the part didn't exist yet so the delta marks it gapped!
         let part = a.ensure_text_part(key, is_reasoning, None);
         let changed = part.append_delta(generation, delta);
         let gapped = part.gapped;
         if changed {
+            let seq = self.bump_seq();
+            self.messages[self.index[assistant_id]].mutated_at = seq;
             self.dirty = true;
         }
         self.recompute_bytes_and_trim();
@@ -946,9 +948,7 @@ impl Conversation {
                 if let Some(mut existing) = old_by_id.remove(&wire.id) {
                     existing.offset = offset;
                     // Do not roll back a row that was advanced by live events after the read began.
-                    if !min_preserve_seq.is_some_and(|seq| existing.mutated_at > seq) {
-                        merge_wire_into_stored(&mut existing, wire, current_gen);
-                    }
+                    merge_snapshot_row(&mut existing, wire, current_gen, min_preserve_seq);
                     merged.push(existing);
                 } else {
                     merged.push(wire_to_stored(wire, offset, current_gen));
@@ -977,9 +977,7 @@ impl Conversation {
                 next_offset = next_offset.saturating_add(OFFSET_STRIDE);
                 if let Some(mut existing) = old_by_id.remove(&wire.id) {
                     existing.offset = offset;
-                    if !min_preserve_seq.is_some_and(|seq| existing.mutated_at > seq) {
-                        merge_wire_into_stored(&mut existing, wire, current_gen);
-                    }
+                    merge_snapshot_row(&mut existing, wire, current_gen, min_preserve_seq);
                     merged.push(existing);
                 } else {
                     merged.push(wire_to_stored(wire, offset, current_gen));
@@ -1264,6 +1262,12 @@ impl Conversation {
 
     fn ensure_assistant(&mut self, id: &str, created_ms: Option<i64>) -> &mut AssistantMessage {
         let seq = self.bump_seq();
+        self.assistant_entry(id, created_ms, Some(seq))
+    }
+
+    // Offset-free deltas can be discarded. Only advance the message revision
+    // after append_delta confirms that the text actually changed.
+    fn assistant_entry(&mut self, id: &str, created_ms: Option<i64>, revision: Option<u64>) -> &mut AssistantMessage {
         if !self.index.contains_key(id) {
             let offset = self.next_append_offset();
             self.push_message(StoredMessage {
@@ -1271,11 +1275,13 @@ impl Conversation {
                 offset,
                 created_ms,
                 body: MessageBody::Assistant(AssistantMessage::default()),
-                mutated_at: seq,
+                mutated_at: 0,
             });
         }
         let idx = self.index[id];
-        self.messages[idx].mutated_at = seq;
+        if let Some(seq) = revision {
+            self.messages[idx].mutated_at = seq;
+        }
         if self.messages[idx].created_ms.is_none() {
             self.messages[idx].created_ms = created_ms;
         }
@@ -1568,6 +1574,37 @@ fn wire_to_stored(wire: ParsedWireMessage, offset: u64, current_gen: u64) -> Sto
     };
     merge_wire_into_stored(&mut msg, wire, current_gen);
     msg
+}
+
+fn merge_snapshot_row(stored: &mut StoredMessage, wire: ParsedWireMessage, generation: u64, preserve: Option<u64>) {
+    if !preserve.is_some_and(|seq| stored.mutated_at > seq) {
+        merge_wire_into_stored(stored, wire, generation);
+        return;
+    }
+    // A different part (for instance a tool) advanced during this read.
+    // Fill only open gaps without rolling back those newer parts or an end event.
+    let (MessageBody::Assistant(local), ParsedWireBody::Assistant { parts, finished, .. }) =
+        (&mut stored.body, wire.body)
+    else {
+        return;
+    };
+    if !local.has_gapped_open_part() {
+        return;
+    }
+    for (key, part) in parts {
+        let Some(existing) = local.parts.iter_mut().find(|p| p.key == key) else { continue };
+        let stream = match &mut existing.kind {
+            AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) if t.gapped && !t.ended => t,
+            _ => continue,
+        };
+        match part {
+            ParsedWirePart::Reasoning { text, completed } => {
+                stream.apply_snapshot(&text, completed || finished, generation)
+            }
+            ParsedWirePart::Text { text } => stream.apply_snapshot(&text, finished, generation),
+            ParsedWirePart::Tool(_) => continue,
+        };
+    }
 }
 
 fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, current_gen: u64) {

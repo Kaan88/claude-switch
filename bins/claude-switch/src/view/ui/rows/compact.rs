@@ -108,6 +108,11 @@ fn count(n: usize, word: &str) -> String {
         }
     )
 }
+fn remember_path<'a>(path: &'a str, paths: &mut BTreeSet<&'a str>, names: &mut Vec<&'a str>) {
+    if paths.insert(path) {
+        names.push(path.rsplit(['/', char::from(92)]).next().unwrap_or(path));
+    }
+}
 fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
     let mut counts = [0usize; 6];
     let mut paths = BTreeSet::new();
@@ -139,6 +144,15 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
             failed = format!("{name} failed");
         }
         if name == "Script" {
+            if let Some(ToolCard::Rollup { edited_paths, other_calls }) = card {
+                for path in edited_paths {
+                    remember_path(path, &mut paths, &mut names);
+                }
+                for (kind, n) in other_calls {
+                    add(kind, *n, false);
+                }
+                continue;
+            }
             if id.ends_with(":more")
                 && let Some((_, rest)) = summary.split_once(" more calls (")
             {
@@ -172,16 +186,13 @@ fn activity(run: &[(ItemId, &Item)]) -> (Vec<(String, String)>, String) {
                 _ => None,
             })
         {
-            if !paths.insert(path) {
-                continue;
-            }
-            add(name, 1, false);
-            names.push(path.rsplit(['/', char::from(92)]).next().unwrap_or(path));
+            remember_path(path, &mut paths, &mut names);
         } else {
             add(name, times, live);
         }
     }
-    let [edits, commands, other, reads, searches, _] = counts;
+    let [unknown_edits, commands, other, reads, searches, _] = counts;
+    let edits = unknown_edits + names.len();
     let mut parts = vec![];
     if edits > 0 {
         parts.push((

@@ -1,7 +1,7 @@
 //! OpenCode tool projection: name mapping for Switch's icons and verbs, unified diff hunks,
 //! bounded output, and Code Mode (`execute`/`codemode`) inner-call unpacking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use claude_switch_core::transcript::{Hunk, Item, ItemKind, Patch, ToolCard, ToolState};
 use serde_json::Value;
@@ -414,6 +414,10 @@ fn compact_inner_rows(rows: Vec<InnerRow>, parent_id: &str) -> Vec<InnerRow> {
     let ok_budget = COMPACT_THRESHOLD.saturating_sub(1).saturating_sub(special_count);
     let mut out = Vec::with_capacity(COMPACT_THRESHOLD.max(special_count + 1));
     let mut ok_kept = 0usize;
+    // Inputs already obey MAX_INNER_CALLS_RAW, MAX_PATH_BYTES and the aggregate
+    // inner-call byte budget. Move the paths into the projection only once.
+    let mut edited_paths = BTreeSet::new();
+    let mut other_calls = BTreeMap::<String, usize>::new();
     let mut rolled_total = 0usize;
     let mut rolled_by_tool: BTreeMap<String, usize> = BTreeMap::new();
     for row in deduped {
@@ -424,6 +428,13 @@ fn compact_inner_rows(rows: Vec<InnerRow>, parent_id: &str) -> Vec<InnerRow> {
             out.push(row);
         } else {
             rolled_total += row.count;
+            if matches!(row.name.as_str(), "Edit" | "Write")
+                && let Some(path) = row.file_path
+            {
+                edited_paths.insert(path);
+            } else {
+                *other_calls.entry(row.name.clone()).or_default() += row.count;
+            }
             *rolled_by_tool.entry(row.name).or_default() += row.count;
         }
     }
@@ -437,7 +448,10 @@ fn compact_inner_rows(rows: Vec<InnerRow>, parent_id: &str) -> Vec<InnerRow> {
             summary: format!("{rolled_total} more calls ({})", breakdown.join(", ")),
             file_path: None,
             state: ToolState::Ok,
-            card: None,
+            card: Some(ToolCard::Rollup {
+                edited_paths: edited_paths.into_iter().collect(),
+                other_calls: other_calls.into_iter().collect(),
+            }),
             count: 1,
         });
     }

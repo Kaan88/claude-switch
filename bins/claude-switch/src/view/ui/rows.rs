@@ -1415,7 +1415,7 @@ fn tool_detail(card: Option<&ToolCard>, summary: &str, shown: bool) -> (String, 
         Some(ToolCard::Plan(plan)) => (plan.clone(), BodyKind::Markdown),
         // Drawn from what the CLI recorded, colour codes and all; plain when it had none.
         Some(ToolCard::Output { text, ansi }) => (ansi.as_ref().unwrap_or(text).clone(), BodyKind::Grid),
-        Some(ToolCard::Questions(_)) | None => (summary.into(), BodyKind::Mono),
+        Some(ToolCard::Questions(_) | ToolCard::Rollup { .. }) | None => (summary.into(), BodyKind::Mono),
     }
 }
 

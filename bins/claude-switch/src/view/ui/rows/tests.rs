@@ -1089,3 +1089,14 @@ fn compact_counts_distinct_edits_and_live_commands() {
         ["Edited mod.rs · Ran 1 command · Running 1 command"]
     );
 }
+
+#[test]
+fn compact_large_code_mode_edits_keep_distinct_paths() {
+    for (last, expected) in [("a.rs", "Edited a.rs"), ("b.rs", "Edited a.rs, b.rs")] {
+        let mut paths = vec!["a.rs"; 10];
+        paths.extend([last, last]);
+        let items = crate::opencode_chat::session::tests::projected_writes(&paths);
+        assert!(items.iter().any(|item| matches!(&item.kind,ItemKind::Tool{id,..} if id.ends_with(":more"))));
+        assert_eq!(compact_titles(items), [expected]);
+    }
+}

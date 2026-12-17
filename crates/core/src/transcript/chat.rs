@@ -330,6 +330,11 @@ pub(super) fn strip_escapes(text: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCard {
+    /// Code Mode overflow. Known edit paths are excluded from the remaining call counts.
+    Rollup {
+        edited_paths: Vec<String>,
+        other_calls: Vec<(String, usize)>,
+    },
     Edit {
         path: String,
         added: usize,

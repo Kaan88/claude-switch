@@ -103,8 +103,15 @@ fn children_request(parent: &str, cursor: Option<String>) -> Request {
 }
 
 impl PendingCall {
-    fn retry_read(&self, current: u64) -> Option<Request> {
+    fn retry_read(&self, current: u64, root: Option<&str>) -> Option<Request> {
         match self {
+            Self::SyncActive { generation } if *generation == current => Some(Request::Active),
+            Self::SyncPermissions { generation, .. } if *generation == current => {
+                Some(Request::Permissions { session: root?.to_owned() })
+            }
+            Self::SyncForms { generation, .. } if *generation == current => {
+                Some(Request::Forms { session: root?.to_owned() })
+            }
             Self::Children { generation, parent, cursor } if *generation == current => {
                 Some(children_request(parent, cursor.clone()))
             }
@@ -1123,13 +1130,16 @@ impl Chat {
     ) {
         let Some(call) = self.pending_calls.remove(&ticket) else { return };
         let attempt = self.read_attempts.remove(&ticket).unwrap_or_default();
+        // A failed root ask list stays unconfirmed without holding up history.
+        // Only retry these initial lists if the request never left the queue.
+        let initial_asks = matches!(call, PendingCall::SyncPermissions { .. } | PendingCall::SyncForms { .. });
         // Preserve the original cursor and ask sequence. A delayed read must never
         // outrank a newer refresh, even if the local queue stays full for seconds.
         if let Err(error) = &result
             && self.connected
             && !self.session_missing
-            && (matches!(error, RequestError::NotSent) || attempt + 1 < HISTORY_ATTEMPTS)
-            && let Some(request) = call.retry_read(self.generation)
+            && (matches!(error, RequestError::NotSent) || (attempt + 1 < HISTORY_ATTEMPTS && !initial_asks))
+            && let Some(request) = call.retry_read(self.generation, self.session.as_deref())
         {
             let delay = Duration::from_millis(500) * (1 << attempt.min(3));
             self.read_retries.retain(|(_, _, r, _)| *r != request);

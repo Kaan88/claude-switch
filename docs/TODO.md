@@ -70,6 +70,19 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 Paths are relative to `bins/claude-switch/src/`.
 
+- **Unlikely** — `view/ui.rs`. Open a child while an earlier root page is loading,
+  or change the window width substantially while reading a child. Back restores
+  the root pixel offset, which can now point at a different message. After both
+  branches merge, reuse the tab-held message anchor from
+  `fix/opencode-attention-pulse` for Chat ⇄ Terminal.
+- **Unlikely** — `opencode_chat/session/children.rs`. With more than 128 sessions
+  active on one server, the global active snapshot cache can fill before it
+  reaches this root's children. A running child can appear Unknown, including
+  when ancestry is confirmed after the snapshot.
+- **Unlikely** — `opencode_chat/session/children.rs`. If a previously empty child
+  gains a grandchild while disconnected without a change in `time.updated`,
+  reconnect can reuse the old empty lookup and miss the new descendant.
+
 - **High, unlikely** — `opencode_chat/session.rs` and `opencode_chat/session/asks.rs`.
   Keep a child transcript open and reconnect to a replacement database that reuses
   both the root and child IDs but changes their parent relationship. The reader
