@@ -74,6 +74,35 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+Second re-check, 2026-12-17. Line numbers refer to the reviewed revision.
+
+- **Fixed** — `opencode_chat/session/reducer.rs:848–859,1052–1064,1354–1363`. A replacement
+  snapshot could assign a different server message to the same local offset. The reducer
+  resets the rows and ID map together when offsets change owners, even for identical text.
+- **Fixed** — `resume_tabs.rs:580–586,2345–2362,2627`. Choosing Terminal at startup for a
+  saved native chat lost request acknowledgements on the return to Chat. The terminal
+  now keeps the saved session and acknowledgements through lookup and launch.
+
+Re-check, 2026-12-17. Line numbers refer to the reviewed revision.
+
+- **Fixed** — `attention.rs:101–124,192–199`. Viewing a marked tab during a disconnected sync
+  cleared the mark while leaving the request unseen. Clearing a visible mark now acknowledges
+  the known requests even while the server temporarily hides the cards.
+- **Fixed** — `attention.rs:591–595`, `resume_tabs.rs:616–624`. Switching to Terminal and back,
+  then leaving before pending requests reloaded, could repeat a toast. The tab and its saved
+  terminal row now retain request acknowledgements for the same session.
+
+Astra review, 2026-12-17. All three fixed in this branch. Line numbers refer to the reviewed revision.
+
+- **Fixed** — `attention.rs:74,93–100`. Starting a parent turn cleared the mark for an unseen
+  child request. Its unchanged ID prevented a second notice. The mark now stays until seen or settled.
+- **Fixed** — `view/opencode/mod.rs:659–660`, `opencode_chat_tab.rs:1061–1067,1104–1111`.
+  A paint timer due just before a hub wake could drain the status before attention saw it.
+  The timer leaves queued updates for the hub wake.
+- **Fixed** — `opencode_chat/session.rs:1953–1956,3044–3058`. A run starting and finishing
+  during one buffered sync replay left the turn number unchanged. Each transition to running
+  now advances it, including those inside replay.
+
 Paths are relative to `bins/claude-switch/src/`.
 
 - **Unlikely (medium)** — `opencode_chat/session/asks.rs:333,366`, `view/opencode/asks.rs:645–679,711–722`.
@@ -81,11 +110,6 @@ Paths are relative to `bins/claude-switch/src/`.
   older, empty list reply lands: the worker keeps the request but publishes the stale absence, so the view
   settles the draft as closed and recreates an empty field. The answer stays in Review unfinished work, but
   editing is interrupted. Needs a slow list reply.
-- **Unlikely** — `view/ui.rs`. Open a child while an earlier root page is loading,
-  or change the window width substantially while reading a child. Back restores
-  the root pixel offset, which can now point at a different message. After both
-  branches merge, reuse the tab-held message anchor from
-  `fix/opencode-attention-pulse` for Chat ⇄ Terminal.
 - **Unlikely** — `opencode_chat/session/children.rs`. With more than 128 sessions
   active on one server, the global active snapshot cache can fill before it
   reaches this root's children. A running child can appear Unknown, including
@@ -332,6 +356,10 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **OpenCode Back from a child** restores the root message and offset within it
+  using the same session and message anchor as Chat ⇄ Terminal. An offscreen test
+  covers prepended history, reassigned local offsets and a width change.
 
 - **Medium, OpenCode delayed child confirmation** — a child finishing after the
   active snapshot but before the parent lookup could appear Running again. The

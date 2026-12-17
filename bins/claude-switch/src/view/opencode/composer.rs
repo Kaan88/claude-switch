@@ -105,6 +105,7 @@ pub(super) enum ComposerAction {
     Unused,
     Taken,
     Redraw,
+    Inserted,
     Send(String),
     RunSlash { name: String, text: String, raw: String },
     Compact(Option<String>),
@@ -1254,13 +1255,7 @@ impl Composer {
                         return if repeat { ComposerAction::Taken } else { self.try_send(status, outgoing_count) };
                     }
                     KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt => {
-                        if self.would_exceed_draft_limit(1) {
-                            self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
-                            return ComposerAction::Redraw;
-                        }
-                        self.limit_notice = None;
-                        self.editor.insert("\n");
-                        return ComposerAction::Redraw;
+                        return self.insert_text("\n");
                     }
                     KeyName::Char('c' | 'C') if mods.ctrl && !mods.alt => {
                         if self.editor.has_selection() {
@@ -1276,8 +1271,7 @@ impl Composer {
                         return ComposerAction::Taken;
                     }
                     KeyName::Char('v' | 'V') if mods.ctrl && !mods.alt => {
-                        self.paste_clipboard(mods.shift);
-                        return ComposerAction::Redraw;
+                        return self.paste_clipboard(mods.shift);
                     }
                     _ => {}
                 }
@@ -1293,6 +1287,12 @@ impl Composer {
         }
         let area = self.editor_area_or_default();
         let o = with_gfx(|gfx| self.editor.key_with_repeat(gfx, area, name, mods, text, repeat));
+        if matches!(o, Outcome::Edited)
+            && text.is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control))
+            && (!mods.ctrl || mods.alt)
+        {
+            return self.inserted();
+        }
         self.map_editor_outcome(o)
     }
 
@@ -1392,6 +1392,9 @@ impl Composer {
         }
         self.limit_notice = None;
         let o = self.editor.text_input(text);
+        if matches!(o, Outcome::Edited) {
+            return self.inserted();
+        }
         self.map_editor_outcome(o)
     }
 
@@ -1432,14 +1435,8 @@ impl Composer {
                     ComposerAction::Redraw
                 }
             }
-            Outcome::AppMenu(MENU_PASTE) => {
-                self.paste_clipboard(false);
-                ComposerAction::Redraw
-            }
-            Outcome::AppMenu(MENU_PASTE_PLAIN) => {
-                self.paste_clipboard(true);
-                ComposerAction::Redraw
-            }
+            Outcome::AppMenu(MENU_PASTE) => self.paste_clipboard(false),
+            Outcome::AppMenu(MENU_PASTE_PLAIN) => self.paste_clipboard(true),
             Outcome::Edited => {
                 self.limit_notice = None;
                 self.slash.sync_from_draft(self.editor.text());
@@ -1453,38 +1450,34 @@ impl Composer {
     }
 
     /// Pastes text into the box; used both for clipboard paste and in tests.
-    pub fn paste_text(&mut self, plain: String, html: Option<String>, as_plain: bool) -> bool {
-        if self.hidden {
-            return false;
-        }
-        if plain.is_empty() {
-            return false;
+    pub fn paste_text(&mut self, plain: String, html: Option<String>, as_plain: bool) -> ComposerAction {
+        if self.hidden || plain.is_empty() {
+            return ComposerAction::Unused;
         }
         let text = if as_plain { plain } else { crate::view::chat::rich_paste(plain, || html) };
-        if self.would_exceed_draft_limit(text.len()) {
-            self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
-            return true;
-        }
-        self.limit_notice = None;
-        let inserted = self.editor.insert(&text);
-        if inserted {
-            self.slash.sync_from_draft(self.editor.text());
-        }
-        inserted
+        self.insert_text(&text)
     }
 
-    fn paste_clipboard(&mut self, as_plain: bool) {
-        let Some(plain) = platform::clipboard_text().filter(|t| !t.is_empty()) else {
-            return;
-        };
-        let text = if as_plain { plain } else { crate::view::chat::rich_paste(plain, platform::clipboard_html) };
+    fn insert_text(&mut self, text: &str) -> ComposerAction {
         if self.would_exceed_draft_limit(text.len()) {
             self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
-            return;
+            return ComposerAction::Redraw;
         }
+        if self.editor.insert(text) { self.inserted() } else { ComposerAction::Unused }
+    }
+
+    fn inserted(&mut self) -> ComposerAction {
         self.limit_notice = None;
-        self.editor.insert(&text);
         self.slash.sync_from_draft(self.editor.text());
+        ComposerAction::Inserted
+    }
+
+    fn paste_clipboard(&mut self, as_plain: bool) -> ComposerAction {
+        let Some(plain) = platform::clipboard_text().filter(|t| !t.is_empty()) else {
+            return ComposerAction::Redraw;
+        };
+        let text = if as_plain { plain } else { crate::view::chat::rich_paste(plain, platform::clipboard_html) };
+        self.insert_text(&text)
     }
 
     fn apply_slash_outcome(&mut self, outcome: SlashOutcome, status: &Status) -> ComposerAction {

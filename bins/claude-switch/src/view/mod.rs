@@ -19,7 +19,7 @@ mod segment;
 mod shells;
 mod text;
 mod ui;
-pub(crate) use ui::{Reading, motion::draw_chat_frame};
+pub(crate) use ui::{ChatAnchor, Reading, motion::draw_chat_frame};
 mod working;
 
 use std::path::{Path, PathBuf};
@@ -867,7 +867,9 @@ impl AppState {
             return reader.key(name, mods);
         }
         (self.session_view.text_focus || self.picture_overlay())
-            && self.shown_pane(width).is_some_and(|pane| pane.ui.key(name, mods))
+            && self.shown_pane(width).is_some_and(|pane| {
+                (!pane.chat.control_has_keys() || pane.ui.overlay_open()) && pane.ui.key(name, mods)
+            })
     }
 
     pub fn clear_session_text_focus(&mut self) {
@@ -1084,13 +1086,13 @@ impl AppState {
         }
     }
 
-    pub fn session_wheel(&mut self, width: f32, x: f32, y: f32, dy: f32) -> bool {
+    pub fn session_wheel(&mut self, width: f32, x: f32, y: f32, dy: f32, precise: bool) -> bool {
         (self.picture_overlay() || self.session_view.pane_area.contains(x, y))
             && self.shown_pane(width).is_some_and(|pane| {
                 if pane.ui.detail_side().is_some() && !pane.ui.overlay_open() {
                     pane.chat.details.wheel(dy);
                 } else {
-                    pane.ui.wheel(x, y, dy);
+                    pane.ui.wheel_input(x, y, dy, precise);
                 }
                 true
             })

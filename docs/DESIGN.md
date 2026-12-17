@@ -909,7 +909,13 @@ from the new screen, off. A `/model`, `/effort` (also `/effort ultracode`)
 or `/add-dir` given to the process (its records since it attached) holds sleep too (verification of
 F23: a wake would silently go back to the default model or effort). Not kept over a sleep:
 "allow for this session" answers (more prompts, never fewer), the undo history, the caret, the
-panel choice and the scroll position.
+panel choice and the scroll position. An explicit Chat to Terminal switch is an exception.
+The tab holds the session ID, the top transcript item and the offset within it across engine
+changes. A follower has no saved item. Returning to Chat follows the bottom immediately if
+the session changed or the item is missing. OpenCode resolves its server message ID against
+the new pane's local offsets. Both readers request up to ten earlier pages if needed,
+one at a time. Explicit transcript navigation cancels restoration, including while a
+history request is in flight.
 Sleeping asks Claude Code to leave first: `/exit` is typed at its idle prompt, Enter a second
 later, and the program is dropped when it has gone or 8 seconds after the Enter (closing the tab's
 own TerminateProcess ending only as the fallback), so its SessionEnd hook and its saves run. Both
@@ -4715,6 +4721,18 @@ Old completion records do not notify on resume. The mark clears when seen or whe
 The permission prompt check recognizes English Claude CLI text; a changed or unrecognized prompt
 without a bell is not detected. A very long turn whose user record has fallen outside the bounded
 tail cannot reliably be distinguished from the previous turn.
+
+OpenCode uses the same visibility check, settings and “Waiting for you” notice. The chat
+reports outstanding permissions and questions from its own session and confirmed children.
+The request kind, session and ID survive a revision or reconnect. Seeing the tab or settling
+the last request clears the mark. Saved chat rows keep the asking session, request ID, kind
+and seen flag. Confirmed unseen requests regain a mark on restore without a repeat toast,
+even when the child list arrives later. Starting work clears the previous turn's mark but
+keeps an outstanding unseen request marked. A running
+turn becoming idle or broken and deletion of the session also request attention. The turn
+number travels with the status so a fast turn can finish between two paints. Opening idle
+history is quiet. An OpenCode terminal supplies only bells, coalesced until seen. It has no
+Claude transcript to sample and Switch makes no guesses from its screen.
 
 The unpackaged Windows build uses `Shell_NotifyIcon` balloons rather than registered Windows
 toast activation. There is no installer or Start menu identity requirement. Window subclassing and

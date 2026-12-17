@@ -158,7 +158,7 @@ pub trait ChatPane {
         false
     }
 
-    fn wheel(&mut self, now: Instant, x: f32, y: f32, dx: f32, dy: f32, mods: Mods) -> bool;
+    fn wheel(&mut self, now: Instant, x: f32, y: f32, dx: f32, dy: f32, precise: bool) -> bool;
     fn focus(&mut self, now: Instant, focused: bool) -> bool;
 
     /// Cancels every held drag or press when the window loses focus or switches tabs.
@@ -180,6 +180,20 @@ pub trait ChatPane {
 
     fn cursor(&self, _x: f32, _y: f32) -> Cursor {
         Cursor::Default
+    }
+
+    #[cfg(test)]
+    fn reading_offset(&self) -> Option<f32> {
+        None
+    }
+    fn anchor(&self) -> Option<crate::view::ChatAnchor> {
+        None
+    }
+    fn restore_anchor(&mut self, _anchor: &mut Option<crate::view::ChatAnchor>) {}
+
+    /// Latest server state after draining updates, including for background tabs.
+    fn attention_status(&self) -> Option<&crate::opencode_chat::types::Status> {
+        None
     }
 
     /// Session title from OpenCode, if known; the tab strip falls back to the launch label when None.
@@ -335,7 +349,7 @@ impl ChatPane for StubPane {
         InputOutcome::ignored()
     }
 
-    fn wheel(&mut self, _now: Instant, _x: f32, _y: f32, _dx: f32, _dy: f32, _mods: Mods) -> bool {
+    fn wheel(&mut self, _now: Instant, _x: f32, _y: f32, _dx: f32, _dy: f32, _precise: bool) -> bool {
         true
     }
 
@@ -598,11 +612,15 @@ impl AppState {
         }
         let draft = pane.draft();
         let session = session.filter(|_| !pane.session_missing());
+        let anchor = pane.anchor();
         let start = session.clone().map_or(crate::opencode_tab::Start::Fresh, crate::opencode_tab::Start::Session);
         match self.opencode_term(&attach.folder, &start) {
             Ok(term) => {
                 let tab = self.tabs.get_mut(id).unwrap();
                 tab.term = term;
+                tab.chat_anchor = anchor;
+                // Park request identities, without carrying a running turn into the terminal.
+                tab.attention.restore_requests(tab.attention.request_marks());
                 tab.park_answers();
                 tab.opencode_chat = None;
                 tab.pending_opencode = None;
@@ -624,6 +642,7 @@ impl AppState {
         let mut separate = false;
         let saved = tab.parked_work();
         let mut draft = None;
+        let same_session = saved.as_ref().is_some_and(|(a, _)| a.session == attach.session);
         if let Some((saved, text)) = saved {
             if saved.session == attach.session {
                 // Restore the work only. The previous planned ID may already
@@ -655,6 +674,9 @@ impl AppState {
         if tab.flipping == Some(Transition::Attaching) {
             tab.park_answers();
         }
+        if !same_session {
+            tab.attention.restore_requests(Default::default());
+        }
         let mut pane = self.new_chat_pane(attach, draft);
         pane.focus(Instant::now(), self.window_focused && self.tabs.active == Some(id));
         let tab = self.tabs.get_mut(id).unwrap();
@@ -677,7 +699,11 @@ impl AppState {
             self.checkpoint_opencode(id, now);
             return;
         }
-        if tab.flipping != Some(Transition::Attaching) || !pane.attached() {
+        if tab.flipping == Some(Transition::Picking) || !pane.attached() {
+            return;
+        }
+        pane.restore_anchor(&mut tab.chat_anchor);
+        if tab.flipping != Some(Transition::Attaching) {
             return;
         }
         tab.flipping = None;
@@ -996,9 +1022,20 @@ impl AppState {
         }
     }
 
-    pub fn opencode_chat_wheel(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        let (now, mods) = (cx.now(), cx.mods());
-        self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()).is_some_and(|p| p.wheel(now, x, y, dx, dy, mods))
+    pub fn opencode_chat_wheel(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        precise: bool,
+    ) -> bool {
+        let now = cx.now();
+        self.tabs
+            .shown_mut()
+            .and_then(|t| t.opencode_chat.as_mut())
+            .is_some_and(|p| p.wheel(now, x, y, dx, dy, precise))
     }
 
     pub fn opencode_chat_focus(&mut self, now: Instant, on: bool) {
@@ -1064,6 +1101,9 @@ impl AppState {
     pub fn opencode_chat_woke(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
         let (shown_changed, strip_changed) = self.drain_opencode_chats(now);
+        if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {
+            self.attention_tick(cx);
+        }
         if shown_changed {
             cx.request_redraw_all();
         } else if strip_changed {
@@ -1083,6 +1123,12 @@ impl AppState {
         for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.opencode_chat else { continue };
             let d = pane.drain(now);
+            if let Some(status) = pane.attention_status() {
+                let marked = tab.attention.marked;
+                let attended = self.window_focused && !self.notifications.hidden && active == Some(tab.id);
+                save |= tab.attention.chat_status(status, attended);
+                strip_changed |= marked != tab.attention.marked;
+            }
             advance.push(tab.id);
             if d.changed && active == Some(tab.id) {
                 shown_changed = true;

@@ -93,6 +93,7 @@ impl Ui {
     /// The query or a toggle changed: search again, at the time the size of the conversation
     /// allows.
     pub(crate) fn find_edited(&mut self, now: Instant) {
+        self.navigate();
         if let Some(c) = &mut self.find {
             c.edited = Some(now);
         }
@@ -109,6 +110,7 @@ impl Ui {
 
     /// To the match above (`up`) or below, round from either end, scrolled into view.
     pub(crate) fn find_step(&mut self, up: bool, now: Instant) {
+        self.navigate();
         self.find_refresh(now, true);
         if self.find.as_mut().and_then(|c| c.find.step(up)).is_some() {
             self.find_reveal();

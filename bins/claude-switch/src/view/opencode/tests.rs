@@ -337,6 +337,7 @@ fn hidden_tab_drains_without_drawing_and_builds_attach_correctly() {
         Outgoing { id: "m4".into(), text: "failed msg".into(), state: SendState::Failed("timeout".into()) },
     ];
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: true,
         upsert: vec![
             (ItemId { offset: 1, block: 0 }, prompt_item("hi")),
@@ -363,6 +364,7 @@ fn hidden_tab_drains_without_drawing_and_builds_attach_correctly() {
 
     // Upsert + remove without ever calling draw().
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: false,
         upsert: vec![(ItemId { offset: 2, block: 0 }, assistant_item("hello updated"))],
         remove: vec![ItemId { offset: 1, block: 0 }],
@@ -510,7 +512,12 @@ fn connection_and_run_states_behave_and_offer_correct_actions() {
     }
 
     // Lost with existing conversation: conversation stays readable, draft stays, sending off.
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     st.link = LinkState::Lost;
     port.push_status(st.clone());
     pane.drain();
@@ -569,7 +576,12 @@ fn outgoing_messages_expose_expected_buttons_and_send_commands() {
     // Test at both wide and narrow widths so wrapping keeps every button clickable.
     for width in [900.0_f32, 460.0_f32] {
         let port = FakePort::new();
-        port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+        port.push(Update::Items {
+            message_ids: Default::default(),
+            reset: true,
+            upsert: sample_items(),
+            remove: Vec::new(),
+        });
         port.push_status(st.clone());
         let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
         draw_frame(&mut pane, &dark_pal(), width, 900.0, 1.0, now);
@@ -669,12 +681,187 @@ fn model_agent_and_terminal_toolbar_controls_work_including_search_and_variants(
     );
 }
 
+fn navigation_pane(port: &FakePort, now: Instant) -> OpenCodePane {
+    port.push(Update::Items {
+        message_ids: Arc::new((1..=50).map(|i| (i, format!("m{i}"))).collect()),
+        reset: true,
+        upsert: (1..=50).map(|offset| (ItemId { offset, block: 0 }, prompt_item("A transcript message"))).collect(),
+        remove: vec![],
+    });
+    port.push_status(Status { has_earlier: true, ..ready_status() });
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "abc\ndef\nghi".into());
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    pane
+}
+
+#[test]
+fn transcript_keeps_page_navigation_after_shortcuts_and_arrows() {
+    let now = Instant::now();
+    let primary = Mods { ctrl: true, ..Mods::default() };
+    // Command+F opens Find on macOS. Exercise physical Control+F on every platform.
+    let control = if mdshared_ui::keys::MAC { Mods { control: true, ..Mods::default() } } else { primary };
+    assert!(!crate::termkeys::is_find(&KeyName::Char('f'), control));
+    for key in [
+        KeyName::Char('f'),
+        KeyName::Char('c'),
+        KeyName::Char('a'),
+        KeyName::Escape,
+        KeyName::Left,
+        KeyName::Right,
+        KeyName::Up,
+        KeyName::Down,
+    ] {
+        let mut pane = navigation_pane(&FakePort::new(), now);
+        let conv = pane.layout.conv;
+        click(&mut pane, conv, now);
+        if matches!(key, KeyName::Char('c') | KeyName::Escape) {
+            pane.key(Some(&KeyName::Char('a')), primary, None, false, now);
+            assert!(pane.ui.has_selection());
+        }
+        let mods = match key {
+            KeyName::Char('f') => control,
+            KeyName::Char(_) => primary,
+            _ => Mods::default(),
+        };
+        pane.key(Some(&key), mods, None, false, now);
+        let before = pane.ui.offset();
+        pane.key(Some(&KeyName::PageUp), Mods::default(), None, false, now);
+        assert!(pane.ui.offset() < before, "PageUp after {key:?}");
+        assert_eq!(pane.draft(), "abc\ndef\nghi");
+    }
+}
+
+#[test]
+fn typing_after_a_transcript_click_returns_navigation_to_the_draft() {
+    let now = Instant::now();
+    for input in ["key", "text", "paste", "ime"] {
+        let mut pane = navigation_pane(&FakePort::new(), now);
+        let before = pane.ui.offset();
+        let conv = pane.layout.conv;
+        click(&mut pane, conv, now);
+        assert!(pane.ui.focused);
+        match input {
+            "key" => {
+                pane.key(Some(&KeyName::Char('x')), Mods::default(), Some("x"), false, now);
+            }
+            "paste" => {
+                pane.paste("x", None, now);
+            }
+            "ime" => {
+                pane.preedit(Some(Preedit { text: "x".into(), cursor: None }));
+                assert!(!pane.ui.focused);
+                pane.preedit(None);
+                pane.text("x", now);
+            }
+            _ => {
+                pane.text("x", now);
+            }
+        }
+        assert_eq!(pane.draft(), "abc\ndef\nghix");
+        for (key, marker) in [(KeyName::Home, "<"), (KeyName::End, ">"), (KeyName::PageUp, "!")] {
+            draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+            pane.key(Some(&key), Mods::default(), None, false, now);
+            assert_eq!(pane.ui.offset(), before, "{input} then {key:?}");
+            pane.text(marker, now);
+        }
+        assert!(pane.draft().ends_with("\ndef\n<ghix>"), "{input}: {:?}", pane.draft());
+        assert!(pane.draft().find('!').unwrap() < 4);
+    }
+}
+
+#[test]
+fn navigation_keys_follow_focus_during_history_restore() {
+    use crate::opencode_chat_tab::ChatPane;
+    let now = Instant::now();
+    let mut source = navigation_pane(&FakePort::new(), now);
+    source.wheel(300., 200., 0., 1000., now);
+    for name in [KeyName::PageUp, KeyName::PageDown, KeyName::Home, KeyName::End] {
+        for conversation in [true, false] {
+            let port = FakePort::new();
+            let mut pane = navigation_pane(&port, now);
+            // Start away from both edges, without generating user input in the new pane.
+            pane.ui.restore_anchor(source.anchor().unwrap());
+            draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+            let before = pane.ui.offset();
+            let mut pending = source.anchor();
+            pending.as_mut().unwrap().message = Some("older".into());
+            pane.restore_anchor(&mut pending);
+            assert_eq!(port.take_commands(), vec![Command::Earlier]);
+            let conv = pane.layout.conv;
+            click(&mut pane, conv, now);
+            if !conversation {
+                let editor = pane.composer.layout.editor;
+                click(&mut pane, Rect::new(editor.x + 10., editor.cy(), 1., 1.), now);
+            }
+            assert_eq!(pane.ui.focused, conversation);
+            pane.key(Some(&name), Mods::default(), None, false, now);
+            pane.restore_anchor(&mut pending);
+            assert_eq!(pending.is_none(), conversation, "{name:?}");
+            if conversation {
+                let up = matches!(name, KeyName::PageUp | KeyName::Home);
+                assert!(if up { pane.ui.offset() < before } else { pane.ui.offset() > before }, "{name:?}");
+                assert_eq!(pane.draft(), "abc\ndef\nghi");
+            } else {
+                assert_eq!(pane.ui.offset(), before);
+                pane.text("!", now);
+                let at = pane.draft().find('!').unwrap();
+                assert!(
+                    match name {
+                        KeyName::Home => at == 4,
+                        KeyName::End => at == 7,
+                        KeyName::PageUp => at < 4,
+                        KeyName::PageDown => at > 7,
+                        _ => unreachable!(),
+                    },
+                    "{name:?}: {:?}",
+                    pane.draft()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn load_earlier_stops_a_wheel_glide() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    let now = Instant::now();
+    let mut pane = navigation_pane(&port, now);
+    let mut bmp = Bitmap::new(900, 700);
+    let mut gfx = Gfx::new();
+    let mut paint = |pane: &mut OpenCodePane, ms| {
+        pane.draw(
+            &mut Painter::new(&mut bmp, &mut gfx, 1.),
+            &dark_pal(),
+            Rect::new(0., 0., 900., 700.),
+            now + Duration::from_millis(ms),
+            true,
+            true,
+        )
+    };
+    paint(&mut pane, 0);
+    assert!(ChatPane::wheel(&mut pane, now, 300., 200., 0., 120., false));
+    paint(&mut pane, 1);
+    paint(&mut pane, 20);
+    assert!(pane.animating());
+    let earlier = pane.ui.test_earlier_rect().unwrap();
+    click(&mut pane, earlier, now + Duration::from_millis(25));
+    assert_eq!(port.take_commands(), vec![Command::Earlier]);
+    paint(&mut pane, 40);
+    assert_eq!(pane.ui.offset(), 0.);
+}
+
 #[test]
 fn load_earlier_sends_command_earlier_without_affecting_claude() {
     let port = FakePort::new();
     let mut st = ready_status();
     st.has_earlier = true;
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(st);
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
@@ -707,7 +894,7 @@ fn growing_answer_keeps_scroll_position_and_selection() {
     }
     let live_id = ItemId { offset: 900, block: 0 };
     items.push((live_id, assistant_item("Streaming start…")));
-    port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: Vec::new() });
 
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
@@ -728,7 +915,12 @@ fn growing_answer_keeps_scroll_position_and_selection() {
     for k in 0..20 {
         grown.push_str(&format!("- Additional streamed bullet {k} that adds substantial height.\n"));
     }
-    port.push(Update::Items { reset: false, upsert: vec![(live_id, assistant_item(&grown))], remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: false,
+        upsert: vec![(live_id, assistant_item(&grown))],
+        remove: Vec::new(),
+    });
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 900.0, 620.0, 1.0, now);
 
@@ -752,7 +944,7 @@ fn long_conversation_scroll_copy_links_expand_and_find_work() {
             assistant_item(&format!("Long history entry {i} mentioning keyword needle_{i}.")),
         ));
     }
-    port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: Vec::new() });
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
     let now = Instant::now();
     draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
@@ -827,7 +1019,12 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
         message: None,
         incomplete: false,
     })];
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(st);
 
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
@@ -899,7 +1096,12 @@ fn asks_keyboard_isolation_and_real_card_routing() {
         incomplete: false,
     });
     st.asks = vec![perm];
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(st.clone());
 
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
@@ -1050,7 +1252,12 @@ fn opencode_pane_pictures() {
                 text: "After the test passes, also check if any docs mention SystemTime.".into(),
                 state: SendState::Queued,
             }];
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
             pane.turn_started = Some(now - Duration::from_secs(12));
@@ -1071,7 +1278,12 @@ fn opencode_pane_pictures() {
                 state: SendState::Uncertain,
             }];
             st.notice = Some("Reconnected to OpenCode 1.4.2; one message needs your confirmation.".into());
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(
                 Box::new(port),
@@ -1104,7 +1316,12 @@ fn opencode_pane_pictures() {
             let port = FakePort::new();
             let mut st = ready_status();
             st.models = many_models();
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
             draw_frame(&mut pane, pal, w, h, scale, now);
@@ -1134,7 +1351,12 @@ fn opencode_pane_pictures() {
                 message: Some("Run the crate test suite to verify the changes.".into()),
                 incomplete: false,
             })];
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(
                 Box::new(port),
@@ -1188,7 +1410,12 @@ fn opencode_pane_pictures() {
                     },
                 ]),
             })];
-            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: sample_items(),
+                remove: Vec::new(),
+            });
             port.push_status(st);
             let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
             let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
@@ -1251,7 +1478,12 @@ fn composer_refuses_typing_pasting_and_sending_over_limits_with_visible_notice()
 #[test]
 fn internal_editor_switch_clears_preedit_and_requests_ime_cancel() {
     let port = FakePort::new();
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(ready_status());
     let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/proj"), String::new());
     let now = Instant::now();
@@ -1283,7 +1515,12 @@ fn running_pane_tick_clears_expired_working_deadline_and_draw_catches_up() {
     let port = FakePort::new();
     let mut st = ready_status();
     st.run = RunState::Running;
-    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: sample_items(),
+        remove: Vec::new(),
+    });
     port.push_status(st);
     let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/proj"), String::new());
     let t0 = Instant::now();
@@ -1463,6 +1700,7 @@ fn staged_send_is_retired_only_by_operation_ack_never_by_equal_text() {
 
     // 1. An unrelated history prompt with identical wording must NOT retire our staged ID.
     port.push(Update::Items {
+        message_ids: Default::default(),
         reset: false,
         upsert: vec![(ItemId { offset: 1, block: 0 }, prompt_item("repeat me"))],
         remove: Vec::new(),
@@ -2775,6 +3013,173 @@ mod history {
 }
 
 #[test]
+fn temporary_controls_return_navigation_to_the_child_or_root_reader() {
+    let now = Instant::now();
+    for child in [true, false] {
+        for control in ["find", "card", "answer", "picker"] {
+            if child && control == "picker" {
+                continue;
+            }
+            let port = FakePort::new();
+            let mut pane = navigation_pane(&port, now);
+            let mut st = ready_status();
+            if child {
+                st.panels.viewing = Some("ses_child".into());
+            }
+            if matches!(control, "card" | "answer") {
+                st.asks.push(Ask::Permission(PermissionAsk {
+                    key: crate::opencode_chat::types::AskKey {
+                        session: "ses_01".into(),
+                        id: "ask".into(),
+                        revision: 1,
+                    },
+                    subagent: None,
+                    action: "edit".into(),
+                    resources: vec!["src/main.rs".into()],
+                    save: vec![],
+                    message: None,
+                    incomplete: false,
+                }));
+            }
+            port.push_status(st.clone());
+            pane.drain();
+            draw_frame(&mut pane, &dark_pal(), 1100., 760., 1., now);
+            if !child {
+                let conv = pane.layout.conv;
+                click(&mut pane, conv, now);
+            }
+            let armed = Instant::now() + Duration::from_secs(1);
+            let key = |p: &mut OpenCodePane, k, mods| {
+                p.key(Some(&k), mods, None, false, armed);
+            };
+            match control {
+                "find" => {
+                    key(
+                        &mut pane,
+                        KeyName::Char('f'),
+                        Mods { ctrl: true, shift: !mdshared_ui::keys::MAC, ..Default::default() },
+                    );
+                    assert!(pane.find_focused());
+                    key(&mut pane, KeyName::Escape, Mods::default());
+                    assert!(pane.ui.find().is_none());
+                }
+                "picker" => {
+                    let model = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+                    click(&mut pane, model, now);
+                    assert!(pane.popup_open());
+                    key(&mut pane, KeyName::Escape, Mods::default());
+                    assert!(!pane.popup_open());
+                }
+                _ => {
+                    key(&mut pane, KeyName::Tab, Mods::default());
+                    assert!(pane.asks.has_focus());
+                    if control == "answer" {
+                        key(&mut pane, KeyName::Enter, Mods::default());
+                        let commands = port.take_commands();
+                        assert!(
+                            matches!(commands.as_slice(), [Command::Permission { .. }]),
+                            "{commands:?}, child={child}"
+                        );
+                        st.asks.clear();
+                        port.push_status(st);
+                        pane.drain();
+                    } else {
+                        key(&mut pane, KeyName::Tab, Mods { shift: true, ..Default::default() });
+                    }
+                    assert!(!pane.asks.has_focus());
+                }
+            }
+            let bottom = pane.ui.offset();
+            key(&mut pane, KeyName::PageUp, Mods::default());
+            assert!(pane.ui.offset() < bottom && pane.ui.offset() > 0., "{control}, child={child}");
+            key(&mut pane, KeyName::Home, Mods::default());
+            assert_eq!(pane.ui.offset(), 0.);
+        }
+    }
+}
+
+#[test]
+fn find_returns_to_the_root_draft_when_opened_from_the_composer() {
+    let now = Instant::now();
+    let mut pane = navigation_pane(&FakePort::new(), now);
+    let bottom = pane.ui.offset();
+    pane.key(
+        Some(&KeyName::Char('f')),
+        Mods { ctrl: true, shift: !mdshared_ui::keys::MAC, ..Default::default() },
+        None,
+        false,
+        now,
+    );
+    assert!(pane.find_focused());
+    for name in [KeyName::Escape, KeyName::Home] {
+        pane.key(Some(&name), Mods::default(), None, false, now);
+    }
+    pane.text("!", now);
+    assert_eq!(pane.draft(), "abc\ndef\n!ghi");
+    assert_eq!(pane.ui.offset(), bottom);
+}
+
+#[test]
+fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
+    use crate::opencode_chat::panels::Child;
+    use crate::view::chat::Side;
+    let now = Instant::now();
+    let draw = |pane: &mut OpenCodePane| {
+        draw_frame(pane, &dark_pal(), 1100., 700., 1., now);
+    };
+    let navigate = |pane: &mut OpenCodePane| {
+        let bottom = pane.ui.offset();
+        pane.key(Some(&KeyName::PageUp), Mods::default(), None, false, now);
+        assert!(pane.ui.offset() > 0. && pane.ui.offset() < bottom, "PageUp in {:?}", pane.model.agent);
+        pane.key(Some(&KeyName::Home), Mods::default(), None, false, now);
+        assert_eq!(pane.ui.offset(), 0.);
+    };
+    for escape in [true, false] {
+        let port = FakePort::new();
+        let mut pane = navigation_pane(&port, now);
+        let mut st = ready_status();
+        st.panels.children.push(Child { id: "ses_child".into(), name: "general".into(), ..Default::default() });
+        port.push_status(st.clone());
+        pane.drain();
+        draw(&mut pane);
+        let agents = pane.panel.tab_rect(Side::Agents).unwrap();
+        click(&mut pane, agents, now);
+        draw(&mut pane);
+        let conv = pane.layout.conv;
+        click(&mut pane, conv, now);
+        let child = pane.panel.child_rect().unwrap();
+        click(&mut pane, child, now);
+        assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
+        let switch = |pane: &mut OpenCodePane, viewing: Option<String>| {
+            let mut status = st.clone();
+            status.panels.viewing = viewing;
+            port.push(Update::Items {
+                message_ids: Arc::new((1..=50).map(|i| (i, format!("m{i}"))).collect()),
+                reset: true,
+                upsert: (1..=50)
+                    .map(|offset| (ItemId { offset, block: 0 }, prompt_item("A transcript message")))
+                    .collect(),
+                remove: vec![],
+            });
+            port.push_status(status);
+            pane.drain();
+            draw(pane);
+        };
+        switch(&mut pane, Some("ses_child".into()));
+        navigate(&mut pane);
+        if escape {
+            pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+        } else {
+            let back = pane.ui.test_back_rect().unwrap();
+            click(&mut pane, back, now);
+        }
+        assert_eq!(port.take_commands(), vec![Command::ViewChild(None)]);
+        switch(&mut pane, None);
+        navigate(&mut pane);
+    }
+}
+
+#[test]
 fn agents_tab_opens_read_only_and_preserves_root_draft() {
     use crate::opencode_chat::panels::{Child, ChildState};
     use crate::view::chat::Side;
@@ -2790,7 +3195,10 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     port.push_status(st.clone());
     let mut root = sample_items();
     root.extend((1..30).map(|i| (ItemId { offset: 100 + i * 10, block: 0 }, assistant_item("A long conversation."))));
-    port.push(Update::Items { reset: true, upsert: root.clone(), remove: vec![] });
+    let ids = Arc::new(
+        root.iter().map(|(id, _)| (id.offset, format!("m{}", id.offset))).collect::<std::collections::BTreeMap<_, _>>(),
+    );
+    port.push(Update::Items { message_ids: ids.clone(), reset: true, upsert: root.clone(), remove: vec![] });
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "keep this".into());
     let now = Instant::now();
     for side in [Side::Shells, Side::Tasks, Side::Files, Side::Agents] {
@@ -2814,12 +3222,12 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     let height = pane.ui.test_content_height();
     let editor = pane.composer.layout.editor;
     click(&mut pane, editor, now);
-    assert!(!pane.conv_focused);
+    assert!(!pane.ui.focused);
     let r = pane.panel.child_rect().unwrap();
     click(&mut pane, r, now);
     assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
     st.panels.viewing = Some("ses_child".into());
-    port.push(Update::Items { reset: true, upsert: vec![], remove: vec![] });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: vec![], remove: vec![] });
     port.push_status(st.clone());
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
@@ -2832,15 +3240,47 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
 
     st.panels.viewing = None;
     st.panels.children[0].state = ChildState::Unknown;
-    port.push(Update::Items { reset: true, upsert: root, remove: vec![] });
+    port.push(Update::Items { message_ids: ids, reset: true, upsert: root, remove: vec![] });
     port.push_status(st);
     pane.drain();
     draw(&mut pane);
     assert_eq!(pane.ui.offset(), 0.);
     assert!(pane.ui.test_edit_card_rect().is_some());
     assert_eq!(pane.ui.test_content_height(), height);
-    assert!(!pane.conv_focused);
+    assert!(!pane.ui.focused);
     assert!(pane.working_deadline.is_none());
+}
+
+#[test]
+fn back_from_child_restores_root_message_after_prepend_and_resize() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    let now = Instant::now();
+    let mut pane = navigation_pane(&port, now);
+    pane.wheel(300., 200., 0., 1000., now);
+    let old = pane.anchor().unwrap();
+    let mut st = ready_status();
+    st.panels.viewing = Some("ses_child".into());
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: vec![], remove: vec![] });
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 750., 700., 1., now);
+    assert_eq!(pane.anchor().unwrap().message, old.message);
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::ViewChild(None)]);
+    st.panels.viewing = None;
+    port.push(Update::Items {
+        message_ids: Arc::new((-10i64..=50).map(|i| ((i + 100) as u64, format!("m{i}"))).collect()),
+        reset: true,
+        upsert: (90..=150).map(|offset| (ItemId { offset, block: 0 }, prompt_item("A transcript message"))).collect(),
+        remove: vec![],
+    });
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 750., 700., 1., now);
+    let restored = pane.anchor().unwrap();
+    assert_eq!(restored.message, old.message);
+    assert_eq!(restored.delta, old.delta);
 }
 
 #[test]
@@ -2860,7 +3300,7 @@ fn child_reader_disables_editor_menu_popup_ime_and_wheel() {
     assert!(pane.composer.popup_open());
     st.panels.viewing = Some("ses_child".into());
     let items = (1..60).map(|offset| (ItemId { offset, block: 0 }, assistant_item("Text"))).collect();
-    port.push(Update::Items { reset: true, upsert: items, remove: vec![] });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: vec![] });
     port.push_status(st);
     pane.drain();
     draw(&mut pane);

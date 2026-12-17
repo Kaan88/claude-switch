@@ -259,7 +259,19 @@ impl AppState {
             .shown()
             .map(|t| (super::drawer_panes::labels(t), t.focused_pane()))
             .filter(|(entries, _)| !entries.is_empty());
-        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
+        let Some(tab) = self.tabs.shown_mut() else { return frame };
+        let Some(pane) = tab.pane.as_mut() else { return frame };
+        if pane.model.loaded
+            && tab.memory.asleep().is_none()
+            && !tab.stream.as_ref().is_some_and(|s| s.waiting.is_some())
+            && let Some(anchor) = &tab.chat_anchor
+        {
+            if pane.pinned_id() == Some(anchor.session.as_str()) {
+                pane.ui.restore_history(&pane.model, &mut tab.chat_anchor);
+            } else {
+                tab.chat_anchor = None;
+            }
+        }
         let chat = &mut pane.chat;
         // The box grows with the draft: wrap it at the box's width, then lay out for its rows.
         let before = chat.editor.rows.len();
@@ -323,7 +335,8 @@ impl AppState {
         } else {
             chat.terminal_card.shown().then(|| mdshared_ui::anim::Id::new("terminal"))
         };
-        pane.ui.motion.begin(now, motion, &pane.model, queued.messages.len() + queued.pending.len(), card);
+        let visible = !pane.ui.working_covered && !pane.ui.overlay_open() && chat.drawer == Drawer::Closed;
+        pane.ui.motion.begin(now, motion && visible, &pane.model, queued.messages.len() + queued.pending.len(), card);
         pane.ui.set_queued(queued);
         chat.queued_painted = chat.stream_queued.iter().map(|q| q.uuid.clone()).collect();
         // An empty conversation: the greeting of a new session (drawn below), or a quiet line

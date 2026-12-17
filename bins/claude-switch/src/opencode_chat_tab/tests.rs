@@ -117,7 +117,7 @@ impl ChatPane for SpyPane {
         false
     }
 
-    fn wheel(&mut self, _now: Instant, _x: f32, _y: f32, dx: f32, dy: f32, _mods: Mods) -> bool {
+    fn wheel(&mut self, _now: Instant, _x: f32, _y: f32, dx: f32, dy: f32, _precise: bool) -> bool {
         self.log.borrow_mut().wheels.push((dx, dy));
         true
     }

@@ -526,6 +526,14 @@ pub struct Chat {
 }
 
 impl Chat {
+    pub(super) fn control_has_keys(&self) -> bool {
+        self.enabled
+            && (self.question.focus
+                || self.question.focus_target.is_some()
+                || self.commands.open
+                || self.popups.open.is_some())
+    }
+
     /// Moves a live composer to a replacement pane, including pictures omitted from disk drafts.
     pub(crate) fn take_composer_from(&mut self, previous: &mut Chat) {
         self.editor = std::mem::take(&mut previous.editor);

@@ -41,6 +41,19 @@ again after a restart, live answers and reasoning, tool cards, message box and S
 questions, model and agent choice, project session search, and the same session in OpenCode's terminal
 as the fallback. There is no web view or OpenCode crate dependency.
 
+## Waiting for you
+
+OpenCode follows the same notification setting as Claude. A permission or question from
+the chat or a confirmed subagent, the end of a running turn (including failure), or a
+deleted session can mark a background tab or a tab in an unfocused window. The notice
+uses the tab name and “Waiting for you”. It includes no question, answer or error details.
+Looking at the tab clears its mark. Answering or rejecting the last request also clears
+it. Starting the next turn clears a completion mark while preserving unseen requests.
+On restart, the saved tab remembers outstanding request IDs, their sessions, kinds and whether
+they were seen. An unseen request gets its mark back when confirmed, without a second notice.
+Terminal mode relies on a bell from OpenCode. The saved terminal tab keeps the chat's request
+acknowledgements for when the same session reopens.
+
 ## Opening a session
 
 - Choose **New OpenCode tab…** in the top bar’s **⋯** menu or the command palette (Ctrl+K).
@@ -51,6 +64,9 @@ as the fallback. There is no web view or OpenCode crate dependency.
   the default alone. Switch asks once before launching `opencode --session`, which can replace a
   running server of another version. A blank chat starts a fresh terminal. Wait for pending sends
   (including **Send again**) and Take Back requests to be confirmed before switching.
+- When you switch back to the same chat, Switch restores the top message and your position
+  within it. It can load up to ten earlier pages to find the message. If the message is
+  unavailable or you choose another session, the chat follows the latest message.
 - The terminal keeps the draft, including text returned by Take Back, and unsent messages with
   their original IDs. Choose the same conversation in the project picker to recover them without
   sending. If you have unfinished work, choosing another conversation or typing a new message

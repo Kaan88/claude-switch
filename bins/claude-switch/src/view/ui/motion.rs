@@ -82,6 +82,16 @@ impl Entrance {
     }
 }
 
+/// Only allocated for discrete notches. The window animator schedules
+/// frames at the monitor rate. This per-pane animator samples the toolkit
+/// spring on those same frames, without sharing targets across tabs.
+#[derive(Default)]
+struct Wheel {
+    to_bottom: bool,
+    scroll: mdshared_ui::scroll::SmoothScroll,
+    anim: anim::Animator,
+}
+
 struct Glide {
     from: f32,
     to: f32,
@@ -111,6 +121,7 @@ pub(in crate::view) struct ChatMotion {
     last: Option<ItemId>,
     revision: Option<u64>,
     answer: Option<(Id, usize, usize)>,
+    wheel: Option<Box<Wheel>>,
     glide: Option<Glide>,
     bottom: Option<f32>,
     arrivals: Vec<Arrival>,
@@ -141,7 +152,8 @@ impl ChatMotion {
                 ..Self::default()
             };
         }
-        self.generation = model.loaded.then_some(model.generation);
+        // The first frame back must baseline any changes since the last hidden paint.
+        self.generation = (enabled && model.loaded).then_some(model.generation);
         self.now = enabled.then_some(now);
         self.moving = false;
         if queued > self.queued {
@@ -183,14 +195,62 @@ impl ChatMotion {
         let Some(now) = self.now else { return 1.0 };
         self.moving = true;
         let age = now.saturating_duration_since(*self.pulse.get_or_insert(now));
-        0.89 + 0.11 * (age.as_secs_f32() * std::f32::consts::TAU / PULSE.as_secs_f32()).cos()
+        0.86 + 0.14 * (age.as_secs_f32() * std::f32::consts::TAU / PULSE.as_secs_f32()).cos()
     }
 
     pub(super) fn gliding(&self) -> bool {
         self.glide.is_some()
     }
 
+    pub(super) fn notch(&mut self, offset: f32, max: f32, dy: f32) -> Option<bool> {
+        let now = self.now?;
+        let wheel = self.wheel.get_or_insert_with(|| {
+            let mut wheel = Box::<Wheel>::default();
+            wheel.anim.begin_frame(now);
+            wheel.scroll.jump_to(offset, max, 0.);
+            wheel.scroll.offset(&mut wheel.anim, "wheel", max, 0.);
+            wheel.anim.end_frame();
+            wheel
+        });
+        let changed = wheel.scroll.scroll_by(-dy, max, 0.);
+        wheel.to_bottom = wheel.scroll.target() >= max - 1.;
+        if changed {
+            self.glide = None;
+            self.bottom = None;
+        }
+        Some(changed)
+    }
+
+    pub(super) fn shift_wheel(&mut self, delta: f32) {
+        if let Some(wheel) = &mut self.wheel {
+            wheel.scroll.shift_by(&mut wheel.anim, "wheel", delta);
+        }
+    }
+
+    pub(super) fn targets_bottom(&self) -> bool {
+        self.wheel.as_ref().is_some_and(|wheel| wheel.to_bottom)
+    }
+
+    pub(super) fn wheel_offset(&mut self, max: f32) -> Option<(f32, bool)> {
+        let wheel = self.wheel.as_mut()?;
+        if wheel.to_bottom {
+            // Keep the destination attached to the end while streaming.
+            wheel.scroll.scroll_to(max, max, 0.);
+        }
+        wheel.anim.begin_frame(self.now?);
+        let offset = wheel.scroll.offset(&mut wheel.anim, "wheel", max, 0.);
+        let done = wheel.scroll.at_rest(&wheel.anim, "wheel");
+        wheel.anim.end_frame();
+        if done {
+            self.wheel = None;
+        } else {
+            self.moving = true;
+        }
+        Some((offset, done))
+    }
+
     pub(super) fn cancel_follow(&mut self) {
+        self.wheel = None;
         self.glide = None;
         self.bottom = None;
     }
@@ -338,4 +398,4 @@ impl Layers {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(in crate::view) use tests::check_frames;
+pub(in crate::view) use tests::{ScrollInput, check_frames, measure_scroll, working_frames, working_prompt};

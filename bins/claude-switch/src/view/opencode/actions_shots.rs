@@ -29,6 +29,7 @@ const WIN_H: f32 = 640.0;
 
 #[derive(Clone, Default)]
 struct ShotPort {
+    earlier: Arc<std::sync::atomic::AtomicUsize>,
     updates: Arc<Mutex<VecDeque<Update>>>,
 }
 
@@ -39,7 +40,10 @@ impl ShotPort {
 }
 
 impl Port for ShotPort {
-    fn send(&self, _command: Command) -> bool {
+    fn send(&self, command: Command) -> bool {
+        if matches!(command, Command::Earlier) {
+            self.earlier.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         true
     }
 
@@ -155,7 +159,7 @@ fn seed_conversation(port: &ShotPort, include_compaction: bool) {
             },
         },
     ));
-    port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
+    port.push(Update::Items { message_ids: Default::default(), reset: true, upsert: items, remove: Vec::new() });
 }
 
 fn render_pane_at(pane: &mut OpenCodePane, pal: &Palette, now: Instant) -> Bitmap {
@@ -280,7 +284,7 @@ fn opencode_actions_shots() {
             });
             port.push(Update::Status(Box::new(st)));
             // Only the turn before the revert boundary is visible.
-            port.push(Update::Items {
+            port.push(Update::Items { message_ids:Default::default(),
                 reset: true,
                 upsert: vec![
                     (
@@ -360,6 +364,219 @@ fn opencode_switch_shots() {
         }
         bmp.write_png(&dir.join(format!("switch-{name}.png"))).unwrap();
     }
+}
+
+#[test]
+#[ignore = "release frame diagnostic"]
+fn opencode_scroll_pacing() {
+    let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
+    pane.status = base_status();
+    crate::view::ui::motion::measure_scroll("opencode", |p, area, now, input| {
+        input.apply(&mut pane.ui, &mut pane.model);
+        pane.draw(p, &DARK, area, now, true, true);
+        (pane.ui.offset(), pane.animating())
+    });
+}
+
+#[test]
+fn review_timer_leaves_status_for_the_hub_wake() {
+    let port = ShotPort::default();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    port.push(Update::Status(Box::new(Status { deleted: true, ..base_status() })));
+    pane.tick(Instant::now());
+    assert!(pane.drain());
+    assert!(pane.status.deleted);
+}
+
+#[test]
+fn anchor_pages_back_to_the_wire_message_after_reattaching() {
+    use crate::opencode_chat_tab::ChatPane;
+    use std::sync::atomic::Ordering::Relaxed;
+    fn page(port: &ShotPort, first: u64, end: u64, total: u64, base: u64, result: u64) {
+        let upsert = (first..end)
+            .map(|i| {
+                (
+                    ItemId { offset: base + i, block: 0 },
+                    Item {
+                        timestamp: None,
+                        kind: ItemKind::Prompt {
+                            text: format!("Passage {i}"),
+                            uuid: Some(format!("m{i}")),
+                            pastes: vec![],
+                            pictures: vec![],
+                            synthetic: false,
+                            queued: false,
+                        },
+                    },
+                )
+            })
+            .collect();
+        port.push(Update::Items {
+            message_ids: Arc::new((first..total).map(|i| (base + i, format!("m{i}"))).collect()),
+            reset: result == 0,
+            upsert,
+            remove: vec![],
+        });
+        port.push(Update::Status(Box::new(Status { has_earlier: first > 0, earlier_result: result, ..base_status() })));
+    }
+    let port = ShotPort::default();
+    let mut old = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
+    page(&port, 100, 200, 200, 0, 0);
+    old.drain();
+    old.model.earlier();
+    old.flush_earlier();
+    assert_eq!(port.earlier.load(Relaxed), 1);
+    page(&port, 0, 100, 200, 0, 1);
+    old.drain();
+    render_pane(&mut old, &DARK);
+    assert!(old.ui.wheel(300., 200., 1e7));
+    assert!(old.ui.wheel(300., 200., -300.));
+    let mut anchor = old.anchor();
+    let key = anchor.as_ref().unwrap().message.clone();
+    let delta = anchor.as_ref().unwrap().delta;
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
+    // Another 25 prompts arrived while in Terminal. All local offsets changed.
+    for (first, end, result) in [(125, 225, 0), (25, 125, 1), (0, 25, 2)] {
+        page(&port, first, end, 225, 500, result);
+        pane.drain();
+        pane.restore_anchor(&mut anchor);
+        pane.restore_anchor(&mut anchor);
+        render_pane(&mut pane, &DARK);
+        assert_eq!(port.earlier.load(Relaxed), if first == 125 { 2 } else { 3 });
+    }
+    assert!(anchor.is_none());
+    assert_eq!(pane.anchor().unwrap().message, key);
+    assert_eq!(pane.anchor().unwrap().delta, delta);
+    // Navigate while the first earlier request is outstanding. A status-only
+    // wake must leave the wheel spring running and later history must not jump.
+    let mut destination = None;
+    for precise in [true, false] {
+        let mut pending = old.anchor();
+        let mut reader = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
+        page(&port, 100, 200, 200, 500, 0);
+        reader.drain();
+        reader.restore_anchor(&mut pending);
+        assert!(pending.is_some());
+        let mut bmp = Bitmap::new(1760, 1280);
+        let mut gfx = Gfx::new();
+        let now = Instant::now();
+        let mut paint = |pane: &mut OpenCodePane, t| {
+            pane.draw(
+                &mut Painter::new(&mut bmp, &mut gfx, SCALE),
+                &DARK,
+                Rect::new(0., 0., WIN_W, WIN_H),
+                t,
+                true,
+                true,
+            )
+        };
+        paint(&mut reader, now);
+        let bottom = reader.ui.offset();
+        assert!(ChatPane::wheel(&mut reader, now, 300., 200., 0., 120., precise));
+        port.push(Update::Status(Box::new(Status { title: Some("renamed".into()), ..reader.status.clone() })));
+        reader.drain();
+        reader.restore_anchor(&mut pending);
+        assert!(pending.is_none());
+        paint(&mut reader, now + Duration::from_millis(1));
+        paint(&mut reader, now + Duration::from_millis(20));
+        let after = reader.ui.offset();
+        assert!(after < bottom);
+        if !precise {
+            assert!(after > bottom - 120.);
+        }
+        if precise {
+            destination = reader.anchor().unwrap().message;
+        }
+        page(&port, 0, 100, 200, 500, 1);
+        reader.drain();
+        reader.restore_anchor(&mut pending);
+        paint(&mut reader, now + Duration::from_millis(40));
+        if !precise {
+            assert!(reader.animating());
+        }
+        for i in 3..=40 {
+            paint(&mut reader, now + Duration::from_millis(i * 20));
+        }
+        assert_eq!(reader.anchor().unwrap().message, destination);
+    }
+    let mut missing = old.anchor();
+    missing.as_mut().unwrap().message = Some("deleted".into());
+    let mut fresh = OpenCodePane::new(Box::new(port.clone()), PathBuf::new(), String::new());
+    page(&port, 0, 100, 100, 0, 0);
+    fresh.drain();
+    fresh.restore_anchor(&mut missing);
+    render_pane(&mut fresh, &DARK);
+    assert!(missing.is_none() && fresh.reading_offset().is_none());
+}
+
+#[test]
+fn review_opencode_terminal_round_trip() {
+    use crate::opencode_chat::types::{Attach, SessionTarget};
+    use crate::opencode_chat_tab::HostAction;
+    for following in [true, false] {
+        let mut app = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+        let folder = app.sessions[0].cwd.clone();
+        app.opencode_pane_factory = Some(Box::new(move |a, _, _| {
+            let mut pane = OpenCodePane::with_attach(Box::new(ShotPort::default()), a, String::new());
+            pane.status = base_status();
+            pane.status.loaded = true;
+            pane.message_ids = Arc::new((0..20).map(|i| (i, format!("m{i}"))).collect());
+            crate::view::ui::motion::ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
+            render_pane(&mut pane, &DARK);
+            Box::new(pane)
+        }));
+        let id = app
+            .open_opencode_chat_tab(
+                Attach { folder: folder.clone(), session: Some("ses_demo".into()), ..Default::default() },
+                None,
+            )
+            .unwrap();
+        let pane = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        if !following {
+            assert!(pane.wheel(Instant::now(), 300., 200., 0., 200., true));
+        }
+        let old = pane.reading_offset();
+        assert_eq!(old.is_none(), following);
+        app.confirm_open_opencode_terminal(id, "ses_demo".into(), folder, true);
+        assert!(!app.tabs.get(id).unwrap().is_opencode_chat());
+        app.flip_opencode(id);
+        app.apply_opencode_actions(
+            id,
+            Instant::now(),
+            vec![HostAction::OpenSession(Some(SessionTarget { id: "ses_demo".into(), project: None }))],
+        );
+        let pane = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        let mut bmp = Bitmap::new(1760, 1280);
+        let mut gfx = Gfx::new();
+        let scheme = crate::termtheme::scheme("auto", &DARK);
+        let ctx = crate::opencode_chat_tab::DrawCtx {
+            now: Instant::now(),
+            mouse: (-1., -1.),
+            focused: true,
+            usage_open: false,
+            motion: true,
+            blink: None,
+            diff: crate::view::look::Diff::from_ansi(&scheme.ansi),
+            scheme,
+            reading: Default::default(),
+            high_contrast: false,
+        };
+        assert!(!pane.draw(&mut Painter::new(&mut bmp, &mut gfx, SCALE), &DARK, Rect::new(0., 0., WIN_W, WIN_H), ctx));
+        assert_eq!(pane.reading_offset(), old);
+    }
+}
+
+#[test]
+fn opencode_working_frames() {
+    let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
+    pane.status = base_status();
+    pane.status.run = RunState::Running;
+    crate::view::ui::motion::working_prompt(&mut pane.model);
+    crate::view::ui::motion::working_frames("opencode", |p, pal, area, now| {
+        pane.draw(p, pal, area, now, true, true);
+        pane.ui.working_visible
+    });
 }
 
 #[test]

@@ -371,6 +371,9 @@ pub struct RequestList {
 pub struct Status {
     pub link: LinkState,
     pub run: RunState,
+    /// Survives adjacent status updates being coalesced, even a whole fast turn.
+    pub turn_number: u64,
+    pub deleted: bool,
     pub session: Option<String>,
     pub project: Option<String>,
     pub title: Option<String>,
@@ -390,6 +393,9 @@ pub struct Status {
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
     pub request_lists: std::sync::Arc<RequestLists>,
+    /// Changes on reconnect or a page reply, even if it contained no new items.
+    pub earlier_result: u64,
+    pub earlier_failed: bool,
     /// Older messages can be loaded ([`Command::Earlier`]).
     pub has_earlier: bool,
     /// The conversation was read at least once (it may be empty).
@@ -411,6 +417,8 @@ pub enum Update {
     /// Changes to the conversation. With `reset`, everything shown before goes first. Ids stay the
     /// same for the same message part as long as there is no reset.
     Items {
+        /// Snapshot shared across deltas. A new attachment can assign new offsets.
+        message_ids: std::sync::Arc<std::collections::BTreeMap<u64, String>>,
         reset: bool,
         upsert: Vec<(ItemId, Item)>,
         remove: Vec<ItemId>,

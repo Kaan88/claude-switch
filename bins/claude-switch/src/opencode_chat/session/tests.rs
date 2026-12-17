@@ -17,6 +17,7 @@ struct Harness {
     chat: Chat,
     now: Instant,
     items: BTreeMap<ItemId, Item>,
+    message_ids: std::sync::Arc<BTreeMap<u64, String>>,
     status: Status,
     put_backs: Vec<String>,
     pending: Vec<(u64, Request)>,
@@ -32,6 +33,7 @@ impl Harness {
             chat: Chat::new(attach),
             now: Instant::now(),
             items: BTreeMap::new(),
+            message_ids: Default::default(),
             status: Status::default(),
             put_backs: Vec::new(),
             pending: Vec::new(),
@@ -50,7 +52,8 @@ impl Harness {
                     self.pending.push((*ticket, request.clone()));
                     self.all_calls.push(request.clone());
                 }
-                Effect::Update(Update::Items { reset, upsert, remove }) => {
+                Effect::Update(Update::Items { reset, upsert, remove, message_ids }) => {
+                    self.message_ids = message_ids.clone();
                     if *reset {
                         self.resets += 1;
                         self.items.clear();
@@ -152,6 +155,72 @@ impl Harness {
     fn ask_key(&self, id: &str) -> crate::opencode_chat::types::AskKey {
         self.status.asks.iter().find(|a| a.id() == id).expect("ask present").key().clone()
     }
+}
+
+#[test]
+fn opencode_attention_requests_are_once_per_kind_session_and_id() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    let mut a = crate::attention::TabAttention::default();
+    h.feed(Input::Event {generation:1,event:json!({"id":"child","type":"session.created","data":{"sessionID":"ses_child","parentID":"ses_root","title":"sub"}})});
+    for sid in ["ses_other", "ses_root", "ses_child"] {
+        for (ask, reply) in [("permission.asked", "permission.replied"), ("form.created", "form.rejected")] {
+            let data = json!({"sessionID":sid,"id":"same","action":"shell","resources":["ls"],"save":[],"title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]});
+            h.feed(Input::Event { generation: 1, event: json!({"id":format!("{sid}-{ask}"),"type":ask,"data":data}) });
+            assert_eq!(a.observe_chat(&h.status, false), sid != "ses_other", "{sid} {ask}");
+            assert!(!a.observe_chat(&h.status, false));
+            assert_eq!(a.marked, sid != "ses_other");
+            h.feed(Input::Event {generation:1,event:json!({"id":format!("{sid}-{reply}"),"type":reply,"data":{"sessionID":sid,"id":"same","requestID":"same"}})});
+            assert!(!a.observe_chat(&h.status, false));
+            assert!(!a.marked);
+        }
+    }
+}
+
+#[test]
+fn review_buffered_turn_notifies() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    for event in ["session.execution.started", "session.execution.succeeded"] {
+        h.feed(Input::Event { generation: 1, event: json!({"id":event,"type":event,"data":{"sessionID":"ses_root"}}) });
+    }
+    h.reply_all_sync_empty("ses_root");
+    assert!(crate::attention::TabAttention::default().observe_chat(&h.status, false));
+}
+
+#[test]
+fn opencode_attention_ends_errors_restart_and_deletion() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    let mut a = crate::attention::TabAttention::default();
+    assert!(!a.observe_chat(&h.status, false));
+    for (i, event) in [
+        "session.execution.started",
+        "session.execution.succeeded",
+        "session.execution.started",
+        "session.execution.failed",
+        "session.execution.started",
+        "session.execution.succeeded",
+        "session.deleted",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({"id":format!("e{i}"),"type":event,"data":{"sessionID":"ses_root"}}),
+        });
+        if i == 0 {
+            continue;
+        } // first start and finish coalesced by the hub
+        assert_eq!(a.observe_chat(&h.status, i == 5), matches!(i, 1 | 3 | 6), "{event}");
+        assert!(!a.observe_chat(&h.status, false));
+        assert_eq!(a.marked, matches!(i, 1 | 3 | 6));
+    }
+    assert!(!a.observe_chat(&h.status, true));
+    assert!(!a.marked);
 }
 
 fn send_cmd(text: &str) -> Command {
@@ -1613,6 +1682,18 @@ fn tool_output_truncated_visibly_at_256_kib() {
 }
 
 #[test]
+fn replacement_snapshot_refreshes_reused_offsets() {
+    let mut conversation = super::reducer::Conversation::default();
+    for id in ["old", "new"] {
+        conversation.apply_newest_snapshot(&json!({"data":[{"id":id,"type":"user","text":"same"}]}), 1, None);
+        let Some(Update::Items { message_ids, upsert, .. }) = conversation.take_update() else {
+            panic!("missing replacement")
+        };
+        assert_eq!(message_ids[&upsert[0].0.offset], id);
+    }
+}
+
+#[test]
 fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
     let mut h = Harness::new(attach_session("ses_001"));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
@@ -1633,6 +1714,7 @@ fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
     }
     assert!(h.status.has_earlier);
     let m2_id_before = *h.items.keys().next().unwrap();
+    let before = h.status.earlier_result;
 
     h.feed(Input::Command(Command::Earlier));
     let (et, req) = h.take_call(|r| matches!(r, Request::Messages { cursor: Some(_), .. })).expect("earlier call");
@@ -1645,6 +1727,9 @@ fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
         })),
     );
     assert!(!h.status.has_earlier);
+    assert_eq!(h.message_ids[&m2_id_before.offset], "m2");
+    assert_eq!(h.message_ids[&h.items.keys().next().unwrap().offset], "m1");
+    assert_eq!(h.status.earlier_result, before + 1);
     assert_eq!(h.resets, 0, "Earlier must not trigger reset");
     let keys: Vec<ItemId> = h.items.keys().copied().collect();
     assert_eq!(keys.len(), 2);
@@ -1816,10 +1901,15 @@ fn all_tool_types_map_names_and_multi_hunk_diff_and_only_changed_items_emitted()
     h.feed(Input::Event { generation: 2, event: json!({"id": "s2", "type": "session.text.started", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_live", "ordinal": 0}}) });
     let effects = h.feed(Input::Event { generation: 2, event: json!({"id": "s3", "type": "session.text.delta", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_live", "ordinal": 0, "delta": "hi"}}) });
     let items_update = effects.iter().find_map(|e| match e {
-        Effect::Update(Update::Items { reset, upsert, remove }) => Some((*reset, upsert.len(), remove.len())),
+        Effect::Update(Update::Items { reset, upsert, remove, .. }) => Some((*reset, upsert.len(), remove.len())),
         _ => None,
     });
     assert_eq!(items_update, Some((false, 1, 0)), "only the single changed item should be emitted");
+    assert!(h.message_ids.values().any(|id| id == "msg_live"));
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::Update(Update::Status(_)))),
+        "message IDs must travel with the transcript without an extra status"
+    );
 }
 
 #[test]
@@ -3566,6 +3656,17 @@ fn paged_descendants_are_confirmed_before_reading_and_child_stream_is_isolated()
     h.feed(Input::Command(Command::ViewChild(Some("ses_three".into()))));
     let (history, _) = h.take_call(|r| matches!(r,Request::Messages{session,..} if session=="ses_three")).unwrap();
     h.reply(history, Ok(json!({"data":[]})));
+    let mut attention = crate::attention::TabAttention::default();
+    h.feed(event(
+        "permission.asked",
+        json!({"sessionID":"ses_two","id":"per_nested","action":"shell","resources":["ls"],"save":[]}),
+    ));
+    assert!(attention.observe_chat(&h.status, false));
+    assert!(attention.marked);
+    assert!(!attention.observe_chat(&h.status, false));
+    h.feed(event("permission.replied", json!({"sessionID":"ses_two","requestID":"per_nested","id":"per_nested"})));
+    assert!(!attention.observe_chat(&h.status, false));
+    assert!(!attention.marked);
     h.feed(event(
         "session.text.ended",
         json!({"sessionID":"ses_three","assistantMessageID":"msg_child","text":"private turn"}),

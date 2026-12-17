@@ -475,6 +475,8 @@ impl AppState {
         }
         if chat && let Some(pane) = &mut tab.pane {
             pane.ui.find_open();
+            pane.ui.pointer_lost();
+            return;
         } else {
             if let Some(pane) = &mut tab.pane
                 && pane.chat.enabled
@@ -602,7 +604,9 @@ impl AppState {
                 if !chat && let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
                     pane.chat.show_terminal();
                 }
-                self.clear_session_text_focus();
+                if !chat {
+                    self.clear_session_text_focus();
+                }
             }
             FindControl::Case | FindControl::Word | FindControl::Regex => self.toggle_find(control),
             FindControl::Previous => self.find_step(true),

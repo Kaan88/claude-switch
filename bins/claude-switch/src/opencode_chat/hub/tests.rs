@@ -689,7 +689,12 @@ fn chat_outbox_overflow_forces_new_generation_instead_of_dropping_single_events(
             // Emit alternating Status and Items so they don't coalesce and hit the cap of 2.
             let n = event["n"].as_u64().unwrap_or(0);
             vec![
-                Effect::Update(Update::Items { reset: false, upsert: vec![dummy_item(n, "x")], remove: vec![] }),
+                Effect::Update(Update::Items {
+                    message_ids: Default::default(),
+                    reset: false,
+                    upsert: vec![dummy_item(n, "x")],
+                    remove: vec![],
+                }),
                 Effect::Update(Update::Status(Box::new(Status { notice: Some(format!("{n}")), ..Status::default() }))),
             ]
         }
@@ -724,12 +729,22 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
     ));
     assert!(!push_coalesced(
         &mut q,
-        Update::Items { reset: false, upsert: vec![dummy_item(1, "a")], remove: vec![] },
+        Update::Items {
+            message_ids: Arc::new([(1, "first".into())].into()),
+            reset: false,
+            upsert: vec![dummy_item(1, "a")],
+            remove: vec![]
+        },
         10
     ));
     assert!(!push_coalesced(
         &mut q,
-        Update::Items { reset: false, upsert: vec![dummy_item(1, "ab"), dummy_item(2, "c")], remove: vec![] },
+        Update::Items {
+            message_ids: Arc::new([(1, "first".into()), (2, "second".into())].into()),
+            reset: false,
+            upsert: vec![dummy_item(1, "ab"), dummy_item(2, "c")],
+            remove: vec![]
+        },
         10
     ));
     assert!(!push_coalesced(&mut q, Update::PutBack { id: "draft".into(), text: "draft".into() }, 10));
@@ -741,7 +756,9 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
 
     assert_eq!(q.len(), 4);
     assert!(matches!(&q[0], Update::Status(s) if s.notice.as_deref() == Some("2")));
-    assert!(matches!(&q[1], Update::Items { upsert, .. } if upsert.len() == 2));
+    assert!(
+        matches!(&q[1], Update::Items { upsert, message_ids,.. } if upsert.len() == 2 && message_ids[&1]=="first" && message_ids[&2]=="second")
+    );
     assert_eq!(q[2], Update::PutBack { id: "draft".into(), text: "draft".into() });
     assert!(matches!(&q[3], Update::Status(s) if s.notice.as_deref() == Some("3")));
 
@@ -754,7 +771,12 @@ fn updates_coalesce_in_order_and_wakes_are_throttled() {
     for n in 1..=20 {
         coord.push_chat_update(
             1,
-            Update::Items { reset: false, upsert: vec![dummy_item(n, "delta")], remove: vec![] },
+            Update::Items {
+                message_ids: Default::default(),
+                reset: false,
+                upsert: vec![dummy_item(n, "delta")],
+                remove: vec![],
+            },
             now,
         );
     }
@@ -1028,6 +1050,7 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
     // 1. Unit check: `push_coalesced` preserves BOTH existing and incoming `PutBack` on overflow.
     let mut q = VecDeque::new();
     let item = |n: u64| Update::Items {
+        message_ids: Default::default(),
         reset: false,
         upsert: vec![(
             ItemId { offset: n, block: 0 },
@@ -1153,7 +1176,12 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
     let (wake_tx, wake_rx) = mpsc::channel();
     let (machine, _) = TestMachine::with_handler(|_, input| match input {
         Input::Resync => vec![
-            Effect::Update(Update::Items { reset: true, upsert: vec![dummy_item(1, "snapshot")], remove: vec![] }),
+            Effect::Update(Update::Items {
+                message_ids: Default::default(),
+                reset: true,
+                upsert: vec![dummy_item(1, "snapshot")],
+                remove: vec![],
+            }),
             Effect::Update(Update::Status(Box::default())),
         ],
         _ => Vec::new(),
@@ -1161,7 +1189,12 @@ fn second_overflow_with_empty_queue_wakes_and_resumes_after_drain() {
     let (mut coord, port) = coordinator_with_port(config, machine, move || wake_tx.send(()).unwrap());
 
     let now = Instant::now();
-    let delta = || Update::Items { reset: false, upsert: vec![dummy_item(2, "delta")], remove: vec![] };
+    let delta = || Update::Items {
+        message_ids: Default::default(),
+        reset: false,
+        upsert: vec![dummy_item(2, "delta")],
+        remove: vec![],
+    };
     coord.push_chat_update(1, Update::Status(Box::default()), now);
     assert_eq!(wake_rx.try_recv(), Ok(()));
     coord.push_chat_update(1, delta(), now);
@@ -1364,7 +1397,12 @@ fn overflowing_a_chat_cancels_mutations_and_waits_for_the_workers_before_recover
     coord.push_chat_update(1, Update::Status(Box::default()), now);
     coord.push_chat_update(
         1,
-        Update::Items { reset: false, upsert: vec![dummy_item(1, "overflow")], remove: vec![] },
+        Update::Items {
+            message_ids: Default::default(),
+            reset: false,
+            upsert: vec![dummy_item(1, "overflow")],
+            remove: vec![],
+        },
         now,
     );
     coord.drain_local_inputs(now);

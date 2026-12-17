@@ -12,6 +12,24 @@ use crate::view::chat::readme_shots::{Size, chat_window, frame_at};
 const SIZE: Size = Size { w: 1000.0, h: 700.0, scale: 1.0 };
 
 #[test]
+fn find_returns_to_the_previous_chat_focus() {
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let (mut app, _) = chat_window(true, &demo);
+    app.window_focused = true;
+    frame_at(&mut app, &mut Animator::new(), Instant::now(), SIZE);
+    for reader in [false, true] {
+        if reader {
+            let area = app.session_view.pane_area;
+            assert!(app.session_press(SIZE.w, Mods::default(), area.cx(), area.cy(), 1));
+        }
+        app.open_find();
+        assert!(app.find_focused());
+        assert!(app.find_key(&KeyName::Escape, Mods::default(), None));
+        assert_eq!(app.session_key(SIZE.w, &KeyName::PageUp, Mods::default()), reader);
+    }
+}
+
+#[test]
 fn the_key_goes_to_the_conversation_or_to_the_drawer_by_what_has_the_keyboard() {
     let demo = crate::demo::Transcript::new_chat().unwrap();
     let (mut app, _) = chat_window(true, &demo);

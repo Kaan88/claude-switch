@@ -117,7 +117,7 @@ impl WindowChat {
     fn drain(&mut self) {
         for update in self.port.drain() {
             match update {
-                Update::Items { reset, upsert, remove } => {
+                Update::Items { reset, upsert, remove, .. } => {
                     if reset {
                         self.items.clear();
                     }

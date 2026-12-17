@@ -1,5 +1,175 @@
 use super::*;
 
+/// Release-only diagnostic. Drive both real painters at the host's deadlines,
+/// without creating a window. Inputs are 10 Hz notches, 60 Hz precise deltas,
+/// or a new Markdown paragraph every 100 ms.
+pub(in crate::view) fn measure_scroll(
+    name: &str,
+    mut draw: impl FnMut(&mut Painter, Rect, Instant, ScrollInput) -> (f32, bool),
+) {
+    use mdshared_ui::gfx::Gfx;
+    let mut gfx = Gfx::new();
+    for scale in [1.0, 1.5] {
+        let area = Rect::new(0., 0., 1000., 720.);
+        let mut bmp = mdshared_text::Bitmap::new((area.w * scale) as _, (area.h * scale) as _);
+        for case in ["wheel", "precise", "stream"] {
+            let mut host = anim::Animator::new();
+            let mut paint = |now, input| {
+                let start = Instant::now();
+                host.begin_frame(now);
+                let mut offset = 0.;
+                chat_frame(&mut host, true, true, |_| {
+                    let (y, moving) = draw(&mut Painter::new(&mut bmp, &mut gfx, scale), area, now, input);
+                    offset = y;
+                    (None, moving.then_some(area))
+                });
+                (offset, host.end_frame(), start.elapsed())
+            };
+            paint(Instant::now(), ScrollInput::Seed(2000));
+            let (mut last, _, _) = paint(Instant::now(), ScrollInput::None);
+            let start = Instant::now();
+            let mut input_at = start;
+            let mut wake = None;
+            let mut prev = None;
+            let mut costs = Vec::new();
+            let mut intervals = Vec::new();
+            let mut n = 0;
+            let mut frames = 0;
+            let (mut streak, mut longest) = (0, 0);
+            loop {
+                let due = wake.map_or(input_at, |at: Instant| at.min(input_at));
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                let now = Instant::now();
+                if now - start >= Duration::from_secs(1) {
+                    break;
+                }
+                let animation_frame = now < input_at;
+                let input = if !animation_frame {
+                    n += 1;
+                    input_at = start + Duration::from_secs_f64(n as f64 / if case == "precise" { 60. } else { 10. });
+                    match case {
+                        "stream" => ScrollInput::Stream(n),
+                        "wheel" => ScrollInput::Wheel(mdshared_ui::host::WHEEL_LINE, false),
+                        _ => ScrollInput::Wheel(8., true),
+                    }
+                } else {
+                    ScrollInput::None
+                };
+                let (y, next, cost) = paint(now, input);
+                wake = next;
+                costs.push(cost);
+                // Only count consecutive draws driven by the host between inputs.
+                if y != last && animation_frame {
+                    streak += 1;
+                    longest = longest.max(streak);
+                } else {
+                    streak = 0;
+                }
+                if y != last {
+                    if let Some(t) = prev {
+                        intervals.push(now - t);
+                    }
+                    prev = Some(now);
+                    frames += 1;
+                    last = y;
+                }
+            }
+            assert!(frames > 1, "{name} {case}");
+            if case != "precise" {
+                assert!(
+                    longest >= 4 && frames > 2 * n,
+                    "{name} {case}: {frames} changes for {n} inputs, streak {longest}"
+                );
+            }
+            let stats = |mut v: Vec<Duration>| {
+                v.sort();
+                (v[v.len() / 2], v[v.len() * 95 / 100])
+            };
+            eprintln!(
+                "{name} {scale} {case}: {frames} changed, draw p50/p95 {:?}, interval p50/p95 {:?}",
+                stats(costs),
+                stats(intervals)
+            );
+        }
+    }
+}
+
+pub(in crate::view) enum ScrollInput {
+    Seed(u64),
+    Wheel(f32, bool),
+    Stream(usize),
+    None,
+}
+impl ScrollInput {
+    pub(in crate::view) fn apply(self, ui: &mut super::super::Ui, model: &mut Model) {
+        use claude_switch_core::transcript::{Item, ItemKind};
+        let item = |offset, markdown| {
+            (
+                ItemId { offset, block: 0 },
+                Item { timestamp: None, kind: ItemKind::Assistant { markdown, thought: false } },
+            )
+        };
+        match self {
+            Self::Seed(count) => {
+                ui.suspend_motion();
+                if ui.max > 0. {
+                    ui.wheel(300., 200., -1e7);
+                }
+                model.set_items((0..count).map(|i| {
+                    item(i, format!("Module **{i}** checked. See `src/module_{i}.rs` for the complete implementation."))
+                }));
+            }
+            Self::Wheel(dy, precise) => {
+                ui.wheel_input(300., 200., dy, precise);
+            }
+            Self::Stream(n) => {
+                let (id, row) = item(2000, "\n\nVerified the next **module** in the workspace.".repeat(n));
+                model.upsert_item(id, row);
+            }
+            Self::None => {}
+        }
+    }
+}
+
+pub(in crate::view) fn working_prompt(model: &mut Model) {
+    use claude_switch_core::transcript::{Item, ItemKind};
+    model.upsert_item(
+        ItemId { offset: 1, block: 0 },
+        Item {
+            timestamp: None,
+            kind: ItemKind::Prompt {
+                text: "How does the worker reuse its cache?".into(),
+                uuid: None,
+                pastes: vec![],
+                pictures: vec![],
+                synthetic: false,
+                queued: false,
+            },
+        },
+    );
+}
+
+pub(in crate::view) fn working_frames(
+    name: &str,
+    mut draw: impl FnMut(&mut Painter, &mdshared_ui::theme::Palette, Rect, Instant) -> bool,
+) {
+    use mdshared_ui::theme::{DARK, LIGHT};
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let start = Instant::now();
+    let area = Rect::new(0., 0., 880., 480.);
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        for (phase, age) in [("high", Duration::ZERO), ("low", PULSE / 2)] {
+            let mut bmp = mdshared_text::Bitmap::new(880, 480);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+            p.fill(area, pal.page);
+            assert!(draw(&mut p, &pal, area, start + age));
+            if let Some(dir) = std::env::var_os("WORKING_SHOTS") {
+                bmp.write_png(&std::path::PathBuf::from(dir).join(format!("{name}-{theme}-{phase}.png"))).unwrap();
+            }
+        }
+    }
+}
+
 /// Both real chat painters see the same in-memory transcript and clock. Set
 /// CHAT_MOTION_SHOTS to an existing directory to also capture the 20 ms frames.
 pub(in crate::view) fn check_frames(
@@ -112,6 +282,15 @@ A local worker can reuse the compiler and dependencies across builds. Keeping it
     let (end, moving) = frame(900, answer("\n\nAn instant update."), false, None);
     assert!(moving.is_none() && end > old);
     assert_eq!(frame(2500, None, true, None), (end, None));
+    // Last paint before hiding, then text received without another paint.
+    frame(2600, None, false, None);
+    let (shown, next) = frame(2700, answer("\n\nHidden paragraph.\n\nAnother."), true, None);
+    assert!(shown > end && next.is_none(), "{name} must return settled");
+    assert_eq!(frame(2900, None, true, None), (shown, None));
+    let (first, next) = frame(3000, answer("\n\nHidden paragraph.\n\nAnother.\n\nLive."), true, None);
+    assert_eq!(first, shown);
+    assert!(next.is_some());
+    assert!(frame(3200, None, true, None).0 > shown);
 }
 
 #[test]
@@ -213,6 +392,116 @@ fn streaming_only_fades_the_suffix_and_never_replays_on_relayout() {
 }
 
 #[test]
+fn wheel_and_follow_use_the_display_clock_and_release_it_at_rest() {
+    let model = Model::in_memory();
+    for hz in [60, 120] {
+        let interval = Duration::from_secs_f64(1. / hz as f64);
+        for wheel in [true, false] {
+            let mut host = anim::Animator::new();
+            host.set_frame_interval(interval);
+            let mut motion = ChatMotion::default();
+            let start = Instant::now();
+            motion.begin(start, true, &model, 0, None);
+            motion.follow(500., true, false);
+            if wheel {
+                assert_eq!(motion.notch(500., 500., 48.), Some(true));
+            }
+            let area = Rect::new(0., 0., 800., 600.);
+            let mut now = start;
+            let mut changed = 0;
+            let mut last = 500.;
+            loop {
+                host.begin_frame(now);
+                chat_frame(&mut host, true, true, |enabled| {
+                    motion.begin(now, enabled, &model, 0, None);
+                    let offset =
+                        if wheel { motion.wheel_offset(500.).unwrap().0 } else { motion.follow(600., true, false) };
+                    if changed > 0 && motion.moving() {
+                        assert_ne!(last, offset, "stalled at {hz} Hz");
+                    }
+                    if last != offset {
+                        changed += 1;
+                    }
+                    last = offset;
+                    (None, motion.moving().then_some(area))
+                });
+                let Some(next) = host.end_frame() else { break };
+                assert_eq!(next - now, interval);
+                assert!(next - start < interval * hz);
+                now = next;
+            }
+            assert!(changed > hz / 20, "{hz} Hz: only {changed} updates");
+            assert_eq!(last, if wheel { 452. } else { 600. });
+            assert!(!motion.moving());
+        }
+    }
+}
+
+#[test]
+fn review_wheel_tracks_a_growing_bottom() {
+    let mut ui = super::super::Ui::default();
+    ui.set_chat(true);
+    let mut model = Model::in_memory();
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(680, 300);
+    let now = Instant::now();
+    let mut frame = |ui: &mut super::super::Ui, ms, input: ScrollInput| {
+        input.apply(ui, &mut model);
+        let at = now + Duration::from_millis(ms);
+        ui.motion.begin(at, true, &model, 0, None);
+        ui.draw(
+            &mut Painter::new(&mut bmp, &mut gfx, 1.),
+            &mdshared_ui::theme::DARK,
+            Rect::new(0., 0., 680., 300.),
+            &mut model,
+            (-1., -1.),
+            at,
+            true,
+        );
+    };
+    frame(&mut ui, 0, ScrollInput::Seed(20));
+    let bottom = ui.max;
+    assert!(ui.wheel_input(100., 100., 40., true));
+    assert!(ui.wheel_input(100., 100., -48., false));
+    frame(&mut ui, 1, ScrollInput::None);
+    frame(&mut ui, 32, ScrollInput::Stream(4));
+    assert!(ui.max > bottom);
+    let mut previous = ui.offset;
+    for i in 3..=60 {
+        frame(&mut ui, i * 1000 / 60, ScrollInput::None);
+        if i <= 7 {
+            assert!(ui.offset > previous, "wheel stalled at frame {i}");
+            assert!(ui.motion.moving());
+        }
+        previous = ui.offset;
+    }
+    assert!(!ui.motion.moving());
+    assert!(ui.follow.active());
+    assert_eq!(ui.offset, ui.max);
+}
+
+#[test]
+fn precise_input_interrupts_wheel_motion_and_reduced_motion_jumps() {
+    let mut ui = super::super::Ui::default();
+    ui.set_chat(true);
+    ui.body = Rect::new(0., 0., 300., 200.);
+    ui.max = 500.;
+    ui.offset = 500.;
+    let model = Model::in_memory();
+    let now = Instant::now();
+    ui.motion.begin(now, true, &model, 0, None);
+    assert!(ui.wheel_input(10., 10., 48., false));
+    assert!(!ui.follow.active());
+    assert!(ui.wheel_input(10., 10., 3.5, true));
+    assert_eq!(ui.offset, 496.5);
+    assert!(ui.motion.wheel_offset(500.).is_none());
+    ui.motion.begin(now, false, &model, 0, None);
+    assert!(ui.wheel_input(10., 10., 48., false));
+    assert_eq!(ui.offset, 448.5);
+    assert!(!ui.motion.moving());
+}
+
+#[test]
 fn working_only_requests_frames_when_visible_with_motion() {
     let model = Model::in_memory();
     let mut motion = ChatMotion::default();
@@ -221,7 +510,7 @@ fn working_only_requests_frames_when_visible_with_motion() {
     assert_eq!(motion.working(), 1.);
     assert!(motion.moving());
     motion.begin(now + Duration::from_millis(1200), true, &model, 0, None);
-    assert!((motion.working() - 0.78).abs() < 0.001);
+    assert!((motion.working() - 0.72).abs() < 0.001);
     motion.begin(now + Duration::from_secs(2), true, &model, 0, None);
     assert!(!motion.moving());
 }
@@ -253,6 +542,50 @@ fn chat_motion_host_stops_the_pulse_when_inactive_or_hidden() {
             });
         }
         assert_eq!(host.end_frame().is_some(), active);
+    }
+}
+
+#[test]
+fn chat_motion_tab_away_preserves_reading_and_settles_cards() {
+    use super::super::{Surface, Ui};
+    use claude_switch_core::transcript::{Item, ItemKind};
+    for following in [true, false] {
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        let mut model = Model::in_memory();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let now = Instant::now();
+        let mut frame = |ui: &mut Ui, n, card| {
+            model.upsert_item(
+                ItemId { offset: 1, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Assistant { markdown: "Paragraph.\n\n".repeat(n), thought: false },
+                },
+            );
+            let mut bmp = mdshared_text::Bitmap::new(680, 300);
+            ui.motion.begin(now, true, &model, 0, card);
+            ui.draw(
+                &mut Painter::new(&mut bmp, &mut gfx, 1.),
+                &mdshared_ui::theme::DARK,
+                Rect::new(0., 0., 680., 300.),
+                &mut model,
+                (-1., -1.),
+                now,
+                true,
+            );
+        };
+        frame(&mut ui, 24, None);
+        let old = ui.max;
+        assert!(old > 100.);
+        if !following {
+            ui.scroll_to(Surface::Conversation, 100.);
+        }
+        ui.suspend_motion();
+        frame(&mut ui, 40, Some(anim::Id::new("hidden")));
+        assert!(ui.max > old);
+        assert_eq!(ui.offset, if following { ui.max } else { 100. });
+        assert!(!ui.motion.card().moving() && !ui.motion.gliding() && !ui.animating());
     }
 }
 

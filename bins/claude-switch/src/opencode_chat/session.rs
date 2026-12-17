@@ -229,6 +229,10 @@ pub struct Chat {
     connected: bool,
     generation: u64,
     run: RunState,
+    earlier_result: u64,
+    earlier_failed: bool,
+    turn_number: u64,
+    deleted: bool,
     loaded: bool,
     notice: Option<String>,
 
@@ -304,6 +308,10 @@ impl Chat {
             connected: false,
             generation: 0,
             run: RunState::Idle,
+            earlier_result: 0,
+            earlier_failed: false,
+            turn_number: 0,
+            deleted: false,
             loaded,
             notice: None,
             children: Default::default(),
@@ -435,6 +443,10 @@ impl Chat {
             return;
         }
         self.end_listing_on_disconnect();
+        // A reconnect cancels old page requests. Let a parked reader retry
+        // against the new cursor when synchronization completes.
+        self.earlier_result += 1;
+        self.earlier_failed = false;
         self.generation = generation;
         self.connected = true;
         self.session_metadata_retry_at = None;
@@ -645,6 +657,15 @@ impl Chat {
         self.apply_event(now, &event, effects);
     }
 
+    // A single snapshot reply can replay both edges of a run.
+    fn start_run(&mut self) {
+        if self.run != RunState::Running {
+            self.turn_number += 1;
+            self.deleted = false;
+            self.run = RunState::Running;
+        }
+    }
+
     fn apply_event(&mut self, now: Instant, event: &Value, effects: &mut Vec<Effect>) {
         let Some(obj) = event.as_object() else { return };
         if let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
@@ -720,6 +741,7 @@ impl Chat {
             }
             "session.deleted" => {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.deleted = true;
                     self.run = RunState::Idle;
                     self.notice = Some("This session was deleted on the OpenCode server.".to_owned());
                 }
@@ -744,7 +766,7 @@ impl Chat {
                         self.notice = None;
                     }
                     if self.run != RunState::Stopping {
-                        self.run = RunState::Running;
+                        self.start_run();
                     }
                 }
             }
@@ -811,7 +833,7 @@ impl Chat {
                         (None, None) => "Retrying after provider error.".to_owned(),
                     });
                     if self.run != RunState::Stopping {
-                        self.run = RunState::Running;
+                        self.start_run();
                     }
                 }
             }
@@ -819,7 +841,7 @@ impl Chat {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
                     self.actions.on_compaction_started(data);
                     if self.run != RunState::Stopping {
-                        self.run = RunState::Running;
+                        self.start_run();
                     }
                 }
             }
@@ -935,20 +957,20 @@ impl Chat {
                 {
                     let started_ms = data.get("started").and_then(Value::as_i64).or(created_ms);
                     let step_model = data.get("model").and_then(parse_model_ref);
+                    transcript.on_step_started(mid, step_model.clone(), started_ms);
                     if !selected {
                         if let Some(agent) = data.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                             self.agent = Some(agent.to_owned());
                         }
 
-                        if let Some(model) = step_model.clone() {
+                        if let Some(model) = step_model {
                             self.model = Some(model);
                         }
                         if self.run == RunState::Idle || self.run == RunState::Broken {
-                            self.run = RunState::Running;
+                            self.start_run();
                             self.notice = None;
                         }
                     }
-                    transcript.on_step_started(mid, step_model, started_ms);
                 }
             }
             "session.step.ended" => {
@@ -1398,6 +1420,8 @@ impl Chat {
                 if generation != self.generation {
                     return;
                 }
+                self.earlier_result += 1;
+                self.earlier_failed = result.is_err();
                 match result {
                     Ok(body) => {
                         self.children.history(self.session.as_deref().unwrap_or_default(), &body);
@@ -2156,7 +2180,7 @@ impl Chat {
                 self.notice = None;
             }
             if self.run != RunState::Stopping {
-                self.run = RunState::Running;
+                self.start_run();
             }
         } else if self.conversation.has_open_turn() {
             // Reconnected to an open turn that is no longer active (server stopped/crashed):
@@ -3069,6 +3093,8 @@ impl Chat {
         Status {
             link: self.link.clone(),
             run: self.run.clone(),
+            turn_number: self.turn_number,
+            deleted: self.deleted,
             session: self.session.clone(),
             project: self.project.clone(),
             title: self.title.clone(),
@@ -3114,6 +3140,8 @@ impl Chat {
             },
             request_lists: self.asks.lists.clone(),
             asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
+            earlier_result: self.earlier_result,
+            earlier_failed: self.earlier_failed,
             has_earlier: self
                 .children
                 .open
@@ -3167,8 +3195,8 @@ impl Chat {
     }
 
     fn flush_updates(&mut self, effects: &mut Vec<Effect>) {
-        if let Some(items_update) = self.visible().take_update() {
-            effects.push(Effect::Update(items_update));
+        if let Some(update) = self.visible().take_update() {
+            effects.push(Effect::Update(update));
         }
         // A first prompt that definitely failed belongs in the composer. A lost
         // reply is still an outbox operation and must be reconciled under its ID.

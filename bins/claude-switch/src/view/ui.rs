@@ -32,6 +32,27 @@ use rows::{HEAD, Id, Row, Rows, Style, Tone};
 use scroll::{Drag, GUTTER, Scrollbar, Surface, Visibility};
 use viewer::Overlay;
 
+/// Kept by the tab across pane replacements. No anchor means follow the end.
+#[derive(Clone)]
+pub(crate) struct ChatAnchor {
+    pub session: String,
+    row: Id,
+    pub(super) delta: f32,
+    pub message: Option<String>,
+    pub pages: u8,
+    pub waiting: Option<u64>,
+}
+
+impl ChatAnchor {
+    pub(super) const MAX_PAGES: u8 = 10;
+    pub(in crate::view) fn item(&mut self) -> &mut ItemId {
+        match &mut self.row {
+            Id::Message(id) | Id::Tool(id) | Id::Group(id) | Id::Files(id) | Id::Outputs(id) => id,
+            _ => unreachable!("only transcript rows can be anchored"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
     #[default]
@@ -82,8 +103,9 @@ enum Action {
 }
 
 pub(super) struct ChatPosition {
-    offset: f32,
-    follow: Follow,
+    focused: bool,
+    pub(super) anchor: Option<ChatAnchor>,
+    navigated: bool,
     expanded: BTreeSet<ItemId>,
     tools: BTreeSet<ItemId>,
 }
@@ -91,6 +113,9 @@ pub(super) struct ChatPosition {
 #[derive(Default)]
 pub struct Ui {
     pub(super) motion: motion::ChatMotion,
+    restore_row: Option<(Id, f32)>,
+    navigated: bool,
+    earlier_version: u64,
     /// The changed files the Details pages last listed, for the Files tab's count.
     file_count: Option<usize>,
     /// Extra height of the Session tab strip when running badges wrap.
@@ -150,7 +175,7 @@ pub struct Ui {
     /// by whole words (`false`) or whole rows (`true`).
     snap: Option<(select::Selection, bool)>,
     start: Option<(f32, f32, String)>,
-    focused: bool,
+    pub(super) focused: bool,
     agent_origin: Option<Page>,
     busy_visible: bool,
     chat_scroll_wake: Option<Instant>,
@@ -284,8 +309,76 @@ impl Ui {
         self.cache = None;
     }
 
+    /// Keep follow intent and the reader's offset, discard animation history.
+    pub(crate) fn suspend_motion(&mut self) {
+        self.motion = Default::default();
+    }
+
+    #[cfg(test)]
+    pub(in crate::view) fn reading_offset(&self) -> Option<f32> {
+        (!self.follow.active()).then_some(self.offset)
+    }
+
+    pub(in crate::view) fn anchor(&self, session: &str) -> Option<ChatAnchor> {
+        if self.follow.active() || !self.chat || self.page != Page::Conversation {
+            return None;
+        }
+        let row = self.rows.get(self.rows.partition_point(|r| r.bottom() <= self.offset))?;
+        if matches!(row.id, Id::Empty | Id::Task(_)) {
+            return None;
+        }
+        Some(ChatAnchor {
+            session: session.to_owned(),
+            row: row.id.clone(),
+            delta: self.offset - row.top,
+            message: None,
+            pages: 0,
+            waiting: None,
+        })
+    }
+
+    fn navigate(&mut self) {
+        self.navigated = true;
+        self.restore_row = None;
+    }
+
+    pub(in crate::view) fn navigated(&self) -> bool {
+        self.navigated
+    }
+
+    pub(in crate::view) fn restore_history(&mut self, model: &Model, pending: &mut Option<ChatAnchor>) {
+        let Some(mut anchor) = pending.take() else { return };
+        if self.navigated {
+            return;
+        }
+        let item = *anchor.item();
+        if model.items.contains_key(&item) {
+            self.restore_anchor(anchor);
+        } else if model.has_earlier
+            && model.error.is_none()
+            && model.items.keys().next().is_none_or(|first| item < *first)
+        {
+            if anchor.waiting != Some(model.earlier_version) {
+                if anchor.pages >= ChatAnchor::MAX_PAGES {
+                    return;
+                }
+                anchor.pages += 1;
+                anchor.waiting = Some(model.earlier_version);
+                model.earlier();
+            }
+            *pending = Some(anchor);
+        }
+    }
+
+    pub(in crate::view) fn restore_anchor(&mut self, anchor: ChatAnchor) {
+        self.restore_row = Some((anchor.row, anchor.delta));
+        self.suspend_motion();
+    }
+
     pub fn set_chat(&mut self, chat: bool) {
         if self.chat != chat {
+            self.navigated = false;
+            self.restore_row = None;
             self.chat = chat;
             self.motion = Default::default();
             self.cache = None;
@@ -304,6 +397,11 @@ impl Ui {
     #[cfg(test)]
     pub(super) fn offset(&self) -> f32 {
         self.offset
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_back_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, a)| matches!(a, Action::Back).then_some(*r))
     }
 
     #[cfg(test)]
@@ -351,18 +449,29 @@ impl Ui {
         None
     }
 
-    pub(super) fn switch_chat_transcript(&mut self, restore: Option<ChatPosition>) -> ChatPosition {
+    pub(super) fn switch_chat_transcript(
+        &mut self,
+        anchor: Option<ChatAnchor>,
+        restore: Option<ChatPosition>,
+    ) -> ChatPosition {
         let saved = ChatPosition {
-            offset: self.offset,
-            follow: self.follow,
+            focused: self.focused,
+            anchor,
+            navigated: std::mem::take(&mut self.navigated),
             expanded: std::mem::take(&mut self.expanded),
             tools: std::mem::take(&mut self.tool_expanded),
         };
+        self.restore_row = None;
+        self.suspend_motion();
         self.show(Page::Conversation);
         self.find_close();
+        // A read-only child takes keyboard focus immediately, even from the side panel.
+        self.focused = restore.as_ref().is_none_or(|pos| pos.focused);
         if let Some(pos) = restore {
-            self.offset = pos.offset;
-            self.follow = pos.follow;
+            self.navigated = pos.navigated;
+            if let Some(anchor) = pos.anchor {
+                self.restore_anchor(anchor);
+            }
             self.expanded = pos.expanded;
             self.tool_expanded = pos.tools;
         }
@@ -793,10 +902,14 @@ impl Ui {
             .as_ref()
             .map_or(0, |records| records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revision());
         let key = (m.revision, pastes_rev, self.body.w, scale, *pal);
-        let resized = self.cache.is_some_and(|(_, _, w, s, _)| w != self.body.w || s != scale);
+        // Prepending history shifts the coordinate system, not the end of the conversation.
+        let prepended = std::mem::replace(&mut self.earlier_version, m.earlier_version) != m.earlier_version;
+        let resized = prepended || self.cache.is_some_and(|(_, _, w, s, _)| w != self.body.w || s != scale);
         if self.cache.as_ref() != Some(&key) {
-            let anchor =
-                self.rows.iter().find(|r| r.bottom() > self.offset).map(|r| (r.id.clone(), self.offset - r.top));
+            let anchor = self
+                .rows
+                .get(self.rows.partition_point(|r| r.bottom() <= self.offset))
+                .map(|r| (r.id.clone(), self.offset - r.top));
             let previous =
                 if self.cache.is_some_and(|(_, _, w, s, colors)| w == self.body.w && s == scale && colors == *pal) {
                     self.rows.drain(..).filter_map(|r| Some((r.id, r.body?))).collect()
@@ -842,7 +955,9 @@ impl Ui {
             if let Some((id, delta)) = anchor
                 && let Some(row) = self.rows.iter().find(|r| r.id == id)
             {
-                self.offset = row.top + delta;
+                let corrected = row.top + delta;
+                self.motion.shift_wheel(corrected - self.offset);
+                self.offset = corrected;
             }
         }
         self.max = (self.rows_end() + self.queued_room(m) + self.working_room(m) - self.body.h).max(0.0);
@@ -853,6 +968,22 @@ impl Ui {
         {
             self.offset = (row.top - 12.0).max(0.0);
             *pending = false;
+        }
+        if let Some((id, delta)) = self.restore_row.take() {
+            if let Some(row) = self.rows.iter().find(|r| r.id == id) {
+                // The message footer is part of the row too.
+                self.offset = (row.top + delta).min(row.bottom());
+                self.follow.pause();
+            } else {
+                self.follow.latest();
+            }
+        }
+        if let Some((offset, done)) = self.motion.wheel_offset(self.max) {
+            self.offset = offset;
+            if done {
+                self.follow.scrolled(offset, self.max);
+            }
+            return;
         }
         let following = self.page == Page::Conversation && self.follow.active();
         let end = if self.chat { self.motion.follow(self.max, following, resized) } else { self.max };
@@ -903,7 +1034,8 @@ impl Ui {
         let alpha = if pulse { self.motion.working() } else { 1.0 };
         let bounds = Rect::new(body.x, cy - 13.0, room, 26.0);
         mdshared_ui::anim::pop(p, bounds, alpha, (0.0, 0.0), |p| {
-            super::working::draw_chat_line(p, pal, body.x, cy, &work.label, room);
+            let text = mdshared_ui::gfx::mix(pal.text, pal.accent, 1.0 - alpha);
+            super::working::draw_chat_line(p, &Palette { text, ..*pal }, body.x, cy, &work.label, room);
         });
         p.restore(clip);
     }
@@ -1021,6 +1153,7 @@ impl Ui {
     }
 
     pub(super) fn jump_to_tool(&mut self, model: &Model, id: ItemId) -> bool {
+        self.navigate();
         let Some(ids) = model.groups.iter().find_map(|group| match group {
             Group::Tools(ids) if ids.binary_search(&id).is_ok() => Some(ids),
             _ => None,

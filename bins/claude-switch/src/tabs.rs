@@ -98,6 +98,8 @@ pub struct Tab {
     pub opencode_chat: Option<Box<dyn crate::opencode_chat_tab::ChatPane>>,
     /// Chat saved behind the terminal. Its session can differ from the launch hint.
     pub parked_chat: Option<(crate::opencode_chat::types::Attach, Option<String>)>,
+    /// Chat scroll position belongs only to the session left for the terminal.
+    pub chat_anchor: Option<crate::view::ChatAnchor>,
     /// Editable answers only, restored when the matching requests reload.
     pub parked_answers: Option<Box<crate::view::opencode::Asks>>,
     pub flipping: Option<crate::opencode_chat_tab::Transition>,
@@ -484,6 +486,7 @@ impl Tabs {
             opencode: None,
             opencode_chat: None,
             parked_chat: None,
+            chat_anchor: None,
             parked_answers: None,
             flipping: None,
             opencode_companion: None,
