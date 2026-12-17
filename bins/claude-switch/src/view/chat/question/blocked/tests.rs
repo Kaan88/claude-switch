@@ -385,12 +385,54 @@ fn the_reason_wraps_without_moving_the_card_when_enter_marks_the_call() {
 }
 
 #[test]
+fn the_recorded_reason_keeps_the_same_highlighted_call_at_every_width() {
+    for fixture in [CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED] {
+        let screen = recorded(fixture);
+        let expected = shown(&screen).unwrap();
+        assert_eq!(expected.highlight, 0);
+        assert_eq!(expected.detail, ["mkdir probe_blocked_one"]);
+        let call = (0..screen.rows()).find(|&r| screen.row_text(r).contains("❯ 1.")).unwrap();
+        let first = screen.row_text(call);
+        let (label, reason) = first.split_once("Auto mode:").unwrap();
+        let column = mdshared_term::str_width(label);
+        let indent = " ".repeat(column);
+        let mut reason = format!("Auto mode:{}", reason.trim_end());
+        let mut rest = (call + 1..screen.rows()).map(|r| screen.row_text(r)).peekable();
+        while let Some(line) = rest.next_if(|s| s.trim_end().starts_with(&indent)) {
+            reason.push(' ');
+            reason.push_str(line.trim());
+        }
+        let status = rest.next().unwrap();
+        let tabs = fixture.lines().find(|line| line.contains("Recently blocked")).unwrap();
+        let tabs = tabs.split_once("  Allow").unwrap().0;
+        let footer = rest.find(|s| s.contains("r to retry")).unwrap();
+        for cols in 60..=120 {
+            // Keep the tab and note on one line so only the reason and footer reflow.
+            let mut rows = vec!["─".repeat(cols), tabs.to_owned(), expected.note.clone()];
+            let wrapped = ink_wrap(&reason, cols - column - 2);
+            rows.push(format!("{label}{}", wrapped[0]));
+            rows.extend(wrapped[1..].iter().map(|line| format!("{indent}{line}")));
+            rows.push(status.trim_end().to_owned());
+            let rule = "╌".repeat(cols - 4);
+            rows.extend([rule.clone(), "   mkdir probe_blocked_one".to_owned(), rule, String::new()]);
+            rows.extend(ink_wrap(footer.trim(), cols - 2));
+            let resized = recorded(&format!("cursor 39 0\n@size {cols} 40\n@modes paste\n{}", rows.join("\n")));
+            assert_eq!(shown(&resized).as_ref(), Some(&expected), "{cols} columns: {wrapped:?}");
+        }
+    }
+}
+
+#[test]
 fn hints_and_scrolled_calls_in_the_reason_column_leave_only_a_read_only_panel() {
     let wrap = CC351_BLOCKED_LIST.lines().find(|line| line.contains("able to clear the")).unwrap();
     let indent = &wrap[..wrap.len() - wrap.trim_start().len()];
     for text in [
         "esc to approve 1 blocked",
         "Esc to retry 2 blocked",
+        "Enter to approve",
+        "r to retry",
+        "↑/↓ to navigate",
+        "←/→ to switch · / to search",
         "r to retry · enter to approve · esc to close",
         "↓ to navigate",
         "↑ 2. ✔ earlier call",

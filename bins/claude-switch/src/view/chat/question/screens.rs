@@ -1311,6 +1311,19 @@ fn footer_hint(text: &str) -> bool {
     })
 }
 
+/// Inside a wrapped reason, even "able to clear" fits the loose shape of a footer
+/// hint. Require a key from the dialog, including when only one hint fits the row.
+fn blocked_reason_hint(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    footer_closing(&lower)
+        || lower.split(" · ").any(|hint| {
+            hint.split_once(" to ").is_some_and(|(key, action)| {
+                matches!(key, "esc" | "escape" | "enter" | "r" | "↑/↓" | "↑" | "↓" | "←/→" | "/" | "ctrl+g")
+                    && !action.is_empty()
+            })
+        })
+}
+
 /// What the dialog shows in its footer's place for a moment after one Ctrl+C or Ctrl+D there:
 /// "Press Ctrl-C again to close". Esc still does what it did.
 fn footer_closing(lower: &str) -> bool {
@@ -1842,9 +1855,7 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
                         || part.starts_with(BLOCKED_MARKS)
                         || list_row(screen, part, row)
                         || blocked_pending(part).is_some()
-                        || part.split(" · ").any(footer_hint)
-                        || menu_footer(part)
-                        || footer_words(part).is_some()
+                        || blocked_reason_hint(part)
                         || rule(part)
                     {
                         return None;
