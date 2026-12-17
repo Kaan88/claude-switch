@@ -54,6 +54,13 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **OpenCode chat: working, but not what it's doing** (owner, 2026-12-17, later; screenshot of a long Astra turn).
+  The row said "Working… 8m 59s" under a group "Edited 15 files · Ran 13 commands · Used tool · Read 1 file ·
+  Thinking", with nothing naming the current step (the running command, script or tool). The side panel's Shells
+  tab (99+) listed only Finished entries, so a running shell either was not there or was not on top. OpenCode's own
+  app beside it showed a "4 scripts · 8 shells" chip. Also seen: an earlier, finished group still read "Running 1
+  command · Thinking" (stale state?). Wanted: the working row names what runs now (command line, script or tool,
+  with its time), and running shells come first in the Shells tab, marked as running.
 - **Quote reply from selected text** (owner, 2026-12-17, later). Selecting text in a chat message should offer a
   simple "Quote reply" that puts the selection into the message box as a Markdown quote (`> ` on each line, then an
   empty line and the cursor below it). Claude tabs' Chat and the OpenCode chat alike; plain text only, no extra
