@@ -15,6 +15,15 @@ use mdview_render::{DARK, DocumentRenderer, Hit, LIGHT, Options, Theme};
 
 use super::links;
 
+pub(super) mod tags;
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Normal,
+    Sent,
+    OpenCode(bool),
+}
+
 /// A paragraph that holds only this is the room kept above a code block for its header.
 pub const SPACER: &str = "\u{200b}";
 
@@ -83,6 +92,7 @@ pub struct Preview {
 }
 
 struct CodePosition {
+    copy: Option<String>,
     block: u32,
     top: f32,
     height: f32,
@@ -1330,7 +1340,7 @@ impl Preview {
     /// `files` is present for transcript prose, absent for file previews (which cannot open
     /// additional destinations). The renderer still supplies layout, selection, syntax and pixels.
     pub fn new(raw: &str, pal: &Palette, scale: f32, width: f32, size: f32, files: Option<&links::Files>) -> Self {
-        Self::build(raw, theme(pal, size), scale, width, files, &[], false)
+        Self::build(raw, theme(pal, size), scale, width, files, &[], Mode::Normal)
     }
 
     /// A message the user sent, rendered as the answers are when it has Markdown in it (owner,
@@ -1355,7 +1365,7 @@ impl Preview {
         let raw = renderable(raw)?;
         let (spaced, inserted) = with_header_room(&raw);
         let theme = Theme { bg: ground, ..theme(pal, size) };
-        let wide = Self::build(&spaced, theme, scale, width, files, &inserted, true);
+        let wide = Self::build(&spaced, theme, scale, width, files, &inserted, Mode::Sent);
         let used = wide.widest.min(width);
         if used >= width {
             return Some(wide);
@@ -1363,7 +1373,7 @@ impl Preview {
         // A quote's or a table's box reaches past its text: when the lines wrap at their own
         // width, give it that room, else the whole width.
         for used in [used, used + QUOTE_ROOM] {
-            let fit = Self::build(&spaced, theme, scale, used.min(width), files, &inserted, true);
+            let fit = Self::build(&spaced, theme, scale, used.min(width), files, &inserted, Mode::Sent);
             if fit.height() <= wide.height() + 0.5 {
                 return Some(fit);
             }
@@ -1385,9 +1395,18 @@ impl Preview {
         width: f32,
         size: f32,
         files: Option<&links::Files>,
+        opencode: Option<bool>,
     ) -> Self {
         let (spaced, inserted) = with_header_room(raw);
-        Self::build(&spaced, theme(pal, size), scale, width, files, &inserted, false)
+        Self::build(
+            &spaced,
+            theme(pal, size),
+            scale,
+            width,
+            files,
+            &inserted,
+            opencode.map_or(Mode::Normal, Mode::OpenCode),
+        )
     }
 
     /// `sent`: a message in its bubble: its `widest` is measured, and it ends at its last line or
@@ -1399,10 +1418,14 @@ impl Preview {
         width: f32,
         files: Option<&links::Files>,
         inserted: &[u32],
-        sent: bool,
+        mode: Mode,
     ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut doc = safe_document(raw);
+        let sent = matches!(mode, Mode::Sent);
+        if let Mode::OpenCode(streaming) = mode {
+            tags::hide(&mut doc, raw, streaming);
+        }
         let spacers = doc
             .blocks
             .windows(2)
@@ -1466,7 +1489,12 @@ impl Preview {
                     let room = before
                         .filter(|b| inserted.binary_search(&doc.blocks[b.block as usize].line).is_ok())
                         .map_or(0.0, |before| (b.y - before.y) / scale);
-                    Some(CodePosition { block: b.block, top: b.y, height: b.height / scale, room })
+                    let copy = if matches!(mode, Mode::OpenCode(_)) {
+                        tags::copy(doc.text_of(block.text), false)
+                    } else {
+                        None
+                    };
+                    Some(CodePosition { block: b.block, top: b.y, height: b.height / scale, room, copy })
                 })
                 .collect::<Vec<_>>();
             let (widest, end, first) = if sent { extent(r, &doc, &options) } else { (width, None, None) };
@@ -1620,7 +1648,7 @@ impl Preview {
         self.code.iter().filter_map(|pos| {
             let block = self.doc.blocks.get(pos.block as usize)?;
             let BlockKind::CodeBlock { lang } = block.kind else { return None };
-            let code = self.doc.text.get(block.text.usize())?;
+            let code = pos.copy.as_deref().unwrap_or_else(|| self.doc.text_of(block.text));
             Some(CodeBlock { top: pos.top, height: pos.height, code, lang: self.doc.str(lang).trim(), room: pos.room })
         })
     }
@@ -2397,7 +2425,7 @@ shot.png
     #[test]
     fn the_room_kept_for_code_headers_is_never_copied() {
         let raw = "Run this:\n\n```\ncargo test\n```\n\nThen this:\n```\ncargo fmt\n```";
-        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None, None);
         let plain = Preview::new(raw, &LIGHT, 1.0, 400.0, 16.0, None);
         // Several blocks copy as their Markdown source, which has no header room in it.
         assert_eq!(p.copy_range(0..p.text().len()), raw);
@@ -2411,7 +2439,7 @@ shot.png
     #[test]
     fn redesign_review_selection_keeps_a_literal_zero_width_line_in_code() {
         let raw = format!("```text\nfirst\n{SPACER}\nlast\n```");
-        let header = Preview::with_code_headers(&raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let header = Preview::with_code_headers(&raw, &LIGHT, 1.0, 400.0, 16.0, None, None);
         let copied = header.copy_range(0..header.text().len());
         assert!(copied.contains(&format!("first\n{SPACER}\nlast")), "{copied:?}");
         assert_eq!(copied.matches(SPACER).count(), 1);
@@ -2421,7 +2449,7 @@ shot.png
     fn redesign_review_indented_fences_keep_literal_code_and_the_following_header() {
         let raw = "  ```text\n~~~\nexample\n~~~\n```\n\n```sh\necho hi\n```\n";
         let plain = Preview::new(raw, &LIGHT, 1.0, 400.0, 16.0, None);
-        let header = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let header = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None, None);
         let blocks: Vec<_> = header.code_blocks().collect();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].code, plain.code_blocks().next().unwrap().code);
@@ -2430,7 +2458,7 @@ shot.png
 
     #[test]
     fn reading_code_header_positions_reuses_the_rows_measured_layout() {
-        let p = Preview::with_code_headers("```sh\necho hi\n```", &LIGHT, 1.0, 400.0, 16.0, None);
+        let p = Preview::with_code_headers("```sh\necho hi\n```", &LIGHT, 1.0, 400.0, 16.0, None, None);
         assert_eq!(p.code_blocks().next().unwrap().lang, "sh");
         assert!(
             !VISIBLE.with_borrow(|cache| cache.iter().any(|active| active.id == p.id)),
@@ -2448,7 +2476,7 @@ shot.png
         assert_eq!(with_header_room("no code here").0, "no code here");
         // An inline run of backticks does not open a fence.
         assert_eq!(with_header_room("```not a fence``` text").0, "```not a fence``` text");
-        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None, None);
         let blocks: Vec<_> = p.code_blocks().collect();
         let fenced: Vec<_> = blocks.iter().filter(|b| b.room > 0.0).collect();
         assert_eq!(fenced.iter().map(|b| b.lang).collect::<Vec<_>>(), ["rust", ""]);
@@ -2482,7 +2510,7 @@ shot.png
     #[test]
     fn a_copy_ending_in_a_table_cell_keeps_its_whole_row_and_a_code_header_is_no_text() {
         let raw = "Intro\n\n| a | b |\n|---|---|\n| c | d |\n| e | f |\n\nOutro";
-        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None, None);
         let text = p.text().to_owned();
         let from = text.find("Intro").unwrap();
         let to = text.find('c').unwrap() + 1;
@@ -2495,7 +2523,7 @@ shot.png
         assert_eq!(p.copy_range(c..d), "| c | d |", "two cells of a body row are the row");
         // A drag that starts in the header room of a code block does not take what is before it.
         let raw = "Text\n\n```sh\necho hi\n```";
-        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None, None);
         let at = p.text().find(SPACER).unwrap();
         let copied = p.copy_range(at..p.text().len());
         assert!(!copied.contains(SPACER) && !copied.contains("Text"), "{copied:?}");

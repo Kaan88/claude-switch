@@ -9,6 +9,7 @@ use super::super::links::{Files, NamedFile};
 use super::super::model::{Group, Model, TaskState};
 use super::super::outputs::{Destination, Output};
 use super::super::preview::Preview;
+use super::super::preview::tags;
 use super::super::text::TextLayout;
 use super::grid::{Grid, Look};
 use mdshared_ui::termview::Metrics;
@@ -318,6 +319,7 @@ pub(super) struct Actions {
 /// per layout.
 #[derive(Default)]
 pub(super) struct MessageActions {
+    opencode: Option<BTreeSet<ItemId>>,
     /// Off in the Session view and in a subagent's transcript (its items are not the session's).
     pub on: bool,
     /// Rewind to here: Claude Code transcripts (and opt-in in-memory chats).
@@ -343,8 +345,9 @@ impl MessageActions {
             return Self::default();
         }
         let (answers, newest) = answer_actions(&m.items);
+        let opencode = m.is_memory().then(|| m.streaming.clone());
         if m.agent.is_some() {
-            return Self { answers, ..Self::default() };
+            return Self { answers, opencode, ..Self::default() };
         }
         let (rewind, branch) = if m.is_memory() {
             (false, BTreeSet::new())
@@ -353,6 +356,7 @@ impl MessageActions {
         };
         Self {
             on: true,
+            opencode,
             rewind,
             rewind_all_prompts: false,
             newest,
@@ -645,6 +649,7 @@ enum BodyKind {
     /// The user's message, in its bubble.
     Prompt,
     Markdown,
+    OpenCode(bool),
     Mono,
     Shell,
     /// A diff's lines: mono, in the text colour, wrapped at the column.
@@ -677,10 +682,14 @@ impl Body {
 
     /// The bytes selected from this row, excluding synthetic header space.
     pub fn copy_range(&self, range: std::ops::Range<usize>) -> String {
-        match &self.layout {
+        let text = match &self.layout {
             Layout::Markdown(t) => t.copy_range(range),
             _ => self.text()[range].to_owned(),
+        };
+        if let BodyKind::OpenCode(_) = self.kind {
+            return tags::copy(&text, false).unwrap_or(text);
         }
+        text
     }
 
     /// Where each line of a diff's text lies (top, bottom), wrapped continuations included.
@@ -847,7 +856,7 @@ impl Rows<'_> {
             let layout = Layout::Markdown(Box::new(sent));
             return Body { raw: raw.to_owned(), kind, width, layout, files: files.cloned().unwrap_or_default() };
         }
-        let layout = if kind == BodyKind::Markdown {
+        let layout = if matches!(kind, BodyKind::Markdown | BodyKind::OpenCode(_)) {
             // In the conversation a fenced block has a header: the language and Copy.
             Layout::Markdown(Box::new(Preview::with_code_headers(
                 raw,
@@ -856,6 +865,10 @@ impl Rows<'_> {
                 width,
                 size,
                 Some(files.unwrap_or(&empty)),
+                match kind {
+                    BodyKind::OpenCode(open) => Some(open),
+                    _ => None,
+                },
             )))
         } else {
             let mono = matches!(kind, BodyKind::Mono | BodyKind::Shell | BodyKind::Diff);
@@ -1132,6 +1145,17 @@ impl Rows<'_> {
         row.geo.ty = row.head + 2.0 + py;
     }
 
+    fn reply(&mut self, row: &mut Row, id: ItemId, raw: &str, files: Option<&Files>) {
+        let kind = if let Some(streaming) = &self.actions.opencode {
+            let open = streaming.contains(&id);
+            row.source = tags::copy(raw, open);
+            BodyKind::OpenCode(open)
+        } else {
+            BodyKind::Markdown
+        };
+        row.body = Some(self.shape(&row.id, raw, row.geo.tw, kind, files));
+    }
+
     fn item(&mut self, id: ItemId, item: &Item, line: Line, files: Option<&Files>) {
         let open = line.open;
         let mut row = match &item.kind {
@@ -1172,7 +1196,7 @@ impl Rows<'_> {
                 // Every answer has Copy, not only the last of a turn: one that goes on into tool calls is read
                 // and copied as well (owner, 2026-12-04: a bulleted answer had no Copy).
                 row.actions = (self.actions.on && !thought).then_some(Actions { rewind: false, newest, branch });
-                row.body = Some(self.shape(&row.id, markdown, row.geo.tw, BodyKind::Markdown, files));
+                self.reply(&mut row, id, markdown, files);
                 row
             }
             ItemKind::Notice { kind: kind @ (NoticeKind::Compaction | NoticeKind::ApiError), text } => {
@@ -1305,7 +1329,11 @@ impl Rows<'_> {
         row.open = line.open;
         if line.open {
             self.place_detail(&mut row);
-            row.body = Some(self.shape(&row.id, text, row.geo.tw, body, files));
+            if kind == NoticeKind::Thought {
+                self.reply(&mut row, id, text, files);
+            } else {
+                row.body = Some(self.shape(&row.id, text, row.geo.tw, body, files));
+            }
         }
         row
     }

@@ -569,15 +569,49 @@ fn click(ui: &mut Ui, model: &mut Model, r: Rect) -> Release {
 }
 
 #[test]
-fn opencode_copy_keeps_magic_context_tags_only_in_code() {
+fn opencode_tags_never_steal_copy() {
     let mut model = Model::in_memory();
-    model.set_items(crate::opencode_chat::session::tests::projected_reply(
-        "§1§\nUse [dropped §2§] `§3§` here.\n\n```txt\n§4§\n```",
-    ));
+    model.compact = Some(Default::default());
+    let answer = |s: &str| Item { timestamp: None, kind: ItemKind::Assistant { markdown: s.into(), thought: false } };
+    model.set_items([
+        (ID_ANSWER, answer("§1§ Use [dropped §2§] `§3§` here.\n\n```txt\n§4§\n```")),
+        (ID_READ, answer("§5§\n [dropped §6§]")),
+        (ID_EDIT, Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Thought, text: "§7§".into() } }),
+    ]);
     let mut ui = new_chat_ui(&DARK);
     draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
-    let button = ui.hits.iter().rev().find(|(_, a)| matches!(a, Action::CopyMessage(_))).unwrap().0;
-    assert_eq!(click(&mut ui, &mut model, button), Release::Copy("\nUse `§3§` here.\n\n```txt\n§4§\n```".into()));
+    assert_eq!(ui.rows.len(), 1);
+    let body = ui.rows[0].body.as_ref().unwrap();
+    assert!(body.text().contains("Use §3§ here.") && body.text().contains("§4§"));
+    let button = ui.hits.iter().find(|(_, a)| *a == Action::CopyMessage(ID_ANSWER)).unwrap().0;
+    assert_eq!(click(&mut ui, &mut model, button), Release::Copy("Use `` here.\n\n```txt\n\n```".into()));
+}
+
+#[test]
+fn opencode_tags_split_across_deltas_and_literal_at_end() {
+    let mut model = Model::in_memory();
+    model.set_streaming(&[ID_ANSWER]);
+    let mut ui = new_chat_ui(&DARK);
+    for (raw, expected) in [
+        ("§", ""),
+        ("§118", ""),
+        ("§118§ Hi", "Hi"),
+        ("Hi [dropped §12", "Hi"),
+        ("Hi [dropped §12§] again", "Hi again"),
+        ("Hi §5.2", "Hi §5.2"),
+        ("Hi §", "Hi"),
+    ] {
+        model.upsert_item(
+            ID_ANSWER,
+            Item { timestamp: None, kind: ItemKind::Assistant { markdown: raw.into(), thought: false } },
+        );
+        draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
+        let shown = ui.rows.iter().find(|r| r.id == Id::Message(ID_ANSWER)).and_then(|r| r.body.as_ref());
+        assert_eq!(shown.map_or("", |b| b.text().trim()), expected, "{raw}");
+    }
+    model.set_streaming(&[]);
+    draw_ui(&mut ui, &mut model, &DARK, 800.0, 600.0, 1.0);
+    assert_eq!(ui.rows[0].body.as_ref().unwrap().text().trim(), "Hi §");
 }
 
 #[test]

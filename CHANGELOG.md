@@ -7,6 +7,7 @@
 - A subagent waiting for the model to answer no longer shows "Unknown" after two quiet minutes: it shows Running while its Claude Code runs. The Agents list in Session view (Chat off) now also reads the terminal's agent list, as Chat does.
 - **A message of only "3." (or "-", "#", ">") shows whole.** It was drawn as an empty Markdown list item, heading or quote in a bubble as wide as the conversation and too short for its line, so the "3" lost its bottom and looked like another script's letter; such a message is now shown as typed, and an answer that ends in an empty list item ("2." while it streams) keeps its last number whole.
 - OpenCode chat hides Magic Context tags in replies and copied text, except in code.
+- OpenCode chat hides Magic Context tags in replies and keeps them visible in code examples.
 
 ## 0.1.27 (2026-12-17)
 

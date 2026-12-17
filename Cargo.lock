@@ -455,7 +455,6 @@ dependencies = [
  "objc2-image-io",
  "opencode-cli",
  "png",
- "pulldown-cmark",
  "regex-automata",
  "ring",
  "rustls",

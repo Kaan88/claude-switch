@@ -363,6 +363,7 @@ impl OpenCodePane {
                     changed = true;
                 }
                 Update::Status(st) => {
+                    self.model.set_streaming(&st.streaming);
                     let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping)
                         || self.status.compaction.is_active();
                     let now_running =

@@ -1,9 +1,6 @@
 //! Conversation state: OpenCode messages to Switch `Item`s, stable `ItemId` allocation with
 //! room in front for older pages, server-order reconciliation, gap tracking, and memory bounds.
 
-mod tags;
-
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
@@ -41,11 +38,6 @@ pub(crate) enum PartKey {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextStreamPart {
     pub text: String,
-    // Projection visits the whole transcript. Cache only a changed display string,
-    // leaving the original available for deltas and snapshot reconciliation.
-    display: OnceCell<Option<String>>,
-    /// Where the retained model text ends if the byte limit cut this part.
-    truncated_at: Option<usize>,
     /// Generation in which `.started` was observed; deltas append ONLY when this equals the
     /// current generation and `!gapped && !ended`.
     pub started_in_gen: Option<u64>,
@@ -55,40 +47,7 @@ pub(crate) struct TextStreamPart {
 
 impl TextStreamPart {
     fn new(started_in_gen: Option<u64>) -> Self {
-        Self {
-            text: String::new(),
-            display: OnceCell::new(),
-            truncated_at: None,
-            started_in_gen,
-            ended: false,
-            gapped: false,
-        }
-    }
-
-    fn filtered(&self) -> Option<&String> {
-        self.display
-            .get_or_init(|| {
-                // The truncation notice isn't part of the model's output. A tag cut
-                // at the byte limit is still incomplete even after the part ends.
-                let end = self.truncated_at.unwrap_or(self.text.len());
-                let mut shown = tags::hide(&self.text[..end], !self.ended || self.truncated_at.is_some())?;
-                shown.push_str(&self.text[end..]);
-                Some(shown)
-            })
-            .as_ref()
-    }
-
-    fn display_text(&self) -> &str {
-        self.filtered().unwrap_or(&self.text)
-    }
-
-    fn finish(&mut self) {
-        if !self.ended {
-            // A pending tag prefix may be ordinary text after all.
-            self.display.take();
-        }
-        self.ended = true;
-        self.gapped = false;
+        Self { text: String::new(), started_in_gen, ended: false, gapped: false }
     }
 
     fn append_delta(&mut self, generation: u64, delta: &str) -> bool {
@@ -96,8 +55,7 @@ impl TextStreamPart {
             return false;
         }
         if self.started_in_gen == Some(generation) && !self.gapped {
-            if self.truncated_at.is_none() {
-                self.display.take();
+            if self.text.len() < MAX_PART_TEXT_BYTES {
                 let room = MAX_PART_TEXT_BYTES.saturating_sub(self.text.len());
                 if delta.len() <= room {
                     self.text.push_str(delta);
@@ -107,10 +65,7 @@ impl TextStreamPart {
                         end -= 1;
                     }
                     self.text.push_str(&delta[..end]);
-                    self.truncated_at = Some(self.text.len());
-                    if room > 0 {
-                        self.text.push_str(PART_TRUNCATED_SUFFIX);
-                    }
+                    self.text.push_str(PART_TRUNCATED_SUFFIX);
                 }
                 return true;
             }
@@ -121,30 +76,34 @@ impl TextStreamPart {
         false
     }
 
-    fn set_text(&mut self, text: &str, completed: bool) -> bool {
-        let bounded = bound_part_text(text);
-        let mut changed = false;
-        let truncated_at = (text.len() > MAX_PART_TEXT_BYTES).then(|| bounded.len() - PART_TRUNCATED_SUFFIX.len());
-        if self.text != bounded || self.truncated_at != truncated_at {
-            self.truncated_at = truncated_at;
-            self.text = bounded;
-            self.display.take();
-            changed = true;
-        }
-        if completed && (!self.ended || self.gapped) {
-            self.finish();
-            changed = true;
-        }
+    fn set_ended(&mut self, full_text: &str) -> bool {
+        let bounded = bound_part_text(full_text);
+        let changed = self.text != bounded || !self.ended || self.gapped;
+        self.text = bounded;
+        self.ended = true;
+        self.gapped = false;
         changed
     }
 
     fn apply_snapshot(&mut self, text: &str, completed: bool, current_gen: u64) -> bool {
-        if !completed && self.started_in_gen != Some(current_gen) {
+        let bounded = bound_part_text(text);
+        let mut changed = false;
+        if self.text != bounded {
+            self.text = bounded;
+            changed = true;
+        }
+        if completed {
+            if !self.ended || self.gapped {
+                self.ended = true;
+                self.gapped = false;
+                changed = true;
+            }
+        } else if self.started_in_gen != Some(current_gen) {
             // Open part came from a snapshot rather than a live `.started` in this generation:
             // mark gapped so subsequent offset-free deltas are never appended blindly.
             self.gapped = true;
         }
-        self.set_text(text, completed)
+        changed
     }
 }
 
@@ -253,9 +212,7 @@ impl AssistantMessage {
 impl AssistantPart {
     fn approx_bytes(&self) -> usize {
         match &self.kind {
-            AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => {
-                t.text.len() + t.filtered().map_or(0, String::capacity) + 64
-            }
+            AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => t.text.len() + 64,
             AssistantPartKind::Tool(tool) => tool.approx_bytes(),
         }
     }
@@ -324,6 +281,8 @@ pub(crate) struct Conversation {
     /// Currently emitted items on the pane side.
     emitted: BTreeMap<ItemId, Item>,
     emitted_ids: std::sync::Arc<BTreeMap<u64, String>>,
+    /// A part can finish without changing its final text.
+    pub(super) streaming: Vec<ItemId>,
     /// Set when structural offset reassignment could not be avoided.
     force_reset: bool,
     /// Set whenever `messages` changed since the last `take_update`.
@@ -658,13 +617,13 @@ impl Conversation {
             for part in &mut a.parts {
                 match &mut part.kind {
                     AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => {
-                        t.finish();
+                        t.ended = true;
+                        t.gapped = false;
                     }
                     AssistantPartKind::Tool(_) => {}
                 }
             }
             self.dirty = true;
-            self.recompute_bytes_and_trim();
         }
     }
 
@@ -676,7 +635,8 @@ impl Conversation {
         for part in &mut a.parts {
             match &mut part.kind {
                 AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) => {
-                    t.finish();
+                    t.ended = true;
+                    t.gapped = false;
                 }
                 AssistantPartKind::Tool(_) => {}
             }
@@ -698,9 +658,13 @@ impl Conversation {
         let part = a.ensure_text_part(key, is_reasoning, Some(generation));
         // Only start fresh if we haven't already started this exact part in this generation.
         if part.started_in_gen != Some(generation) {
-            *part = TextStreamPart::new(Some(generation));
-            self.dirty = true;
+            part.started_in_gen = Some(generation);
+            part.gapped = false;
+            part.ended = false;
+            part.text.clear();
         }
+        // Publish a new part's streaming state at start, before its first delta.
+        self.dirty = true;
         self.recompute_bytes_and_trim();
     }
 
@@ -739,7 +703,7 @@ impl Conversation {
         let a = self.ensure_assistant(assistant_id, created_ms);
         let key = if is_reasoning { PartKey::Reasoning(ordinal) } else { PartKey::Text(ordinal) };
         let part = a.ensure_text_part(key, is_reasoning, None);
-        if part.set_text(full_text, true) {
+        if part.set_ended(full_text) {
             self.dirty = true;
         }
         self.recompute_bytes_and_trim();
@@ -1196,7 +1160,8 @@ impl Conversation {
         Some(Update::Items { message_ids: self.emitted_ids.clone(), reset: false, upsert, remove })
     }
 
-    fn project_all(&self) -> BTreeMap<ItemId, Item> {
+    fn project_all(&mut self) -> BTreeMap<ItemId, Item> {
+        self.streaming.clear();
         let mut out = BTreeMap::new();
         let mut prev_assistant_had_error = false;
         for msg in &self.messages {
@@ -1255,29 +1220,31 @@ impl Conversation {
                     }
                     for part in &a.parts {
                         let base = part.slot * PART_BLOCK_STRIDE;
+                        if matches!(&part.kind, AssistantPartKind::Reasoning(t) | AssistantPartKind::Text(t) if !t.ended)
+                        {
+                            self.streaming.push(ItemId { offset: msg.offset, block: base });
+                        }
                         match &part.kind {
                             AssistantPartKind::Reasoning(t) => {
-                                let text = t.display_text();
-                                if !text.trim().is_empty() {
+                                if !t.text.trim().is_empty() {
                                     // `NoticeKind::Thought` is how `rows.rs` and the trial render
                                     // collapsible, subdued reasoning blocks.
                                     out.insert(
                                         ItemId { offset: msg.offset, block: base },
                                         Item {
                                             timestamp: ts.clone(),
-                                            kind: ItemKind::Notice { kind: NoticeKind::Thought, text: text.to_owned() },
+                                            kind: ItemKind::Notice { kind: NoticeKind::Thought, text: t.text.clone() },
                                         },
                                     );
                                 }
                             }
                             AssistantPartKind::Text(t) => {
-                                let markdown = t.display_text();
-                                if !markdown.is_empty() {
+                                if !t.text.is_empty() {
                                     out.insert(
                                         ItemId { offset: msg.offset, block: base },
                                         Item {
                                             timestamp: ts.clone(),
-                                            kind: ItemKind::Assistant { markdown: markdown.to_owned(), thought: false },
+                                            kind: ItemKind::Assistant { markdown: t.text.clone(), thought: false },
                                         },
                                     );
                                 }
@@ -1948,38 +1915,4 @@ fn civil_from_days(z: i64) -> Option<(i64, u32, u32)> {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     Some((year, m as u32, d as u32))
-}
-
-#[cfg(test)]
-mod tag_tests {
-    use super::*;
-
-    #[test]
-    fn counts_the_filtered_copy_before_projection() {
-        let mut chat = Conversation::default();
-        let raw = format!("§1§ {}", "x".repeat(1024));
-        chat.on_text_ended("a", 0, false, &raw, None);
-        let bytes = chat.total_bytes();
-        assert!(bytes >= raw.len() + 1024);
-        chat.take_update().unwrap();
-        assert_eq!(chat.total_bytes(), bytes);
-    }
-
-    #[test]
-    fn truncation_hides_cut_tags_in_deltas_and_snapshots() {
-        for (stream, partial) in [(true, "§12"), (false, "[dropped §12")] {
-            let limit = if stream { MAX_PART_TEXT_BYTES } else { MAX_PART_TEXT_BYTES - PART_TRUNCATED_SUFFIX.len() };
-            let prefix = "x".repeat(limit - partial.len());
-            let raw = format!("{prefix}{partial}345§]{}", "y".repeat(100));
-            let mut part = TextStreamPart::new(Some(1));
-            if stream {
-                part.append_delta(1, &raw);
-                part.finish();
-            } else {
-                part.apply_snapshot(&raw, true, 1);
-            }
-            assert_eq!(part.text.strip_suffix(PART_TRUNCATED_SUFFIX).unwrap().len(), limit);
-            assert!(part.display_text().strip_suffix(PART_TRUNCATED_SUFFIX).unwrap() == prefix);
-        }
-    }
 }
