@@ -520,6 +520,21 @@ fn composer_enter_sends_shift_enter_adds_newline_and_paste_undo_work() {
 }
 
 #[test]
+fn tab_activity_tracks_running_and_stopping_only() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    for (run, expected) in
+        [(RunState::Running, true), (RunState::Stopping, true), (RunState::Idle, false), (RunState::Broken, false)]
+    {
+        let mut status = ready_status();
+        status.run = run;
+        port.push_status(status);
+        crate::opencode_chat_tab::ChatPane::drain(&mut pane, Instant::now());
+        assert_eq!(crate::opencode_chat_tab::ChatPane::running(&pane), expected);
+    }
+}
+
+#[test]
 fn send_and_stop_buttons_follow_running_and_draft_rules() {
     let port = FakePort::new();
     let mut st = ready_status();

@@ -46,6 +46,14 @@ impl AppState {
         }
     }
 
+    pub(super) fn strip_uncovered(&self) -> bool {
+        self.pointer_layer() == Layer::Base
+            && self.tip.shown().is_none()
+            && !self.oc_history.pending()
+            && self.toasts.is_empty()
+            && self.undo_hide.is_none()
+    }
+
     fn hover_target(&self, layer: Layer) -> Option<Target> {
         let (x, y) = self.mouse;
         self.target_in(layer, x, y)
@@ -179,14 +187,19 @@ impl AppState {
                                     };
                                     return Some(tip.to_owned());
                                 }
+                                let working = tab.working(self.tabs.active == Some(id)).then_some("Claude is working");
+                                let with_state = |tip: &str| match working {
+                                    Some(state) => format!("{tip} · {state}"),
+                                    None => tip.to_owned(),
+                                };
                                 if let Some(waiting) = tab.handover_waiting() {
-                                    return Some(waiting.to_owned());
+                                    return Some(with_state(waiting));
                                 }
                                 if let Some((status, why)) = tab.auto.waiting_status(tab.resume_id.as_deref()) {
-                                    return Some(format!("{status} · {why}"));
+                                    return Some(with_state(&format!("{status} · {why}")));
                                 }
                                 if let Some(tip) = self.limit_tab_tip(tab) {
-                                    return Some(tip);
+                                    return Some(with_state(&tip));
                                 }
                                 let limit = self.config.chat.goal_nudges;
                                 let goal = tab.goal.as_ref().map(|goal| {
@@ -213,7 +226,10 @@ impl AppState {
                                     )
                                 });
                                 let parts: Vec<String> =
-                                    [status.or(goal), handover, version].into_iter().flatten().collect();
+                                    [status.or(goal), working.map(str::to_owned), handover, version]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect();
                                 (!parts.is_empty()).then(|| parts.join(" · "))
                             })?
                     }

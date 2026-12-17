@@ -37,6 +37,7 @@ pub struct TabAttention {
     /// A pending terminal signal; true means the user already saw the tab.
     bell: Option<bool>,
     permission_visible: bool,
+    pub(crate) working: bool,
     prompt: Option<u64>,
     consumed: bool,
     started: u64,
@@ -51,6 +52,7 @@ impl Default for TabAttention {
             marked: false,
             bell: None,
             permission_visible: false,
+            working: false,
             prompt: None,
             consumed: false,
             started: claude_switch_core::usage::now_ms(),
@@ -162,6 +164,7 @@ impl TabAttention {
 
     pub fn clear_transcript(&mut self) {
         self.marked = false;
+        self.working = false;
         self.prompt = None;
         self.consumed = false;
         self.transcript = None;
@@ -180,6 +183,8 @@ impl TabAttention {
                 self.prompt = turn.prompt;
             }
             let fresh = turn.waiting_since.map_or(stamp >= self.started, |at| at >= (self.started / 1000) as i64);
+            // An old unfinished prompt in a resumed conversation is not a live turn.
+            self.working = stamp >= self.started && turn.prompt.is_some() && !turn.waiting;
             waiting = turn.waiting && fresh;
             self.stamp = stamp;
         }
@@ -575,8 +580,13 @@ impl AppState {
         let mut notices = Vec::new();
         let mut save_seen = false;
         let mut changed = false;
+        let mut activity_changed = false;
         for tab in &mut self.tabs.list {
             let visible = present && self.tabs.active == Some(tab.id);
+            let was_working = tab.working(self.tabs.active == Some(tab.id));
+            if tab.pane.as_ref().and_then(|pane| pane.verified_transcript()).is_none() {
+                tab.attention.working = false;
+            }
             let sample = samples.iter().position(|s| s.id == tab.id).and_then(|i| {
                 let sample = samples.swap_remove(i);
                 if tab.pane.as_ref()?.verified_transcript() != Some(sample.file.as_path()) {
@@ -612,7 +622,17 @@ impl AppState {
             if held.is_some() {
                 tab.attention.bell = held;
             }
+            // Interrupted terminal turns may leave a prompt as their final record.
+            if tab.attention.working
+                && tab.stream.is_none()
+                && tab.pane.as_ref().is_some_and(|pane| {
+                    (!pane.chat.enabled || self.tabs.active != Some(tab.id)) && pane.chat.screen_idle(&tab.term, now)
+                })
+            {
+                tab.attention.working = false;
+            }
             changed |= before != tab.attention.marked;
+            activity_changed |= was_working != tab.working(self.tabs.active == Some(tab.id));
         }
         if save_seen {
             self.autosave_soon(now);
@@ -623,9 +643,9 @@ impl AppState {
         let watch_tab = |tab: &Tab| {
             tab.term.running()
                 && tab.pane.is_some()
-                && (mode != Attention::Off
-                    || tab.stream.is_some()
-                        && tab.program_title.is_empty()
+                && (tab.stream.is_none()
+                    || mode != Attention::Off
+                    || tab.program_title.is_empty()
                         && tab.attention.transcript.is_none()
                         && tab.session.as_ref().is_some_and(|id| !self.by_id.contains_key(id)))
         };
@@ -656,10 +676,15 @@ impl AppState {
                         .filter_map(|w| {
                             let file = w.file?;
                             let stamp = claude_switch_core::modified_ms(&file);
-                            if stamp == 0 || stamp == w.stamp {
+                            if stamp == w.stamp {
                                 return None;
                             }
-                            let activity = turn_activity(&file)?;
+                            // A vanished or unreadable file must not keep a spinner alive.
+                            // Retry a failed read on the next existing attention tick.
+                            let (stamp, activity) = match turn_activity(&file) {
+                                Some(turn) => (stamp, turn),
+                                None => (0, TurnActivity::default()),
+                            };
                             let transcript = w
                                 .need_transcript
                                 .then(|| claude_switch_core::sessions::read_transcript(&file))
@@ -686,6 +711,8 @@ impl AppState {
         }
         if changed {
             cx.request_redraw_all();
+        } else if activity_changed {
+            cx.request_redraw(crate::tabs::strip_rect(mdshared_ui::chrome::TITLE_H, cx.size().0));
         }
         for id in notices {
             let Some(tab) = self.tabs.get(id) else { continue };
@@ -854,6 +881,25 @@ mod tests {
         assert!(a.marked);
         assert!(!a.observe(None, true, Attention::ToastAndMark));
         assert!(!a.marked);
+    }
+
+    #[test]
+    fn activity_is_independent_of_notifications_and_resets_on_identity_change() {
+        let mut tab = TabAttention { started: 10, ..Default::default() };
+        let turn = TurnActivity { prompt: Some(1), ..Default::default() };
+        tab.observe(Some((9, turn)), false, Attention::Off);
+        assert!(!tab.working);
+        tab.observe(Some((11, turn)), true, Attention::Off);
+        assert!(tab.working);
+        tab.observe(None, false, Attention::Off);
+        assert!(tab.working);
+        tab.observe(waiting(1), false, Attention::Off);
+        assert!(!tab.working);
+        tab.observe(Some((12, turn)), false, Attention::Off);
+        tab.clear_transcript();
+        assert!(!tab.working);
+        tab.observe(Some((13, TurnActivity::default())), false, Attention::Off);
+        assert!(!tab.working);
     }
 
     #[test]

@@ -82,9 +82,30 @@ impl App for AppState {
         crate::keytrace::presented();
     }
 
+    // Independent marks must not invalidate the rectangle between them.
+    fn damage_regions(&self) -> bool {
+        true
+    }
+
+    fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        self.tabs.activity_timer(cx, name);
+    }
+
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         crate::keytrace::begin_draw();
         let start = std::time::Instant::now();
+        // Keep the rest of the scene (including the hit map) intact. When
+        // overlays or other animations are present, compose through the host clip.
+        if !cx.anim().animating()
+            && cx.anim().animates()
+            && self.strip_uncovered()
+            && self.tabs.activity.repaint(p, self.pal(), damage)
+        {
+            cx.anim().keep_group(WINDOW);
+            self.tabs.activity.schedule(cx);
+            crate::keytrace::drawn(start.elapsed());
+            return;
+        }
         // A key that only changed the message box's text: its field alone, when nothing else
         // asked for a frame meanwhile and the box is as the last full frame left it (`typing`).
         let field = self.typing.field.take().filter(|field| within(damage, *field));

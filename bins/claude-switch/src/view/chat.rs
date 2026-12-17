@@ -803,7 +803,7 @@ impl Chat {
 
     /// The screen shows the CLI's input idle: a visibly empty prompt under the cursor, no working
     /// line, no menu or permission prompt, quiet since the last output and input.
-    pub(super) fn screen_idle(&self, term: &crate::term::Term, now: Instant) -> bool {
+    pub(crate) fn screen_idle(&self, term: &crate::term::Term, now: Instant) -> bool {
         !self.demo
             && self.settled(now)
             && !term.screen.modes().alt_screen
@@ -1187,6 +1187,10 @@ impl Chat {
             _ => {}
         }
         back || before != (self.drawer, self.reason)
+    }
+
+    pub(crate) fn turn_running(&self) -> bool {
+        self.last_gate == Some(Gate::Running)
     }
 
     /// The transcript's pending call runs: the screen shows the CLI's working line, and the call

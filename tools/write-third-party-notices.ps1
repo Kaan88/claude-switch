@@ -239,6 +239,9 @@ foreach ($pack in $assetList.packs) {
         throw "Syntect asset changed: $($pack.file)"
     }
 }
+$lines.AddRange([string[]]@('', 'OpenCode logo [MIT] (Copyright (c) 2025 opencode)'))
+Add-Notice 'https://github.com/anomalyco/opencode/tree/81e01628186bc405b5731597468f80cabd662ade/services/site/public/brand/files' (Join-Path $root 'bins/claude-switch/src/tabs/OpenCode-LICENSE.txt')
+
 foreach ($asset in $assetList.notices) {
     Assert-License $asset.license $asset.name
     $lines.Add('')
@@ -252,4 +255,4 @@ for ($i = 0; $i -lt $texts.Count; $i++) {
 }
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $outPath))
 [IO.File]::WriteAllText($outPath, ($lines -join "`n") + "`n", $utf8)
-Write-Host "Wrote $($packages.Count) crates and $($assetList.notices.Count) asset notices to $outPath."
+Write-Host "Wrote $($packages.Count) crates and $($assetList.notices.Count + 1) asset notices to $outPath."

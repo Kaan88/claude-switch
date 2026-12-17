@@ -247,6 +247,7 @@ fn a_send_while_starting_waits_then_goes_once_and_the_gate_follows_the_turn() {
     ));
     drain(&mut app);
     assert_eq!(gate(&mut app), Some((Gate::Running, None)));
+    assert!(tab(&mut app).working(false));
     fake.push(&format!(
         r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{SID}","user_message_uuids":["{}"]}}"#,
         sent[0].0
@@ -254,6 +255,7 @@ fn a_send_while_starting_waits_then_goes_once_and_the_gate_follows_the_turn() {
     drain(&mut app);
     assert_eq!(gate(&mut app), Some((Gate::Ready, None)));
     assert!(tab(&mut app).stream.as_ref().unwrap().session.at_rest());
+    assert!(!tab(&mut app).working(false));
 }
 
 #[test]

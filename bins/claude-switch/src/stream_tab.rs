@@ -1312,6 +1312,7 @@ impl AppState {
             }
             st.next_check = Some(now + Duration::from_secs(1));
             let shown = Some(tab.id) == active;
+            let was_working = tab.working(shown);
             let result = crate::view::chat::stream::drain(
                 tab,
                 now,
@@ -1325,7 +1326,7 @@ impl AppState {
             if let Some(st) = tab.stream.as_mut().filter(|st| st.switch_when_idle && st.session.at_rest()) {
                 st.next_check = Some(now + SWITCH_WAIT_STEP);
             }
-            redraw |= result.redraw;
+            redraw |= result.redraw || was_working != tab.working(shown);
             renamed |= result.record_rename(&mut self.marks);
             drained.push(tab.id);
         }

@@ -11,7 +11,7 @@ use claude_switch_core::{Launch, Session, launch, sessions::folder_name};
 
 use crate::state::AppState;
 
-/// The tab's icon: a terminal window with a prompt, drawn where Claude tabs show the account colour.
+/// The terminal glyph retained for Workers and Codex tabs.
 pub const GLYPH: &str =
     "M2.5 3h11a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM4.5 6.3L6.6 8l-2.1 1.7M8 10.2h3.5";
 

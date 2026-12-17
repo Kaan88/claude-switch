@@ -625,11 +625,18 @@ terminal (`Place::Terminal`: resume or start a CLI session, sign in) opens a tab
 an external terminal; detached launches (the desktop app) are unchanged, and the demo starts nothing. A
 strip under the top bar shows the tabs; with no terminal tab it is hidden and the window is as before.
 
+Claude tabs show an asterisk in the account colour. A running turn pulses through five shapes.
+The stream session supplies its own turn, the visible Chat uses its send gate, and the terminal and
+background Chat use the verified transcript sampled by attention. OpenCode chat replaces its logo
+with a dotted sphere while running or stopping. An OpenCode terminal has no live session signal.
+The waiting badge and goal ring remain independent. One 50 ms timer requests each moving mark
+separately. Reduced motion holds a lit sphere or a full six-lobed star, distinct from the thin idle star.
+
 - **The first tab** is "Sessions": the list and the details, always there, never closed.
 - **A terminal tab** holds the program in a pseudo-terminal (`mdshared-pty`, ConPTY), its screen with
   10 000 lines of scrollback (`mdshared-term`), drawn by the toolkit's `termview` in the mono face at
   13 logical px by default; the view's scroll offset and selection; its title (the launch's label, replaced by the title the
-  program sets); the account's colour as a dot; for a session, the session id and account slug. The grid
+  program sets); the account's colour on the asterisk; for a session, the session id and account slug. The grid
   fills the client area under the strip; every layout change resizes the screen and the pseudo-terminal.
 - **When the program ends** the tab stays, showing its launch label with ` (ended)` in the strip and a
   last line `[ended with code N - press Enter to close]`; Enter or the close button closes it.
