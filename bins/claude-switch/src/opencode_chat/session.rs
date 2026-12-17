@@ -3,6 +3,7 @@
 
 pub(crate) mod actions;
 mod asks;
+mod children;
 pub(crate) mod listing;
 pub(crate) mod reducer;
 mod send;
@@ -11,7 +12,7 @@ pub(crate) mod tools;
 #[cfg(test)]
 mod actions_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -73,7 +74,8 @@ enum PendingCall {
     RefreshActive { generation: u64 },
     EarlierMessages { generation: u64 },
     FetchMessage { generation: u64, id: String, for_outbox_check: bool },
-    Children { generation: u64, parent: String },
+    ChildHistory { generation: u64, id: String, earlier: bool, seq: u64 },
+    Children { generation: u64, parent: String, cursor: Option<String> },
     RefreshPermissions { generation: u64, session: String, snapshot_seq: u64 },
     RefreshForms { generation: u64, session: String, snapshot_seq: u64 },
     Agents { generation: u64 },
@@ -93,7 +95,35 @@ enum PendingCall {
     RevertClear,
 }
 
+fn children_request(parent: &str, cursor: Option<String>) -> Request {
+    match cursor {
+        Some(cursor) => Request::ChildrenPage { parent: parent.into(), cursor },
+        None => Request::Children { parent: parent.into() },
+    }
+}
+
 impl PendingCall {
+    fn retry_read(&self, current: u64, root: Option<&str>) -> Option<Request> {
+        match self {
+            Self::SyncActive { generation } if *generation == current => Some(Request::Active),
+            Self::SyncPermissions { generation, .. } if *generation == current => {
+                Some(Request::Permissions { session: root?.to_owned() })
+            }
+            Self::SyncForms { generation, .. } if *generation == current => {
+                Some(Request::Forms { session: root?.to_owned() })
+            }
+            Self::Children { generation, parent, cursor } if *generation == current => {
+                Some(children_request(parent, cursor.clone()))
+            }
+            Self::RefreshPermissions { generation, session, .. } if *generation == current => {
+                Some(Request::Permissions { session: session.clone() })
+            }
+            Self::RefreshForms { generation, session, .. } if *generation == current => {
+                Some(Request::Forms { session: session.clone() })
+            }
+            _ => None,
+        }
+    }
     fn answer(&self) -> Option<(AskKind, &str, &str)> {
         match self {
             Self::Answer { kind, session, id, .. } => Some((*kind, session, id)),
@@ -202,6 +232,9 @@ pub struct Chat {
     loaded: bool,
     notice: Option<String>,
 
+    children: children::Children,
+    read_retries: Vec<(Instant, u32, Request, PendingCall)>,
+    read_attempts: HashMap<u64, u32>,
     conversation: Conversation,
     outbox: Outbox,
     asks: AsksState,
@@ -273,6 +306,9 @@ impl Chat {
             run: RunState::Idle,
             loaded,
             notice: None,
+            children: Default::default(),
+            read_retries: vec![],
+            read_attempts: HashMap::new(),
             conversation: Conversation::default(),
             outbox,
             asks: AsksState::default(),
@@ -373,11 +409,7 @@ impl Chat {
             self.call(effects, Request::SessionDiff { session }, PendingCall::SessionDiff { generation });
         }
         for (parent, cursor) in actions.fetch_children {
-            let req = match cursor {
-                Some(c) => Request::ChildrenPage { parent: parent.clone(), cursor: c },
-                None => Request::Children { parent: parent.clone() },
-            };
-            self.call(effects, req, PendingCall::Children { generation, parent });
+            self.read_children(parent, cursor, effects);
         }
         if let Some(seq) = actions.fetch_magic_sidebar
             && let Some(session) = self.session.clone()
@@ -418,7 +450,14 @@ impl Chat {
         self.models_retry_at = None;
         self.probing_planned_session = false;
         self.planned_probe_retry_at = None;
+        self.read_retries.clear();
+        self.read_attempts.clear();
+        self.children.reconnecting(&self.asks);
         self.asks.on_connected();
+        if let Some(reader) = self.children.open.as_mut() {
+            reader.poll_at = None;
+            reader.conversation.loading_earlier = false;
+        }
         if let Some((id, raw)) = self.actions.on_connected() {
             self.return_prompt(id, raw, effects);
         }
@@ -472,6 +511,8 @@ impl Chat {
 
     // Discard replies from the previous attempt even when Retry uses the same connection.
     fn abandon_snapshot(&mut self) {
+        self.read_retries.clear();
+        self.read_attempts.clear();
         self.sync = None;
         self.clear_metadata_notice();
         self.session_metadata_unknown = true;
@@ -527,11 +568,7 @@ impl Chat {
             Request::Forms { session: session.clone() },
             PendingCall::SyncForms { generation, snapshot_seq: form_seq },
         );
-        self.call(
-            effects,
-            Request::Children { parent: session },
-            PendingCall::Children { generation, parent: self.session.clone().unwrap_or_default() },
-        );
+        self.read_children(session, None, effects);
 
         // Reconcile uncertain / `Attach.unsent` / previously-in-flight prompts against the server:
         // Inbox is read FIRST (`sync_inbox_ticket`), and only IDs absent from both `SyncMessages`
@@ -569,7 +606,7 @@ impl Chat {
     }
 
     fn handle_resync(&mut self) {
-        self.conversation.request_full_resync();
+        self.visible().request_full_resync();
         self.last_status = None;
     }
 
@@ -619,6 +656,15 @@ impl Chat {
         let created_ms = obj.get("created").and_then(Value::as_i64);
         let data = obj.get("data").unwrap_or(&Value::Null);
 
+        let sid = data["sessionID"].as_str().unwrap_or_default();
+        if ev_type.starts_with("session.execution.") || self.asks.is_owned_session(self.session.as_deref(), sid) {
+            self.children.event(sid, ev_type, data, created_ms.unwrap_or_default());
+        }
+        let root = self.is_main_session(Some(sid));
+        let child = self.children.open.as_mut().filter(|r| r.id == sid);
+        let selected = child.is_some();
+        let stream = selected || root;
+        let transcript = child.map(|r| &mut r.conversation).unwrap_or(&mut self.conversation);
         match ev_type {
             "provider.updated" | "model.updated" => {
                 if self.connected {
@@ -649,24 +695,9 @@ impl Chat {
                         .filter(|s| !s.trim().is_empty())
                         .or_else(|| data.get("agent").and_then(Value::as_str).filter(|s| !s.trim().is_empty()));
                     if self.asks.register_child(self.session.as_deref(), sid, parent, label) && self.connected {
+                        self.children.confirm(sid, parent, data, created_ms);
                         self.panels.register_child(sid, data.get("cost").and_then(parse_cost_nanos));
-                        let generation = self.generation;
-                        let perm_seq = self.asks.next_refresh_seq();
-                        let form_seq = self.asks.next_refresh_seq();
-                        self.call(
-                            effects,
-                            Request::Permissions { session: sid.to_owned() },
-                            PendingCall::RefreshPermissions {
-                                generation,
-                                session: sid.to_owned(),
-                                snapshot_seq: perm_seq,
-                            },
-                        );
-                        self.call(
-                            effects,
-                            Request::Forms { session: sid.to_owned() },
-                            PendingCall::RefreshForms { generation, session: sid.to_owned(), snapshot_seq: form_seq },
-                        );
+                        self.refresh_child_asks(sid, effects);
                     }
                 } else if self.session.as_deref() == Some(sid) {
                     if let Some(proj) = data.get("projectID").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -718,6 +749,9 @@ impl Chat {
                 }
             }
             "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
+                if selected {
+                    self.fetch_child(false, effects);
+                }
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
                     self.run = RunState::Idle;
                     self.gap_poll_at = None;
@@ -896,139 +930,142 @@ impl Chat {
                 }
             }
             "session.step.started" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
                     let started_ms = data.get("started").and_then(Value::as_i64).or(created_ms);
-                    if let Some(agent) = data.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        self.agent = Some(agent.to_owned());
-                    }
                     let step_model = data.get("model").and_then(parse_model_ref);
-                    if let Some(model) = step_model.clone() {
-                        self.model = Some(model);
+                    if !selected {
+                        if let Some(agent) = data.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            self.agent = Some(agent.to_owned());
+                        }
+
+                        if let Some(model) = step_model.clone() {
+                            self.model = Some(model);
+                        }
+                        if self.run == RunState::Idle || self.run == RunState::Broken {
+                            self.run = RunState::Running;
+                            self.notice = None;
+                        }
                     }
-                    if self.run == RunState::Idle || self.run == RunState::Broken {
-                        self.run = RunState::Running;
-                        self.notice = None;
-                    }
-                    self.conversation.on_step_started(mid, step_model, started_ms);
+                    transcript.on_step_started(mid, step_model, started_ms);
                 }
             }
             "session.step.ended" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
                     let tokens = data.get("tokens").and_then(parse_token_breakdown);
                     let cost = data.get("cost").and_then(parse_cost_nanos);
-                    self.conversation.on_step_ended(mid, tokens, cost);
+                    transcript.on_step_ended(mid, tokens, cost);
                 }
             }
             "session.step.failed" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.conversation.on_step_failed(mid, data.get("error").unwrap_or(&Value::Null));
+                    transcript.on_step_failed(mid, data.get("error").unwrap_or(&Value::Null));
                 }
             }
             "session.text.started" | "session.reasoning.started" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
                     let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let is_reasoning = ev_type == "session.reasoning.started";
-                    self.conversation.on_text_started(mid, ordinal, is_reasoning, self.generation, created_ms);
+                    transcript.on_text_started(mid, ordinal, is_reasoning, self.generation, created_ms);
                 }
             }
             "session.text.delta" | "session.reasoning.delta" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(delta) = data.get("delta").and_then(Value::as_str)
                 {
                     let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let is_reasoning = ev_type == "session.reasoning.delta";
                     let gapped =
-                        self.conversation.on_text_delta(mid, ordinal, is_reasoning, delta, self.generation, created_ms);
-                    if gapped {
+                        transcript.on_text_delta(mid, ordinal, is_reasoning, delta, self.generation, created_ms);
+                    if gapped && let Some(reader) = self.children.open.as_mut().filter(|_| selected) {
+                        reader.poll_at.get_or_insert(now + GAP_POLL_INTERVAL);
+                    } else if gapped {
                         self.ensure_gap_poll_scheduled(now);
                     }
                 }
             }
             "session.text.ended" | "session.reasoning.ended" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(text) = data.get("text").and_then(Value::as_str)
                 {
                     let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let is_reasoning = ev_type == "session.reasoning.ended";
-                    self.conversation.on_text_ended(mid, ordinal, is_reasoning, text, created_ms);
-                    if self.conversation.open_gapped_assistant_ids().is_empty() {
-                        self.gap_poll_at = None;
+                    transcript.on_text_ended(mid, ordinal, is_reasoning, text, created_ms);
+                    if transcript.open_gapped_assistant_ids().is_empty() {
+                        if let Some(reader) = self.children.open.as_mut().filter(|_| selected) {
+                            reader.poll_at = None;
+                        } else {
+                            self.gap_poll_at = None;
+                        }
                     }
                 }
             }
             "session.tool.input.started" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
                     let name = data.get("name").and_then(Value::as_str).unwrap_or("tool");
-                    self.conversation.on_tool_input_started(mid, call_id, name, created_ms);
+                    transcript.on_tool_input_started(mid, call_id, name, created_ms);
                 }
             }
             "session.tool.input.delta" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(delta) = data.get("delta").and_then(Value::as_str)
                 {
-                    self.conversation.on_tool_input_delta(mid, call_id, delta);
+                    transcript.on_tool_input_delta(mid, call_id, delta);
                 }
             }
             "session.tool.input.ended" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(text) = data.get("text").and_then(Value::as_str)
                 {
-                    self.conversation.on_tool_input_ended(mid, call_id, text);
+                    transcript.on_tool_input_ended(mid, call_id, text);
                 }
             }
             "session.tool.called" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.conversation.on_tool_called(mid, call_id, data.get("input"), created_ms);
+                    transcript.on_tool_called(mid, call_id, data.get("input"), created_ms);
                 }
             }
             "session.tool.progress" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.conversation.on_tool_progress(mid, call_id, data.get("metadata"));
+                    transcript.on_tool_progress(mid, call_id, data.get("metadata"));
                 }
             }
             "session.tool.success" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.conversation.on_tool_success(
-                        mid,
-                        call_id,
-                        data.get("content"),
-                        data.get("metadata"),
-                        created_ms,
-                    );
+                    transcript.on_tool_success(mid, call_id, data.get("content"), data.get("metadata"), created_ms);
                 }
             }
             "session.tool.failed" => {
-                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                if stream
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    self.conversation.on_tool_failed(
+                    transcript.on_tool_failed(
                         mid,
                         call_id,
                         data.get("error"),
@@ -1092,6 +1129,23 @@ impl Chat {
         effects: &mut Vec<Effect>,
     ) {
         let Some(call) = self.pending_calls.remove(&ticket) else { return };
+        let attempt = self.read_attempts.remove(&ticket).unwrap_or_default();
+        // A failed root ask list stays unconfirmed without holding up history.
+        // Only retry these initial lists if the request never left the queue.
+        let initial_asks = matches!(call, PendingCall::SyncPermissions { .. } | PendingCall::SyncForms { .. });
+        // Preserve the original cursor and ask sequence. A delayed read must never
+        // outrank a newer refresh, even if the local queue stays full for seconds.
+        if let Err(error) = &result
+            && self.connected
+            && !self.session_missing
+            && (matches!(error, RequestError::NotSent) || (attempt + 1 < HISTORY_ATTEMPTS && !initial_asks))
+            && let Some(request) = call.retry_read(self.generation, self.session.as_deref())
+        {
+            let delay = Duration::from_millis(500) * (1 << attempt.min(3));
+            self.read_retries.retain(|(_, _, r, _)| *r != request);
+            self.read_retries.push((now + delay, attempt + 1, request, call));
+            return;
+        }
         // A planned ID is a creation probe. Only an established session can be gone.
         if let PendingCall::SyncSession { generation }
         | PendingCall::SyncMessages { generation }
@@ -1309,6 +1363,7 @@ impl Chat {
                 if generation == self.generation
                     && let Ok(body) = result
                 {
+                    self.children.history(self.session.as_deref().unwrap_or_default(), &body);
                     self.conversation.apply_newest_snapshot(&body, generation, Some(snapshot_seq));
                     self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
                     let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
@@ -1345,6 +1400,7 @@ impl Chat {
                 }
                 match result {
                     Ok(body) => {
+                        self.children.history(self.session.as_deref().unwrap_or_default(), &body);
                         self.conversation.apply_earlier_page(&body, generation);
                         self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
                         let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
@@ -1391,7 +1447,35 @@ impl Chat {
                     Err(_) => {}
                 }
             }
-            PendingCall::Children { generation, parent } => {
+
+            PendingCall::ChildHistory { generation, id, earlier, seq } => {
+                if generation != self.generation {
+                    return;
+                }
+                let Some(reader) = self.children.open.as_mut().filter(|r| r.id == id) else { return };
+                reader.conversation.loading_earlier = false;
+                reader.loaded = true;
+                if let Ok(ref body) = result
+                    && reducer::valid_history(body)
+                {
+                    reader.error = false;
+                    if earlier {
+                        reader.conversation.apply_earlier_page(body, generation)
+                    } else {
+                        reader.conversation.apply_newest_snapshot(body, generation, Some(seq));
+                        reader.poll_at = (!reader.conversation.open_gapped_assistant_ids().is_empty()
+                            && self.children.rows.iter().any(|c| c.id == id && c.state.active()))
+                        .then_some(now + GAP_POLL_INTERVAL);
+                    }
+                    self.children.history(&id, body);
+                } else {
+                    reader.error = true;
+                    if !earlier && matches!(result, Err(RequestError::NotSent)) {
+                        reader.poll_at = Some(now + GAP_POLL_INTERVAL);
+                    }
+                }
+            }
+            PendingCall::Children { generation, parent, cursor } => {
                 if generation != self.generation {
                     return;
                 }
@@ -1399,23 +1483,8 @@ impl Chat {
                     let child_ids = self.asks.apply_children_snapshot(self.session.as_deref(), &parent, &body);
                     let panel_actions = self.panels.apply_children_page(&parent, &body);
                     self.dispatch_panel_actions(panel_actions, effects);
-                    for cid in child_ids {
-                        let perm_seq = self.asks.next_refresh_seq();
-                        let form_seq = self.asks.next_refresh_seq();
-                        self.call(
-                            effects,
-                            Request::Permissions { session: cid.clone() },
-                            PendingCall::RefreshPermissions {
-                                generation,
-                                session: cid.clone(),
-                                snapshot_seq: perm_seq,
-                            },
-                        );
-                        self.call(
-                            effects,
-                            Request::Forms { session: cid.clone() },
-                            PendingCall::RefreshForms { generation, session: cid, snapshot_seq: form_seq },
-                        );
+                    for id in self.children.read_page(&parent, cursor.is_none(), &body, &child_ids) {
+                        self.refresh_child(id, effects);
                     }
                 }
             }
@@ -1919,7 +1988,9 @@ impl Chat {
             self.apply_session_info(body);
         }
         if let Some(body) = &sync.messages_body {
+            self.children.history(self.session.as_deref().unwrap_or_default(), body);
             self.conversation.apply_newest_snapshot(body, generation, None);
+            self.fetch_child(false, effects);
             self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
             self.loaded = true;
         }
@@ -2044,11 +2115,39 @@ impl Chat {
         }
     }
 
+    fn read_children(&mut self, parent: String, cursor: Option<String>, effects: &mut Vec<Effect>) {
+        let request = children_request(&parent, cursor.clone());
+        self.call(effects, request, PendingCall::Children { generation: self.generation, parent, cursor });
+    }
+    fn refresh_child_asks(&mut self, sid: &str, effects: &mut Vec<Effect>) {
+        let generation = self.generation;
+        let perm_seq = self.asks.next_refresh_seq();
+        let form_seq = self.asks.next_refresh_seq();
+        self.call(
+            effects,
+            Request::Permissions { session: sid.to_owned() },
+            PendingCall::RefreshPermissions { generation, session: sid.to_owned(), snapshot_seq: perm_seq },
+        );
+        self.call(
+            effects,
+            Request::Forms { session: sid.to_owned() },
+            PendingCall::RefreshForms { generation, session: sid.to_owned(), snapshot_seq: form_seq },
+        );
+    }
+    fn refresh_child(&mut self, id: String, effects: &mut Vec<Effect>) {
+        self.refresh_child_asks(&id, effects);
+        self.read_children(id, None, effects);
+    }
     fn apply_active_snapshot(&mut self, body: &Value, effects: &mut Vec<Effect>) {
-        let Some(session) = self.session.as_deref() else { return };
+        let Some(session) = self.session.clone() else { return };
         let active_map = body.get("data").and_then(Value::as_object).or_else(|| body.as_object());
+        if let Some(map) = active_map {
+            for id in self.children.active_snapshot(map) {
+                self.refresh_child(id, effects);
+            }
+        }
         let is_active = active_map
-            .and_then(|map| map.get(session))
+            .and_then(|map| map.get(&session))
             .and_then(|entry| entry.get("type").and_then(Value::as_str))
             .is_some_and(|t| matches!(t, "running" | "retry"));
 
@@ -2080,6 +2179,36 @@ impl Chat {
         }
     }
 
+    fn visible(&mut self) -> &mut Conversation {
+        self.children.open.as_mut().map(|r| &mut r.conversation).unwrap_or(&mut self.conversation)
+    }
+    fn fetch_child(&mut self, earlier: bool, effects: &mut Vec<Effect>) {
+        let Some(reader) = self.children.open.as_mut() else { return };
+        if !self.connected || self.wrong_location {
+            return;
+        }
+        let id = reader.id.clone();
+        let cursor = if earlier {
+            if reader.conversation.loading_earlier {
+                return;
+            }
+            let Some(cursor) = reader.conversation.earlier_cursor.clone() else { return };
+            reader.conversation.loading_earlier = true;
+            Some(cursor)
+        } else {
+            None
+        };
+        if !earlier {
+            reader.poll_at = None;
+        }
+        let seq = reader.conversation.mutation_seq();
+        self.pending_calls.retain(|_, call| !matches!(call,PendingCall::ChildHistory{earlier:e,..} if *e==earlier));
+        self.call(
+            effects,
+            Request::Messages { session: id.clone(), cursor },
+            PendingCall::ChildHistory { generation: self.generation, id, earlier, seq },
+        );
+    }
     fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
         // Ask replies use the urgent queue and bypass ordered mutation validation.
         let answer = match &command {
@@ -2251,6 +2380,25 @@ impl Chat {
                     self.call(effects, Request::Interrupt { session }, PendingCall::Interrupt);
                 }
             }
+
+            Command::ViewChild(id) => {
+                if let Some(id) = id {
+                    if self.wrong_location
+                        || self.session_sync_pending()
+                        || !self.connected
+                        || !self.children.rows.iter().any(|r| r.id == id)
+                    {
+                        return;
+                    }
+                    self.pending_calls.retain(|_, call| !matches!(call, PendingCall::ChildHistory { .. }));
+                    self.children.open = Some(children::Reader { id, ..Default::default() });
+                    self.fetch_child(false, effects);
+                } else {
+                    self.children.open = None;
+                }
+                self.visible().request_full_resync();
+            }
+            Command::Earlier if self.children.open.is_some() => self.fetch_child(true, effects),
             Command::Earlier => {
                 if let Some(session) = self.session.clone()
                     && self.connected
@@ -2516,6 +2664,23 @@ impl Chat {
         }
         let generation = self.generation;
 
+        for (at, attempt, request, call) in std::mem::take(&mut self.read_retries) {
+            if now >= at {
+                let ticket = self.call(effects, request, call);
+                self.read_attempts.insert(ticket, attempt);
+            } else {
+                self.read_retries.push((at, attempt, request, call));
+            }
+        }
+        if let Some(reader) = self.children.open.as_mut()
+            && reader.poll_at.is_some_and(|at| now >= at)
+        {
+            // Deltas arriving during a slow read must not repeatedly supersede it.
+            reader.poll_at = None;
+            if !self.pending_calls.values().any(|c|matches!(c,PendingCall::ChildHistory{generation:g,id,earlier:false,..} if *g==generation && *id==reader.id)){
+ self.fetch_child(false,effects);
+ }
+        }
         // 1. Poll open gapped assistant messages while the session is still running.
         if self.gap_poll_at.is_some_and(|at| now >= at) {
             self.gap_poll_at = None;
@@ -2949,13 +3114,32 @@ impl Chat {
             },
             request_lists: self.asks.lists.clone(),
             asks: if self.wrong_location || self.session_sync_pending() { Vec::new() } else { self.asks.snapshot() },
-            has_earlier: self.conversation.has_earlier(),
-            loaded: self.loaded,
+            has_earlier: self
+                .children
+                .open
+                .as_ref()
+                .map_or_else(|| self.conversation.has_earlier(), |r| r.conversation.has_earlier()),
+            loaded: self.children.open.as_ref().map_or(self.loaded, |r| r.loaded),
             history_failed: self.sync.as_ref().is_some_and(|sync| sync.history_failures >= HISTORY_ATTEMPTS),
             session_sync_pending: self.session_sync_pending(),
             notice: if self.wrong_location { Some(listing::WRONG_LOCATION.into()) } else { self.notice.clone() },
             acknowledged_operation: self.acknowledged_operation,
-            panels: self.panels.snapshot(),
+            panels: {
+                let mut panel = self.panels.snapshot();
+                panel.viewing = self.children.open.as_ref().map(|r| r.id.clone());
+                panel.child_error = self.children.open.as_ref().is_some_and(|r| r.error);
+                if !self.wrong_location {
+                    panel.children = self.children.rows.clone();
+                    panel.shells = self.conversation.shells();
+                    let asks = self.asks.snapshot();
+                    for row in &mut panel.children {
+                        if asks.iter().any(|a| a.key().session == row.id) {
+                            row.state = super::panels::ChildState::Waiting;
+                        }
+                    }
+                }
+                panel
+            },
         }
     }
 
@@ -2964,6 +3148,8 @@ impl Chat {
             return None;
         }
         [
+            self.read_retries.iter().map(|r| r.0).min(),
+            self.children.open.as_ref().and_then(|r| r.poll_at),
             self.gap_poll_at,
             self.agents_retry_at,
             self.models_retry_at,
@@ -2981,7 +3167,7 @@ impl Chat {
     }
 
     fn flush_updates(&mut self, effects: &mut Vec<Effect>) {
-        if let Some(items_update) = self.conversation.take_update() {
+        if let Some(items_update) = self.visible().take_update() {
             effects.push(Effect::Update(items_update));
         }
         // A first prompt that definitely failed belongs in the composer. A lost

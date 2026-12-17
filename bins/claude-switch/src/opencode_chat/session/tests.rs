@@ -3529,3 +3529,311 @@ fn history_queue_rejections_back_off_and_never_unlock_writes() {
     assert!(h.status.loaded && !h.status.session_sync_pending);
     assert_eq!(h.prompt_count(), 0);
 }
+
+#[test]
+fn paged_descendants_are_confirmed_before_reading_and_child_stream_is_isolated() {
+    use crate::opencode_chat::panels::ChildState;
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (first, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    h.reply_all_sync_empty("ses_root");
+    h.reply(first, Ok(json!({"data":[{"id":"ses_wrong","parentID":"outside"}],"cursor":{"next":"page2"}})));
+    let (page, _) = h
+        .take_call(|r| matches!(r,Request::ChildrenPage{parent,cursor} if parent=="ses_root" && cursor=="page2"))
+        .unwrap();
+    h.reply(page, Ok(json!({"data":[{"id":"ses_one","parentID":"ses_root","agent":"general"}]})));
+    let (nested, _) = h.take_call(|r| matches!(r,Request::Children{parent} if parent=="ses_one")).unwrap();
+    h.reply(
+        nested,
+        Ok(json!({"data":[{"id":"ses_two","parentID":"ses_one"},{"id":"ses_wrong","parentID":"ses_root"}]})),
+    );
+    let event =
+        |ty: &str, data: Value| Input::Event { generation: 1, event: json!({"created":42,"type":ty,"data":data}) };
+    h.feed(event(
+        "session.created",
+        json!({"sessionID":"ses_three","parentID":"ses_two","agent":"explore","title":"Test"}),
+    ));
+    h.feed(event("session.created", json!({"sessionID":"ses_wrong","parentID":"ses_other"})));
+    h.feed(Input::Command(Command::ViewChild(Some("ses_wrong".into()))));
+    assert_eq!(h.status.panels.children.len(), 3);
+    assert!(h.status.panels.viewing.is_none());
+    assert!(!h.pending.iter().any(|(_, r)| matches!(r, Request::Messages { .. })));
+    h.feed(event(
+        "session.tool.progress",
+        json!({"sessionID":"ses_two","metadata":{"sessionID":"ses_three","status":"running"}}),
+    ));
+    assert_eq!(h.status.panels.children[2].state, ChildState::Running);
+    h.feed(Input::Command(Command::ViewChild(Some("ses_three".into()))));
+    let (history, _) = h.take_call(|r| matches!(r,Request::Messages{session,..} if session=="ses_three")).unwrap();
+    h.reply(history, Ok(json!({"data":[]})));
+    h.feed(event(
+        "session.text.ended",
+        json!({"sessionID":"ses_three","assistantMessageID":"msg_child","text":"private turn"}),
+    ));
+    assert!(h.items.values().any(|i| matches!(&i.kind,ItemKind::Assistant{markdown,..} if markdown=="private turn")));
+    h.feed(Input::Command(Command::ViewChild(None)));
+    assert!(h.items.is_empty());
+    for (state, expected) in
+        [("completed", ChildState::Finished), ("failed", ChildState::Failed), ("cancelled", ChildState::Stopped)]
+    {
+        h.feed(event("session.inbox.enqueued",json!({"sessionID":"ses_two","item":{"type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_three","state":state}}}})));
+        assert_eq!(h.status.panels.children[2].state, expected);
+    }
+}
+
+#[test]
+fn shells_follow_recorded_direct_and_code_mode_progress() {
+    use crate::opencode_chat::panels::ChildState;
+    for version in ["2.5.1", "0.0.0-dev-1441"] {
+        for (name, script) in [("03a-tools-direct.jsonl", false), ("03b-tools-codemode.jsonl", true)] {
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: version.into() });
+            h.reply_all_sync_empty("ses_001");
+            let mut running = false;
+            for event in load_fixture(version, name).into_iter().filter_map(|l| l.event) {
+                h.feed(Input::Event { generation: 1, event });
+                let calls = &h.status.panels.shells;
+                running |= calls.iter().any(|s| !s.script && s.state.active())
+                    && (!script || calls.iter().any(|s| s.script && s.state.active()));
+            }
+            assert!(running, "{name} {version}");
+            let calls = &h.status.panels.shells;
+            assert!(calls.iter().any(|s| !s.script && s.title.contains("echo")));
+            assert_eq!(calls.iter().any(|s| s.script), script);
+            assert!(calls.iter().all(|s| s.state == ChildState::Finished));
+        }
+    }
+}
+
+pub(crate) fn recorded_error_items() -> Vec<Item> {
+    let name = "02-session-stream-and-error.jsonl";
+    play_fixture("2.5.1", &load_fixture("2.5.1", name), name, "ses_001").0.item_values()
+}
+
+#[test]
+fn child_crash_restart_clears_running_and_ignores_stale_launch() {
+    use crate::opencode_chat::panels::ChildState;
+    let mut h = Harness::new(attach_session("ses_root"));
+    for generation in 1..=3 {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (children, _) = h.take_call(|r| matches!(r,Request::Children{parent} if parent=="ses_root")).unwrap();
+        let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+        let active = if generation == 2 {
+            h.reply(active, Err(RequestError::NotSent));
+            h.advance(Duration::from_millis(500));
+            h.feed(Input::Tick);
+            h.take_call(|r| matches!(r, Request::Active)).expect("retry active after queue rejection").0
+        } else {
+            active
+        };
+        h.reply(
+            active,
+            Ok(if generation == 1 { json!({"data":{"ses_child":{"type":"running"}}}) } else { json!({"data":{}}) }),
+        );
+        let (history, _) = h.take_call(|r| matches!(r,Request::Messages{session,..} if session=="ses_root")).unwrap();
+        h.reply(history,Ok(json!({"data":[{"type":"assistant","id":"msg_launch","time":{"created":20},"content":[{"type":"tool","name":"subagent","state":{"metadata":{"sessionID":"ses_child","status":"running"}}}]}]})));
+        h.reply_all_sync_empty("ses_root");
+        h.reply(children,Ok(json!({"data":[{"id":"ses_child","parentID":"ses_root","time":{"busy":25}},{"id":"ses_stale","parentID":"ses_root","time":{"busy":42}}]})));
+        assert_eq!(
+            h.status.panels.children[0].state,
+            if generation == 1 { ChildState::Running } else { ChildState::Unknown }
+        );
+        assert_eq!(h.status.panels.children[1].state, ChildState::Unknown);
+        h.reply_all_sync_empty("ses_root");
+    }
+}
+
+#[test]
+fn child_finish_before_lookup_supersedes_active_snapshot() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (children, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+    h.reply(active, Ok(json!({"data":{"ses_child":{"type":"running"},"ses_second":{"type":"running"}}})));
+    h.reply_all_sync_empty("ses_root");
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"created":39,"type":"session.execution.failed","data":{"sessionID":"ses_second"}}),
+    });
+    assert!(h.status.panels.children.is_empty());
+    h.feed(Input::Event{generation:1,event:json!({"created":40,"type":"session.inbox.enqueued","data":{"sessionID":"ses_root","item":{"type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_child","state":"completed"}}}}})});
+    h.reply(
+        children,
+        Ok(json!({"data":[{"id":"ses_child","parentID":"ses_root"},{"id":"ses_second","parentID":"ses_root"}]})),
+    );
+    assert_eq!(h.status.panels.children[1].state, crate::opencode_chat::panels::ChildState::Failed);
+    assert_eq!(h.status.panels.children[0].state, crate::opencode_chat::panels::ChildState::Finished);
+}
+
+#[test]
+fn child_midstream_open_and_reconnect_recover_before_text_ends() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    let fetch = |r: &Request| matches!(r,Request::Messages{session,..} if session=="ses_child");
+    let snapshot =
+        |s: &str| Ok(json!({"data":[{"type":"assistant","id":"msg_live","content":[{"type":"text","text":s}]}]}));
+    for (generation, start, end) in [(1, "hello", "hello world"), (2, "hello world!", "hello world! again")] {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (children, _) = h.take_call(|r| matches!(r,Request::Children{parent} if parent=="ses_root")).unwrap();
+        let (active, _) = h.take_call(|r| matches!(r, Request::Active)).unwrap();
+        h.reply(active, Ok(json!({"data":{"ses_child":{"type":"running"}}})));
+        h.reply(children, Ok(json!({"data":[{"id":"ses_child","parentID":"ses_root"}]})));
+        h.reply_all_sync_empty("ses_root");
+        if generation == 1 {
+            h.feed(Input::Command(Command::ViewChild(Some("ses_child".into()))));
+        }
+        let (t, _) = h.take_call(fetch).unwrap();
+        h.reply(t, snapshot(start));
+        for expected in [format!("{start} w"), end.to_string()] {
+            h.advance(Duration::from_secs(2));
+            h.feed(Input::Tick);
+            let (t, _) = h.take_call(fetch).expect("poll unfinished child");
+            let revision = h.chat.visible().mutation_seq();
+            for delta in ["ambiguous", " text", " in flight"] {
+                h.feed(Input::Event{generation,event:json!({"type":"session.text.delta","data":{"sessionID":"ses_child","assistantMessageID":"msg_live","ordinal":0,"delta":delta}})});
+            }
+            assert_eq!(h.chat.visible().mutation_seq(), revision);
+            if expected == end {
+                h.feed(Input::Event{generation,event:json!({"type":"session.tool.input.started","data":{"sessionID":"ses_child","assistantMessageID":"msg_live","id":"call_live","name":"shell"}})});
+            }
+            h.reply(t, snapshot(&expected));
+            if expected == end {
+                assert!(h.items.values().any(|i| matches!(&i.kind,ItemKind::Tool{id,..} if id=="call_live")));
+            }
+            assert!(
+                h.items.values().any(|i| matches!(&i.kind,ItemKind::Assistant{markdown,..} if markdown==&expected))
+            );
+        }
+    }
+    h.feed(Input::Event{generation:2,event:json!({"type":"session.text.ended","data":{"sessionID":"ses_child","assistantMessageID":"msg_live","ordinal":0,"text":"hello world! again"}})});
+    h.advance(Duration::from_secs(2));
+    h.feed(Input::Tick);
+    assert!(h.take_call(fetch).is_none());
+}
+
+#[test]
+fn reconnect_skips_unchanged_empty_leaves_but_rechecks_changed_children() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    for generation in 1..=3 {
+        h.feed(Input::Connected { generation, version: "2.5.1".into() });
+        let (tree, _) = h.take_call(|r| matches!(r,Request::Children{parent} if parent=="ses_root")).unwrap();
+        h.reply_all_sync_empty("ses_root");
+        let rows=(0..64).map(|i|json!({"id":format!("ses_{i}"),"parentID":"ses_root","time":{"updated":if i==0 && generation==3{21}else{20}}})).collect::<Vec<_>>();
+        let start = h.all_calls.len();
+        h.reply(tree, Ok(json!({"data":rows})));
+        assert_eq!(
+            h.all_calls.len() - start,
+            match generation {
+                1 => 192,
+                2 => 0,
+                _ => 3,
+            }
+        );
+        h.reply_all_sync_empty("ses_root");
+    }
+}
+
+#[test]
+fn saturated_child_reads_retry_cursor_permissions_and_forms() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (tree, _) = h.take_call(|r| matches!(r, Request::Children { .. })).unwrap();
+    h.reply_all_sync_empty("ses_root");
+    h.reply(tree, Ok(json!({"data":[],"cursor":{"next":"p2"}})));
+    let page = |r: &Request| matches!(r,Request::ChildrenPage{parent,cursor} if parent=="ses_root" && cursor=="p2");
+    for ms in [500, 1000, 2000, 4000] {
+        let (t, _) = h.take_call(page).unwrap();
+        h.reply(t, Err(RequestError::NotSent));
+        h.advance(Duration::from_millis(ms - 1));
+        h.feed(Input::Tick);
+        assert!(h.take_call(page).is_none());
+        h.advance(Duration::from_millis(1));
+        h.feed(Input::Tick);
+    }
+    let (t, _) = h.take_call(page).unwrap();
+    h.reply(t, Ok(json!({"data":[{"id":"ses_child","parentID":"ses_root"}]})));
+    let perm = |r: &Request| matches!(r,Request::Permissions{session} if session=="ses_child");
+    let form = |r: &Request| matches!(r,Request::Forms{session} if session=="ses_child");
+    let (p, _) = h.take_call(perm).unwrap();
+    let (f, _) = h.take_call(form).unwrap();
+    h.reply(p, Err(RequestError::NotSent));
+    h.reply(f, Err(RequestError::NotSent));
+    h.advance(Duration::from_millis(500));
+    h.feed(Input::Tick);
+    let (p, _) = h.take_call(perm).unwrap();
+    let (f, _) = h.take_call(form).unwrap();
+    h.reply(p,Ok(json!({"data":[{"id":"per_retry","sessionID":"ses_child","action":"shell","resources":["echo ok"],"save":[]}]})));
+    h.reply(f,Ok(json!({"data":[{"id":"frm_retry","sessionID":"ses_child","title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}]})));
+    assert_eq!(h.ask_key("per_retry").session, "ses_child");
+    assert_eq!(h.ask_key("frm_retry").session, "ses_child");
+}
+
+pub(crate) fn projected_writes(paths: &[&str]) -> Vec<Item> {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    let calls = paths
+        .iter()
+        .map(|path| json!({"tool":"write","status":"completed","input":{"filePath":path,"content":"ok"}}))
+        .collect::<Vec<_>>();
+    for (ty, extra) in [
+        ("session.tool.input.started", json!({"name":"execute"})),
+        ("session.tool.called", json!({"input":{"code":"await tools.write()"}})),
+        ("session.tool.success", json!({"metadata":{"toolCalls":calls},"output":"ok"})),
+    ] {
+        let mut data = json!({"sessionID":"ses_root","assistantMessageID":"msg_1","id":"call_1"});
+        data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        h.feed(Input::Event { generation: 1, event: json!({"type":ty,"data":data}) });
+    }
+    h.item_values()
+}
+
+#[test]
+fn rejected_root_ask_lists_retry_before_sync_finishes() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let asks = |r: &Request| matches!(r, Request::Forms { .. } | Request::Permissions { .. });
+    for _ in 0..2 {
+        let (t, _) = h.take_call(asks).unwrap();
+        h.reply(t, Err(RequestError::NotSent));
+    }
+    h.reply_all_sync_empty("ses_root");
+    assert!(h.status.session_sync_pending);
+    h.advance(Duration::from_millis(500));
+    h.feed(Input::Tick);
+    h.reply_all_sync_empty("ses_root");
+    assert!(
+        h.status.request_lists.forms.contains_key("ses_root")
+            && h.status.request_lists.permissions.contains_key("ses_root")
+    );
+    assert!(!h.status.session_sync_pending);
+}
+
+#[test]
+fn child_lists_in_flight_cannot_erase_newer_live_requests() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+    for (ty, data) in [
+        ("session.created", json!({"sessionID":"ses_child","parentID":"ses_root"})),
+        (
+            "permission.asked",
+            json!({"sessionID":"ses_child","id":"per_live","action":"shell","resources":["echo ok"],"save":[]}),
+        ),
+        (
+            "form.created",
+            json!({"form":{"sessionID":"ses_child","id":"frm_live","title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}}),
+        ),
+    ] {
+        h.feed(Input::Event { generation: 1, event: json!({"type":ty,"data":data}) });
+    }
+    let key = h.ask_key("per_live");
+    let form = h.ask_key("frm_live");
+    h.feed(Input::Command(Command::ViewChild(Some("ses_child".into()))));
+    h.reply_all_sync_empty("ses_root");
+    assert_eq!(h.ask_key("frm_live"), form);
+    h.feed(Input::Command(Command::Permission { key, decision: Decision::Once, message: None }));
+    assert!(
+        h.take_call(|r| matches!(r,Request::PermissionReply{session,id,..} if session=="ses_child" && id=="per_live"))
+            .is_some()
+    );
+}

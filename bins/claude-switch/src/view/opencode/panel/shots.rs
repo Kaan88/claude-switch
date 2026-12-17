@@ -232,6 +232,10 @@ fn sample_diff_files() -> Vec<FileDiffItem> {
 
 fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
     PanelSnapshot {
+        shells: vec![],
+        children: vec![],
+        viewing: None,
+        child_error: false,
         context: ContextUsage {
             tokens: Some(42_300),
             limit: Some(128_000),
@@ -445,4 +449,146 @@ fn opencode_panels_shots() {
         bmp.write_png(&dir.join(format!("opencode-panel-collapsed-{theme}.png"))).unwrap();
     }
     eprintln!("Wrote OpenCode panel screenshots to: {}", dir.display());
+}
+
+#[test]
+#[ignore = "offscreen Compact frames"]
+fn opencode_compact_shots() {
+    use claude_switch_core::transcript::{NoticeKind, ToolCard, ToolState};
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for scale in [1.0, 1.5] {
+        let mut pane = sample_pane(false);
+        pane.set_panel_open(true);
+        let mut items = vec![];
+        let mut add = |kind| {
+            items.push((
+                ItemId { offset: items.len() as u64 + 1, block: 0 },
+                Item { timestamp: Some("2026-12-16T04:20:15Z".into()), kind },
+            ))
+        };
+        let answer = |s: &str| ItemKind::Assistant { markdown: s.into(), thought: false };
+        add(answer("I’ll check the migration and run the workspace tests."));
+        let tool = |name: &str, summary: &str, subagent: Option<String>, state, card| ItemKind::Tool {
+            id: summary.into(),
+            name: name.into(),
+            summary: summary.into(),
+            file_path: None,
+            state,
+            duration_ms: None,
+            pictures: vec![],
+            subagent,
+            card,
+            denial: None,
+        };
+        for i in 0..7 {
+            let path = format!("src/module_{i}.rs");
+            add(tool(
+                "Edit",
+                &path,
+                None,
+                ToolState::Ok,
+                Some(ToolCard::Edit {
+                    path: path.clone(),
+                    added: 2,
+                    removed: 1,
+                    lines: vec![],
+                    patch: Default::default(),
+                }),
+            ));
+            add(tool("Read", &path, None, ToolState::Ok, None));
+            if i < 6 {
+                add(tool("Bash", &format!("cargo test module_{i}"), None, ToolState::Ok, None));
+            }
+        }
+        add(tool("Script", "Code Mode script", None, ToolState::Failed, None));
+        for text in ["Script output truncated", "Script retried"] {
+            add(ItemKind::Notice { kind: NoticeKind::Info, text: text.into() });
+        }
+        add(answer("The Unix port is complete. I’m waiting for the Windows review."));
+        for (id, title) in
+            [("ses_review", "Review Windows recycle operations"), ("ses_port", "Port Unix device downloads")]
+        {
+            add(tool("Agent", title, Some(id.into()), ToolState::Running, None));
+        }
+        use crate::opencode_chat::panels::{Child, ChildState};
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        pane.status.panels.children =
+            [("ses_review", "Review Windows recycle operations"), ("ses_port", "Port Unix device downloads")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (id, title))| Child {
+                    id: id.into(),
+                    title: title.into(),
+                    name: if i == 0 { "general" } else { "explore" }.into(),
+                    started: now - 32000 + i as i64 * 8000,
+                    model: Some(ModelRef {
+                        provider: "stub".into(),
+                        id: "claude-sonnet-4".into(),
+                        variant: Some("high".into()),
+                    }),
+                    state: if i == 0 { ChildState::Running } else { ChildState::Finished },
+                    ended: (i == 1).then_some(now - 7000),
+                    ..Default::default()
+                })
+                .collect();
+        pane.model.compact = Some(pane.status.panels.children.clone());
+        pane.model.set_items(items);
+        use crate::opencode_chat::panels::Shell;
+        use crate::view::chat::Side;
+        pane.status.panels.shells = [
+            (true, "Inspect workspace dependencies", ChildState::Running),
+            (false, "cargo test --workspace", ChildState::Running),
+            (false, "git diff --check", ChildState::Finished),
+            (true, "Check migration paths", ChildState::Failed),
+        ]
+        .into_iter()
+        .map(|(script, title, state)| Shell {
+            script,
+            title: title.into(),
+            started: Some(now - 20000),
+            ended: (!state.active()).then_some(now - 9000),
+            state,
+        })
+        .collect();
+        for (kind, side) in [
+            ("busy-after", Side::Agents),
+            ("panel-agents", Side::Agents),
+            ("panel-tasks", Side::Tasks),
+            ("panel-files", Side::Files),
+            ("panel-shells", Side::Shells),
+            ("agent", Side::Agents),
+        ] {
+            pane.panel.side = Some(side);
+            if kind == "agent" {
+                pane.model.agent = Some("ses_review".into());
+                pane.status.panels.viewing = Some("ses_review".into());
+                pane.model.set_items(vec![answer("I’ll trace the Windows recycle operation through the file manager."),tool("Read","src/windows.rs",None,ToolState::Ok,None),tool("Bash","cargo test recycle",None,ToolState::Running,None),answer("The file manager checks the selection before dispatch. I’m checking what happens when a selected file disappears.")].into_iter().enumerate().map(|(i,kind)|(ItemId{offset:i as u64+1,block:0},Item{kind,timestamp:None})));
+            }
+
+            let mut gfx = Gfx::new();
+            let mut bmp = Bitmap::new((W * scale) as u32, (H * scale) as u32);
+            pane.draw(
+                &mut Painter::new(&mut bmp, &mut gfx, scale),
+                &DARK,
+                Rect::new(0., 0., W, H),
+                Instant::now(),
+                false,
+                true,
+            );
+            if kind == "agent" {
+                // The short-window editor hint used to paint over the middle of
+                // this read-only transcript, even at the full window size.
+                let stride = bmp.width as usize * 4;
+                for row in bmp.pixels.chunks_exact(stride).skip((H * scale / 2.) as usize - 20).take(40) {
+                    let blank = &row[0..4];
+                    assert!(
+                        row[..(250. * scale) as usize * 4].as_chunks::<4>().0.iter().all(|p| p == blank),
+                        "unexpected overlay on the child transcript at {scale}"
+                    );
+                }
+            }
+            bmp.write_png(&dir.join(format!("{kind}-{}.png", (scale * 100.) as u32))).unwrap();
+        }
+    }
 }

@@ -206,6 +206,19 @@ impl Card {
         Self { kind: Kind::Flow, title, detail, parts: None, status, start: run.start_ms }
     }
 
+    /// Server-backed cards use an epoch timestamp directly.
+    pub(super) fn from_session(
+        title: String,
+        mut detail: String,
+        status: Status,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> Self {
+        if !status.active() {
+            ended_duration(&mut detail, start, end);
+        }
+        Self { kind: Kind::Agent, title, detail, parts: None, status, start }
+    }
     pub fn has_timer(&self) -> bool {
         self.active() && self.start.is_some()
     }

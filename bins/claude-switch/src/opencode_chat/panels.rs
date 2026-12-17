@@ -209,6 +209,10 @@ pub enum MagicContextDetailState {
 /// Complete side-panel snapshot attached to [`crate::opencode_chat::types::Status`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSnapshot {
+    pub shells: Vec<Shell>,
+    pub children: Vec<Child>,
+    pub viewing: Option<String>,
+    pub child_error: bool,
     pub context: ContextUsage,
     pub mcp: McpLoadState,
     pub todos: Vec<TodoItem>,
@@ -220,7 +224,9 @@ pub struct PanelSnapshot {
 impl PanelSnapshot {
     /// True when the side panel has meaningful data to show automatically on wide screens.
     pub fn has_content(&self) -> bool {
-        self.context.tokens.is_some()
+        !self.shells.is_empty()
+            || !self.children.is_empty()
+            || self.context.tokens.is_some()
             || self.context.total_cost_nanos > 0
             || self.context.compacted_waiting
             || !self.todos.is_empty()
@@ -568,14 +574,10 @@ impl PanelTracker {
         let (rows, next_cursor) = parse_children_costs(body, parent);
         let mut actions = PanelActions::default();
         for (cid, cost) in rows {
-            if self.known_descendants.len() < MAX_DESCENDANTS {
-                let is_new = self.known_descendants.insert(cid.clone());
+            if self.known_descendants.contains(&cid) || self.known_descendants.len() < MAX_DESCENDANTS {
+                self.known_descendants.insert(cid.clone());
                 if let Some(c) = cost {
                     self.descendant_costs.insert(cid.clone(), c);
-                }
-                if is_new {
-                    // Fetch grandchildren too so multi-level subagent spend is counted.
-                    actions.fetch_children.push((cid, None));
                 }
             }
         }
@@ -875,6 +877,10 @@ impl PanelTracker {
 
     pub fn snapshot(&self) -> PanelSnapshot {
         PanelSnapshot {
+            shells: vec![],
+            children: Vec::new(),
+            viewing: None,
+            child_error: false,
             context: self.context.clone(),
             mcp: self.mcp.clone(),
             todos: self.todos.clone(),
@@ -921,4 +927,40 @@ impl PanelTracker {
 
 fn is_todowrite_name(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "todowrite" | "todo_write")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChildState {
+    Running,
+    Waiting,
+    Finished,
+    Failed,
+    Stopped,
+    #[default]
+    Unknown,
+}
+impl ChildState {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting)
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Child {
+    pub model: Option<super::types::ModelRef>,
+    pub id: String,
+    pub parent: String,
+    pub name: String,
+    pub title: String,
+    pub state: ChildState,
+    pub started: i64,
+    pub ended: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shell {
+    pub state: ChildState,
+    pub ended: Option<i64>,
+    pub script: bool,
+    pub title: String,
+    pub started: Option<i64>,
 }

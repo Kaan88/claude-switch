@@ -635,7 +635,10 @@ class StubLLMServer:
                         tname, targs = self._shell_call(tools, "printf from-child")
                         self._stream_tool_call(model, cmpl_id, tname, targs)
                     else:
-                        self._stream_text(model, cmpl_id, text_chunks=["Child shell check succeeded."])
+                        # Leave time for the private chat test to reopen the reader mid-stream.
+                        self._stream_text(
+                            model, cmpl_id, text_chunks=["Child ", "shell ", "check ", "succeeded."], delay_s=1.0
+                        )
                     return
 
                 if tag == "background-result":

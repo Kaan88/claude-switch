@@ -387,6 +387,8 @@ impl Ui {
                 }
                 self.cache = None;
             }
+            Action::Agent(id) if m.compact.is_some() => return Release::ViewChild(Some(id)),
+            Action::Back if m.compact.is_some() => return Release::ViewChild(None),
             Action::Agent(id) => self.open_agent(&id, m),
             Action::Back => {
                 m.select_agent(None);

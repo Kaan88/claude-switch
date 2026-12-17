@@ -772,6 +772,11 @@ fn long_conversation_scroll_copy_links_expand_and_find_work() {
     let link_r = Rect::new(link_pt.0 - 1.0, link_pt.1 - 1.0, 2.0, 2.0);
     assert_eq!(click(&mut pane, link_r, now), Some(PaneEvent::OpenLink("https://example.com/issues/42".into())));
 
+    // Compact starts folded. Open the run before testing the individual edit disclosure.
+    assert!(pane.ui.test_edit_card_rect().is_none());
+    let activity = pane.ui.test_activity_rect().expect("activity group");
+    click(&mut pane, activity, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
     // Expanding a collapsed Edit card changes the conversation layout.
     let edit_r = pane.ui.test_edit_card_rect().expect("collapsed edit card");
     let total_before = pane.ui.test_content_height();
@@ -2208,6 +2213,10 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     let port = FakePort::new();
     let mut st = ready_status();
     st.panels = PanelSnapshot {
+        shells: vec![],
+        children: vec![],
+        viewing: None,
+        child_error: false,
         context: ContextUsage {
             tokens: Some(48_000),
             limit: Some(200_000),
@@ -2323,6 +2332,9 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
 
     // Clicking a changed file opens DiffOverlay and Escape closes it.
     draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    let files = pane.panel.tab_rect(crate::view::chat::Side::Files).unwrap();
+    click(&mut pane, files, now);
+    draw_frame(&mut pane, &pal, 1180., 720., 1., now);
     let file_r = pane.panel.file_hit_rect(0).expect("first changed file row");
     pane.pointer_press(file_r.cx(), file_r.cy(), Button::Left, 1, Mods::default(), now);
     pane.pointer_release(file_r.cx(), file_r.cy(), Button::Left, Mods::default(), now);
@@ -2664,10 +2676,38 @@ mod history {
                 }),
             },
         );
+        if capacity.is_some() {
+            let active =
+                (0..10).map(|i| (format!("live_{i}"), json!({"type":"running"}))).collect::<serde_json::Map<_, _>>();
+            server.set_active_body(Some(json!({"data":active})));
+        }
         let mut panes = Vec::new();
         for i in 0..10 {
             let session = format!("ses_{i}");
             server.stub_history(&dir, &session);
+            if capacity.is_some() {
+                for (parent, child) in
+                    [(session.clone(), format!("child_{i}")), (format!("child_{i}"), format!("nested_{i}"))]
+                {
+                    server.stub_empty_session_reads(&child);
+                    server.on_next("GET",format!("/api/session/{child}/permission"),ResponseAction::Json{status:200,body:json!({"data":[{"id":format!("per_{child}"),"sessionID":child,"action":"shell","resources":["echo ok"],"save":[]}]})});
+                    server.on_next("GET",format!("/api/session/{child}/form"),ResponseAction::Json{status:200,body:json!({"data":[{"id":format!("frm_{child}"),"sessionID":child,"title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}]})});
+                    let mut rows = vec![json!({"id":child,"parentID":parent})];
+                    if parent == session {
+                        let live = format!("live_{i}");
+                        let dead = format!("dead_{i}");
+                        server.stub_empty_session_reads(&live);
+                        server.stub_empty_session_reads(&dead);
+                        rows.push(json!({"id":live,"parentID":parent}));
+                        rows.push(json!({"id":dead,"parentID":parent,"time":{"busy":21}}));
+                    }
+                    server.on_next(
+                        "GET",
+                        format!("/api/session?parentID={parent}"),
+                        ResponseAction::Json { status: 200, body: json!({"data":rows}) },
+                    );
+                }
+            }
             panes.push(open(&hub, &dir, &session));
             if i == 0 {
                 started.recv_timeout(TEST_TIMEOUT).unwrap();
@@ -2696,6 +2736,29 @@ mod history {
         for pane in &mut panes {
             wait_ready(pane);
         }
+        if capacity.is_some() {
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            for (i, pane) in panes.iter_mut().enumerate() {
+                loop {
+                    pane.drain();
+                    if pane.status.panels.children.len() == 4
+                        && pane.status.asks.len() == 4
+                        && [format!("child_{i}"), format!("nested_{i}")].iter().all(|id| {
+                            pane.status.request_lists.permissions.contains_key(id)
+                                && pane.status.request_lists.forms.contains_key(id)
+                        })
+                    {
+                        use crate::opencode_chat::panels::ChildState;
+                        let state = |id: String| pane.status.panels.children.iter().find(|r| r.id == id).unwrap().state;
+                        assert_eq!(state(format!("live_{i}")), ChildState::Running);
+                        assert_eq!(state(format!("dead_{i}")), ChildState::Unknown);
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "missing child discovery or requests for {i}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
         assert!(!panes[0].model.items.is_empty());
         assert!(server.requests().iter().all(|r| r.method == "GET"));
     }
@@ -2709,4 +2772,113 @@ mod history {
     fn ten_tabs_recover_from_history_queue_overflow() {
         restore(Some(16));
     }
+}
+
+#[test]
+fn agents_tab_opens_read_only_and_preserves_root_draft() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    use crate::view::chat::Side;
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.panels.children.push(Child {
+        id: "ses_child".into(),
+        name: "general".into(),
+        started: 1,
+        state: ChildState::Running,
+        ..Default::default()
+    });
+    port.push_status(st.clone());
+    let mut root = sample_items();
+    root.extend((1..30).map(|i| (ItemId { offset: 100 + i * 10, block: 0 }, assistant_item("A long conversation."))));
+    port.push(Update::Items { reset: true, upsert: root.clone(), remove: vec![] });
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "keep this".into());
+    let now = Instant::now();
+    for side in [Side::Shells, Side::Tasks, Side::Files, Side::Agents] {
+        draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
+        let r = pane.panel.tab_rect(side).unwrap();
+        click(&mut pane, r, now);
+    }
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
+    assert!(pane.working_deadline.is_some());
+    pane.wheel(400., 200., 0., 8000., now);
+    let draw = |p: &mut OpenCodePane| {
+        draw_frame(p, &dark_pal(), 1100., 700., 1.5, now);
+    };
+    draw(&mut pane);
+    let group = pane.ui.test_activity_rect().unwrap();
+    click(&mut pane, group, now);
+    draw(&mut pane);
+    let edit = pane.ui.test_edit_card_rect().unwrap();
+    click(&mut pane, edit, now);
+    draw(&mut pane);
+    let height = pane.ui.test_content_height();
+    let editor = pane.composer.layout.editor;
+    click(&mut pane, editor, now);
+    assert!(!pane.conv_focused);
+    let r = pane.panel.child_rect().unwrap();
+    click(&mut pane, r, now);
+    assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
+    st.panels.viewing = Some("ses_child".into());
+    port.push(Update::Items { reset: true, upsert: vec![], remove: vec![] });
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1.5, now);
+    pane.text("ignored", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(pane.draft(), "keep this");
+    assert!(port.take_commands().is_empty());
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::ViewChild(None)]);
+
+    st.panels.viewing = None;
+    st.panels.children[0].state = ChildState::Unknown;
+    port.push(Update::Items { reset: true, upsert: root, remove: vec![] });
+    port.push_status(st);
+    pane.drain();
+    draw(&mut pane);
+    assert_eq!(pane.ui.offset(), 0.);
+    assert!(pane.ui.test_edit_card_rect().is_some());
+    assert_eq!(pane.ui.test_content_height(), height);
+    assert!(!pane.conv_focused);
+    assert!(pane.working_deadline.is_none());
+}
+
+#[test]
+fn child_reader_disables_editor_menu_popup_ime_and_wheel() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    let now = Instant::now();
+    let draw = |p: &mut OpenCodePane| {
+        draw_frame(p, &dark_pal(), 1100., 700., 1., now);
+    };
+    draw(&mut pane);
+    let r = pane.composer.layout.editor;
+    let (x, y) = (r.x + 10., r.y + 10.);
+    pane.menu_key(now);
+    assert!(pane.composer.popup_open());
+    st.panels.viewing = Some("ses_child".into());
+    let items = (1..60).map(|offset| (ItemId { offset, block: 0 }, assistant_item("Text"))).collect();
+    port.push(Update::Items { reset: true, upsert: items, remove: vec![] });
+    port.push_status(st);
+    pane.drain();
+    draw(&mut pane);
+    assert!(!pane.composer.popup_open());
+    assert!(!pane.composer.contains(x, y));
+    assert!(pane.ime_caret().is_none());
+    pane.menu_key(now);
+    pane.key(Some(&KeyName::F(10)), Mods { shift: true, ..Default::default() }, None, false, now);
+    assert!(!pane.composer.popup_open());
+    pane.key(Some(&KeyName::Char('z')), Mods { ctrl: true, ..Default::default() }, None, false, now);
+    pane.paste("blocked", None, now);
+    assert!(!pane.paste_into_composer("blocked".into(), None, true));
+    pane.preedit(Some(Preedit { text: "abc".into(), cursor: None }));
+    assert!(!pane.has_preedit());
+    assert_eq!(pane.draft(), "draft");
+    let old = pane.ui.offset();
+    assert!(pane.layout.conv.contains(x, y));
+    pane.wheel(x, y, 0., 8000., now);
+    draw(&mut pane);
+    assert!(pane.ui.offset() < old);
 }

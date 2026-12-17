@@ -37,6 +37,9 @@ pub(super) enum StartAnswerError {
 
 #[derive(Clone, Debug)]
 struct PendingAsk {
+    // List reads are sequenced at dispatch. An event received while a read
+    // is in flight must survive an older empty list or older request body.
+    observed_at: u64,
     kind: AskKind,
     key: AskKey,
     ask: Ask,
@@ -242,9 +245,14 @@ impl AsksState {
         mut ask: Ask,
         snapshot_seq: Option<u64>,
     ) -> bool {
+        let observed_at = snapshot_seq.unwrap_or_else(|| self.next_refresh_seq());
         if let Some(idx) =
             self.entries.iter().position(|e| e.kind == kind && e.key.session == session && e.key.id == id)
         {
+            if self.entries[idx].observed_at > observed_at {
+                return false;
+            }
+            self.entries[idx].observed_at = observed_at;
             let content_changed = !ask_content_eq(&self.entries[idx].ask, &ask);
             let reconfirmed = snapshot_seq
                 .is_some_and(|seq| self.entries[idx].needs_reconfirm_after.is_some_and(|after| seq > after));
@@ -270,6 +278,7 @@ impl AsksState {
         set_ask_revision(&mut ask, rev);
         let key = AskKey { session, id, revision: rev };
         self.entries.push(PendingAsk {
+            observed_at,
             kind,
             key,
             ask,
@@ -342,8 +351,12 @@ impl AsksState {
                 self.upsert_entry(AskKind::Permission, sid, id, Ask::Permission(perm), Some(snapshot_seq));
             }
         }
-        self.entries
-            .retain(|e| !(e.kind == AskKind::Permission && e.key.session == session && !live_ids.contains(&e.key.id)));
+        self.entries.retain(|e| {
+            e.observed_at > snapshot_seq
+                || e.kind != AskKind::Permission
+                || e.key.session != session
+                || live_ids.contains(&e.key.id)
+        });
     }
 
     /// Replaces all pending forms for `session` with the server snapshot.
@@ -371,8 +384,12 @@ impl AsksState {
                 self.upsert_entry(AskKind::Form, sid, id, Ask::Form(form), Some(snapshot_seq));
             }
         }
-        self.entries
-            .retain(|e| !(e.kind == AskKind::Form && e.key.session == session && !live_ids.contains(&e.key.id)));
+        self.entries.retain(|e| {
+            e.observed_at > snapshot_seq
+                || e.kind != AskKind::Form
+                || e.key.session != session
+                || live_ids.contains(&e.key.id)
+        });
     }
 
     fn remember_settlement(&mut self, kind: AskKind, session: &str, id: &str, outcome: RequestOutcome) {

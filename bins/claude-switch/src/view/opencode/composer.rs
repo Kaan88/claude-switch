@@ -142,7 +142,7 @@ const OUTGOING_LIMIT_MSG: &str =
     "Too many unsent messages waiting (limit 32). Take one back or wait for one to send first.";
 
 /// Measured heights for laying out the composer inside a pane column.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BoxLayout {
     pub box_frame: Rect,
     pub editor: Rect,
@@ -207,14 +207,7 @@ impl Composer {
             area: None,
             hidden: false,
             deferred_draft: None,
-            layout: BoxLayout {
-                box_frame: Rect::default(),
-                editor: Rect::default(),
-                notice: Rect::default(),
-                toolbar: Rect::default(),
-                stacked: false,
-                total_h: 0.0,
-            },
+            layout: BoxLayout::default(),
             hits: Vec::new(),
             hover: None,
             pressed: None,
@@ -513,13 +506,7 @@ impl Composer {
         self.hits.clear();
         self.hidden = !layout.has_line();
         if self.hidden {
-            self.cancel();
-            self.editor.close_menu();
-            self.picker = None;
-            self.slash.close();
-            self.area = None;
-            self.caret = None;
-            self.clear_all_preedits();
+            self.hide();
             return;
         }
         if let Some(draft) = self.deferred_draft.take() {
@@ -739,6 +726,16 @@ impl Composer {
         }
     }
 
+    pub fn hide(&mut self) {
+        self.hidden = true;
+        self.layout = BoxLayout::default();
+        self.hits.clear();
+        self.cancel();
+        self.leave_tab(false);
+        self.area = None;
+        self.caret = None;
+        self.clear_all_preedits();
+    }
     pub fn leave_tab(&mut self, keep_sessions: bool) {
         // A terminal confirmation belongs to this tab. A verification in flight
         // must never take focus after leaving it, even if its reply arrives late.

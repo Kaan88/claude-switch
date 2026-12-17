@@ -112,9 +112,24 @@ impl Ui {
                         _ => unreachable!("tool rows have tool identities"),
                     };
                     let head = Rect::new(frame.x, frame.y, frame.w, row.head);
+                    let compact_agent = m.compact.is_some()
+                        && row.kind == super::rows::Kind::Agent
+                        && !row.open
+                        && row.style == Style::Tool;
+                    let action = if compact_agent { row.agent.clone().map_or(action, Action::Agent) } else { action };
                     let hot = frame_hit(head, action);
                     let jumped = self.tool_jump.is_some_and(|(id, _)| row.id == Id::Tool(id));
-                    if row.style == Style::Edit {
+                    if compact_agent || !row.compact.is_empty() {
+                        draw_compact(
+                            p,
+                            pal,
+                            head,
+                            row,
+                            hot,
+                            compact_agent,
+                            self.diff.unwrap_or_else(|| crate::view::look::Diff::fallback(pal)).on(pal.page).add,
+                        );
+                    } else if row.style == Style::Edit {
                         let colours = self.diff.unwrap_or_else(|| crate::view::look::Diff::fallback(pal));
                         draw_edit(p, pal, colours, frame, row, hot, jumped);
                     } else {
@@ -348,6 +363,7 @@ impl Ui {
                 }
             }
             if row.style == Style::Tool
+                && row.open
                 && let Some(id) = &row.agent
             {
                 let py = py + if row.boxed { super::rows::BOX_PAD.1 } else { 0.0 };
@@ -452,6 +468,54 @@ struct ToolLook {
     jumped: bool,
     /// Room taken at the line's right end (a badge, "Run in background").
     reserve: f32,
+}
+
+fn draw_compact(
+    p: &mut Painter,
+    pal: &Palette,
+    r: Rect,
+    row: &Row,
+    hot: bool,
+    agent: bool,
+    success: mdshared_ui::gfx::Rgb,
+) {
+    if hot {
+        p.rbox(r, 5., pal.hover);
+    }
+    let mut x = r.x + 4.;
+    let cy = r.cy();
+    if agent {
+        let ink = if row.title == "Completed" {
+            success
+        } else if matches!(row.tone, Tone::Warning) {
+            pal.danger
+        } else {
+            pal.accent
+        };
+        p.rbox(Rect::new(x, cy - 8., 3., 16.), 1.5, ink);
+        x += 10.;
+        x += p.text(Face::Semibold, 13., x, cy, &row.title, ink, r.w * 0.35) + 10.;
+        p.text(Face::Ui, 13., x, cy, &row.target, pal.text, (r.right() - x).max(0.));
+        return;
+    }
+    let badge =
+        if row.stamp.is_empty() { 0. } else { (p.measure(Face::Semibold, 11.5, &row.stamp) + 16.).min(r.w * 0.4) };
+    let end = r.right() - badge - 8.;
+    for (i, (verb, object)) in row.compact.iter().enumerate() {
+        if i > 0 {
+            x += p.text(Face::Ui, 13., x, cy, " · ", pal.muted, (end - x).max(0.));
+        }
+        x += p.text(Face::Ui, 13., x, cy, verb, pal.muted, (end - x).max(0.));
+        if !object.is_empty() {
+            x += 4.;
+            x += p.text(Face::Ui, 13., x, cy, object, pal.text, (end - x).max(0.));
+        }
+    }
+    if badge > 0. {
+        let pill = Rect::new((x + 8.).min(end + 6.), cy - 9., badge, 18.);
+        p.rbox(pill, 9., mix(pal.page, pal.danger, 0.14));
+        p.text_center(Face::Semibold, 11.5, pill, &row.stamp, pal.danger);
+    }
 }
 
 /// A run of calls, or one call or notice by itself: one quiet line in words at the column's

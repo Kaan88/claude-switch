@@ -238,6 +238,8 @@ fn all_request_encodings_match_recorded_contract_including_windows_paths() {
 
     let children = encode_request(&Request::Children { parent: "ses_001".into() }).unwrap();
     assert_eq!(children.path_and_query, "/api/session?parentID=ses_001");
+    let next = encode_request(&Request::ChildrenPage { parent: "ses_001".into(), cursor: "a+/=".into() }).unwrap();
+    assert_eq!(next.path_and_query, "/api/session?parentID=ses_001&cursor=a%2B%2F%3D");
 
     // Path traversal / empty ids are refused before sending.
     assert!(matches!(encode_request(&Request::Session { session: "..".into() }), Err(RequestError::Unreadable(_))));
