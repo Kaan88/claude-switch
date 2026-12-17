@@ -128,6 +128,8 @@ pub(super) struct Choice {
 /// What the field's row offers beside the text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Send {
+    /// A custom answer awaiting its turn or its echo. Read-only until then.
+    Pending,
     /// A round arrow: answer with the text.
     Arrow(Hit),
     /// Buttons with their words (a form's Back and Next, a multi-select's Add answer).
@@ -934,7 +936,7 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
         return parts;
     }
     // Esc leaves a menu, under the same checks as a choice.
-    let close = menu.esc && (card.step.is_none() || card.sending_at.is_some());
+    let close = menu.esc && (card.step.is_none() || card.can_skip_pending());
     let chip = match () {
         _ if !menu.question => "Claude Code menu",
         _ if menu.header.is_empty() => "Claude asks",
@@ -1007,7 +1009,13 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
     parts.push(Part::Choices { rows, enabled: true, side: None, kind: choice_kind, missing: false });
     if let Some((_, boxed)) = menu.other {
         // A multi-select question adds the text to its answers; any other answers with it.
-        let send = if boxed { Send::Buttons(vec![("Add answer", Hit::Answer)]) } else { Send::Arrow(Hit::Answer) };
+        let send = if card.answer_pending() {
+            Send::Pending
+        } else if boxed {
+            Send::Buttons(vec![("Add answer", Hit::Answer)])
+        } else {
+            Send::Arrow(Hit::Answer)
+        };
         parts.push(Part::Field { placeholder: "Something else…", send });
     }
     if let Some(at) = menu.advance {
@@ -1291,6 +1299,23 @@ impl Draw<'_> {
         p.frame(r, 10.0, pal.page, if focus { mix(edge, pal.text, 0.45) } else { edge });
         let mut right = r.right() - 6.0;
         match send {
+            Send::Pending => {
+                let label = "Pending";
+                let w = p.measure(Face::Semibold, 12.0, label);
+                let x = right - w - 10.0;
+                p.icon(glyph::LOCK, 14.0, x - 13.0, r.cy(), pal.muted);
+                p.text(Face::Semibold, 12.0, x, r.cy(), label, pal.muted, w + 2.0);
+                p.text(
+                    Face::Ui,
+                    13.5,
+                    r.x + 14.0,
+                    r.cy(),
+                    chat.question.field.text(),
+                    pal.muted,
+                    (x - r.x - 44.0).max(0.0),
+                );
+                return;
+            }
             Send::Arrow(hit) => {
                 let b = Rect::new(right - 28.0, r.cy() - 14.0, 28.0, 28.0);
                 let target = Self::target(*hit);
@@ -1632,8 +1657,11 @@ impl Draw<'_> {
                     }
                 }
                 Part::Field { send, .. } => {
-                    chat.question.push_focus_stop(Hit::Field, Some((span_top, span_top + FIELD_ROW)));
+                    if !matches!(send, Send::Pending) {
+                        chat.question.push_focus_stop(Hit::Field, Some((span_top, span_top + FIELD_ROW)));
+                    }
                     match send {
+                        Send::Pending => {}
                         Send::Arrow(hit) => {
                             chat.question.push_focus_stop(*hit, Some((span_top, span_top + FIELD_ROW)));
                         }
@@ -2126,6 +2154,34 @@ mod tests {
         st.layout_chat(area);
         st.draw_chat_with(&mut Painter::new(&mut bmp, &mut gfx, WINDOW.scale), area, &pal, now, true, true);
         assert!(shots::tab(&mut st, id).pane.as_ref().unwrap().ui.motion.card_entering());
+    }
+
+    #[test]
+    fn a_queued_answer_locks_the_painted_field_and_unlocks_on_expiry() {
+        let demo = Transcript::new_showcase(None).unwrap();
+        let (mut st, id) = shots::chat_window(true, &demo);
+        shots::running(&mut st, id, "Waiting for your answer");
+        let t = shots::show(&mut st, id, screens::recorded::CC346_MOVED, Instant::now() + Duration::from_secs(1));
+        let mut anim = mdshared_ui::anim::Animator::new();
+        shots::frame_at(&mut st, &mut anim, t, WINDOW);
+        let now = t + ARM_DELAY;
+        let rect = chat(&mut st, id).question.rect;
+        assert!(st.question_field_parts().is_some());
+        assert!(press(shots::tab(&mut st, id), now, Hit::Option(1)));
+        chat(&mut st, id).question.field.set_text("Kiwi");
+        assert!(press(shots::tab(&mut st, id), now, Hit::Answer));
+        assert!(st.question_field_parts().is_none(), "old pointer hit expires before repaint");
+        for (time, editable) in [(now, false), (now + QUEUE_WAIT, true)] {
+            advance(shots::tab(&mut st, id), time, true);
+            shots::frame_at(&mut st, &mut anim, time, WINDOW);
+            assert_eq!(st.question_field_parts().is_some(), editable);
+            for hit in [Hit::Field, Hit::Answer] {
+                assert_eq!(card_hits(&st).iter().any(|(_, h)| *h == hit), editable);
+            }
+            let card = &chat(&mut st, id).question;
+            assert_eq!(card.rect, rect);
+            assert_eq!(card.field.text(), "Kiwi");
+        }
     }
 
     #[test]

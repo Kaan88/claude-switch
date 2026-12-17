@@ -3291,6 +3291,117 @@ fn fast_screen_clicks_wait_for_each_tick_and_use_the_acknowledged_highlight() {
 }
 
 #[test]
+fn escape_cancels_queued_ticks_and_submit_before_skipping_on_the_confirmed_screen() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    for moving in [false, true] {
+        let mut f = Fixture::idle();
+        show_recording(&mut f, if moving { CC346_MULTI } else { CC346_MOVED }, now);
+        for at in [1, 2, 4] {
+            assert!(press(f.tab(), now, Hit::Option(at)));
+        }
+        assert_eq!(f.writes(), [if moving { down(1) } else { b"\r".to_vec() }]);
+        let later = now + SENDING_DELAY;
+        advance(f.tab(), later, true);
+        let pane = f.tab().pane.as_ref().unwrap();
+        let parts = cards::parts(&pane.chat, &pane.model, 640.0).unwrap();
+        assert!(matches!(parts.last(), Some(cards::Part::Foot { right, .. })
+            if right.contains(&("Esc to skip", Hit::Escape))));
+        if moving {
+            assert!(press(f.tab(), later, Hit::Escape));
+        } else {
+            assert!(key(f.tab(), later, &KeyName::Escape, Mods::default(), None));
+        }
+        let card = &f.chat().question;
+        assert!(!card.checked(card.menu.as_ref().unwrap(), 2, false));
+        assert!(!card.can_skip_pending());
+        assert!(f.writes().is_empty());
+        show_recording(&mut f, if moving { CC346_MOVED } else { CC346_TICKED }, later);
+        assert_eq!(f.writes(), [ESC.to_vec()]);
+        show_recording(&mut f, IDLE_NBSP, later);
+        assert!(f.writes().is_empty());
+        assert!(f.chat().question.queued.is_empty());
+    }
+}
+
+#[test]
+fn escape_replaces_submit_even_after_navigation_to_submit_has_started() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    show_recording(&mut f, CC346_MOVED, now);
+    assert!(press(f.tab(), now, Hit::Option(1)));
+    assert!(press(f.tab(), now, Hit::Option(4)));
+    show_recording(&mut f, CC346_TICKED, now);
+    assert_eq!(f.writes(), [b"\r".to_vec(), moves(1, 4, &f.tab().term.screen)]);
+    assert!(press(f.tab(), now, Hit::Escape));
+    show_recording(&mut f, CC346_SUBMIT, now);
+    assert_eq!(f.writes(), [ESC.to_vec()]);
+}
+
+#[test]
+fn a_replacement_question_cannot_inherit_a_draft_or_a_key() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    for replacement in [CC346_MOVED.replace("Fruits", "Snacks"), CC346_MOVED.replace("Plum", "Lime")] {
+        let mut f = Fixture::idle();
+        show_recording(&mut f, CC346_MULTI, now);
+        f.chat().question.field.set_text("Kiwi");
+        assert!(press(f.tab(), now, Hit::Option(1)));
+        assert!(press(f.tab(), now, Hit::Option(4)));
+        assert_eq!(f.writes(), [down(1)]);
+        let subject = f.chat().question.step.as_ref().unwrap().subject.clone();
+        show_recording(&mut f, &replacement, now);
+        assert!(read(&subject, &f.tab().term.screen, None).is_none());
+        let card = &f.chat().question;
+        assert!(card.field.text().is_empty());
+        assert!(card.step.is_none() && card.queued.is_empty());
+        assert!(f.writes().is_empty());
+    }
+}
+
+#[test]
+fn a_pending_custom_answer_is_read_only_until_echo_or_failure() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    let on_plum = FORM_MULTI_PLUM.replace("[✔] Plum", "[ ] Plum");
+    for fail in [false, true] {
+        let mut f = Fixture::idle();
+        show_recording(&mut f, &on_plum, now);
+        assert!(press(f.tab(), now, Hit::Option(2)));
+        f.chat().question.field.set_text("Kiwi");
+        f.chat().focus_question_field(None);
+        assert!(press(f.tab(), now, Hit::Answer));
+        assert_eq!(f.writes(), [b"\r".to_vec()]);
+        for screen in [None, Some(FORM_MULTI_PLUM), Some(FORM_MULTI_TYPE)] {
+            if let Some(screen) = screen {
+                show_recording(&mut f, screen, now);
+            }
+            assert!(press(f.tab(), now, Hit::Field));
+            let pane = f.tab().pane.as_mut().unwrap();
+            let card = &pane.chat.question;
+            assert!(!card.focus && card.hit.is_none());
+            assert!(!card.focus_stops_for(&pane.model).iter().any(|(h, _)| matches!(h, Hit::Field | Hit::Answer)));
+            let parts = cards::parts(&pane.chat, &pane.model, 640.0).unwrap();
+            assert!(parts.iter().any(|p| matches!(p, cards::Part::Field { send: cards::Send::Pending, .. })));
+            text(&mut pane.chat, &pane.model, now, "Mango");
+            assert_eq!(pane.chat.question.field.text(), "Kiwi");
+        }
+        assert_eq!(f.writes(), [down(1), b"Kiwi".to_vec()]);
+        if fail {
+            advance(f.tab(), now + STEP, true);
+            assert_eq!(f.chat().question.field.text(), "Kiwi");
+            assert!(press(f.tab(), now + STEP, Hit::Field));
+            assert!(f.chat().question.focus);
+        } else {
+            show_recording(&mut f, FORM_MULTI_TYPED, now);
+            assert!(f.chat().question.field.text().is_empty());
+        }
+        assert!(!f.chat().question.answer_pending());
+    }
+}
+
+#[test]
 fn a_queued_custom_answer_and_next_follow_the_last_tick_in_order() {
     use screens::recorded::*;
     let now = Instant::now();

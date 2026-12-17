@@ -439,8 +439,9 @@ enum Subject {
     Plan {
         choices: Vec<String>,
     },
-    /// Any other CLI menu: its title row and its choices.
+    /// Any other CLI menu, including an Ask screen without tabs.
     Menu {
+        header: String,
         title: String,
         choices: Vec<String>,
     },
@@ -513,6 +514,9 @@ impl MenuIntent {
     /// Never invert a box that's already in the requested state or type
     /// into a row that stopped being the custom answer field.
     fn applies_to(&self, menu: &MenuShown) -> bool {
+        if self.then == Then::Press(ESC) {
+            return menu.esc;
+        }
         let Some(choice) = menu.choices.get(self.target) else { return false };
         match self.then {
             Then::Toggle(on) => screens::checkbox(choice).is_some_and(|(checked, _)| checked != on),
@@ -530,7 +534,7 @@ impl MenuShown {
         } else if self.choices.is_empty() {
             Subject::Panel { rows: self.rows.clone() }
         } else {
-            Subject::Menu { title: self.title.clone(), choices: self.choices.clone() }
+            Subject::Menu { header: self.header.clone(), title: self.title.clone(), choices: self.choices.clone() }
         }
     }
 
@@ -540,7 +544,7 @@ impl MenuShown {
         let Then::Toggle(on) = step.then else { return false };
         let before = match &step.subject {
             Subject::ScreenForm(old) if old.card_key() == self.card_key() => &old.choices,
-            Subject::Menu { title, choices } if *title == self.title => choices,
+            Subject::Menu { header, title, choices } if *header == self.header && *title == self.title => choices,
             _ => return false,
         };
         step.stage == Stage::Sent
@@ -654,6 +658,26 @@ struct MenuKey {
     question: bool,
     header: String,
     form_tabs: Option<FormTabsKey>,
+}
+
+impl MenuKey {
+    /// A review includes its answers in its title. Its own exact-screen
+    /// check waits for the clicked review, even across a partial redraw.
+    fn replaces_question(&self, old: &Self, step: Option<&Step>) -> bool {
+        if !old.question || !self.question || old.form_tabs.as_ref().is_some_and(|f| !f.answers.is_empty()) {
+            return false;
+        }
+        if old.title != self.title
+            || old.header != self.header
+            || old.form_tabs != self.form_tabs
+            || old.choices.len() != self.choices.len()
+        {
+            return true;
+        }
+        // Typing into a single-select replaces the custom row itself.
+        let typing = step.filter(|s| s.stage == Stage::Typing && matches!(s.then, Then::Type(_))).map(|s| s.target);
+        old.choices.iter().zip(&self.choices).enumerate().any(|(i, (a, b))| a != b && Some(i) != typing)
+    }
 }
 
 /// The menu, panel or question the screen shows, as the menu card reads it: a question's preview
@@ -1180,8 +1204,8 @@ impl Card {
             if !same_form {
                 self.appearance_gen = self.appearance_gen.wrapping_add(1);
             }
-            if matches!((&self.card_key, &key), (CardKey::Menu(old), CardKey::Menu(new))
-                if old.question && new.question && (same_form || old.title != new.title))
+            if let (CardKey::Menu(old), CardKey::Menu(new)) = (&self.card_key, &key)
+                && new.replaces_question(old, self.step.as_ref())
             {
                 self.scroll = 0.0;
                 self.field = TextField::default();
@@ -1189,8 +1213,10 @@ impl Card {
                 self.error = None;
                 self.busy = None;
                 self.typed_away = false;
-                self.step.take_if(|step| matches!(step.then, Then::Toggle(_) | Then::Fill(_)));
+                self.step.take_if(|step| matches!(step.subject, Subject::Menu { .. } | Subject::ScreenForm(_)));
             }
+            // A deferred Escape must never follow a disappearing page.
+            self.step.take_if(|step| step.then == Then::Press(ESC));
             self.queued.clear();
             self.card_key = key;
             self.card_gen = self.card_gen.wrapping_add(1);
@@ -1244,6 +1270,9 @@ impl Card {
     fn focus_stops_for(&self, model: &Model) -> Vec<(Hit, Option<(f32, f32)>)> {
         if !self.focus_stops.is_empty() {
             let mut stops = self.focus_stops.clone();
+            if self.answer_pending() {
+                stops.retain(|(hit, _)| !matches!(hit, Hit::Field | Hit::Answer));
+            }
             // On Ask screens without "Chat about this", the unnumbered
             // action used to follow the options, before the custom field.
             // Keep that keyboard order and the button's actual scroll span.
@@ -1339,7 +1368,7 @@ impl Card {
                         for i in 0..menu.choices.len() {
                             stops.push((Hit::Option(i), None));
                         }
-                        if menu.other.is_some() {
+                        if menu.other.is_some() && !self.answer_pending() {
                             stops.push((Hit::Field, None));
                             stops.push((Hit::Answer, None));
                         }
@@ -1357,6 +1386,9 @@ impl Card {
 impl Chat {
     /// Give the field exclusive keyboard focus. A focused drawer gets keys before the card.
     pub(super) fn focus_question_field(&mut self, qi: Option<usize>) {
+        if qi.is_none() && self.question.answer_pending() {
+            return;
+        }
         self.drawer_focus = false;
         self.question.focus = true;
         self.question.form.active_field = qi;
@@ -1523,6 +1555,39 @@ impl Card {
         }
     }
 
+    fn answer_pending(&self) -> bool {
+        self.step.as_ref().is_some_and(|s| matches!(s.then, Then::Fill(_)))
+            || self.queued.iter().any(|i| matches!(i.then, Then::Fill(_)))
+    }
+
+    fn lock_answer(&mut self) {
+        self.hit = None;
+        self.focus = false;
+        self.focus_target = None;
+    }
+
+    fn can_skip_pending(&self) -> bool {
+        self.menu.as_ref().is_some_and(|menu| menu.esc && menu.advance.is_some())
+            && self.step.as_ref().is_some_and(|step| {
+                step.then != Then::Press(ESC)
+                    && (step.stage == Stage::Moving || matches!(step.then, Then::Toggle(_) | Then::Fill(_)))
+            })
+            && self.queued.front().is_none_or(|i| i.then != Then::Press(ESC))
+    }
+
+    /// Cancel unsent answers immediately. After arrows, replace the intended
+    /// action at the highlight. After Enter or typing, wait for its exact echo.
+    fn skip_pending(&mut self) {
+        self.queued.clear();
+        self.error = None;
+        let step = self.step.as_mut().expect("skippable step");
+        if step.stage == Stage::Moving {
+            step.then = Then::Press(ESC);
+        } else {
+            self.queued.push_back(MenuIntent { target: step.target, then: Then::Press(ESC), expires: step.due });
+        }
+    }
+
     /// Repeated clicks invert the last visible value, including unsent clicks.
     fn checked(&self, menu: &MenuShown, at: usize, actual: bool) -> bool {
         for intent in self.queued.iter().rev() {
@@ -1538,7 +1603,9 @@ impl Card {
         {
             let same = match &step.subject {
                 Subject::ScreenForm(original) => original.as_ref() == menu,
-                Subject::Menu { title, choices } => *title == menu.title && *choices == menu.choices,
+                Subject::Menu { header, title, choices } => {
+                    *header == menu.header && *title == menu.title && *choices == menu.choices
+                }
                 _ => false,
             };
             if same {
@@ -1549,6 +1616,9 @@ impl Card {
     }
 
     fn begin_step(&mut self, step: Step, now: Instant) {
+        if matches!(step.then, Then::Fill(_)) {
+            self.lock_answer();
+        }
         self.sending_at = (self.menu.as_ref().is_some_and(|m| m.question)
             || matches!(step.subject, Subject::Question(_) | Subject::Form(_) | Subject::FormQuestion { .. }))
         .then_some(now + SENDING_DELAY);
@@ -1597,13 +1667,13 @@ fn read(
                 && texts.iter().zip(choices).enumerate().all(|(i, (a, b))| a == b || typing == Some(i));
             same.then_some((menu, None, None))
         }
-        Subject::Menu { title, choices } => {
+        Subject::Menu { header, title, choices } => {
             let panel = menu_panel(screen)?;
             let menu = panel.menu?;
             let texts = menu.texts();
             let same = texts.len() == choices.len()
                 && texts.iter().zip(choices).enumerate().all(|(i, (a, b))| a == b || typing == Some(i));
-            (panel.title == *title && same).then_some((menu, None, None))
+            (panel.header == *header && panel.title == *title && same).then_some((menu, None, None))
         }
         Subject::ScreenForm(want) => {
             let panel = menu_panel(screen)?;
@@ -2529,6 +2599,12 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     }
     pane.chat.question.focus_notice = false;
     note_user_answer(&mut pane.chat, hit);
+    // Cancel before syncing: the key's echo may already be waiting to
+    // replace the painted menu. A page change discards the skip too.
+    if hit == Hit::Escape && pane.chat.question.can_skip_pending() {
+        pane.chat.question.skip_pending();
+        return true;
+    }
     let before = pane.chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
     let chat = &mut pane.chat;
@@ -2939,16 +3015,18 @@ fn press_menu(tab: &mut Tab, now: Instant, hit: Hit, shown: MenuShown) -> bool {
     if let Some(step) = &card.step {
         // Submit/Next ends this page. A second custom answer cannot use the
         // same input row once the first has been added.
-        let duplicate_fill = matches!(then, Then::Fill(_))
-            && (matches!(step.then, Then::Fill(_)) || card.queued.iter().any(|i| matches!(i.then, Then::Fill(_))));
+        let duplicate_fill = matches!(then, Then::Fill(_)) && card.answer_pending();
         if duplicate_fill
             || !matches!(step.then, Then::Toggle(_) | Then::Fill(_))
-            || card.queued.back().is_some_and(|i| i.then == Then::Choose)
+            || card.queued.back().is_some_and(|i| matches!(i.then, Then::Choose | Then::Press(_)))
             || card.queued.len() >= QUEUE_LIMIT
         {
             card.error = Some(QUEUE_STOPPED);
         } else {
             card.error = None;
+            if matches!(then, Then::Fill(_)) {
+                card.lock_answer();
+            }
             card.queued.push_back(MenuIntent { target, then, expires: now + QUEUE_WAIT });
         }
         return true;
@@ -3073,6 +3151,9 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                     && intent.applies_to(menu)
                 {
                     let subject = menu.subject();
+                    if intent.then == Then::Press(ESC) {
+                        return escape(tab, now, None, subject);
+                    }
                     return start_menu(tab, now, subject, intent.target, intent.then);
                 }
                 card.queued.clear();
@@ -3246,6 +3327,9 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
             chat.question.cooling_notice = true;
         }
         return true;
+    }
+    if *name == KeyName::Escape && mods.none() && chat.question.can_skip_pending() {
+        return press(tab, now, Hit::Escape);
     }
     // Tab / Shift+Tab navigates across all controls on the card (and wraps).
     if *name == KeyName::Tab && !mods.ctrl && !mods.alt && chat.step_focus(&pane.model, !mods.shift, true) {
