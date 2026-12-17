@@ -54,13 +54,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **OpenCode chat: working, but not what it's doing** (owner, 2026-12-17, later; screenshot of a long Astra turn).
-  The row said "Working… 8m 59s" under a group "Edited 15 files · Ran 13 commands · Used tool · Read 1 file ·
-  Thinking", with nothing naming the current step (the running command, script or tool). The side panel's Shells
-  tab (99+) listed only Finished entries, so a running shell either was not there or was not on top. OpenCode's own
-  app beside it showed a "4 scripts · 8 shells" chip. Also seen: an earlier, finished group still read "Running 1
-  command · Thinking" (stale state?). Wanted: the working row names what runs now (command line, script or tool,
-  with its time), and running shells come first in the Shells tab, marked as running.
 - **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
@@ -478,6 +471,11 @@ Memory, CPU, sessions, first checks:
   process known the two-minute rule stays. Session view (Chat off) now reads the terminal's agent
   list as Chat does: before, an agent the list showed running read "Unknown" there once its
   transcript went quiet.
+- **OpenCode chat: working, but not what it's doing** (owner, 2026-12-17). The working row now names the newest
+  running command, script or tool with its own time ("and N more", or Thinking), and the Shells tab follows
+  OpenCode's `shell.*`/`experimental.job.updated` events, so shells left running after their call come first. Causes:
+  rows took a script's stale inner "running" over its end, late progress and older history reads reopened ended calls,
+  and those events were ignored; a call left open at a step's or turn's end is now read again from the history.
 
 - **A sent "3." showed a cut-off "3"** (owner, 2026-12-17; filed as a wrong glyph for a typed "3"). Not a font or
   glyph fault: a sent message of only a list number ("3.", "3)"), a bullet, "#" or ">" (or a list with an empty item)

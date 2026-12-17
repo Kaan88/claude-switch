@@ -6,6 +6,7 @@ mod ancestry;
 mod asks;
 mod child_reads;
 mod children;
+mod jobs;
 pub(crate) mod listing;
 pub(crate) mod reducer;
 mod send;
@@ -55,6 +56,12 @@ pub fn new_session_id() -> String {
 const MAX_SEEN_EVENT_IDS: usize = 8192;
 const MAX_BUFFERED_EVENTS: usize = 4096;
 const GAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a shell or script may run without OpenCode's list confirming it still runs: its end
+/// events can be lost without the stream breaking.
+const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(120);
+/// The first retry after a failed read of that list; each further failure doubles it, up to
+/// [`JOB_CHECK_INTERVAL`].
+const JOB_RETRY_DELAY: Duration = Duration::from_secs(5);
 const SESSION_METADATA_RETRY: &str = "Could not verify OpenCode session and undo state. Retrying before sending.";
 const HISTORY_ATTEMPTS: u32 = 3;
 const SESSION_METADATA_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -73,10 +80,11 @@ enum PendingCall {
     SyncForms { generation: u64, snapshot_seq: u64 },
     RefreshSession { generation: u64, revert_revision: u64 },
     RefreshMessages { generation: u64, snapshot_seq: u64 },
+    Jobs { generation: u64, mark: u64 },
     RefreshInbox { generation: u64, sequence: u64 },
     RefreshActive { generation: u64, run_events: u64 },
     EarlierMessages { generation: u64 },
-    FetchMessage { generation: u64, id: String, for_outbox_check: bool },
+    FetchMessage { generation: u64, id: String, for_outbox_check: bool, snapshot_seq: u64 },
     ChildHistory { generation: u64, id: String, earlier: bool, seq: u64 },
     RecheckChild { generation: u64, session: String },
     Children { generation: u64, parent: String, cursor: Option<String> },
@@ -98,6 +106,18 @@ enum PendingCall {
     Compact { id: String, raw: Option<String> },
     RevertStage { message_id: String, restore_text: Option<PromptText> },
     RevertClear,
+}
+
+/// A shell or script still in its call's foreground: its call still runs, or, for a script's
+/// inner shell, that script's Code Mode job does (a script moved to the background keeps its
+/// shells). OpenCode lists only background jobs; the call or the script says this one runs.
+fn in_foreground(conversation: &Conversation, jobs: &jobs::Jobs, job: &jobs::Job) -> bool {
+    let Some(call) = job.call.as_deref() else { return false };
+    let Some(tool) = conversation.tool_call(call) else { return false };
+    if !tool.is_settled() {
+        return true;
+    }
+    !job.script && tool.is_codemode() && jobs.running().any(|j| j.script && j.call.as_deref() == Some(call))
 }
 
 fn children_request(parent: &str, cursor: Option<String>) -> Request {
@@ -249,6 +269,20 @@ pub struct Chat {
     read_retries: Vec<(Instant, u32, Request, PendingCall)>,
     read_attempts: HashMap<u64, u32>,
     conversation: Conversation,
+    /// OpenCode's shells and Code Mode scripts for this session (`shell.*`, `experimental.job.*`).
+    jobs: jobs::Jobs,
+    /// When OpenCode's list of running jobs is read next: while a background job runs, or
+    /// after a failed read.
+    jobs_check_at: Option<Instant>,
+    /// A reason to read that list came while a read was in flight: read once more after it.
+    jobs_again: bool,
+    /// Failed list reads in a row, for the retry's back-off.
+    jobs_failures: u32,
+    /// This server has no list of jobs (404 or 405).
+    jobs_unsupported: bool,
+    /// A call still open at its step's or turn's end came while a history read was in flight,
+    /// which can predate that end: read the history once more after it.
+    unsettled_again: bool,
     outbox: Outbox,
     asks: AsksState,
     panels: PanelTracker,
@@ -343,6 +377,12 @@ impl Chat {
             read_retries: vec![],
             read_attempts: HashMap::new(),
             conversation: Conversation::default(),
+            jobs: jobs::Jobs::default(),
+            jobs_check_at: None,
+            jobs_again: false,
+            jobs_failures: 0,
+            jobs_unsupported: false,
+            unsettled_again: false,
             outbox,
             asks: AsksState::default(),
             panels,
@@ -534,6 +574,14 @@ impl Chat {
             self.return_prompt(id, raw, effects);
         }
         self.conversation.loading_earlier = false;
+        // Exits sent while the stream was down are lost; do not show those shells as running
+        // until OpenCode's list says they still do.
+        self.jobs.on_reconnect();
+        self.jobs_check_at = None;
+        self.jobs_again = false;
+        self.jobs_failures = 0;
+        self.jobs_unsupported = false;
+        self.unsettled_again = false;
         self.in_flight_agent = None;
         self.in_flight_model = None;
 
@@ -920,6 +968,18 @@ impl Chat {
                             .unwrap_or_else(|| format!("idle_{outcome}"));
                         self.conversation.record_execution_end_notice(synthetic_id, outcome, step_err, created_ms);
                     }
+                    // A call whose own shell (by its shell ID) has exited no longer counts as
+                    // running; the history read below says how it ended.
+                    for job in self.jobs.all().iter().filter(|j| !j.script && j.ended_for_good()) {
+                        self.conversation.mark_shell_gone(&job.id);
+                    }
+                    if self.conversation.has_unsettled_tools(None) {
+                        self.refresh_unsettled_tools(effects);
+                    }
+                    // A shell can run on after the turn; OpenCode's list says which still do.
+                    if self.jobs.running().next().is_some() {
+                        self.read_jobs(effects);
+                    }
                     // If a resent already-delivered prompt stayed Queued during a no-op run
                     // (contract §9), reconcile Inbox + Messages now.
                     if self.outbox.has_queued()
@@ -1049,10 +1109,16 @@ impl Chat {
                     {
                         // Delivered an ID whose enqueue we never saw: fetch that message directly.
                         let generation = self.generation;
+                        let snapshot_seq = self.conversation.mutation_seq();
                         self.call(
                             effects,
                             Request::Message { session, id: inbox_id.to_owned() },
-                            PendingCall::FetchMessage { generation, id: inbox_id.to_owned(), for_outbox_check: false },
+                            PendingCall::FetchMessage {
+                                generation,
+                                id: inbox_id.to_owned(),
+                                for_outbox_check: false,
+                                snapshot_seq,
+                            },
                         );
                     }
                     self.dispatch_pending_sends(now, effects);
@@ -1096,6 +1162,9 @@ impl Chat {
                     let tokens = data.get("tokens").and_then(parse_token_breakdown);
                     let cost = data.get("cost").and_then(parse_cost_nanos);
                     transcript.on_step_ended(mid, tokens, cost);
+                    if !selected && self.conversation.has_unsettled_tools(Some(mid)) {
+                        self.refresh_unsettled_tools(effects);
+                    }
                 }
             }
             "session.step.failed" => {
@@ -1187,7 +1256,7 @@ impl Chat {
                     && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
                     && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
-                    transcript.on_tool_progress(mid, call_id, data.get("metadata"));
+                    transcript.on_tool_progress(mid, call_id, data.get("metadata"), created_ms);
                 }
             }
             "session.tool.success" => {
@@ -1251,10 +1320,29 @@ impl Chat {
                     self.asks.mark_settled(kind, sid, id, outcome);
                 }
             }
-            // Unknown or non-conversation events (instructions, shell.created,
-            // experimental.job.updated, tool.durable, step.first-token, step.streamed, etc.)
-            // are safely ignored by the conversation reducer.
+            "shell.created" | "shell.exited" | "shell.deleted" | "experimental.job.updated" => {
+                let main = self.session.clone();
+                self.jobs.on_event(ev_type, data, created_ms, |sid| main.as_deref() == Some(sid));
+            }
+            // A Code Mode call names the run (the script's job) it started.
+            "session.tool.durable" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let (Some(call), Some(run)) =
+                        (data.get("id").and_then(Value::as_str), data["data"]["runID"].as_str())
+                {
+                    self.jobs.link_run(run, call);
+                }
+            }
+            // Unknown or non-conversation events (instructions, tool.durable,
+            // step.first-token, step.streamed, etc.) are safely ignored by the conversation
+            // reducer.
             _ => {}
+        }
+        if matches!(ev_type, "session.tool.success" | "session.tool.failed" | "session.tool.durable")
+            || ev_type.starts_with("shell.")
+            || ev_type == "experimental.job.updated"
+        {
+            self.reconcile_jobs(now, effects);
         }
         self.panels.on_event(now, ev_type, event, self.session.as_deref(), &self.conversation, self.model.as_ref());
     }
@@ -1503,15 +1591,47 @@ impl Chat {
                 }
             }
             PendingCall::RefreshMessages { generation, snapshot_seq } => {
-                if generation == self.generation
-                    && let Ok(body) = result
-                {
+                if generation != self.generation {
+                    return;
+                }
+                if let Ok(body) = result {
                     self.children.history(self.session.as_deref().unwrap_or_default(), &body);
                     self.conversation.apply_newest_snapshot(&body, generation, Some(snapshot_seq));
                     self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
                     let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
                     self.apply_outbox_actions(actions, effects);
+                    self.reconcile_jobs(now, effects);
                 }
+                // An end this read may predate: read once more, now that it is done.
+                if std::mem::take(&mut self.unsettled_again) && self.conversation.has_unsettled_tools(None) {
+                    self.refresh_unsettled_tools(effects);
+                }
+            }
+            PendingCall::Jobs { generation, mark } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.jobs_check_at = None;
+                match result {
+                    Ok(body) => {
+                        let main = self.session.clone();
+                        self.jobs.apply_list(&body, mark, |sid| main.as_deref() == Some(sid));
+                        self.jobs_failures = 0;
+                    }
+                    // This server has no list: a background job can no longer be known to run.
+                    Err(RequestError::Refused { status: 404 | 405, .. }) => self.jobs_unsupported = true,
+                    // A passing failure: keep the jobs as they are and ask again, backing off.
+                    Err(_) => {
+                        self.jobs_failures = self.jobs_failures.saturating_add(1);
+                        let doublings = self.jobs_failures.saturating_sub(1).min(5);
+                        let delay = JOB_RETRY_DELAY.saturating_mul(1 << doublings);
+                        self.jobs_check_at = Some(now + delay.min(JOB_CHECK_INTERVAL));
+                    }
+                }
+                if std::mem::take(&mut self.jobs_again) {
+                    self.read_jobs(effects);
+                }
+                self.reconcile_jobs(now, effects);
             }
             PendingCall::RefreshInbox { generation, sequence } => {
                 if generation == self.generation {
@@ -1552,6 +1672,7 @@ impl Chat {
                         self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
                         let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
                         self.apply_outbox_actions(actions, effects);
+                        self.reconcile_jobs(now, effects);
                     }
                     Err(RequestError::Refused { status, tag, message }) => {
                         self.notice = Some(format_refusal(status, &tag, &message));
@@ -1559,13 +1680,14 @@ impl Chat {
                     Err(_) => {}
                 }
             }
-            PendingCall::FetchMessage { generation, id, for_outbox_check } => {
+            PendingCall::FetchMessage { generation, id, for_outbox_check, snapshot_seq } => {
                 if generation != self.generation {
                     return;
                 }
                 match result {
                     Ok(body) => {
-                        if let Some(mid) = self.conversation.apply_single_message(&body, generation) {
+                        if let Some(mid) = self.conversation.apply_single_message(&body, generation, snapshot_seq) {
+                            self.reconcile_jobs(now, effects);
                             self.panels.recompute_from_conversation(&self.conversation, self.model.as_ref());
                             let mut set = HashSet::new();
                             set.insert(mid);
@@ -2222,6 +2344,9 @@ impl Chat {
         if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
             self.ensure_gap_poll_scheduled(now);
         }
+        // Background jobs started before this chat opened, or that ran on through an outage.
+        self.read_jobs(effects);
+        self.reconcile_jobs(now, effects);
         self.dispatch_pending_selections(effects);
         let sync_panel_actions = self.panels.on_session_sync();
         self.dispatch_panel_actions(sync_panel_actions, effects);
@@ -3022,6 +3147,10 @@ impl Chat {
  self.fetch_child(false,effects);
  }
         }
+        if self.jobs_check_at.is_some_and(|at| now >= at) {
+            self.jobs_check_at = None;
+            self.read_jobs(effects);
+        }
         // 1. Poll open gapped assistant messages while the session is still running.
         if self.gap_poll_at.is_some_and(|at| now >= at) {
             self.gap_poll_at = None;
@@ -3030,11 +3159,12 @@ impl Chat {
             {
                 let gapped = self.conversation.open_gapped_assistant_ids();
                 if !gapped.is_empty() {
+                    let snapshot_seq = self.conversation.mutation_seq();
                     for id in gapped {
                         self.call(
                             effects,
                             Request::Message { session: session.clone(), id: id.clone() },
-                            PendingCall::FetchMessage { generation, id, for_outbox_check: false },
+                            PendingCall::FetchMessage { generation, id, for_outbox_check: false, snapshot_seq },
                         );
                     }
                     self.gap_poll_at = Some(now + GAP_POLL_INTERVAL);
@@ -3263,10 +3393,11 @@ impl Chat {
                 self.outbox.mark_cancel_ticket(&id, ticket);
             }
             for id in actions.check_messages {
+                let snapshot_seq = self.conversation.mutation_seq();
                 let ticket = self.call(
                     effects,
                     Request::Message { session: session.clone(), id: id.clone() },
-                    PendingCall::FetchMessage { generation, id: id.clone(), for_outbox_check: true },
+                    PendingCall::FetchMessage { generation, id: id.clone(), for_outbox_check: true, snapshot_seq },
                 );
                 self.outbox.mark_message_check_in_flight(&id, ticket);
             }
@@ -3284,6 +3415,122 @@ impl Chat {
 
     fn is_main_session(&self, sid: Option<&str>) -> bool {
         matches!((self.session.as_deref(), sid), (Some(a), Some(b)) if a == b)
+    }
+
+    /// A tool call outlived its step or turn: its end event was missed. Read the history again
+    /// (once at a time) so the call shows how it really ended.
+    fn refresh_unsettled_tools(&mut self, effects: &mut Vec<Effect>) {
+        if !self.connected {
+            return;
+        }
+        // The read in flight may predate the end that was missed: one more read follows it.
+        let generation = self.generation;
+        if self
+            .pending_calls
+            .values()
+            .any(|c| matches!(c, PendingCall::RefreshMessages { generation: g, .. } if *g == generation))
+        {
+            self.unsettled_again = true;
+            return;
+        }
+        let Some(session) = self.session.clone() else { return };
+        let snapshot_seq = self.conversation.mutation_seq();
+        self.call(
+            effects,
+            Request::Messages { session, cursor: None },
+            PendingCall::RefreshMessages { generation, snapshot_seq },
+        );
+    }
+
+    /// Reads OpenCode's list of this session's running jobs, one read at a time
+    /// (`PendingCall::Jobs` holds the [`jobs::Jobs::mark`] it was sent at).
+    fn read_jobs(&mut self, effects: &mut Vec<Effect>) {
+        if !self.connected || self.jobs_unsupported {
+            return;
+        }
+        let generation = self.generation;
+        if self.pending_calls.values().any(|c| matches!(c, PendingCall::Jobs { generation: g, .. } if *g == generation))
+        {
+            self.jobs_again = true;
+            return;
+        }
+        let Some(session) = self.session.clone() else { return };
+        let mark = self.jobs.mark();
+        self.call(effects, Request::Jobs { session }, PendingCall::Jobs { generation, mark });
+    }
+
+    /// A running job must not outlive the evidence of its end. One in its call's foreground runs
+    /// while the call does, and a direct shell whose call ended with the shell's exit has ended.
+    /// Any other job is in the background, where OpenCode's list is the authority: it is read
+    /// when a job gets there and at least every [`JOB_CHECK_INTERVAL`] while one runs there.
+    fn reconcile_jobs(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        // A Code Mode job whose run no call named: the script call that started with it.
+        let unlinked: Vec<(String, i64)> = self
+            .jobs
+            .running()
+            .filter(|j| j.script && j.call.is_none())
+            .filter_map(|j| Some((j.id.clone(), j.started?)))
+            .collect();
+        for (run, started) in unlinked {
+            let taken: Vec<&str> =
+                self.jobs.all().iter().filter(|j| j.script).filter_map(|j| j.call.as_deref()).collect();
+            if let Some(call) = self.conversation.script_call_near(started, &taken) {
+                self.jobs.infer_call(&run, &call);
+            }
+        }
+        let mut ask = false;
+        // A reconnect left a shell Unknown; its call then said it moved to the background.
+        let revived: Vec<String> = self
+            .jobs
+            .all()
+            .iter()
+            .filter(|j| !j.script && j.state == super::panels::ChildState::Unknown && !j.in_background())
+            .filter(|j| {
+                j.call.as_deref().and_then(|c| self.conversation.tool_call(c)).is_some_and(|t| {
+                    t.is_settled()
+                        && t.shell_status.as_deref() == Some("running")
+                        && t.shell_id.as_deref().is_none_or(|s| s == j.id)
+                })
+            })
+            .map(|j| j.id.clone())
+            .collect();
+        for id in revived {
+            self.jobs.revive(false, &id);
+        }
+        let running: Vec<(bool, String)> = self.jobs.running().map(|j| (j.script, j.id.clone())).collect();
+        for (script, id) in running {
+            let Some(job) = self.jobs.all().iter().find(|j| j.script == script && j.id == id) else { continue };
+            if in_foreground(&self.conversation, &self.jobs, job) {
+                continue;
+            }
+            // The call's end speaks for this shell only when it is this shell's call (a provider
+            // can reuse a call ID in a retried message).
+            let ended = job
+                .call
+                .as_deref()
+                .and_then(|c| self.conversation.tool_call(c))
+                .filter(|t| t.shell_id.as_deref().is_none_or(|s| s == job.id))
+                .and_then(|t| Some((t.shell_ended()?, t.completed_ms)));
+            match ended {
+                Some((failed, at)) if !script => {
+                    let state =
+                        if failed { super::panels::ChildState::Failed } else { super::panels::ChildState::Finished };
+                    self.jobs.end_shell(&id, state, at);
+                }
+                _ => ask |= self.jobs.set_background(script, &id),
+            }
+        }
+        if self.jobs_unsupported {
+            self.jobs.forget_background();
+        } else if ask {
+            self.read_jobs(effects);
+        }
+        // Nothing in the background: nothing to check or retry.
+        if !self.jobs.running().any(|j| j.in_background()) {
+            (self.jobs_check_at, self.jobs_failures) = (None, 0);
+        } else if self.jobs_check_at.is_none() {
+            self.jobs_check_at = Some(now + JOB_CHECK_INTERVAL);
+        }
     }
 
     fn record_seen_event(&mut self, id: &str) -> bool {
@@ -3494,13 +3741,18 @@ impl Chat {
             session_sync_pending: self.session_sync_pending(),
             notice: if self.wrong_location { Some(listing::WRONG_LOCATION.into()) } else { self.notice.clone() },
             acknowledged_operation: self.acknowledged_operation,
+            activity: if self.run == RunState::Running && !self.wrong_location {
+                self.conversation.activity(&self.jobs)
+            } else {
+                Default::default()
+            },
             panels: {
                 let mut panel = self.panels.snapshot();
                 panel.viewing = self.children.open.as_ref().map(|r| r.id.clone());
                 panel.child_error = self.children.open.as_ref().is_some_and(|r| r.error);
                 if !self.wrong_location {
                     panel.children = self.children.snapshot(&self.asks);
-                    panel.shells = self.conversation.shells();
+                    panel.shells = self.conversation.shells(&self.jobs);
                     // Interrupted history can retain the last running part indefinitely.
                     if self.run == RunState::Broken {
                         for shell in &mut panel.shells {
@@ -3523,6 +3775,7 @@ impl Chat {
             self.read_retries.iter().map(|r| r.0).min(),
             self.children.open.as_ref().and_then(|r| r.poll_at),
             self.gap_poll_at,
+            self.jobs_check_at,
             self.agents_retry_at,
             self.models_retry_at,
             self.planned_probe_retry_at,

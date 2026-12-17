@@ -328,10 +328,74 @@ impl Conversation {
 
     /// The most recent shell and script calls, including the calls inside
     /// Code Mode. A final outer result supersedes stale running progress.
-    pub(super) fn shells(&self) -> Vec<crate::opencode_chat::panels::Shell> {
+    /// OpenCode's jobs say which of them still run after their call settled (a shell left in
+    /// the background); a job pairs with its call's row, and a running one with none here gets
+    /// a row of its own. Running ones
+    /// come first, newest first; the rest stay newest first.
+    pub(super) fn shells(&self, jobs: &super::jobs::Jobs) -> Vec<crate::opencode_chat::panels::Shell> {
+        use crate::opencode_chat::panels::{ChildState as State, Shell};
+        let (mut result, calls) = self.tool_shells();
+        // Jobs match only the rows the calls gave; a row added for a job matches no other job.
+        let rows = calls.len();
+        let mut matched = vec![false; rows];
+        for job in jobs.all() {
+            // Its call's row (a script's own; a shell's with the same command), never a running
+            // row for a job that has ended.
+            let pairs = |&i: &usize| {
+                !matched[i]
+                    && result[i].script == job.script
+                    && job.call.as_deref() == Some(calls[i].0.as_str())
+                    && (!job.script || calls[i].1)
+                    && (job.state.active() || !result[i].state.active())
+            };
+            let mut candidates = (0..rows).filter(pairs);
+            let found = if job.script || job.title.is_empty() {
+                candidates.next()
+            } else {
+                candidates.find(|&i| result[i].title == job.title)
+            };
+            match found {
+                Some(i) => {
+                    matched[i] = true;
+                    let row = &mut result[i];
+                    row.started = job.started.or(row.started);
+                    if job.state.active() {
+                        row.state = State::Running;
+                        row.ended = None;
+                    } else if !row.state.active() {
+                        row.ended = job.ended.or(row.ended);
+                    }
+                }
+                None if job.state.active() => result.push(Shell {
+                    script: job.script,
+                    title: if job.title.is_empty() {
+                        if job.script { "Code Mode script" } else { "Shell" }.to_owned()
+                    } else {
+                        job.title.clone()
+                    },
+                    started: job.started,
+                    state: job.state,
+                    ended: None,
+                }),
+                None => {}
+            }
+        }
+        result.sort_by(|a, b| match (a.state.active(), b.state.active()) {
+            (true, true) => b.started.cmp(&a.started),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => std::cmp::Ordering::Equal,
+        });
+        result
+    }
+
+    /// The shell and script rows the tool parts give, newest first, each with its call's ID and
+    /// whether it is the call itself (not a call inside a script).
+    fn tool_shells(&self) -> (Vec<crate::opencode_chat::panels::Shell>, Vec<(String, bool)>) {
         use super::tools::{WireToolStatus, map_tool_name, short_chars};
         use crate::opencode_chat::panels::{ChildState as State, Shell};
         let mut result = Vec::new();
+        let mut calls = Vec::new();
         let end =
             self.revert_boundary.as_ref().and_then(|id| self.index.get(id)).copied().unwrap_or(self.messages.len());
         for msg in self.messages()[..end].iter().rev() {
@@ -340,6 +404,8 @@ impl Conversation {
                 let AssistantPartKind::Tool(tool) = &part.kind else { continue };
                 let state = match tool.status {
                     WireToolStatus::Streaming => continue,
+                    // Its shell exited at the turn's end; how the call ended waits for history.
+                    WireToolStatus::Running if tool.shell_gone => State::Unknown,
                     WireToolStatus::Running => State::Running,
                     WireToolStatus::Completed
                         if !tool.metadata_error && !tool.inner_calls.iter().any(|c| c.status == "error") =>
@@ -349,7 +415,7 @@ impl Conversation {
                     _ => State::Failed,
                 };
                 let started = tool.ran_ms.or(tool.created_ms).or(msg.created_ms);
-                let mut push = |raw: &str, input: Option<&Value>, state: State| {
+                let mut push = |raw: &str, input: Option<&Value>, state: State, outer: bool| {
                     if result.len() >= 512 {
                         return;
                     }
@@ -372,8 +438,9 @@ impl Conversation {
                         state,
                         ended: tool.completed_ms,
                     });
+                    calls.push((tool.id.clone(), outer));
                 };
-                push(&tool.raw_name, tool.input.as_ref(), state);
+                push(&tool.raw_name, tool.input.as_ref(), state, true);
                 for inner in &tool.inner_calls {
                     let inner_state = match inner.status.as_str() {
                         "completed" => State::Finished,
@@ -381,15 +448,165 @@ impl Conversation {
                         "interrupted" => State::Stopped,
                         _ => state,
                     };
-                    push(&inner.tool, inner.input.as_ref(), inner_state);
+                    push(&inner.tool, inner.input.as_ref(), inner_state, false);
                 }
             }
         }
-        result.sort_by_key(|s| !s.state.active());
-        result
+        (result, calls)
+    }
+
+    /// What the open turn is doing now, newest first: its running tool calls (for a script, the
+    /// call running inside it), then the jobs still running that no running call stands for.
+    pub(super) fn activity(&self, jobs: &super::jobs::Jobs) -> crate::opencode_chat::types::Activity {
+        use super::tools::{extract_path, first_string_field, map_tool_name, short_chars};
+        use crate::opencode_chat::types::{Activity, Step, StepKind};
+        let line = |text: &str| short_chars(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), 140);
+        let step = |raw: &str, input: Option<&Value>, started: Option<i64>| {
+            let mapped = map_tool_name(raw, input);
+            let field = |key: &str| input.and_then(|v| v[key].as_str()).map(line).unwrap_or_default();
+            match mapped.as_str() {
+                "Bash" => Step { kind: StepKind::Command, title: field("command"), started },
+                "Script" => Step { kind: StepKind::Script, title: field("code"), started },
+                _ => Step {
+                    title: extract_path(input).or_else(|| first_string_field(input).map(line)).unwrap_or_default(),
+                    kind: StepKind::Tool(mapped),
+                    started,
+                },
+            }
+        };
+        let mut steps: Vec<Step> = Vec::new();
+        // The jobs a running call stands for (OpenCode's record of the shell it started).
+        let mut used: Vec<&str> = Vec::new();
+        let mut writing = None;
+        let end =
+            self.revert_boundary.as_deref().and_then(|id| self.index.get(id).copied()).unwrap_or(self.messages.len());
+        for msg in self.messages[..end].iter().rev() {
+            let a = match &msg.body {
+                MessageBody::Assistant(a) => a,
+                MessageBody::Control => continue,
+                _ => break,
+            };
+            if writing.is_none() && !a.finished {
+                writing =
+                    Some(a.parts.last().is_some_and(|p| matches!(&p.kind, AssistantPartKind::Text(t) if !t.ended)));
+            }
+            for part in a.parts.iter().rev() {
+                let AssistantPartKind::Tool(tool) = &part.kind else { continue };
+                if tool.status != WireToolStatus::Running || tool.shell_gone {
+                    continue;
+                }
+                let started = tool.ran_ms.or(tool.created_ms);
+                let before = steps.len();
+                if tool.is_codemode() {
+                    // This call stands for its own Code Mode job.
+                    used.extend(
+                        jobs.running()
+                            .filter(|j| j.script && j.call.as_deref() == Some(tool.id.as_str()))
+                            .map(|j| j.id.as_str()),
+                    );
+                    for call in tool.inner_calls.iter().filter(|c| c.status == "running") {
+                        // Its own start, never the script's: a call that started later inside a
+                        // long script has not been running all that time.
+                        let mut inner = step(&call.tool, call.input.as_ref(), call.started);
+                        if inner.kind == StepKind::Command
+                            && let Some(job) = take_shell(jobs, &mut used, &tool.id, &inner.title)
+                        {
+                            inner.started = job.started.or(call.started);
+                        }
+                        steps.push(inner);
+                    }
+                }
+                // A script whose list names nothing running yet is shown by the shells it
+                // started, when it has any; otherwise by itself.
+                let shells_left = jobs.running().any(|j| {
+                    !j.script && j.call.as_deref() == Some(tool.id.as_str()) && !used.contains(&j.id.as_str())
+                });
+                if steps.len() == before && !(tool.is_codemode() && shells_left) {
+                    let mut own = step(&tool.raw_name, tool.input.as_ref(), started);
+                    // A command's time runs from its shell's start, not from the call (which
+                    // can wait for a permission first).
+                    if own.kind == StepKind::Command
+                        && let Some(job) = take_shell(jobs, &mut used, &tool.id, &own.title)
+                    {
+                        own.started = job.started.or(started);
+                    }
+                    steps.push(own);
+                }
+            }
+        }
+        for job in jobs.running() {
+            // A script in the background is shown by the shells it runs, when it has any.
+            let shells_shown = job.script
+                && job
+                    .call
+                    .as_deref()
+                    .is_some_and(|c| jobs.running().any(|j| !j.script && j.call.as_deref() == Some(c)));
+            if used.contains(&job.id.as_str()) || shells_shown {
+                continue;
+            }
+            let kind = if job.script { StepKind::Script } else { StepKind::Command };
+            steps.push(Step { kind, title: job.title.clone(), started: job.started });
+        }
+        steps.sort_by_key(|s| std::cmp::Reverse(s.started));
+        Activity { writing: steps.is_empty() && writing.unwrap_or(false), steps }
     }
     pub(crate) fn messages(&self) -> &[StoredMessage] {
         &self.messages
+    }
+
+    /// The one Code Mode script call that started within a moment of `started` (a Code Mode job
+    /// whose run no call named), leaving out calls in `taken`.
+    pub(super) fn script_call_near(&self, started: i64, taken: &[&str]) -> Option<String> {
+        let near = self
+            .messages
+            .iter()
+            .filter_map(|msg| match &msg.body {
+                MessageBody::Assistant(a) => Some(a.parts.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|p| match &p.kind {
+                AssistantPartKind::Tool(tool) if tool.is_codemode() && !taken.contains(&tool.id.as_str()) => {
+                    Some((tool, (tool.ran_ms.or(tool.created_ms)? - started).abs()))
+                }
+                _ => None,
+            })
+            .filter(|&(_, gap)| gap <= 3000)
+            .map(|(tool, _)| tool.id.clone())
+            .collect::<Vec<_>>();
+        // Two scripts that started together cannot be told apart: neither is taken.
+        match &near[..] {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
+    }
+
+    /// The turn ended and the shell `shell` had exited, but its call's end event was lost: the
+    /// call no longer counts as running in the working line and the Shells tab. Its status and
+    /// output wait for the history; this is no live change that would make that read stale.
+    pub(super) fn mark_shell_gone(&mut self, shell: &str) {
+        for msg in &mut self.messages {
+            let MessageBody::Assistant(a) = &mut msg.body else { continue };
+            for part in &mut a.parts {
+                if let AssistantPartKind::Tool(tool) = &mut part.kind
+                    && !tool.is_settled()
+                    && tool.shell_id.as_deref() == Some(shell)
+                {
+                    tool.shell_gone = true;
+                }
+            }
+        }
+    }
+
+    /// The loaded tool call with this ID, newest message first.
+    pub(super) fn tool_call(&self, id: &str) -> Option<&super::tools::ToolPart> {
+        self.messages.iter().rev().find_map(|msg| match &msg.body {
+            MessageBody::Assistant(a) => a.parts.iter().find_map(|p| match &p.kind {
+                AssistantPartKind::Tool(tool) if tool.id == id => Some(&**tool),
+                _ => None,
+            }),
+            _ => None,
+        })
     }
 
     pub(super) fn mutation_seq(&self) -> u64 {
@@ -773,19 +990,33 @@ impl Conversation {
         if matches!(tool.status, WireToolStatus::Streaming) {
             tool.status = WireToolStatus::Running;
         }
-        self.dirty = true;
+        self.touch(assistant_id);
         self.recompute_bytes_and_trim();
     }
 
-    pub(super) fn on_tool_progress(&mut self, assistant_id: &str, call_id: &str, metadata: Option<&Value>) {
+    pub(super) fn on_tool_progress(
+        &mut self,
+        assistant_id: &str,
+        call_id: &str,
+        metadata: Option<&Value>,
+        created_ms: Option<i64>,
+    ) {
         self.links_changed = true;
         let a = self.ensure_assistant(assistant_id, None);
+        // A call first seen through this frame was running before it: the inner calls it lists
+        // have no known start. Once the call is followed, a call new to its list started now.
+        let followed = a.parts.iter().any(|p| matches!(&p.kind, AssistantPartKind::Tool(t) if t.id == call_id));
         let tool = a.ensure_tool_part(call_id, None, None);
-        tool.apply_metadata(metadata);
+        // A progress frame that arrives after the call's end is older than its final metadata:
+        // applying it would bring back calls the end already settled.
+        if tool.is_settled() {
+            return;
+        }
+        tool.apply_metadata(metadata, created_ms.filter(|_| followed));
         if matches!(tool.status, WireToolStatus::Streaming) {
             tool.status = WireToolStatus::Running;
         }
-        self.dirty = true;
+        self.touch(assistant_id);
         self.recompute_bytes_and_trim();
     }
 
@@ -808,8 +1039,8 @@ impl Conversation {
                 tool.output = truncate_output(&text);
             }
         }
-        tool.apply_metadata(metadata);
-        self.dirty = true;
+        tool.apply_metadata(metadata, None);
+        self.touch(assistant_id);
         self.recompute_bytes_and_trim();
     }
 
@@ -836,24 +1067,54 @@ impl Conversation {
         if let Some(err) = error.and_then(extract_error_text) {
             tool.error = Some(truncate_output(&err));
         }
-        tool.apply_metadata(metadata);
-        self.dirty = true;
+        tool.apply_metadata(metadata, None);
+        self.touch(assistant_id);
         self.recompute_bytes_and_trim();
+    }
+
+    /// Marks a live change to a message, so a history read that started before it cannot roll it
+    /// back (`apply_newest_snapshot`'s `min_preserve_seq`).
+    fn touch(&mut self, assistant_id: &str) {
+        let seq = self.bump_seq();
+        if let Some(&idx) = self.index.get(assistant_id) {
+            self.messages[idx].mutated_at = seq;
+        }
+        self.dirty = true;
+    }
+
+    /// A tool call in a step that has ended (or in any step, with `None`) still reads as streaming
+    /// or running. OpenCode settles every call before it ends the step, so such a call missed its
+    /// end event and only a fresh read of the history can tell how it ended.
+    pub(super) fn has_unsettled_tools(&self, assistant_id: Option<&str>) -> bool {
+        let unsettled = |msg: &StoredMessage| match &msg.body {
+            MessageBody::Assistant(a) => a.parts.iter().any(|p| match &p.kind {
+                AssistantPartKind::Tool(tool) => !tool.is_settled(),
+                _ => false,
+            }),
+            _ => false,
+        };
+        match assistant_id {
+            Some(id) => self.index.get(id).is_some_and(|&idx| unsettled(&self.messages[idx])),
+            None => self.messages.iter().any(unsettled),
+        }
     }
 
     // ---- Snapshots (`GET /message` and `GET /message/{id}`) ------------------------------------
 
-    /// Merges one single-message snapshot (`GET /api/session/{id}/message/{msg_id}`).
-    /// Returns the parsed message ID if valid.
-    pub(super) fn apply_single_message(&mut self, body: &Value, current_gen: u64) -> Option<String> {
+    /// Merges one single-message snapshot (`GET /api/session/{id}/message/{msg_id}`), read when
+    /// the conversation was at `snapshot_seq`. Returns the parsed message ID if valid.
+    pub(super) fn apply_single_message(&mut self, body: &Value, current_gen: u64, snapshot_seq: u64) -> Option<String> {
         self.links_changed = true;
         let raw = body.get("data").filter(|v| v.is_object()).unwrap_or(body);
         let parsed = parse_wire_message(raw)?;
         let id = parsed.id.clone();
         let seq = self.bump_seq();
         if let Some(&idx) = self.index.get(&id) {
-            // Parts numbered again break the promise that an id names one part (`Update::Items`).
-            self.force_reset |= merge_wire_into_stored(&mut self.messages[idx], parsed, current_gen);
+            // Live events changed it after the read began: what they added and the read lacks
+            // stays (a gap poll racing a call's start and end). Parts numbered again break the
+            // promise that an id names one part (`Update::Items`).
+            let keep_live = self.messages[idx].mutated_at > snapshot_seq;
+            self.force_reset |= merge_wire_into_stored(&mut self.messages[idx], parsed, current_gen, keep_live);
             self.messages[idx].mutated_at = seq;
             self.dirty = true;
         } else {
@@ -1658,7 +1919,7 @@ fn wire_to_stored(wire: ParsedWireMessage, offset: u64, current_gen: u64) -> Sto
         body: MessageBody::Control,
         mutated_at: 0,
     };
-    merge_wire_into_stored(&mut msg, wire, current_gen);
+    merge_wire_into_stored(&mut msg, wire, current_gen, false);
     msg
 }
 
@@ -1670,7 +1931,7 @@ fn merge_snapshot_row(
     preserve: Option<u64>,
 ) -> bool {
     if !preserve.is_some_and(|seq| stored.mutated_at > seq) {
-        return merge_wire_into_stored(stored, wire, generation);
+        return merge_wire_into_stored(stored, wire, generation, false);
     }
     // A different part (for instance a tool) advanced during this read.
     // Fill only open gaps without rolling back those newer parts or an end event.
@@ -1701,8 +1962,14 @@ fn merge_snapshot_row(
 
 /// Merges `wire` into `stored`. True when an assistant message's existing parts had to be
 /// numbered again (a part the snapshot holds before them was missing): their ids now name other
-/// parts, which the window must not take for the same ones.
-fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, current_gen: u64) -> bool {
+/// parts, which the window must not take for the same ones. With `keep_live`, the stored message
+/// changed after the read began: parts only it has are kept, and so is its end.
+fn merge_wire_into_stored(
+    stored: &mut StoredMessage,
+    wire: ParsedWireMessage,
+    current_gen: u64,
+    keep_live: bool,
+) -> bool {
     if wire.created_ms.is_some() {
         stored.created_ms = wire.created_ms;
     }
@@ -1727,8 +1994,10 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
                 stored.body = MessageBody::Assistant(AssistantMessage::default());
             }
             let MessageBody::Assistant(a) = &mut stored.body else { unreachable!() };
-            a.finished = finished;
-            a.error = error;
+            if !(keep_live && a.finished) {
+                a.finished = finished;
+                a.error = error;
+            }
             if model.is_some() {
                 a.model = model;
             }
@@ -1791,7 +2060,7 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
                         let part = merge_wire_part(old_parts.remove(&key), key, slot, wpart, finished, current_gen);
                         a.parts.push(part);
                     }
-                    return false;
+                    return keep_live && keep_live_parts(a, old_parts);
                 }
             }
             // Fallback: renumber slots for this single assistant message cleanly.
@@ -1804,10 +2073,32 @@ fn merge_wire_into_stored(stored: &mut StoredMessage, wire: ParsedWireMessage, c
                 let part = merge_wire_part(old, key, slot, wpart, finished, current_gen);
                 a.parts.push(part);
             }
+            if keep_live {
+                moved |= keep_live_parts(a, old_parts);
+            }
             return moved;
         }
     }
     false
+}
+
+/// Puts back the parts a read taken before them lacks, in their order. True when one of them
+/// had to take a new slot (its old id now names another part).
+fn keep_live_parts(a: &mut AssistantMessage, old_parts: HashMap<PartKey, AssistantPart>) -> bool {
+    let mut moved = false;
+    let mut left: Vec<AssistantPart> = old_parts.into_values().collect();
+    left.sort_by_key(|p| p.slot);
+    for mut part in left {
+        if a.parts.iter().any(|p| p.slot == part.slot) {
+            part.slot = a.next_slot;
+            a.next_slot += 1;
+            moved = true;
+        }
+        a.next_slot = a.next_slot.max(part.slot + 1);
+        a.parts.push(part);
+    }
+    a.parts.sort_by_key(|p| p.slot);
+    moved
 }
 
 fn merge_wire_part(
@@ -1836,13 +2127,20 @@ fn merge_wire_part(
             AssistantPart { key, slot, kind: AssistantPartKind::Text(stream) }
         }
         ParsedWirePart::Tool(mut tool) => {
-            // Preserve live inner_calls if a mid-stream snapshot somehow lacked them.
-            if tool.inner_calls.is_empty()
-                && let Some(AssistantPart { kind: AssistantPartKind::Tool(prev), .. }) = existing
-                && !prev.inner_calls.is_empty()
-                && matches!(tool.status, WireToolStatus::Streaming | WireToolStatus::Running)
-            {
-                tool.inner_calls = prev.inner_calls;
+            if let Some(AssistantPart { kind: AssistantPartKind::Tool(prev), .. }) = existing {
+                // A read taken before the call's end can arrive after it (a gap poll racing the
+                // event stream). A call never leaves `completed` or `error`, so keep the end.
+                if prev.is_settled() && !tool.is_settled() {
+                    return AssistantPart { key, slot, kind: AssistantPartKind::Tool(prev) };
+                }
+                // Preserve live inner_calls if a mid-stream snapshot somehow lacked them.
+                if tool.inner_calls.is_empty() && !prev.inner_calls.is_empty() && !tool.is_settled() {
+                    tool.inner_calls = prev.inner_calls;
+                } else {
+                    super::tools::carry_inner_starts(&mut tool.inner_calls, &prev.inner_calls, None);
+                }
+                tool.shell_id = tool.shell_id.or(prev.shell_id);
+                tool.shell_gone = prev.shell_gone && !tool.is_settled();
             }
             AssistantPart { key, slot, kind: AssistantPartKind::Tool(tool) }
         }
@@ -1916,4 +2214,23 @@ fn civil_from_days(z: i64) -> Option<(i64, u32, u32)> {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     Some((year, m as u32, d as u32))
+}
+
+/// The running shell a running call started (`call`) for this command, matched once: a direct
+/// shell's own, or the one of a script's inner call. An ended shell never stands for a running
+/// call (a provider can reuse a call ID in a retried message).
+fn take_shell<'a>(
+    jobs: &'a super::jobs::Jobs,
+    used: &mut Vec<&'a str>,
+    call: &str,
+    title: &str,
+) -> Option<&'a super::jobs::Job> {
+    let job = jobs.running().find(|j| {
+        !j.script
+            && j.call.as_deref() == Some(call)
+            && (j.title.is_empty() || title.is_empty() || j.title == title)
+            && !used.contains(&j.id.as_str())
+    })?;
+    used.push(&job.id);
+    Some(job)
 }

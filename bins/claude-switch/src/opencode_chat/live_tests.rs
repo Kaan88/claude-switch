@@ -531,6 +531,7 @@ fn live_02_tool_call_edit_diff_and_execute_with_failing_inner_call() {
 
     // Part A: Direct tools (shell, read, edit with diff card).
     {
+        let client = raw_client(&direct_reg);
         let hub = Hub::with_config(live_hub_config(direct_reg));
         let mut win = WindowChat::open(&hub, Attach { folder: direct_ws, ..Attach::default() });
         win.wait_ready();
@@ -550,6 +551,13 @@ fn live_02_tool_call_edit_diff_and_execute_with_failing_inner_call() {
                 )
         });
         assert!(has_edit_diff, "expected Edit ToolCard with non-empty diff hunks, got: {tools:?}");
+        // The shell ended with its call: nothing reads as running, and OpenCode's list of
+        // running jobs (which Switch reads to confirm a shell still runs) is empty.
+        assert!(win.status.panels.shells.iter().all(|s| !s.state.active()), "{:?}", win.status.panels.shells);
+        assert!(win.status.activity.steps.is_empty(), "{:?}", win.status.activity);
+        let session = win.status.session.clone().expect("session id");
+        let jobs = client.call(&Request::Jobs { session }, &CancelHandle::new()).expect("list running jobs");
+        assert_eq!(jobs["data"].as_array().map(Vec::len), Some(0), "{jobs}");
     }
 
     // Part B: Code Mode `execute` with inner calls including a failing one.
@@ -628,6 +636,7 @@ fn live_03_two_messages_during_turn_queued_delivered_and_take_back() {
 #[ignore = "live test: run via python tools/opencode-record/live.py --binary <path>"]
 fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
     let (reg, workspace) = guard::server("main");
+    let client = raw_client(&reg);
     let hub = Hub::with_config(live_hub_config(reg));
     let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
     win.wait_ready();
@@ -648,6 +657,16 @@ fn live_04_stop_during_text_and_during_tool_keeps_queued_message() {
     // Part B: Stop during a running tool while a message is queued -> queued message stays queued!
     win.send_text("[SCENARIO:slow-tool] Long running tool.");
     win.wait_until(TIMEOUT, "slow tool running", |w| w.status.run == RunState::Running && !w.tool_items().is_empty());
+    // The working row names the running command. OpenCode's list of running jobs, which Switch
+    // reads to confirm a background shell still runs, leaves out a shell in its call's
+    // foreground (2.5.1): Switch keeps such a shell running while its call runs.
+    win.wait_until(TIMEOUT, "the command named with its shell's start", |w| {
+        w.status.activity.steps.first().is_some_and(|s| s.title.contains("time.sleep(15)") && s.started.is_some())
+            && w.status.panels.shells.iter().any(|s| s.state.active())
+    });
+    let session = win.status.session.clone().expect("session id");
+    let jobs = client.call(&Request::Jobs { session }, &CancelHandle::new()).expect("list running jobs");
+    assert!(jobs["data"].is_array(), "{jobs}");
 
     win.send_text("[SCENARIO:plain] Stay queued across Stop.");
     win.wait_until(TIMEOUT, "message queued behind slow tool", |w| {

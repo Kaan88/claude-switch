@@ -41,6 +41,9 @@ pub(crate) struct InnerCall {
     pub status: String,
     pub input: Option<Value>,
     pub output: String,
+    /// When this call was first seen running in a live progress of a call already followed
+    /// (that progress's `created`); `None` when no reliable start is known.
+    pub started: Option<i64>,
 }
 
 impl InnerCall {
@@ -81,6 +84,15 @@ pub(crate) struct ToolPart {
     pub created_ms: Option<i64>,
     pub ran_ms: Option<i64>,
     pub completed_ms: Option<i64>,
+    /// A shell call's final `metadata.status` and `exit`: "running" when the call returned and
+    /// left its shell running in the background, an exit code when the shell ended with it.
+    pub shell_status: Option<String>,
+    pub shell_exit: Option<i64>,
+    /// The shell this call runs (`metadata.shellID` of its progress).
+    pub shell_id: Option<String>,
+    /// View only: the turn ended and this call's own shell had exited, so the working line and
+    /// the Shells tab no longer count it as running. Its status waits for the history's word.
+    pub shell_gone: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +120,24 @@ impl ToolPart {
         is_codemode_name(&self.raw_name)
     }
 
+    /// The call has its final state (`completed` or `error`); OpenCode never moves it back.
+    pub(super) fn is_settled(&self) -> bool {
+        matches!(self.status, WireToolStatus::Completed | WireToolStatus::Error)
+    }
+
+    /// A settled shell call (not a script) whose own end says its shell ended with it: OpenCode
+    /// gives the exit code, or a final status other than "running" (a shell moved to the
+    /// background). `Some(true)` when it failed.
+    pub(super) fn shell_ended(&self) -> Option<bool> {
+        if !self.is_settled() || self.is_codemode() {
+            return None;
+        }
+        let ended = self.shell_exit.is_some() || self.shell_status.as_deref().is_some_and(|s| s != "running");
+        let failed =
+            self.status == WireToolStatus::Error || self.metadata_error || self.shell_exit.is_some_and(|e| e != 0);
+        ended.then_some(failed)
+    }
+
     pub(super) fn duration_ms(&self) -> Option<u64> {
         let end = self.completed_ms?;
         let start = self.ran_ms.or(self.created_ms)?;
@@ -116,8 +146,9 @@ impl ToolPart {
 
     /// Merge metadata from a progress, terminal, or snapshot frame.
     /// Does NOT clear existing `inner_calls` or `files` when omitted (the first Code Mode
-    /// progress frames carry only `{"background": true}`).
-    pub(super) fn apply_metadata(&mut self, metadata: Option<&Value>) {
+    /// progress frames carry only `{"background": true}`). `seen_at` is when a call new to the
+    /// list started running, when that is known (see [`carry_inner_starts`]).
+    pub(super) fn apply_metadata(&mut self, metadata: Option<&Value>, seen_at: Option<i64>) {
         let Some(meta) = metadata.and_then(Value::as_object) else { return };
         if let Some(id) = meta.get("sessionID").and_then(Value::as_str).filter(|id| id.len() <= 512) {
             self.child = Some(id.into());
@@ -125,8 +156,19 @@ impl ToolPart {
         if let Some(err) = meta.get("error").and_then(Value::as_bool) {
             self.metadata_error = err;
         }
+        if let Some(status) = meta.get("status").and_then(Value::as_str).filter(|s| s.len() <= 32) {
+            self.shell_status = Some(status.to_owned());
+        }
+        if let Some(exit) = meta.get("exit").and_then(Value::as_i64) {
+            self.shell_exit = Some(exit);
+        }
+        if let Some(id) = meta.get("shellID").and_then(Value::as_str).filter(|s| s.len() <= 128) {
+            self.shell_id = Some(id.to_owned());
+        }
         if let Some(calls) = meta.get("toolCalls").and_then(Value::as_array) {
-            self.inner_calls = parse_inner_calls(calls);
+            let mut calls = parse_inner_calls(calls);
+            carry_inner_starts(&mut calls, &self.inner_calls, seen_at);
+            self.inner_calls = calls;
         }
         if let Some(files) = meta.get("files").and_then(Value::as_array) {
             let parsed = parse_file_patches(files);
@@ -182,7 +224,7 @@ impl ToolPart {
         if let Some(err) = state.get("error") {
             tool.error = extract_error_text(err).map(|e| truncate_output(&e));
         }
-        tool.apply_metadata(state.get("metadata"));
+        tool.apply_metadata(state.get("metadata"), None);
         Some(tool)
     }
 
@@ -285,14 +327,15 @@ impl ToolPart {
             .iter()
             .enumerate()
             .map(|(idx, call)| {
-                let state = match call.status.as_str() {
-                    "running" => ToolState::Running,
-                    "error" | "interrupted" => ToolState::Failed,
-                    "completed" => ToolState::Ok,
-                    _ if matches!(self.status, WireToolStatus::Streaming | WireToolStatus::Running) => {
-                        ToolState::Running
-                    }
-                    _ => ToolState::Ok,
+                // A settled script settles its calls: its last `toolCalls` list can still hold
+                // a call as "running" (the list was taken before that call's own end), and
+                // OpenCode counts it as done. The Shells panel reads them the same way.
+                let state = match (call.status.as_str(), self.status) {
+                    ("error" | "interrupted", _) => ToolState::Failed,
+                    ("completed", _) => ToolState::Ok,
+                    (_, WireToolStatus::Error) => ToolState::Failed,
+                    (_, WireToolStatus::Completed) => ToolState::Ok,
+                    _ => ToolState::Running,
                 };
                 let input = call.input.as_ref();
                 let mapped = map_tool_name(&call.tool, input);
@@ -871,6 +914,20 @@ fn bound_json_inner(v: &Value, rem: &mut usize, depth: usize) -> Value {
     }
 }
 
+/// A script's list of inner calls comes whole with each frame and names no call by ID: a call
+/// at the same place with the same tool and input is the same call and keeps the start it had.
+/// A call new to the list, or that only now runs, started at `seen_at`; without one (a call
+/// first seen mid-run, or read from a snapshot) its start stays unknown.
+pub(super) fn carry_inner_starts(calls: &mut [InnerCall], old: &[InnerCall], seen_at: Option<i64>) {
+    for (i, call) in calls.iter_mut().enumerate() {
+        let prev = old.get(i).filter(|p| p.tool == call.tool && p.input == call.input);
+        call.started = prev.and_then(|p| p.started);
+        if call.started.is_none() && call.status == "running" && prev.is_none_or(|p| p.status != "running") {
+            call.started = seen_at;
+        }
+    }
+}
+
 fn parse_inner_calls(calls: &[Value]) -> Vec<InnerCall> {
     let mut rem_total = MAX_INNER_CALLS_TOTAL_BYTES;
     calls
@@ -895,7 +952,7 @@ fn parse_inner_calls(calls: &[Value]) -> Vec<InnerCall> {
             };
             rem_total = rem_total.saturating_sub(output.len());
             let child = v["metadata"]["sessionID"].as_str().filter(|id| id.len() <= 512).map(str::to_owned);
-            Some(InnerCall { child, tool, status, input, output })
+            Some(InnerCall { child, tool, status, input, output, started: None })
         })
         .collect()
 }
@@ -950,7 +1007,7 @@ fn extract_inner_metadata_output(metadata: Option<&Value>, max_bytes: usize) -> 
     }
 }
 
-fn extract_path(input: Option<&Value>) -> Option<String> {
+pub(super) fn extract_path(input: Option<&Value>) -> Option<String> {
     let obj = input?.as_object()?;
     for key in ["path", "filePath", "file_path", "file"] {
         if let Some(p) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= MAX_PATH_BYTES) {
@@ -960,7 +1017,7 @@ fn extract_path(input: Option<&Value>) -> Option<String> {
     None
 }
 
-fn first_string_field(input: Option<&Value>) -> Option<&str> {
+pub(super) fn first_string_field(input: Option<&Value>) -> Option<&str> {
     let obj = input?.as_object()?;
     for key in ["command", "path", "url", "query", "pattern", "description", "text"] {
         if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
