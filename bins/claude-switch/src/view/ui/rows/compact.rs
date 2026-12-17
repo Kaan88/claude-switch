@@ -22,6 +22,15 @@ fn class(item: &Item) -> Class {
         _ => Class::Message,
     }
 }
+/// Recover the group from the current history, whose offsets may have changed.
+pub(in crate::view::ui) fn group_start(m: &Model, id: ItemId) -> Option<ItemId> {
+    let group = class(m.items.get(&id)?);
+    if !matches!(group, Class::Activity | Class::Notice) {
+        return None;
+    }
+    m.items.range(..=id).rev().take_while(|(_, item)| class(item) == group).last().map(|(&key, _)| key)
+}
+
 impl Rows<'_> {
     pub(super) fn compact(
         &mut self,
@@ -36,8 +45,8 @@ impl Rows<'_> {
             let group = class(item);
             match group {
                 Class::Message => {
-                    let commentary = matches!(item.kind, ItemKind::Assistant { .. })
-                        && (self.actions.newest != Some(id) || items.peek().is_some());
+                    let commentary =
+                        matches!(item.kind, ItemKind::Assistant { .. }) && !self.actions.answers.contains(&id);
                     let actions = self.actions.on;
                     if commentary {
                         self.actions.on = false;
@@ -53,6 +62,11 @@ impl Rows<'_> {
                 Class::Agent => {
                     let ItemKind::Tool { subagent, summary, state, .. } = &item.kind else { unreachable!() };
                     let agent = children.iter().find(|c| Some(&c.id) == subagent.as_ref());
+                    if agent.is_none() && *state == ToolState::Failed {
+                        // No child to open. Preserve the launcher's error card and disclosure.
+                        self.item(id, item, line, None);
+                        continue;
+                    }
                     let mut row = self.row(Id::Tool(id), Style::Tool);
                     row.head = tool_h(self.chat);
                     row.agent = agent.map(|a| a.id.clone());

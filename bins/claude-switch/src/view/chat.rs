@@ -526,9 +526,14 @@ pub struct Chat {
 }
 
 impl Chat {
+    pub(super) fn focused_drawer(&self) -> bool {
+        self.drawer_focus && self.drawer != Drawer::Closed
+    }
+
     pub(super) fn control_has_keys(&self) -> bool {
         self.enabled
-            && (self.question.focus
+            && (self.focused_drawer()
+                || self.question.focus
                 || self.question.focus_target.is_some()
                 || self.commands.open
                 || self.popups.open.is_some())

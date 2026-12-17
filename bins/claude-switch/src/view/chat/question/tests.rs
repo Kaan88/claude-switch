@@ -3767,3 +3767,65 @@ fn a_2_1_340_review_with_a_tab_left_unticked_is_not_read() {
     assert_ne!(unticked, ASK340_FORM_REVIEW);
     assert!(screens::review(&recorded(&unticked)).is_none());
 }
+
+#[test]
+fn review_drawer_owns_navigation_and_interrupt() {
+    use crate::termkeys::{self, KeyAction, Keyboard};
+    use mdshared_ui::keys::{KeyName, Mods};
+    for card in [false, true] {
+        for selected in [false, true] {
+            let mut f = Fixture::new(vec![question(false)]);
+            let pane = f.tab().pane.as_mut().unwrap();
+            pane.ui.set_chat(true);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut bmp = mdshared_text::Bitmap::new(900, 600);
+            let mut p = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.);
+            pane.model.items.insert(
+                ItemId { offset: 1, block: 0 },
+                Item { timestamp: None, kind: ItemKind::Assistant { thought: false, markdown: "old answer".into() } },
+            );
+            pane.model.groups = crate::view::model::group(&pane.model.items);
+            pane.ui.draw(
+                &mut p,
+                &mdshared_ui::theme::DARK,
+                mdshared_ui::gfx::Rect::new(0., 0., 900., 600.),
+                &mut pane.model,
+                (-1., -1.),
+                Instant::now(),
+                false,
+            );
+            pane.ui.focused = true;
+            f.app.session_view.text_focus = true;
+            let ctrl = Mods { ctrl: true, ..Default::default() };
+            if selected {
+                assert!(f.app.session_key(900., &KeyName::Char('a'), ctrl));
+                assert!(f.tab().pane.as_ref().unwrap().ui.selected_text().is_some());
+            }
+            if card {
+                assert!(press(f.tab(), Instant::now(), Hit::Open));
+            } else {
+                f.chat().toggle_drawer();
+            }
+            assert!(!f.app.chat_takes_input());
+            for key in [
+                KeyName::PageUp,
+                KeyName::PageDown,
+                KeyName::Home,
+                KeyName::End,
+                KeyName::Char('a'),
+                KeyName::Escape,
+                KeyName::Char('c'),
+            ] {
+                let mods = if matches!(key, KeyName::Char(_)) { ctrl } else { Mods::default() };
+                assert!(!f.app.session_key(900., &key, mods), "{key:?}");
+            }
+            assert!(!f.app.session_view.text_focus && !f.tab().pane.as_ref().unwrap().ui.focused);
+            if !mdshared_ui::keys::MAC {
+                assert_eq!(
+                    termkeys::key(Some(&KeyName::Char('c')), ctrl, None, &Default::default(), false, Keyboard::Claude),
+                    KeyAction::Send(vec![3])
+                );
+            }
+        }
+    }
+}

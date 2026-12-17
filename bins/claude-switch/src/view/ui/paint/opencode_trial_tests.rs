@@ -1074,3 +1074,89 @@ fn added_lines_have_continuous_backgrounds_in_both_chats() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+fn review_compact_reopened_turn_footers() {
+    let sample = opencode_model();
+    let mut model = Model::in_memory();
+    model.compact = Some(vec![]);
+    let mut items = vec![];
+    for (i, key) in [ID_PROMPT, ID_ANSWER, ID_SHELL, ID_ANSWER, ID_PROMPT, ID_ANSWER].into_iter().enumerate() {
+        items.push((ItemId { offset: i as u64, block: 0 }, sample.items[&key].clone()));
+    }
+    items.push((
+        ID_ERROR,
+        Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::TaskNotification, text: "hidden".into() } },
+    ));
+    for len in [5, 7] {
+        model.set_items(items[..len].iter().cloned());
+        let mut ui = new_chat_ui(&DARK);
+        draw_ui(&mut ui, &mut model, &DARK, 860., 1200., 1.);
+        for i in [1, 3, 5].into_iter().filter(|i| *i < len as u64) {
+            let row = ui.rows.iter().find(|r| r.id == Id::Message(ItemId { offset: i, block: 0 })).unwrap();
+            assert_eq!(row.actions.is_some(), i != 1);
+            assert_eq!(row.message_time.is_some(), i != 1);
+        }
+    }
+}
+
+#[test]
+fn review_compact_failed_launch_discloses_error() {
+    let mut model = opencode_model();
+    model.compact = Some(vec![]);
+    let mut launch = model.items[&ID_SHELL].clone();
+    let ItemKind::Tool { name, state, card, .. } = &mut launch.kind else { unreachable!() };
+    *name = "Agent".into();
+    *state = ToolState::Failed;
+    *card = Some(ToolCard::Shell { command: "Explore".into(), result: vec!["launch refused".into()] });
+    model.set_items([(ID_SHELL, launch)]);
+    let mut ui = new_chat_ui(&DARK);
+    draw_ui(&mut ui, &mut model, &DARK, 860., 600., 1.);
+    let hit = ui.hits.iter().find_map(|(r, a)| (*a == Action::Tool(ID_SHELL)).then_some(*r)).unwrap();
+    click(&mut ui, &mut model, hit);
+    draw_ui(&mut ui, &mut model, &DARK, 860., 600., 1.);
+    let row = ui.rows.iter().find(|r| r.id == Id::Tool(ID_SHELL)).unwrap();
+    assert!(row.open && row.body.as_ref().unwrap().text().contains("launch refused"));
+}
+
+#[test]
+fn review_compact_restore_inside_older_tool() {
+    let mut model = opencode_model();
+    model.compact = Some(vec![]);
+    let mut ui = new_chat_ui(&DARK);
+    draw_ui(&mut ui, &mut model, &DARK, 860., 1800., 1.);
+    for action in [Action::Group(ID_SHELL), Action::Tool(ID_EDIT)] {
+        let hit = ui.hits.iter().find_map(|(r, a)| (*a == action).then_some(*r)).unwrap();
+        click(&mut ui, &mut model, hit);
+        draw_ui(&mut ui, &mut model, &DARK, 860., 1800., 1.);
+    }
+    draw_ui(&mut ui, &mut model, &DARK, 860., 180., 1.);
+    ui.follow.pause();
+    ui.offset = ui.rows.iter().find(|r| r.id == Id::Tool(ID_EDIT)).unwrap().top + 35.;
+    let anchor = ui.anchor("s").unwrap();
+    assert!(anchor.row == Id::Tool(ID_EDIT));
+    let mut reopened = new_chat_ui(&DARK);
+    reopened.restore_anchor(anchor);
+    draw_ui(&mut reopened, &mut model, &DARK, 860., 180., 1.);
+    assert_eq!(reopened.reading_offset(), Some(ui.offset));
+    assert!(reopened.rows.iter().any(|r| r.id == Id::Tool(ID_EDIT) && r.open));
+}
+
+#[test]
+fn review_wheel_yields_to_thumb_and_tool_jump() {
+    for drag in [true, false] {
+        let mut model = opencode_model();
+        let mut ui = new_chat_ui(&DARK);
+        draw_ui(&mut ui, &mut model, &DARK, 860., 400., 1.);
+        ui.motion.begin(Instant::now(), true, &model, 0, None);
+        assert_eq!(ui.motion.notch(ui.offset, ui.max, 100.), Some(true));
+        if drag {
+            ui.scrollbar = super::super::Scrollbar::new(Rect::new(290., 100., 13., 200.), ui.max);
+            ui.press(295., 297., 1, Mods::default(), &mut model);
+            assert!(ui.scroll_dragging());
+        } else {
+            assert!(ui.jump_to_tool(&model, ID_EDIT));
+        }
+        assert!(ui.motion.wheel_offset(ui.max).is_none());
+    }
+}

@@ -3322,3 +3322,30 @@ fn child_reader_disables_editor_menu_popup_ime_and_wheel() {
     draw(&mut pane);
     assert!(pane.ui.offset() < old);
 }
+
+#[test]
+fn review_child_form_chip_opens_only_the_panel() {
+    for scale in [1., 1.5] {
+        let port = FakePort::new();
+        let mut status = tall_form_status();
+        status.panels.viewing = Some("child".into());
+        let Ask::Form(form) = &mut status.asks[0] else { unreachable!() };
+        form.fields.as_mut().unwrap().remove(0);
+        form.fields.as_mut().unwrap()[0].required = false;
+        port.push_status(status);
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        pane.set_reading(crate::view::Reading::Full);
+        let now = Instant::now();
+        draw_frame(&mut pane, &dark_pal(), 800., 700., scale, now);
+        let now = now + Duration::from_secs(1);
+        draw_frame(&mut pane, &dark_pal(), 800., 700., scale, now);
+        let chip = pane.panel.toggle_chip_rect().unwrap();
+        let card = pane.layout.asks;
+        assert!(card.h > 0.);
+        click(&mut pane, chip, now);
+        assert!(!port.take_commands().iter().any(|cmd| matches!(cmd, Command::FormReply { .. })));
+        draw_frame(&mut pane, &dark_pal(), 800., 700., scale, now);
+        assert!(pane.panel_is_open());
+        assert!(chip.bottom() <= card.y);
+    }
+}

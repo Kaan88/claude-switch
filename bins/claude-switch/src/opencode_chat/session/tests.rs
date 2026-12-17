@@ -1324,7 +1324,7 @@ fn running_ignores_stale_time_busy_and_detects_broken_turn() {
             })),
             Request::Messages { .. } => Ok(json!({
                 "data": [
-                    {"id": "msg_2", "type": "assistant", "time": {"created": 1500}, "content": [{"type": "text", "text": ""}]},
+                    {"id": "msg_2", "type": "assistant", "time": {"created": 1500}, "content": [{"type":"tool","id":"t1","name":"shell","state":{"status":"running","input":{"command":"ls"}}}]},
                     {"id": "msg_1", "type": "user", "time": {"created": 1400}, "text": "Hi"}
                 ]
             })),
@@ -1340,6 +1340,7 @@ fn running_ignores_stale_time_busy_and_detects_broken_turn() {
         h.reply(ticket, res);
     }
     assert_eq!(h.status.run, RunState::Broken);
+    assert_eq!(h.status.panels.shells[0].state, crate::opencode_chat::panels::ChildState::Stopped);
     assert!(h.status.notice.as_deref().unwrap_or("").contains("Nothing goes on by itself"));
     assert_eq!(h.prompt_count(), 0);
 }
