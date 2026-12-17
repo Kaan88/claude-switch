@@ -46,13 +46,6 @@ impl AppState {
         }
     }
 
-    pub(super) fn strip_uncovered(&self) -> bool {
-        self.pointer_layer() == Layer::Base
-            && !self.oc_history.pending()
-            && self.toasts.is_empty()
-            && self.undo_hide.is_none()
-    }
-
     fn hover_target(&self, layer: Layer) -> Option<Target> {
         let (x, y) = self.mouse;
         self.target_in(layer, x, y)

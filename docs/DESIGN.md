@@ -627,11 +627,15 @@ strip under the top bar shows the tabs; with no terminal tab it is hidden and th
 
 Claude tabs show an asterisk in the account colour. A running turn pulses through five shapes.
 The stream session supplies its own turn, the visible Chat uses its send gate, and the terminal and
-background Chat use the verified transcript sampled by attention. A resting prompt clears stale
+background Chat use the verified transcript sampled by attention. Even with notifications off,
+a running Claude terminal checks its verified transcript every five seconds. One shared worker
+checks size and modification time and reads only changed files. A resting prompt clears stale
 activity even if Claude restored the text. OpenCode chat shows the dotted sphere only while a
 connected, loaded session runs or stops. An OpenCode terminal has no live session signal.
 The waiting badge and goal ring remain independent. One 50 ms timer batches moving marks into
-one draw clipped to their individual squares. Reduced motion holds a lit sphere or a full
+one draw clipped to their individual squares. That draw preserves other animation regions,
+including the terminal cursor row. An overlay covering the strip pauses the timer until the
+strip is clear. Reduced motion holds a lit sphere or a full
 six-lobed star, distinct from the thin idle star.
 
 - **The first tab** is "Sessions": the list and the details, always there, never closed.

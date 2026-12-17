@@ -1,6 +1,6 @@
 //! The same terminal surface draws the full tab and the Chat drawer.
 
-use super::{AppState, CURSOR, Cx, Msg, Rect, Target};
+use super::{AppState, CURSOR, Rect, Target};
 
 /// The animator's name for the find box's caret.
 const FIND_CARET: &str = "term-find-caret";
@@ -37,27 +37,29 @@ fn visible_notice(t: &Term, view: View) -> Range<usize> {
 
 impl AppState {
     /// Draws the shown tab, including the scrollback and the app-owned end notice.
-    pub fn draw_terminal(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, area: Rect) {
+    pub fn draw_terminal(&mut self, anim: &mut mdshared_ui::anim::Animator, p: &mut Painter, area: Rect) {
         let focused = self.window_focused && self.find_focused();
         let blink = self.blink;
         let bar_area = self.focused_pane_rect(area);
         let caret = self.tabs.shown_mut().and_then(|tab| tab.focused_term_mut().find.as_mut()).map(|find| {
-            let on = find.field.blink_caret(cx.anim(), FIND_CARET, blink, focused);
-            if focused && blink.is_some() && cx.anim().animates() {
-                cx.animating(crate::termfind::Bar::layout(bar_area).field);
+            let on = find.field.blink_caret(anim, FIND_CARET, blink, focused);
+            if focused && blink.is_some() && anim.animates() {
+                self.animation.regions.push(crate::termfind::Bar::layout(bar_area).field);
             }
             on
         });
+        let mut cursor_damage = None;
         self.paint_terminal(p, area, caret.unwrap_or(false), |screen, view, blink, row| {
-            let shown = termview::cursor_blinks_on(cx.anim(), CURSOR, blink, screen, view);
+            let shown = termview::cursor_blinks_on(anim, CURSOR, blink, screen, view);
             if blink.is_some()
-                && cx.anim().animates()
+                && anim.animates()
                 && let Some(row) = row
             {
-                cx.animating(row);
+                cursor_damage = Some(row);
             }
             shown
         });
+        self.animation.regions.extend(cursor_damage);
     }
 
     /// [`draw_terminal`](Self::draw_terminal) without a window, the cursor shown when it is.

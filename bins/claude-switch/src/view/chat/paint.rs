@@ -223,9 +223,11 @@ impl AppState {
             .map(|field| field.blink_caret(cx.anim(), "chat-find-caret", blink, keyed))
             .unwrap_or(false);
         if keyed && blink.is_some() && motion {
-            cx.animating(area);
+            self.animation.regions.push(area);
         }
-        crate::view::draw_chat_frame(cx, |enabled| self.draw_chat_with(p, area, pal, now, enabled, focused));
+        let moving =
+            crate::view::draw_chat_frame(cx, |enabled| self.draw_chat_with(p, area, pal, now, enabled, focused));
+        self.animation.regions.extend(moving);
     }
 
     /// [`draw_chat`](Self::draw_chat) without a window, at `now`, in a window that has the

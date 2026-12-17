@@ -91,7 +91,10 @@ impl App for AppState {
         let start = std::time::Instant::now();
         let now = cx.now();
         let (w, h) = cx.size();
-        if self.draw_activity(p, cx.anim(), now, Rect::new(0., 0., w, h), damage) {
+        if let Some(regions) = self.draw_activity(p, cx.anim(), now, Rect::new(0., 0., w, h), damage) {
+            for &r in regions {
+                cx.animating(r);
+            }
             self.tabs.activity.schedule(cx);
             crate::keytrace::drawn(start.elapsed());
             return;
@@ -115,6 +118,15 @@ impl App for AppState {
         // Everything a whole frame asks of the animator, in one group a field-only frame keeps.
         cx.anim().group(WINDOW);
         crate::app_draw::draw(self, cx, p);
+        for &r in &self.animation.regions {
+            cx.animating(r);
+        }
+        // Popup bounds are known only after placement. On entry, paint the
+        // reduced-motion working shapes once underneath the overlay.
+        if self.sync_activity_visibility() {
+            cx.request_redraw(crate::tabs::strip_rect(mdshared_ui::chrome::TITLE_H, w));
+        }
+        self.tabs.activity.schedule(cx);
         if field.is_some() {
             // This frame shows only the field's pixels: the box changed more than its text.
             cx.request_redraw_all();
@@ -149,16 +161,21 @@ impl AppState {
         now: Instant,
         window: Rect,
         damage: Rect,
-    ) -> bool {
+    ) -> Option<&[Rect]> {
         if anim.animates()
             && !anim.group_due(WINDOW, now)
-            && self.strip_uncovered()
+            && !self.tabs.activity.paused
             && self.tabs.activity.repaint(p, self.pal(), damage, |p| windowlook::draw_tip(self, p, window))
         {
             anim.keep_group(WINDOW);
-            return true;
+            return Some(&self.animation.regions);
         }
-        false
+        None
+    }
+
+    pub(crate) fn sync_activity_visibility(&mut self) -> bool {
+        let covered = self.animation.strip_covered || self.dialog.is_some() && !self.settings_peeking();
+        self.tabs.activity.pause(covered)
     }
 
     fn handle_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {

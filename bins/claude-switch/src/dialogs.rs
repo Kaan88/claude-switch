@@ -490,7 +490,7 @@ pub(crate) fn fit(sizes: &[(f32, f32)], room: f32, gap: f32) -> Vec<f32> {
 pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, window: Rect, t: f32) {
     let now = cx.now();
     if draw_with(st, cx.anim(), now, p, window, t) {
-        cx.animating(window);
+        st.animation.moving_overlay(window);
     }
 }
 

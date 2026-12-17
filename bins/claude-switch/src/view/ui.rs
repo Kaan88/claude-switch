@@ -1337,6 +1337,10 @@ impl Ui {
         State { selected, hot, pressed }
     }
 
+    pub(super) fn overlay_bounds(window: Rect) -> Rect {
+        Rect::new(window.x + window.w * 0.065, window.y + window.h * 0.07, window.w * 0.87, window.h * 0.86)
+    }
+
     pub fn draw_overlay(
         &mut self,
         p: &mut Painter,
@@ -1349,8 +1353,7 @@ impl Ui {
         let Some(overlay) = &mut self.overlay else { return };
         self.mouse = mouse;
         self.hits.clear();
-        let bounds =
-            Rect::new(window.x + window.w * 0.065, window.y + window.h * 0.07, window.w * 0.87, window.h * 0.86);
+        let bounds = Self::overlay_bounds(window);
         overlay.bounds = bounds;
         p.frame(bounds, radius, pal.popup, pal.popup_line);
         let frame = Rect::new(bounds.x + 14.0, bounds.y + 13.0, (bounds.w - 28.0).max(1.0), (bounds.h - 66.0).max(1.0));

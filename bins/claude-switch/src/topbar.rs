@@ -206,9 +206,8 @@ fn icon_button(st: &mut AppState, p: &mut Painter, r: Rect, icon: &str, t: Targe
 /// Draw the optional tab strip and info bar; return the top of the content below them.
 pub fn draw_below_title(st: &mut AppState, cx: &mut mdshared_ui::host::Cx<'_, Msg>, p: &mut Painter, w: f32) -> f32 {
     let (top, strip) = draw_below_title_with(st, cx.anim(), p, w);
-    st.tabs.activity.schedule(cx);
     if let Some(strip) = strip {
-        cx.animating(strip);
+        st.animation.regions.push(strip);
     }
     top
 }

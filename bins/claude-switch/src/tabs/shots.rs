@@ -152,28 +152,76 @@ fn tab_activity_repaints_only_working_marks_and_stops() {
 }
 
 #[test]
-fn tab_activity_keeps_a_future_blink_and_yields_when_it_is_due() {
+fn tab_activity_preserves_the_terminal_cursor_row_and_blink_deadline() {
     let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
     st.tabs = samples();
     let mut gfx = Gfx::new();
     let mut anim = Animator::new();
-    let (mut bmp, _) = render(&mut st.tabs, &mut gfx, &DARK, 304., 1., &mut anim);
-    let window = strip_rect(0., 304.);
+    render(&mut st.tabs, &mut gfx, &DARK, 304., 1., &mut anim);
+    let mut bmp = Bitmap::new(304, 500);
+    let window = Rect::new(0., 0., 304., 500.);
+    let terminal = Rect::new(0., 80., 304., 420.);
+    st.window_focused = true;
+    st.config.appearance.cursor_blink = true;
+    st.layout_terminals(terminal, terminal, 1.);
     let damage = st.tabs.activity.bounds().unwrap();
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
     let now = Instant::now();
     let half = Duration::from_millis(500);
     anim.begin_frame(now);
     anim.group("window");
-    anim.blink("cursor", half, half);
+    st.blink = Some(half);
+    st.draw_terminal(&mut anim, &mut p, terminal);
     let due = anim.end_frame().unwrap();
-    let tick = now + Duration::from_millis(50);
-    anim.begin_frame(tick);
-    assert!(!st.draw_activity(&mut p, &mut anim, tick, window, window));
-    assert!(st.draw_activity(&mut p, &mut anim, tick, window, damage));
-    assert_eq!(anim.end_frame(), Some(due));
+    let row = st.animation.regions[0];
+    assert!(row.y >= terminal.y && row.h > 0. && row.h < 50. && row.w <= terminal.w);
+    for i in 1..10 {
+        let tick = now + Duration::from_millis(50 * i);
+        anim.begin_frame(tick);
+        assert!(st.draw_activity(&mut p, &mut anim, tick, window, window).is_none());
+        // The host starts every frame with empty damage. Register the
+        // returned rectangles exactly as App::draw does.
+        let next = st.draw_activity(&mut p, &mut anim, tick, window, damage).unwrap();
+        assert_eq!(next, [row]);
+        assert_eq!(anim.end_frame(), Some(due));
+    }
     anim.begin_frame(due);
-    assert!(!st.draw_activity(&mut p, &mut anim, due, window, damage));
+    assert!(st.draw_activity(&mut p, &mut anim, due, window, damage).is_none());
+}
+
+#[test]
+fn tab_activity_pauses_under_overlays_and_resumes_below_a_clear_strip() {
+    use mdshared_ui::menu::{Item, Menu};
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+    st.tabs = samples();
+    let mut gfx = Gfx::new();
+    let mut anim = Animator::new();
+    let (mut bmp, _) = render(&mut st.tabs, &mut gfx, &DARK, 304., 1., &mut anim);
+    let now = Instant::now();
+    let window = Rect::new(0., 0., 304., 500.);
+    let damage = st.tabs.activity.bounds().unwrap();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+    st.dialog = Some(crate::dialogs::Dialog::About);
+    assert!(st.sync_activity_visibility());
+    assert_eq!(st.tabs.activity.deadline(now, true), None);
+    assert_eq!(st.tabs.activity.phase(true), st.tabs.activity.phase(false));
+    assert!(st.draw_activity(&mut p, &mut anim, now, window, damage).is_none());
+    assert!(!st.sync_activity_visibility(), "only one final still");
+    st.dialog = None;
+    for (y, covered) in [(180., false), (50., true)] {
+        st.animation.reset();
+        let mut menu = Menu::new(vec![Item::new(1, "Copy")], 10., y, false);
+        menu.draw_in(&mut p, &DARK, window);
+        st.animation.moving_overlay(menu.drawn_bounds());
+        st.menu = Some((crate::state::MenuKind::Main, menu));
+        st.sync_activity_visibility();
+        assert_eq!(st.tabs.activity.deadline(now, true).is_none(), covered);
+        assert_eq!(st.draw_activity(&mut p, &mut anim, now, window, damage).is_none(), covered);
+    }
+    st.menu = None;
+    st.animation.reset();
+    st.sync_activity_visibility();
+    assert_eq!(st.tabs.activity.deadline(now, true), Some(now + Duration::from_millis(50)));
 }
 
 #[test]
@@ -301,7 +349,7 @@ fn tab_activity_cpu() {
                 let mut p = Painter::new(&mut bmp, &mut gfx, size.scale);
                 let damage = st.tabs.activity.bounds().unwrap();
                 p.clip(damage);
-                assert!(st.draw_activity(&mut p, &mut anim, now, rect, damage));
+                assert!(st.draw_activity(&mut p, &mut anim, now, rect, damage).is_some());
                 anim.end_frame();
             } else {
                 for &damage in &areas {
@@ -315,4 +363,31 @@ fn tab_activity_cpu() {
     let mut reference = Bitmap::new(size.w as u32, size.h as u32);
     frame_onto(&mut st, &mut anim, now, size, &mut gfx, &mut reference);
     assert!(bmp.pixels == reference.pixels);
+
+    // c9cfdbde coalesced all marks, but a dialog still composed the scene
+    // once per tick. Measure steady state, excluding opening and closing.
+    st.tip.hover(now, None);
+    st.dialog = Some(crate::dialogs::settings_page(&mut st, None));
+    frame_onto(&mut st, &mut anim, now, size, &mut gfx, &mut bmp);
+    let damage = st.tabs.activity.bounds().unwrap();
+    let ticks = 300;
+    for pause in [false, true] {
+        if pause {
+            assert!(st.sync_activity_visibility());
+            frame_onto(&mut st, &mut anim, now, size, &mut gfx, &mut bmp);
+        }
+        let mut frames = 0;
+        let start = cpu_ms();
+        for _ in 0..ticks {
+            now += Duration::from_millis(50);
+            if st.tabs.activity.deadline(now, true).is_some() {
+                st.tabs.activity.elapsed += Duration::from_millis(50);
+                frame_clipped(&mut st, &mut anim, now, size, &mut gfx, &mut bmp, damage);
+                frames += 1;
+            }
+        }
+        let ms = cpu_ms() - start;
+        assert_eq!(frames, if pause { 0 } else { ticks });
+        println!("Settings pause={pause} frames={frames}/{ticks} CPU={ms:.2} ms, {:.2} ms/s", ms * 20. / ticks as f64);
+    }
 }

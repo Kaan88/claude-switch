@@ -70,7 +70,7 @@ pub fn ago_at(now_ms: u64, then_ms: u64, offset: i32) -> String {
 pub fn draw(st: &mut AppState, cx: &mut mdshared_ui::host::Cx<'_, Msg>, p: &mut Painter, area: Rect) {
     let now = cx.now();
     for r in draw_with(st, cx.anim(), p, area, now) {
-        cx.animating(r);
+        st.animation.regions.push(r);
     }
     // The strip's elapsed time ticks even with reduced motion, when nothing animates.
     if st.compact.jobs.list.iter().any(|j| j.state == crate::handover_jobs::State::Writing) {
@@ -298,6 +298,7 @@ pub fn draw_undo(st: &mut AppState, p: &mut Painter, window: Rect) {
     let Some(undo) = &st.undo_hide else { return };
     let pal = *st.pal();
     let r = Rect::new(window.cx() - 111.0, window.bottom() - 54.0, 222.0, 38.0);
+    st.animation.overlay(r);
     p.frame(r, crate::windowlook::Cards::for_frame(st, p).decoration(8.0), pal.bar, pal.line);
     p.text(
         Face::Ui,

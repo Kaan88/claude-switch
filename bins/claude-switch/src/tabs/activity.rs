@@ -15,16 +15,24 @@ const CYCLE: Periodic = Periodic::new(Duration::from_millis(1500));
 pub(crate) struct Activity {
     pub(super) marks: Vec<(u64, Mark)>,
     next: Option<Instant>,
+    pub(crate) paused: bool,
     pub(super) elapsed: Duration,
 }
 
 impl Activity {
     pub(super) fn phase(&self, motion: bool) -> f32 {
-        if motion { CYCLE.at(self.elapsed) } else { 0.45 }
+        if motion && !self.paused { CYCLE.at(self.elapsed) } else { 0.45 }
+    }
+
+    /// True when the visible moving marks need one final still frame.
+    pub(crate) fn pause(&mut self, covered: bool) -> bool {
+        let changed = self.paused != covered;
+        self.paused = covered;
+        changed && covered && !self.marks.is_empty()
     }
 
     pub(super) fn deadline(&mut self, now: Instant, visible: bool) -> Option<Instant> {
-        if self.marks.is_empty() || !visible {
+        if self.paused || self.marks.is_empty() || !visible {
             self.next = None;
             self.elapsed = Duration::ZERO;
         } else {
@@ -73,7 +81,7 @@ impl Activity {
 
 impl Tabs {
     pub(crate) fn activity_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
-        if name != TIMER {
+        if name != TIMER || self.activity.paused {
             return;
         }
         self.activity.next = None;

@@ -863,7 +863,7 @@ fn tab_activity_stops_on_restored_input_even_without_a_new_transcript_record() {
 }
 
 #[test]
-fn tab_activity_off_polls_only_verified_running_terminals() {
+fn tab_activity_polls_verified_idle_terminals_even_with_notifications_off() {
     use claude_switch_core::config::Attention;
     let mut f = Live::new();
     let tab = f.tab();
@@ -871,6 +871,7 @@ fn tab_activity_off_polls_only_verified_running_terminals() {
     assert!(tab.watch_file(Attention::Off, false).is_none());
     let path = std::path::PathBuf::from("verified.jsonl");
     tab.pane.as_mut().unwrap().verified_path = Some(path.clone());
+    assert!(!tab.attention.working, "poll the idle terminal to discover the next turn");
     assert_eq!(tab.watch_file(Attention::Off, false), Some(path.as_path()));
     tab.term.program = None;
     assert!(tab.watch_file(Attention::Off, false).is_none());
