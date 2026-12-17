@@ -1,7 +1,11 @@
 //! Shared paste bytes for the clipboard, the file picker and file drops.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mdshared_term::Modes;
 use mdshared_ui::platform;
 
@@ -94,34 +98,57 @@ fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 
 /// Saves a PNG as a new file in Switch's own temporary folder and returns its path.
 pub fn save_picture(png: &[u8]) -> std::io::Result<PathBuf> {
-    save_picture_in(&pictures_dir(), png, "png")
+    save_picture_in(&pictures_dir(), png)
 }
 
-/// The viewer may open the file asynchronously, so expire it on a later
-/// launch or export instead of deleting it when the shell call returns.
 pub(super) fn export_picture(bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {
-    clean_old_pictures();
-    save_picture_in(&pictures_dir(), bytes, extension)
+    export_in(&pictures_dir(), bytes, extension)
 }
 
-fn save_picture_in(dir: &std::path::Path, bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {
+fn export_in(handoffs: &Path, bytes: &[u8], extension: &str) -> io::Result<PathBuf> {
+    let name = export_name(&picture_id(), extension, bytes)?;
+    write_picture(&handoffs.with_extension("viewer"), &name, bytes)
+}
+
+/// Each export carries its own record, independent of other windows.
+/// Bind the digest to the ID and extension as well as the original bytes.
+fn export_name(id: &str, extension: &str, mut bytes: impl Read) -> io::Result<String> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(format!("switch-view-{id}.{extension}:").as_bytes());
+    let mut buf = [0; 16384];
+    loop {
+        let n = bytes.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    let digest = URL_SAFE_NO_PAD.encode(hash.finish().as_ref());
+    Ok(format!("switch-view-{id}.{digest}.{extension}"))
+}
+
+fn picture_id() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    format!("{}-{stamp}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn save_picture_in(dir: &Path, png: &[u8]) -> io::Result<PathBuf> {
+    write_picture(dir, &format!("picture-{}.png", picture_id()), png)
+}
+
+fn write_picture(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     #[cfg(unix)]
     private_dir(dir)?;
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(dir)?;
-        if !std::fs::symlink_metadata(dir)?.is_dir() {
+        if !picture_metadata(dir)?.is_dir() {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
     }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let path = dir.join(format!(
-        "picture-{}-{stamp}-{}.{extension}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let path = dir.join(name);
     let mut file = std::fs::OpenOptions::new();
     file.write(true).create_new(true);
     #[cfg(unix)]
@@ -135,55 +162,69 @@ fn save_picture_in(dir: &std::path::Path, bytes: &[u8], extension: &str) -> std:
     Ok(path)
 }
 
-/// Expire only Switch's own temporary pictures, including older viewer exports.
-pub fn clean_old_pictures() {
-    let now = std::time::SystemTime::now();
-    let age = std::time::Duration::from_secs(24 * 3600);
-    let _ = clean_pictures_in(&pictures_dir(), now, age);
-    let legacy = std::env::temp_dir().join("claude-switch");
-    if std::fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir()) {
-        let _ = clean_pictures_in(&legacy.join("pictures"), now, age);
+fn picture_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Reject reparse points, including junctions to unrelated folders.
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(meta)
 }
 
-fn clean_pictures_in(
-    dir: &std::path::Path,
-    now: std::time::SystemTime,
-    age: std::time::Duration,
-) -> std::io::Result<usize> {
-    if !std::fs::symlink_metadata(dir)?.is_dir() {
-        return Ok(0);
+/// Startup only. A viewer or a running command can still need yesterday's
+/// file when the user exports another picture.
+pub fn clean_old_pictures() {
+    clean_at_startup(&pictures_dir(), SystemTime::now());
+}
+
+fn clean_at_startup(handoffs: &Path, now: SystemTime) {
+    // Keep Claude's original PNG handoff lifetime separate from viewer exports.
+    let _ = clean_pictures_in(handoffs, now, |name, _| {
+        name.strip_prefix("picture-").and_then(|s| s.strip_suffix(".png")).is_some_and(valid_id)
+    });
+    let _ = clean_pictures_in(&handoffs.with_extension("viewer"), now, recorded_export);
+}
+
+fn valid_id(id: &str) -> bool {
+    let mut parts = id.split('-');
+    (0..3).all(|_| parts.next().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+        && parts.next().is_none()
+}
+
+fn recorded_export(name: &str, path: &Path) -> bool {
+    let Some((id, tail)) = name.strip_prefix("switch-view-").and_then(|s| s.split_once('.')) else { return false };
+    let Some((digest, ext @ ("png" | "jpg" | "gif" | "webp"))) = tail.split_once('.') else { return false };
+    valid_id(id)
+        && digest.len() == 43
+        && fs::File::open(path).and_then(|file| export_name(id, ext, file)).is_ok_and(|record| record == name)
+}
+
+fn clean_pictures_in(dir: &Path, now: SystemTime, owns: fn(&str, &Path) -> bool) -> io::Result<()> {
+    if !picture_metadata(dir)?.is_dir() {
+        return Ok(());
     }
-    let mut removed = 0;
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some((stem, "png" | "jpg" | "gif" | "webp")) =
-            name.strip_prefix("picture-").and_then(|n| n.rsplit_once('.'))
-        else {
-            continue;
-        };
-        let mut parts = stem.split('-');
-        if !(0..3).all(|_| parts.next().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
-            || parts.next().is_some()
-        {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            // SAFETY: geteuid takes no arguments and cannot fail.
-            if meta.uid() != unsafe { libc::geteuid() } {
-                continue;
-            }
-        }
-        let old = meta.modified().is_ok_and(|at| now.duration_since(at).is_ok_and(|d| d >= age));
-        if meta.is_file() && old {
-            removed += usize::from(std::fs::remove_file(entry.path()).is_ok());
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Ok(meta) = picture_metadata(&path) else { continue };
+        let old = meta.modified().is_ok_and(|at| now.duration_since(at).is_ok_and(|d| d > Duration::from_secs(86400)));
+        if meta.is_file() && old && owns(name, &path) {
+            let _ = fs::remove_file(path);
         }
     }
-    Ok(removed)
+    Ok(())
 }
 
 impl AppState {
@@ -269,42 +310,53 @@ mod tests {
         // Made too open (another program's umask): tightened before the first picture.
         std::fs::create_dir(&pictures).unwrap();
         std::fs::set_permissions(&pictures, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let saved = save_picture_in(&pictures, b"png", "png").unwrap();
+        let saved = save_picture_in(&pictures, b"png").unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&pictures), mode(&saved)), (0o700, 0o600));
         let link = dir.join("link");
         std::os::unix::fs::symlink(&pictures, &link).unwrap();
-        assert!(save_picture_in(&link, b"png", "png").is_err());
+        assert!(save_picture_in(&link, b"png").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn viewer_exports_expire_after_one_day_without_removing_other_files() {
+    fn startup_only_expires_verified_viewer_exports() {
         let dir = crate::testing::Scratch::created("cs-viewer-expiry");
-        let folder = dir.join("pictures");
-        for ext in ["jpg", "png", "gif", "webp"] {
-            save_picture_in(&folder, b"sample", ext).unwrap();
-        }
-        std::fs::write(folder.join("picture-family.png"), b"keep").unwrap();
-        let now = std::time::SystemTime::now();
-        let day = std::time::Duration::from_secs(86400);
-        assert_eq!(clean_pictures_in(&folder, now, day).unwrap(), 0);
-        assert_eq!(clean_pictures_in(&folder, now + day, day).unwrap(), 4);
-        assert!(folder.join("picture-family.png").exists());
+        let handoffs = dir.join("pictures");
+        let exports = ["jpg", "png", "gif", "webp"].map(|ext| export_in(&handoffs, b"sample", ext).unwrap());
+        let viewer = exports[0].parent().unwrap();
+        assert_ne!(viewer, handoffs);
+        let unrelated = viewer.join("picture-123-456-789.jpg");
+        fs::write(&unrelated, b"other").unwrap();
+        let changed = export_in(&handoffs, b"original", "png").unwrap();
+        fs::write(&changed, b"replaced").unwrap();
+        let renamed = changed.with_extension("jpg");
+        fs::write(&renamed, b"original").unwrap();
+        let now = SystemTime::now();
+        clean_at_startup(&handoffs, now);
+        assert!(exports.iter().all(|p| p.exists()));
+        clean_at_startup(&handoffs, now + Duration::from_secs(25 * 3600));
+        assert!(exports.iter().all(|p| !p.exists()));
+        assert!(unrelated.exists() && changed.exists() && renamed.exists());
     }
 
     #[test]
-    fn saved_pictures_are_cleaned_only_when_old_and_only_by_name() {
-        let dir = std::env::temp_dir().join(format!("cs-pictures-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let saved = save_picture_in(&dir, b"png", "png").unwrap();
-        std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
-        let now = std::time::SystemTime::now();
-        assert_eq!(clean_pictures_in(&dir, now, std::time::Duration::from_secs(3600)).unwrap(), 0);
-        let later = now + std::time::Duration::from_secs(2 * 3600);
-        assert_eq!(clean_pictures_in(&dir, later, std::time::Duration::from_secs(3600)).unwrap(), 1);
-        assert!(!saved.exists() && dir.join("notes.txt").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn exporting_never_sweeps_old_handoffs_or_viewer_files() {
+        let dir = crate::testing::Scratch::created("cs-viewer-separation");
+        let handoffs = dir.join("pictures");
+        let png = save_picture_in(&handoffs, b"handoff").unwrap();
+        let export = export_in(&handoffs, b"image", "png").unwrap();
+        let copy = handoffs.join(export.file_name().unwrap());
+        fs::copy(&export, &copy).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(25 * 3600);
+        for p in [&png, &export, &copy] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+        }
+        let new = export_in(&handoffs, b"next", "png").unwrap();
+        assert!(png.exists() && export.exists());
+        clean_at_startup(&handoffs, SystemTime::now());
+        assert!(!png.exists(), "Claude handoffs still expire at startup");
+        assert!(!export.exists() && new.exists() && copy.exists());
     }
 
     #[test]

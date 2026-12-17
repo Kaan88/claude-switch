@@ -128,6 +128,12 @@ impl Picture {
     pub fn spill(&mut self, mut file: File) -> io::Result<()> {
         use std::io::Write;
         if let Some(bytes) = self.bytes() {
+            // tempfile's Unix fallback can return an open file even when
+            // unlink failed. Never write picture data to a file still named.
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 0 {
+                return Err(io::Error::other("Picture spill file is still linked"));
+            }
             file.write_all(bytes)?;
             self.inline = Some(std::sync::Arc::new(Inline {
                 digest: *self.digest().unwrap(),

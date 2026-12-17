@@ -166,6 +166,21 @@ fn split_result_updates_only_its_call_and_result_picture_uses_real_offsets() {
     assert_eq!(reader.poll().unwrap(), Changes::default());
 }
 
+#[cfg(unix)]
+#[test]
+fn picture_spill_writes_only_after_the_last_link_is_gone() {
+    let dir = crate::util::testing::TempDir::new("picture-spill");
+    let path = dir.0.join("spill");
+    let file = OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+    let mut picture = Picture::inline("image/png", b"private".to_vec());
+    assert!(picture.spill(file.try_clone().unwrap()).is_err());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    assert_eq!(picture.bytes().unwrap(), b"private");
+    fs::remove_file(path).unwrap();
+    picture.spill(file).unwrap();
+    assert_eq!(picture.resident().unwrap().bytes().unwrap(), b"private");
+}
+
 #[test]
 fn prompt_pictures_are_lazy_and_bad_data_is_reported_only_when_loaded() {
     let folder = Folder::new();
