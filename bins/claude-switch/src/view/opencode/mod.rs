@@ -217,8 +217,7 @@ pub struct OpenCodePane {
     mouse: (f32, f32),
     window_focused: bool,
     usage_open: bool,
-    conv_focused: bool,
-    root_position: Option<(ui::ChatPosition, bool)>,
+    root_position: Option<ui::ChatPosition>,
     focus_before_press: bool,
     earlier_pending: bool,
     ime_surface: ImeSurface,
@@ -306,7 +305,6 @@ impl OpenCodePane {
             mouse: (-1.0, -1.0),
             window_focused: true,
             usage_open: false,
-            conv_focused: false,
             root_position: None,
             focus_before_press: false,
             earlier_pending: false,
@@ -373,16 +371,14 @@ impl OpenCodePane {
                             if st.panels.viewing.is_some() {
                                 self.composer.hide();
                                 let pos = self.ui.switch_chat_transcript(self.anchor(), None);
-                                self.root_position.get_or_insert((pos, self.conv_focused));
-                                self.conv_focused = true;
-                            } else if let Some((mut pos, focus)) = self.root_position.take() {
+                                self.root_position.get_or_insert(pos);
+                            } else if let Some(mut pos) = self.root_position.take() {
                                 if let Some(a) = &mut pos.anchor
                                     && (st.session.as_ref() != Some(&a.session) || !self.locate_message(a))
                                 {
                                     pos.anchor = None;
                                 }
                                 self.ui.switch_chat_transcript(None, Some(pos));
-                                self.conv_focused = focus;
                             }
                             self.conv_menu = None;
                             self.outgoing_focus = None;
@@ -1600,18 +1596,13 @@ impl OpenCodePane {
         self.revert.is_open()
             && !self.find_focused()
             && !self.asks.has_focus()
-            && !self.conv_focused
+            && !self.ui.focused
             && !self.popup_open()
     }
 
     fn focus_revert(&mut self) {
         self.asks.clear_focus();
         self.blur_find();
-        self.blur_conversation();
-    }
-
-    fn blur_conversation(&mut self) {
-        self.conv_focused = false;
         self.ui.blur();
     }
 
@@ -1679,7 +1670,7 @@ impl OpenCodePane {
             ComposerAction::Taken => None,
             ComposerAction::Redraw => Some(PaneEvent::Redraw),
             ComposerAction::Inserted => {
-                self.blur_conversation();
+                self.ui.blur();
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Send(text) => {
@@ -1832,7 +1823,7 @@ impl OpenCodePane {
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
             PanelEvent::Command(cmd) => {
                 if matches!(cmd, Command::ViewChild(Some(_))) {
-                    self.conv_focused = self.focus_before_press;
+                    self.ui.focused = self.focus_before_press;
                 }
                 let _ = self.port.send(cmd);
                 Some(PaneEvent::Redraw)
@@ -2171,7 +2162,6 @@ impl OpenCodePane {
         // 5. Find bar.
         if let Some(ctrl) = self.hit_find(x, y) {
             self.revert.close();
-            self.conv_focused = false;
             self.ui.blur();
             self.asks.clear_focus();
             if let Some(find) = self.ui.find_mut() {
@@ -2220,7 +2210,6 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
-            self.conv_focused = false;
             self.ui.blur();
             let ev = self.asks.pointer_press(x, y, button, mods, now);
             return self.handle_ask_event(ev).or(Some(PaneEvent::Redraw));
@@ -2240,22 +2229,21 @@ impl OpenCodePane {
 
         // 7. Composer box.
         if self.model.agent.is_none() && self.composer.contains(x, y) {
-            self.blur_conversation();
+            self.ui.blur();
             let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
             return self.handle_composer_action(act, now);
         }
 
-        self.focus_before_press = self.conv_focused;
+        self.focus_before_press = self.ui.focused;
         // 7b. Side panel rail or collapsed toggle chip.
         if let Some(ev) = self.panel.pointer_press(x, y, button) {
-            self.conv_focused = false;
             self.ui.blur();
             return self.handle_panel_event(ev);
         }
 
         // 8. Conversation area.
         if self.layout.conv.contains(x, y) {
-            self.conv_focused = true;
+            self.ui.focused = true;
             if button == Button::Right {
                 if let Some(mut items) = self.ui.context_menu(x, y) {
                     let is_user_prompt =
@@ -2493,7 +2481,7 @@ impl OpenCodePane {
             self.asks.clear_focus();
             self.outgoing_focus = None;
             self.ui.find_open();
-            self.conv_focused = false;
+            self.ui.blur();
             return Some(PaneEvent::Redraw);
         }
 
@@ -2541,7 +2529,7 @@ impl OpenCodePane {
         if tab && (!mods.shift || self.asks.is_empty()) && !self.outgoing_hits.is_empty() {
             self.outgoing_focus =
                 if mods.shift { self.outgoing_hits.last() } else { self.outgoing_hits.first() }.map(|(_, h)| h.clone());
-            self.conv_focused = false;
+            self.ui.blur();
             return Some(PaneEvent::Redraw);
         }
         // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
@@ -2549,12 +2537,12 @@ impl OpenCodePane {
             && let Some(name) = name
         {
             if *name == KeyName::Tab && !mods.ctrl && !mods.alt && self.asks.enter_focus(!mods.shift) {
-                self.conv_focused = false;
+                self.ui.blur();
                 return Some(PaneEvent::Redraw);
             }
             if *name == KeyName::Up
                 && mods.none()
-                && !self.conv_focused
+                && !self.ui.focused
                 && self.composer.text().is_empty()
                 && self.asks.enter_focus(false)
             {
@@ -2564,7 +2552,7 @@ impl OpenCodePane {
 
         // 6. The editor consumes navigation even when its caret cannot move.
         if let Some(name) = name {
-            if self.conv_focused
+            if self.ui.focused
                 && matches!(name, KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End)
                 && self.ui.key(name, mods)
             {
@@ -2579,7 +2567,7 @@ impl OpenCodePane {
             {
                 return Some(PaneEvent::Copy(sel));
             }
-            if self.conv_focused
+            if self.ui.focused
                 && matches!(name, KeyName::Char('a' | 'A'))
                 && mods.ctrl
                 && !mods.alt
@@ -2725,7 +2713,7 @@ impl OpenCodePane {
             return None;
         }
         if preedit.is_some() {
-            self.blur_conversation();
+            self.ui.blur();
         }
         let act = self.composer.preedit_input(preedit);
         self.handle_composer_action(act, Instant::now())
@@ -2867,7 +2855,7 @@ impl ChatPane for OpenCodePane {
     }
 
     fn anchor(&self) -> Option<crate::view::ChatAnchor> {
-        if let Some((root, _)) = &self.root_position {
+        if let Some(root) = &self.root_position {
             return root.anchor.clone();
         }
         let mut anchor = self.ui.anchor(self.status.session.as_deref()?)?;

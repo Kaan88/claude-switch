@@ -739,7 +739,7 @@ fn typing_after_a_transcript_click_returns_navigation_to_the_draft() {
         let before = pane.ui.offset();
         let conv = pane.layout.conv;
         click(&mut pane, conv, now);
-        assert!(pane.conv_focused);
+        assert!(pane.ui.focused);
         match input {
             "key" => {
                 pane.key(Some(&KeyName::Char('x')), Mods::default(), Some("x"), false, now);
@@ -749,7 +749,7 @@ fn typing_after_a_transcript_click_returns_navigation_to_the_draft() {
             }
             "ime" => {
                 pane.preedit(Some(Preedit { text: "x".into(), cursor: None }));
-                assert!(!pane.conv_focused);
+                assert!(!pane.ui.focused);
                 pane.preedit(None);
                 pane.text("x", now);
             }
@@ -793,7 +793,7 @@ fn navigation_keys_follow_focus_during_history_restore() {
                 let editor = pane.composer.layout.editor;
                 click(&mut pane, Rect::new(editor.x + 10., editor.cy(), 1., 1.), now);
             }
-            assert_eq!(pane.conv_focused, conversation);
+            assert_eq!(pane.ui.focused, conversation);
             pane.key(Some(&name), Mods::default(), None, false, now);
             pane.restore_anchor(&mut pending);
             assert_eq!(pending.is_none(), conversation, "{name:?}");
@@ -3013,6 +3013,66 @@ mod history {
 }
 
 #[test]
+fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
+    use crate::opencode_chat::panels::Child;
+    use crate::view::chat::Side;
+    let now = Instant::now();
+    let draw = |pane: &mut OpenCodePane| {
+        draw_frame(pane, &dark_pal(), 1100., 700., 1., now);
+    };
+    let navigate = |pane: &mut OpenCodePane| {
+        let bottom = pane.ui.offset();
+        pane.key(Some(&KeyName::PageUp), Mods::default(), None, false, now);
+        assert!(pane.ui.offset() > 0. && pane.ui.offset() < bottom, "PageUp in {:?}", pane.model.agent);
+        pane.key(Some(&KeyName::Home), Mods::default(), None, false, now);
+        assert_eq!(pane.ui.offset(), 0.);
+    };
+    for escape in [true, false] {
+        let port = FakePort::new();
+        let mut pane = navigation_pane(&port, now);
+        let mut st = ready_status();
+        st.panels.children.push(Child { id: "ses_child".into(), name: "general".into(), ..Default::default() });
+        port.push_status(st.clone());
+        pane.drain();
+        draw(&mut pane);
+        let agents = pane.panel.tab_rect(Side::Agents).unwrap();
+        click(&mut pane, agents, now);
+        draw(&mut pane);
+        let conv = pane.layout.conv;
+        click(&mut pane, conv, now);
+        let child = pane.panel.child_rect().unwrap();
+        click(&mut pane, child, now);
+        assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
+        let switch = |pane: &mut OpenCodePane, viewing: Option<String>| {
+            let mut status = st.clone();
+            status.panels.viewing = viewing;
+            port.push(Update::Items {
+                message_ids: Arc::new((1..=50).map(|i| (i, format!("m{i}"))).collect()),
+                reset: true,
+                upsert: (1..=50)
+                    .map(|offset| (ItemId { offset, block: 0 }, prompt_item("A transcript message")))
+                    .collect(),
+                remove: vec![],
+            });
+            port.push_status(status);
+            pane.drain();
+            draw(pane);
+        };
+        switch(&mut pane, Some("ses_child".into()));
+        navigate(&mut pane);
+        if escape {
+            pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+        } else {
+            let back = pane.ui.test_back_rect().unwrap();
+            click(&mut pane, back, now);
+        }
+        assert_eq!(port.take_commands(), vec![Command::ViewChild(None)]);
+        switch(&mut pane, None);
+        navigate(&mut pane);
+    }
+}
+
+#[test]
 fn agents_tab_opens_read_only_and_preserves_root_draft() {
     use crate::opencode_chat::panels::{Child, ChildState};
     use crate::view::chat::Side;
@@ -3055,7 +3115,7 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     let height = pane.ui.test_content_height();
     let editor = pane.composer.layout.editor;
     click(&mut pane, editor, now);
-    assert!(!pane.conv_focused);
+    assert!(!pane.ui.focused);
     let r = pane.panel.child_rect().unwrap();
     click(&mut pane, r, now);
     assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
@@ -3080,7 +3140,7 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     assert_eq!(pane.ui.offset(), 0.);
     assert!(pane.ui.test_edit_card_rect().is_some());
     assert_eq!(pane.ui.test_content_height(), height);
-    assert!(!pane.conv_focused);
+    assert!(!pane.ui.focused);
     assert!(pane.working_deadline.is_none());
 }
 

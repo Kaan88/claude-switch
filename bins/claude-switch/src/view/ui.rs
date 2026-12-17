@@ -103,6 +103,7 @@ enum Action {
 }
 
 pub(super) struct ChatPosition {
+    focused: bool,
     pub(super) anchor: Option<ChatAnchor>,
     navigated: bool,
     expanded: BTreeSet<ItemId>,
@@ -174,7 +175,7 @@ pub struct Ui {
     /// by whole words (`false`) or whole rows (`true`).
     snap: Option<(select::Selection, bool)>,
     start: Option<(f32, f32, String)>,
-    focused: bool,
+    pub(super) focused: bool,
     agent_origin: Option<Page>,
     busy_visible: bool,
     chat_scroll_wake: Option<Instant>,
@@ -399,6 +400,11 @@ impl Ui {
     }
 
     #[cfg(test)]
+    pub(super) fn test_back_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, a)| matches!(a, Action::Back).then_some(*r))
+    }
+
+    #[cfg(test)]
     pub(super) fn test_earlier_rect(&self) -> Option<Rect> {
         self.hits.iter().rev().find_map(|(r, a)| matches!(a, Action::Earlier).then_some(*r))
     }
@@ -449,6 +455,7 @@ impl Ui {
         restore: Option<ChatPosition>,
     ) -> ChatPosition {
         let saved = ChatPosition {
+            focused: self.focused,
             anchor,
             navigated: std::mem::take(&mut self.navigated),
             expanded: std::mem::take(&mut self.expanded),
@@ -458,6 +465,8 @@ impl Ui {
         self.suspend_motion();
         self.show(Page::Conversation);
         self.find_close();
+        // A read-only child takes keyboard focus immediately, even from the side panel.
+        self.focused = restore.as_ref().is_none_or(|pos| pos.focused);
         if let Some(pos) = restore {
             self.navigated = pos.navigated;
             if let Some(anchor) = pos.anchor {
