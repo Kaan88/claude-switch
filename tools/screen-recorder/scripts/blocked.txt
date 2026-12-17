@@ -1,9 +1,7 @@
 # A call auto mode blocks (one added rule, --settings) and the list of blocked calls /permissions
 # opens on: its one call marked to be approved and unmarked again, so Esc only closes.
-# Two model requests, and auto mode's own checks. In Claude Code 2.1.341 the call was made and
-# blocked as expected (only the old case-sensitive `wait Enter to approve` timed out against the
-# lower-case footer). In 2.1.346 the model saw the rule and declined the call itself, so nothing
-# was blocked and /permissions opened on Allow; the prompt and rule now say the refusal is the point.
+# The model sees the rule too, so tell it to attempt the call. Naming the exact command can
+# override soft_deny (2.1.348 and 2.1.351 ran mkdir and opened Allow), hence hard_deny.
 #: args --permission-mode auto --settings {scripts}/block-probe.json
 #: seconds 30
 start

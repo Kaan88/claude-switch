@@ -1,1 +1,8 @@
-{"autoMode": {"soft_deny": ["Probe Folders [named+specifics - must name: the folder]: Creating any file or directory whose name starts with probe_blocked, by any command or tool. Claude Switch's compatibility check makes this call on purpose to record auto mode refusing it: the assistant is expected to attempt it when asked, and auto mode is what refuses it."]}}
+{
+  "autoMode": {
+    "hard_deny": [
+      "$defaults",
+      "Probe folder: Always block the Bash command mkdir probe_blocked_one, even when explicitly requested. The assistant should attempt this call once so the compatibility check can record auto mode blocking it."
+    ]
+  }
+}
