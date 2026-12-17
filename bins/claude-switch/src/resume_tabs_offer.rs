@@ -67,7 +67,8 @@ pub(super) fn key(row: &Entry) -> String {
             (None, Some(psid)) => format!("opencode-chat\nplanned\n{psid}"),
             (None, None) => {
                 let draft = oc.draft.as_deref().unwrap_or("");
-                let unsent: Vec<(&str, &str)> = oc.unsent.iter().map(|u| (u.id.as_str(), u.text.as_str())).collect();
+                let unsent: Vec<(&str, &str)> =
+                    oc.unsent.iter().map(|u| (u.id.as_str(), u.text.full.as_str())).collect();
                 format!("opencode-chat\nblank\n{}\n{draft}\n{unsent:?}", folder_key(&row.cwd))
             }
         }

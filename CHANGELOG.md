@@ -4,6 +4,7 @@
 
 - OpenCode keeps Context, Magic Context and MCP above the side panel tabs while you scroll through cards.
 - OpenCode subagents keep their names and status in the timeline and Agents panel in long sessions and when you open a chat mid-run.
+- Long pastes in OpenCode chat appear as cards in the message box and in the conversation.
 
 ## 0.1.26 (2026-12-17)
 

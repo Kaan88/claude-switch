@@ -69,7 +69,7 @@ impl Harness {
                     self.status = (**st).clone();
                 }
                 Effect::Update(Update::PutBack { text, .. }) => {
-                    self.put_backs.push(text.clone());
+                    self.put_backs.push(text.full.clone());
                 }
                 Effect::CancelWake => self.wakes.clear(),
                 Effect::WakeAt(at) => {
@@ -238,7 +238,7 @@ fn opencode_attention_ends_errors_restart_and_deletion() {
 }
 
 fn send_cmd(text: &str) -> Command {
-    Command::Send { operation: 1, id: new_message_id(), text: text.to_owned() }
+    Command::Send { operation: 1, id: new_message_id(), text: text.into() }
 }
 
 fn attach_session(session: &str) -> Attach {
@@ -996,8 +996,8 @@ fn send_creates_session_first_with_agent_model_and_keeps_order_of_multiple_messa
     assert!(h.status.outgoing[0].id.starts_with("msg_"));
     assert!(h.status.outgoing[1].id.starts_with("msg_"));
     assert_ne!(h.status.outgoing[0].id, h.status.outgoing[1].id);
-    assert_eq!(h.status.outgoing[0].text, "First message");
-    assert_eq!(h.status.outgoing[1].text, "Second message");
+    assert_eq!(h.status.outgoing[0].text.full, "First message");
+    assert_eq!(h.status.outgoing[1].text.full, "Second message");
     assert_eq!(h.prompt_count(), 0, "no Prompt before CreateSession completes");
 
     let (create_ticket, create_req) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("create");
@@ -1022,7 +1022,7 @@ fn send_creates_session_first_with_agent_model_and_keeps_order_of_multiple_messa
 
     // First message dispatched first.
     let (p1_ticket, p1_req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("prompt 1");
-    assert!(matches!(&p1_req, Request::Prompt { text, .. } if text == "First message"));
+    assert!(matches!(&p1_req, Request::Prompt { text, .. } if text.full == "First message"));
     assert_eq!(h.prompt_count(), 1);
 
     // Once first is accepted, second is dispatched immediately in order.
@@ -1031,7 +1031,7 @@ fn send_creates_session_first_with_agent_model_and_keeps_order_of_multiple_messa
     assert_eq!(h.status.outgoing[1].state, SendState::Sending);
 
     let (p2_ticket, p2_req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("prompt 2");
-    assert!(matches!(&p2_req, Request::Prompt { text, .. } if text == "Second message"));
+    assert!(matches!(&p2_req, Request::Prompt { text, .. } if text.full == "Second message"));
     h.reply(p2_ticket, Ok(json!({"data": {"id": h.status.outgoing[1].id}})));
     assert_eq!(h.status.outgoing[1].state, SendState::Queued);
     assert_eq!(h.prompt_count(), 2);
@@ -1104,7 +1104,7 @@ fn not_sent_retries_once_connected_but_lost_never_auto_resends() {
     // Explicit user Resend sends the exact same ID again.
     h.feed(Input::Command(Command::Resend { operation: 0, id: id1.clone() }));
     let (rt, rreq) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("explicit resend");
-    assert!(matches!(rreq, Request::Prompt { id, text, .. } if id == id1 && text == "Ambiguous"));
+    assert!(matches!(rreq, Request::Prompt { id, text, .. } if id == id1 && text.full == "Ambiguous"));
     assert_eq!(h.prompt_count(), 2);
 
     // Simulate fixture 09: it was actually delivered after all (no-op execution cycle).
@@ -2149,7 +2149,7 @@ fn resend_during_lost_check_waits_for_result_for_delivered_queued_and_absent() {
         h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
         assert_eq!(h.prompt_count(), 2, "exactly 1 further Prompt once absent from both");
         let (pt2, req2) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("resent prompt");
-        assert!(matches!(req2, Request::Prompt { id: rid, text, .. } if rid == id && text == "Check me"));
+        assert!(matches!(req2, Request::Prompt { id: rid, text, .. } if rid == id && text.full == "Check me"));
         h.reply(pt2, Ok(json!({"data": {"id": id}})));
         assert_eq!(h.status.outgoing[0].state, SendState::Queued);
     }
@@ -2498,7 +2498,7 @@ fn finding_5_take_back_issues_single_cancel_and_keeps_cancelling_text_on_lost_re
     // User clicks Take Back while Prompt POST is in flight.
     h.feed(Input::Command(Command::TakeBack { operation: 2, id: "msg_tb".into() }));
     assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
-    assert_eq!(h.status.outgoing[0].text, "Keep my text safe");
+    assert_eq!(h.status.outgoing[0].text.full, "Keep my text safe");
 
     // SSE `session.inbox.enqueued` arrives first -> sends CancelInbox #1.
     h.feed(Input::Event {
@@ -2522,7 +2522,7 @@ fn finding_5_take_back_issues_single_cancel_and_keeps_cancelling_text_on_lost_re
     assert!(h.put_backs.is_empty(), "must not PutBack before confirming cancellation");
     assert_eq!(h.status.outgoing.len(), 1);
     assert_eq!(h.status.outgoing[0].state, SendState::Cancelling, "must stay Cancelling (not Queued) until confirmed");
-    assert_eq!(h.status.outgoing[0].text, "Keep my text safe", "text stays in Status.outgoing for persistence");
+    assert_eq!(h.status.outgoing[0].text.full, "Keep my text safe", "text stays in Status.outgoing for persistence");
 
     // A delayed Enqueue event must not issue another DELETE while the result is being checked.
     h.feed(Input::Event {
@@ -4587,5 +4587,23 @@ fn child_queue_caches_unreachable_and_foreign_ancestry_until_next_sync() {
         assert_eq!(h.pending_child_reads(), 0);
         assert!(h.status.panels.children.is_empty());
         assert_eq!(h.status.panels.context.descendant_cost_nanos, 0);
+    }
+}
+
+#[test]
+fn paste_card_from_live_delivery_and_history_251() {
+    let lines = load_fixture("2.5.1", "paste.jsonl");
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    for event in lines.iter().filter_map(|l| l.event.clone()) {
+        h.feed(Input::Event { generation: 1, event });
+    }
+    let history = find_last_message_snapshot(&lines, "ses_001").unwrap();
+    for items in [h.item_values(), snapshot_only_items("2.5.1", "ses_001", &history)] {
+        let ItemKind::Prompt { text, pastes, .. } = &items[0].kind else { panic!("user prompt") };
+        assert_eq!(text, "Review this: First line\nSecond line\nThird line\nFourth line please.");
+        assert_eq!(pastes.len(), 1);
+        assert_eq!(&text[pastes[0].clone()], "First line\nSecond line\nThird line\nFourth line");
     }
 }

@@ -900,3 +900,61 @@ fn all_folders_stalled_page_has_one_deadline() {
     assert!(super::list_all(fast_config(reg), Duration::from_millis(250)).unwrap_err().contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(3));
 }
+
+#[test]
+fn paste_card_payload_is_one_complete_text_with_byte_ranges() {
+    use crate::opencode_chat::types::PromptText;
+    let full = "Ç: a\nb\nc\nd 🐈".to_owned();
+    let text = PromptText { full: full.clone(), pastes: std::iter::once(4..11).collect() };
+    let request = Request::Prompt { session: "ses_001".into(), id: "msg_001".into(), text: text.clone() };
+    let body = encode_request(&request).unwrap().body.unwrap();
+    assert_eq!(body["id"], "msg_001");
+    assert_eq!(body["text"], full);
+    assert_eq!(body["metadata"]["claudeSwitchPastes"], json!([[4, 11]]));
+    assert!(body["metadata"]["claudeSwitchPasteHash"].is_string());
+    assert_eq!(PromptText::read(&body), text);
+}
+
+#[test]
+fn paste_card_metadata_is_all_or_nothing() {
+    use crate::opencode_chat::types::{MAX_PROMPT_BYTES, PromptText};
+    let text = PromptText { full: "a\nb\nc\ndÇe\nf\ng\nh".into(), pastes: vec![0..7, 9..16] };
+    let mut body = text.payload("msg_001");
+    assert_eq!(PromptText::read(&body), text);
+    for bad in [
+        json!([[0, 7], [6, 16]]),
+        json!([[9, 16], [0, 7]]),
+        json!([[0, 7], [9, 17]]),
+        json!([[0, 7], [8, 16]]),
+        json!([[0, 7], [9, 10]]),
+        json!([[0, 7], [16, 9]]),
+        json!([[0, 7], [9]]),
+        json!([[0, 7], null]),
+        json!([[0, 7], [-1, 16]]),
+    ] {
+        if let Ok(pairs) = serde_json::from_value::<Vec<[usize; 2]>>(bad.clone()) {
+            let ranges: Vec<_> = pairs.into_iter().map(|[a, b]| a..b).collect();
+            body["metadata"]["claudeSwitchPasteHash"] = json!(PromptText::paste_hash(&text.full, &ranges));
+        }
+        body["metadata"]["claudeSwitchPastes"] = bad;
+        assert_eq!(PromptText::read(&body), PromptText::from(text.full.clone()));
+    }
+    let mut stale = text.payload("msg_001");
+    stale["metadata"]["claudeSwitchPastes"] = json!([[0, 9], [9, 16]]);
+    assert!(PromptText::read(&stale).pastes.is_empty());
+    let mut stale = text.payload("msg_001");
+    stale["text"] = json!(text.full.replace('e', "x"));
+    assert_eq!(PromptText::read(&stale), PromptText::from(stale["text"].as_str().unwrap()));
+    stale["text"] = json!(text.full);
+    stale["metadata"]["claudeSwitchPasteHash"] = Value::Null;
+    assert!(PromptText::read(&stale).pastes.is_empty());
+
+    for (count, padding) in [(4096, 0), (2, MAX_PROMPT_BYTES)] {
+        let full = "a\nb\nc\nd".repeat(count) + &" ".repeat(padding);
+        let pairs: Vec<_> = (0..count).map(|i| [7 * i, 7 * i + 7]).collect();
+        let ranges: Vec<_> = pairs.iter().map(|&[a, b]| a..b).collect();
+        let body = json!({"text":full,"metadata":{"claudeSwitchPastes":pairs,
+            "claudeSwitchPasteHash":PromptText::paste_hash(&full,&ranges)}});
+        assert_eq!(PromptText::read(&body), PromptText::from(full));
+    }
+}

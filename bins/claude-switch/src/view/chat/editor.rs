@@ -152,9 +152,7 @@ impl ComposerEditor {
 
     fn replace_selection(&mut self, text: &str) {
         let range = self.inner.selection();
-        let mut affected = self.pastes.split_off(&range.start);
-        let after = affected.split_off(&range.end);
-        self.pastes.extend(after.into_iter().map(|(at, paste)| (at - range.end + range.start + text.len(), paste)));
+        crate::view::pasted::replace(&mut self.pastes, range, text.len());
         self.inner.insert_verbatim(text);
         self.relaid();
     }

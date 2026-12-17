@@ -47,10 +47,10 @@ struct SpyPane {
 }
 
 impl SpyPane {
-    fn new(attach: Attach, draft: Option<String>, log: Rc<RefCell<SpyLog>>) -> Self {
+    fn new(attach: Attach, draft: Option<DraftText>, log: Rc<RefCell<SpyLog>>) -> Self {
         Self {
             attach,
-            draft: draft.unwrap_or_default(),
+            draft: draft.unwrap_or_default().prompt.full,
             title: None,
             running: false,
             deadline: None,
@@ -159,8 +159,8 @@ impl ChatPane for SpyPane {
         self.title.as_deref()
     }
 
-    fn draft(&self) -> Option<String> {
-        (!self.draft.is_empty()).then(|| self.draft.clone())
+    fn draft(&self) -> Option<DraftText> {
+        (!self.draft.is_empty()).then(|| self.draft.clone().into())
     }
 
     fn attach(&self) -> Attach {
@@ -203,6 +203,16 @@ fn make_chat_tab(
         .unwrap();
     st.opencode_pane_factory = None;
     (id, log)
+}
+
+#[test]
+fn opencode_paste_reports_clipboard_contention() {
+    let mut st = demo();
+    let folder = st.sessions[0].cwd.clone();
+    make_chat_tab(&mut st, folder, None, None, false, vec![]);
+    let busy = crate::view::chat::CLIPBOARD_BUSY;
+    assert!(st.opencode_chat_paste_from(Instant::now(), || Err(busy)));
+    assert!(st.toasts.find(|t| t == busy).is_some());
 }
 
 #[test]
@@ -327,7 +337,7 @@ fn new_opencode_tab_follows_setting_and_handover_follows_setting() {
     let handover_id = st.continue_in_opencode(&session, "## Goal\nCarry on", Path::new("h.md")).unwrap();
     let handover = st.tabs.get(handover_id).unwrap();
     assert!(handover.is_opencode_chat());
-    assert_eq!(handover.opencode_chat.as_ref().unwrap().draft().unwrap(), "## Goal\nCarry on");
+    assert_eq!(handover.opencode_chat.as_ref().unwrap().draft().unwrap().prompt.full, "## Goal\nCarry on");
     assert_eq!(handover.opencode.as_deref(), Some(session.cwd.as_path()));
 }
 
@@ -933,7 +943,7 @@ fn missing_session_work_can_be_reviewed_and_copied_without_attaching() {
     let expected = text.clone();
     dialogs::click(&mut app, now, dialogs::NEW_CHAT_DRAFT, 0.0);
     let new = app.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
-    assert_eq!(new.draft(), Some(expected));
+    assert_eq!(new.draft(), Some(expected.into()));
     assert!(new.attach().session.is_none() && new.attach().unsent.is_empty());
     assert!(app.tabs.get(other).unwrap().opencode_chat.as_ref().unwrap().draft().is_none());
     assert!(app.tabs.get(id).unwrap().opencode_work().parked);

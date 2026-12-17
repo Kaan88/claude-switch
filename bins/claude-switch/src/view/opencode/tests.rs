@@ -463,7 +463,7 @@ fn send_and_stop_buttons_follow_running_and_draft_rules() {
     click(&mut pane, send_r, now);
     let cmds = port.take_commands();
     assert_eq!(cmds.len(), 1);
-    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "follow-up question"));
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text.full == "follow-up question"));
 
     // Stopping disables Stop button.
     st.run = RunState::Stopping;
@@ -556,7 +556,7 @@ fn connection_and_run_states_behave_and_offer_correct_actions() {
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     let cmds = port.take_commands();
     assert_eq!(cmds.len(), 1);
-    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "keep me"));
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text.full == "keep me"));
 }
 
 #[test]
@@ -1078,7 +1078,7 @@ fn ime_preedit_blocks_enter_send_until_commit() {
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     let cmds = port.take_commands();
     assert_eq!(cmds.len(), 1);
-    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "日本"));
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text.full == "日本"));
 }
 
 #[test]
@@ -1465,7 +1465,7 @@ fn composer_refuses_typing_pasting_and_sending_over_limits_with_visible_notice()
     let port2 = FakePort::new();
     let mut st = ready_status();
     st.outgoing = (0..MAX_OUTGOING_UNSENT)
-        .map(|i| Outgoing { id: format!("m_{i}"), text: format!("prompt {i}"), state: SendState::Uncertain })
+        .map(|i| Outgoing { id: format!("m_{i}"), text: format!("prompt {i}").into(), state: SendState::Uncertain })
         .collect();
     port2.push_status(st);
     let mut pane2 = OpenCodePane::new(Box::new(port2.clone()), PathBuf::from("C:/work/proj"), "33rd message".into());
@@ -1594,7 +1594,7 @@ fn seeded_attach_staged_send_and_port_send_failure_keep_draft_and_show_notice() 
     assert_eq!(staged_attach.unsent.len(), 1);
     let staged_id = staged_attach.unsent[0].id.clone();
     assert!(staged_id.starts_with("msg_"));
-    assert_eq!(staged_attach.unsent[0].text, "first prompt");
+    assert_eq!(staged_attach.unsent[0].text.full, "first prompt");
 
     // 3. If Port::send returns false, staging is rolled back, text returns to the box, and a notice shows.
     port.set_reject_sends(true);
@@ -1778,7 +1778,7 @@ fn only_operations_covered_by_a_save_leave_the_pending_queue() {
             assert!(matches!(&port.take_commands()[..], [Command::Send { id, .. }] if id == &a.id));
         } else {
             assert!(pane.rollback_staged_ops(1, "write failed"));
-            assert_eq!(pane.draft(), a.text);
+            assert_eq!(pane.draft(), a.text.full);
             assert!(port.take_commands().is_empty());
         }
         assert!(pane.attach().unsent.contains(&b));
@@ -1839,11 +1839,11 @@ fn old_take_back_ack_cannot_retire_a_retry_and_put_back_retires_it_without_statu
     // The port can wake the UI after PutBack and before the associated Status arrives.
     port.push(Update::PutBack { id: request.id, text: request.text.clone() });
     assert!(pane.drain());
-    assert_eq!(pane.draft(), request.text);
+    assert_eq!(pane.draft(), request.text.full);
     assert!(pane.attach().unsent.is_empty());
     port.push_status(Status { acknowledged_operation: 2, ..ready_status() });
     assert!(pane.drain());
-    assert_eq!(pane.draft(), request.text);
+    assert_eq!(pane.draft(), request.text.full);
     assert!(pane.attach().unsent.is_empty());
 }
 
@@ -1855,7 +1855,7 @@ fn held_enter_cannot_send_a_prompt_returned_while_the_key_was_down() {
     let now = Instant::now();
     let enter = |pane: &mut OpenCodePane, repeat| pane.key(Some(&KeyName::Enter), Mods::default(), None, repeat, now);
     enter(&mut pane, false);
-    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "new prompt"));
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text.full == "new prompt"));
     port.push(Update::PutBack { id: "msg_taken_back".into(), text: "returned prompt".into() });
     pane.drain();
     enter(&mut pane, true);
@@ -1863,7 +1863,7 @@ fn held_enter_cannot_send_a_prompt_returned_while_the_key_was_down() {
     assert!(port.take_commands().is_empty());
     assert_eq!(pane.draft(), "returned prompt");
     enter(&mut pane, false);
-    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "returned prompt"));
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text.full == "returned prompt"));
 }
 
 #[test]
@@ -1927,7 +1927,7 @@ fn small_queue(status: Status, count: usize) -> (OpenCodePane, FakePort) {
     status.outgoing = (1..=count)
         .map(|i| Outgoing {
             id: i.to_string(),
-            text: format!("Review follow-up {i}\nAdditional context"),
+            text: format!("Review follow-up {i}\nAdditional context").into(),
             state: SendState::Queued,
         })
         .collect();
@@ -2338,7 +2338,7 @@ fn outgoing_room_keeps_each_take_back_reachable() {
             status.outgoing = (1..=count)
                 .map(|i| Outgoing {
                     id: i.to_string(),
-                    text: format!("Review follow-up {i}"),
+                    text: format!("Review follow-up {i}").into(),
                     state: SendState::Queued,
                 })
                 .collect();
@@ -2437,7 +2437,7 @@ fn mouse_send_does_not_include_a_prompt_returned_after_the_press() {
     assert!(port.take_commands().is_empty());
     assert_eq!(pane.draft(), "draft B\n\nreturned A");
     click(&mut pane, send, now);
-    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "draft B\n\nreturned A"));
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text.full == "draft B\n\nreturned A"));
 }
 
 #[test]
@@ -2601,7 +2601,7 @@ fn handover_checkpoints_once_and_recovers_refusal() {
         pane.drain();
         assert!(pane.stage_handover(now));
         assert!(pane.switching_blocked());
-        assert_eq!(pane.attach().unsent[0].text, "Continue here");
+        assert_eq!(pane.attach().unsent[0].text.full, "Continue here");
         assert!(port.take_commands().is_empty());
         pane.tag_staged_ops(7);
         port.set_reject_sends(reject);
@@ -2747,7 +2747,7 @@ mod history {
     fn open(hub: &Hub, folder: &Scratch, session: &str) -> OpenCodePane {
         let attach = Attach { folder: folder.to_path_buf(), session: Some(session.into()), ..Default::default() };
         let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
-        let mut pane = OpenCodePane::with_attach(port, attach, String::new());
+        let mut pane = OpenCodePane::with_attach(port, attach, Default::default());
         assert!(!pane.is_welcome());
         pane.text("keep this draft", Instant::now());
         pane
@@ -3352,4 +3352,187 @@ fn review_child_form_chip_opens_only_the_panel() {
         assert!(pane.panel_is_open());
         assert!(chip.bottom() <= card.y);
     }
+}
+
+#[test]
+fn paste_card_is_one_edit_at_the_caret_and_survives_queue_and_take_back() {
+    let port = FakePort::new();
+    let mut status = ready_status();
+    status.run = RunState::Running;
+    port.push_status(status);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "📄ab".into());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    let paste = "one\r\ntwo\r\nthree\r\nfour";
+    pane.key(Some(&KeyName::Left), Mods::default(), None, false, now);
+    pane.paste(paste, None, now);
+    let full = format!("📄a{paste}b");
+    assert_eq!(pane.draft(), full);
+    let ranges: Vec<_> = std::iter::once(5..5 + paste.len()).collect();
+    assert_eq!(pane.composer.prompt().pastes, ranges);
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    assert_eq!(pane.draft(), "📄ab");
+    pane.key(Some(&KeyName::Char('y')), ctrl, None, false, now);
+    pane.key(Some(&KeyName::Backspace), Mods::default(), None, false, now);
+    assert_eq!(pane.draft(), "📄ab");
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let remove = pane.composer.hit_rect(ToolbarHit::RemovePaste(5)).unwrap();
+    click(&mut pane, remove, now);
+    assert_eq!(pane.draft(), "📄ab");
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let Command::Send { id, text, .. } = port.take_commands().pop().unwrap() else { panic!() };
+    assert_eq!(text.full, full);
+    assert_eq!(text.pastes, ranges);
+    port.push(Update::PutBack { id, text: text.clone() });
+    pane.drain();
+    assert_eq!(pane.composer.prompt(), text);
+    pane.key(Some(&KeyName::Char('a')), ctrl, None, false, now);
+    assert!(matches!(pane.key(Some(&KeyName::Char('c')),ctrl,None,false,now),Some(PaneEvent::Copy(t)) if t==full));
+    pane.text("replacement", now);
+    assert_eq!(pane.draft(), "replacement");
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    assert_eq!(pane.composer.prompt(), text);
+}
+
+#[test]
+fn paste_card_plain_lines_and_utf16_threshold() {
+    for (prefix, body, card) in [
+        (" /review ", "a\nb\nc\nd", false),
+        ("! ", "a\nb\nc\nd", false),
+        ("", "/review a\nb\nc\nd", false),
+        ("", "a\nb\nc", false),
+        ("", "a\nb\nc\nd", true),
+        ("", &"😀".repeat(400), false),
+        ("", &"😀".repeat(401), true),
+    ] {
+        let mut composer = super::composer::Composer::new(prefix.into());
+        composer.paste_text(body.into(), None, false);
+        assert_eq!(composer.text(), format!("{prefix}{body}"));
+        assert_eq!(!composer.prompt().pastes.is_empty(), card);
+    }
+}
+
+#[test]
+fn paste_card_viewer_draws_before_the_first_send() {
+    for scale in [1., 1.5] {
+        let port = FakePort::new();
+        port.push_status(Status { session: None, ..ready_status() });
+        let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), String::new());
+        let now = Instant::now();
+        let body = "first\nsecond\nthird\nfourth";
+        pane.paste(body, None, now);
+        draw_frame(&mut pane, &dark_pal(), 900., 700., scale, now);
+        assert!(pane.is_welcome());
+        let card = pane.composer.hit_rect(ToolbarHit::OpenPaste(0)).unwrap();
+        click(&mut pane, Rect::new(card.x, card.y, 24., 20.), now);
+        draw_frame(&mut pane, &dark_pal(), 900., 700., scale, now);
+        assert_eq!(pane.ui.test_paste_viewer_copy(), Some(body));
+    }
+}
+
+#[test]
+fn paste_card_undo_after_hidden_take_back_keeps_draft_and_history() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "Draft ".into());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    pane.paste("a\nb\nc\nd", None, now);
+    let draft = pane.composer.prompt();
+    pane.composer.hide();
+    port.push(Update::PutBack { id: "1".into(), text: draft.clone() });
+    pane.drain();
+    let merged = pane.composer.prompt();
+    assert_eq!(merged.full, format!("{}\n\n{}", draft.full, draft.full));
+    assert_eq!(merged.pastes.len(), 2);
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    assert_eq!(pane.composer.prompt(), merged);
+    let ctrl = Mods { ctrl: true, ..Default::default() };
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    assert_eq!(pane.composer.prompt(), draft);
+    pane.key(Some(&KeyName::Char('z')), ctrl, None, false, now);
+    assert_eq!(pane.draft(), "Draft ");
+}
+
+#[test]
+fn paste_card_editing_prefix_after_restore_keeps_revealed_bytes_on_send() {
+    use crate::opencode_chat_tab::ChatPane;
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let prefix = "Review 🌲 ";
+    let body = "one\r\ntwo\u{1b}\r\nthree\u{7}\r\nfour";
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), prefix.into());
+    let now = Instant::now();
+    pane.paste(body, None, now);
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let link = pane.composer.hit_rect(ToolbarHit::Unpaste(prefix.len())).unwrap();
+    click(&mut pane, link, now);
+    let draft = crate::resume_tabs::round_trip_opencode_draft(ChatPane::draft(&pane).unwrap());
+    assert!(draft.prompt.pastes.is_empty());
+    assert_eq!(&draft[draft.shown[0].clone()], body);
+
+    port.push_status(ready_status());
+    let mut restored = OpenCodePane::with_attach(Box::new(port.clone()), pane.attach(), draft);
+    draw_frame(&mut restored, &dark_pal(), 900., 700., 1., now);
+    restored.key(Some(&KeyName::Home), Mods { ctrl: true, ..Default::default() }, None, false, now);
+    restored.key(Some(&KeyName::Right), Mods::default(), None, false, now);
+    restored.text("!", now);
+    restored.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let Command::Send { text, .. } = port.take_commands().pop().unwrap() else { panic!() };
+    assert_eq!(text.full, format!("R!eview 🌲 {body}"));
+    assert!(text.pastes.is_empty());
+}
+
+#[test]
+fn paste_card_reveal_and_send_preserves_original_bytes_and_other_cards() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    let body = "one\r\ntwo\u{1b}\r\nthree\u{7}\r\nfour";
+    let other = "a\nb\nc\nd";
+    pane.paste(body, None, now);
+    pane.paste(other, None, now);
+    assert_eq!(pane.composer.prompt().pastes.len(), 2);
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let link = pane.composer.hit_rect(ToolbarHit::Unpaste(0)).unwrap();
+    let (x, y) = (link.cx(), link.cy());
+    pane.pointer_move(x, y, now);
+    pane.pointer_press(x, y, Button::Left, 1, Mods::default(), now);
+    let result =
+        crate::opencode_chat_tab::ChatPane::pointer_release(&mut pane, now, x, y, Button::Left, Mods::default());
+    assert!(result.save, "revealing a card changes the saved draft even when its bytes stay the same");
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let Command::Send { text, .. } = port.take_commands().pop().unwrap() else { panic!() };
+    assert_eq!(text.full, format!("{body}{other}"));
+    assert_eq!(text.pastes.len(), 1);
+    assert_eq!(&text[text.pastes[0].clone()], other);
+}
+
+#[test]
+fn paste_card_in_conversation_copies_the_whole_message_and_opens_viewer() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let full = "Review this: First line\nSecond line\nThird line\nFourth line and a\nb\nc\nd please.";
+    let mut item = prompt_item(full);
+    let ItemKind::Prompt { pastes, .. } = &mut item.kind else { unreachable!() };
+    pastes.push(13..58);
+    pastes.push(63..70);
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: vec![(ItemId { offset: 1, block: 0 }, item)],
+        remove: vec![],
+    });
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900., 700., 1., now);
+    let (card, source, count) = pane.ui.test_paste().expect("rendered paste card");
+    assert_eq!(count, 2);
+    assert_eq!(source, full);
+    click(&mut pane, card, now);
+    assert!(pane.ui.viewer().is_some());
 }

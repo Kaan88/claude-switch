@@ -19,7 +19,7 @@ use mdshared_ui::termview::Scheme;
 use mdshared_ui::theme::Palette;
 
 use crate::dialogs::{Dialog, Pending};
-use crate::opencode_chat::types::Attach;
+use crate::opencode_chat::types::{Attach, DraftText};
 use crate::state::{AppState, Msg};
 use crate::tabs::NewTab;
 use crate::term::Term;
@@ -35,7 +35,7 @@ pub const TERMINAL_WARNING: &str = "Opening the terminal can restart OpenCode's 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Test/joining hook that constructs a [`ChatPane`] for a newly opened or restored chat tab.
-pub type PaneFactory = Box<dyn FnMut(Attach, Option<String>, Wake) -> Box<dyn ChatPane>>;
+pub type PaneFactory = Box<dyn FnMut(Attach, Option<DraftText>, Wake) -> Box<dyn ChatPane>>;
 
 /// Frame context passed when drawing a [`ChatPane`], matching what `view::Pane` reads from the host.
 #[derive(Clone, Copy)]
@@ -200,7 +200,7 @@ pub trait ChatPane {
     fn title(&self) -> Option<&str>;
 
     /// Non-empty draft text in the message box, kept across restarts.
-    fn draft(&self) -> Option<String>;
+    fn draft(&self) -> Option<DraftText>;
 
     /// Session identity and unsent/uncertain messages kept in the saved tab row.
     fn attach(&self) -> Attach;
@@ -251,10 +251,10 @@ pub struct StubPane {
 }
 
 impl StubPane {
-    pub fn new(attach: Attach, draft: Option<String>, demo: bool) -> Self {
+    pub fn new(attach: Attach, draft: Option<DraftText>, demo: bool) -> Self {
         Self {
             attach,
-            draft: draft.unwrap_or_default(),
+            draft: draft.unwrap_or_default().prompt.full,
             title: None,
             running: false,
             demo,
@@ -379,8 +379,8 @@ impl ChatPane for StubPane {
         self.title.as_deref()
     }
 
-    fn draft(&self) -> Option<String> {
-        (!self.draft.is_empty()).then(|| self.draft.clone())
+    fn draft(&self) -> Option<DraftText> {
+        (!self.draft.is_empty()).then(|| self.draft.clone().into())
     }
 
     fn attach(&self) -> Attach {
@@ -393,7 +393,7 @@ impl ChatPane for StubPane {
 }
 
 /// Constructs the pane for an OpenCode chat tab. Demo mode starts nothing and never touches the hub.
-pub fn make_pane(mut attach: Attach, draft: Option<String>, wake: Wake, demo: bool) -> Box<dyn ChatPane> {
+pub fn make_pane(mut attach: Attach, draft: Option<DraftText>, wake: Wake, demo: bool) -> Box<dyn ChatPane> {
     if attach.session.is_none() && attach.planned_session.is_none() {
         attach.planned_session = Some(crate::opencode_chat::new_session_id());
     }
@@ -418,7 +418,7 @@ pub enum Transition {
 impl crate::tabs::Tab {
     /// Exactly one owner: while attaching, edits belong to the new pane;
     /// during lookup, in the terminal and in the picker they belong to the tab.
-    pub(crate) fn parked_work(&self) -> Option<(Attach, Option<String>)> {
+    pub(crate) fn parked_work(&self) -> Option<(Attach, Option<DraftText>)> {
         if self.flipping == Some(Transition::Attaching) {
             let pane = self.opencode_chat.as_ref()?;
             Some((pane.attach(), pane.draft()))
@@ -440,11 +440,11 @@ impl crate::tabs::Tab {
         });
         if let Some((attach, draft)) = work {
             if let Some(draft) = draft {
-                parts.push(draft);
+                parts.push(draft.prompt.full);
             }
             for message in attach.unsent {
                 let status = if message.cancelling { "Take Back pending" } else { "Delivery unconfirmed" };
-                parts.push(format!("{status}\n{}", message.text));
+                parts.push(format!("{status}\n{}", message.text.full));
             }
         }
         parts.extend(self.review_answers());
@@ -511,7 +511,7 @@ impl AppState {
     pub(crate) fn copy_work_to_new_chat(&mut self, id: u64, text: String) {
         let Some(folder) = self.tabs.get(id).and_then(|tab| tab.opencode.clone()) else { return };
         // A new draft only. Never transfer message IDs, replies or send intent.
-        if let Err(e) = self.open_opencode_chat_tab(Attach { folder, ..Default::default() }, Some(text)) {
+        if let Err(e) = self.open_opencode_chat_tab(Attach { folder, ..Default::default() }, Some(text.into())) {
             self.error("Could not open a new chat. Your original work is still available", e);
         }
     }
@@ -592,7 +592,7 @@ impl AppState {
         }
     }
 
-    fn new_chat_pane(&mut self, mut attach: Attach, draft: Option<String>) -> Box<dyn ChatPane> {
+    fn new_chat_pane(&mut self, mut attach: Attach, draft: Option<DraftText>) -> Box<dyn ChatPane> {
         if attach.session.is_none() && attach.planned_session.is_none() {
             attach.planned_session = Some(crate::opencode_chat::new_session_id());
         }
@@ -739,14 +739,14 @@ impl AppState {
 
     /// Opens an OpenCode chat tab for `attach` (with optional restored `draft`) and shows it.
     /// Uses an empty terminal (no subprocess); demo mode starts nothing.
-    pub fn open_opencode_chat_tab(&mut self, attach: Attach, draft: Option<String>) -> Result<u64, String> {
+    pub fn open_opencode_chat_tab(&mut self, attach: Attach, draft: Option<DraftText>) -> Result<u64, String> {
         self.open_native_chat(attach, draft, false)
     }
 
     pub(crate) fn open_native_chat(
         &mut self,
         mut attach: Attach,
-        mut draft: Option<String>,
+        mut draft: Option<DraftText>,
         verified_choice: bool,
     ) -> Result<u64, String> {
         let mut moved = None;
@@ -962,10 +962,25 @@ impl AppState {
     }
 
     pub fn opencode_chat_paste(&mut self, now: Instant) -> bool {
+        self.opencode_chat_paste_from(now, crate::view::chat::clipboard_plain)
+    }
+
+    fn opencode_chat_paste_from(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> Result<Option<String>, &'static str>,
+    ) -> bool {
         if !self.opencode_chat_active() {
             return false;
         }
-        let Some(text) = platform::clipboard_text() else { return true };
+        let text = match read() {
+            Ok(Some(text)) => text,
+            Ok(None) => return true,
+            Err(message) => {
+                self.toast(message.into(), now);
+                return true;
+            }
+        };
         let html = platform::clipboard_html();
         let Some((tab_id, out)) = self
             .tabs

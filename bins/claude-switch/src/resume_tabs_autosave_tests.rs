@@ -2994,7 +2994,7 @@ fn opencode_send_waits_for_in_flight_write_and_checkpoint_moves_draft_to_unsent_
         let pane = app.tabs.get(tab_id).unwrap().opencode_chat.as_ref().unwrap();
         assert_eq!(pane.draft(), None, "draft must be cleared once staged into unsent");
         assert_eq!(pane.attach().unsent.len(), 1);
-        assert_eq!(pane.attach().unsent[0].text, "ship it");
+        assert_eq!(pane.attach().unsent[0].text.full, "ship it");
     }
 
     drop(held);
@@ -3012,7 +3012,9 @@ fn opencode_send_waits_for_in_flight_write_and_checkpoint_moves_draft_to_unsent_
     assert!(out.checkpoint_send);
     app.finish_opencode_input(tab_id, now, out);
     assert_eq!(app.autosave.writing_opencode_gen, 2);
-    assert!(matches!(&port.cmds.lock().unwrap()[..], [Command::Send { operation: 1, text, .. }] if text == "ship it"));
+    assert!(
+        matches!(&port.cmds.lock().unwrap()[..], [Command::Send { operation: 1, text, .. }] if text.full == "ship it")
+    );
 
     save_queue::flush();
     assert!(app.autosave_collect(now));

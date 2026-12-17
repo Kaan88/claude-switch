@@ -110,7 +110,7 @@ impl WindowChat {
 
     fn send_text(&self, text: &str) -> String {
         let id = new_message_id();
-        self.send(Command::Send { operation: 1, id: id.clone(), text: text.to_owned() });
+        self.send(Command::Send { operation: 1, id: id.clone(), text: text.into() });
         id
     }
 
@@ -132,7 +132,7 @@ impl WindowChat {
                     self.status = *status;
                 }
                 Update::PutBack { text, .. } => {
-                    self.put_backs.push(text);
+                    self.put_backs.push(text.full);
                 }
             }
         }
@@ -1015,7 +1015,7 @@ fn live_10_attach_existing_session_over_100_messages_and_earlier_loads_without_d
                 &Request::Prompt {
                     session: session.clone(),
                     id: msg_id.clone(),
-                    text: format!("[SCENARIO:fast] turn-{i:02}"),
+                    text: format!("[SCENARIO:fast] turn-{i:02}").into(),
                 },
                 &cancel,
             )
@@ -1142,7 +1142,7 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
             Attach { folder: workspace.clone(), planned_session: Some(planned.clone()), ..Attach::default() },
         );
         win1.wait_ready();
-        win1.send(Command::Send { operation: 1, id: msg_id.clone(), text: text.clone() });
+        win1.send(Command::Send { operation: 1, id: msg_id.clone(), text: text.clone().into() });
         // Simulate immediate process exit right after Send!
         drop(win1);
         drop(hub1);
@@ -1203,7 +1203,7 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
             Attach { folder: workspace.clone(), planned_session: Some(planned.clone()), ..Attach::default() },
         );
         win1.wait_ready();
-        win1.send(Command::Send { operation: 1, id: msg_id.clone(), text: text.clone() });
+        win1.send(Command::Send { operation: 1, id: msg_id.clone(), text: text.clone().into() });
         win1.wait_until(TIMEOUT, "first hub created planned session", |w| {
             w.status.session.as_deref() == Some(planned.as_str())
                 && (w.status.outgoing.iter().any(|o| o.state == SendState::Queued) || w.count_prompt(&text) == 1)
@@ -1670,4 +1670,10 @@ fn live_23_history() {
 #[ignore = "run through tools/opencode-record/live.py"]
 fn live_24_parallel_subagents() {
     ui::parallel_subagents();
+}
+
+#[test]
+#[ignore = "run through tools/opencode-record/live.py"]
+fn live_25_paste_card() {
+    ui::paste_card();
 }

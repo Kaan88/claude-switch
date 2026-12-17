@@ -16,6 +16,7 @@ mod actions_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use crate::opencode_chat::types::{MAX_PROMPT_BYTES, PromptText};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -31,8 +32,7 @@ use self::asks::{
 };
 use self::reducer::Conversation;
 use self::send::{
-    CreatingSession, MAX_CONNECTED_RETRIES, MAX_PROMPT_BYTES, Outbox, OutboxActions, RETRY_DELAY, format_refusal,
-    generate_id,
+    CreatingSession, MAX_CONNECTED_RETRIES, Outbox, OutboxActions, RETRY_DELAY, format_refusal, generate_id,
 };
 use crate::opencode_chat::panels::{
     MagicContextRequest, PanelActions, PanelTracker, parse_cost_nanos, parse_token_breakdown,
@@ -94,7 +94,7 @@ enum PendingCall {
     SessionDiff { generation: u64 },
     RunCommand { id: String, name: String, raw: String },
     Compact { id: String, raw: Option<String> },
-    RevertStage { message_id: String, restore_text: Option<String> },
+    RevertStage { message_id: String, restore_text: Option<PromptText> },
     RevertClear,
 }
 
@@ -2700,7 +2700,7 @@ impl Chat {
                     self.notice = Some("No active session to undo.".to_owned());
                     return;
                 };
-                let restore_text = self.conversation.user_message_text(&message_id).map(str::to_owned);
+                let restore_text = self.conversation.user_message_text(&message_id).cloned();
                 if matches!(self.run, RunState::Running | RunState::Stopping) || self.actions.compaction.is_active() {
                     self.actions.revert_busy = Some(RevertBusy::Interrupting { message_id: message_id.clone() });
                     self.actions.pending_revert_stage = Some(PendingRevertStage {
@@ -2967,9 +2967,9 @@ impl Chat {
         }
     }
 
-    fn return_prompt(&mut self, id: String, text: String, effects: &mut Vec<Effect>) {
+    fn return_prompt(&mut self, id: String, text: impl Into<PromptText>, effects: &mut Vec<Effect>) {
         if self.outbox.record_return(&id) {
-            effects.push(Effect::Update(Update::PutBack { id, text }));
+            effects.push(Effect::Update(Update::PutBack { id, text: text.into() }));
         }
     }
 
@@ -3066,7 +3066,7 @@ impl Chat {
         session: String,
         message_id: String,
         files: bool,
-        restore_text: Option<String>,
+        restore_text: Option<PromptText>,
         effects: &mut Vec<Effect>,
     ) {
         if let Some(text) = &restore_text {
@@ -3175,13 +3175,13 @@ impl Chat {
                 .into_iter()
                 .chain(self.actions.pending_command.as_ref().map(|cmd| crate::opencode_chat::types::Outgoing {
                     id: cmd.id.clone(),
-                    text: cmd.raw.clone(),
+                    text: cmd.raw.clone().into(),
                     state: crate::opencode_chat::types::SendState::Sending,
                 }))
                 .chain(self.pending_calls.values().filter_map(|call| match call {
                     PendingCall::Compact { id, raw } => Some(crate::opencode_chat::types::Outgoing {
                         id: id.clone(),
-                        text: raw.clone().unwrap_or_else(|| "/compact".to_owned()),
+                        text: raw.clone().unwrap_or_else(|| "/compact".to_owned()).into(),
                         state: crate::opencode_chat::types::SendState::Sending,
                     }),
                     _ => None,

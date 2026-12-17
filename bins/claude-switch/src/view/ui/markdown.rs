@@ -209,7 +209,6 @@ fn elide_start(path: &str, max: f32, measure: &mut impl FnMut(&str) -> f32) -> S
 
 impl Ui {
     /// The viewer's title and subtitle, when it is open.
-    #[cfg(test)]
     pub(in crate::view) fn viewer(&self) -> Option<(&str, &str)> {
         self.markdown.as_ref().map(|m| (m.title.as_str(), m.subtitle.as_str()))
     }

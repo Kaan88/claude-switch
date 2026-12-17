@@ -650,12 +650,12 @@ fn staged_revert_vetoes_each_already_queued_turn_write_without_stalling_the_queu
     loop {
         updates.extend(port.drain());
         let prompt_failed = updates.iter().any(|u| matches!(u, Update::Status(s) if s.outgoing.iter().any(|item| {
-            item.text == "keep this" && matches!(&item.state, SendState::Failed(reason) if reason.contains("staged"))
+            item.text.full == "keep this" && matches!(&item.state, SendState::Failed(reason) if reason.contains("staged"))
         })));
         if prompt_failed
             && ["/review src", "/compact"]
                 .iter()
-                .all(|draft| updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text == draft)))
+                .all(|draft| updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text.full == *draft)))
         {
             break;
         }
@@ -1135,7 +1135,7 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
         std::thread::sleep(Duration::from_millis(10));
     }
     let oversized = "x".repeat(1024 * 1024 + 8);
-    assert!(port.send(Command::Send { operation: 1, id: "msg_big".into(), text: oversized.clone() }));
+    assert!(port.send(Command::Send { operation: 1, id: "msg_big".into(), text: oversized.clone().into() }));
     let deadline = Instant::now() + TEST_TIMEOUT;
     while !port.outbox.lock().unwrap().notify_on_drain {
         assert!(Instant::now() < deadline, "oversized Send did not overflow the full outbox");
@@ -1149,7 +1149,7 @@ fn overflow_never_drops_incoming_put_back_and_resync_emits_full_transcript_and_s
     while Instant::now() < deadline && !(saw_put_back && saw_reset_with_msg && saw_status) {
         for upd in port.drain() {
             match upd {
-                Update::PutBack { text: t, .. } if t == oversized => saw_put_back = true,
+                Update::PutBack { text: t, .. } if t.full == oversized => saw_put_back = true,
                 Update::Items { reset: true, upsert, .. } => {
                     if upsert.iter().any(
                         |(_, it)| matches!(&it.kind, ItemKind::Prompt { text, .. } if text == "hello before overflow"),

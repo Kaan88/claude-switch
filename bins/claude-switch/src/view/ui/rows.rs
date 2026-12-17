@@ -330,6 +330,8 @@ pub(super) struct MessageActions {
     answers: BTreeSet<ItemId>,
     /// The messages a branch can be made at.
     pub branch: BTreeSet<ItemId>,
+    /// OpenCode supplies exact paste ranges on the prompt itself.
+    inline_pastes: bool,
     /// The record of which parts of sent messages were pasted (`claude_switch_core::pastes`),
     /// and the session whose items are shown.
     pastes: Option<(String, std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>)>,
@@ -349,7 +351,16 @@ impl MessageActions {
         } else {
             (true, super::super::model::branch_points(&m.items, &m.chat).map(|(id, _)| id).collect())
         };
-        Self { on: true, rewind, rewind_all_prompts: false, newest, answers, branch, pastes: None }
+        Self {
+            on: true,
+            rewind,
+            rewind_all_prompts: false,
+            newest,
+            answers,
+            branch,
+            inline_pastes: m.is_memory(),
+            pastes: None,
+        }
     }
 
     /// Opts an in-memory chat model into the under-prompt Rewind/Undo button without changing
@@ -1116,7 +1127,7 @@ impl Rows<'_> {
     fn item(&mut self, id: ItemId, item: &Item, line: Line, files: Option<&Files>) {
         let open = line.open;
         let mut row = match &item.kind {
-            ItemKind::Prompt { text, pictures, synthetic, .. } => {
+            ItemKind::Prompt { text, pictures, synthetic, pastes, .. } => {
                 let mut row = self.row(Id::Message(id), Style::Prompt);
                 let rewind = self.actions.rewind
                     && (self.actions.rewind_all_prompts || crate::view::chat::question::rewind::listed(text));
@@ -1124,7 +1135,15 @@ impl Rows<'_> {
                 row.actions = (self.actions.on && !synthetic).then_some(Actions { rewind, newest: false, branch });
                 // Each long paste Switch recorded is a card above what was typed (owner,
                 // 2026-12-13), wherever it stands; a message with no record shows as text.
-                let pastes = self.actions.recorded(&id, text);
+                let pastes = if self.actions.inline_pastes {
+                    if crate::opencode_chat::types::PromptText::valid_pastes(text, pastes) {
+                        pastes.clone()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.actions.recorded(&id, text)
+                };
                 let cards = !pastes.is_empty();
                 let typed = if cards { typed_text(text, &pastes) } else { text.clone() };
                 if cards {

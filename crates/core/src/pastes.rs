@@ -23,6 +23,17 @@ const FILE: &str = "sent-pastes.json";
 const MOST_SESSIONS: usize = 500;
 const MOST_PROMPTS: usize = 200;
 
+/// Claude Code's threshold (2.1.346, measured). Ignore surrounding line breaks.
+pub fn long(text: &str) -> bool {
+    let text = text.trim_matches(['\n', '\r']);
+    text.encode_utf16().count() > 800 || line_breaks(text) > 2
+}
+
+/// CRLF counts as one break. Lone CR and LF each count as one as well.
+pub fn line_breaks(text: &str) -> usize {
+    text.match_indices(['\r', '\n']).filter(|&(at, ending)| ending == "\n" || !text[at + 1..].starts_with('\n')).count()
+}
+
 /// Every recorded prompt, by session (its id in lower case) and by the prompt's offset in its
 /// transcript, with the byte ranges of its text that were pasted.
 #[derive(Clone, Debug, Default)]

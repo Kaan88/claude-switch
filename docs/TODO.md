@@ -80,6 +80,13 @@ OpenCode panel review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
   scroll until the tabs are visible. If Magic Context disappears, the tabs can jump out of view and leave you
   partway down the card list.
 
+OpenCode paste card review, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
+
+- **Unlikely** — `resume_tabs.rs:654`. A deliberately malformed local tab save can list as many revealed
+  paste spans as the draft has bytes, so restoring it allocates more than needed.
+- **Unlikely** — `opencode_chat_tab.rs:984`. The optional HTML clipboard read can still retry for up to 100 ms if
+  the clipboard becomes busy right after the plain-text read succeeded.
+
 v0.1.26 release re-check, 2026-12-17 (paths relative to `bins/claude-switch/src/`):
 
 - **Unlikely (high)** — `view/opencode/mod.rs:2194–2209,369–385,2527–2532`, `view/opencode/revert.rs:558–570`. Open Undo in the

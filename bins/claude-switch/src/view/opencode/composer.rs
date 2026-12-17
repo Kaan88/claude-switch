@@ -2,6 +2,8 @@
 //! Visual geometry and surfaces match Claude's Chat (`view/chat/{layout,composer}.rs` and
 //! `view/look.rs`), without Claude's rules (no pictures, files, slash commands, goals or panels).
 
+mod cards;
+
 use std::time::{Duration, Instant};
 
 use mdshared_ui::anim::Animator;
@@ -22,9 +24,10 @@ use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
-    CompactionState, LinkState, ModelRef, RevertBusy, RunState, SendState, SessionList, Status,
+    CompactionState, DraftText, LinkState, ModelRef, PromptText, RevertBusy, RunState, SendState, SessionList, Status,
 };
-use crate::view::look;
+use crate::view::{look, pasted};
+use cards::Cards;
 
 use super::slash::{SlashDispatch, SlashMenu, SlashOutcome};
 
@@ -64,6 +67,10 @@ const ACT_NEW_CHAT: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolbarHit {
+    OpenPaste(usize),
+    Unpaste(usize),
+    RemovePaste(usize),
+    MorePastes,
     Model,
     Agent,
     Commands,
@@ -106,7 +113,8 @@ pub(super) enum ComposerAction {
     Taken,
     Redraw,
     Inserted,
-    Send(String),
+    Send(PromptText),
+    OpenPaste(std::sync::Arc<pasted::Paste>),
     RunSlash { name: String, text: String, raw: String },
     Compact(Option<String>),
     Undo,
@@ -133,7 +141,7 @@ impl ComposerAction {
 
 /// Maximum message/draft size accepted on typing, pasting, or sending (1 MiB).
 /// Saved rows and merged/restored text are never clipped silently; limits are refused up front.
-pub const MAX_DRAFT_BYTES: usize = 1024 * 1024;
+pub const MAX_DRAFT_BYTES: usize = crate::opencode_chat::types::MAX_PROMPT_BYTES;
 /// Maximum unresolved outgoing prompts allowed before refusing a new send.
 pub const MAX_OUTGOING_UNSENT: usize = 32;
 
@@ -149,6 +157,7 @@ pub(super) struct BoxLayout {
     pub editor: Rect,
     pub notice: Rect,
     pub toolbar: Rect,
+    cards: bool,
     pub stacked: bool,
     pub total_h: f32,
 }
@@ -163,7 +172,8 @@ pub(super) struct Composer {
     editor: TextArea,
     area: Option<Area>,
     hidden: bool,
-    deferred_draft: Option<String>,
+    deferred_returns: Vec<PromptText>,
+    cards: Cards,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
     hover: Option<ToolbarHit>,
@@ -183,8 +193,9 @@ pub(super) struct Composer {
 }
 
 impl Composer {
-    pub fn new(draft: String) -> Self {
+    pub fn new(draft: DraftText) -> Self {
         let mut editor = TextArea::new()
+            .undo_reports(true)
             .line_height(LINE / TEXT_SIZE)
             .caret_height(18.0 / TEXT_SIZE)
             .tab_key(TabKey::MoveFocus)
@@ -198,16 +209,13 @@ impl Composer {
         .report_edit(MenuAction::Cut, MENU_CUT, None)
         .report_edit(MenuAction::Paste, MENU_PASTE, None);
         editor.set_context_menu(Some(menu));
-        if !draft.is_empty() {
-            editor.set_text(&draft);
-            let end = editor.text().len();
-            editor.set_caret(end);
-        }
+        let cards = Cards::restore(&mut editor, &draft);
         Self {
             editor,
             area: None,
             hidden: false,
-            deferred_draft: None,
+            deferred_returns: Vec::new(),
+            cards,
             layout: BoxLayout::default(),
             hits: Vec::new(),
             hover: None,
@@ -226,10 +234,6 @@ impl Composer {
         }
     }
 
-    pub fn text(&self) -> &str {
-        self.deferred_draft.as_deref().unwrap_or_else(|| self.editor.text())
-    }
-
     pub fn limit_notice(&self) -> Option<&str> {
         self.limit_notice.as_deref()
     }
@@ -239,18 +243,19 @@ impl Composer {
     }
 
     pub fn clear_draft(&mut self) {
-        self.deferred_draft = None;
+        self.deferred_returns.clear();
         self.limit_notice = None;
         self.slash.close();
         self.editor.set_text("");
+        self.cards = Cards::default();
     }
 
     fn would_exceed_draft_limit(&self, added_bytes: usize) -> bool {
         if added_bytes == 0 {
             return false;
         }
-        let current = self.editor.text().len();
-        let replacing = if self.editor.has_selection() { self.editor.selected_text().len() } else { 0 };
+        let current = self.expanded_len(0..self.editor.text().len());
+        let replacing = self.expanded_len(self.editor.selection());
         current.saturating_sub(replacing).saturating_add(added_bytes) > MAX_DRAFT_BYTES
     }
 
@@ -265,41 +270,18 @@ impl Composer {
         }
     }
 
-    /// Inserts taken-back text without losing any draft already in the box.
     pub fn complete_cut(&mut self, copied: &str) -> bool {
         if self.hidden {
             return false;
         }
-        if copied.is_empty() || self.editor.selected_text() != copied {
+        if copied.is_empty() || self.selected() != copied {
             return false;
         }
-        self.editor.delete_selection();
+        self.edit(|e| {
+            e.delete_selection();
+            Outcome::Edited
+        });
         self.limit_notice = None;
-        true
-    }
-
-    pub fn put_back(&mut self, text: &str) -> bool {
-        if text.is_empty() {
-            return false;
-        }
-        // A Take back already in flight may finish while the pane is collapsed.
-        // Preserve it for draft persistence without changing the invisible editor.
-        if self.hidden {
-            let draft = self.deferred_draft.get_or_insert_with(|| self.editor.text().to_owned());
-            if !draft.is_empty() {
-                draft.push_str("\n\n");
-            }
-            draft.push_str(text);
-            return true;
-        }
-        let existing = self.editor.text();
-        if existing.is_empty() {
-            self.editor.replace_range(0..0, text);
-        } else {
-            let end = existing.len();
-            let suffix = format!("\n\n{text}");
-            self.editor.replace_range(end..end, &suffix);
-        }
         true
     }
 
@@ -439,7 +421,9 @@ impl Composer {
         // of placing a clipped toolbar over the card.
         let toolbar_h = if available_h < MIN_HEIGHT + toolbar_h + notice_h { 0.0 } else { toolbar_h };
         let notice_h = notice_h.min((available_h - MIN_HEIGHT).max(0.0));
-        let chrome = 30.0 + toolbar_h + notice_h;
+        let base = 30.0 + toolbar_h + notice_h;
+        let cards = if available_h >= base + COMPACT_EDITOR + self.card_height() { self.card_height() } else { 0.0 };
+        let chrome = base + cards;
         let max_box_h = (available_h * MAX_SHARE + 16.0).max(chrome + COMPACT_EDITOR);
         let max_editor_h = (max_box_h - chrome).max(COMPACT_EDITOR);
         let max_lines = ((max_editor_h - 8.0) / LINE).ceil().max(MIN_LINES as f32) as usize;
@@ -455,8 +439,8 @@ impl Composer {
         let inner = Rect::new(box_frame.x + BOX_PAD, box_frame.y + 6.0, inner_w, (box_frame.h - 14.0).max(0.0));
         let toolbar = Rect::new(inner.x, inner.bottom() - toolbar_h, inner.w, toolbar_h);
         let notice = Rect::new(inner.x, toolbar.y - notice_h, inner.w, notice_h);
-        let editor = Rect::new(inner.x, inner.y, inner.w, (notice.y - inner.y).max(0.0));
-        BoxLayout { box_frame, editor, notice, toolbar, stacked, total_h }
+        let editor = Rect::new(inner.x, inner.y + cards, inner.w, (notice.y - inner.y - cards).max(0.0));
+        BoxLayout { box_frame, editor, notice, toolbar, cards: cards > 0., stacked, total_h }
     }
 
     fn wrapped_lines(&self, p: &mut Painter, wrap_w: f32, max_lines: usize) -> usize {
@@ -510,8 +494,8 @@ impl Composer {
             self.hide();
             return;
         }
-        if let Some(draft) = self.deferred_draft.take() {
-            self.editor.set_text(&draft);
+        for returned in std::mem::take(&mut self.deferred_returns) {
+            self.put_back(&returned);
         }
 
         let box_clip = p.clip(Rect::new(
@@ -522,6 +506,9 @@ impl Composer {
         ));
         look::raised_box(p, pal, layout.box_frame, focused);
 
+        if layout.cards {
+            self.draw_cards(p, pal);
+        }
         // Editor area with Claude's Chat padding (10 px horizontal, 8 px top so first line aligns).
         let text_rect = Rect::new(
             layout.editor.x + 10.0,
@@ -1006,7 +993,7 @@ impl Composer {
         if let Some(area) = self.area {
             if self.editor.menu_open() {
                 let o = match button {
-                    Button::Left => with_gfx(|gfx| self.editor.press(gfx, area, (x, y), mods, now)),
+                    Button::Left => self.edit(|editor| with_gfx(|gfx| editor.press(gfx, area, (x, y), mods, now))),
                     Button::Right => with_gfx(|gfx| self.editor.secondary_press(gfx, area, (x, y))),
                     _ => {
                         self.editor.close_menu();
@@ -1022,7 +1009,7 @@ impl Composer {
                     y.clamp(area.rect.y, (area.rect.bottom() - 0.5).max(area.rect.y)),
                 );
                 let o = match button {
-                    Button::Left => with_gfx(|gfx| self.editor.press(gfx, area, clamped, mods, now)),
+                    Button::Left => self.edit(|editor| with_gfx(|gfx| editor.press(gfx, area, clamped, mods, now))),
                     Button::Right => with_gfx(|gfx| self.editor.secondary_press(gfx, area, clamped)),
                     _ => Outcome::Unused,
                 };
@@ -1150,7 +1137,7 @@ impl Composer {
             }
         }
         if let Some(area) = self.area {
-            let o = with_gfx(|gfx| self.editor.release(gfx, area, (x, y), now));
+            let o = self.edit(|editor| with_gfx(|gfx| editor.release(gfx, area, (x, y), now)));
             if o.taken() {
                 return self.map_editor_outcome(o);
             }
@@ -1175,6 +1162,10 @@ impl Composer {
         if let Some((pressed, draft)) = self.pressed.take() {
             if self.hit_toolbar(x, y) == Some(pressed) {
                 return match pressed {
+                    ToolbarHit::OpenPaste(at) | ToolbarHit::Unpaste(at) | ToolbarHit::RemovePaste(at) => {
+                        self.activate_card(at, pressed)
+                    }
+                    ToolbarHit::MorePastes => self.next_card_page(),
                     ToolbarHit::Send if draft.as_deref() == Some(self.text()) => self.try_send(status, outgoing_count),
                     ToolbarHit::Send => ComposerAction::Redraw,
                     ToolbarHit::Stop => {
@@ -1255,18 +1246,18 @@ impl Composer {
                         return if repeat { ComposerAction::Taken } else { self.try_send(status, outgoing_count) };
                     }
                     KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt => {
-                        return self.insert_text("\n");
+                        return self.insert_text("\n", false);
                     }
                     KeyName::Char('c' | 'C') if mods.ctrl && !mods.alt => {
                         if self.editor.has_selection() {
-                            return ComposerAction::Copy(self.editor.selected_text().to_owned());
+                            return ComposerAction::Copy(self.selected());
                         }
                         // No selection in composer: let pane copy conversation selection if any.
                         return ComposerAction::Unused;
                     }
                     KeyName::Char('x' | 'X') if mods.ctrl && !mods.alt => {
                         if self.editor.has_selection() {
-                            return ComposerAction::Cut(self.editor.selected_text().to_owned());
+                            return ComposerAction::Cut(self.selected());
                         }
                         return ComposerAction::Taken;
                     }
@@ -1286,7 +1277,7 @@ impl Composer {
             }
         }
         let area = self.editor_area_or_default();
-        let o = with_gfx(|gfx| self.editor.key_with_repeat(gfx, area, name, mods, text, repeat));
+        let o = self.edit(|editor| with_gfx(|gfx| editor.key_with_repeat(gfx, area, name, mods, text, repeat)));
         if matches!(o, Outcome::Edited)
             && text.is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control))
             && (!mods.ctrl || mods.alt)
@@ -1305,7 +1296,8 @@ impl Composer {
             return self.picker_key(Some(&KeyName::F(10)), shift, None, false);
         }
         let area = self.editor_area_or_default();
-        let o = with_gfx(|gfx| self.editor.key_with_repeat(gfx, area, &KeyName::F(10), shift, None, false));
+        let o =
+            self.edit(|editor| with_gfx(|gfx| editor.key_with_repeat(gfx, area, &KeyName::F(10), shift, None, false)));
         self.map_editor_outcome(o)
     }
 
@@ -1391,7 +1383,7 @@ impl Composer {
             return ComposerAction::Redraw;
         }
         self.limit_notice = None;
-        let o = self.editor.text_input(text);
+        let o = self.edit(|editor| editor.text_input(text));
         if matches!(o, Outcome::Edited) {
             return self.inserted();
         }
@@ -1423,14 +1415,14 @@ impl Composer {
         match outcome {
             Outcome::AppMenu(MENU_COPY) => {
                 if self.editor.has_selection() {
-                    ComposerAction::Copy(self.editor.selected_text().to_owned())
+                    ComposerAction::Copy(self.selected())
                 } else {
                     ComposerAction::Redraw
                 }
             }
             Outcome::AppMenu(MENU_CUT) => {
                 if self.editor.has_selection() {
-                    ComposerAction::Cut(self.editor.selected_text().to_owned())
+                    ComposerAction::Cut(self.selected())
                 } else {
                     ComposerAction::Redraw
                 }
@@ -1451,19 +1443,31 @@ impl Composer {
 
     /// Pastes text into the box; used both for clipboard paste and in tests.
     pub fn paste_text(&mut self, plain: String, html: Option<String>, as_plain: bool) -> ComposerAction {
+        self.paste_from(Ok(Some(plain)), || html, as_plain)
+    }
+
+    fn paste_from(
+        &mut self,
+        result: Result<Option<String>, &'static str>,
+        html: impl FnOnce() -> Option<String>,
+        as_plain: bool,
+    ) -> ComposerAction {
+        let plain = match result {
+            Ok(Some(plain)) => plain,
+            Ok(None) => return ComposerAction::Redraw,
+            Err(message) => {
+                self.set_notice(message);
+                return ComposerAction::Redraw;
+            }
+        };
         if self.hidden || plain.is_empty() {
             return ComposerAction::Unused;
         }
-        let text = if as_plain { plain } else { crate::view::chat::rich_paste(plain, || html) };
-        self.insert_text(&text)
-    }
-
-    fn insert_text(&mut self, text: &str) -> ComposerAction {
-        if self.would_exceed_draft_limit(text.len()) {
-            self.limit_notice = Some(DRAFT_LIMIT_MSG.into());
-            return ComposerAction::Redraw;
-        }
-        if self.editor.insert(text) { self.inserted() } else { ComposerAction::Unused }
+        let draft = self.editor.text();
+        let command = pasted::command(draft)
+            || (draft[..self.editor.selection().start].trim().is_empty() && pasted::command(&plain));
+        let text = if as_plain || command { plain } else { crate::view::chat::rich_paste(plain, html) };
+        self.insert_text(&text, !command && pasted::long(&text))
     }
 
     fn inserted(&mut self) -> ComposerAction {
@@ -1473,11 +1477,7 @@ impl Composer {
     }
 
     fn paste_clipboard(&mut self, as_plain: bool) -> ComposerAction {
-        let Some(plain) = platform::clipboard_text().filter(|t| !t.is_empty()) else {
-            return ComposerAction::Redraw;
-        };
-        let text = if as_plain { plain } else { crate::view::chat::rich_paste(plain, platform::clipboard_html) };
-        self.insert_text(&text)
+        self.paste_from(crate::view::chat::clipboard_plain(), platform::clipboard_html, as_plain)
     }
 
     fn apply_slash_outcome(&mut self, outcome: SlashOutcome, status: &Status) -> ComposerAction {
@@ -1487,6 +1487,7 @@ impl Composer {
             SlashOutcome::Redraw => ComposerAction::Redraw,
             SlashOutcome::Fill(filled) => {
                 self.limit_notice = None;
+                self.cards = Cards::default();
                 self.editor.set_text(&filled);
                 let end = self.editor.text().len();
                 self.editor.set_caret(end);
@@ -1551,7 +1552,7 @@ impl Composer {
         if self.hidden {
             return ComposerAction::Taken;
         }
-        let text = self.editor.text().to_owned();
+        let text = self.prompt();
         if text.trim().is_empty() {
             return ComposerAction::Taken;
         }

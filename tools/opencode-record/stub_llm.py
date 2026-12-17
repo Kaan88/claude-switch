@@ -390,6 +390,10 @@ class StubLLMServer:
                     )
                     return
 
+                if tag == "paste":
+                    self._stream_text(model, cmpl_id, text_chunks=[last_user_text], delay_s=0.0)
+                    return
+
                 if tag == "plain":
                     self._stream_text(model, cmpl_id, text_chunks=["Plain reply from ", f"{model}."], delay_s=0.02)
                     return

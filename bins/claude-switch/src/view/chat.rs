@@ -39,7 +39,18 @@ mod terminal_card;
 mod undo;
 mod welcome;
 
+pub(in crate::view) use super::pasted::{line_breaks, paste_summary};
 pub(crate) use clipboard::copy_text;
+
+/// OpenCode also needs the original line endings before deciding whether to
+/// make a card. Its composer chooses separately when to use clipboard HTML.
+pub(crate) fn clipboard_plain() -> Result<Option<String>, &'static str> {
+    clipboard::text(false)
+}
+
+#[cfg(test)]
+pub(crate) const CLIPBOARD_BUSY: &str = clipboard::BUSY;
+
 pub(crate) use commands::handover_plugin_installed;
 pub(crate) use commands::valid_name as valid_command_name;
 pub(crate) use drawer_panes::shell_grid;
@@ -48,8 +59,8 @@ pub use input::Control;
 pub use input::layout_shortcut;
 pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
+pub(in crate::view) use paint::button;
 pub use paint::strip_button;
-pub(in crate::view) use pasted::{line_breaks, paste_summary};
 pub(in crate::view) use queued::Each as QueuedEach;
 pub(in crate::view) use queued::Shown as QueuedShown;
 #[cfg(test)]

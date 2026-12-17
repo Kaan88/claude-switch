@@ -1,6 +1,7 @@
 //! What the parts of the OpenCode chat say to each other. Change this file only together with
 //! every part that uses it.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -111,18 +112,144 @@ pub struct Attach {
     pub unsent: Vec<Unsent>,
 }
 
+pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+pub const MAX_PASTES: usize = 64;
+
+/// The TUI expands its editor marks before submission. Keep the same single text
+/// field and remember our card boundaries in optional user metadata (UTF-8 bytes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptText {
+    pub full: String,
+    pub pastes: Vec<Range<usize>>,
+}
+
+impl PromptText {
+    /// Other clients can edit the text without replacing our metadata. Bind the
+    /// entire range list to the original bytes, including the surrounding text.
+    pub(super) fn paste_hash(text: &str, ranges: &[Range<usize>]) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(&(text.len() as u64).to_be_bytes());
+        hash.update(text.as_bytes());
+        for range in ranges {
+            hash.update(&(range.start as u64).to_be_bytes());
+            hash.update(&(range.end as u64).to_be_bytes());
+        }
+        STANDARD.encode(&hash.finish().as_ref()[..16])
+    }
+
+    pub fn valid_pastes(text: &str, ranges: &[Range<usize>]) -> bool {
+        if ranges.is_empty() || ranges.len() > MAX_PASTES || text.len() > MAX_PROMPT_BYTES {
+            return false;
+        }
+        let mut end = 0;
+        ranges.iter().all(|r| {
+            let valid = r.start >= end && text.get(r.clone()).is_some_and(claude_switch_core::pastes::long);
+            end = r.end;
+            valid
+        })
+    }
+
+    fn read_pastes(text: &str, metadata: &Value) -> Option<Vec<Range<usize>>> {
+        let pairs = metadata["claudeSwitchPastes"].as_array()?;
+        if pairs.is_empty() || pairs.len() > MAX_PASTES || text.len() > MAX_PROMPT_BYTES {
+            return None;
+        }
+        let mut ranges = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let [a, b] = pair.as_array()?.as_slice() else { return None };
+            ranges.push(usize::try_from(a.as_u64()?).ok()?..usize::try_from(b.as_u64()?).ok()?);
+        }
+        (Self::valid_pastes(text, &ranges)
+            && metadata["claudeSwitchPasteHash"].as_str()? == Self::paste_hash(text, &ranges))
+        .then_some(ranges)
+    }
+
+    pub fn read(value: &Value) -> Self {
+        Self::from_parts(value["text"].as_str().unwrap_or_default(), &value["metadata"])
+    }
+
+    pub fn from_parts(text: &str, metadata: &Value) -> Self {
+        let pastes = Self::read_pastes(text, metadata).unwrap_or_default();
+        Self { full: text.to_owned(), pastes }
+    }
+
+    pub fn metadata(&self) -> Option<Value> {
+        if Self::valid_pastes(&self.full, &self.pastes) {
+            let pairs: Vec<_> = self.pastes.iter().map(|r| [r.start, r.end]).collect();
+            return Some(serde_json::json!({
+                "claudeSwitchPastes": pairs,
+                "claudeSwitchPasteHash": Self::paste_hash(&self.full, &self.pastes),
+            }));
+        }
+        None
+    }
+
+    pub fn payload(&self, id: &str) -> Value {
+        let mut body = serde_json::json!({ "id": id, "text": self.full });
+        if let Some(metadata) = self.metadata() {
+            body["metadata"] = metadata;
+        }
+        body
+    }
+}
+
+impl From<String> for PromptText {
+    fn from(full: String) -> Self {
+        Self { full, ..Self::default() }
+    }
+}
+impl From<&str> for PromptText {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+impl std::ops::Deref for PromptText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.full
+    }
+}
+
+/// Only the draft needs the boundaries of text revealed in the editor.
+/// Both sets of offsets refer to the original UTF-8 bytes in the prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftText {
+    pub prompt: PromptText,
+    pub shown: Vec<Range<usize>>,
+}
+
+impl From<String> for DraftText {
+    fn from(full: String) -> Self {
+        Self { prompt: full.into(), ..Self::default() }
+    }
+}
+
+impl From<&str> for DraftText {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl std::ops::Deref for DraftText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.prompt
+    }
+}
+
 /// A message with the id it keeps for life.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unsent {
     pub id: String,
-    pub text: String,
+    pub text: PromptText,
     /// True when the user asked to take back this prompt (cancel on the server or return to the
     /// box) before cancellation or delivery was confirmed.
     pub cancelling: bool,
 }
 
 impl Unsent {
-    pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
+    pub fn new(id: impl Into<String>, text: impl Into<PromptText>) -> Self {
         Self { id: id.into(), text: text.into(), cancelling: false }
     }
 }
@@ -193,7 +320,7 @@ impl SendState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outgoing {
     pub id: String,
-    pub text: String,
+    pub text: PromptText,
     pub state: SendState,
 }
 
@@ -427,7 +554,7 @@ pub enum Update {
     /// The text of a message taken back or refused: it goes into the message box.
     PutBack {
         id: String,
-        text: String,
+        text: PromptText,
     },
 }
 
@@ -447,20 +574,20 @@ pub enum Command {
     Send {
         operation: u64,
         id: String,
-        text: String,
+        text: PromptText,
     },
     /// Same send path, but a definite refusal returns the handover to the box.
     Handover {
         operation: u64,
         id: String,
-        text: String,
+        text: PromptText,
     },
     /// Sends a user's explicit new prompt after confirming it will commit a staged undo/revert.
     /// Never automatically retried if it fails before reaching the server.
     SendCommitRevert {
         operation: u64,
         id: String,
-        text: String,
+        text: PromptText,
         expected: RevertInfo,
     },
     /// Saved messages from another row of the same session. They enter the outbox under their own
@@ -587,7 +714,7 @@ pub enum Request {
     Prompt {
         session: String,
         id: String,
-        text: String,
+        text: PromptText,
     },
     CancelInbox {
         session: String,
@@ -667,7 +794,7 @@ pub enum Request {
     CommitRevertPrompt {
         session: String,
         id: String,
-        text: String,
+        text: PromptText,
         expected: RevertInfo,
     },
 }
