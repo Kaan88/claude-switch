@@ -72,6 +72,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+Fable review of feature/gate-opencode-workers-bridge at d71ed161, 2026-12-18: the update gate matches OpenCode's
+config per file rather than as OpenCode's merged config, and a hand-edited non-absolute bridge path holds the update
+(with a reason) rather than being resolved; both left as they are.
+
 Fable review of feature/stop-opencode-server-on-exit at fc68151b, 2026-12-18 (stopping the server Switch started; paths
 relative to `bins/claude-switch/src/`):
 

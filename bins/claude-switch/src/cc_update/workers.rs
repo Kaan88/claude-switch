@@ -126,6 +126,14 @@ fn matches_bridge(path: &Path, id: &str) -> bool {
     found
 }
 
+/// OpenCode's global config files with its older `config.json` beside them, read first.
+fn with_legacy(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    if let Some(dir) = files.first().and_then(|f| f.parent()) {
+        files.insert(0, dir.join("config.json"));
+    }
+    files
+}
+
 impl Target {
     pub fn new(roots: &Roots, accounts: &[Account], version: String) -> Self {
         let mut profiles = vec![roots.home.join(".claude.json")];
@@ -133,7 +141,7 @@ impl Target {
         // OpenCode follows `$XDG_CONFIG_HOME` and `OPENCODE_CONFIG` where they are set.
         let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         let custom = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
-        let opencode = opencode_files(&roots.home, xdg.as_deref(), custom.as_deref());
+        let opencode = with_legacy(opencode_files(&roots.home, xdg.as_deref(), custom.as_deref()));
         Self { version, settings: roots.workers_file(), profiles, opencode, pause: PAUSE }
     }
 
@@ -164,13 +172,16 @@ impl Target {
             )
         })?;
         let mut checked = std::collections::HashSet::new();
-        for profile in &self.profiles {
+        // The primary account's `.claude.json` was there to read (the first profile).
+        let mut primary_read = false;
+        for (i, profile) in self.profiles.iter().enumerate() {
             let doc = document(profile, self.pause, false).map_err(|why| {
                 format!(
                     "Switch could not read Claude's settings ({why}) to find the Workers bridge, so the update waits"
                 )
             })?;
             let Some(doc) = doc else { continue };
+            primary_read |= i == 0;
             let Some(entry) = doc["mcpServers"].get("workers") else { continue };
             let cmd = entry["command"].as_str().unwrap_or_default();
             if checked.insert(cmd.to_owned()) && !matches_bridge(Path::new(cmd), id) {
@@ -197,9 +208,17 @@ impl Target {
         }
         if checked.is_empty() && opencode.is_empty() {
             return Err(
-                "Claude Workers runs Claude in CLI mode, but no Workers bridge is registered in Claude's settings (mcpServers.workers), so its reader could not be checked and the update waits"
+                "Claude Workers runs Claude in CLI mode, but no Workers bridge is registered in Claude's settings (mcpServers.workers) or OpenCode's (mcp cliworkers), so its reader could not be checked and the update waits"
                     .into(),
             );
+        }
+        // OpenCode's copy alone stands for the Claude side only once Claude's own settings were
+        // read and name no bridge: a missing `.claude.json` says nothing about what Claude runs.
+        if checked.is_empty() && !primary_read {
+            return Err(format!(
+                "Claude Workers runs Claude in CLI mode, but Claude's settings ({}) are missing, so Switch cannot tell which Workers bridge Claude runs and the update waits",
+                self.profiles[0].display()
+            ));
         }
         Ok(())
     }
@@ -214,7 +233,7 @@ mod tests {
     /// running the tests sets.
     fn quiet(mut target: Target, roots: &Roots) -> Target {
         target.pause = Duration::ZERO;
-        target.opencode = opencode_files(&roots.home, None, None);
+        target.opencode = with_legacy(opencode_files(&roots.home, None, None));
         target
     }
 
@@ -232,7 +251,7 @@ mod tests {
         let oc_dir = dir.path().join("bridge").join("opencode-v1");
         fs::create_dir_all(&oc_dir).unwrap();
         let oc = oc_dir.join(format!("workers-bridge{}", std::env::consts::EXE_SUFFIX));
-        let config = target.opencode[0].clone();
+        let config = target.opencode[1].clone();
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         let entry = |command: serde_json::Value| {
             serde_json::json!({"mcp":{"servers":{"cliworkers":{"type":"local","command":command,"environment":{"WORKERS_STATE_DIR":"x"}}}}})
@@ -295,11 +314,28 @@ mod tests {
         fs::remove_file(&config).unwrap();
         target.check(record.as_bytes()).unwrap();
 
-        // Only OpenCode's bridge registered, with the reader: checked, so it passes.
+        // Only OpenCode's bridge registered, with the reader, and Claude's settings read with no
+        // bridge: checked, so it passes.
         fs::write(&target.profiles[0], "{}").unwrap();
         fs::write(&oc, claude_cli_compat::MARKER).unwrap();
         fs::write(&config, entry(serde_json::json!([oc, "--opencode-mcp"]))).unwrap();
         target.check(record.as_bytes()).unwrap();
+        // The legacy `config.json` is read too.
+        fs::remove_file(&config).unwrap();
+        fs::write(&target.opencode[0], entry(serde_json::json!([oc]))).unwrap();
+        target.check(record.as_bytes()).unwrap();
+        fs::write(&oc, "old bridge").unwrap();
+        held("legacy config.json");
+        fs::write(&oc, claude_cli_compat::MARKER).unwrap();
+        // The primary account's `.claude.json` missing: OpenCode's copy alone does not let it through.
+        fs::remove_file(&target.profiles[0]).unwrap();
+        let why = target.check(record.as_bytes()).unwrap_err();
+        assert!(why.contains("Claude's settings") && why.contains("are missing"), "{why}");
+        // Neither registered: the hold names both places.
+        fs::write(&target.profiles[0], "{}").unwrap();
+        fs::remove_file(&target.opencode[0]).unwrap();
+        let why = target.check(record.as_bytes()).unwrap_err();
+        assert!(why.contains("mcpServers.workers") && why.contains("OpenCode's"), "{why}");
     }
 
     #[test]
