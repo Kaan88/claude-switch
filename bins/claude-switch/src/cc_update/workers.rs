@@ -1,4 +1,5 @@
 //! The final, uncached install check. Never execute a command from MCP settings.
+use claude_switch_core::bridge::folders::{opencode_files, strip_jsonc};
 use claude_switch_core::{Account, Roots, accounts, read_bounded};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,8 @@ pub(super) struct Target {
     pub version: String,
     settings: PathBuf,
     profiles: Vec<PathBuf>,
+    /// OpenCode's global config files, which may register the bridge copy it runs.
+    opencode: Vec<PathBuf>,
     /// The wait between reads of a settings file that could not be read whole.
     pause: Duration,
 }
@@ -17,10 +20,10 @@ pub(super) struct Target {
 const ATTEMPTS: u32 = 5;
 const PAUSE: Duration = Duration::from_millis(200);
 
-/// A JSON object settings file: `None` when there is none (and no link where it would be).
-/// A file that cannot be read, or is not a whole JSON object, is read again a few times, then
-/// refused with the reason.
-fn document(path: &Path, pause: Duration) -> Result<Option<Value>, String> {
+/// A JSON object settings file (JSONC too when `jsonc`, as OpenCode's): `None` when there is none
+/// (and no link where it would be). A file that cannot be read, or is not a whole JSON object, is
+/// read again a few times, then refused with the reason.
+fn document(path: &Path, pause: Duration, jsonc: bool) -> Result<Option<Value>, String> {
     let mut why = String::new();
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
@@ -33,7 +36,7 @@ fn document(path: &Path, pause: Duration) -> Result<Option<Value>, String> {
             {
                 return Ok(None);
             }
-            Ok(bytes) => match serde_json::from_slice::<Value>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)) {
+            Ok(bytes) => match parse(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes), jsonc) {
                 Ok(doc) if doc.is_object() => return Ok(Some(doc)),
                 Ok(_) => why = "it is not a JSON object".into(),
                 Err(_) if bytes.iter().all(u8::is_ascii_whitespace) => why = "it is empty".into(),
@@ -43,6 +46,41 @@ fn document(path: &Path, pause: Duration) -> Result<Option<Value>, String> {
         }
     }
     Err(format!("{} could not be read ({why})", path.display()))
+}
+
+fn parse(bytes: &[u8], jsonc: bool) -> serde_json::Result<Value> {
+    match (serde_json::from_slice::<Value>(bytes), std::str::from_utf8(bytes)) {
+        (Err(_), Ok(text)) if jsonc => serde_json::from_str(&strip_jsonc(text)),
+        (strict, _) => strict,
+    }
+}
+
+/// The commands OpenCode's config starts the Workers bridge with: its `cliworkers` server (as
+/// Workers registers it, under `mcp.servers` or, older, under `mcp`), whatever it runs, and any
+/// other server whose program is the bridge. A server switched off (`enabled: false`,
+/// `disabled: true`) is not registered. The command is the program, the first item of the list.
+fn opencode_bridges(config: &Value) -> Vec<String> {
+    let Some(mcp) = config.get("mcp").and_then(Value::as_object) else { return Vec::new() };
+    let nested = mcp.get("servers").and_then(Value::as_object).into_iter().flatten();
+    let servers = nested.chain(mcp.iter().filter(|(name, _)| *name != "servers"));
+    let mut found = Vec::new();
+    for (name, server) in servers {
+        if !server.is_object()
+            || server.get("enabled").and_then(Value::as_bool) == Some(false)
+            || server.get("disabled").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let program = match &server["command"] {
+            Value::Array(items) => items.first().and_then(Value::as_str).unwrap_or_default(),
+            Value::String(s) => s,
+            _ => "",
+        };
+        if name == "cliworkers" || bridge_name(Path::new(program)) {
+            found.push(program.to_owned());
+        }
+    }
+    found
 }
 
 fn reader<'a>(version: &str, bytes: &'a [u8]) -> Option<&'a str> {
@@ -92,7 +130,11 @@ impl Target {
     pub fn new(roots: &Roots, accounts: &[Account], version: String) -> Self {
         let mut profiles = vec![roots.home.join(".claude.json")];
         profiles.extend(accounts.iter().filter(|a| !a.primary).map(|a| accounts::claude_json(roots, a)));
-        Self { version, settings: roots.workers_file(), profiles, pause: PAUSE }
+        // OpenCode follows `$XDG_CONFIG_HOME` and `OPENCODE_CONFIG` where they are set.
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let custom = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
+        let opencode = opencode_files(&roots.home, xdg.as_deref(), custom.as_deref());
+        Self { version, settings: roots.workers_file(), profiles, opencode, pause: PAUSE }
     }
 
     /// `Err` is the whole reason Workers holds the version, said after "could not be installed:"
@@ -100,7 +142,7 @@ impl Target {
     /// bridge registered, a bridge with another reader).
     pub fn check(&self, bytes: &[u8]) -> Result<(), String> {
         let version = &self.version;
-        let settings = document(&self.settings, self.pause).map_err(|why| {
+        let settings = document(&self.settings, self.pause, false).map_err(|why| {
             format!(
                 "Switch could not read Claude Workers' settings ({why}), so it cannot tell whether Workers runs Claude in CLI mode; the update waits until they can be read"
             )
@@ -123,7 +165,7 @@ impl Target {
         })?;
         let mut checked = std::collections::HashSet::new();
         for profile in &self.profiles {
-            let doc = document(profile, self.pause).map_err(|why| {
+            let doc = document(profile, self.pause, false).map_err(|why| {
                 format!(
                     "Switch could not read Claude's settings ({why}) to find the Workers bridge, so the update waits"
                 )
@@ -137,7 +179,23 @@ impl Target {
                 ));
             }
         }
-        if checked.is_empty() {
+        // The copy OpenCode runs links the same reader: checked the same way where it is registered.
+        let mut opencode = std::collections::HashSet::new();
+        for file in &self.opencode {
+            let doc = document(file, self.pause, true).map_err(|why| {
+                format!(
+                    "Switch could not read OpenCode's settings ({why}) to find the Workers bridge OpenCode runs, so the update waits"
+                )
+            })?;
+            for cmd in doc.as_ref().map(opencode_bridges).unwrap_or_default() {
+                if opencode.insert(cmd.clone()) && !matches_bridge(Path::new(&cmd), id) {
+                    return Err(format!(
+                        "update Claude Workers before installing Claude Code {version}: the Workers bridge registered for OpenCode ({cmd}) does not carry the reader checked with {version}"
+                    ));
+                }
+            }
+        }
+        if checked.is_empty() && opencode.is_empty() {
             return Err(
                 "Claude Workers runs Claude in CLI mode, but no Workers bridge is registered in Claude's settings (mcpServers.workers), so its reader could not be checked and the update waits"
                     .into(),
@@ -152,12 +210,103 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// No pause between reads, and OpenCode's config in the test's home whatever the environment
+    /// running the tests sets.
+    fn quiet(mut target: Target, roots: &Roots) -> Target {
+        target.pause = Duration::ZERO;
+        target.opencode = opencode_files(&roots.home, None, None);
+        target
+    }
+
+    #[test]
+    fn the_opencode_bridge_is_checked_where_it_is_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots { home: dir.path().into(), appdata: dir.path().into() };
+        let target = quiet(Target::new(&roots, &[], "2.1.346".into()), &roots);
+        let id = claude_cli_compat::MARKER.split(':').nth(1).unwrap();
+        let record = format!("workers: 2.1.346 {id}\n");
+        let claude = dir.path().join(format!("workers-bridge{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&claude, claude_cli_compat::MARKER).unwrap();
+        fs::write(&target.profiles[0], serde_json::json!({"mcpServers":{"workers":{"command":claude}}}).to_string())
+            .unwrap();
+        let oc_dir = dir.path().join("bridge").join("opencode-v1");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let oc = oc_dir.join(format!("workers-bridge{}", std::env::consts::EXE_SUFFIX));
+        let config = target.opencode[0].clone();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let entry = |command: serde_json::Value| {
+            serde_json::json!({"mcp":{"servers":{"cliworkers":{"type":"local","command":command,"environment":{"WORKERS_STATE_DIR":"x"}}}}})
+                .to_string()
+        };
+        let held = |what: &str| {
+            let why = target.check(record.as_bytes()).unwrap_err();
+            assert!(
+                why.contains("registered for OpenCode") && why.contains("does not carry the reader"),
+                "{what}: {why}"
+            );
+        };
+
+        // JSON mode: nothing is checked, OpenCode's broken bridge included.
+        fs::write(&config, entry(serde_json::json!([oc, "--opencode-mcp"]))).unwrap();
+        fs::write(&oc, "old bridge").unwrap();
+        fs::create_dir_all(target.settings.parent().unwrap()).unwrap();
+        fs::write(&target.settings, r#"{"claudeMode":"json"}"#).unwrap();
+        target.check(b"").unwrap();
+        fs::write(&target.settings, r#"{"claudeMode":"cli"}"#).unwrap();
+
+        // Registered: a matching ID passes; another ID, no ID, no file or a wrapper holds.
+        held("old ID");
+        fs::write(&oc, b"workers-cli-v1:".iter().chain(&[b'0'; 64]).chain(b":end").copied().collect::<Vec<_>>())
+            .unwrap();
+        held("another ID");
+        fs::write(&oc, claude_cli_compat::MARKER).unwrap();
+        target.check(record.as_bytes()).unwrap();
+        fs::remove_file(&oc).unwrap();
+        held("missing");
+        fs::write(&oc, claude_cli_compat::MARKER).unwrap();
+        fs::write(&config, entry(serde_json::json!(["node", "wrapper.js", oc]))).unwrap();
+        held("wrapper");
+        // The older shape (each server under `mcp`), in JSONC with a comment and trailing commas.
+        let old = format!(
+            "{{\n  // Workers\n  \"mcp\": {{\"cliworkers\": {{\"command\": [{}, \"--opencode-mcp\",],}},}},\n}}",
+            serde_json::to_string(&oc).unwrap()
+        );
+        fs::write(&config, &old).unwrap();
+        target.check(record.as_bytes()).unwrap();
+        fs::write(&oc, "old bridge").unwrap();
+        held("old shape");
+        // A bridge under another server name counts too.
+        fs::write(&config, serde_json::json!({"mcp":{"servers":{"mine":{"command":[oc]}}}}).to_string()).unwrap();
+        held("other name");
+        // An unreadable config holds, naming OpenCode's settings.
+        fs::write(&config, "{").unwrap();
+        assert!(target.check(record.as_bytes()).unwrap_err().contains("could not read OpenCode's settings"));
+
+        // Not registered (switched off, other servers only, no config): ignored.
+        for off in [
+            entry(serde_json::json!([oc])).replace("\"type\"", "\"enabled\":false,\"type\""),
+            entry(serde_json::json!([oc])).replace("\"type\"", "\"disabled\":true,\"type\""),
+            serde_json::json!({"mcp":{"servers":{"browse":{"command":["browse.exe","mcp"]}}}}).to_string(),
+            serde_json::json!({"model":"x"}).to_string(),
+        ] {
+            fs::write(&config, &off).unwrap();
+            target.check(record.as_bytes()).unwrap();
+        }
+        fs::remove_file(&config).unwrap();
+        target.check(record.as_bytes()).unwrap();
+
+        // Only OpenCode's bridge registered, with the reader: checked, so it passes.
+        fs::write(&target.profiles[0], "{}").unwrap();
+        fs::write(&oc, claude_cli_compat::MARKER).unwrap();
+        fs::write(&config, entry(serde_json::json!([oc, "--opencode-mcp"]))).unwrap();
+        target.check(record.as_bytes()).unwrap();
+    }
+
     #[test]
     fn check_the_installed_reader_again_each_time() {
         let dir = tempfile::tempdir().unwrap();
         let roots = Roots { home: dir.path().into(), appdata: dir.path().into() };
-        let mut target = Target::new(&roots, &[], "2.1.346".into());
-        target.pause = Duration::ZERO;
+        let mut target = quiet(Target::new(&roots, &[], "2.1.346".into()), &roots);
         // No Workers settings: not CLI mode.
         target.check(b"").unwrap();
         fs::create_dir_all(target.settings.parent().unwrap()).unwrap();
@@ -191,7 +340,7 @@ mod tests {
             None,
             vec![],
             tx,
-            Some(Target::new(&roots, &[], target.version.clone())),
+            Some(quiet(Target::new(&roots, &[], target.version.clone()), &roots)),
         );
         // Said as Workers' hold, not as a list that could not be read.
         assert!(
