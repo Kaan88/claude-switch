@@ -87,6 +87,22 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+Fable re-check of feature/opencode-worker-jobs at a76d310c, 2026-12-18 (bridge state folders and worker jobs; paths
+relative to the repository):
+
+- **Unlikely (low)** — `crates/core/src/bridge/folders.rs` `local_dir`. A junction or symlink on a local drive that
+  points to a network share passes the check. Canonicalize each folder in the scan job and run `local_dir` on the
+  result.
+- **Likely (low)** — `crates/core/src/bridge/folders.rs` `in_project`. Approvals may be under-detected: the owner's
+  `.claude.json` has no non-empty `enabledMcpjsonServers` in 98 projects, and newer Claude Code may keep the choice in
+  `.claude/settings.local.json`. Check with a real approved server.
+- **Unlikely (low)** — `crates/core/src/bridge/folders.rs:281,294`. One `.mcp.json` open under two accounts
+  overwrites itself, because `Folders.read` is keyed by path alone.
+- **Unlikely (low)** — `crates/core/src/bridge/folders.rs:267–271`. Each open project parses the account's whole
+  `.claude.json` again on every change of it.
+- **Unlikely (low)** — `bins/claude-switch/src/bridge_folders.rs:84`. The `looking` flag stays set if `refresh`
+  panics, and the configs are never looked at again; clear it with a guard.
+
 Fable review of v0.1.24..a6bdac95, 2026-12-17 (paths relative to `bins/claude-switch/src/`; it did not read
 `opencode_chat/session.rs`, `hub.rs`, `reducer.rs`, `view/chat/submission.rs` or `question/blocked.rs` in full):
 
