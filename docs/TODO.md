@@ -54,6 +54,15 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
+  handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
+  `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
+  ("Claude did not write the summary on <account>: ... You've hit your weekly limit"), the card says "Handover
+  stopped" and Switch falls back to the dialog. Continuing in place could not work anyway, since the tab itself runs
+  on that account. Instead: when the tab's account is known to be out of usage (the limit reader or the failure's
+  text), skip the in-place try and open the handover dialog with "Hand over to <another account>" preselected, and
+  let that account (or OpenCode, when chosen) write the summary. No failed run, no error card. The dialog's existing
+  account and consent rules stay as they are.
 - **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
