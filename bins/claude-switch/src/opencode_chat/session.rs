@@ -21,7 +21,7 @@ pub(crate) mod tests;
 
 use crate::opencode_chat::types::{MAX_PROMPT_BYTES, PromptText};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -129,9 +129,10 @@ fn children_request(parent: &str, cursor: Option<String>) -> Request {
 }
 
 impl PendingCall {
-    fn retry_read(&self, current: u64, root: Option<&str>) -> Option<Request> {
+    fn retry_read(&self, current: u64, root: Option<&str>, folder: &Path) -> Option<Request> {
         match self {
             Self::SyncActive { generation } if *generation == current => Some(Request::Active),
+            Self::Mcp { generation } if *generation == current => Some(Request::Mcp { folder: folder.to_owned() }),
             Self::SyncPermissions { generation, .. } if *generation == current => {
                 Some(Request::Permissions { session: root?.to_owned() })
             }
@@ -1378,11 +1379,13 @@ impl Chat {
             && self.connected
             && !self.session_missing
             && (matches!(error, RequestError::NotSent) || (attempt + 1 < HISTORY_ATTEMPTS && !initial_asks))
+            // The MCP list has no later refresh of its own: retry a failed transport, show a refusal.
+            && (!matches!(call, PendingCall::Mcp { .. }) || matches!(error, RequestError::NotSent | RequestError::Lost))
             // Only retry an ancestry GET if it never left the local queue.
             && (!matches!(call, PendingCall::RecheckChild { .. }) ||
                 (matches!(error, RequestError::NotSent) && attempt + 1 < HISTORY_ATTEMPTS))
             && self.can_read_child(&call)
-            && let Some(request) = call.retry_read(self.generation, self.session.as_deref())
+            && let Some(request) = call.retry_read(self.generation, self.session.as_deref(), &self.folder)
         {
             let delay = self.read_retry_unit * (1 << attempt.min(3));
             self.read_retries.retain(|(_, _, r, _)| *r != request);
