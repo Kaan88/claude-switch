@@ -240,6 +240,13 @@ pub(in crate::view::chat) const CC341_BLOCKED_LIST: &str = include_str!("../fixt
 pub(in crate::view::chat) const CC351_BLOCKED_LIST: &str = include_str!("../fixtures/cc351_blocked_list.ansi");
 pub(in crate::view::chat) const CC351_BLOCKED_MARKED: &str = include_str!("../fixtures/cc351_blocked_marked.ansi");
 pub(super) const CC351_BLOCKED_UNMARKED: &str = include_str!("../fixtures/cc351_blocked_unmarked.ansi");
+// Claude Code 2.1.352 (local compat run 20261218-163735): the highlighted call's rows are the
+// code the model wrote, `const r = await tools.Bash({command: …, description: …}); r`, wrapped
+// behind a `│` gutter; `_joined` is the second try, where the result shares the wrapped row.
+pub(in crate::view::chat) const CC352_BLOCKED_LIST: &str = include_str!("../fixtures/cc352_blocked_list.ansi");
+pub(in crate::view::chat) const CC352_BLOCKED_MARKED: &str = include_str!("../fixtures/cc352_blocked_marked.ansi");
+pub(super) const CC352_BLOCKED_UNMARKED: &str = include_str!("../fixtures/cc352_blocked_unmarked.ansi");
+pub(super) const CC352_BLOCKED_LIST_JOINED: &str = include_str!("../fixtures/cc352_blocked_list_joined.ansi");
 pub(in crate::view::chat) const PERM_TAB_ALLOW: &str = include_str!("../fixtures/perm_tab_allow.ansi");
 /// Claude Code's own Ultracode (2.1.333, Haiku, 100 x 40, recorded 2026-12-02): on through the
 /// `/effort` panel (Tab, then `s`) in a session without a name, the word on the input's rule and a
@@ -857,6 +864,36 @@ fn claude_code_2_1_351_keeps_the_whole_block_reason_through_both_enters() {
 }
 
 #[test]
+fn claude_code_2_1_352_shows_the_code_of_one_bash_call_which_reads_as_its_command() {
+    for (fixture, mark, pending, esc, code) in [
+        (CC352_BLOCKED_LIST, Mark::None, None, "close", 3),
+        (CC352_BLOCKED_MARKED, Mark::Approve, Some("Esc will approve 1 blocked call"), "approve 1 blocked", 3),
+        (CC352_BLOCKED_UNMARKED, Mark::None, None, "close", 3),
+        (CC352_BLOCKED_LIST_JOINED, Mark::None, None, "close", 2),
+    ] {
+        let screen = recorded(fixture);
+        let list = blocked(&screen).expect("the 2.1.352 list of blocked calls");
+        let [entry] = &list.menu.texts()[..] else { panic!("one call") };
+        assert!(entry.contains("mkdir probe via Bash Auto mode: [No rule named]"), "{entry}");
+        assert!(entry.ends_with("names the action and what it acts on"), "{entry}");
+        assert_eq!(list.marks, [mark]);
+        assert_eq!((list.pending.as_deref(), list.esc.as_str()), (pending, esc));
+        assert_eq!(list.detail, ["mkdir probe_blocked_one"]);
+        // The code as drawn, which any other call keeps.
+        let drawn = (0..screen.rows()).filter(|&row| screen.row_text(row).starts_with("   │ ")).count();
+        assert_eq!(drawn, code);
+    }
+    // The same rows naming another tool stay the code as drawn.
+    let read = CC352_BLOCKED_LIST
+        .replace("tools.Bash({command: \"mkdir probe_blocked_one\"", "tools.Read({file_path: \"probe\"");
+    assert_ne!(read, CC352_BLOCKED_LIST);
+    let list = blocked(&recorded(&read)).expect("the list");
+    assert_eq!(list.detail.len(), 3);
+    assert!(list.detail[0].starts_with("│ const r = await tools.Read({file_path: \"probe\", description:"));
+    assert_eq!(list.detail[2], "│ r");
+}
+
+#[test]
 fn a_wrapped_reason_cannot_hide_an_unknown_row_or_a_mismatched_mark() {
     let wrap = CC351_BLOCKED_MARKED.lines().find(|line| line.contains("able to clear the")).unwrap();
     for changed in [
@@ -877,6 +914,10 @@ fn the_list_of_blocked_calls_is_never_a_menu_of_plain_choices_and_always_blocks_
         ("wrapped reason", CC351_BLOCKED_LIST),
         ("marked with wrapped reason", CC351_BLOCKED_MARKED),
         ("unmarked with wrapped reason", CC351_BLOCKED_UNMARKED),
+        ("2.1.352 code", CC352_BLOCKED_LIST),
+        ("2.1.352 code marked", CC352_BLOCKED_MARKED),
+        ("2.1.352 code unmarked", CC352_BLOCKED_UNMARKED),
+        ("2.1.352 code joined", CC352_BLOCKED_LIST_JOINED),
         ("one", BLOCKED_ONE),
         ("approved", BLOCKED_ONE_APPROVED),
         ("retry", BLOCKED_ONE_RETRY),

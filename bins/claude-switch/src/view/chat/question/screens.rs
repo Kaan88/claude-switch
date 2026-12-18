@@ -1800,7 +1800,8 @@ pub(super) struct Blocked {
     pub marks: Vec<Mark>,
     /// "Esc will approve 1 blocked call", while anything is marked.
     pub pending: Option<String>,
-    /// The highlighted call's own rows (its command), as drawn.
+    /// The highlighted call's own rows (its command), as drawn; from 2.1.352 the code that makes
+    /// the call, or its command when that code is one plain Bash call (`blocked_call`).
     pub detail: Vec<String>,
     /// What the footer says Esc does: "close", "approve 1 blocked", "retry 1 blocked".
     pub esc: String,
@@ -1896,7 +1897,9 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
             let text = text.strip_prefix("  ").unwrap_or(text);
             text.strip_prefix(' ').unwrap_or(text).to_owned()
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // 2.1.352 draws the code that makes the call; one plain Bash call reads as its command.
+    let detail = blocked_call::command(&detail).unwrap_or(detail);
     let menu = Menu { entries, lines, footer };
     menu.highlight()?;
     // The footer and the status below the calls redraw separately. Only act on their
@@ -2540,6 +2543,7 @@ pub(in crate::view::chat) fn question_view(screen: &Screen) -> std::borrow::Cow<
     std::borrow::Cow::Owned(view)
 }
 
+mod blocked_call;
 #[cfg(test)]
 mod compat;
 #[cfg(test)]

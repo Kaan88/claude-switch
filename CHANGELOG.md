@@ -3,6 +3,7 @@
 ## Unreleased
 
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.
+- With Claude Code 2.1.352, Chat's card for the calls auto mode blocked shows a blocked Bash call as its command again (`mkdir …`). That version shows the code the model wrote for the call (`const r = await tools.Bash({command: …, description: …}); r`); the card reads it as the command only when it is exactly one Bash call with a plain command and a description, and shows any other code, such as another tool, as Claude Code draws it.
 
 ## 0.1.28 (2026-12-18)
 

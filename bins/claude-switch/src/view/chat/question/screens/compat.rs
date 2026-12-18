@@ -1052,10 +1052,19 @@ const RECORDED_351: [(&str, &str, &str); 3] = [
     ("blocked", "unmarked", CC351_BLOCKED_UNMARKED),
 ];
 
+const RECORDED_352: [(&str, &str, &str); 4] = [
+    ("blocked", "list", CC352_BLOCKED_LIST),
+    ("blocked", "marked", CC352_BLOCKED_MARKED),
+    ("blocked", "unmarked", CC352_BLOCKED_UNMARKED),
+    ("blocked", "list", CC352_BLOCKED_LIST_JOINED),
+];
+
 #[test]
 fn the_recorded_fixtures_read_as_their_scripts_expect() {
     let dir = crate::testing::unique("cs-compat-recorded");
-    for (script, state, text) in RECORDED_336.into_iter().chain(RECORDED_341).chain(RECORDED_346).chain(RECORDED_351) {
+    for (script, state, text) in
+        RECORDED_336.into_iter().chain(RECORDED_341).chain(RECORDED_346).chain(RECORDED_351).chain(RECORDED_352)
+    {
         let folder = dir.join(script);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(format!("{state}.ansi")), text).unwrap();

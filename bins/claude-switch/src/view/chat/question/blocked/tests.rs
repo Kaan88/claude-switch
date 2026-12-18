@@ -5,7 +5,7 @@ use crate::state::AppState;
 use crate::view::chat::question::screens::recorded::{
     BLOCKED_FOUR_AGENTS, BLOCKED_IDLE, BLOCKED_ONE, BLOCKED_ONE_APPROVED, BLOCKED_ONE_CLOSED, BLOCKED_ONE_RETRY,
     BLOCKED_RETRY_STARTED, BLOCKED_TWO, BLOCKED_TWO_APPROVE, BLOCKED_TWO_DOWN, BLOCKED_TWO_RETRY, BLOCKED_TWO_SECOND,
-    CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED, PERM_TAB_ALLOW, recorded,
+    CC351_BLOCKED_LIST, CC351_BLOCKED_MARKED, CC352_BLOCKED_LIST, CC352_BLOCKED_MARKED, PERM_TAB_ALLOW, recorded,
 };
 use crate::view::chat::submission::ready_tests::{Live, downs};
 use crate::view::chat::{Gate, QUIET, Reason};
@@ -359,6 +359,27 @@ fn the_last_page_of_a_command_preview_cannot_be_marked() {
     f.pass(prompt::SEEN);
     f.click(Hit::Approve);
     assert!(f.writes().is_empty() && !hits.contains(&Hit::Approve));
+}
+
+#[test]
+fn a_2_1_352_bash_call_shows_its_command_and_is_marked_and_applied_from_the_card() {
+    let mut f = Live::new();
+    f.show(CC352_BLOCKED_LIST);
+    assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Menu)));
+    assert_eq!(list(&mut f).detail, ["mkdir probe_blocked_one"]);
+    let hits = f.paint(1000.0, 900.0);
+    assert!(hits.contains(&Hit::Approve) && hits.contains(&Hit::Retry), "the command fits the card");
+    f.pass(prompt::SEEN);
+    assert!(f.click(Hit::Approve));
+    assert_eq!(f.writes(), [ENTER.to_vec()]);
+    f.show(CC352_BLOCKED_MARKED);
+    f.pass(TICK);
+    assert!(f.card().step.is_none() && f.card().error.is_none());
+    assert_eq!(list(&mut f).marks, [Mark::Approve]);
+    assert!(f.paint(1000.0, 900.0).contains(&Hit::ApplyBlocked));
+    f.pass(prompt::SEEN);
+    assert!(f.click(Hit::ApplyBlocked));
+    assert_eq!(f.writes(), [ESC.to_vec()]);
 }
 
 #[test]
@@ -1617,7 +1638,7 @@ fn the_dialog_drawn_as_its_source_lays_it_out_is_held_at_every_width_whoever_has
 fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
     // Every screen recorded from Claude Code, whatever it was recorded for: only the open list
     // holds Chat as the list, and nothing else stops Stop's Esc.
-    const OPEN: [&str; 13] = [
+    const OPEN: [&str; 17] = [
         "blocked_four_agents",
         "blocked_one",
         "blocked_one_approved",
@@ -1631,6 +1652,10 @@ fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
         "cc351_blocked_list",
         "cc351_blocked_marked",
         "cc351_blocked_unmarked",
+        "cc352_blocked_list",
+        "cc352_blocked_list_joined",
+        "cc352_blocked_marked",
+        "cc352_blocked_unmarked",
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/view/chat/question/fixtures");
     let mut read = 0;
