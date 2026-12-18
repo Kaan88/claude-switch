@@ -662,6 +662,17 @@ impl AppState {
         true
     }
 
+    /// At the quit, past the saves: whether this is the last Switch window. A second window that
+    /// could not take the first window's place, a pending update restart of another process, and
+    /// a second window still running all say no; their server must not go with this window.
+    pub(crate) fn last_switch_window(&self) -> bool {
+        let Some(file) = path(&self.source) else { return false };
+        !self.source.is_demo()
+            && !self.restore.second_window
+            && !self.restart_pending_elsewhere()
+            && !super::side::others_running(&file, self.autosave.side.as_ref().map(|s| s.file.as_path()))
+    }
+
     /// The saved tabs as they would be written now; `None` when this window must not write them.
     fn tabs_to_save(&self, pictures: &mut Files) -> Option<String> {
         // A second window never replaces the first window's tabs; an unreadable file is kept. A

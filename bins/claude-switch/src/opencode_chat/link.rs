@@ -1,5 +1,6 @@
 //! Finds the OpenCode server, signs in, makes requests and reads its event stream.
 
+pub mod exit;
 pub mod http;
 pub mod service;
 pub mod sse;

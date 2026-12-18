@@ -851,7 +851,8 @@ impl AppState {
             cx.request_redraw_all();
             return;
         }
-        if std::mem::take(&mut self.switch_update.restarting) {
+        let restarting = std::mem::take(&mut self.switch_update.restarting);
+        if restarting {
             let forced_dark = self.forced_dark;
             // The marker first: no other window takes the saved rows before the new process.
             let result = self.mark_restart_pending().and_then(|()| {
@@ -870,6 +871,12 @@ impl AppState {
                 cx.request_redraw_all();
                 return;
             }
+        }
+        // The OpenCode server this process started goes when the last window quits (not for an
+        // update restart, nor while another window may use it); `main` stops it, bounded, once
+        // the window has gone (docs/OPENCODE-CHAT.md, "Decisions", item 8).
+        if !restarting && self.last_switch_window() {
+            crate::opencode_chat::link::exit::arm();
         }
         self.autosave_closed();
         // Every JSON tab's Claude Code ends as a closed tab's does (the user confirmed "Its program
