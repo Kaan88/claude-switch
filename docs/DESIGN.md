@@ -630,8 +630,9 @@ The stream session supplies its own turn, the visible Chat uses its send gate, a
 background Chat use the verified transcript sampled by attention. Even with notifications off,
 a running Claude terminal checks its verified transcript every five seconds. One shared worker
 checks size and modification time and reads only changed files. A resting prompt clears stale
-activity even if Claude restored the text. OpenCode chat shows the dotted sphere only while a
-connected, loaded session runs or stops. An OpenCode terminal has no live session signal.
+activity even if Claude restored the text. OpenCode chat lights and turns the dotted sphere
+only while a connected, loaded session runs or stops; otherwise the same sphere rests unlit, at
+the same size and place. An OpenCode terminal has no live session signal.
 The waiting badge and goal ring remain independent. One 50 ms timer batches moving marks into
 one draw clipped to their individual squares. That draw preserves other animation regions,
 including the terminal cursor row. An overlay covering the strip pauses the timer until the

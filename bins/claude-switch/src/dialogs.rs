@@ -57,6 +57,8 @@ const APP_UPDATE: u32 = 6;
 const WELCOME: u32 = 9;
 /// About's width: its three footer buttons fit at their natural width with the longest label.
 pub(crate) const ABOUT_W: f32 = 480.0;
+/// About's height: the version, two lines of text and the footer.
+pub(crate) const ABOUT_H: f32 = 200.0;
 const ACT_LOGIN: u32 = 0;
 const ACT_DESKTOP: u32 = 1;
 const ACT_RENAME: u32 = 2;
@@ -624,18 +626,9 @@ pub fn draw_with(
             d.footer(p, footer, &[(ok, true, OK), ("Cancel", false, CANCEL)]);
         }
         Dialog::About => {
-            let card = dialog_card(ABOUT_W, 228.0, w, h);
+            let card = dialog_card(ABOUT_W, ABOUT_H, w, h);
             let footer = d.card(p, card);
             d.title(p, card, "Claude Switch");
-            p.text(
-                Face::Ui,
-                12.0,
-                card.x + DIALOG_PAD,
-                footer.y - 16.,
-                "OpenCode logo © 2025 opencode · MIT · THIRD-PARTY-NOTICES",
-                pal.muted,
-                card.w - 2. * DIALOG_PAD,
-            );
             let x = card.x + DIALOG_PAD;
             let tw = card.w - 2.0 * DIALOG_PAD;
             p.text(Face::Ui, 13.0, x, card.y + 62.0, concat!("Version ", env!("CARGO_PKG_VERSION")), pal.muted, tw);

@@ -8,7 +8,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 raw, out = map(Path, sys.argv[1:])
 for folder in ["full", "narrow", "motion"]:
     (out / folder).mkdir(parents=True, exist_ok=True)
-for name in ["OpenCode-LICENSE.txt", "README.md"]:
+for name in ["README.md"]:
     shutil.copyfile(Path(__file__).with_name(name), out / name)
 
 

@@ -724,17 +724,14 @@ The reviewed markdown-shared-rs and markdown-viewer-rs checkouts use installed W
 fonts, not bundled font files. The viewer icon and fixtures are not part of these libraries
 in Claude Switch. The toolkit highlighter loads the embedded Syntect syntax/theme packs.
 
-OpenCode logo [MIT] (Copyright (c) 2025 opencode)
-  https://github.com/anomalyco/opencode/tree/81e01628186bc405b5731597468f80cabd662ade/services/site/public/brand/files -> text 140
-
 Sublime Text Packages default syntax definitions [LicenseRef-Sublime-Text-Packages]
-  https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE -> text 141
+  https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE -> text 140
 
 Sublime Text Packages Rust, C# and YAML syntax notices [MIT]
-  https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122 -> text 142
+  https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122 -> text 141
 
 Syntect default themes (InspiredGitHub, Solarized and Spacegray/Base16) [MIT]
-  Upstream theme notices (sources listed in the text) -> text 143
+  Upstream theme notices (sources listed in the text) -> text 142
 
 Licence and notice texts
 ========================
@@ -8241,29 +8238,6 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ----- text 140 -----
-MIT License
-
-Copyright (c) 2025 opencode
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
------ text 141 -----
 If not otherwise specified (see below), files in this repository fall under the following license:
 
     Permission to copy, use, modify, sell and distribute this
@@ -8273,7 +8247,7 @@ If not otherwise specified (see below), files in this repository fall under the 
 
 An exception is made for files in readable text which contain their own license information, or files where an accompanying file exists (in the same directory) with a “-license” suffix added to the base-name name of the original file, and an extension of txt, html, or similar. For example “tidy” is accompanied by “tidy-license.txt”.
 
------ text 142 -----
+----- text 141 -----
 Rust/LICENSE.txt:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -8325,7 +8299,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 
------ text 143 -----
+----- text 142 -----
 InspiredGitHub:
 https://github.com/sethlopezme/InspiredGitHub.tmtheme/blob/18ddb271179e118cfc2dd83abf88b915b7328a25/LICENSE
 Copyright (c) 2015 Seth Lopez
