@@ -1,6 +1,7 @@
 //! What the window does: its command table, opening a session (with the safeguard and the carry
 //! warning), new sessions, and the command palette's entries.
 
+use crate::text_hint::TextHint;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -1923,7 +1924,7 @@ impl AppState {
         let mut entries: Vec<Entry> = self
             .keymap
             .entries()
-            .map(|e| if missing && e.id == NEW_DESKTOP { e.enabled(false).hint("not installed") } else { e })
+            .map(|e| if missing && e.id == NEW_DESKTOP { e.enabled(false).text_hint("not installed") } else { e })
             .map(|e| e.group(0))
             .collect();
         if self.archive_count != 0 {
@@ -1962,7 +1963,7 @@ impl AppState {
                 Some(p) => format!("tab: {}", crate::auto_handover::point_short_label(p)),
                 None => format!("setting: {}", crate::auto_handover::point_short_label(self.config.compact.auto_point)),
             };
-            entries.push(Entry::new(TAB_HANDOVER_POINT, "Hand over at…").hint(point_hint).group(0));
+            entries.push(Entry::new(TAB_HANDOVER_POINT, "Hand over at…").text_hint(point_hint).group(0));
             if self.chat_active() {
                 let label = if tab.goal.is_some() { "Edit goal…" } else { "Set goal…" };
                 entries.push(Entry::new(SET_GOAL, label).group(0));
@@ -1982,7 +1983,7 @@ impl AppState {
             let folder = s.cwd.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
             let entry = SESSION_BASE + i as u32;
             session_entries.insert(entry, s.id.clone());
-            entries.push(Entry::new(entry, format!("Open {}", self.title_of(s))).hint(folder).group(2));
+            entries.push(Entry::new(entry, format!("Open {}", self.title_of(s))).text_hint(folder).group(2));
             if self.config.show_opencode_sessions {
                 times.push(s.last_active_ms);
             }
@@ -2290,7 +2291,7 @@ fn pending_session(then: &Pending) -> Option<&str> {
 
 /// A Desktop entry, greyed out with "not installed" when the desktop app is not.
 fn desktop_item(item: Item<u32>, missing: bool) -> Item<u32> {
-    if missing { item.enabled(false).hint("not installed") } else { item }
+    if missing { item.enabled(false).text_hint("not installed") } else { item }
 }
 
 /// What a resume says once started. The desktop app gives no answer once it has its link (Claude
@@ -2326,7 +2327,7 @@ fn archive_row_item(archived: bool, flags: crate::list::model::Flags) -> Item<u3
     };
     Item::new(ARCHIVE_ROW, "Archive session…")
         .enabled(claude_switch_core::archive::eligible(flags.pinned, flags.running, archived))
-        .hint(hint)
+        .text_hint(hint)
 }
 
 #[cfg(test)]

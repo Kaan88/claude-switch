@@ -1,3 +1,4 @@
+use crate::text_hint::TextHint;
 use std::time::Instant;
 
 use mdshared_ui::host::Cx;
@@ -92,7 +93,7 @@ impl AppState {
                 None => "not known yet",
             };
             let enabled = available == Some(true) || on;
-            items.push(Item::new(choices.len() as u32, "Ultracode").hint(hint).checked(on).enabled(enabled).sep());
+            items.push(Item::new(choices.len() as u32, "Ultracode").text_hint(hint).checked(on).enabled(enabled).sep());
         }
         let Some(anchor) = self.hits.iter().find_map(|(r, t)| (*t == Target::Chat(control)).then_some(*r)) else {
             return;
