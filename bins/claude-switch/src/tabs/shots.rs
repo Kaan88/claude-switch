@@ -43,6 +43,50 @@ fn samples() -> Tabs {
     tabs
 }
 
+/// A turn, background work only and idle, for Claude and OpenCode. The Claude tab with background
+/// work has a pane whose records hold a running shell (`goal::background_hold`).
+fn background_samples() -> Tabs {
+    let mut tabs = Tabs::default();
+    let mut demo = crate::state::AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+    demo.start_demo_session();
+    let mut pane = demo.tabs.list[0].pane.take();
+    for (label, color, turn, jobs) in [
+        ("Claude · turn", Some(BLUE), true, false),
+        ("Claude · jobs", Some(VIOLET), false, true),
+        ("Claude · idle", Some(BLUE), false, false),
+        ("OpenCode · turn", None, true, false),
+        ("OpenCode · jobs", None, false, true),
+        ("OpenCode · idle", None, false, false),
+    ] {
+        tabs.open(
+            NewTab {
+                label: label.into(),
+                color: color.unwrap_or_default(),
+                session: None,
+                account: color.map(|_| String::from("test")),
+            },
+            Term::empty((10, 3)),
+        );
+        let tab = tabs.shown_mut().unwrap();
+        if color.is_none() {
+            tab.opencode = Some(".".into());
+            let mut chat = crate::opencode_chat_tab::StubPane::new(Default::default(), None, true);
+            chat.running = turn;
+            chat.background = jobs;
+            tab.opencode_chat = Some(Box::new(chat));
+        } else {
+            tab.attention.working = turn;
+            if jobs {
+                let mut pane = pane.take().unwrap();
+                pane.set_background_shell("dev server", true);
+                tab.pane = Some(pane);
+            }
+        }
+    }
+    tabs.activate(tabs.list[2].id);
+    tabs
+}
+
 fn render(
     tabs: &mut Tabs,
     gfx: &mut Gfx,
@@ -379,6 +423,132 @@ fn tab_activity_shots() {
                     .write_png(&dir.join(format!("{prefix}-goals.png")))
                     .unwrap();
             }
+        }
+    }
+}
+
+#[test]
+fn tab_activity_background_work_keeps_the_mark_turning_until_it_ends() {
+    let mut tabs = background_samples();
+    let flavours: Vec<_> = tabs.list.iter().map(|t| t.busy(false)).collect();
+    let (turn, background) = (Some(Busy::Turn), Some(Busy::Background));
+    assert_eq!(flavours, [turn, background, None, turn, background, None]);
+    // A turn over background work is a turn.
+    tabs.list[1].attention.working = true;
+    assert_eq!(tabs.list[1].busy(false), turn);
+    tabs.list[1].attention.working = false;
+    let mut gfx = Gfx::new();
+    let mut anim = Animator::new();
+    render(&mut tabs, &mut gfx, &DARK, 1180., 1., &mut anim);
+    let marks: Vec<_> = tabs.activity.marks.iter().map(|(_, m)| m.background).collect();
+    assert_eq!(marks, [false, true, false, true]);
+    // The job ends: the tab rests, and the next render drops its mark.
+    tabs.list[1].pane.as_mut().unwrap().set_background_shell("dev server", false);
+    assert_eq!(tabs.list[1].busy(false), None);
+    assert_eq!(tabs.list[1].busy(true), None);
+    let mut chat = crate::opencode_chat_tab::StubPane::new(Default::default(), None, true);
+    chat.background = false;
+    tabs.list[4].opencode_chat = Some(Box::new(chat));
+    assert_eq!(tabs.list[4].busy(false), None);
+    render(&mut tabs, &mut gfx, &DARK, 1180., 1., &mut anim);
+    assert_eq!(tabs.activity.marks.len(), 2);
+}
+
+#[test]
+fn tab_activity_background_work_is_slower_and_fainter_than_a_turn() {
+    let mut gfx = Gfx::new();
+    let mut paint = |background: bool, ms: u64| {
+        let mut activity = activity::Activity::default();
+        activity.elapsed = Duration::from_millis(ms);
+        let mut bmp = Bitmap::new(32, 32);
+        let mark = activity::Mark {
+            icon: Icon::Claude(BLUE),
+            x: 8.,
+            y: 8.,
+            top: 0.,
+            under: DARK.title,
+            ink: DARK.muted,
+            working: true,
+            background,
+            waiting: false,
+        };
+        mark.paint(&mut Painter::new(&mut bmp, &mut gfx, 2.), &DARK, activity.phase(true));
+        bmp.pixels
+    };
+    assert!(paint(true, 600) != paint(false, 600));
+    // A turn's cycle is 1.5 s, background work's 3 s.
+    assert!(paint(false, 0) == paint(false, 1500));
+    assert!(paint(true, 0) != paint(true, 1500));
+    assert!(paint(true, 0) == paint(true, 3000));
+}
+
+#[test]
+fn tab_activity_background_work_is_still_with_reduced_motion() {
+    let mut tabs = background_samples();
+    let mut gfx = Gfx::new();
+    let mut anim = Animator::new();
+    anim.set_system_reduced(true);
+    let (first, _) = render(&mut tabs, &mut gfx, &LIGHT, 1180., 1., &mut anim);
+    assert!(tabs.activity.marks.is_empty(), "nothing to animate");
+    tabs.activity.elapsed = Duration::from_millis(1300);
+    let (second, _) = render(&mut tabs, &mut gfx, &LIGHT, 1180., 1., &mut anim);
+    assert!(first.pixels == second.pixels);
+    // The still background mark is not the idle one.
+    tabs.list[1].pane.as_mut().unwrap().set_background_shell("dev server", false);
+    let (idle, _) = render(&mut tabs, &mut gfx, &LIGHT, 1180., 1., &mut anim);
+    assert!(idle.pixels != second.pixels);
+}
+
+#[test]
+fn tab_activity_a_sleeping_or_ended_tab_never_turns() {
+    let mut tabs = background_samples();
+    for i in [0, 1] {
+        let tab = &mut tabs.list[i];
+        tab.memory.put_asleep(crate::tab_memory::Asleep::for_test(Instant::now()));
+        assert_eq!(tab.busy(false), None);
+        assert_eq!(tab.busy(true), None);
+    }
+    let mut tabs = background_samples();
+    for i in [0, 1] {
+        let tab = &mut tabs.list[i];
+        tab.term.ended = Some(mdshared_pty::Exit { code: Some(0), signal: None });
+        assert_eq!(tab.busy(false), None);
+        assert_eq!(tab.busy(true), None);
+    }
+    let mut gfx = Gfx::new();
+    let mut anim = Animator::new();
+    render(&mut tabs, &mut gfx, &DARK, 1180., 1., &mut anim);
+    assert_eq!(tabs.activity.marks.len(), 2, "only the two OpenCode marks");
+}
+
+/// Before and after frames for background work (`TAB_BG_RAW`): 60 frames of 50 ms, then a still
+/// with reduced motion. Each file is `bg-{theme}-{percent}-{frame}.png`.
+#[test]
+#[ignore]
+fn tab_activity_background_shots() {
+    let dir = PathBuf::from(std::env::var_os("TAB_BG_RAW").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut gfx = Gfx::new();
+    for (theme, pal) in [("dark", &DARK), ("light", &LIGHT)] {
+        for percent in [100, 200] {
+            let prefix = format!("bg-{theme}-{percent}");
+            let scale = percent as f32 / 100.;
+            let mut tabs = background_samples();
+            let mut anim = Animator::new();
+            let (mut bmp, _) = render(&mut tabs, &mut gfx, pal, 1180., scale, &mut anim);
+            for frame in 0..60 {
+                tabs.activity.elapsed = Duration::from_millis(50 * frame);
+                if let Some(bounds) = tabs.activity.bounds() {
+                    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                    assert!(tabs.activity.repaint(&mut p, pal, bounds, |_| {}));
+                }
+                bmp.write_png(&dir.join(format!("{prefix}-{frame:02}.png"))).unwrap();
+            }
+            anim.set_policy(Policy::Never);
+            render(&mut tabs, &mut gfx, pal, 1180., scale, &mut anim)
+                .0
+                .write_png(&dir.join(format!("{prefix}-still.png")))
+                .unwrap();
         }
     }
 }

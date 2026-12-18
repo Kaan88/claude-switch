@@ -158,6 +158,11 @@ impl Rest {
         self.asleep.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn put_asleep(&mut self, asleep: Asleep) {
+        self.asleep = Some(asleep);
+    }
+
     pub(crate) fn take_asleep(&mut self) -> Option<Asleep> {
         self.asleep.take()
     }

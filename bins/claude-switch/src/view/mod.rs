@@ -477,6 +477,27 @@ impl Pane {
         self.named_ms
     }
 
+    /// Tests outside the view: a background shell as the records give it, running or ended.
+    #[cfg(test)]
+    pub(crate) fn set_background_shell(&mut self, id: &str, running: bool) {
+        use claude_switch_core::transcript::{BackgroundShell, ItemId, ShellKind, ShellStatus};
+        let status = if running { ShellStatus::Running } else { ShellStatus::Finished(Some(0)) };
+        match self.model.shells.iter_mut().find(|s| s.id == id) {
+            Some(shell) => shell.status = status,
+            None => self.model.shells.push(BackgroundShell {
+                kind: ShellKind::Command,
+                tool: ItemId { offset: u64::MAX / 2, block: 0 },
+                id: id.into(),
+                command: id.into(),
+                output: String::new(),
+                status,
+                start_ms: None,
+                end_ms: None,
+            }),
+        }
+        self.model.recount();
+    }
+
     /// See [`Pane::attached_at`]: `None` until the session is verified.
     pub(crate) fn attached_at(&self) -> Option<u64> {
         self.attached_at

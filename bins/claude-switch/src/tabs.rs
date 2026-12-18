@@ -188,26 +188,57 @@ impl OpenCodeWork {
     }
 }
 
+/// Why a tab's mark turns (`Tab::busy`, `activity::Mark`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Busy {
+    /// A turn runs: Claude or OpenCode is answering.
+    Turn,
+    /// No turn, but work the session started runs on: a background shell, a subagent, a monitor,
+    /// an MCP task or a launch that has not reported; for OpenCode a shell or script it runs on.
+    /// The mark turns slower and dimmer (docs/DESIGN.md, "Terminal tabs").
+    Background,
+}
+
 impl Tab {
     pub(crate) fn working(&self, shown: bool) -> bool {
+        self.busy(shown).is_some()
+    }
+
+    /// Reads only what the tab already holds in memory: cheap enough for every tab on every frame.
+    pub(crate) fn busy(&self, shown: bool) -> Option<Busy> {
         if self.codex || self.signing_in || self.memory.asleep().is_some() {
-            return false;
+            return None;
         }
         if let Some(chat) = &self.opencode_chat {
-            return chat.running();
+            return if chat.running() {
+                Some(Busy::Turn)
+            } else {
+                chat.background_running().then_some(Busy::Background)
+            };
         }
         // A parked chat or --session hint does not follow the terminal.
         if self.opencode.is_some() || self.term.ended.is_some() {
-            return false;
+            return None;
         }
-        if let Some(stream) = &self.stream {
-            return !stream.ended && stream.session.turn().is_some();
-        }
-        // Background terminal-backed Chat tabs do not continuously tick their gate.
-        if shown && let Some(pane) = self.pane.as_ref().filter(|p| p.chat.enabled) {
-            return pane.chat.turn_running();
-        }
-        self.attention.working
+        let turn = if let Some(stream) = &self.stream {
+            if stream.ended {
+                return None;
+            }
+            stream.session.turn().is_some()
+        } else if shown && let Some(pane) = self.pane.as_ref().filter(|p| p.chat.enabled) {
+            // Background terminal-backed Chat tabs do not continuously tick their gate.
+            pane.chat.turn_running()
+        } else {
+            self.attention.working
+        };
+        if turn { Some(Busy::Turn) } else { self.background_open().then_some(Busy::Background) }
+    }
+
+    /// The background work that holds sleep (`tab_memory::sleep_hold`): the stream session's own
+    /// count, or what the chat side panel lists from the transcript (`goal::background_hold`).
+    fn background_open(&self) -> bool {
+        self.stream.as_ref().is_some_and(|st| st.session.background_hold().is_some())
+            || self.pane.as_ref().is_some_and(|pane| crate::view::chat::goal::background_hold(pane).is_some())
     }
 
     pub fn flip_label(&self) -> &'static str {
@@ -815,6 +846,7 @@ pub fn draw(
                 || t.handover_waiting().is_some()
                 || t.auto.waiting_status(t.resume_id.as_deref()).is_some()
         });
+        let busy = tab.and_then(|t| t.busy(s.active));
         let glyph = activity::Mark {
             icon,
             x: gx,
@@ -822,7 +854,8 @@ pub fn draw(
             top: 0.,
             under,
             waiting,
-            working: tab.is_some_and(|t| t.working(s.active)),
+            working: busy.is_some(),
+            background: busy == Some(Busy::Background),
             ink: if s.active { pal.accent } else { pal.muted },
         };
         glyph.paint(p, pal, phase);

@@ -633,11 +633,20 @@ checks size and modification time and reads only changed files. A resting prompt
 activity even if Claude restored the text. OpenCode chat lights and turns the dotted sphere
 only while a connected, loaded session runs or stops; otherwise the same sphere rests unlit, at
 the same size and place. An OpenCode terminal has no live session signal.
+After a turn, the mark keeps turning while the session has background work open (`Tab::busy`):
+for Claude what holds sleep (`goal::background_hold`: a background shell, a subagent, an MCP task
+or a launch that has not reported, from the records the chat side panel lists; a JSON tab's own
+count), for OpenCode chat a shell or script its side panel lists as running. Background work only
+looks different at a glance (decided 2026-12-18): the star turns at half the pace (3 s a cycle),
+smaller and fainter, and the sphere's lights move at half the pace at half the strength. Its tooltip
+says "Background work runs". A sleeping or ended tab never turns. Nothing new is read per frame:
+a hidden tab whose mark turns reads its records every three seconds (otherwise every 30), so a job
+a turn started is known when the turn ends, and its end soon after.
 The waiting badge and goal ring remain independent. One 50 ms timer batches moving marks into
 one draw clipped to their individual squares. That draw preserves other animation regions,
 including the terminal cursor row. An overlay covering the strip pauses the timer until the
 strip is clear. Reduced motion holds a lit sphere or a full
-six-lobed star, distinct from the thin idle star.
+six-lobed star, distinct from the thin idle star; background work holds them smaller and fainter.
 
 - **The first tab** is "Sessions": the list and the details, always there, never closed.
 - **A terminal tab** holds the program in a pseudo-terminal (`mdshared-pty`, ConPTY), its screen with

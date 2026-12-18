@@ -220,6 +220,12 @@ pub trait ChatPane {
     /// True while a turn is currently running in OpenCode.
     fn running(&self) -> bool;
 
+    /// True while no turn runs but a shell or script OpenCode started runs on (its side panel's
+    /// shells, `opencode_chat::session::jobs`): the tab's ball stays lit, dimmer.
+    fn background_running(&self) -> bool {
+        false
+    }
+
     /// Number of unsent or uncertain messages whose loss closing this tab should warn about.
     fn unsent_count(&self) -> usize {
         self.attach().unsent.len()
@@ -257,6 +263,8 @@ pub struct StubPane {
     pub draft: DraftText,
     pub title: Option<String>,
     pub running: bool,
+    /// See [`ChatPane::background_running`].
+    pub background: bool,
     pub demo: bool,
     pub focused: bool,
     pub pressed: bool,
@@ -269,6 +277,7 @@ impl StubPane {
             draft: draft.unwrap_or_default(),
             title: None,
             running: false,
+            background: false,
             demo,
             focused: false,
             pressed: false,
@@ -404,6 +413,10 @@ impl ChatPane for StubPane {
 
     fn running(&self) -> bool {
         self.running
+    }
+
+    fn background_running(&self) -> bool {
+        self.background
     }
 }
 
