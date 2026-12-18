@@ -54,6 +54,21 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Worker jobs don't show up in the OpenCode chat** (owner, 2026-12-18, later; seen in the OpenCode session
+  "idm port work"). Two causes:
+  - The Workers tab reads only `%TEMP%\claude-workers` (`bridge::folder()`). Since 2026-12-18 OpenCode's
+    `cliworkers` MCP server runs the native `workers-bridge.exe` with
+    `WORKERS_STATE_DIR=~/.config/opencode/worker-bridge/state` (`~/.config/opencode/opencode.json`), so its jobs
+    (for example `job_gew_1-synthetic-state-fixture-roundtri`) never reach the tab. Read every configured bridge
+    state folder: `WORKERS_STATE_DIR` from OpenCode's and Claude Code's MCP settings, plus the default.
+  - The OpenCode chat never links a worker job to its call. The calls come from Code Mode scripts
+    (`tools.cliworkers.run(...)` inside one `execute` call, shown only as an inner row of a "Script" card, often
+    rolled into "N more calls"), or as a direct `cliworkers_run` tool. Claude tabs read the job from the
+    transcript's MCP task and show it under background work with live state and a link to the Workers tab
+    (`worker_calls.rs`, `transcript/background.rs`). Do the same for OpenCode: take the job id from the `run`
+    call's answer ("started job_… on worker …"), show the job from its bridge state file in the working line and
+    the background list, and link it to the Workers tab.
+
 - **Claude's tab mark should turn while background work runs** (owner, 2026-12-18, later). Today the star turns
   only while a turn runs (`Tab::working`, `tabs.rs:192`: the chat gate's `turn_running()` or `attention.working`),
   so it stops as soon as a turn ends, even with background shells, subagents or monitors still going. The owner
