@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "claude-switch-core"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "claude-cli-compat",
  "libc",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "claude-switch-stream"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "libc",
  "serde_json",
