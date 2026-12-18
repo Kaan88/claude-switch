@@ -21,6 +21,13 @@ pub(super) fn command(rows: &[String]) -> Option<Vec<String>> {
     // Every row is the gutter's: `│ text`, or a lone `│` for a blank line.
     let lines: Vec<&str> =
         rows.iter().map(|row| if row == "│" { Some("") } else { row.strip_prefix("│ ") }).collect::<Option<_>>()?;
+    // A row the CLI put in place of rows it left out (`… +3 lines (ctrl+o to see more)`, a pager's
+    // `↑`): the code is not all there, even when what is left would still read as one call.
+    let elided = |line: &&str| {
+        let line = line.trim_start();
+        line.starts_with('…') || line.starts_with('↑') || line.contains("ctrl+o to")
+    };
+    lines.iter().all(|line| !elided(line)).then_some(())?;
     // A row break is a line break in the code or the dialog's wrap at a space; between tokens
     // either is blank. Inside a string only the wrap can be, and its lost space is not known.
     let code = lines.join("\n");
@@ -69,13 +76,17 @@ pub(super) fn command(rows: &[String]) -> Option<Vec<String>> {
     }
     p.blank();
     p.punct(')')?;
+    let before = p.rest;
     p.blank();
-    let _ = p.punct(';');
+    let ended = p.punct(';').is_some();
     p.blank();
-    // `const r = …; r`: the call's result, which does nothing more.
+    let broken = before[..before.len() - p.rest.len()].contains('\n');
+    // `const r = …; r`: the call's result, which does nothing more. Only after a `;` or a line
+    // break, as a statement of its own.
     if let Some(name) = name
         && !p.rest.is_empty()
     {
+        (ended || broken).then_some(())?;
         (p.ident()? == name).then_some(())?;
         p.blank();
         let _ = p.punct(';');
@@ -172,6 +183,7 @@ mod tests {
                 "│ auto mode blocks mkdir\"}); r",
             ],
             &["│ await tools.Bash({command: \"mkdir probe_blocked_one\"})"],
+            &["│ const r = await tools.Bash({command: \"mkdir probe_blocked_one\"})", "│ r"],
             &[
                 "│ const r = await tools.Bash({",
                 "│   description: \"x\",",
@@ -212,6 +224,16 @@ mod tests {
             &["│ const r = await tools.Bash({command: \"ls\",", "… +3 lines (ctrl+o to see more)"],
             &["│ const r = await tools.Bash({command: \"ls\"});", "r"],
             &["│ consta = await tools.Bash({command: \"ls\"})"],
+            // No `;` and no line break before the result.
+            &["│ const r = await tools.Bash({command: \"ls\"}) r"],
+            // A cut inside the description, or anywhere: the code is not all there.
+            &[
+                "│ const r = await tools.Bash({command: \"ls\", description: \"a",
+                "│ … +3 lines (ctrl+o to see more)",
+                "│ b\"}); r",
+            ],
+            &["│ const r = await tools.Bash({command: \"ls\", description: \"a", "│ ↑ 2 more", "│ b\"}); r"],
+            &["│ const r = await tools.Bash({command: \"ls\"});", "│ r", "│ … +1 line"],
             &["│ const r = tools.Bash({command: \"ls\"})"],
         ] {
             assert_eq!(command(&rows(drawn)), None, "{drawn:?}");
