@@ -78,6 +78,28 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Logged review findings (not blocking)
 
+Fable review of feature/stop-opencode-server-on-exit at fc68151b, 2026-12-18 (stopping the server Switch started; paths
+relative to `bins/claude-switch/src/`):
+
+- **Unlikely (low)** — `opencode_chat/link/exit.rs` `stop_started`. Between the identity and work checks and
+  `opencode service stop` there is a gap: the CLI stops whatever `service.json` names when it runs.
+- **Unlikely (low)** — `opencode_chat/link/service.rs` `start_opencode_service`. When the "before" read fails for
+  another reason than "not found", a server another app starts at the same moment can be noted as ours. Note nothing
+  unless the before read failed with "not found".
+- **Unlikely (low)** — `resume_tabs_side.rs` `others_running`. A Switch running on another data folder is not seen.
+- **Likely (low)** — `opencode_chat/link/exit.rs` `STARTED`. Kept in memory only: after an update restart the server
+  is orphaned (the new process never stops it), as it is when a second window started it and closes last.
+- **Unlikely (low)** — `opencode_chat/link/exit.rs`. A start still running at the quit is not noted.
+- **Unlikely (low)** — `opencode_chat/hub.rs:571`. It joins the start thread, which can sit up to 60 s in
+  `opencode service start`; check whether that join is on the quit path.
+- **Unlikely (low)** — `opencode_chat/link/exit.rs` `stop_started`. Only running jobs are asked for, and a 404 or 405
+  job list counts as no jobs.
+- **Unknown (low)** — `opencode_chat/link/exit.rs` `stop_started`. Live check: does a session waiting on a permission
+  prompt or a question show as not idle in `/api/session/active`? If not, the server is stopped under it.
+- **Likely (low)** — `main.rs:294`. The stop's outcome is dropped; add a debug log.
+- **Likely (low)** — `app/events.rs` `finish_exit`. No unit test covers the arm gating (restart, second window,
+  another window running).
+
 Fable re-check of feature/opencode-worker-jobs at a76d310c, 2026-12-18 (bridge state folders and worker jobs; paths
 relative to the repository):
 
