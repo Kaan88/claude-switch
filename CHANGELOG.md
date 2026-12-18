@@ -2,10 +2,6 @@
 
 ## Unreleased
 
-- An OpenCode chat's MCP list no longer stays at "Could not load MCP server status" when its one request was dropped or could not be queued while the chat caught up; it is asked again, and a refusal from the server still shows at once.
-- On macOS, menu and palette hints that are text show as written: "This tab, same session" read "This ⇥, same session", and a word that names a key (a folder called Home, say) turned into the key's symbol.
-- On macOS, a working Claude tab's star no longer shows a green emoji tile for one of its frames: that frame uses a thin eight-pointed star that takes the tab's colour.
-
 ## 0.1.28 (2026-12-18)
 
 - **Compact in place ("This tab, same session").** Settings › Handovers and the per-tab Hand over at… menu now offer **This tab, same session**, which runs `/compact` through the slash-command gate without starting a new session so Chrome tab groups and background jobs stay attached; token handover steps extend to 1M with model-specific per-tab hints, and **Claude Code's own compaction** reflects the account's `autoCompactEnabled` setting.
@@ -27,6 +23,9 @@
 - When Claude Workers runs Claude Code interactively (`claudeMode: "cli"`), a Claude Code update or put-back from Switch now waits until that version has passed the Workers check and every registered bridge carries the tested reader; otherwise it says why: no Workers result for that version yet, no registered bridge, or a bridge to update first. Workers in the default Print JSON mode are not affected. Switch only reads the bridge file and settings, never runs them.
 - While an OpenCode turn works, its working line says what runs now, such as "Running cargo test · 12s, and 2 more", or "Thinking". Shells still running come first in the side panel's Shells tab with their time, including shells OpenCode keeps running after the call that started them, and a finished group no longer says "Running 1 command".
 - The OpenCode chat's Agents tab and a subagent's header show the effort each subagent runs at beside its model, such as "gpt-6.3-astra · high": the variant OpenCode reports for that subagent's session, in OpenCode's own name ("no reasoning" for `none`), or "default" when it runs at the model's own default.
+- An OpenCode chat's MCP list no longer stays at "Could not load MCP server status" when its one request was dropped or could not be queued while the chat caught up; it is asked again, and a refusal from the server still shows at once.
+- On macOS, menu and palette hints that are text show as written: "This tab, same session" read "This ⇥, same session", and a word that names a key (a folder called Home, say) turned into the key's symbol.
+- On macOS, a working Claude tab's star no longer shows a green emoji tile for one of its frames: that frame uses a thin eight-pointed star that takes the tab's colour.
 
 ## 0.1.27 (2026-12-17)
 
