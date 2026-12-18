@@ -88,21 +88,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   drawn: `refused` is snapped after 1.5 s of quiet, and the dialogs in between read fine. A failed try's recordings
   are now kept beside the final ones (`<script>.try1` in the artifact): on the next occurrence look at its
   `refused.txt` and `log.txt` (the cursor of each snap).
-- **Windows test that once failed in a full run** (2026-12-17): `resume_tabs::tests::claude_restores_before_stalled_opencode_page_and_lookup_times_out`
-  (`bins/claude-switch/src/resume_tabs.rs:4560`, `row_text(0).contains("new session")` after Enter on the Retry
-  screen) failed once in the full Windows run on `fix/opencode-hide-magic-tags`'s ebc59608 while several builders
-  shared the machine; it passed 6/6 alone. Read so far: `wait_for_lookups` (`resume_tabs.rs:4359`) cannot return
-  before a finished lookup has drawn, since the drain that ends `Running` draws in the same call; it returns as soon
-  as the lookup ends in any state. So the retried lookup most likely ended as Retry or Confirm instead: its budget is
-  the test's 1 s (`test_opencode_budget`), and a drain more than 1 s after the job ended starts a second lookup that
-  has no scripted `/api/session` answer (the fake server's 404). Make the assertion print the row and the toast, then
-  check which; don't loosen the test.
-- **Linux test that once failed in CI** (2026-12-18): `opencode_chat::hub::tests::second_overflow_real_chat_recovers_after_drain`
-  (`bins/claude-switch/src/opencode_chat/hub/tests.rs:170`, "startup did not settle" in `wait_for_chat_startup`)
-  failed once in GitHub's linux job on #127's head 8f969f78 (run 50201531841), which touches only `view/ui/unread*`;
-  the re-run of the failed job passed. The last status had `run: Broken` and `mcp: Error("Could not load MCP server
-  status.")`, so the wait could never end: find why the fake server's MCP status request failed under load. Don't
-  loosen the test.
 
 ## Logged review findings (not blocking)
 
