@@ -288,6 +288,18 @@ through `tools/opencode-record/live.py` only.
    on its way, Send now waits for it. Held is worked out from the waiting messages and whether
    the session stands still, never kept per message. After a step that fails at the provider,
    OpenCode goes on with what waits (checked on 2.5.1), so that is not held.
+8. **A server Switch started stops with Switch** (owner, 2026-12-18). Only the one **Start server**
+   started in this process: its pid and instance are read from `service.json` right after the start, and
+   not noted when the same server was registered before it (the start only found it running). The last
+   window's quit stops it with `opencode service stop`, after the window has gone and within five seconds,
+   so closing never waits on OpenCode. It is left running, without asking, when `service.json` names
+   another server by then (a restart from Settings, or another app's start), when `/api/session/active`
+   lists a session that is not idle (a turn, or one waiting to retry), when a listed session has a
+   background job, or when either cannot be read. An idle client elsewhere (another app, an OpenCode
+   terminal outside Switch) cannot be seen and loses the server; Switch's own OpenCode terminal tabs end
+   with the window anyway. Nothing is stopped for an update restart (the new process attaches to it), by
+   a second window that could not take the first window's place, while another process's update
+   restart is pending, or while another Switch window still runs (its tabs lock is held).
 
 ## Cut from the full plan (kept there)
 

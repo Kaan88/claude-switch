@@ -54,15 +54,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Stop the OpenCode server when Switch closes** (owner, 2026-12-18). Today a server Switch started with
-  **Start server** (`start_opencode_service`, `opencode_chat/link/service.rs`: `opencode service start`, detached)
-  keeps running after Switch exits. Shut it down on exit (`opencode service stop`, or the service's own shutdown
-  call), within OPENCODE-CHAT.md decision 2: only a server this Switch started (remember that it did, e.g. its pid or
-  `service.json` instance), never one it only attached to, since another app or an OpenCode terminal may be using
-  it. Decide what happens while a turn, a background shell or a terminal tab still uses it: ask, wait, or leave it
-  running. Take care with the second-window and restart paths (an updater restart or a second window must not stop
-  the server the next instance attaches to), and make the stop bounded so closing never hangs.
-
 - **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
@@ -470,6 +461,14 @@ Memory, CPU, sessions, first checks:
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **Stop the OpenCode server when Switch closes** (owner, 2026-12-18; `opencode_chat/link/exit.rs`,
+  `start_opencode_service`, `finish_exit`, `resume_tabs_side::others_running`). The server registered after **Start
+  server** is noted by pid and instance (only when it differs from what was registered before the start); the last
+  window's quit, not an update restart, stops it after the window has gone with `opencode service stop`, within five
+  seconds, unless it is another server by then or reports a running or retrying session or a background job.
+  OPENCODE-CHAT.md decision 8. Checked by unit tests against the fake server with a fake stop; never run against the
+  real service.
 
 - **Worker jobs in the OpenCode chat and every bridge state folder in Workers** (owner, 2026-12-18;
   `bridge::folders`, `bridge_folders.rs`, `opencode_chat/session/worker_runs.rs`, `view/opencode/workers.rs`,

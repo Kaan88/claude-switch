@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **OpenCode's background server stops with Switch when Switch started it.** A server started with **Start server** is stopped when you close the last Switch window, unless a turn, a retry or a background shell still runs on it, or it was restarted or replaced meanwhile. A server Switch only connected to is never stopped, and neither an update restart nor closing a second window stops anything. Closing waits at most five seconds for it, after the window has gone.
+
 ## 0.1.28 (2026-12-18)
 
 - **Compact in place ("This tab, same session").** Settings › Handovers and the per-tab Hand over at… menu now offer **This tab, same session**, which runs `/compact` through the slash-command gate without starting a new session so Chrome tab groups and background jobs stay attached; token handover steps extend to 1M with model-specific per-tab hints, and **Claude Code's own compaction** reflects the account's `autoCompactEnabled` setting.

@@ -290,6 +290,8 @@ fn main() {
     // The window is gone; JSON tabs' processes are still being ended (a clean end, then the hang
     // rule): wait for that, bounded, so none is left running unseen (docs/JSON-MODE.md, "Ending").
     claude_switch_stream::child::ending::wait(stream_tab::QUIT_WAIT);
+    // The OpenCode server this window started, when the quit armed it; bounded.
+    let _ = opencode_chat::link::exit::stop_on_exit();
     if let Err(e) = result {
         eprintln!("claude-switch: {e}");
         std::process::exit(1);

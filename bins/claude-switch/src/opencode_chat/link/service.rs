@@ -440,10 +440,18 @@ fn is_major_2(version: &str) -> bool {
 
 /// Starts the shared OpenCode service (`opencode service start`) without a console window,
 /// using the same sanitized child environment as [`crate::opencode_tab::launch`].
+///
+/// The server it registers is noted as this process's own, unless the same one was registered
+/// before the start, so that the quit can stop it ([`super::exit`]).
 pub fn start_opencode_service() -> Result<(), String> {
     let program = opencode_cli::find_program().ok_or_else(|| "OpenCode is not installed.".to_owned())?;
     let cmd = start_service_command(&program);
-    opencode_cli::run(cmd, &["service", "start"], START_TIMEOUT).map(|_| ()).map_err(|err| format_start_error(&err))
+    let path = default_registration_path();
+    let before = path.as_deref().and_then(super::exit::read_identity);
+    opencode_cli::run(cmd, &["service", "start"], START_TIMEOUT).map_err(|err| format_start_error(&err))?;
+    let after = path.as_deref().and_then(super::exit::read_identity);
+    super::exit::note_started(super::exit::started_identity(before, after));
+    Ok(())
 }
 
 fn format_start_error(raw: &str) -> String {
