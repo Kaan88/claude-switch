@@ -9,14 +9,14 @@ claude-cli-compat = { path = "../../crates/claude-cli" }
 claude-switch-core = { path = "../../crates/core" }
 opencode-cli = { path = "../../crates/opencode" }
 claude-switch-stream = { path = "../../crates/stream" }
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7", features = ["host-shadow", "client-margin", "term"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7", features = ["exchange-required"] }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6", features = ["host-shadow", "client-margin", "term"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6", features = ["exchange-required"] }
 # HTTPS downloads for the app and Claude Code updaters.
-mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7" }
-mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7" }
-mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7" }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7" }
-mdshared-highlight = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7" }
+mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6" }
+mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6" }
+mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6" }
+mdshared-highlight = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6" }
 mdview-preview = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "3061d5d05b16b0821cbf9c28635aafcf404d0a0b" }
 mdview-render = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "3061d5d05b16b0821cbf9c28635aafcf404d0a0b" }
 mdview-core = { git = "https://github.com/Kaan88/markdown-viewer-rs", rev = "3061d5d05b16b0821cbf9c28635aafcf404d0a0b" }
@@ -46,7 +46,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Notices through the desktop's notification server (`tray_linux.rs`); Windows shows tray balloons.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4d70dabe9669e4402e03d388995da098cfd040a7", features = ["notify"] }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6", features = ["notify"] }
 # Pictures from the Wayland clipboard (Chat's paste). Already in the build through arboard.
 wl-clipboard-rs = "0.9.3"
 
