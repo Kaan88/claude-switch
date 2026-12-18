@@ -44,7 +44,15 @@ pub fn composer(screen: &vt100::Screen, expected: &str) -> bool {
     let (_, width) = screen.size();
     let lines: Vec<_> = screen.rows(0, width).collect();
     let (row, col) = screen.cursor_position();
-    let row = usize::from(row);
+    // ConPTY can leave a hidden cursor at the last repaint (spinner or
+    // footer). In that case require the named editor at the screen bottom.
+    let hidden = cfg!(any(windows, test)) && screen.hide_cursor() && usize::from(row) + 3 != lines.len();
+    let row = if hidden {
+        let Some(last) = lines.len().checked_sub(3) else { return false };
+        last
+    } else {
+        usize::from(row)
+    };
     let Some(footer) = lines.get(row + 2) else { return false };
     let footer = footer.trim();
     if !(footer.starts_with("⏵⏵ don't ask on") || footer.starts_with("⏵⏵ auto mode on"))
@@ -54,9 +62,12 @@ pub fn composer(screen: &vt100::Screen, expected: &str) -> bool {
         return false;
     }
     let Some(top) = lines[..row].iter().rposition(|s| rule(s)) else { return false };
+    if hidden && !named_rule(&lines[top]) {
+        return false;
+    }
     let Some(first) = lines[top + 1].strip_prefix(['>', '❯']) else { return false };
     if expected.is_empty() {
-        return top + 1 == row && col == 2 && first.trim().is_empty();
+        return top + 1 == row && (hidden || col == 2) && first.trim().is_empty();
     }
     first
         .chars()
@@ -75,6 +86,29 @@ pub fn paste(text: &str) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_conpty_cursor_needs_a_named_bottom_editor_and_matching_input() {
+        let mut parser = Parser::new(40, 120, 0);
+        let draw = |title: &str, input: &str, cursor: &str| {
+            format!("\x1b[2J\x1b[?2004h\x1b[?25l\x1b[37;1H────────{title}─\r\n❯\u{a0}{input}\r\n────────────\r\n  ⏵⏵ don't ask on (shift+tab to cycle)\x1b[{cursor}H")
+        };
+        parser.process(draw(" Gateway ", " ", "40;120").as_bytes());
+        assert!(composer(parser.screen(), ""));
+        parser.process(draw(" Worker CI ", " ", "35;7").as_bytes());
+        assert!(composer(parser.screen(), ""));
+        parser.process(draw(" Worker CI ", "hello", "35;7").as_bytes());
+        assert!(!composer(parser.screen(), ""));
+        assert!(composer(parser.screen(), "hello"));
+        assert!(!composer(parser.screen(), "other"));
+        parser.process(b"\x1b[40;1H\x1b[2KApprove?");
+        assert!(!composer(parser.screen(), "hello"));
+        parser.process(draw("", " ", "40;120").as_bytes());
+        assert!(!composer(parser.screen(), ""));
+        parser.process(draw(" Worker CI ", " ", "35;7").as_bytes());
+        parser.process(b"\x1b[?25h");
+        assert!(!composer(parser.screen(), ""));
+    }
 
     #[test]
     fn requires_current_composer_and_matching_echo_even_in_fullscreen() {

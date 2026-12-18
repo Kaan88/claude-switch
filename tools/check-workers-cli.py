@@ -1,4 +1,5 @@
 """Real interactive CLI, fake model. No user account, remote model or API credentials."""
+from contextlib import contextmanager
 import http.server
 import json
 import os
@@ -98,12 +99,29 @@ def check(exe, probe, version, mode, root, server):
         server.shutdown()
 
 
+@contextmanager
+def probe_directory():
+    folder = tempfile.TemporaryDirectory()
+    try:
+        yield folder.name
+    finally:
+        # Windows may briefly retain the probe's working directory after exit.
+        for attempt in range(6):
+            try:
+                folder.cleanup()
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                    raise
+                time.sleep(0.1 * 2**attempt)
+
+
 if __name__ == "__main__":
     exe, probe = map(lambda p: Path(p).resolve(strict=True),sys.argv[1:3])
     version = sys.argv[3]
     ids = set()
     for mode in ("dontAsk","auto"):
-        with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1",0),Endpoint) as server:
+        with probe_directory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1",0),Endpoint) as server:
             ids.add(check(exe,probe,version,mode,Path(tmp),server))
     if len(ids) != 1:
         raise RuntimeError("reader changed during probe")
