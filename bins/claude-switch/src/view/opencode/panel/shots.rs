@@ -806,9 +806,20 @@ fn opencode_compact_shots() {
             // Tall enough for both agent cards: the second runs at the model's default.
             ("agents-tall", Side::Agents),
             ("agent", Side::Agents),
+            // A gateway's long model id and a long task: the effort and state still show.
+            ("agent-long", Side::Agents),
         ] {
             pane.panel.side = Some(side);
-            if kind == "agent" {
+            if kind == "agent-long" {
+                let mut rows = (*pane.status.panels.children).clone();
+                rows[0].model.as_mut().unwrap().id = "anthropic/claude-sonnet-4-5-20250929-gateway-preview".into();
+                rows[0].title = "Review Windows recycle operations across every file manager path, including \
+                    network shares, long paths, junctions and files that vanish mid-operation\nSecond line"
+                    .into();
+                pane.status.panels.children = rows.into();
+                pane.model.compact = Some(pane.status.panels.children.clone());
+            }
+            if kind.starts_with("agent") && kind != "agents-tall" {
                 pane.model.agent = Some("ses_review".into());
                 pane.status.panels.viewing = Some("ses_review".into());
                 pane.model.set_items(vec![answer("I’ll trace the Windows recycle operation through the file manager."),tool("Read","src/windows.rs",None,ToolState::Ok,None),tool("Bash","cargo test recycle",None,ToolState::Running,None),answer("The file manager checks the selection before dispatch. I’m checking what happens when a selected file disappears.")].into_iter().enumerate().map(|(i,kind)|(ItemId{offset:i as u64+1,block:0},Item{kind,timestamp:None})));

@@ -778,25 +778,24 @@ impl Ui {
             // An agent of a workflow run is named by its label there, and its state is the run's.
             let flow = shown.is_none().then(|| super::chat::side::agent_header(m, agent)).flatten();
             let child = m.compact.as_ref().and_then(|rows| rows.iter().find(|r| r.id == *agent));
-            let label = child.map(|r| {
-                let model = r.model.as_ref().map(|m| format!(" · {} · {}", m.id, m.effort())).unwrap_or_default();
-                format!("{} · {}{model} · {:?} · Read only", r.name, r.title, r.state)
-            });
+            let header = child.map(|r| (r.header(), r.state.active()));
             let title = shown
                 .and_then(|a| a.description.as_deref())
                 .or(flow.as_ref().map(|(label, ..)| label.as_str()))
-                .or(label.as_deref())
+                .or(header.as_ref().map(|((title, _), _)| title.as_str()))
                 .unwrap_or(agent);
             // The agent's state after its task, in the same words as Details and the Agents page.
             let state = shown
                 .map(|a| m.agent_status(a))
                 .map(|s| (format!("{}  {}", s.mark(), s.word), s.active()))
-                .or(flow.as_ref().map(|(_, mark, word, active)| (format!("{mark}  {word}"), *active)));
+                .or(flow.as_ref().map(|(_, mark, word, active)| (format!("{mark}  {word}"), *active)))
+                .or(header.as_ref().map(|((_, facts), active)| (facts.clone(), *active)));
             let room = (width - 72.0).max(1.0);
             let word = state.as_ref().map_or(0.0, |(label, _)| p.measure(Face::Ui, 12.0, label) + 14.0);
             let used = p.measure(Face::Semibold, 13.0, title).min((room - word).max(room * 0.5));
             p.text(Face::Semibold, 13.0, x + 72.0, top + 13.0, title, pal.text, used);
-            if let Some((label, active)) = state.filter(|_| word < room) {
+            // An OpenCode agent's state, model and effort keep at least half the line.
+            if let Some((label, active)) = state.filter(|_| word < room || header.is_some()) {
                 let ink = if active { pal.accent } else { pal.muted };
                 p.text(Face::Ui, 12.0, x + 72.0 + used + 14.0, top + 13.0, &label, ink, room - used - 14.0);
             }
