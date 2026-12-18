@@ -6,7 +6,12 @@
 2. `cli-compat.yml` checks the newest **released** Switch code. It drives the
    installed Claude Code against a loopback fixture in temporary profiles. It
    checks a queued follow-up, steering during a Read, and resume in both modes.
-   A probe mismatch prevents publication. Manual branch runs never publish.
+   A failed probe is run once more. A probe mismatch withholds only the
+   `workers:` line and opens a "Workers: no CLI reader pass" issue; Switch's own
+   `ok:` line depends on Switch's checks alone, and the version is still marked
+   as checked (rerun by hand after a fix). Manual branch runs never publish.
+   `workers-probe.yml` runs the same probe on changes to the reader against one
+   pinned Claude Code; raise its pin to a version this workflow has passed.
 3. A full pass adds `workers: <Claude version> <reader SHA-256>` next to the
    normal `ok:` entries in the GitHub release's `claude-code-ok.txt`. The
    optional mirror serves those bytes. Old clients ignore the extra key.
@@ -17,7 +22,10 @@
    script and reader source using LF endings. Add any new reader modules to
    `build.rs`. The ID is a compatibility label, not executable authentication.
 5. On a changed ID the publishing workflow proposes a pin and lockfile change
-   against `Kaan88/claude-workers`. Set the Switch Actions secret
+   against `Kaan88/claude-workers`: every `Cargo.toml` that pins
+   `claude-cli-compat` inline, every `Cargo.lock` that holds it and every
+   `claude-cli-reader.txt`, found by search; it fails when only some are found.
+   A rerun reuses a branch an earlier attempt pushed. Set the Switch Actions secret
    `WORKERS_PR_TOKEN` to a fine-grained token scoped to the Workers repository
    with Contents and Pull requests write. Without it, update the pin and
    reader file manually. Review Workers CI, merge and release Workers separately.
@@ -25,10 +33,16 @@
 6. At the install recheck, Switch reads the standard Workers file. For
    `claudeMode: "cli"` it requires the exact published ID in every registered
    `mcpServers.workers.command` binary in the primary and configured accounts.
-   Missing evidence, wrappers or an unknown bridge hold the update. Choose
-   Print JSON explicitly to stop using this gate. Standalone CLI updates,
-   custom configuration paths, already running processes and external
-   installers are outside Switch's control.
+   Missing evidence, wrappers or an unknown bridge hold the update, and the
+   notice says which. A missing Workers file means Print JSON mode; one that
+   cannot be read whole (Workers Desktop may be saving it) is read five times
+   over about a second, then holds the update with the reason. The file name
+   must be `workers-bridge.exe` (any case on Windows) or `workers-bridge`.
+   Choose Print JSON explicitly to stop using this gate. Not checked: the
+   OpenCode bridge copy `bridge\opencode-v1\workers-bridge.exe` and the
+   gateway, which also link the reader; standalone CLI updates, custom
+   configuration paths, already running processes and external installers
+   are outside Switch's control.
 
 ## Rollout and retest
 

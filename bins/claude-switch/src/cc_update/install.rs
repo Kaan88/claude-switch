@@ -574,14 +574,37 @@ pub const IN_SHELL: &str = if cfg!(windows) { "in PowerShell" } else { "in a ter
 pub const PROGRAM: &str = if cfg!(windows) { "claude.exe" } else { "claude" };
 
 /// The versions that count now, read from the address at the moment of asking (`Err`: it could
-/// not be read). Injected for tests.
-pub type Counting = Arc<dyn Fn() -> Result<Vec<Version>, String> + Send + Sync>;
+/// not be read, or Claude Workers holds the version). Injected for tests.
+pub type Counting = Arc<dyn Fn() -> Result<Vec<Version>, Refused> + Send + Sync>;
+
+/// Why [`Counting`] gave no versions.
+#[derive(Debug)]
+pub enum Refused {
+    /// The list could not be read now.
+    Unread(String),
+    /// The list was read, but Claude Workers in CLI mode holds this version: the whole reason,
+    /// said as it is (`cc_update/workers.rs`).
+    Workers(String),
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Unread(why)
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        Self::Unread(why.into())
+    }
+}
 
 fn still_counts(version: &Version, counting: &Counting) -> Result<(), String> {
     match counting() {
         Ok(now) if now.contains(version) => Ok(()),
         Ok(_) => Err(format!("{version} is no longer a version the compatibility check passes")),
-        Err(why) => Err(format!("the list of checked versions could not be read now ({why})")),
+        Err(Refused::Unread(why)) => Err(format!("the list of checked versions could not be read now ({why})")),
+        Err(Refused::Workers(why)) => Err(why),
     }
 }
 

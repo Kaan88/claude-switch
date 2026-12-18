@@ -340,7 +340,7 @@ pub fn counting(
         if let Some(target) = &target
             && seen.passed.iter().any(|v| v.to_string() == target.version)
         {
-            target.check(&bytes)?;
+            target.check(&bytes).map_err(super::install::Refused::Workers)?;
         }
         Ok(seen.passed)
     })
