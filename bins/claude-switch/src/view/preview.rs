@@ -1,5 +1,7 @@
-//! The same headless renderer as mdview-preview, embedded without its editor scroll protocol.
-//! Only pixels and coordinates cross the two toolkit revisions.
+//! The same headless renderer as the toolkit's mdshared-md-preview, embedded without its editor
+//! scroll protocol.
+//! The renderer comes from the same toolkit revision as the window; only pixels and coordinates
+//! cross between them.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -8,11 +10,11 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mdshared_md_core::model::{BlockKind, Document, SpanKind};
+use mdshared_md_preview::wire::MAX_SIDE;
+use mdshared_md_render::{DARK, DocumentRenderer, Hit, LIGHT, Options, Theme};
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::theme::Palette;
-use mdview_core::model::{BlockKind, Document, SpanKind};
-use mdview_preview::wire::MAX_SIDE;
-use mdview_render::{DARK, DocumentRenderer, Hit, LIGHT, Options, Theme};
 
 use super::links;
 
@@ -49,11 +51,11 @@ fn with_header_room(raw: &str) -> (Cow<'_, str>, Vec<u32>) {
         return (Cow::Borrowed(raw), Vec::new());
     }
     let mut out = String::with_capacity(raw.len() + 16);
-    let doc = mdview_core::parse(raw);
+    let doc = mdshared_md_core::parse(raw);
     let mut blocks = doc
         .blocks
         .iter()
-        .filter(|b| b.parent == mdview_core::model::NONE && matches!(b.kind, BlockKind::CodeBlock { .. }))
+        .filter(|b| b.parent == mdshared_md_core::model::NONE && matches!(b.kind, BlockKind::CodeBlock { .. }))
         .map(|b| b.line)
         .peekable();
     let mut inserted = Vec::new();
@@ -122,7 +124,7 @@ fn reply_decision(raw: &str, streaming: bool) -> Option<tags::Hidden> {
 }
 
 fn safe_document(raw: &str) -> Document {
-    let mut doc = mdview_core::parse(raw);
+    let mut doc = mdshared_md_core::parse(raw);
     // `base_dir: None` is not a no-I/O policy: the renderer still accepts absolute paths.
     // Keep alt text, but prevent even an attempted local read or remote image lookup.
     for image in &mut doc.images {
@@ -205,7 +207,7 @@ fn markdown_paths(doc: &Document, any: bool) -> Vec<(Range<usize>, String)> {
 }
 
 pub fn markdown_names(raw: &str) -> Vec<String> {
-    let doc = mdview_core::parse(raw);
+    let doc = mdshared_md_core::parse(raw);
     let mut names: Vec<_> = markdown_paths(&doc, false).into_iter().map(|(_, name)| name).collect();
     names.extend(doc.links.iter().filter(|l| !l.wiki).filter_map(|l| links::markdown_destination(doc.str(l.dest))));
     names
@@ -230,14 +232,14 @@ const QUOTE_ROOM: f32 = 32.0;
 /// The most rows a sent message's table may have to be rendered.
 const MAX_TABLE_ROWS: usize = 500;
 
-/// The most cells (rows times widest row) a sent message's table may have to be rendered. The
-/// pinned renderer scans every cell for each row separator (`mdview-render` `layout/table.rs:391`),
-/// which is quadratic in cell count (`~2 * cells^2`) during synchronous layout; capping rows at
-/// 500 and cells at 4,000 keeps layout fast on the window thread, and larger tables stay as typed.
+/// The most cells (rows times widest row) a sent message's table may have to be rendered. Layout
+/// is synchronous on the window thread (the older viewer renderer scanned every cell for each row
+/// separator, quadratic in cell count); capping rows at 500 and cells at 4,000 keeps it fast, and
+/// larger tables stay as typed.
 const MAX_TABLE_CELLS: usize = 4_000;
 
 /// The widest row the pinned renderer draws: it stops at column 200 (`MAX_COLUMNS` in
-/// `mdview-render`'s `layout/table.rs:26`, private there), so a wider row would lose cells.
+/// `mdshared-md-render`'s `layout/table.rs`, private there), so a wider row would lose cells.
 const MAX_TABLE_COLUMNS: usize = 200;
 
 /// Whether the renderer draws the table block `table` whole and within the synchronous layout cap.
@@ -580,8 +582,9 @@ fn align_and_dunders_core(
             *steps += 1;
             continue;
         }
-        // 3. Nested `Strong` inside an already-open `Strong` is flattened by `mdview-core`
-        // (`parse.rs:1841`), leaving no inner `Span` for `**__init__**` or `__one __init__ two__`.
+        // 3. Nested `Strong` inside an already-open `Strong` is flattened by `mdshared-md-core`
+        // (`parse/inline.rs`, `open_strong`), leaving no inner `Span` for `**__init__**` or
+        // `__one __init__ two__`.
         // Wait out synthetic whitespace in `shown` before testing the opener. Every suffix of a
         // rejected opener leads to the same word while `j` is here, so skip rechecking that run.
         if active_strong > 0
@@ -1032,7 +1035,7 @@ fn strip_containers(line: &str, containers: &[CodeContainer], line_no: u32) -> O
 fn code_containers(doc: &Document, lines: &[&str], block_idx: usize) -> Option<Vec<CodeContainer>> {
     let mut ancestors = Vec::new();
     let mut parent = doc.blocks[block_idx].parent;
-    while parent != mdview_core::model::NONE {
+    while parent != mdshared_md_core::model::NONE {
         let b = &doc.blocks[parent as usize];
         if matches!(b.kind, BlockKind::BlockQuote | BlockKind::Alert(_) | BlockKind::ListItem { .. }) {
             ancestors.push(b);
@@ -1201,11 +1204,11 @@ fn prose_break_lines(raw: &str) -> Vec<bool> {
     if line_count <= 1 {
         return breaks;
     }
-    let doc = mdview_core::parse(raw);
+    let doc = mdshared_md_core::parse(raw);
     let mut in_quote = vec![false; doc.blocks.len()];
     for (idx, b) in doc.blocks.iter().enumerate() {
         in_quote[idx] = matches!(b.kind, BlockKind::BlockQuote | BlockKind::Alert(_))
-            || (b.parent != mdview_core::model::NONE && in_quote[b.parent as usize]);
+            || (b.parent != mdshared_md_core::model::NONE && in_quote[b.parent as usize]);
     }
     let mut mark_idx = 0usize;
     for (idx, b) in doc.blocks.iter().enumerate() {
@@ -1315,7 +1318,7 @@ fn extent(r: &mut DocumentRenderer, doc: &Document, options: &Options) -> (f32, 
     (widest(doc, options, &lines), bottom, top)
 }
 
-fn widest(doc: &Document, options: &Options, lines: &[mdview_render::Rect]) -> f32 {
+fn widest(doc: &Document, options: &Options, lines: &[mdshared_md_render::Rect]) -> f32 {
     if doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::CodeBlock { .. })) {
         return options.width;
     }
@@ -1826,7 +1829,7 @@ mod tests {
 
     /// What a sent message would show, or `None` when it is drawn as typed.
     fn shown(raw: &str) -> Option<String> {
-        renderable(raw).map(|source| mdview_core::parse(&source).text.trim_end().to_owned())
+        renderable(raw).map(|source| mdshared_md_core::parse(&source).text.trim_end().to_owned())
     }
 
     #[test]
@@ -2052,7 +2055,9 @@ mod tests {
         raw.push_str(&" a*".repeat(depth));
         let source = typed_lines(&raw);
         let doc = safe_document(&source);
-        assert!(doc.spans.len() >= depth, "expected deep Emphasis nesting, got {}", doc.spans.len());
+        // The parser nests inline spans at most `MAX_MD_SPAN_DEPTH` (128) deep; the rest stays text.
+        let nested = depth.min(mdshared_md_core::limits::MAX_MD_SPAN_DEPTH);
+        assert!(doc.spans.len() >= nested, "expected deep Emphasis nesting, got {}", doc.spans.len());
         let (escape, work) = align_and_dunders_work(&source, &doc).unwrap();
         assert!(escape.is_empty());
         let bound = 2 * (source.len() + doc.text.len());
@@ -2437,7 +2442,7 @@ shot.png
     #[test]
     fn untrusted_media_and_engine_jobs_become_inert() {
         let source = "![alt](C:/example/private.png)\n\n```mermaid\nA --> B\n```\n\nInline $x$.";
-        let original = mdview_core::parse(source);
+        let original = mdshared_md_core::parse(source);
         assert!(original.blocks.iter().any(|b| matches!(b.kind, BlockKind::Diagram { .. })));
         assert!(original.spans.iter().any(|s| matches!(s.kind, SpanKind::Math { .. })));
         let doc = safe_document(source);

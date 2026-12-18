@@ -45,7 +45,7 @@ pub(super) fn preview_side(large: bool) -> u32 {
 /// Only dispatch those signatures here, never arbitrary documents or SVG.
 pub(super) fn decode_inline(bytes: &[u8]) -> io::Result<Image> {
     if matches!(image::sniff(bytes), image::Format::Gif | image::Format::WebP) {
-        let frame = mdview_render::decode_image(bytes).ok_or_else(|| io::Error::other("Invalid picture"))?;
+        let frame = mdshared_md_render::decode_image(bytes).ok_or_else(|| io::Error::other("Invalid picture"))?;
         Image::new(frame.width, frame.height, frame.rgba).ok_or_else(|| io::Error::other("Invalid dimensions"))
     } else {
         image::decode(bytes, Limits::DEFAULT).map_err(io::Error::other)

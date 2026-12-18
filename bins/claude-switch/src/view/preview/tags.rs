@@ -176,7 +176,7 @@ fn from_html(doc: &Document, block: usize) -> bool {
             scope = at;
             break;
         }
-        if b.parent == mdview_core::model::NONE {
+        if b.parent == mdshared_md_core::model::NONE {
             break;
         }
         at = b.parent as usize;
@@ -461,7 +461,7 @@ fn walk(source: &str, mut s: usize, text: &str, mut t: usize, wanted: &[usize], 
         match markup(&source[s..], c) {
             Some(n) if sc == ':' => {
                 // Exactly the emoji the shortcode became, nothing drawn after it.
-                let emoji = mdview_core::emoji::replace(&source[s..s + n]);
+                let emoji = mdshared_md_core::emoji::replace(&source[s..s + n]);
                 if emoji == source[s..s + n] || !text[t..].starts_with(&*emoji) {
                     break;
                 }
