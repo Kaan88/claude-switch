@@ -33,6 +33,14 @@ pub(crate) struct Activity {
     pub(super) elapsed: Duration,
 }
 
+impl Phase {
+    /// Both cycles at `t`, for drawing a mark at one moment.
+    #[cfg(test)]
+    pub(super) fn at(t: f32) -> Self {
+        Self { turn: t, background: t }
+    }
+}
+
 impl Activity {
     pub(super) fn phase(&self, motion: bool) -> Phase {
         if motion && !self.paused {

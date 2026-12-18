@@ -166,7 +166,7 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
         for x in [20., 20.25, 20.5, 20.75] {
             for pal in [&DARK, &LIGHT] {
                 let under = pal.title;
-                let mut draw = |icon, phase: Option<f32>, under: Rgb| {
+                let mut draw = |icon, phase: Option<f32>, background: bool, under: Rgb| {
                     let side = (40. * scale) as u32;
                     let mut bmp = Bitmap::new(side, side);
                     let mark = Mark {
@@ -177,20 +177,24 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
                         under,
                         ink: pal.muted,
                         working: phase.is_some(),
+                        background,
                         waiting: false,
                     };
                     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
                     p.fill(Rect::new(0., 0., 40., 40.), under);
-                    mark.paint(&mut p, pal, phase.unwrap_or(0.));
+                    mark.paint(&mut p, pal, activity::Phase::at(phase.unwrap_or(0.)));
                     let area = p.dev_rect(mark.area());
                     (bmp, area)
                 };
                 let diff = |px: &[u8]| (0..3).map(|i| px[2 - i].abs_diff(under[i])).max().unwrap();
                 // A grey star: ClearType fringes of a coloured one weigh one side more.
-                for phase in (0..30).map(|k| Some(k as f32 / 30.)).chain([None]) {
-                    let (bmp, _) = draw(Icon::Claude([128; 3]), phase, under);
+                for (phase, background) in (0..30)
+                    .flat_map(|k| [(Some(k as f32 / 30.), false), (Some(k as f32 / 30.), true)])
+                    .chain([(None, false)])
+                {
+                    let (bmp, _) = draw(Icon::Claude([128; 3]), phase, background, under);
                     let (cx, cy) = ink_centroid(&bmp, diff);
-                    let at = format!("{phase:?} {scale} {x} {cx} {cy}");
+                    let at = format!("{phase:?} {background} {scale} {x} {cx} {cy}");
                     // Whole-pixel snapping leaves at most half a pixel by ink_centre's own
                     // measure (white on black). Weighing the same pixels by their difference
                     // from the tab colour moves the centre by under 0.05 px more (0.03 with
@@ -199,16 +203,18 @@ fn tab_activity_star_stays_centred_and_idle_ball_matches() {
                 }
                 // Which pixels the ball covers, and how bright it gets. The grey ball
                 // never matches magenta, and its green channel is its own light.
-                let mut ball = |phase: Option<f32>| {
-                    let (bmp, area) = draw(Icon::OpenCode, phase, [255, 0, 255]);
+                let mut ball = |phase: Option<f32>, background: bool| {
+                    let (bmp, area) = draw(Icon::OpenCode, phase, background, [255, 0, 255]);
                     let px = bmp.pixels.as_chunks::<4>().0;
                     let mask: Vec<bool> = px.iter().map(|px| px[..3] != [255, 0, 255]).collect();
                     let brightest = px.iter().map(|px| px[1]).max().unwrap();
                     (mask, brightest, area, bmp.width as usize)
                 };
-                let (idle, idle_max, area, w) = ball(None);
-                let (working, working_max, _, _) = ball(Some(0.));
-                assert!(idle == working, "{scale} {x}");
+                let (idle, idle_max, area, w) = ball(None, false);
+                let (working, working_max, _, _) = ball(Some(0.), false);
+                let (jobs, jobs_max, _, _) = ball(Some(0.), true);
+                assert!(idle == working && jobs == working, "{scale} {x}");
+                assert!(idle_max < jobs_max && jobs_max < working_max, "{scale} {x}: background work lights it less");
                 assert!(idle.iter().any(|&m| m), "{scale} {x}");
                 for (i, _) in idle.iter().enumerate().filter(|(_, m)| **m) {
                     let (i, j) = ((i % w) as i32, (i / w) as i32);
