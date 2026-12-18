@@ -117,6 +117,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   the test's 1 s (`test_opencode_budget`), and a drain more than 1 s after the job ended starts a second lookup that
   has no scripted `/api/session` answer (the fake server's 404). Make the assertion print the row and the toast, then
   check which; don't loosen the test.
+- **Linux test that once failed in CI** (2026-12-18): `opencode_chat::hub::tests::second_overflow_real_chat_recovers_after_drain`
+  (`bins/claude-switch/src/opencode_chat/hub/tests.rs:170`, "startup did not settle" in `wait_for_chat_startup`)
+  failed once in GitHub's linux job on #127's head 8f969f78 (run 50201531841), which touches only `view/ui/unread*`;
+  the re-run of the failed job passed. The last status had `run: Broken` and `mcp: Error("Could not load MCP server
+  status.")`, so the wait could never end: find why the fake server's MCP status request failed under load. Don't
+  loosen the test.
 
 ## Logged review findings (not blocking)
 
