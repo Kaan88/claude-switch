@@ -126,6 +126,9 @@ pub(super) struct Unread {
     /// The host's word that the conversation is read in (an OpenCode chat: its history loaded);
     /// `None` takes the model's.
     ready: Option<bool>,
+    /// A test's own "now" (Unix seconds): the line's words never depend on the wall clock there.
+    #[cfg(test)]
+    now: Option<i64>,
 }
 
 impl Unread {
@@ -277,6 +280,22 @@ impl Unread {
         None
     }
 
+    /// Unix seconds now, or the time a test fixed.
+    fn clock(&self) -> impl Fn() -> i64 + use<> {
+        let fixed = self.fixed_now();
+        move || fixed.unwrap_or_else(|| (crate::list::now_ms() / 1000) as i64)
+    }
+
+    #[cfg(test)]
+    fn fixed_now(&self) -> Option<i64> {
+        self.now
+    }
+
+    #[cfg(not(test))]
+    fn fixed_now(&self) -> Option<i64> {
+        None
+    }
+
     /// The line's words, said again when the day they were said on is over.
     fn label(&mut self, now: i64) -> Option<&str> {
         let State::Placed { secs, label, until, .. } = &mut self.state else { return None };
@@ -320,13 +339,18 @@ fn label(at: Civil, today: Civil) -> String {
     format!("Unread since {}", super::paint::message_time(at, today))
 }
 
+/// Where the words go across `body`: their left edge and width, centred.
+fn span(p: &mut Painter, body: Rect, label: &str) -> (f32, f32) {
+    let room = (body.w - 12.0).max(0.0);
+    let text = (p.measure(Face::Ui, 12.0, label) + 2.0).min(room);
+    (body.cx() - text / 2.0, text)
+}
+
 /// The line across the conversation with its words in the middle, as the handover's line is
 /// drawn: hairlines in the line colour, the words muted.
 fn paint(p: &mut Painter, pal: &Palette, body: Rect, y: f32, label: &str) {
     let cy = y + UNREAD_H / 2.0;
-    let room = (body.w - 12.0).max(0.0);
-    let text = (p.measure(Face::Ui, 12.0, label) + 2.0).min(room);
-    let x = body.cx() - text / 2.0;
+    let (x, text) = span(p, body, label);
     super::handover::rule(p, pal, body, cy, x, text);
     p.text(Face::Ui, 12.0, x, cy, label, pal.muted, text);
 }
@@ -376,7 +400,8 @@ impl super::Ui {
 
     /// After a layout of the rows: where the line went, and what the conversation showed.
     pub(super) fn unread_laid_out(&mut self, marker: &Marker, m: &Model) {
-        self.unread.placed(marker.place, marker.at, m, || (crate::list::now_ms() / 1000) as i64);
+        let now = self.unread.clock();
+        self.unread.placed(marker.place, marker.at, m, now);
         if self.page == super::Page::Conversation {
             self.unread.drawn(m);
         }
@@ -394,7 +419,8 @@ impl super::Ui {
         if y + UNREAD_H <= body.y || y >= body.bottom() {
             return;
         }
-        let Some(label) = self.unread.label((crate::list::now_ms() / 1000) as i64) else { return };
+        let now = self.unread.clock()();
+        let Some(label) = self.unread.label(now) else { return };
         let clip = p.clip(body);
         paint(p, pal, body, y, label);
         p.restore(clip);

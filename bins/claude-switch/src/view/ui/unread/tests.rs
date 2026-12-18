@@ -5,7 +5,7 @@ use std::time::Instant;
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, ToolState};
 use mdshared_app::fmt::Civil;
 use mdshared_text::Bitmap;
-use mdshared_ui::gfx::{Gfx, Painter, Rect};
+use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 use mdshared_ui::theme::DARK;
 
 use super::super::Ui;
@@ -20,6 +20,12 @@ fn id(n: u64) -> ItemId {
 
 fn stamp(minute: u32) -> Option<String> {
     Some(format!("2026-12-17T19:{minute:02}:00Z"))
+}
+
+/// "Now" for every Ui here, just after the newest stamp: the line's words never follow the wall
+/// clock (a run past midnight added the date and moved the words under the pixel looked at).
+fn now() -> i64 {
+    timestamp_ms("2026-12-17T19:59:00Z").unwrap() / 1000
 }
 
 fn prompt(text: &str, minute: u32) -> Item {
@@ -78,6 +84,7 @@ fn end(m: &Model) -> Option<ItemId> {
 fn chat() -> Ui {
     let mut ui = Ui::default();
     ui.set_chat(true);
+    ui.unread.now = Some(now());
     ui
 }
 
@@ -99,8 +106,7 @@ fn top_of(ui: &Ui, item: ItemId) -> f32 {
 
 fn expected_label(minute: u32) -> String {
     let secs = timestamp_ms(stamp(minute).as_deref().unwrap()).unwrap() / 1000;
-    let today = crate::local_clock::at((crate::list::now_ms() / 1000) as i64);
-    label(crate::local_clock::at(secs), today)
+    label(crate::local_clock::at(secs), crate::local_clock::at(now()))
 }
 
 #[test]
@@ -355,20 +361,70 @@ fn the_line_is_drawn_as_the_handover_line_is() {
     let bitmap = draw_on(&mut ui, &mut m, 400.0);
     let body = ui.shown_body();
     let cy = body.y + ui.unread_top().unwrap() - ui.offset + UNREAD_H / 2.0;
-    let pixel = |x: f32, y: f32| {
-        let at = (y as usize * bitmap.width as usize + x as usize) * 4;
-        [bitmap.pixels[at + 2], bitmap.pixels[at + 1], bitmap.pixels[at]]
+    let pixel = |b: &Bitmap, x: f32, y: f32| {
+        let at = (y as usize * b.width as usize + x as usize) * 4;
+        [b.pixels[at + 2], b.pixels[at + 1], b.pixels[at]]
     };
     let near = |c: [u8; 3], want: [u8; 3]| c.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 24);
     let page = DARK.page;
-    let hairline =
-        |x: f32| (-1..=1).any(|d| near(pixel(x, cy + d as f32), DARK.line) && pixel(x, cy + d as f32) != page);
+    let hairline = |x: f32| {
+        (-1..=1).any(|d| near(pixel(&bitmap, x, cy + d as f32), DARK.line) && pixel(&bitmap, x, cy + d as f32) != page)
+    };
     assert!(hairline(body.x + 4.0) && hairline(body.right() - 4.0), "hairlines at both ends");
     let words = (body.cx() as i32 - 40..body.cx() as i32 + 40).any(|x| {
-        (-5..=5).any(|d| near(pixel(x as f32, cy + d as f32), DARK.muted) && pixel(x as f32, cy + d as f32) != page)
+        (-5..=5).any(|d| {
+            near(pixel(&bitmap, x as f32, cy + d as f32), DARK.muted) && pixel(&bitmap, x as f32, cy + d as f32) != page
+        })
     });
     assert!(words, "the words in the middle, muted");
-    assert!(!hairline(body.cx()), "no hairline through the words");
+
+    // The words alone on a bare page, where the line puts them. Across their measured extent and
+    // the gap beside it, the line's rows are exactly that: no hairline runs through the words.
+    // (One pixel at the centre was a glyph's edge for some labels, which reads as a hairline.)
+    let label = ui.unread_label().unwrap().to_owned();
+    let (mut gfx, mut alone) = (Gfx::new(), Bitmap::new(W as u32, 400));
+    let (x, text) = {
+        let mut p = Painter::new(&mut alone, &mut gfx, 1.0);
+        p.fill(Rect::new(0.0, 0.0, W, 400.0), page);
+        let (x, text) = span(&mut p, body, &label);
+        p.text(Face::Ui, 12.0, x, cy, &label, DARK.muted, text);
+        (x, text)
+    };
+    assert!(hairline(x - 10.0) && hairline(x + text + 10.0), "the hairlines run up to the words' gap");
+    let columns = (x - 8.0).ceil() as i32 + 1..(x + text + 8.0).floor() as i32 - 1;
+    assert!(columns.len() > 40, "the words take room: {columns:?}");
+    for col in columns {
+        for d in -2..=2 {
+            let (at_x, at_y) = (col as f32, cy + d as f32);
+            assert_eq!(
+                pixel(&bitmap, at_x, at_y),
+                pixel(&alone, at_x, at_y),
+                "no hairline through the words ({label:?}, column {col}, row {d:+})"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_line_says_the_date_only_for_an_entry_from_another_day() {
+    // The entry at 19:20 UTC: a minute later is the same local date in every zone, two days later
+    // never is.
+    let entry = timestamp_ms(stamp(20).as_deref().unwrap()).unwrap() / 1000;
+    for (when, dated) in [(entry + 60, false), (entry + 2 * 86_400, true)] {
+        let mut m = conversation(1);
+        let mut ui = chat();
+        ui.unread.now = Some(when);
+        draw(&mut ui, &mut m);
+        ui.tab_left(0);
+        m.upsert_item(id(3), answer("New.", 20));
+        ui.tab_shown(&m, end(&m));
+        draw(&mut ui, &mut m);
+        let want = label(crate::local_clock::at(entry), crate::local_clock::at(when));
+        assert_eq!(ui.unread_label(), Some(want.as_str()));
+        let date = crate::local_clock::at(entry);
+        let day = format!("{:04}-{:02}-{:02}", date.year, date.month, date.day);
+        assert_eq!(want.contains(&day), dated, "{want}");
+    }
 }
 
 /// A Claude tab's transcript, read by the real worker.
@@ -396,6 +452,7 @@ impl Claude {
         let mut pane = app.new_session_pane(crate::view::model::Source::File(file.clone()), scratch.to_path_buf());
         pane.verified_path = Some(file.clone());
         pane.ui.set_chat(true);
+        pane.ui.unread.now = Some(now());
         Self { _scratch: scratch, file, pane }
     }
 
