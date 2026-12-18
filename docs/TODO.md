@@ -93,10 +93,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
   passed (3,840). The message was not kept. Find out which error `run_unseen` returned (exit code, the 30 s handoff
   limit, or a ConPTY spawn failure under load); don't loosen the test.
-- **Orphaned picture files from a crashed secondary window** (2026-12-17). Kill a second window
-  after it writes a picture and before it commits its first tabs manifest. The next launch reclaims
-  the abandoned lock but leaves the picture file behind. Clean those files when reclaiming the lock
-  in `resume_tabs_side.rs`.
 - **Windows test that once failed in a full run** (2026-12-17): `the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open`
   (`crates/stream/tests/child.rs:171`, the last `assert!(!alive(grandchild))` after `kill_and_wait`) failed once on
   #110's head 6e7eab2e in the local Windows release tests; the full re-run on the same head passed (3,873). With the
@@ -493,6 +489,12 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Orphaned picture files from a crashed secondary window** (2026-12-17, done 2026-12-18). A first window's start
+  now also removes the picture and overflow parts of a second window that died before its first tabs file, with or
+  without its lock file, while it holds that window's lock and the tabs file is still missing
+  (`resume_tabs_side.rs` `sweep_parts`). Checked by a unit test: a dead window's parts go, a running and a starting
+  window's stay, a live process id in the name does not keep them, other names, folders and files outside the folder
+  stay, a second sweep changes nothing. Not tried by killing a real window.
 - **Quote reply from selected text** (owner, 2026-12-17). The conversation menu's "Quote reply" adds the selection,
   as Copy gives it, to the end of the message box as a `> ` quote, in Claude tabs' Chat and the OpenCode chat.
 - **"Unread since" line when switching to a tab** (owner, 2026-12-17; `view/ui/unread.rs`, DESIGN.md "Unread

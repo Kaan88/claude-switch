@@ -4119,7 +4119,11 @@ is left alone. This is done whether or not `terminal-tabs.json` could be read: w
 only these files' rows are offered, and the file's own rows join them once it can be read, each
 tab once (a file this window took in holds its lock, so a second look does not take it again).
 With Never, such files are only removed. Only names of that exact form in Switch's
-own folder are ever read or removed. A lock file found free and without its tabs file is removed;
+own folder are ever read or removed. A lock file found free and without its tabs file is removed,
+and so are the picture and overflow parts (`<that name>.picture-<hash>`, `.large-0`, `.large-1`) of a
+window that died after writing them and before its first tabs file: only while the starting window
+holds that window's lock (made if it is missing) and the tabs file is still missing. The lock, not
+the process id in the name, proves the window is gone, so a reused process id does not keep them;
 the lock is held while its name is removed, and a window that takes a lock looks its name up again
 afterwards and starts over when it is gone (`core::util::hold_lock`), so no window ends up
 holding a lock the others cannot find: it checks the identity of the file, not just its name.
