@@ -88,15 +88,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   drawn: `refused` is snapped after 1.5 s of quiet, and the dialogs in between read fine. A failed try's recordings
   are now kept beside the final ones (`<script>.try1` in the artifact): on the next occurrence look at its
   `refused.txt` and `log.txt` (the cursor of each snap).
-- **Windows test that once timed out in a full run** (2026-12-17): `state::tests::paste_writer_retries_after_a_contended_file_without_holding_the_ui_lock`
-  (`bins/claude-switch/src/state/tests.rs:210`) failed once with "pending writes should be retried" during the full
-  Windows release tests on #100's head 837c0634; it passed 20/20 alone and the full re-run passed. The writer retries
-  every 250 ms (`state.rs` `paste_writer`), so 5 s without a save means every retry failed: worth checking whether
-  `write_private`'s replace can fail on Windows while the test's 10 ms `Records::load` polling holds the file open
-  (a sharing violation), which would also hit a second window reading the file. Investigate; don't loosen the test.
-  It failed again in three more full Windows runs on 2026-12-17 (on `fix/agent-waiting-on-model`'s df60b8be,
-  `feature/opencode-send-now`'s 77fe8c6d and `fix/opencode-hide-magic-tags`'s 04c3b62e, none of which touch the
-  writer), each time passing on the re-run, while several builders shared the machine.
 - **Windows test that once failed in a full run** (2026-12-17): `view::opencode::tests::ten_tabs_recover_from_history_queue_overflow`
   (`bins/claude-switch/src/view/opencode/tests.rs:3242`) failed once in a full Windows run while several builders
   shared the machine; the re-run passed. Not yet read: find what it waits on and whether that wait can end before the

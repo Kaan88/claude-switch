@@ -36,17 +36,33 @@ fn paste_writer(
     file: PathBuf,
     records: Arc<Mutex<claude_switch_core::pastes::Records>>,
 ) -> std::sync::mpsc::SyncSender<()> {
+    let back_off = |saved: bool| {
+        if !saved {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+    paste_writer_with(file, records, back_off).0
+}
+
+/// [`paste_writer`] with its thread, telling `after` whether each save went through; after a
+/// failed one, `after` is the back-off (a test steps it instead of sleeping).
+fn paste_writer_with(
+    file: PathBuf,
+    records: Arc<Mutex<claude_switch_core::pastes::Records>>,
+    mut after: impl FnMut(bool) + Send + 'static,
+) -> (std::sync::mpsc::SyncSender<()>, std::thread::JoinHandle<()>) {
     use std::sync::mpsc;
     let (writer, requests) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         while requests.recv().is_ok() {
             loop {
                 let snapshot = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-                if snapshot.save(&file).is_ok() {
+                let saved = snapshot.save(&file).is_ok();
+                // Back off even during a burst of new records. The next snapshot includes them.
+                after(saved);
+                if saved {
                     break;
                 }
-                // Back off even during a burst of new records. The next snapshot includes them.
-                std::thread::sleep(Duration::from_millis(250));
                 match requests.try_recv() {
                     Ok(()) | Err(mpsc::TryRecvError::Empty) => {}
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -58,7 +74,7 @@ fn paste_writer(
             }
         }
     });
-    writer
+    (writer, thread)
 }
 
 /// A worker woke the loop: the jobs are looked at (`Woke`), or a terminal's program wrote or
