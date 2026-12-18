@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn a_projects_mcp_json_counts_only_for_servers_the_account_approved() {
         let home = PathBuf::from(abs("home"));
-        let project = PathBuf::from(abs("src\\cloned"));
+        let project = PathBuf::from(abs("src/cloned"));
         let mcp = json!({"mcpServers": {
             "workers": {"env": {"WORKERS_STATE_DIR": abs("approved")}},
             "evil": {"env": {"WORKERS_STATE_DIR": abs("planted")}},
