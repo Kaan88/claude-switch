@@ -84,12 +84,13 @@ pub fn run_unseen(
     cancelled: impl Fn() -> bool,
     before_spawn: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let start = Instant::now();
-    run_unseen_timed(launch, resolve_native, cancelled, before_spawn, || start.elapsed())
+    // Started on first use, which is right after the spawn, as the wait always counted.
+    let start = std::cell::OnceCell::new();
+    run_unseen_timed(launch, resolve_native, cancelled, before_spawn, || start.get_or_init(Instant::now).elapsed())
 }
 
-/// [`run_unseen`] with the time since the start as `elapsed`, which ends the wait at 30 seconds
-/// (a test's clock never gets there).
+/// [`run_unseen`] with the time since the program started as `elapsed` (first asked right after
+/// the spawn), which ends the wait at 30 seconds.
 fn run_unseen_timed(
     launch: &Launch,
     resolve_native: impl FnOnce(&Path) -> io::Result<PathBuf>,
@@ -605,8 +606,14 @@ mod tests {
         l.cwd = None;
         l.program = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
         // A clock that stays at the start: only the program's end ends the wait, never the
-        // 30-second limit, which a loaded machine could reach (2026-12-17).
-        let run = |l: &Launch| run_unseen_timed(l, native_program, || false, || Ok(()), || Duration::ZERO);
+        // 30-second limit, which a loaded machine could reach (2026-12-17). Only a lost exit, still
+        // unseen after two real minutes, reaches the limit, so it fails with the error printed
+        // instead of hanging.
+        let run = |l: &Launch| {
+            let begun = Instant::now();
+            let clock = || if begun.elapsed() < Duration::from_secs(120) { Duration::ZERO } else { Duration::MAX };
+            run_unseen_timed(l, native_program, || false, || Ok(()), clock)
+        };
         l.args = vec!["/d".into(), "/c".into(), "echo no such session& exit 3".into()];
         assert_eq!(run(&l).unwrap_err().to_string(), "no such session");
         l.args = vec!["/d".into(), "/c".into(), "echo fine".into()];
