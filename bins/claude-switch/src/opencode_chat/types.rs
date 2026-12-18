@@ -17,6 +17,20 @@ pub struct ModelRef {
     pub variant: Option<String>,
 }
 
+impl ModelRef {
+    /// The effort a session runs at, as OpenCode reports it on the session's model: its variant, in
+    /// OpenCode's own name (`high`, but also `persistent`), `none` (thinking off) as "no reasoning",
+    /// else `default` for the model's own default (OpenCode 2.6 says `"variant":"default"` or leaves
+    /// it out; it names no level).
+    pub fn effort(&self) -> &str {
+        match self.variant.as_deref() {
+            Some("none") => "no reasoning",
+            Some(v) => v,
+            None => "default",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelInfo {
     pub provider: String,

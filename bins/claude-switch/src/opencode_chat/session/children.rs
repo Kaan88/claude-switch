@@ -47,6 +47,10 @@ fn state(s: &Value) -> State {
         _ => State::Unknown,
     }
 }
+fn bounded_model(v: &Value) -> Option<ModelRef> {
+    parse_model_ref(v)
+        .filter(|m| m.id.len() <= 512 && m.provider.len() <= 512 && m.variant.as_ref().is_none_or(|s| s.len() <= 512))
+}
 // Only display fields and timestamp evidence survive parsing a session.
 // Unverified rows never enter the panel, cost ledger or request router.
 pub(super) struct Details {
@@ -58,9 +62,7 @@ pub(super) struct Details {
 
 impl Details {
     pub fn parse(id: &str, parent: &str, v: &Value) -> Self {
-        let model = parse_model_ref(&v["model"]).filter(|m| {
-            m.id.len() <= 512 && m.provider.len() <= 512 && m.variant.as_ref().is_none_or(|s| s.len() <= 512)
-        });
+        let model = bounded_model(&v["model"]);
         let busy = v["time"]["busy"].as_i64();
         let terminal = v["time"]["idle"]
             .as_i64()
@@ -366,7 +368,12 @@ impl Children {
     fn confirm_row(&mut self, mut row: Child) {
         let id = row.id.as_str();
         let parent = row.parent.as_str();
-        if self.rows.iter().any(|r| r.id == id) {
+        if let Some(known) = self.rows.iter_mut().find(|r| r.id == id) {
+            // A later body (the child's own read, a child list) can name another model or variant.
+            if row.model.is_some() && known.model != row.model {
+                known.model = row.model;
+                self.snapshot = None;
+            }
             return;
         }
         if self.archived.remove(id).is_some() {
@@ -461,6 +468,15 @@ impl Children {
                 }
                 self.result(sid, meta, time)
             }
+            "session.model.selected" => {
+                if let Some(model) = bounded_model(&d["model"])
+                    && let Some(row) = self.rows.iter_mut().find(|r| r.id == sid)
+                    && row.model.as_ref() != Some(&model)
+                {
+                    row.model = Some(model);
+                    self.snapshot = None;
+                }
+            }
             "session.execution.started"
             | "session.execution.succeeded"
             | "session.execution.failed"
@@ -480,5 +496,81 @@ impl Children {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    /// `GET /api/session/<child>` bodies from OpenCode 2.6.3, trimmed and renamed.
+    const FIXTURE: &str = include_str!("../../../../../crates/opencode/tests/fixtures/2.6.3/child-effort.jsonl");
+
+    #[test]
+    fn a_childs_effort_is_the_variant_its_session_reports() {
+        let effort = |line: &str| {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let row = Details::parse(v["id"].as_str().unwrap(), "ses_root", &v).row;
+            row.model.map(|m| format!("{} · {}", m.id, m.effort()))
+        };
+        let got: Vec<_> = FIXTURE.lines().map(effort).collect();
+        assert_eq!(
+            got,
+            [
+                Some("gpt-6.3-astra · max".to_owned()),
+                // OpenCode's `default` and a missing variant are both the model's own default.
+                Some("gpt-6.3-astra · default".to_owned()),
+                Some("gemini-4-neon · default".to_owned()),
+                // A variant that is no effort level keeps OpenCode's name.
+                Some("gpt-6.3-astra · persistent".to_owned()),
+            ]
+        );
+        assert_eq!(effort(r#"{"id":"ses_x","agent":"general"}"#), None, "no model, no effort");
+    }
+
+    #[test]
+    fn a_later_body_or_model_event_changes_a_known_childs_effort() {
+        let effort = |c: &Children| c.rows[0].model.as_ref().map(|m| m.effort().to_owned());
+        // `session.created`'s data, as OpenCode 2.5.1 recorded it (12-subagent.jsonl), trimmed.
+        let created = serde_json::json!({"sessionID":"ses_002","parentID":"ses_001","title":"Child check",
+            "agent":"general","model":{"id":"stub-alpha","providerID":"stub","variant":"default"}});
+        let mut c = Children::default();
+        c.confirm("ses_002", "ses_001", &created, Some(1));
+        assert_eq!(effort(&c).as_deref(), Some("default"));
+        // The child's own read a moment later names the variant it runs at.
+        let mut body = created.clone();
+        body["model"]["variant"] = "max".into();
+        c.read_details("ses_002", "ses_001", Details::parse("ses_002", "ses_001", &body));
+        assert_eq!((c.rows.len(), effort(&c).as_deref()), (1, Some("max")));
+        // A body without a model keeps the one known.
+        c.read_details("ses_002", "ses_001", Details::parse("ses_002", "ses_001", &serde_json::json!({})));
+        assert_eq!(effort(&c).as_deref(), Some("max"));
+        // OpenCode's model choice event for the child.
+        c.event(
+            "ses_002",
+            "session.model.selected",
+            &serde_json::json!({"sessionID":"ses_002",
+            "model":{"id":"stub-alpha","providerID":"stub","variant":"low"}}),
+            5,
+        );
+        assert_eq!(effort(&c).as_deref(), Some("low"));
+        assert_eq!(c.rows[0].title, "Child check", "only the model changes");
+    }
+
+    #[test]
+    fn the_header_keeps_state_model_and_effort_apart_from_a_long_task() {
+        let mut row = Child {
+            name: "general".into(),
+            title: format!("{}\nmore", "Review ".repeat(40)),
+            state: State::Running,
+            model: Some(ModelRef { provider: "home-gateway".into(), id: "gemini-4-neon".into(), variant: None }),
+            ..Default::default()
+        };
+        let (title, facts) = row.header();
+        assert!(title.starts_with("general · Review Review") && title.ends_with("Review…"), "{title}");
+        assert_eq!(facts, "Running · gemini-4-neon · default · Read only");
+        row.model.as_mut().unwrap().variant = Some("none".into());
+        row.title.clear();
+        assert_eq!(row.header(), ("general".into(), "Running · gemini-4-neon · no reasoning · Read only".into()));
     }
 }

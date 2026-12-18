@@ -968,6 +968,21 @@ pub struct Child {
     pub ended: Option<i64>,
 }
 
+impl Child {
+    /// The open agent's header: its name and the first line of its task (marked "…" when more
+    /// follows), then its state, model and effort, kept apart so a long task cannot hide them.
+    pub fn header(&self) -> (String, String) {
+        let mut lines = self.title.trim().lines();
+        let first = lines.next().unwrap_or("").trim();
+        let more = if lines.next().is_some() { "…" } else { "" };
+        let title = if first.is_empty() { self.name.clone() } else { format!("{} · {first}{more}", self.name) };
+        let mut facts = vec![format!("{:?}", self.state)];
+        facts.extend(self.model.as_ref().map(|m| format!("{} · {}", m.id, m.effort())));
+        facts.push("Read only".into());
+        (title, facts.join(" · "))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shell {
     pub state: ChildState,
