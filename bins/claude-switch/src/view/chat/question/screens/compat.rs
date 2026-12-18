@@ -934,6 +934,26 @@ fn compat_facts() {
     }
 }
 
+/// The recorder keeps a failed try beside the script's folder (`<script>.try1`); the check reads
+/// only `<script>/`, so a passing kept try never makes a missing or failing final try pass.
+#[test]
+fn a_kept_try_does_not_stand_in_for_the_scripts_own_recording() {
+    let dir = crate::testing::unique("cs-compat-kept-try");
+    let task = |folder: &str, subject: &str| {
+        let tasks = dir.join(folder).join("state.tasks").join("tasks").join("abc");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("1.json"), format!(r#"{{"id":"1","subject":"{subject}"}}"#)).unwrap();
+    };
+    let wanted = vec![("holds".to_owned(), "rewound-task-bravo".to_owned())];
+    task("rewind-task.try1", "rewound-task-bravo");
+    assert_eq!(check(&dir.join("rewind-task.try1"), "state", &wanted), Ok(vec![]), "the kept try passes");
+    assert_ne!(check(&dir.join("rewind-task"), "state", &wanted), Ok(vec![]), "a missing recording is not passed");
+    task("rewind-task", "something else");
+    let failed = check(&dir.join("rewind-task"), "state", &wanted).unwrap();
+    assert_eq!(failed.len(), 1, "a failing recording still fails: {failed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn task_files_and_a_transcripts_tasks_read_as_the_rewind_task_script_checks() {
     let dir = crate::testing::unique("cs-compat-tasks");

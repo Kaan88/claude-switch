@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Wrap};
 
-use crate::compat::{Row, Run, Shared, Status, lock, mmss};
+use crate::compat::{Row, Run, Shared, Status, keep_failed_try, lock, mmss};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const KEYS: &str = " ↑↓ select · Enter details · r record again · q quit";
@@ -328,6 +328,12 @@ pub fn run(run: &Run, worker_gone: impl Fn() -> bool) -> std::io::Result<()> {
                 let mut shared = lock(&run.shared);
                 let fatal = shared.fatal.is_some();
                 if shared.rows[view.selected].finished() && !fatal && !view.quitting {
+                    let row = &shared.rows[view.selected];
+                    if row.status == Status::Fail {
+                        let (name, attempt) = (row.script.name.clone(), row.attempt);
+                        let kept = keep_failed_try(&shared.out, &name, attempt);
+                        shared.lines.push(format!("          {name}: recording it again ({kept})"));
+                    }
                     shared.rows[view.selected].status = Status::Queued;
                     shared.queue.push_back(view.selected);
                     (shared.done, shared.took) = (false, None);
