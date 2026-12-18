@@ -54,6 +54,15 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Stop the OpenCode server when Switch closes** (owner, 2026-12-18). Today a server Switch started with
+  **Start server** (`start_opencode_service`, `opencode_chat/link/service.rs`: `opencode service start`, detached)
+  keeps running after Switch exits. Shut it down on exit (`opencode service stop`, or the service's own shutdown
+  call), within OPENCODE-CHAT.md decision 2: only a server this Switch started (remember that it did, e.g. its pid or
+  `service.json` instance), never one it only attached to, since another app or an OpenCode terminal may be using
+  it. Decide what happens while a turn, a background shell or a terminal tab still uses it: ask, wait, or leave it
+  running. Take care with the second-window and restart paths (an updater restart or a second window must not stop
+  the server the next instance attaches to), and make the stop bounded so closing never hangs.
+
 - **Worker jobs don't show up in the OpenCode chat** (owner, 2026-12-18, later; seen in the OpenCode session
   "idm port work"). Two causes:
   - The Workers tab reads only `%TEMP%\claude-workers` (`bridge::folder()`). Since 2026-12-18 OpenCode's
