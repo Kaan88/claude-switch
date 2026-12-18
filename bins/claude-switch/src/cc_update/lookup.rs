@@ -287,6 +287,10 @@ fn look_up(ask: &Ask) -> Result<List, Failed> {
 
 /// The list at `base`, read now.
 pub fn read_list(base: &str, fetch: &Fetch, limit: Duration) -> Result<List, Failed> {
+    list::parse(&read_bytes(base, fetch, limit)?).map_err(Failed::Refused)
+}
+
+fn read_bytes(base: &str, fetch: &Fetch, limit: Duration) -> Result<Vec<u8>, Failed> {
     let at = claude_switch_core::config::file_at(base, list::FILE);
     let bytes = if claude_switch_core::config::is_address(base) {
         fetch(&at, limit).map_err(|why| {
@@ -300,7 +304,7 @@ pub fn read_list(base: &str, fetch: &Fetch, limit: Duration) -> Result<List, Fai
         claude_switch_core::read_bounded(Path::new(&at), list::MAX_BYTES)
             .map_err(|e| Failed::Transport(format!("{} could not be read ({e})", list::FILE)))?
     };
-    list::parse(&bytes).map_err(Failed::Refused)
+    Ok(bytes)
 }
 
 /// An install or put-back always reads the address again. Remember withdrawals seen on
@@ -311,9 +315,11 @@ pub fn counting(
     remembered: Option<PathBuf>,
     withdrawn: Vec<Version>,
     checked: std::sync::mpsc::Sender<List>,
+    target: Option<super::workers::Target>,
 ) -> super::install::Counting {
     Arc::new(move || {
-        let mut list = read_list(&base, &fetch, super::LOOKUP_LIMIT).map_err(|why| why.to_string())?;
+        let bytes = read_bytes(&base, &fetch, super::LOOKUP_LIMIT).map_err(|why| why.to_string())?;
+        let mut list = list::parse(&bytes)?;
         list.withdrawn.extend_from_slice(&withdrawn);
         let seen = if let Some(file) = &remembered {
             Remembered::update_locked(file, |seen| {
@@ -331,6 +337,11 @@ pub fn counting(
             seen
         };
         let _ = checked.send(List { passed: seen.passed.clone(), withdrawn: seen.withdrawn });
+        if let Some(target) = &target
+            && seen.passed.iter().any(|v| v.to_string() == target.version)
+        {
+            target.check(&bytes).map_err(super::install::Refused::Workers)?;
+        }
         Ok(seen.passed)
     })
 }

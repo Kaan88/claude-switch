@@ -45,6 +45,7 @@
 [CmdletBinding()]
 param(
     [string]$Version = '',
+    [string]$WorkerReader = '',
     [string[]]$Withdraw = @(),
     [string[]]$Existing = @(),
     [string]$Out = '',
@@ -183,6 +184,11 @@ function Compare-Version([string]$a, [string]$b) {
 }
 
 $versions = New-Object System.Collections.Generic.List[string]
+$readers = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+if ($WorkerReader) {
+    if (!$Version -or $WorkerReader -cnotmatch '\A[0-9a-f]{64}\z') { Fail 'a worker pass requires a version and a reader SHA-256' }
+    $readers.Add($Version, $WorkerReader)
+}
 $withdrawn = New-Object System.Collections.Generic.List[string]
 foreach ($w in $fromFile) { if (-not $withdrawn.Contains($w)) { $withdrawn.Add($w) } }
 $paths = @($Existing | ForEach-Object { $_ -split ';' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
@@ -205,6 +211,13 @@ foreach ($path in $paths) {
     }
     if ($good) {
         foreach ($v in $found) { if (-not $versions.Contains($v)) { $versions.Add($v) } }
+        # Current publication first, then newest release first. A reader is
+        # evidence only for a version passed in the very same file.
+        foreach ($line in $lines) {
+            if ($line -cmatch '^workers: (\S+) ([0-9a-f]{64})$' -and $found.Contains($Matches[1]) -and !$readers.ContainsKey($Matches[1])) {
+                $readers.Add($Matches[1], $Matches[2])
+            }
+        }
         foreach ($v in $taken) { if (-not $withdrawn.Contains($v)) { $withdrawn.Add($v) } }
     } elseif ($text.Trim() -ne '') {
         Write-Host "::warning::A published claude-code-ok.txt ($([IO.Path]::GetFileName($path))) did not read as its grammar; it was left out."
@@ -230,6 +243,9 @@ $sb = New-Object System.Text.StringBuilder
 $null = $sb.Append("claude-code-ok: 1`n")
 $null = $sb.Append("updated: $Date`n")
 foreach ($v in $sorted) { $null = $sb.Append("ok: $v`n") }
+foreach ($v in $sorted) {
+    if ($readers.ContainsKey($v)) { $null = $sb.Append("workers: $v $($readers[$v])`n") }
+}
 $taken = New-Object System.Collections.Generic.List[string]
 foreach ($v in $withdrawn) {
     $at = 0

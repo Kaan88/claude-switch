@@ -1813,10 +1813,7 @@ fn message_text(value: &Value) -> String {
 /// handed in at the agent's next step, as a `queued_command` without `commandMode` (2.1.332's
 /// bundle; `recorder compat`'s `agent-message`): in an agent's transcript that is a prompt too.
 pub(crate) fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
-    let mode = &attachment["commandMode"];
-    let human = attachment["origin"]["kind"] == "human" || agent && attachment["origin"].is_null();
-    (attachment["type"] == "queued_command" && (mode == "prompt" || agent && mode.is_null()) && human)
-        .then(|| &attachment["prompt"])
+    claude_cli_compat::queued_prompt(attachment, agent)
 }
 
 /// A prompt's text as recorded, when it is one (see `prompt_text`). A long paste is recorded wrapped

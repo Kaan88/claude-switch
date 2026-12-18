@@ -1,0 +1,60 @@
+name: Workers probe
+
+# The Workers reader (crates/claude-cli) driven against one pinned Claude Code with a loopback
+# fake model (tools/check-workers-cli.py, docs/WORKERS-CLI.md). Pinned, so a new Claude Code
+# release never turns an unrelated change red; the newest release is cli-compat.yml's job. Raise
+# CLAUDE_CODE to a version cli-compat.yml has passed when the reader is changed for a newer one.
+# Its own job: it uploads nothing and saves no cache, and it runs only when the reader or the
+# probe changes.
+
+'on':
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/claude-cli/**'
+      - 'tools/check-workers-cli.py'
+      - 'Cargo.lock'
+      - '.github/workflows/workers-probe.yml'
+  pull_request:
+    paths:
+      - 'crates/claude-cli/**'
+      - 'tools/check-workers-cli.py'
+      - 'Cargo.lock'
+      - '.github/workflows/workers-probe.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CLAUDE_CODE: '2.1.352'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install the pinned Claude Code
+        run: |
+          & ([scriptblock]::Create((Invoke-RestMethod https://claude.ai/install.ps1))) $env:CLAUDE_CODE
+          $exe = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+          $version = (& $exe --version | Select-Object -First 1).Trim().Split(' ')[0]
+          if ($version -cne $env:CLAUDE_CODE) { throw "The installer installed $version, not $env:CLAUDE_CODE." }
+      - name: Test interactive worker steering and resume
+        run: |
+          cargo build --locked -p claude-cli-compat --example worker_probe
+          if ($LASTEXITCODE) { throw 'The worker probe did not build.' }
+          $exe = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+          python -I tools/check-workers-cli.py $exe target/debug/examples/worker_probe.exe $env:CLAUDE_CODE
+          if ($LASTEXITCODE) { throw 'The worker probe failed.' }

@@ -143,6 +143,10 @@ jobs:
       # The screens' result alone, and every check's together (what the marker records).
       result: ${{ steps.run.outputs.result }}
       overall: ${{ steps.overall.outputs.result }}
+      # Workers' evidence, apart from the result: `reader` is set only by a worker pass.
+      worker: ${{ steps.worker.outputs.result }}
+      reader: ${{ steps.worker.outputs.reader }}
+      revision: ${{ steps.worker.outputs.revision }}
       # What was installed and checked: the issue and the marker name this one.
       installed: ${{ steps.installed.outputs.version }}
       # Whether it was recorded: not when the installed version was already checked.
@@ -363,6 +367,50 @@ jobs:
           if ($result -ne 'ok') { $lines | Add-Content -LiteralPath (Join-Path $env:OUT 'report.md') }
           if ($result -eq 'error') { "::warning::The JSON-mode recordings could not be checked whole; see the uploaded recordings." }
           exit 0
+      # Workers' own evidence (docs/WORKERS-CLI.md). It never changes Switch's result: a
+      # mismatch only withholds the `workers:` line, so Workers in CLI mode holds that version
+      # while every other user still gets the `ok:` line. The probe waits on a real CLI, so a
+      # failed attempt is tried once more before it counts as a mismatch.
+      - name: Exercise the Workers reader against this Claude Code
+        id: worker
+        if: steps.decide.outputs.record == 'true' && inputs.only == ''
+        timeout-minutes: 15
+        env:
+          VERSION: ${{ steps.installed.outputs.version }}
+          OUT: ${{ steps.run.outputs.out }}
+        run: |
+          # Until the first release containing the crate, keep checking the
+          # older tag for Switch alone. Never attach worker evidence to it.
+          if (!(Test-Path crates/claude-cli/Cargo.toml)) {
+            'result=legacy' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          cargo build --locked -p claude-cli-compat --example worker_probe
+          if ($LASTEXITCODE) { throw 'The worker probe did not build.' }
+          $exe = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+          $actual = (& $exe --version | Select-Object -First 1).Trim().Split(' ')[0]
+          if ($actual -cne $env:VERSION) { throw 'Claude Code changed before the Workers probe.' }
+          $reader = ''
+          foreach ($attempt in 1, 2) {
+            $lines = @(python -I tools/check-workers-cli.py $exe target/debug/examples/worker_probe.exe $env:VERSION)
+            $code = $LASTEXITCODE
+            $lines
+            if (!$code -and $lines.Count -and $lines[-1] -cmatch '^reader=[0-9a-f]{64}$') { $reader = $lines[-1]; break }
+            if ($attempt -eq 1) { "::warning::The Workers probe failed once (exit $code); trying it again." }
+          }
+          if (!$reader) {
+            'result=mismatch' >> $env:GITHUB_OUTPUT
+            if ($env:OUT) {
+              @('', '## Workers: no worker pass', '',
+                'Interactive steering, the transcript or resume did not check out twice. Switch''s own result is unaffected; no `workers:` line is published, so CLI-mode Workers users stay on their version. See the worker probe log.') |
+                Add-Content -LiteralPath (Join-Path $env:OUT 'report.md')
+            }
+            "::warning::The Workers probe failed twice against Claude Code ${env:VERSION}: no workers: line will be published for it."
+            exit 0
+          }
+          $reader >> $env:GITHUB_OUTPUT
+          "revision=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+          'result=ok' >> $env:GITHUB_OUTPUT
       # A recording step ended by its time limit, a cancel or a crash never ran the recorder's own
       # scrub: this one does it for every recording, terminal and JSON, however the run ended
       # (`recorder scrub`, every run of 12 or more characters of either secret), and the upload
@@ -404,13 +452,16 @@ jobs:
         if: always() && steps.decide.outputs.record == 'true' && steps.run.outputs.out != '' && inputs.only == ''
         env:
           SCREENS: ${{ steps.run.outputs.result }}
+          WORKER: ${{ steps.worker.outputs.result }}
           NAMES: ${{ steps.names.outputs.result }}
           JSON: ${{ steps.json.outputs.result }}
           JSON_OUTCOME: ${{ steps.json.outcome }}
         run: |
           # An empty result is a step that did not finish: counted explicitly (PowerShell reads
           # an array holding one empty value as false, so one alone used to read as `ok`).
+          # Workers' probe is not one of them: it only decides the `workers:` line (job `publish`).
           $results = @([string]$env:SCREENS, [string]$env:NAMES, [string]$env:JSON)
+          "Workers (not part of the result): $(if ($env:WORKER) { $env:WORKER } else { 'did not finish' })"
           $unfinished = @($results | Where-Object { $_ -eq '' }).Count -gt 0
           # The JSON recordings were ended at their step's limit (a failed step with no result;
           # a skipped or cancelled one is no hang) after the screens and the names finished.
@@ -486,6 +537,27 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { throw 'The issue could not be written.' }
           "::warning::Chat no longer reads some screens of Claude Code $env:VERSION as expected; see the issue `"$title`"."
+      # A Workers mismatch is not a Chat issue (its title says screens changed): its own issue,
+      # one per version, with no recordings in it.
+      - name: Open the Workers issue for this version
+        if: always() && steps.worker.outputs.result == 'mismatch' && inputs.only == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.installed.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $title = "Workers: no CLI reader pass for Claude Code $env:VERSION"
+          $found = gh issue list --state all --limit 20 --search "`"$title`" in:title" --json number,title | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'gh issue list failed.' }
+          if (@($found | Where-Object { $_.title -eq $title }).Count) { "The issue `"$title`" exists already."; exit 0 }
+          $body = @(
+            "The Workers probe (interactive steering, transcript and resume; docs/WORKERS-CLI.md) failed twice against Claude Code $env:VERSION in $env:RUN_URL."
+            ''
+            "Switch's own result does not depend on it. No ``workers:`` line was published for $env:VERSION, so Switch holds that update for Claude Workers in CLI mode. After a fix, release Switch and run **Claude Code compatibility** by hand on main."
+          ) -join "`n"
+          gh issue create --title $title --body $body
+          if ($LASTEXITCODE -ne 0) { throw 'The issue could not be written.' }
       - name: Fail when the check could not run
         if: steps.decide.outputs.record == 'true' && steps.run.outputs.result != 'ok' && steps.run.outputs.result != 'mismatch'
         run: |
@@ -501,6 +573,85 @@ jobs:
         run: |
           "::error::A check did not finish (it timed out, was cancelled or was skipped): nothing was found either way, so no issue was opened; the version is not marked as checked and is checked again on the next run."
           exit 1
+
+  workers-pr:
+    needs: [check, publish]
+    if: needs.publish.result == 'success' && needs.check.outputs.reader != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Kaan88/claude-workers
+          ref: main
+          persist-credentials: false
+      # Every manifest that pins the crate and every lock file that holds it is found by search
+      # (the bridge, the gateway and the desktop app's lock all pin one revision): a fixed list
+      # would leave one behind.
+      - name: Prepare a pin change only when the tested reader changed
+        id: pin
+        env:
+          REV: ${{ needs.check.outputs.revision }}
+          READER: ${{ needs.check.outputs.reader }}
+        run: |
+          set -euo pipefail
+          [[ "$REV" =~ ^[0-9a-f]{40}$ && "$READER" =~ ^[0-9a-f]{64}$ ]]
+          mapfile -t manifests < <(git grep -lE '^claude-cli-compat[[:space:]]*=' -- '*Cargo.toml' || true)
+          mapfile -t locks < <(git grep -lF 'name = "claude-cli-compat"' -- '*Cargo.lock' || true)
+          mapfile -t readers < <(git ls-files -- '*claude-cli-reader.txt')
+          if (( ${#manifests[@]} + ${#locks[@]} + ${#readers[@]} == 0 )); then
+            echo "::notice::Workers has not adopted the shared reader yet."
+            exit 0
+          fi
+          if (( ${#manifests[@]} == 0 || ${#locks[@]} == 0 || ${#readers[@]} == 0 )); then
+            echo "::error::Workers uses the shared reader, but not all of its pins were found (manifests: ${manifests[*]:-none}; lock files: ${locks[*]:-none}; reader files: ${readers[*]:-none}). A pin written in another form must be updated by hand."
+            exit 1
+          fi
+          current=true
+          for f in "${readers[@]}"; do grep -Fxq "$READER" "$f" || current=false; done
+          if $current; then echo "Workers already records reader $READER."; exit 0; fi
+          for f in "${manifests[@]}"; do
+            sed -i -E '/^claude-cli-compat[[:space:]]*=/s/rev = "[0-9a-f]{40}"/rev = "'"$REV"'"/' "$f"
+            grep -Eq '^claude-cli-compat[[:space:]]*=.*rev = "'"$REV"'"' "$f" || { echo "::error::$f pins claude-cli-compat in a form this job cannot update."; exit 1; }
+          done
+          for f in "${locks[@]}"; do
+            cargo metadata --manifest-path "$(dirname "$f")/Cargo.toml" --format-version 1 > /dev/null
+            # Every copy of the crate in the lock must now come from the tested revision.
+            if grep -A2 -F 'name = "claude-cli-compat"' "$f" | grep '^source = ' | grep -vqF "#$REV\""; then
+              echo "::error::$f still holds another revision of claude-cli-compat."; exit 1
+            fi
+          done
+          for f in "${readers[@]}"; do echo "$READER" > "$f"; done
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update Claude CLI reader to $REV" -- "${manifests[@]}" "${locks[@]}" "${readers[@]}"
+          git show --stat HEAD
+          echo "branch=compat/claude-cli-$REV" >> "$GITHUB_OUTPUT"
+      # A rerun after a half-finished attempt (the push went through, the pull request did not)
+      # takes the branch that is there instead of pushing over it.
+      - name: Open a review in Workers
+        if: steps.pin.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ secrets.WORKERS_PR_TOKEN }}
+          GH_REPO: Kaan88/claude-workers
+          BRANCH: ${{ steps.pin.outputs.branch }}
+          VERSION: ${{ needs.check.outputs.installed }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::Set WORKERS_PR_TOKEN to enable Workers pull requests. The install gate remains closed for old bridges."
+            exit 0
+          fi
+          existing=$(gh pr list --head "$BRANCH" --state all --json url --jq '.[0].url // ""')
+          if [[ -n "$existing" ]]; then echo "::notice::A Workers pull request for this revision exists: $existing"; exit 0; fi
+          gh auth setup-git
+          if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" > /dev/null; then
+            echo "::notice::The branch $BRANCH is there already (an earlier attempt): it is used as it is."
+          else
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
+          gh pr create --base main --head "$BRANCH" --title "Update the shared reader for Claude Code $VERSION" \
+            --body "Switch compatibility run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Verify Workers CI and release the bridge before updating CLI-mode installations."
 
   # Only a run that checked the newest release marks a version: a run of other code (`ref`, a
   # branch) says nothing about what released copies read.
@@ -587,6 +738,8 @@ jobs:
           VERSION: ${{ needs.check.outputs.installed }}
           RESULT: ${{ needs.check.outputs.overall }}
           TAG: ${{ needs.version.outputs.tag }}
+          # Only a worker pass gives a reader; the `ok:` line never waits for it.
+          READER: ${{ needs.check.outputs.worker == 'ok' && needs.check.outputs.reader || '' }}
         run: |
           if ($env:RESULT -ne 'ok') { "::notice::Claude Code $env:VERSION did not pass whole ($env:RESULT): nothing is published."; exit 0 }
           $latest = gh release view --json tagName --jq .tagName
@@ -599,7 +752,7 @@ jobs:
           # made meanwhile may not have received it yet), this version added, and the withdrawals
           # of tools/claude-code-withdrawn.txt (main) applied. A list a release has that
           # cannot be downloaded fails the job: it is never taken for a missing one.
-          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version $env:VERSION -Tag $env:TAG
+          pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version $env:VERSION -Tag $env:TAG -WorkerReader "$env:READER"
           if ($LASTEXITCODE -ne 0) { throw 'claude-code-ok.txt was not published.' }
           # A release that became the newest meanwhile may have carried the lists on before this
           # one reached $env:TAG (release.yml carries again right after it becomes the newest, so

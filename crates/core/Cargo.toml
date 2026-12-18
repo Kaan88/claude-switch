@@ -8,6 +8,7 @@ license.workspace = true
 name = "claude_switch_core"
 
 [dependencies]
+claude-cli-compat = { path = "../claude-cli" }
 pulldown-cmark = { version = "0.13", default-features = false }
 ring = "0.17.14"
 same-file = "1"
