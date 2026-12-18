@@ -885,7 +885,9 @@ mod tests {
         // dash, not sleep: Ubuntu 26.04's sleep is uutils' coreutils, one program for every
         // tool, which will not run under a name that is no tool's. dash runs under any name and
         // waits here on its input, which stays open until it is ended.
-        std::fs::copy("/bin/dash", &kept).unwrap();
+        // Copied by `cp`, not by this process: a file this process held open for writing can be
+        // "text file busy" to start (see `testing::write_program`).
+        assert!(Command::new("cp").arg("/bin/dash").arg(&kept).status().unwrap().success());
         let programs = vec![dir.join("bin").join(PROGRAM)];
         let mut running = Command::new(&kept).args(["-c", "read line"]).stdin(Stdio::piped()).spawn().unwrap();
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();

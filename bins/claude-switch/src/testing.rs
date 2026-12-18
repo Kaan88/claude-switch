@@ -13,6 +13,24 @@ pub(crate) fn unique(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{tag}-{}-{n}-{nanos}", std::process::id()))
 }
 
+/// Writes an executable script at `path` holding `text`, written by a `sh` of its own rather than
+/// by this process. Were this process to write it, a program another test thread starts in the
+/// same moment could inherit the open file (between its fork and its exec), and starting the
+/// script would then fail with "text file busy" (ETXTBSY) until that program has started. A
+/// handle of the `sh`, which has ended when this returns, is never inherited by this process's
+/// children.
+#[cfg(unix)]
+pub(crate) fn write_program(path: &Path, text: &str) {
+    let status = std::process::Command::new("sh")
+        .args(["-c", "printf '%s' \"$2\" >\"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(text)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{} could not be written", path.display());
+}
+
 /// A fixture path written the Windows way, as this system spells it: as is on Windows, and
 /// elsewhere without the drive and with `/` (`C:\work\repo` is `/work/repo`).
 pub(crate) fn native(windows: &str) -> String {

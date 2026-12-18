@@ -23,15 +23,15 @@ const PROGRAM: &str = if cfg!(windows) { "claude.cmd" } else { "claude" };
 /// Writes a stand-in program at `path`: the batch `windows` text there, else the `sh` text (made
 /// executable).
 fn program_at(path: &Path, windows: &str, unix: &str) {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        let _ = unix;
         std::fs::write(path, windows).unwrap();
-    } else {
-        std::fs::write(path, format!("#!/bin/sh\n{unix}")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = windows;
+        crate::testing::write_program(path, &format!("#!/bin/sh\n{unix}"));
     }
 }
 
