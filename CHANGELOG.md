@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.29 (2026-12-18)
+
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.
 - With Claude Code 2.1.352, Chat's card for the calls auto mode blocked shows a blocked Bash call as its command again (`mkdir …`). That version shows the code the model wrote for the call (`const r = await tools.Bash({command: …, description: …}); r`); the card reads it as the command only when it is exactly one Bash call with a plain command and a description, and shows any other code, such as another tool, as Claude Code draws it.
 - The tab's Hand over at… menu explains each **Where it continues** choice on hover: what writes the summary, where the conversation goes on and what it costs once the prompt cache has expired. "This tab, same session" says it is Claude Code's own `/compact`; in a JSON tab its greyed-out row says why it is off, and "Use Settings › Handovers" names the choice it follows.

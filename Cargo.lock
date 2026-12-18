@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "claude-switch"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "base64",
  "claude-cli-compat",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "claude-switch-core"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "claude-cli-compat",
  "libc",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "claude-switch-stream"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "claude-switch-core",
  "claude-switch-stream",
@@ -2191,7 +2191,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "opencode-cli"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "serde_json",
 ]
