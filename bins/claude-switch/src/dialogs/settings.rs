@@ -486,7 +486,7 @@ fn model_options(st: &AppState) -> Vec<String> {
 fn continue_help(continue_in: claude_switch_core::compact::ContinueIn) -> &'static str {
     match continue_in {
         claude_switch_core::compact::ContinueIn::FreshSession => "/clear + handover note; Chrome tabs stay behind.",
-        claude_switch_core::compact::ContinueIn::SameSession => "/compact: keeps Chrome tabs and background jobs.",
+        claude_switch_core::compact::ContinueIn::SameSession => "/compact: keeps Chrome tabs, background jobs.",
         claude_switch_core::compact::ContinueIn::NewTab => "A new tab, with the handover as its first message.",
     }
 }
@@ -533,7 +533,7 @@ fn handovers(st: &AppState) -> Vec<Row> {
                     / 100;
             if t > small_cap {
                 format!(
-                    "Never earlier. {} tabs stop at {}.",
+                    "Never earlier. {} at {}.",
                     crate::auto_handover::model_label(SHOWN_MODELS[1]),
                     crate::auto_handover::tokens_label(small_cap),
                 )
@@ -1496,13 +1496,13 @@ mod tests {
         assert!(help.contains("/clear") && help.contains("Chrome tabs"), "{help}");
         settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(1) });
         let Some(Row::Choice { help, .. }) = row_of(&st, SET_CONTINUE_IN) else { panic!() };
-        assert!(help.contains("/compact") && help.contains("Chrome tabs and background jobs"), "{help}");
+        assert!(help.contains("/compact") && help.contains("Chrome tabs, background jobs"), "{help}");
 
         let Some(Row::Choice { options, help, .. }) = row_of(&st, SET_AUTO_PERCENT) else { panic!() };
         assert!(options.iter().any(|o| o == "1M tokens"), "{options:?}");
         assert!(options.iter().any(|o| o == "40% of the tab's model context"), "{options:?}");
         assert_eq!(options.last().map(String::as_str), Some("Just before Claude Code would compact"));
-        assert!(help.contains("Never earlier.") && help.contains("Sonnet 4.6 tabs stop at 190K."), "{help}");
+        assert!(help.contains("Never earlier.") && help.contains("Sonnet 4.6 at 190K."), "{help}");
 
         // Off in `.claude.json` with 400K window in `settings.json`: no account name or email in text.
         let Some(Row::Choice { label, options, help, .. }) = row_of(&st, CLAUDE_POINT) else { panic!() };
