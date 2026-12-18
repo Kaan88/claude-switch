@@ -666,6 +666,7 @@ impl AppState {
             // after its `/clear` waits there for the new session: a tab behind is read and its
             // gate driven as the one in front is.
             tab.in_place.is_some()
+                || tab.auto.late_compact.is_some()
                 || tab.handover_offer.as_ref().is_some_and(|offer| offer.put.is_none())
                 || tab.cli_rename.is_some()
                 || pane.chat.job_clear.is_some()

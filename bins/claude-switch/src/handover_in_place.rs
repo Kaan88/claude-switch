@@ -17,8 +17,12 @@ use crate::state::AppState;
 pub const CLEAR_WAIT: Duration = Duration::from_secs(90);
 /// From `/clear` until the tab has followed the CLI to the new session.
 pub const FOLLOW_WAIT: Duration = Duration::from_secs(30);
-/// From `/compact` until the transcript records a `compact_boundary`.
+/// From `/compact` until the transcript records a `compact_boundary` when the screen is not
+/// visibly working.
 pub const COMPACT_WAIT: Duration = Duration::from_secs(300);
+/// Hard cap for `/compact` while Claude Code still shows a working indicator on screen (large
+/// 600K–1M contexts can take several minutes to compact).
+pub const COMPACT_MAX_WAIT: Duration = Duration::from_secs(20 * 60);
 /// From the moment Switch has typed `/clear` until Claude Code has taken it. The Enter follows the
 /// echo within a second; a `/clear` still waiting after this is taken back off the input and the
 /// handover stops (the session is untouched then).
@@ -146,6 +150,9 @@ pub(crate) struct Seen {
     /// For `compact_in_place`: transcript offset when `/compact` was typed; a `compact_boundary`
     /// system record at or past this offset completes the compaction.
     pub compact_floor: u64,
+    /// For `compact_in_place`: when `Stage::Follow` started (adjusted for held time), bounding
+    /// working extensions to [`COMPACT_MAX_WAIT`].
+    pub compact_started: Option<Instant>,
 }
 
 /// A handover that stopped after its `/clear` ran, or may have (`in_place_failed`): an empty
@@ -303,6 +310,7 @@ impl InPlace {
                 let held = now.saturating_duration_since(since);
                 self.since += held;
                 self.seen.typed = self.seen.typed.map(|at| at + held);
+                self.seen.compact_started = self.seen.compact_started.map(|at| at + held);
                 self.seen.held = None;
             }
             _ => {}
@@ -893,6 +901,15 @@ impl AppState {
         // handover (owner, 2026-12-01: no empty window after a handover).
         let may_have_cleared =
             !compact_in_place && (job.seen.clear_entered || crate::view::chat::clear_may_have_run(given));
+        if compact_in_place
+            && job.seen.clear_entered
+            && !cancelled
+            && let Some(t) = self.tabs.get_mut(tab)
+        {
+            // `/compact` already ran and may still finish after our timeout; watch for a late
+            // `compact_boundary` so the watcher still re-arms and cleans up hook files.
+            t.auto.late_compact = Some((job.from_session.clone(), job.seen.compact_floor));
+        }
         let stopped = &mut self.compact.auto.stopped_after_clear;
         if automatic && may_have_cleared && !stopped.iter().any(|s| s.eq_ignore_ascii_case(&job.from_session)) {
             stopped.push(job.from_session.clone());

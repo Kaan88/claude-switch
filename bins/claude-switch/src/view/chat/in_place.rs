@@ -504,6 +504,7 @@ impl AppState {
             }
         }
         changed |= self.handover_offers_tick(now);
+        changed |= self.late_compact_tick();
         changed |= self.delete_after_tick(now);
         changed |= self.adopt_account_copies();
         changed |= self.shell_open_failures();
@@ -552,6 +553,41 @@ impl AppState {
         offer.put = put;
         tab.handover_offer = Some(offer);
         offered
+    }
+
+    /// Observes a late `compact_boundary` arriving after an in-place `/compact` timed out:
+    /// re-arms the watcher (undoing the ask-first downgrade), removes leftover hook files, and
+    /// clears the timeout card.
+    fn late_compact_tick(&mut self) -> bool {
+        let mut completed = Vec::new();
+        for tab in &mut self.tabs.list {
+            let Some((session, floor)) = tab.auto.late_compact.clone() else { continue };
+            if tab.resume_id.as_deref() != Some(session.as_str()) {
+                tab.auto.late_compact = None;
+                continue;
+            }
+            let Some(pane) = tab.pane.as_ref() else { continue };
+            if pane.model.chat.compact_boundary_at.is_some_and(|at| at >= floor) {
+                let post_context = pane.chat_info().effective_context();
+                let end_floor = super::goal::transcript_end(pane);
+                tab.auto.late_compact = None;
+                tab.auto.ask = false;
+                tab.auto.rearm_after_compact(&session, end_floor, post_context);
+                tab.handover_card.take_if(|c| c.source.eq_ignore_ascii_case(&session));
+                completed.push((tab.id, session, tab.label.clone()));
+            }
+        }
+        let changed = !completed.is_empty();
+        for (id, session, name) in completed {
+            self.forget_rollover_hints(&session);
+            let text = if self.tabs.active == Some(id) {
+                "Compacted: this tab continues in the same session.".to_owned()
+            } else {
+                format!("Compacted: \"{name}\" continues in the same session.")
+            };
+            self.toast(text, Instant::now());
+        }
+        changed
     }
 
     /// One step for every stopped handover kept for the message box (`Offer`). True when
@@ -935,6 +971,16 @@ impl AppState {
                 job.since = now;
                 return Step::Wait;
             }
+            // While `/compact` is running, large 600K–1M contexts can exceed the 5-minute idle
+            // cap: keep waiting as long as Claude Code still shows a working indicator, up to the
+            // 20-minute hard cap.
+            if job.stage == Stage::Follow && job.seen.compact_in_place && job.seen.clear_entered {
+                let started = job.seen.compact_started.unwrap_or(job.since);
+                let hard_cap = started + crate::handover_in_place::COMPACT_MAX_WAIT;
+                if now < hard_cap && super::submission::screen::working(&tab.term.screen) {
+                    return Step::Wait;
+                }
+            }
             if !waits_enter {
                 let compact = job.seen.compact_in_place;
                 return Step::Fail(match job.stage {
@@ -1106,6 +1152,9 @@ impl AppState {
                         job.stage = Stage::Follow;
                         job.since = now;
                         job.seen.typed = Some(now);
+                        if job.seen.compact_in_place {
+                            job.seen.compact_started = Some(now);
+                        }
                     }
                 }
                 // A refusal (new output since the check, say) waits for the gate's own retry, as
@@ -4688,5 +4737,71 @@ Asked for.",
         assert!(r.tab().in_place.is_none());
         let stopped = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("");
         assert!(stopped.contains("too long to compact"), "{stopped}");
+    }
+
+    #[test]
+    fn compact_waits_while_working_up_to_hard_cap_and_late_boundary_rearms_and_cleans_hooks() {
+        use claude_switch_core::compact::ContinueIn;
+        use claude_switch_core::rollover::Hint;
+        use std::io::Write as _;
+
+        let scratch = crate::testing::Scratch::created("cs-compact-working-cap");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let dir = crate::rollover_hook::state_dir(&roots).unwrap();
+
+        let mut r = Real::new("compact-working-cap");
+        let now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(60)).unwrap();
+
+        // Type and enter `/compact`.
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        r.settle(now);
+        assert!(r.tab().in_place.as_ref().unwrap().seen.clear_entered);
+
+        // Claude Code is visibly working (`esc to interrupt` below input box): keeps waiting past 300s.
+        let rule = "─".repeat(80);
+        let working = format!("\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n  esc to interrupt\x1b[2;3H");
+        r.tab().term.feed(working.as_bytes());
+        let past_idle = now + crate::handover_in_place::COMPACT_WAIT + Duration::from_secs(60);
+        assert!(!r.st.in_place_tick(past_idle), "must keep waiting past 300s while working");
+        assert!(r.tab().in_place.is_some());
+
+        // At the 20-minute hard cap, it times out and records `late_compact`.
+        let at_cap = now + crate::handover_in_place::COMPACT_MAX_WAIT;
+        assert!(r.st.in_place_tick(at_cap), "times out at 20-minute hard cap");
+        assert!(r.tab().in_place.is_none());
+        assert!(r.tab().auto.ask, "downgraded to ask-first on timeout");
+        assert!(r.tab().auto.late_compact.is_some(), "watches for a late compact_boundary");
+
+        // Switch to Real roots so hook cleanup is verified on disk; leave stale hooks.
+        r.st.source = crate::source::Source::Real(roots);
+        crate::rollover_hook::leave(&dir, OLD, Hint::Line, "stale line").unwrap();
+        crate::rollover_hook::leave(&dir, OLD, Hint::Force, "").unwrap();
+
+        // A late `compact_boundary` arrives after the timeout: re-arms watcher, undoes ask-first,
+        // clears the timeout card, and deletes stale hook files.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":600000,"postTokens":30000}}}}"#
+            )
+            .unwrap();
+        }
+        catch_up(&mut r.st, r.id);
+        assert!(r.st.in_place_tick(at_cap + Duration::from_secs(5)), "late boundary handled");
+        assert!(r.tab().auto.late_compact.is_none());
+        assert!(!r.tab().auto.ask, "ask-first downgrade undone when late boundary arrives");
+        assert_eq!(r.tab().auto.done, None, "watcher re-armed");
+        assert!(r.tab().auto.regrow.is_some(), "regrow guard armed");
+        assert!(r.tab().handover_card.is_none(), "stale timeout card cleared");
+        assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Line), "stale line hook cleaned");
+        assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Force), "stale force hook cleaned");
     }
 }

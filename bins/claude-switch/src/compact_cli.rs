@@ -236,15 +236,28 @@ fn ready_writer(
     Ok((model, program))
 }
 
-/// Only an explicit `UseSummary` reply or no running window may fall back to writing a summary;
-/// `NoAnswer` or an error after the probe must not risk starting a second handover when the
-/// window may already have started `/compact`.
+/// An older Switch window that does not recognise `COMPACT_VERSION` refuses it with `NEWER_VERSION`
+/// or `UNKNOWN_VERSION`. Since an older window cannot have a `SameSession` tab, fall back to the
+/// normal summary path instead of failing every handover against that window.
+fn older_window_probe_refusal(message: &str) -> bool {
+    message == NEWER_VERSION
+        || message == UNKNOWN_VERSION
+        || message.starts_with("This came from a newer version of Claude Switch")
+        || message.starts_with("This came from a version of Claude Switch this window does not recognise")
+}
+
+/// Only an explicit `UseSummary` reply, an older window that does not know `COMPACT_VERSION`, or
+/// no running window may fall back to writing a summary; `NoAnswer` or a real error after the
+/// probe must not risk starting a second handover when the window may already have started
+/// `/compact`.
 fn interpret_probe_reply(sent: handover_pipe::Sent) -> Result<bool, Failed> {
     match sent {
         handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::Compacting)) => Ok(true),
         handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::UseSummary)) | handover_pipe::Sent::NotRunning => {
             Ok(false)
         }
+        handover_pipe::Sent::Shown(message) if older_window_probe_refusal(&message) => Ok(false),
+        handover_pipe::Sent::Answered(Err(message)) if older_window_probe_refusal(&message) => Ok(false),
         handover_pipe::Sent::Shown(message) => Err(Failed { message, shown: true }),
         handover_pipe::Sent::Answered(Err(message)) | handover_pipe::Sent::NoAnswer(message) => {
             Err(Failed { message, shown: false })
@@ -1025,5 +1038,10 @@ mod tests {
         let shown = interpret_probe_reply(Sent::Shown("already continuing".into())).unwrap_err();
         assert!(shown.shown && shown.message.contains("already continuing"));
         assert!(interpret_probe_reply(Sent::Answered(Ok(Outcome::InPlace))).is_err());
+
+        // Older Switch window refusing the new compact probe falls back to the summary path.
+        assert_eq!(interpret_probe_reply(Sent::Shown(NEWER_VERSION.into())).ok(), Some(false));
+        assert_eq!(interpret_probe_reply(Sent::Shown(UNKNOWN_VERSION.into())).ok(), Some(false));
+        assert_eq!(interpret_probe_reply(Sent::Answered(Err(NEWER_VERSION.into()))).ok(), Some(false));
     }
 }

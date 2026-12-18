@@ -118,6 +118,9 @@ pub struct TabAuto {
     /// Last tail sample read off the UI thread for the idle handover offer (used when the tab is
     /// in terminal mode with its Session view hidden so `pane.model.chat` is not polled).
     pub(crate) idle_sample: Option<IdleSample>,
+    /// `(session, floor)` of an in-place `/compact` that timed out after Enter: if a
+    /// `compact_boundary` at or past `floor` arrives later, re-arm the watcher and clean up hooks.
+    pub(crate) late_compact: Option<(String, u64)>,
 }
 
 /// Tail metadata read off the UI thread for the cold-cache idle handover offer.
@@ -942,11 +945,10 @@ impl TabAuto {
     }
 
     /// Sets or clears (`None` = use the setting) this tab's "Where it continues" override.
+    /// Does not reset in-flight handover or hint state; callers that change the tab's effective
+    /// destination invoke `AppState::on_tab_destination_changed`.
     pub fn set_continue_in(&mut self, continue_in: Option<ContinueIn>) {
-        if self.continue_in != continue_in {
-            self.continue_in = continue_in;
-            self.on_destination_changed();
-        }
+        self.continue_in = continue_in;
     }
 
     /// Re-arms polling and hook state after the tab's effective destination changed.
@@ -960,6 +962,7 @@ impl TabAuto {
         self.kept = None;
         self.background = None;
         self.blocked = None;
+        self.late_compact = None;
     }
 
     #[cfg(test)]
@@ -993,6 +996,7 @@ impl TabAuto {
         self.forced = None;
         self.note = None;
         self.note_turn = None;
+        self.late_compact = None;
         if let Some(at) = self.attachment.as_mut().filter(|at| at.session.eq_ignore_ascii_case(session)) {
             at.marker_floor = at.marker_floor.max(floor);
         }
@@ -5777,6 +5781,74 @@ ROLLOVER: READY",
         let toast = leave_hints(tab, &at(445_000), &band, &Decision::Force { percent: 44 }, (&dir, true, false, true));
         assert!(toast.as_deref().is_some_and(|t| t.contains("compacts in place")), "{toast:?}");
         assert!(waiting(&dir, S, Hint::Force), "force hint re-armed after destination change");
+    }
+
+    #[test]
+    fn per_tab_continue_in_preserves_state_when_effective_unchanged_and_toasts_when_cancelling_wait() {
+        use crate::rollover_hook::{leave, waiting};
+        use crate::{tabs::NewTab, term::Term};
+        use rollover::Hint;
+        const S: &str = "aaaaaaaa-0000-4000-8000-0000000000ca";
+        let now = Instant::now();
+        let scratch = crate::testing::Scratch::created("cs-tab-continue-unchanged");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let dir = crate::rollover_hook::state_dir(&roots).unwrap();
+        let mut st = AppState::new(Source::Real(roots), Some(false), Default::default());
+        st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(S.into()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let pane =
+            st.new_session_pane(crate::view::model::Source::File(scratch.join("s.jsonl")), scratch.to_path_buf());
+        {
+            let tab = st.tabs.get_mut(id).unwrap();
+            tab.pane = Some(pane);
+            tab.resume_id = Some(S.into());
+            tab.auto.set_stamp_and_told_for_test(S, 100, 2);
+            tab.auto.hook_ask = Some(S.into());
+            tab.auto.forced = Some(S.into());
+            tab.auto.kept = Some(Kept {
+                session: S.into(),
+                file: scratch.join("s.jsonl"),
+                stamp: Stamp::covered_to(100),
+                saved: scratch.join("saved.md"),
+                basis: 100,
+                names: ("Old".into(), "New".into()),
+            });
+            tab.auto.background = Some(Waiting {
+                session: S.into(),
+                work: Background::Open(BackgroundWork::Agent),
+                until: now + BACKGROUND_WAIT,
+                paused: false,
+            });
+        }
+        leave(&dir, S, Hint::Line, "fresh line").unwrap();
+
+        // Picking FreshSession explicitly when Settings is already FreshSession leaves effective
+        // destination unchanged: must keep paid summary, background wait, hook state, and files.
+        st.set_tab_continue_in(now, id, Some(ContinueIn::FreshSession));
+        let tab = st.tabs.get(id).unwrap();
+        assert!(tab.auto.kept.is_some(), "paid summary preserved");
+        assert!(tab.auto.background.is_some(), "background wait preserved");
+        assert_eq!(tab.auto.told_stage_for_test(), Some(2), "told preserved");
+        assert_eq!(tab.auto.hook_ask.as_deref(), Some(S), "hook_ask preserved");
+        assert_eq!(tab.auto.forced.as_deref(), Some(S), "forced preserved");
+        assert!(waiting(&dir, S, Hint::Line), "hook file preserved");
+        assert!(st.toasts.find(|t| t.contains("Cancelled: you changed where it continues")).is_none());
+
+        // Switching to a genuinely different effective destination cancels the wait, clears state
+        // and hook files, and emits the "Cancelled" toast.
+        st.set_tab_continue_in(now, id, Some(ContinueIn::SameSession));
+        let tab = st.tabs.get(id).unwrap();
+        assert!(tab.auto.kept.is_none());
+        assert!(tab.auto.background.is_none());
+        assert_eq!(tab.auto.told_stage_for_test(), None);
+        assert_eq!(tab.auto.hook_ask, None);
+        assert_eq!(tab.auto.forced, None);
+        assert!(!waiting(&dir, S, Hint::Line));
+        assert!(
+            st.toasts.find(|t| t == "Cancelled: you changed where it continues.").is_some(),
+            "real destination change cancelling a wait must emit the Cancelled toast"
+        );
     }
 
     #[test]
