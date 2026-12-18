@@ -778,7 +778,10 @@ impl Ui {
             // An agent of a workflow run is named by its label there, and its state is the run's.
             let flow = shown.is_none().then(|| super::chat::side::agent_header(m, agent)).flatten();
             let child = m.compact.as_ref().and_then(|rows| rows.iter().find(|r| r.id == *agent));
-            let label = child.map(|r| format!("{} · {} · {:?} · Read only", r.name, r.title, r.state));
+            let label = child.map(|r| {
+                let model = r.model.as_ref().map(|m| format!(" · {} · {}", m.id, m.effort())).unwrap_or_default();
+                format!("{} · {}{model} · {:?} · Read only", r.name, r.title, r.state)
+            });
             let title = shown
                 .and_then(|a| a.description.as_deref())
                 .or(flow.as_ref().map(|(label, ..)| label.as_str()))

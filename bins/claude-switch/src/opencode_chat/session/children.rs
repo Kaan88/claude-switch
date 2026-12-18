@@ -482,3 +482,33 @@ impl Children {
         }
     }
 }
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    /// `GET /api/session/<child>` bodies from OpenCode 2.6.3, trimmed and renamed.
+    const FIXTURE: &str = include_str!("../../../../../crates/opencode/tests/fixtures/2.6.3/child-effort.jsonl");
+
+    #[test]
+    fn a_childs_effort_is_the_variant_its_session_reports() {
+        let effort = |line: &str| {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let row = Details::parse(v["id"].as_str().unwrap(), "ses_root", &v).row;
+            row.model.map(|m| format!("{} · {}", m.id, m.effort()))
+        };
+        let got: Vec<_> = FIXTURE.lines().map(effort).collect();
+        assert_eq!(
+            got,
+            [
+                Some("gpt-6.3-astra · max".to_owned()),
+                // OpenCode's `default` and a missing variant are both the model's own default.
+                Some("gpt-6.3-astra · default".to_owned()),
+                Some("gemini-4-neon · default".to_owned()),
+                // A variant that is no effort level keeps OpenCode's name.
+                Some("gpt-6.3-astra · persistent".to_owned()),
+            ]
+        );
+        assert_eq!(effort(r#"{"id":"ses_x","agent":"general"}"#), None, "no model, no effort");
+    }
+}

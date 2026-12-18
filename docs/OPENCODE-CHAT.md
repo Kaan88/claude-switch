@@ -53,6 +53,14 @@ requests and the parent's synthetic background result update its state. After re
 a running child absent from the active list becomes Unknown. A saved busy timestamp
 or launch record cannot restart the timer. Switch retries reads rejected by a full queue
 and reuses completed lookups for unchanged leaf sessions with no pending requests.
+Each agent's card, and its header when it is open, gives its model and effort, as a Claude
+agent card does ("gpt-6.3-astra · high"). The effort is the variant on the child session's own
+`model` (`GET /api/session/<id>` and the child lists), which OpenCode sets for the run whether or
+not the `subagent` call asked for one (`"model": "openai/gpt-6.3-astra#max"`); the call's metadata
+and the agent definitions name none. It is shown in
+OpenCode's own name, also a variant that is no effort level (`persistent`, `none`). OpenCode 2.6.3
+writes `"variant":"default"` (or leaves it out) for the model's own default, which names no level,
+so the card says "default" rather than guess one.
 
 Click an agent in the panel or timeline to read its messages and live updates. Back returns
 to the same reading position, expanded calls and focus in the root conversation.

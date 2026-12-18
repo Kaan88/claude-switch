@@ -769,7 +769,8 @@ fn opencode_compact_shots() {
                     model: Some(ModelRef {
                         provider: "stub".into(),
                         id: "claude-sonnet-4".into(),
-                        variant: Some("high".into()),
+                        // The second runs at the model's default: its card says "default".
+                        variant: (i == 0).then(|| "high".into()),
                     }),
                     state: if i == 0 { ChildState::Running } else { ChildState::Finished },
                     ended: (i == 1).then_some(now - 7000),
@@ -802,6 +803,8 @@ fn opencode_compact_shots() {
             ("panel-tasks", Side::Tasks),
             ("panel-files", Side::Files),
             ("panel-shells", Side::Shells),
+            // Tall enough for both agent cards: the second runs at the model's default.
+            ("agents-tall", Side::Agents),
             ("agent", Side::Agents),
         ] {
             pane.panel.side = Some(side);
@@ -811,12 +814,13 @@ fn opencode_compact_shots() {
                 pane.model.set_items(vec![answer("I’ll trace the Windows recycle operation through the file manager."),tool("Read","src/windows.rs",None,ToolState::Ok,None),tool("Bash","cargo test recycle",None,ToolState::Running,None),answer("The file manager checks the selection before dispatch. I’m checking what happens when a selected file disappears.")].into_iter().enumerate().map(|(i,kind)|(ItemId{offset:i as u64+1,block:0},Item{kind,timestamp:None})));
             }
 
+            let h = if kind == "agents-tall" { H + 400. } else { H };
             let mut gfx = Gfx::new();
-            let mut bmp = Bitmap::new((W * scale) as u32, (H * scale) as u32);
+            let mut bmp = Bitmap::new((W * scale) as u32, (h * scale) as u32);
             pane.draw(
                 &mut Painter::new(&mut bmp, &mut gfx, scale),
                 &DARK,
-                Rect::new(0., 0., W, H),
+                Rect::new(0., 0., W, h),
                 Instant::now(),
                 false,
                 true,

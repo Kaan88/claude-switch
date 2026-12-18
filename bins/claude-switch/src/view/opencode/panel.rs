@@ -770,14 +770,8 @@ impl SidePanel {
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
                     let hot = add_hit(r, PanelHit::Child(c.id.clone())) || panels.viewing.as_ref() == Some(&c.id);
-                    let model = c
-                        .model
-                        .as_ref()
-                        .map(|m| match &m.variant {
-                            Some(v) => format!("{} · {v}", m.id),
-                            None => m.id.clone(),
-                        })
-                        .unwrap_or_default();
+                    // Model and effort, as a Claude agent card says them.
+                    let model = c.model.as_ref().map(|m| format!("{} · {}", m.id, m.effort())).unwrap_or_default();
                     // Give the task the full card width, clear of the running timer.
                     let label = if c.title.is_empty() {
                         c.name.clone()
