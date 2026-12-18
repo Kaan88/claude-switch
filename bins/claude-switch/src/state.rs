@@ -222,6 +222,9 @@ pub enum Target {
     /// A link in one of the user's own messages in Chat, for its tooltip (the address, hashed):
     /// never in the hit list, the conversation finds it (`sent_link_tip`).
     SentLink(u64),
+    /// A row of the open popup menu, by its item id, for its tooltip (`menu_tips`): never in the
+    /// hit list, the menu finds it (`menu_item_over`).
+    MenuItem(u32),
 }
 
 /// Which popup menu is open.
@@ -417,6 +420,8 @@ pub struct AppState {
     /// Optional pane constructor for tests or custom embeddings (`opencode_chat_tab`).
     pub(crate) opencode_pane_factory: Option<crate::opencode_chat_tab::PaneFactory>,
     pub menu: Option<(MenuKind, Menu<u32>)>,
+    /// Tooltips for rows of the popup menu of this kind, by item id (disabled rows included).
+    pub menu_tips: Option<(MenuKind, Vec<(u32, String)>)>,
     pub context_folder: Option<String>,
     pub palette: Option<Palette>,
     pub oc_history: crate::list::opencode::History,
@@ -626,6 +631,7 @@ impl AppState {
             opencode_terminal_warned: false,
             opencode_pane_factory: None,
             menu: None,
+            menu_tips: None,
             context_folder: None,
             palette: None,
             oc_history: Default::default(),

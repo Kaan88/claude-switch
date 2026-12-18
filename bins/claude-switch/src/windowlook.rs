@@ -88,7 +88,8 @@ fn menu_switches<T: Clone + PartialEq>(p: &mut Painter, pal: &Palette, menu: &Me
 
 /// The tooltip that shows now, if any.
 pub fn draw_tip(st: &AppState, p: &mut Painter, window: Rect) {
-    if let Some(over) = st.tip.shown() {
+    // A menu row's tip is drawn above its menu (`draw_menu_tip`).
+    if let Some(over) = st.tip.shown().filter(|o| !matches!(o.key, crate::state::Target::MenuItem(_))) {
         let pal = *st.pal();
         // A shortcut at the end, "Read the sessions again (F5)", stands apart in the muted ink.
         if let Some((label, keys)) = split_shortcut(&over.text).filter(|_| static_tip(&over.text)) {
@@ -99,6 +100,18 @@ pub fn draw_tip(st: &AppState, p: &mut Painter, window: Rect) {
         let tip = mdshared_ui::overlay::Bubble::tip(p, &over.text, over.anchor, window.w, window.h);
         Cards::for_frame(st, p).draw(p, tip.rect, pal.popup, |p| tip.draw(p, &pal));
     }
+}
+
+/// Width a menu row's tooltip wraps at: its texts explain a choice in a few sentences.
+const MENU_TIP_W: f32 = 380.0;
+
+/// The tooltip of a popup menu's row, drawn over the menu, wrapped.
+fn draw_menu_tip(st: &mut AppState, p: &mut Painter, window: Rect) {
+    let Some(over) = st.tip.shown().filter(|o| matches!(o.key, crate::state::Target::MenuItem(_))) else { return };
+    let pal = *st.pal();
+    let tip = mdshared_ui::overlay::Bubble::tip_wrapped(p, &over.text, over.anchor, window.w, window.h, MENU_TIP_W);
+    Cards::for_frame(st, p).draw(p, tip.rect(), pal.popup, |p| tip.draw(p, &pal));
+    st.animation.overlay(tip.bounds());
 }
 
 /// Whether `text` is one of the app's own tooltips with a shortcut, never a tip that shows
@@ -159,6 +172,7 @@ pub fn draw_overlays(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, w
     if !over_dialog && let Some((kind, menu)) = &mut st.menu {
         let bounds = popup(cx, p, window, &pal, menu, style, (("popup", *kind), switches));
         st.animation.moving_overlay(bounds);
+        draw_menu_tip(st, p, window);
     }
     let t = if st.dialog.is_some() {
         st.animation.regions.push(window);
@@ -174,6 +188,7 @@ pub fn draw_overlays(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, w
     if over_dialog && let Some((kind, menu)) = &mut st.menu {
         let bounds = popup(cx, p, window, &pal, menu, style, (("popup", *kind), switches));
         st.animation.moving_overlay(bounds);
+        draw_menu_tip(st, p, window);
     }
     if let Some(palette) = &mut st.palette {
         let t = cx.anim().value_from("palette-enter", 0.0_f32, 1.0, document::MENU.enter);
