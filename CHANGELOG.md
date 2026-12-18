@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Worker jobs in the OpenCode chat.** A job an OpenCode chat hands to a worker (`cliworkers`, from a script or directly) now shows in the side panel's Agents tab with its state, worker, label and effort, counts in the working line while it runs, and opens in the Workers tab on a click. The Workers tab also lists jobs from every bridge state folder the OpenCode and Claude Code MCP settings name (`WORKERS_STATE_DIR`), not only `%TEMP%\claude-workers`.
 - **Tab marks keep turning while background work runs.** After a turn ends, a Claude tab's star keeps turning, slower and with a smaller pulse, while its background shells, monitors, subagents or MCP tasks still run, and stops when they end; an OpenCode chat's ball stays lit, dimmer, while a shell or script runs on. The tooltip says "Background work runs".
 - **Compact in place ("This tab, same session").** Settings › Handovers and the per-tab Hand over at… menu now offer **This tab, same session**, which runs `/compact` through the slash-command gate without starting a new session so Chrome tab groups and background jobs stay attached; token handover steps extend to 1M with model-specific per-tab hints, and **Claude Code's own compaction** reflects the account's `autoCompactEnabled` setting.
 - Answers and messages are drawn with the same text renderer as the rest of the window: on Windows through DirectWrite, with glyphs fitted to the pixel grid vertically and slanted italics in fonts that have no italic. Text in the chat may look slightly different.

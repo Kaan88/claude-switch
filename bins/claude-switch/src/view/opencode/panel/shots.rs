@@ -234,6 +234,7 @@ fn sample_diff_files() -> Vec<FileDiffItem> {
 fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
     PanelSnapshot {
         shells: vec![],
+        workers: vec![],
         children: Default::default(),
         viewing: None,
         child_error: false,
@@ -435,6 +436,124 @@ fn busy_panel() -> OpenCodePane {
             .collect(),
     );
     pane
+}
+
+/// Worker jobs as a chat's calls started them, with their bridge files read from `dir`: one
+/// running, one done, one whose file no folder holds.
+fn sample_workers(dir: &Path) -> Vec<crate::opencode_chat::panels::WorkerRun> {
+    use crate::opencode_chat::panels::WorkerRun;
+    use claude_switch_core::bridge::{Job, WorkerCall};
+    let now = claude_switch_core::usage::now_ms();
+    let me = std::process::id();
+    let job = |id: &str, extra: serde_json::Value| {
+        let mut v = serde_json::json!({"id": id, "owner": me, "started": now - 125_000, "running": now - 124_000,
+            "worker": "codex-gpt-6.2-sol", "model": "codex/gpt-6.2-sol", "directory": "C:\\work\\idm"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        let mut job = Job::parse(id, v.to_string().as_bytes(), dir, now).unwrap();
+        job.owner_gone = false;
+        Some(Arc::new(job))
+    };
+    let call = |label: &str, worker: &str, effort: Option<&str>| WorkerCall {
+        label: Some(label.into()),
+        worker: Some(worker.into()),
+        effort: effort.map(Into::into),
+        directory: Some("C:\\work\\idm".into()),
+    };
+    let started = i64::try_from(now).unwrap() - 125_000;
+    vec![
+        WorkerRun {
+            job: "job_gew_2-cross-platform-workspace-readine".into(),
+            call: "call_2".into(),
+            input: call("Cross-platform workspace readiness", "agy-neon-read", None),
+            started: Some(started - 600_000),
+            state: job(
+                "job_gew_2-cross-platform-workspace-readine",
+                serde_json::json!({"status": "done",
+                "worker": "agy-neon-read", "started": now - 725_000, "running": now - 724_000, "finished": now - 540_000}),
+            ),
+        },
+        WorkerRun {
+            job: "job_gew_1-synthetic-state-fixture-roundtri".into(),
+            call: "call_1".into(),
+            input: call("Synthetic state fixture roundtrip", "codex-gpt-6.2-sol", None),
+            started: Some(started),
+            state: job(
+                "job_gew_1-synthetic-state-fixture-roundtri",
+                serde_json::json!({"status": "running",
+                "effort": "medium", "effortDefault": true}),
+            ),
+        },
+        WorkerRun {
+            job: "job_gew_3-inspector-cli-privacy-tests".into(),
+            call: "call_3".into(),
+            input: call("Inspector CLI privacy tests", "codex-gpt-6.3-astra", Some("high")),
+            started: Some(started + 30_000),
+            state: None,
+        },
+    ]
+}
+
+fn worker_pane() -> OpenCodePane {
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_panel_open(true);
+    pane.status.panels.workers = sample_workers(Path::new(r"C:\Users\demo\.config\opencode\worker-bridge\state"));
+    pane
+}
+
+#[test]
+fn worker_jobs_show_in_agents_count_while_running_and_open_the_workers_tab() {
+    let mut pane = worker_pane();
+    // With nothing else in it, the Agents tab is chosen for them.
+    assert_eq!(pane.panel.selected(&pane.status.panels), Side::Agents);
+    assert_eq!(super::agents_count(&pane.status.panels), (1, 3), "the running one counts");
+    let cards: Vec<_> = pane.status.panels.workers.iter().map(super::worker_card).collect();
+    assert!(
+        cards[1]
+            .detail
+            .starts_with("Synthetic state fixture roundtrip\ncodex-gpt-6.2-sol · medium (default)\njob_gew_1"),
+        "{}",
+        cards[1].detail
+    );
+    assert!(cards[2].detail.contains("codex-gpt-6.3-astra · high"), "the call's own effort: {}", cards[2].detail);
+    assert_eq!(super::worker_status(&pane.status.panels.workers[2]).word, "Not found");
+    assert_eq!(super::worker_status(&pane.status.panels.workers[0]).word, "Done");
+    render_pane(&mut pane, true);
+    let hit = PanelHit::Worker("job_gew_1-synthetic-state-fixture-roundtri".into());
+    let r = pane.panel.hits.iter().find(|(_, h)| *h == hit).expect("the running job's card").0;
+    let event = click_panel(&mut pane, r.cx(), r.cy());
+    assert_eq!(
+        event,
+        Some(PanelEvent::WorkerJob(
+            "job_gew_1-synthetic-state-fixture-roundtri".into(),
+            Some(PathBuf::from(r"C:\Users\demo\.config\opencode\worker-bridge\state"))
+        ))
+    );
+    // The running one is a step of the working line.
+    let activity = crate::view::opencode::workers::with_workers(&pane.status.activity, &pane.status.panels.workers);
+    assert_eq!(activity.steps.len(), 1);
+    assert_eq!(activity.steps[0].title, "Synthetic state fixture roundtrip");
+}
+
+#[test]
+#[ignore = "writes offscreen frames of worker jobs in the OpenCode chat"]
+fn opencode_worker_jobs_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        let mut pane = worker_pane();
+        pane.status.run = RunState::Running;
+        pane.turn_started = Some(Instant::now() - std::time::Duration::from_secs(131));
+        // Two frames: the first sets the working line, the second draws it.
+        render_pane(&mut pane, dark);
+        render_pane(&mut pane, dark).write_png(&dir.join(format!("opencode-worker-jobs-{theme}.png"))).unwrap();
+        // Without Magic Context, all three cards: running, done, not found.
+        pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
+        render_pane(&mut pane, dark).write_png(&dir.join(format!("opencode-worker-cards-{theme}.png"))).unwrap();
+    }
+    eprintln!("Wrote OpenCode worker job screenshots to: {}", dir.display());
 }
 
 fn hit_y(pane: &OpenCodePane, hit: PanelHit) -> f32 {

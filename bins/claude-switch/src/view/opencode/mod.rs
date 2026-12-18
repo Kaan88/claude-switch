@@ -14,6 +14,7 @@ mod revert;
 mod slash;
 #[cfg(test)]
 mod tests;
+mod workers;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -91,6 +92,8 @@ pub enum PaneEvent {
     Copy(String),
     Cut(String),
     OpenLink(String),
+    /// Show a worker job in the Workers tab.
+    WorkerJob(String, Option<PathBuf>),
     Redraw,
 }
 
@@ -265,6 +268,8 @@ pub struct OpenCodePane {
     working_deadline: Option<Instant>,
     /// The working row's "what runs now", kept between frames.
     working_detail: activity::Detail,
+    /// The live state of the worker jobs this chat started, from the bridge's files.
+    workers: workers::WorkerWatch,
     terminal_colours: Option<Scheme>,
     diff_colours: Option<look::Diff>,
     high_contrast: bool,
@@ -359,6 +364,7 @@ impl OpenCodePane {
             turn_started: None,
             working_deadline: None,
             working_detail: activity::Detail::default(),
+            workers: workers::WorkerWatch::default(),
             terminal_colours: None,
             diff_colours: None,
             high_contrast: false,
@@ -378,6 +384,7 @@ impl OpenCodePane {
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
         self.model.picture_wake = Some(wake.clone());
+        self.workers.wake = Some(wake.clone());
         self.composer.wake = Some(wake);
     }
 
@@ -389,6 +396,9 @@ impl OpenCodePane {
             self.unadopted_unsent = self.submit_adoptions(batch);
         }
         let mut changed = self.composer.collect_pictures() | self.model.collect();
+        if self.workers.collect(Instant::now()) {
+            changed |= self.workers.fill(&mut self.status.panels.workers);
+        }
         let updates = self.port.drain();
         if updates.is_empty() {
             return changed;
@@ -483,6 +493,8 @@ impl OpenCodePane {
                         self.composer.session_results(&st, list);
                     }
                     self.status = *st;
+                    self.workers.want(&self.status.panels.workers, Instant::now());
+                    self.workers.fill(&mut self.status.panels.workers);
                     changed = true;
                 }
                 Update::PutBack { id, text } => {
@@ -730,6 +742,7 @@ impl OpenCodePane {
             self.revert.deadline(),
             self.find_input.deadline(),
             self.working_deadline,
+            self.workers.deadline(),
             self.anim_deadline,
             self.tip.deadline(),
         ]
@@ -768,6 +781,7 @@ impl OpenCodePane {
             changed |= self.handle_ask_event(Some(ev)).is_some();
         }
         changed |= self.revert.tick(now);
+        self.workers.tick(now);
         if self.find_field_rect.w > 0.0 {
             let area = self.find_field_area();
             if let Some(find) = self.ui.find_mut() {
@@ -1322,7 +1336,8 @@ impl OpenCodePane {
             self.ui.set_working(Some(Footer { label, stop: None }));
             // What runs now, timed on the same redraws as the turn's own timer.
             if self.status.run == RunState::Running && !compacting {
-                if let Some(detail) = self.working_detail.update(&self.status.activity, now) {
+                let activity = workers::with_workers(&self.status.activity, &self.status.panels.workers);
+                if let Some(detail) = self.working_detail.update(&activity, now) {
                     self.ui.set_working_detail(detail);
                 }
             } else {
@@ -2017,6 +2032,7 @@ impl OpenCodePane {
         match event {
             PanelEvent::None => None,
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
+            PanelEvent::WorkerJob(job, dir) => Some(PaneEvent::WorkerJob(job, dir)),
             PanelEvent::Command(cmd) => {
                 if matches!(cmd, Command::ViewChild(Some(_))) {
                     self.ui.focused = self.focus_before_press;
@@ -3176,6 +3192,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
             PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
+            PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
             PaneEvent::Redraw => {}
         }
     }

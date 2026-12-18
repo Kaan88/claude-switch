@@ -210,6 +210,8 @@ pub enum MagicContextDetailState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSnapshot {
     pub shells: Vec<Shell>,
+    /// Worker jobs this chat's calls started, oldest first.
+    pub workers: Vec<WorkerRun>,
     pub children: std::sync::Arc<Vec<Child>>,
     pub viewing: Option<String>,
     pub child_error: bool,
@@ -226,6 +228,7 @@ impl PanelSnapshot {
     pub fn has_content(&self) -> bool {
         !self.shells.is_empty()
             || !self.children.is_empty()
+            || !self.workers.is_empty()
             || self.context.tokens.is_some()
             || self.context.total_cost_nanos > 0
             || self.context.compacted_waiting
@@ -890,6 +893,7 @@ impl PanelTracker {
     pub fn snapshot(&self) -> PanelSnapshot {
         PanelSnapshot {
             shells: vec![],
+            workers: vec![],
             children: Default::default(),
             viewing: None,
             child_error: false,
@@ -977,9 +981,56 @@ impl Child {
         let more = if lines.next().is_some() { "…" } else { "" };
         let title = if first.is_empty() { self.name.clone() } else { format!("{} · {first}{more}", self.name) };
         let mut facts = vec![format!("{:?}", self.state)];
-        facts.extend(self.model.as_ref().map(|m| format!("{} · {}", m.id, m.effort())));
+        facts.extend(self.model.as_ref().map(|m| crate::effort_label::join([Some(m.id.as_str()), Some(m.effort())])));
         facts.push("Read only".into());
         (title, facts.join(" · "))
+    }
+}
+
+/// A job of the workers bridge that a call in this chat started: `cliworkers.run` inside a Code
+/// Mode script, or the MCP tool `cliworkers_run` (`session::worker_runs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerRun {
+    /// The job id the run's answer named ("started job_… on worker …").
+    pub job: String,
+    /// The tool call that started it (a script's, for a run inside one).
+    pub call: String,
+    /// The run call's label, worker, effort and folder; the answer's worker when the call named
+    /// none (it ran on the default).
+    pub input: claude_switch_core::bridge::WorkerCall,
+    /// When its call started (Unix ms, OpenCode's clock).
+    pub started: Option<i64>,
+    /// The bridge's state file of the job, as the window last read it from any of the bridge's
+    /// folders. The session leaves it empty; the pane fills it in.
+    pub state: Option<std::sync::Arc<claude_switch_core::bridge::Job>>,
+}
+
+impl WorkerRun {
+    /// It runs: its file says queued or running and its owner is there. A job whose file was not
+    /// found (yet), or whose owner went, does not count as running.
+    pub fn live(&self) -> bool {
+        self.state.as_ref().is_some_and(|j| j.live())
+    }
+
+    /// Its label (the bridge's file's once read, else the call's), else its id.
+    pub fn name(&self) -> &str {
+        self.state.as_ref().and_then(|j| j.label.as_deref()).or(self.input.label.as_deref()).unwrap_or(&self.job)
+    }
+
+    /// The worker it runs on (the bridge's file's once read, else the call's).
+    pub fn worker(&self) -> Option<&str> {
+        self.state.as_ref().and_then(|j| j.worker.as_deref()).or(self.input.worker.as_deref())
+    }
+
+    /// When it started running, by its file, else by its call.
+    pub fn started_ms(&self) -> Option<i64> {
+        let file = self.state.as_ref().map(|j| j.running_ms.unwrap_or(j.started_ms));
+        file.and_then(|ms| i64::try_from(ms).ok()).filter(|&ms| ms > 0).or(self.started)
+    }
+
+    /// When it ended, by its file.
+    pub fn ended_ms(&self) -> Option<i64> {
+        self.state.as_ref().and_then(|j| j.finished_ms).and_then(|ms| i64::try_from(ms).ok())
     }
 }
 

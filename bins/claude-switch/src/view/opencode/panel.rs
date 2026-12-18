@@ -23,7 +23,7 @@ use crate::opencode_chat::magic_context::SidebarSnapshot;
 use crate::opencode_chat::panels::ChildState;
 use crate::opencode_chat::panels::{
     ContextUsage, DiffLoadState, FileDiffStatus, MagicContextSidebarState, McpLoadState, McpStatus, PanelSnapshot,
-    TodoStatus,
+    TodoStatus, WorkerRun,
 };
 use crate::opencode_chat::types::Command;
 use crate::view::look;
@@ -78,6 +78,8 @@ pub(super) enum PanelEvent {
     None,
     Redraw,
     Command(Command),
+    /// Show this worker job (by id, in this state folder when known) in the Workers tab.
+    WorkerJob(String, Option<std::path::PathBuf>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +89,8 @@ enum PanelHit {
     Tab(Side),
     Fold(Section),
     Child(String),
+    /// A worker job's card, by its job id.
+    Worker(String),
     Todo(usize),
     File(usize),
     RefreshDiff,
@@ -165,6 +169,50 @@ fn status(s: ChildState, finished: &'static str) -> agent_status::Status {
     };
     agent_status::Status { state, word, why: "OpenCode session activity" }
 }
+/// A worker job's state, from the bridge's file as last read.
+fn worker_status(run: &WorkerRun) -> agent_status::Status {
+    use agent_status::State;
+    use claude_switch_core::bridge::State as Bridge;
+    let why = "The workers bridge's state file";
+    let Some(job) = run.state.as_deref() else {
+        return agent_status::Status {
+            state: State::Unknown,
+            word: "Not found",
+            why: "None of the bridge's state folders holds this job's file.",
+        };
+    };
+    let (state, word) = match &job.state {
+        _ if job.pending() && job.owner_gone => (State::Unknown, "Owner gone"),
+        Bridge::Queued => (State::Waiting, "Queued"),
+        Bridge::Running => (State::Running, "Running"),
+        Bridge::Done => (State::Finished, "Done"),
+        Bridge::Failed => (State::Stopped, "Failed"),
+        Bridge::Cancelled => (State::Stopped, "Cancelled"),
+        Bridge::TimedOut => (State::Stopped, "Timed out"),
+        Bridge::Other(_) => (State::Unknown, "Unknown"),
+    };
+    agent_status::Status { state, word, why }
+}
+
+/// A worker job's card: its label, its worker and effort, its id.
+fn worker_card(run: &WorkerRun) -> Card {
+    let effort = crate::effort_label::worker_job(Some(&run.input), run.state.as_deref());
+    let who = crate::effort_label::join([run.worker(), effort.as_deref()]);
+    let detail = [first_line(run.name()), who.as_str(), run.job.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Card::from_session("Worker job".into(), detail, worker_status(run), run.started_ms(), run.ended_ms())
+}
+
+/// The Agents tab's running and listed entries: subagents and worker jobs.
+fn agents_count(panels: &PanelSnapshot) -> (usize, usize) {
+    let running = panels.children.iter().filter(|c| c.state.active()).count()
+        + panels.workers.iter().filter(|w| w.live()).count();
+    (running, panels.children.len() + panels.workers.len())
+}
+
 fn draw_card(p: &mut Painter, pal: &Palette, frame: Rect, card: Card, hot: bool, opens: bool) {
     card.paint_heading(p, pal, frame, hot, opens, false);
     let d = Card::detail_rect(frame);
@@ -409,6 +457,10 @@ impl SidePanel {
                 Some(PanelEvent::Command(Command::ViewChild(Some(id))))
             }
             PanelHit::Child(_) => Some(PanelEvent::Redraw),
+            PanelHit::Worker(job) => match panels.workers.iter().find(|w| w.job == job) {
+                Some(run) => Some(PanelEvent::WorkerJob(job, run.state.as_ref().map(|s| s.dir.clone()))),
+                None => Some(PanelEvent::Redraw),
+            },
             PanelHit::Todo(idx) => {
                 if !self.expanded_todos.remove(&idx) {
                     self.expanded_todos.insert(idx);
@@ -493,7 +545,7 @@ impl SidePanel {
             self.cards.hide();
             // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip).
             if main_area.w >= 600.0 && main_area.h >= 60.0 {
-                let n = panels.children.iter().filter(|c| c.state.active()).count();
+                let (n, _) = agents_count(panels);
                 let label = if n > 0 { format!("Agents · {n}") } else { context_chip_label(&panels.context) };
                 let w = (p.measure(Face::Semibold, 11.5, &label) + 28.0).ceil().clamp(72.0, 180.0);
                 let chip = if composer_frame.w > 0.0 && main_area.right() - composer_frame.right() >= w + 22.0 {
@@ -556,11 +608,10 @@ impl SidePanel {
             (Side::Tasks, Segment::new(p, "Tasks", count(0, panels.todos.len()))),
             (
                 Side::Agents,
-                Segment::new(
-                    p,
-                    "Agents",
-                    count(panels.children.iter().filter(|c| c.state.active()).count(), panels.children.len()),
-                ),
+                Segment::new(p, "Agents", {
+                    let (running, total) = agents_count(panels);
+                    count(running, total)
+                }),
             ),
             (
                 Side::Shells,
@@ -806,6 +857,11 @@ impl SidePanel {
                     );
                     draw_card(p, pal, r, card, hot, true);
                 }
+                RailRow::Worker(i) => {
+                    let run = &panels.workers[*i];
+                    let hot = add_hit(r, PanelHit::Worker(run.job.clone()));
+                    draw_card(p, pal, r, worker_card(run), hot, true);
+                }
                 RailRow::Shell(i) => {
                     let shell = &panels.shells[*i];
                     let card = Card::from_session(
@@ -956,7 +1012,10 @@ impl SidePanel {
 
     pub fn timer_visible(&self, panels: &PanelSnapshot) -> bool {
         match self.selected(panels) {
-            Side::Agents => panels.children.iter().any(|c| c.state.active() && c.started > 0),
+            Side::Agents => {
+                panels.children.iter().any(|c| c.state.active() && c.started > 0)
+                    || panels.workers.iter().any(WorkerRun::live)
+            }
             Side::Shells => panels.shells.iter().any(|s| s.state.active() && s.started.is_some()),
             _ => false,
         }
@@ -964,7 +1023,7 @@ impl SidePanel {
 
     fn selected(&self, panels: &PanelSnapshot) -> Side {
         self.side.unwrap_or_else(|| {
-            if !panels.children.is_empty() {
+            if !panels.children.is_empty() || !panels.workers.is_empty() {
                 Side::Agents
             } else if panels.shells.iter().any(|s| s.state.active()) {
                 Side::Shells
@@ -991,6 +1050,15 @@ impl SidePanel {
             });
             for i in order {
                 out.push_card(CHILD_H, RailRow::Child(i));
+            }
+            // Worker jobs after the subagents: running ones first, newest first.
+            let mut order = (0..panels.workers.len()).collect::<Vec<_>>();
+            order.sort_by_key(|&i| {
+                let w = &panels.workers[i];
+                (!w.live(), std::cmp::Reverse(w.started_ms()))
+            });
+            for i in order {
+                out.push_card(CHILD_H, RailRow::Worker(i));
             }
         }
         if side == Side::Shells {
@@ -1452,20 +1520,59 @@ enum McpDotTone {
 
 enum RailRow {
     Rule,
-    Section { section: Section, title: &'static str, note: String, folded: bool },
-    ProgressBar { fraction: f32, tone: BarTone },
-    Stat { label: Cow<'static, str>, value: String, tone: StatTone },
+    Section {
+        section: Section,
+        title: &'static str,
+        note: String,
+        folded: bool,
+    },
+    ProgressBar {
+        fraction: f32,
+        tone: BarTone,
+    },
+    Stat {
+        label: Cow<'static, str>,
+        value: String,
+        tone: StatTone,
+    },
     MutedNote(String),
-    WarningLine { text: String, danger: bool },
+    WarningLine {
+        text: String,
+        danger: bool,
+    },
     MagicBar(Vec<CategorySegment>),
-    MagicCategory { color: Rgb, label: &'static str, value: String },
+    MagicCategory {
+        color: Rgb,
+        label: &'static str,
+        value: String,
+    },
     MagicActions,
     Child(usize),
+    /// A worker job's card, by its place in `PanelSnapshot::workers`.
+    Worker(usize),
     Shell(usize),
-    Todo { index: usize, label: String, status: TodoStatus, expanded: bool },
-    File { index: usize, name: String, status: FileDiffStatus, added: usize, removed: usize },
-    Mcp { name: String, status_label: String, dot_tone: McpDotTone },
-    RetryButton { label: &'static str, hit: PanelHit },
+    Todo {
+        index: usize,
+        label: String,
+        status: TodoStatus,
+        expanded: bool,
+    },
+    File {
+        index: usize,
+        name: String,
+        status: FileDiffStatus,
+        added: usize,
+        removed: usize,
+    },
+    Mcp {
+        name: String,
+        status_label: String,
+        dot_tone: McpDotTone,
+    },
+    RetryButton {
+        label: &'static str,
+        hit: PanelHit,
+    },
 }
 
 // ---- shared formatting & bar painting helpers -----------------------------------------------

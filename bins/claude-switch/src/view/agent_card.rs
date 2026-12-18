@@ -152,10 +152,7 @@ impl Card {
     pub fn mcp(task: &McpTask, running: bool) -> Self {
         let mut fields = Vec::new();
         // A call that names no effort runs at its worker's default, shown by name.
-        let effort = task
-            .worker_call
-            .as_ref()
-            .and_then(|c| crate::workers_page::job_effort(c.effort.as_deref(), c.worker.as_deref()));
+        let effort = task.worker_call.as_deref().and_then(|c| crate::effort_label::worker_job(Some(c), None));
         if let Some(call) = &task.worker_call {
             fields.extend([call.worker.as_deref(), effort.as_deref(), call.label.as_deref()].into_iter().flatten());
         }

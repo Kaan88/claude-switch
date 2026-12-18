@@ -388,12 +388,12 @@ fn an_output_asked_for_that_the_scan_does_not_list_is_not_replaced_by_another_jo
     demo_jobs(&scratch, now_ms()).unwrap();
     let mut w = WorkersTab::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
-    w.select_asked("job_gone_0-old");
+    w.select_asked("job_gone_0-old", None);
     w.poll(|| {});
     settle(&mut w);
     assert!(w.selected_job().is_none() && w.asked_is_gone() && w.output.is_none());
     // A job that is listed is selected as asked; picking another by hand clears the ask.
-    w.select_asked("job_k3x_2-search-fuzz");
+    w.select_asked("job_k3x_2-search-fuzz", None);
     assert_eq!(w.selected_job().map(|j| j.id.as_str()), Some("job_k3x_2-search-fuzz"));
     w.select("job_k3x_1-crlf");
     assert!(!w.asked_is_gone() && w.asked.is_none());

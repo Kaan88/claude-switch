@@ -239,7 +239,7 @@ impl AppState {
             super::side::Activated::Focus => self.session_view.text_focus = true,
             super::side::Activated::Stop(id) => self.ask_shell_manager(id),
             super::side::Activated::Workers(job) => {
-                self.workers.select_asked(&job);
+                self.workers.select_asked(&job, None);
                 if !self.tabs.activate(crate::tabs::WORKERS) {
                     let off =
                         "Switch cannot find the worker bridge's job folder, so this job's output cannot be shown.";

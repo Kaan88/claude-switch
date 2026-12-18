@@ -523,10 +523,30 @@ the folders). The bridge reads them.
 ### The Workers tab
 
 The bridge's server instances share a state folder, `%TEMP%\claude-workers` (Node's `os.tmpdir()`:
-`TEMP`, then `TMP`). While that folder exists a fixed **Workers** tab sits beside Sessions (the
+`TEMP`, then `TMP`), unless the MCP entry that starts one sets `WORKERS_STATE_DIR` in its
+environment: OpenCode's `cliworkers` server runs the native `workers-bridge.exe` with
+`~/.config/opencode/worker-bridge/state` (2026-12-18). Switch reads every folder the configs name
+besides the default (`bridge::folders`, `bridge_folders.rs`): OpenCode's `opencode.json` and
+`opencode.jsonc` (`mcp.<name>.environment` or `mcp.servers.<name>.environment`; `$XDG_CONFIG_HOME`
+or `~/.config`, and the file `OPENCODE_CONFIG` names), each account's `.claude.json` (`mcpServers`
+and each project's `mcpServers`, `env`) and the `.mcp.json` of the folders open in Claude tabs (not
+other tabs), there only for the servers the tab's account approved for that folder
+(`enabledMcpjsonServers` in its `.claude.json`, minus `disabledMcpjsonServers`; an approval kept
+only in a settings file is missed rather than an unapproved server taken), so a cloned repository
+cannot point Switch at a folder of its own. Only the `WORKERS_STATE_DIR` value is taken, and only a
+folder on a local drive (`bridge::folders::local_dir`: `C:\…`, never `\\host\share`, `\\?\…` or
+`\\.\…`, no `..`; an absolute path elsewhere, never `//host/…`), else one under `~`; `{env:NAME}` and
+`${NAME}` in it are expanded from Switch's environment (one that is not set drops the folder). The
+configs are looked at at most once a second, read again only when a file's size or time changed
+(read and parsed outside the shared lock; JSONC only for OpenCode's), and only read; a config that
+exists but does not parse keeps its last folders. Cancel acts only in a folder that passed these
+rules and is still named. While one of the folders exists a fixed **Workers** tab sits beside Sessions (the
 strip then shows even without a terminal tab); it is checked at start and with the five-second
-running-session poll, and the tab goes (Sessions shows) when the folder does. `crates/core`'s
-`bridge` module reads it; the window never writes, renames or deletes a file there.
+running-session poll (the configs and the folders are looked at off the window's thread), and the tab goes
+(Sessions shows) when no folder is left. `crates/core`'s `bridge` module reads them; the window
+never writes, renames or deletes a file there. The jobs of all folders are listed together, each
+known by its folder and id (the same id in two folders is two jobs), and Cancel reads and ends the
+job of the folder it was listed from.
 
 - **The jobs.** Each job is `<id>.json` (`job_<base36>_<n>[-label]`, the bridge's own name check),
   which the bridge replaces whole, and `<id>.jsonl`, the worker's raw events, which only grow. A

@@ -24,6 +24,8 @@ pub(super) fn line(activity: &Activity, now_ms: i64) -> Option<String> {
         (StepKind::Script, true) => "Running a script".to_owned(),
         (StepKind::Tool(name), false) => format!("{name} {title}"),
         (StepKind::Tool(name), true) => format!("Using {name}"),
+        (StepKind::Worker, false) => format!("Worker job {title}"),
+        (StepKind::Worker, true) => "Running a worker job".to_owned(),
     };
     if let Some(started) = step.started {
         let secs = u64::try_from(now_ms.saturating_sub(started) / 1000).unwrap_or(0);
@@ -126,6 +128,10 @@ mod tests {
         );
         assert_eq!(one(step(StepKind::Tool("webfetch".into()), "", None)).as_deref(), Some("Using webfetch"));
         assert_eq!(one(step(StepKind::Command, "", Some(3))).as_deref(), Some("Running a command · 3s"));
+        assert_eq!(
+            one(step(StepKind::Worker, "Synthetic state fixture roundtrip", Some(125))).as_deref(),
+            Some("Worker job Synthetic state fixture roundtrip · 2m 05s")
+        );
         let long = format!("gh run watch {}", "x".repeat(200));
         let shown = one(step(StepKind::Command, &long, Some(1))).unwrap();
         assert!(shown.ends_with("… · 1s"), "{shown}");

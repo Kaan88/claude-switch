@@ -554,6 +554,25 @@ impl Conversation {
         &self.messages
     }
 
+    /// The worker jobs this chat's calls started, oldest first, each once (before an undo point).
+    pub(super) fn worker_runs(&self) -> Vec<crate::opencode_chat::panels::WorkerRun> {
+        let end =
+            self.revert_boundary.as_deref().and_then(|id| self.index.get(id).copied()).unwrap_or(self.messages.len());
+        let mut runs: Vec<crate::opencode_chat::panels::WorkerRun> = Vec::new();
+        for msg in &self.messages[..end] {
+            let MessageBody::Assistant(a) = &msg.body else { continue };
+            for part in &a.parts {
+                let AssistantPartKind::Tool(tool) = &part.kind else { continue };
+                for run in super::worker_runs::from_tool(tool) {
+                    if !runs.iter().any(|r| r.job == run.job) {
+                        runs.push(run);
+                    }
+                }
+            }
+        }
+        runs
+    }
+
     /// The one Code Mode script call that started within a moment of `started` (a Code Mode job
     /// whose run no call named), leaving out calls in `taken`.
     pub(super) fn script_call_near(&self, started: i64, taken: &[&str]) -> Option<String> {

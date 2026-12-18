@@ -1,11 +1,12 @@
-//! The Workers tab: the jobs of the workers bridge (claude-workers), live from its state folder
-//! (`claude_switch_core::bridge`), beside Sessions while that folder exists. On the left the jobs
+//! The Workers tab: the jobs of the workers bridge (claude-workers), live from its state folders
+//! (`claude_switch_core::bridge`: the default and those MCP configs set, `bridge_folders`),
+//! beside Sessions while one of them exists. On the left the jobs
 //! (pending first), on the right the selected job's facts, Cancel, and its output streamed from the
 //! tail of its event log. Reads happen off the window's thread, once a second while the tab shows.
 //! Nothing here writes the bridge's files; Cancel ends the worker's process tree after a confirm,
 //! only while the pid its file names is still the job's.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,20 +34,37 @@ const HEAD_H: f32 = 46.0;
 const PAD: f32 = 24.0;
 const LABEL_W: f32 = 104.0;
 
-type ScanResult = io::Result<Vec<BridgeJob>>;
+/// The folders read, whether one of them exists, and their jobs.
+type ScanResult = (Vec<PathBuf>, bool, io::Result<Vec<BridgeJob>>);
+
+/// A job as the tab knows it: its state folder and its id.
+pub type JobKey = (PathBuf, String);
+
+fn key(job: &BridgeJob) -> JobKey {
+    (job.dir.clone(), job.id.clone())
+}
 
 #[derive(Default)]
 pub struct WorkersTab {
-    /// The state folder read; a made-up one in the demo.
-    pub dir: PathBuf,
+    /// The state folders read: the default and those the configs set, as last looked up; one
+    /// made-up folder in the demo and the tests.
+    pub dirs: Vec<PathBuf>,
+    /// The folders follow the configs (`bridge_folders`); otherwise `dirs` stays as given.
+    configured: bool,
+    /// A look at the configs for the folders, while the tab is hidden.
+    look: Option<Job<(Vec<PathBuf>, bool)>>,
+    /// One of the folders existed when last looked at (off the window's thread).
+    present: bool,
     demo: Option<DemoFolder>,
-    scanner: Arc<Mutex<Scanner>>,
+    scanners: Arc<Mutex<HashMap<PathBuf, Scanner>>>,
     scan: Option<Job<ScanResult>>,
     pub jobs: Vec<BridgeJob>,
     /// The folder was read at least once.
     pub scanned: bool,
     pub error: Option<String>,
     pub selected: Option<String>,
+    /// The selected job's folder, when known (a job asked for by id alone has none).
+    pub selected_dir: Option<PathBuf>,
     list_area: Rect,
     list_scroll: f32,
     list_max: f32,
@@ -57,11 +75,11 @@ pub struct WorkersTab {
     output: Option<Output>,
     /// The window's wake, kept from the last poll for reads started between polls.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    cancel: Option<(String, Job<Result<Ended, Refused>>)>,
+    cancel: Option<(JobKey, Job<Result<Ended, Refused>>)>,
     /// What is missing for workers, with directions (`helpers::workers_notes`).
     pub notes: Vec<String>,
     /// What the last cancel did, for the job it was for.
-    notice: Option<(String, Severity, &'static str, String)>,
+    notice: Option<(JobKey, Severity, &'static str, String)>,
     /// A job the panel's "Output" asked for by id: when the scan does not list it (old, removed or
     /// from another bridge folder) the tab says so instead of showing the newest job (review of
     /// 2026-12-01, F49).
@@ -77,6 +95,7 @@ impl WorkersTab {
 /// The selected job's output: its event log's tail, read off the window's thread.
 struct Output {
     id: String,
+    dir: PathBuf,
     path: PathBuf,
     /// The tail, while no read holds it.
     tail: Option<log::Tail>,
@@ -115,6 +134,7 @@ impl Output {
     fn new(job: &BridgeJob) -> Self {
         Self {
             id: job.id.clone(),
+            dir: job.dir.clone(),
             path: job.log.clone(),
             tail: Some(log::Tail::new(&job.log)),
             reading: None,
@@ -262,40 +282,66 @@ impl Output {
 }
 
 impl WorkersTab {
+    /// Reads `dir` alone (the tests).
+    #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, ..Default::default() }
+        Self { present: dir.is_dir(), dirs: vec![dir], ..Default::default() }
+    }
+
+    /// Reads every folder the configs set, besides the default (`bridge_folders`).
+    pub fn configured() -> Self {
+        Self { dirs: vec![bridge::folder()], configured: true, ..Default::default() }
     }
 
     /// The demo's: made-up jobs in a temporary folder of their own, which goes with the tab.
     pub fn demo() -> Self {
         match DemoFolder::write() {
-            Ok(demo) => Self { dir: demo.0.clone(), demo: Some(demo), ..Default::default() },
+            Ok(demo) => Self { dirs: vec![demo.0.clone()], demo: Some(demo), ..Default::default() },
             Err(e) => Self { error: Some(e.to_string()), ..Default::default() },
         }
     }
 
-    /// The folder exists: the tab belongs in the strip.
+    /// A folder existed when last looked at: the tab belongs in the strip. The look happens off
+    /// the window's thread ([`WorkersTab::look`], the scans): a folder may be slow to answer.
     pub fn available(&self) -> bool {
-        self.demo.is_some() || self.dir.is_dir()
+        self.demo.is_some() || self.present
     }
 
     fn selected_job(&self) -> Option<&BridgeJob> {
         let id = self.selected.as_deref()?;
-        self.jobs.iter().find(|j| j.id == id)
+        let dir = self.selected_dir.as_deref();
+        self.jobs.iter().find(|j| j.id == id && dir.is_none_or(|d| j.dir == d))
     }
 
-    /// Reads the folder and the shown output again (each unless a read runs).
+    /// Looks up the folders the configs set, off the window's thread, unless a look or a read runs
+    /// (a read looks them up too).
+    pub fn look(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        if self.configured && self.look.is_none() && self.scan.is_none() {
+            self.look = Job::start(wake, |_, _| {
+                let dirs = crate::bridge_folders::dirs();
+                let present = dirs.iter().any(|d| d.is_dir());
+                (dirs, present)
+            })
+            .ok();
+        }
+    }
+
+    /// Reads the folders and the shown output again (each unless a read runs).
     pub fn poll(&mut self, wake: impl Fn() + Send + Sync + Clone + 'static) {
         self.wake = Some(Arc::new(wake.clone()));
         if self.scan.is_none() {
-            let (dir, scanner, demo) = (self.dir.clone(), self.scanner.clone(), self.demo.is_some());
+            let (dirs, configured) = (self.dirs.clone(), self.configured);
+            let (scanners, demo) = (self.scanners.clone(), self.demo.is_some());
             self.scan = Job::start(wake.clone(), move |_, _| {
-                let mut scanner = scanner.lock().unwrap_or_else(|e| e.into_inner());
-                if demo {
-                    scanner.scan(&dir, ENDED, |pid, _| pid != DEMO_GONE)
+                let dirs = if configured { crate::bridge_folders::dirs() } else { dirs };
+                let present = dirs.iter().any(|d| d.is_dir());
+                let mut scanners = scanners.lock().unwrap_or_else(|e| e.into_inner());
+                let jobs = if demo {
+                    bridge::scan_all(&mut scanners, &dirs, ENDED, |pid, _| pid != DEMO_GONE)
                 } else {
-                    scanner.scan(&dir, ENDED, bridge::process::owner_alive)
-                }
+                    bridge::scan_all(&mut scanners, &dirs, ENDED, bridge::process::owner_alive)
+                };
+                (dirs, present, jobs)
             })
             .ok();
         }
@@ -307,22 +353,33 @@ impl WorkersTab {
     /// Takes what the reads delivered: true when the tab needs drawing again.
     pub fn take(&mut self) -> bool {
         let mut changed = false;
+        if let Some(job) = self.look.as_ref().filter(|j| !j.running()) {
+            if let Some((dirs, present)) = job.take() {
+                (self.dirs, self.present) = (dirs, present);
+            }
+            self.look = None;
+        }
         if let Some(job) = self.scan.as_ref().filter(|j| !j.running()) {
             let result = job.take();
             self.scan = None;
             changed = true;
             match result {
-                Some(Ok(jobs)) => {
+                Some((dirs, present, Ok(jobs))) => {
+                    (self.dirs, self.present) = (dirs, present);
                     self.jobs = jobs;
                     self.error = None;
                 }
-                Some(Err(e)) => self.error = Some(e.to_string()),
+                Some((dirs, present, Err(e))) => {
+                    (self.dirs, self.present) = (dirs, present);
+                    self.error = Some(e.to_string());
+                }
                 None => {}
             }
             self.scanned = true;
             let asked_and_gone = self.asked.is_some() && self.asked == self.selected;
             if self.selected_job().is_none() && !asked_and_gone {
                 self.selected = self.jobs.first().map(|j| j.id.clone());
+                self.selected_dir = self.jobs.first().map(|j| j.dir.clone());
             }
             self.follow_selection();
         }
@@ -357,16 +414,17 @@ impl WorkersTab {
             return;
         };
         let live = job.live();
-        if self.output.as_ref().is_none_or(|o| o.id != job.id) {
+        if self.output.as_ref().is_none_or(|o| o.id != job.id || o.dir != job.dir) {
             self.output = Some(Output::new(job));
         } else if let Some(output) = &mut self.output {
             output.set_live(live);
         }
     }
 
-    /// Selects the job a panel's "Output" button names; if it is not listed the tab says so.
-    pub fn select_asked(&mut self, id: &str) {
-        self.select(id);
+    /// Selects the job a panel's "Output" button names (in `dir` when known); if it is not listed
+    /// the tab says so.
+    pub fn select_asked(&mut self, id: &str, dir: Option<&Path>) {
+        self.select_in(id, dir);
         self.asked = Some(id.to_owned());
     }
 
@@ -375,12 +433,20 @@ impl WorkersTab {
         self.scanned && self.asked.is_some() && self.asked == self.selected && self.selected_job().is_none()
     }
 
+    #[cfg(test)]
     pub fn select(&mut self, id: &str) {
+        self.select_in(id, None);
+    }
+
+    /// Selects the job `id` of the folder `dir` (any folder's when `None`).
+    pub fn select_in(&mut self, id: &str, dir: Option<&Path>) {
         if self.asked.as_deref() != Some(id) {
             self.asked = None;
         }
-        if self.selected.as_deref() != Some(id) {
+        let dir = dir.map(Path::to_path_buf);
+        if self.selected.as_deref() != Some(id) || self.selected_dir != dir {
             self.selected = Some(id.to_owned());
+            self.selected_dir = dir;
             self.details_scroll = 0.0;
             self.follow_selection();
         }
@@ -394,8 +460,8 @@ impl WorkersTab {
             Some(i) => i.saturating_sub(1),
             None => 0,
         };
-        let Some(id) = self.jobs.get(to).map(|j| j.id.clone()) else { return false };
-        self.select(&id);
+        let Some((dir, id)) = self.jobs.get(to).map(key) else { return false };
+        self.select_in(&id, Some(&dir));
         // Keep it in view.
         let top = to as f32 * ROW_H;
         let view = (self.list_area.h - HEAD_H).max(ROW_H);
@@ -569,8 +635,14 @@ pub(crate) fn pieces(roots: &claude_switch_core::Roots) -> claude_switch_core::h
 }
 
 impl AppState {
-    /// Puts the Workers tab in the strip while the bridge's folder exists.
+    /// Puts the Workers tab in the strip while one of the bridge's folders exists, and looks up
+    /// the folders again for the next check (the configs may have changed).
     pub fn check_workers_folder(&mut self) -> bool {
+        if !self.source.is_demo() {
+            self.set_bridge_files();
+            let wake = Arc::new(self.wake_fn());
+            self.workers.look(move || wake());
+        }
         // Only after the user said yes to claude-workers and it answered (`helpers`).
         let there = self.workers.available() && (self.source.is_demo() || self.config.helpers.workers_on());
         let shown = self.tabs.workers_shown();
@@ -594,7 +666,7 @@ impl AppState {
     /// The real bridge's folder, at start (the demo keeps its own or none).
     pub fn start_workers(&mut self) {
         if let Some(roots) = self.source.roots().cloned() {
-            self.workers = WorkersTab::new(bridge::folder());
+            self.workers = WorkersTab::configured();
             self.workers.notes = claude_switch_core::helpers::workers_notes(&pieces(&roots));
             crate::workers_page::remember(crate::workers_page::read(&roots));
         }
@@ -613,7 +685,43 @@ impl AppState {
     }
 
     pub fn take_workers(&mut self) -> bool {
-        self.workers.take()
+        let looked = self.workers.look.as_ref().is_some_and(|j| !j.running());
+        let mut changed = self.workers.take();
+        if looked {
+            let there = self.workers.available() && (self.source.is_demo() || self.config.helpers.workers_on());
+            if there != self.tabs.workers_tab {
+                self.tabs.set_workers_tab(there);
+                if !there {
+                    self.rebuild_view();
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The config files the bridge's folders are read from: OpenCode's, each account's
+    /// `.claude.json` and the `.mcp.json` of the folders open in Claude tabs.
+    fn set_bridge_files(&self) {
+        let Some(roots) = self.source.roots() else { return };
+        let accounts = &self.config.accounts;
+        let mut projects: Vec<(PathBuf, claude_switch_core::Account)> = Vec::new();
+        // Claude tabs only (they have a launch folder), each with the account it runs as: a
+        // `.mcp.json` counts only for the servers that account approved for the folder.
+        for tab in self.tabs.list.iter().filter(|t| t.cwd.is_some()) {
+            let account = match tab.account.as_deref() {
+                Some(a) => accounts.iter().find(|x| x.slug == a || x.name == a),
+                None => accounts.iter().find(|x| x.primary),
+            };
+            let folder = tab.pane.as_ref().map(|p| p.folder().to_path_buf()).or_else(|| tab.cwd.clone());
+            if let (Some(folder), Some(account)) = (folder, account)
+                && !projects.iter().any(|(f, a)| *f == folder && a.slug == account.slug)
+            {
+                projects.push((folder, account.clone()));
+            }
+        }
+        let files = crate::bridge_folders::files(roots, accounts, &projects);
+        crate::bridge_folders::set_files(&roots.home, files);
     }
 
     pub fn workers_key(&mut self, name: &KeyName) -> bool {
@@ -628,16 +736,17 @@ impl AppState {
     pub fn workers_activate(&mut self, t: Target) {
         match t {
             Target::Worker(i) => {
-                if let Some(id) = self.workers.jobs.get(i).map(|j| j.id.clone()) {
-                    self.workers.select(&id);
+                if let Some((dir, id)) = self.workers.jobs.get(i).map(key) {
+                    self.workers.select_in(&id, Some(&dir));
                 }
             }
             Target::WorkerCancel => self.ask_cancel_worker(),
             Target::WorkerCopy => {
                 if let Some(text) = self.worker_output_text() {
                     mdshared_ui::platform::set_clipboard_text(&text);
-                    let id = self.workers.selected.clone().unwrap_or_default();
-                    self.workers.notice = Some((id, Severity::Info, "Output copied", String::new()));
+                    if let Some(job) = self.workers.selected_job().map(key) {
+                        self.workers.notice = Some((job, Severity::Info, "Output copied", String::new()));
+                    }
                 }
             }
             _ => {}
@@ -646,15 +755,21 @@ impl AppState {
 
     /// The selected job's output as the pane shows it, when there is any.
     pub(crate) fn worker_output_text(&self) -> Option<String> {
-        let id = self.workers.selected_job()?.id.as_str();
-        let o = self.workers.output.as_ref().filter(|o| o.id == id && !o.entries.is_empty())?;
+        let job = self.workers.selected_job()?;
+        let o = self.workers.output.as_ref().filter(|o| o.id == job.id && o.dir == job.dir && !o.entries.is_empty())?;
         Some(output_text(&o.entries, o.cut))
     }
 
     fn ask_cancel_worker(&mut self) {
         let Some(job) = self.workers.selected_job() else { return };
-        let id = job.id.clone();
-        let refused = |why: Refused| Some((id.clone(), Severity::Warning, "Not cancelled", why.to_string()));
+        let (dir, id) = key(job);
+        let refused =
+            |why: Refused| Some(((dir.clone(), id.clone()), Severity::Warning, "Not cancelled", why.to_string()));
+        // Only a job of a folder the configs still name (and `bridge::folders` allowed) is ended.
+        if !self.workers.dirs.iter().any(|d| bridge::folders::same_dir(d, &dir)) {
+            self.workers.notice = refused(Refused::Unreadable("its state folder is no longer one Switch reads".into()));
+            return;
+        }
         if job.state == bridge::State::Queued {
             self.workers.notice = refused(Refused::Queued);
             return;
@@ -682,7 +797,7 @@ impl AppState {
                 }
             }
         };
-        let target = bridge::CancelTarget { id: id.clone(), owner_pid, worker_pid: pid, worker_started_ms };
+        let target = bridge::CancelTarget { dir, id: id.clone(), owner_pid, worker_pid: pid, worker_started_ms };
         let gone = if job.owner_gone {
             " Its server is gone, so its file will still say running."
         } else {
@@ -701,15 +816,14 @@ impl AppState {
 
     /// After the confirm: ends the job's process tree on a worker thread.
     pub fn cancel_worker(&mut self, target: bridge::CancelTarget) {
+        let job = (target.dir.clone(), target.id.clone());
         if self.workers.demo.is_some() {
-            self.workers.notice = Some((target.id, Severity::Info, "Not cancelled", "The demo ends nothing.".into()));
+            self.workers.notice = Some((job, Severity::Info, "Not cancelled", "The demo ends nothing.".into()));
             return;
         }
-        let id = target.id.clone();
-        let dir = self.workers.dir.clone();
         let wake = self.wake_fn();
-        if let Ok(j) = Job::start(wake, move |_, _| bridge::cancel(&dir, &target, bridge::process::owner_alive)) {
-            self.workers.cancel = Some((id, j));
+        if let Ok(j) = Job::start(wake, move |_, _| bridge::cancel(&target, bridge::process::owner_alive)) {
+            self.workers.cancel = Some((job, j));
         }
     }
 }
@@ -776,6 +890,7 @@ fn draw_list(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     st.workers.list_area = area;
     let clip = p.clip(area);
     let w = &st.workers;
+    let selected = w.selected_job().map(key);
     let live = w.jobs.iter().filter(|j| j.live() && j.state == bridge::State::Running).count();
     let head = match (w.scanned, live) {
         (false, _) => "Reading the bridge's jobs\u{2026}".to_owned(),
@@ -825,7 +940,7 @@ fn draw_list(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
         }
         let r = Rect::new(rows.x + 6.0, y + 1.0, rows.w - 12.0, ROW_H - 2.0);
         let target = Target::Worker(i);
-        let selected = st.workers.selected.as_deref() == Some(job.id.as_str());
+        let selected = selected.as_ref().is_some_and(|(dir, id)| *id == job.id && *dir == job.dir);
         if selected {
             p.rbox(r, 5.0, pal.on);
             p.rbox(Rect::new(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, pal.accent);
@@ -894,7 +1009,9 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
         y += 22.0;
     }
     y += 12.0;
-    if let Some((_, severity, title, text)) = st.workers.notice.clone().filter(|(id, ..)| *id == job.id) {
+    if let Some((_, severity, title, text)) =
+        st.workers.notice.clone().filter(|((dir, id), ..)| *id == job.id && *dir == job.dir)
+    {
         let bar = InfoBar::new(severity, title, text).closable(false);
         let h = bar.height(p, w);
         draw_infobar(p, pal, Rect::new(x, y, w, h), &bar, None);
@@ -915,7 +1032,7 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     }
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
     p.text(Face::Semibold, 13.0, x, y + 10.0, "Output", pal.text, w);
-    if st.workers.output.as_ref().is_some_and(|o| o.id == job.id && !o.entries.is_empty()) {
+    if st.workers.output.as_ref().is_some_and(|o| o.id == job.id && o.dir == job.dir && !o.entries.is_empty()) {
         let label = "Copy output";
         let bw = (p.measure(Face::Ui, 12.0, label) + 20.0).round();
         let r = Rect::new(x + w - bw, y - 2.0, bw, 24.0);
@@ -928,7 +1045,7 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     // the details scroll to show it whole.
     let rest = area.bottom() - (y + offset) - 12.0;
     let region = Rect::new(x, y, w, rest.max((area.h - 60.0).min(240.0)).max(0.0));
-    if let Some(output) = st.workers.output.as_mut().filter(|o| o.id == job.id) {
+    if let Some(output) = st.workers.output.as_mut().filter(|o| o.id == job.id && o.dir == job.dir) {
         draw_output(p, pal, region, area, output);
     }
     let content = region.bottom() + 12.0 + offset - area.y;
