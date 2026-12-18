@@ -583,7 +583,8 @@ fn align_and_dunders_core(
             continue;
         }
         // 3. Nested `Strong` inside an already-open `Strong` is flattened by `mdshared-md-core`
-        // (`parse.rs:1841`), leaving no inner `Span` for `**__init__**` or `__one __init__ two__`.
+        // (`parse/inline.rs`, `open_strong`), leaving no inner `Span` for `**__init__**` or
+        // `__one __init__ two__`.
         // Wait out synthetic whitespace in `shown` before testing the opener. Every suffix of a
         // rejected opener leads to the same word while `j` is here, so skip rechecking that run.
         if active_strong > 0

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Answers and messages are drawn with the same text renderer as the rest of the window: on Windows through DirectWrite, with glyphs fitted to the pixel grid vertically and slanted italics in fonts that have no italic. Text in the chat may look slightly different.
+- On Windows, the title bar keeps Switch's light or dark look after any Windows settings change; it went back to the system's mode.
 - On Linux under X11, the first window opens at its full size (it opened 72 px smaller each way), and a tray icon goes away at once when Switch closes. From the newer shared toolkit.
 - A picture pasted into a second window that crashed before it first saved its tabs no longer stays on disk for good: the next start removes it, and never a picture a running window still uses.
 - **Quote reply.** Select text in a chat message, right-click and choose Quote reply: the text goes into the message box as a quote (each line starting with `>`), with the cursor ready below it. A draft you already started is kept, and Ctrl+Z takes the quote back. Works in Claude tabs' Chat and the OpenCode chat.
