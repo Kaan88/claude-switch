@@ -11,7 +11,7 @@
 # rows changed in 2.1.340 ("Type something else" for "Type something.", no "Chat about this") and
 # a page whose options have previews had no free-text row before.
 start
-send Use the AskUserQuestion tool now (no other tools) with one question: header "Layout", question "Which layout do you prefer?", multiSelect false, and three options, each with a one-line description. Option "Boxed" with, in its preview field, three lines that draw a small box around the word Map with the characters + - and |. Option "Tree" with, in its preview field, three lines: cache/ then two indented lines 12/ and 13/. Option "Plain" with no preview field. Put the drawings only in the preview fields, never in the descriptions.
+send Use the AskUserQuestion tool now (no other tools) with one question: header "Layout", question "Which layout do you prefer?", multiSelect false, and three options, each with a one-line description. Option "Boxed" with, in its preview field, three lines that draw a small box around the word Map with the characters + - and |. Option "Tree" with, in its preview field, three lines: cache/ then two indented lines 12/ and 13/. Option "Plain" with no preview field. Put the drawings only in the preview fields, never in the descriptions. Use every question text exactly as given here, word for word, with nothing added to it. If the previews are refused, ask again with the same question texts and put what to compare in your reply, never in a question.
 sleep 800
 send \r
 wait Esc to cancel 90000
