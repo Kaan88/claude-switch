@@ -88,11 +88,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   drawn: `refused` is snapped after 1.5 s of quiet, and the dialogs in between read fine. A failed try's recordings
   are now kept beside the final ones (`<script>.try1` in the artifact): on the next occurrence look at its
   `refused.txt` and `log.txt` (the cursor of each snap).
-- **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
-  (`bins/claude-switch/src/run.rs:598`) failed once on #108's head 550cc5ae in the local Windows release tests: running
-  `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
-  passed (3,840). The message was not kept. Find out which error `run_unseen` returned (exit code, the 30 s handoff
-  limit, or a ConPTY spawn failure under load); don't loosen the test.
 - **Windows test that once failed in a full run** (2026-12-17): `the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open`
   (`crates/stream/tests/child.rs:171`, the last `assert!(!alive(grandchild))` after `kill_and_wait`) failed once on
   #110's head 6e7eab2e in the local Windows release tests; the full re-run on the same head passed (3,873). With the
