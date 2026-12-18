@@ -63,21 +63,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   running. Take care with the second-window and restart paths (an updater restart or a second window must not stop
   the server the next instance attaches to), and make the stop bounded so closing never hangs.
 
-- **Worker jobs don't show up in the OpenCode chat** (owner, 2026-12-18, later; seen in the OpenCode session
-  "idm port work"). Two causes:
-  - The Workers tab reads only `%TEMP%\claude-workers` (`bridge::folder()`). Since 2026-12-18 OpenCode's
-    `cliworkers` MCP server runs the native `workers-bridge.exe` with
-    `WORKERS_STATE_DIR=~/.config/opencode/worker-bridge/state` (`~/.config/opencode/opencode.json`), so its jobs
-    (for example `job_gew_1-synthetic-state-fixture-roundtri`) never reach the tab. Read every configured bridge
-    state folder: `WORKERS_STATE_DIR` from OpenCode's and Claude Code's MCP settings, plus the default.
-  - The OpenCode chat never links a worker job to its call. The calls come from Code Mode scripts
-    (`tools.cliworkers.run(...)` inside one `execute` call, shown only as an inner row of a "Script" card, often
-    rolled into "N more calls"), or as a direct `cliworkers_run` tool. Claude tabs read the job from the
-    transcript's MCP task and show it under background work with live state and a link to the Workers tab
-    (`worker_calls.rs`, `transcript/background.rs`). Do the same for OpenCode: take the job id from the `run`
-    call's answer ("started job_… on worker …"), show the job from its bridge state file in the working line and
-    the background list, and link it to the Workers tab.
-
 - **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
@@ -470,6 +455,15 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Worker jobs in the OpenCode chat and every bridge state folder in Workers** (owner, 2026-12-18;
+  `bridge::folders`, `bridge_folders.rs`, `opencode_chat/session/worker_runs.rs`, `view/opencode/workers.rs`,
+  `effort_label.rs`). The Workers tab reads the default folder and each `WORKERS_STATE_DIR` that OpenCode's config,
+  the accounts' `.claude.json` and open folders' `.mcp.json` set, merged by folder and id, Cancel in the job's own
+  folder. The OpenCode chat takes job ids from `cliworkers.run` answers (in a script or direct), shows each job in the
+  Agents tab with the bridge's state, worker, label and effort, counts running ones in the working line and opens one
+  in Workers. Checked by unit tests (config discovery with no config and no cliworkers entry, merging, a run in a
+  script from the real "idm port work" part, a direct run, effort, the job ending) and offscreen frames; not yet seen
+  in the running app.
 - **Claude's tab mark turns while background work runs** (owner, 2026-12-18; `Tab::busy`, DESIGN.md "Terminal
   tabs"). After a turn the star keeps turning, at half the pace with half the pulse, while the session has
   background work the running Claude Code can still report (`goal::mark_background`: shells, monitors, subagents,

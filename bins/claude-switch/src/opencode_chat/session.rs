@@ -12,6 +12,7 @@ pub(crate) mod reducer;
 mod send;
 pub(crate) mod send_now;
 pub(crate) mod tools;
+pub(crate) mod worker_runs;
 
 #[cfg(test)]
 mod actions_tests;
@@ -3764,6 +3765,7 @@ impl Chat {
                 if !self.wrong_location {
                     panel.children = self.children.snapshot(&self.asks);
                     panel.shells = self.conversation.shells(&self.jobs);
+                    panel.workers = self.conversation.worker_runs();
                     // Interrupted history can retain the last running part indefinitely.
                     if self.run == RunState::Broken {
                         for shell in &mut panel.shells {

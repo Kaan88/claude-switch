@@ -67,6 +67,8 @@ pub enum HostAction {
     Cut(String),
     /// Open an external `http://` or `https://` link.
     OpenLink(String),
+    /// Show a worker job (by id, in this bridge state folder when known) in the Workers tab.
+    ShowWorkerJob(String, Option<PathBuf>),
 }
 
 /// Result of routing a user input event or timer tick into a [`ChatPane`].
@@ -1360,6 +1362,14 @@ impl AppState {
                 HostAction::OpenLink(url) => {
                     if let Err(e) = open_link(&url) {
                         self.toast(format!("Could not open link: {e}"), now);
+                    }
+                }
+                HostAction::ShowWorkerJob(job, dir) => {
+                    self.workers.select_asked(&job, dir.as_deref());
+                    if !self.tabs.activate(crate::tabs::WORKERS) {
+                        let off =
+                            "Switch cannot find the worker bridge's job folder, so this job's output cannot be shown.";
+                        self.toast(off.into(), now);
                     }
                 }
             }

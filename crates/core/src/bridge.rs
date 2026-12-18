@@ -12,8 +12,13 @@
 //! `lastTool`, `inFlight` (`{label, since}` or null), `waiting` (why it is queued), `childPid` (the
 //! worker process it started), `lastEvent`. A job whose owner has exited stays `running` or
 //! `queued` in its file; the bridge then calls it lost, and so does Switch ("owner gone").
+//!
+//! A bridge started with `WORKERS_STATE_DIR` writes to that folder instead (OpenCode's
+//! `cliworkers` server does): [`folders`] finds every folder the configs set, and the jobs of all
+//! of them are read together, each known by its folder and id ([`scan_all`], [`Watch`]).
 
 pub mod calls;
+pub mod folders;
 pub mod log;
 pub mod process;
 
@@ -103,7 +108,8 @@ pub struct WorkerCall {
 }
 
 impl WorkerCall {
-    pub(crate) fn from_input(input: &Value) -> Self {
+    /// The fields of a `run` call's input (`label`, `worker`, `effort`, `directory`).
+    pub fn from_input(input: &Value) -> Self {
         let field = |key, max| str_field(input, key).map(|s| plain(s, max)).filter(|s| !s.is_empty());
         Self {
             label: field("label", 200),
@@ -125,6 +131,8 @@ pub struct Job {
     /// than set on the call or worker.
     pub effort_default: bool,
     pub directory: PathBuf,
+    /// The state folder the file was read from: with the id, what tells one job from another.
+    pub dir: PathBuf,
     pub state: State,
     /// Its server instance has exited while the file still says queued or running: the job can
     /// no longer finish (the bridge calls it lost).
@@ -196,6 +204,7 @@ impl Job {
             effort: text("effort"),
             effort_default: v.get("effortDefault").and_then(Value::as_bool).unwrap_or(false),
             directory: str_field(&v, "directory").map(|s| PathBuf::from(plain(s, MAX_PATH))).unwrap_or_default(),
+            dir: dir.to_path_buf(),
             state: State::parse(str_field(&v, "status").unwrap_or("")),
             owner_gone: false,
             started_ms: ms("started").unwrap_or(saved_ms),
@@ -266,19 +275,112 @@ impl Scanner {
             seen.insert(id.to_owned(), (len, modified, job));
         }
         self.files = seen;
-        let (mut pending, mut done): (Vec<Job>, Vec<Job>) =
-            self.files.values().filter_map(|(_, _, job)| job.clone()).partition(Job::pending);
-        for job in &mut pending {
-            job.owner_gone = job.owner.is_none_or(|pid| !alive(pid, job.started_ms));
+        Ok(order(self.files.values().filter_map(|(_, _, job)| job.clone()).collect(), ended, alive))
+    }
+}
+
+/// The pending jobs, then the `ended` most recent others; each group newest first. Sets each
+/// pending job's `owner_gone` from `alive`.
+fn order(jobs: Vec<Job>, ended: usize, alive: impl Fn(u32, u64) -> bool) -> Vec<Job> {
+    let (mut pending, mut done): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(Job::pending);
+    for job in &mut pending {
+        job.owner_gone = job.owner.is_none_or(|pid| !alive(pid, job.started_ms));
+    }
+    let tie = |a: &Job, b: &Job| b.id.cmp(&a.id).then_with(|| b.dir.cmp(&a.dir));
+    pending.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then_with(|| tie(a, b)));
+    done.sort_by(|a, b| {
+        let end = |j: &Job| j.finished_ms.unwrap_or(j.saved_ms);
+        end(b).cmp(&end(a)).then_with(|| tie(a, b))
+    });
+    done.truncate(ended);
+    pending.extend(done);
+    pending
+}
+
+/// Every job of every folder in `dirs`, merged as [`Scanner::scan`] orders one folder's, with a
+/// scanner kept per folder in `scanners` (those of folders no longer listed go). A folder that
+/// does not exist adds nothing; an error is returned only when no folder could be read.
+pub fn scan_all(
+    scanners: &mut HashMap<PathBuf, Scanner>,
+    dirs: &[PathBuf],
+    ended: usize,
+    alive: impl Fn(u32, u64) -> bool,
+) -> io::Result<Vec<Job>> {
+    scanners.retain(|dir, _| dirs.contains(dir));
+    let mut jobs = Vec::new();
+    let mut error = None;
+    let mut read = false;
+    for dir in dirs {
+        match scanners.entry(dir.clone()).or_default().scan(dir, ended, |_, _| true) {
+            Ok(found) => {
+                read = true;
+                jobs.extend(found);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => error = error.or(Some(e)),
         }
-        pending.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then_with(|| b.id.cmp(&a.id)));
-        done.sort_by(|a, b| {
-            let end = |j: &Job| j.finished_ms.unwrap_or(j.saved_ms);
-            end(b).cmp(&end(a)).then_with(|| b.id.cmp(&a.id))
-        });
-        done.truncate(ended);
-        pending.extend(done);
-        Ok(pending)
+    }
+    match error {
+        Some(e) if !read => Err(e),
+        _ => Ok(order(jobs, ended, alive)),
+    }
+}
+
+/// Reads the state files of named jobs (the jobs a chat's calls started) from whichever folder
+/// holds them, each again only when its file changed, and an ended job not again at all.
+#[derive(Default)]
+pub struct Watch {
+    jobs: HashMap<String, Watched>,
+}
+
+#[derive(Clone)]
+struct Watched {
+    file: Option<(PathBuf, u64, SystemTime)>,
+    job: Option<Job>,
+}
+
+impl Watch {
+    /// Reads `ids` from `dirs` (the first folder holding each); forgets the others. True when
+    /// anything read changed. `alive(pid, started_ms)` says whether a pending job's owner is there.
+    pub fn refresh(&mut self, ids: &[String], dirs: &[PathBuf], alive: impl Fn(u32, u64) -> bool) -> bool {
+        self.jobs.retain(|id, _| ids.contains(id));
+        let mut changed = false;
+        for id in ids {
+            if job_id(&format!("{id}.json")).is_none() {
+                continue;
+            }
+            let old = self.jobs.get(id).cloned();
+            if old.as_ref().and_then(|w| w.job.as_ref()).is_some_and(|j| !j.pending()) {
+                continue;
+            }
+            let found = dirs.iter().find_map(|dir| {
+                let path = dir.join(format!("{id}.json"));
+                let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
+                Some((dir.clone(), meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+            });
+            let mut job = match (&old, &found) {
+                (Some(w), Some(f)) if w.file.as_ref() == Some(f) => w.job.clone(),
+                (_, Some((dir, ..))) => Job::read(dir, id).ok(),
+                (_, None) => None,
+            };
+            if let Some(job) = job.as_mut().filter(|j| j.pending()) {
+                job.owner_gone = job.owner.is_none_or(|pid| !alive(pid, job.started_ms));
+            }
+            let next = Watched { file: found, job };
+            changed |= old.as_ref().and_then(|w| w.job.as_ref()) != next.job.as_ref();
+            self.jobs.insert(id.clone(), next);
+        }
+        changed
+    }
+
+    /// The job's state as last read; `None` while no folder holds its file.
+    pub fn get(&self, id: &str) -> Option<&Job> {
+        self.jobs.get(id).and_then(|w| w.job.as_ref())
+    }
+
+    /// Whether any watched job may still change: not found yet, or pending.
+    pub fn open(&self) -> bool {
+        self.jobs.values().any(|w| w.job.as_ref().is_none_or(Job::pending))
     }
 }
 
@@ -362,6 +464,8 @@ pub struct Ended {
 /// The exact job and process identity confirmed by the user before cancelling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CancelTarget {
+    /// The state folder the job's file is in.
+    pub dir: PathBuf,
     pub id: String,
     pub owner_pid: u32,
     pub worker_pid: u32,
@@ -371,8 +475,8 @@ pub struct CancelTarget {
 /// Ends the job's worker process tree, after reading its state again: only while the file says
 /// it is running, still names the confirmed owner PID and worker PID, and the held process still
 /// has the confirmed start time and satisfies `process::is_jobs`.
-pub fn cancel(dir: &Path, target: &CancelTarget, alive: impl Fn(u32, u64) -> bool) -> Result<Ended, Refused> {
-    let job = Job::read(dir, &target.id).map_err(|e| Refused::Unreadable(e.to_string()))?;
+pub fn cancel(target: &CancelTarget, alive: impl Fn(u32, u64) -> bool) -> Result<Ended, Refused> {
+    let job = Job::read(&target.dir, &target.id).map_err(|e| Refused::Unreadable(e.to_string()))?;
     match job.state {
         State::Running => {}
         State::Queued => return Err(Refused::Queued),

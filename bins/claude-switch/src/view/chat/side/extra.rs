@@ -149,7 +149,7 @@ impl Details {
 pub(super) fn mcp_text(task: &McpTask, running: bool) -> String {
     let mut text = format!("Server task {}", task.job);
     if let Some(call) = &task.worker_call {
-        let effort = crate::workers_page::job_effort(call.effort.as_deref(), call.worker.as_deref());
+        let effort = crate::effort_label::worker_job(Some(call), None);
         for (label, value) in
             [("Label", &call.label), ("Worker", &call.worker), ("Effort", &effort), ("Directory", &call.directory)]
         {

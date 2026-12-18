@@ -727,6 +727,8 @@ pub enum StepKind {
     Script,
     /// A tool by its shown name ("Read", "Grep", an MCP tool's name).
     Tool(String),
+    /// A job of the workers bridge, by its label (the window adds these from the bridge's files).
+    Worker,
 }
 
 #[derive(Clone, Debug, PartialEq)]
