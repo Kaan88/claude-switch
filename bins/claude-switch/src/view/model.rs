@@ -859,14 +859,17 @@ impl Model {
     /// exited, will never write its end (as for an agent, `agent_status::Status::of`; review of
     /// 2026-12-01, F53).
     pub fn mcp_running(&self, task: &claude_switch_core::transcript::McpTask) -> bool {
-        use super::agent_status::Parent;
         use claude_switch_core::transcript::McpStatus;
-        if task.status != McpStatus::Running {
-            return false;
-        }
+        task.status == McpStatus::Running && self.live_parent_since(task.start_ms)
+    }
+
+    /// Work started at `start_ms` (Unix ms) can still be reported: the Claude Code that started
+    /// it is not known to be gone, and it started no earlier than the process the tab runs.
+    pub fn live_parent_since(&self, start_ms: Option<i64>) -> bool {
+        use super::agent_status::Parent;
         match self.parent {
             Parent::Exited => false,
-            Parent::Running(start) => task.start_ms.is_none_or(|at| at >= start),
+            Parent::Running(start) => start_ms.is_none_or(|at| at >= start),
             Parent::Unverified => true,
         }
     }

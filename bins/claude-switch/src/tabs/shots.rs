@@ -52,7 +52,7 @@ fn background_samples() -> Tabs {
     let mut pane = demo.tabs.list[0].pane.take();
     for (label, color, turn, jobs) in [
         ("Claude · turn", Some(BLUE), true, false),
-        ("Claude · jobs", Some(VIOLET), false, true),
+        ("Claude · jobs", Some(BLUE), false, true),
         ("Claude · idle", Some(BLUE), false, false),
         ("OpenCode · turn", None, true, false),
         ("OpenCode · jobs", None, false, true),
@@ -525,6 +525,69 @@ fn tab_activity_a_sleeping_or_ended_tab_never_turns() {
     let mut anim = Animator::new();
     render(&mut tabs, &mut gfx, &DARK, 1180., 1., &mut anim);
     assert_eq!(tabs.activity.marks.len(), 2, "only the two OpenCode marks");
+}
+
+fn pane(tab: &mut Tab) -> &mut crate::view::Pane {
+    tab.pane.as_mut().unwrap()
+}
+
+#[test]
+fn tab_activity_only_work_the_running_process_can_report_turns_the_mark() {
+    use crate::view::chat::goal::background_hold;
+    let mut tabs = background_samples();
+    let tab = &mut tabs.list[1];
+    pane(tab).set_background_shell("dev server", false);
+    assert_eq!(tab.busy(false), None);
+    // An MCP task and a background agent the running Claude Code started: the mark turns.
+    pane(tab).set_process(Some(1_000));
+    pane(tab).push_open_tasks(Some(2_000));
+    assert_eq!(tab.busy(false), Some(Busy::Background));
+    // Claude Code restarted (a resume): they never report, the panel says "Unknown", the mark
+    // rests. Sleep and the goal still wait for them (`background_hold`), as before.
+    pane(tab).set_process(Some(5_000));
+    assert_eq!(tab.busy(false), None);
+    assert!(background_hold(tab.pane.as_ref().unwrap()).is_some());
+    pane(tab).set_process(None);
+    assert_eq!(tab.busy(false), None);
+    // A monitor counts as a shell does: only one this process started.
+    pane(tab).set_process(Some(5_000));
+    pane(tab).push_monitor("old log", 4_000);
+    assert_eq!(tab.busy(false), None);
+    pane(tab).push_monitor("log", 6_000);
+    assert_eq!(tab.busy(false), Some(Busy::Background));
+    pane(tab).set_process(None);
+    assert_eq!(tab.busy(false), None);
+}
+
+#[test]
+fn tab_activity_background_star_is_as_legible_as_the_idle_one() {
+    use mdshared_ui::cover::contrast;
+    for pal in [&DARK, &LIGHT] {
+        for under in [pal.title, pal.bar, pal.hover] {
+            for c in [BLUE, VIOLET, [217, 119, 87], [90, 200, 120]] {
+                let ink = activity::background_ink(c, under);
+                assert!(contrast(ink, under) >= 3., "{c:?} on {under:?}: {}", contrast(ink, under));
+            }
+        }
+    }
+}
+
+#[test]
+fn tab_activity_background_marks_alone_step_slower() {
+    let mut tabs = background_samples();
+    let mut gfx = Gfx::new();
+    let mut anim = Animator::new();
+    let now = Instant::now();
+    render(&mut tabs, &mut gfx, &DARK, 1180., 1., &mut anim);
+    assert_eq!(tabs.activity.deadline(now, true), Some(now + Duration::from_millis(50)));
+    tabs.activity.deadline(now, false);
+    for i in [0, 3] {
+        tabs.list[i].attention.working = false;
+        tabs.list[i].opencode_chat = None;
+    }
+    render(&mut tabs, &mut gfx, &DARK, 1180., 1., &mut anim);
+    assert!(tabs.activity.marks.iter().all(|(_, m)| m.background));
+    assert_eq!(tabs.activity.deadline(now, true), Some(now + Duration::from_millis(150)));
 }
 
 /// Before and after frames for background work (`TAB_BG_RAW`): 60 frames of 50 ms, then a still

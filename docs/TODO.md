@@ -471,11 +471,11 @@ Memory, CPU, sessions, first checks:
 ## Completed follow-ups
 
 - **Claude's tab mark turns while background work runs** (owner, 2026-12-18; `Tab::busy`, DESIGN.md "Terminal
-  tabs"). After a turn the star keeps turning, at half the pace and fainter, while the session has background work
-  open as `goal::background_hold` counts it (shells, subagents, MCP tasks, unreported launches; a JSON tab's own
-  count); an OpenCode chat's ball stays lit, dimmer, while its side panel lists a running shell or script. A hidden
-  tab whose mark turns reads its records every 3 s. Checked by unit tests and offscreen frames; not yet seen in the
-  running app.
+  tabs"). After a turn the star keeps turning, at half the pace with half the pulse, while the session has
+  background work the running Claude Code can still report (`goal::mark_background`: shells, monitors, subagents,
+  MCP tasks, unreported launches; a JSON tab's own count); an OpenCode chat's ball stays lit, dimmer, while its side
+  panel lists a running shell or script. A hidden Claude terminal tab whose mark turns reads its records every 3 s.
+  Checked by unit tests and offscreen frames.
 - **Orphaned picture files from a crashed secondary window** (2026-12-17, done 2026-12-18). A first window's start
   now also removes the picture and overflow parts of a second window that died before its first tabs file, with or
   without its lock file, while it holds that window's lock and the tabs file is still missing

@@ -194,7 +194,8 @@ pub(crate) enum Busy {
     /// A turn runs: Claude or OpenCode is answering.
     Turn,
     /// No turn, but work the session started runs on: a background shell, a subagent, a monitor,
-    /// an MCP task or a launch that has not reported; for OpenCode a shell or script it runs on.
+    /// an MCP task or a launch that has not reported, started by the Claude Code the tab runs
+    /// (`goal::mark_background`); for OpenCode a shell or script it runs on.
     /// The mark turns slower and dimmer (docs/DESIGN.md, "Terminal tabs").
     Background,
 }
@@ -234,11 +235,13 @@ impl Tab {
         if turn { Some(Busy::Turn) } else { self.background_open().then_some(Busy::Background) }
     }
 
-    /// The background work that holds sleep (`tab_memory::sleep_hold`): the stream session's own
-    /// count, or what the chat side panel lists from the transcript (`goal::background_hold`).
+    /// A JSON tab's own count, live from its process; otherwise what the chat side panel lists from
+    /// the transcript and the running Claude Code can still report (`goal::mark_background`).
     fn background_open(&self) -> bool {
-        self.stream.as_ref().is_some_and(|st| st.session.background_hold().is_some())
-            || self.pane.as_ref().is_some_and(|pane| crate::view::chat::goal::background_hold(pane).is_some())
+        match &self.stream {
+            Some(st) => st.session.background_hold().is_some(),
+            None => self.pane.as_ref().is_some_and(crate::view::chat::goal::mark_background),
+        }
     }
 
     pub fn flip_label(&self) -> &'static str {
