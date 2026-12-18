@@ -767,22 +767,82 @@ fn run_script(setup: &Setup, run: &Run, i: usize) {
 /// after the script, so a kept try changes no result. It was scrubbed when its try ended
 /// (`run_script`). Says what it did, for the run's lines.
 pub(crate) fn keep_failed_try(out: &Path, name: &str, attempt: u32) -> String {
+    keep_failed_try_by(out, name, attempt, &mut |from, to| std::fs::rename(from, to), &mut || {
+        std::thread::sleep(Duration::from_millis(100))
+    })
+}
+
+/// How often the rename is tried before the folder is copied instead.
+const KEEP_TRIES: u32 = 10;
+
+/// [`keep_failed_try`] with the rename and the pause between tries given. On Windows a rename
+/// fails while a file inside is still open (the scrub has just read every file, and a virus
+/// scanner may hold one), and the next try would then wipe the folder: so the rename is tried
+/// for about a second, and then the folder is copied and the original removed.
+fn keep_failed_try_by(
+    out: &Path,
+    name: &str,
+    attempt: u32,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    pause: &mut dyn FnMut(),
+) -> String {
     let from = out.join(name);
     if !from.is_dir() {
         return "nothing recorded to keep".to_owned();
     }
     let kept = format!("{name}.try{attempt}");
     let to = out.join(&kept);
-    // Left by an earlier run into the same `--out`.
     let _ = std::fs::remove_dir_all(&to);
-    match std::fs::rename(&from, &to) {
-        Ok(()) => format!("this try kept in {kept}"),
-        Err(e) => format!("this try could not be kept: {e}"),
+    for n in 1..=KEEP_TRIES {
+        if rename(&from, &to).is_ok() {
+            return format!("this try kept in {kept}");
+        }
+        if n < KEEP_TRIES {
+            pause();
+        }
+    }
+    match copy_dir(&from, &to) {
+        Ok(()) => {
+            // The next try removes what is left of the original, if anything.
+            let _ = std::fs::remove_dir_all(&from);
+            format!("this try kept in {kept} (copied)")
+        }
+        Err(e) => format!("this try could not be kept whole in {kept}: {e}"),
+    }
+}
+
+/// Copies the folder `from` to `to`: folders and plain files only, never following a link (a
+/// recording holds none; the scrub refuses them).
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the kept tries of `name` (`<name>.try<N>`) an earlier run into the same `--out` left,
+/// so that a kept try is always one of this run's.
+fn forget_old_tries(out: &Path, name: &str) {
+    let prefix = format!("{name}.try");
+    for entry in std::fs::read_dir(out).into_iter().flatten().filter_map(Result::ok) {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let number = file.strip_prefix(&prefix).unwrap_or_default();
+        if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
 fn record_and_check(setup: &Setup, run: &Run, i: usize) {
-    let (script, out, n, total) = {
+    let (script, out, n, total, attempt) = {
         let mut shared = lock(&run.shared);
         shared.phase = "Recording".to_owned();
         let row = &mut shared.rows[i];
@@ -796,7 +856,8 @@ fn record_and_check(setup: &Setup, run: &Run, i: usize) {
         // Its place among the scripts this run records.
         let wanted = |r: &Row| !matches!(&r.status, Status::Skipped(why) if why == "not selected");
         let n = shared.rows[..=i].iter().filter(|r| wanted(r)).count();
-        (script, shared.out.clone(), n, shared.rows.iter().filter(|r| wanted(r)).count())
+        let attempt = shared.rows[i].attempt;
+        (script, shared.out.clone(), n, shared.rows.iter().filter(|r| wanted(r)).count(), attempt)
     };
     let name = script.name.clone();
     say(run, format!("[{n}/{total}] {name}: recording"));
@@ -811,6 +872,9 @@ fn record_and_check(setup: &Setup, run: &Run, i: usize) {
     let _ = std::fs::remove_dir_all(&setup.work);
     let dir = out.join(&name);
     let _ = std::fs::remove_dir_all(&dir);
+    if attempt == 1 {
+        forget_old_tries(&out, &name);
+    }
     if let Err(e) = std::fs::create_dir_all(&setup.work).and_then(|()| std::fs::create_dir_all(&dir)) {
         return finish(Status::Error(format!("scratch folders: {e}")), Vec::new(), String::new());
     }
@@ -1413,6 +1477,62 @@ mod tests {
         assert!(out.join("blocked.try1/refused.ansi").is_file());
         // A try that recorded nothing leaves nothing to keep.
         assert_eq!(keep_failed_try(&out, "blocked", 3), "nothing recorded to keep");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// A rename that keeps failing (a file inside held open) is tried a few times with a pause
+    /// between, then the folder is copied whole and the original removed; one that works on a
+    /// later try needs no copy.
+    #[test]
+    fn a_failed_try_that_cannot_be_renamed_is_copied() {
+        let out = std::env::temp_dir().join(format!("cs-recorder-copied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(out.join("blocked/refused.tasks")).unwrap();
+        std::fs::write(out.join("blocked/refused.ansi"), "first try").unwrap();
+        std::fs::write(out.join("blocked/refused.tasks/1.json"), "{}").unwrap();
+        let (mut renames, mut pauses) = (0, 0);
+        let mut held = |_: &Path, _: &Path| {
+            renames += 1;
+            Err(std::io::Error::other("held open"))
+        };
+        let said = keep_failed_try_by(&out, "blocked", 1, &mut held, &mut || pauses += 1);
+        assert_eq!(said, "this try kept in blocked.try1 (copied)");
+        assert_eq!((renames, pauses), (KEEP_TRIES, KEEP_TRIES - 1));
+        assert_eq!(std::fs::read_to_string(out.join("blocked.try1/refused.ansi")).unwrap(), "first try");
+        assert!(out.join("blocked.try1/refused.tasks/1.json").is_file());
+        assert!(!out.join("blocked").exists());
+        // Free on the third try: renamed, not copied.
+        std::fs::create_dir_all(out.join("blocked")).unwrap();
+        std::fs::write(out.join("blocked/refused.ansi"), "second try").unwrap();
+        let mut calls = 0;
+        let mut freed = |from: &Path, to: &Path| {
+            calls += 1;
+            if calls < 3 { Err(std::io::Error::other("held open")) } else { std::fs::rename(from, to) }
+        };
+        assert_eq!(keep_failed_try_by(&out, "blocked", 2, &mut freed, &mut || {}), "this try kept in blocked.try2");
+        assert_eq!(std::fs::read_to_string(out.join("blocked.try2/refused.ansi")).unwrap(), "second try");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// A script's first try in a run removes the tries an earlier run into the same folder kept,
+    /// and only its own (`agent.try1`, not `agent-message.try1` or `agent.tryout`).
+    #[test]
+    fn old_kept_tries_go_on_a_scripts_first_try() {
+        let out = std::env::temp_dir().join(format!("cs-recorder-old-tries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        for folder in ["agent.try1", "agent.try12", "agent-message.try1", "agent.tryout", "agent"] {
+            std::fs::create_dir_all(out.join(folder)).unwrap();
+        }
+        forget_old_tries(&out, "agent");
+        for (folder, stays) in [
+            ("agent.try1", false),
+            ("agent.try12", false),
+            ("agent-message.try1", true),
+            ("agent.tryout", true),
+            ("agent", true),
+        ] {
+            assert_eq!(out.join(folder).exists(), stays, "{folder}");
+        }
         let _ = std::fs::remove_dir_all(&out);
     }
 

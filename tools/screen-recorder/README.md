@@ -414,7 +414,9 @@ The scripts make about 32 model requests (15 of the 17 scripts talk to the model
 is recorded once more before it counts). The failed try's recordings are kept beside the final ones,
 in `<script>.try1` (`.try2` and on with `--retries`; also when `r` records a failed script again),
 so the uploaded artifact shows what a flaky try read; only the folder named after the script is
-checked, so a kept try changes no result. A failed try is a few files of a few kilobytes. A full run with Haiku 5.5 on Claude Code 2.1.332 takes
+checked, so a kept try changes no result. A kept try is small for most scripts (a few kilobytes of
+screens; more for scripts whose states copy transcripts in, `live` and `memfiles`), and there is at
+most one extra folder per failed script with the default single retry. A full run with Haiku 5.5 on Claude Code 2.1.332 takes
 four to six minutes and comes to about $0.13 at API prices (measured: 31 requests in 4:15, no
 script recorded twice; the four scripts about messages sent mid-turn and Branch are about $0.04 of
 it): nearly all of it is Claude
