@@ -17,6 +17,15 @@ use crate::state::AppState;
 pub const CLEAR_WAIT: Duration = Duration::from_secs(90);
 /// From `/clear` until the tab has followed the CLI to the new session.
 pub const FOLLOW_WAIT: Duration = Duration::from_secs(30);
+/// From `/compact` until the transcript records a `compact_boundary` when the screen is not
+/// visibly working.
+pub const COMPACT_WAIT: Duration = Duration::from_secs(300);
+/// Hard cap for `/compact` while Claude Code still shows a working indicator on screen (large
+/// 600K–1M contexts can take several minutes to compact).
+pub const COMPACT_MAX_WAIT: Duration = Duration::from_secs(20 * 60);
+/// Past [`COMPACT_WAIT`], how long the working indicator must stay away before the Follow stops:
+/// one frame without it (a redraw, a spinner between words) is no end of the compaction.
+pub const COMPACT_IDLE_GRACE: Duration = Duration::from_secs(5);
 /// From the moment Switch has typed `/clear` until Claude Code has taken it. The Enter follows the
 /// echo within a second; a `/clear` still waiting after this is taken back off the input and the
 /// handover stops (the session is untouched then).
@@ -136,6 +145,29 @@ pub(crate) struct Seen {
     /// waits with no time limit while its text stays in the box and the original may have gone
     /// on elsewhere meanwhile (verification V2-N1, 2026-12-01).
     pub original: Option<crate::auto_handover::Stamp>,
+    /// True when this job compacts in place (`/compact`, keeping the session ID) instead of
+    /// `/clear` + handover note.
+    pub compact_in_place: bool,
+    /// True when a `compact_in_place` job was started automatically (vs manually).
+    pub automatic_compact: bool,
+    /// For `compact_in_place`: transcript offset when `/compact` was typed; a `compact_boundary`
+    /// system record at or past this offset completes the compaction.
+    pub compact_floor: u64,
+    /// For `compact_in_place`: the transcript offset when `/compact` was typed, kept as it was
+    /// after `compact_floor` moves past the compaction's own records. Any message the user typed
+    /// at or past it (`message_prompt`, which leaves out the `/compact` command record) holds
+    /// back the continue message: Claude Code queues a message typed during compaction and
+    /// submits it right after `compact_boundary`, so both may be read in one poll.
+    pub compact_typed_floor: u64,
+    /// For `compact_in_place`: when `/compact`'s Enter was written. Terminal input after it may be
+    /// a message Claude Code queued during compaction: the continue message is then not sent.
+    pub compact_entered: Option<Instant>,
+    /// For `compact_in_place`: since when, past the idle cap, Claude Code has shown no working
+    /// indicator. The Follow stops only once that lasted [`COMPACT_IDLE_GRACE`].
+    pub compact_idle_since: Option<Instant>,
+    /// For `compact_in_place`: when `Stage::Follow` started (adjusted for held time), bounding
+    /// working extensions to [`COMPACT_MAX_WAIT`].
+    pub compact_started: Option<Instant>,
 }
 
 /// A handover that stopped after its `/clear` ran, or may have (`in_place_failed`): an empty
@@ -193,6 +225,10 @@ pub(crate) enum Offered {
 
 /// Why a handover stops when its tab is closed: nothing is offered in a box that is gone.
 pub(crate) const TAB_CLOSED: &str = "the tab was closed";
+
+/// Sent once after an automatic in-place `/compact` finishes so the agent resumes without waiting
+/// for the user.
+pub(crate) const COMPACT_CONTINUE: &str = "Compaction finished. Continue where you left off.";
 
 /// The title of the notice for a handover held after its `/clear`.
 pub(crate) const HELD_TITLE: &str = "Handover waiting";
@@ -293,6 +329,8 @@ impl InPlace {
                 let held = now.saturating_duration_since(since);
                 self.since += held;
                 self.seen.typed = self.seen.typed.map(|at| at + held);
+                self.seen.compact_started = self.seen.compact_started.map(|at| at + held);
+                self.seen.compact_idle_since = None;
                 self.seen.held = None;
             }
             _ => {}
@@ -301,6 +339,15 @@ impl InPlace {
 
     /// What closing its tab or the window does to this handover, for the confirmation.
     pub(crate) fn close_note(&self) -> String {
+        if self.seen.compact_in_place {
+            return match self.stage {
+                Stage::Clear => "A compaction has not started in its tab yet.".into(),
+                Stage::Follow => "Switch is waiting for /compact to finish in its tab.".into(),
+                Stage::Prompt | Stage::Sending => {
+                    "Compaction finished; Switch is about to send the continue message in its tab.".into()
+                }
+            };
+        }
         if self.saved.as_os_str().is_empty() {
             return "An automatic handover has not started in its tab yet. Switch will keep the summary if the session has not changed."
                 .into();
@@ -335,6 +382,7 @@ impl InPlace {
         self.since
             + match self.stage {
                 Stage::Clear => CLEAR_WAIT,
+                Stage::Follow if self.seen.compact_in_place => COMPACT_WAIT,
                 Stage::Follow => FOLLOW_WAIT,
                 Stage::Prompt | Stage::Sending => PROMPT_WAIT,
             }
@@ -343,9 +391,17 @@ impl InPlace {
     /// Why this step stopped, for the notice.
     pub fn timeout_reason(&self) -> &'static str {
         match self.stage {
+            Stage::Clear if self.seen.compact_in_place => {
+                "Claude Code's prompt did not become idle for /compact in time"
+            }
             Stage::Clear => "Claude Code's prompt did not become idle for /clear in time",
+            Stage::Follow if self.seen.compact_in_place => "Claude Code did not finish compacting in time",
             Stage::Follow => "the tab did not follow Claude Code to its new session after /clear",
+            Stage::Prompt if self.seen.compact_in_place => {
+                "Claude Code's prompt did not settle in time, so Switch did not send the continue message"
+            }
             Stage::Prompt => "the handover could not be sent as the new session's first message in time",
+            Stage::Sending if self.seen.compact_in_place => "Claude Code did not take the continue message in time",
             Stage::Sending => "Claude Code did not show the handover on its input line in time, so it was not entered",
         }
     }
@@ -374,26 +430,76 @@ impl crate::tabs::Tab {
             && self.stream.as_ref().is_none_or(|st| st.waiting.is_none() && !st.ended)
             && self.in_place.is_none()
     }
+
+    /// Whether this tab runs in JSON/stream mode (awake or asleep), where compact-in-place via
+    /// the terminal slash-command gate is unavailable.
+    pub(crate) fn is_stream_tab(&self) -> bool {
+        self.stream.is_some() || self.memory.asleep().is_some_and(|a| a.json)
+    }
+
+    /// Effective "Where it continues" choice for this tab. JSON/stream tabs fall back from
+    /// "This tab, same session" to "This tab, fresh session" because compact-in-place uses the
+    /// terminal slash-command gate.
+    pub(crate) fn effective_continue_in(
+        &self,
+        global: claude_switch_core::compact::ContinueIn,
+    ) -> claude_switch_core::compact::ContinueIn {
+        use claude_switch_core::compact::ContinueIn;
+        match self.auto.effective_continue_in(global) {
+            ContinueIn::SameSession if self.is_stream_tab() => ContinueIn::FreshSession,
+            other => other,
+        }
+    }
 }
 
 impl AppState {
-    /// The tab a handover of `session` continues in: one that runs it (verified), with the
-    /// Chat view's pane, as `account` when one is named; none when Settings say "A new tab".
-    /// `source` (the tab the handover was asked from) comes first when it can take it: with two
-    /// tabs on one session the handover then continues where its card and checks are, not in
-    /// whichever tab comes first.
-    pub fn in_place_target(&self, session: &str, account: Option<&str>, source: Option<u64>) -> Option<u64> {
-        if self.config.compact.new_tab {
+    fn in_place_candidate(
+        &self,
+        session: &str,
+        account: Option<&str>,
+        source: Option<u64>,
+    ) -> Option<(u64, claude_switch_core::compact::ContinueIn)> {
+        use claude_switch_core::compact::ContinueIn;
+        let global = self.config.compact.continue_in();
+        if let Some(tab) = source.and_then(|id| self.tabs.get(id))
+            && tab.resume_id.as_deref() == Some(session)
+            && tab.effective_continue_in(global) == ContinueIn::NewTab
+        {
             return None;
         }
         let fits = |tab: &crate::tabs::Tab| {
-            tab.can_continue_in_place(session) && account.is_none_or(|a| tab.account.as_deref() == Some(a))
+            tab.effective_continue_in(global) != ContinueIn::NewTab
+                && tab.can_continue_in_place(session)
+                && account.is_none_or(|a| tab.account.as_deref() == Some(a))
         };
         source
             .and_then(|id| self.tabs.get(id))
             .filter(|tab| fits(tab))
             .or_else(|| self.tabs.list.iter().find(|tab| fits(tab)))
-            .map(|tab| tab.id)
+            .map(|tab| (tab.id, tab.effective_continue_in(global)))
+    }
+
+    /// The tab a handover of `session` continues in with `/clear` + handover note ("This tab,
+    /// fresh session"): one that runs it (verified), with the Chat view's pane, as `account` when
+    /// one is named; none when the tab's effective choice is "A new tab" or "This tab, same
+    /// session". `source` (the tab the handover was asked from) comes first when it can take it.
+    pub fn in_place_target(&self, session: &str, account: Option<&str>, source: Option<u64>) -> Option<u64> {
+        self.in_place_candidate(session, account, source)
+            .filter(|&(_, mode)| mode == claude_switch_core::compact::ContinueIn::FreshSession)
+            .map(|(id, _)| id)
+    }
+
+    /// The tab a handover of `session` should compact in place (keeping the same session ID), if
+    /// its effective choice is "This tab, same session" (and it is not a JSON/stream tab).
+    pub(crate) fn compact_in_place_target(
+        &self,
+        session: &str,
+        account: Option<&str>,
+        source: Option<u64>,
+    ) -> Option<u64> {
+        self.in_place_candidate(session, account, source)
+            .filter(|&(_, mode)| mode == claude_switch_core::compact::ContinueIn::SameSession)
+            .map(|(id, _)| id)
     }
 
     /// The tab a handover of `session` was asked from when the request does not say (a session's
@@ -469,6 +575,85 @@ impl AppState {
         stamp: crate::auto_handover::Stamp,
     ) -> Result<(), String> {
         self.begin_in_place(tab, session, names, basis, Message::Automatic(stamp, text))
+    }
+
+    /// Starts an in-place `/compact` in `tab`, keeping the same session ID without writing a
+    /// handover summary or typing `/clear`.
+    pub(crate) fn start_compact_in_place(
+        &mut self,
+        tab: u64,
+        session: &Session,
+        how: &str,
+        automatic: bool,
+        percent: Option<u8>,
+    ) -> Result<(), String> {
+        if let Some(why) = self.handover_continuing(&session.id) {
+            return Err(why);
+        }
+        if self.recheck_tab_identity(tab).as_deref() != Some(session.id.as_str()) {
+            return Err("The tab no longer runs this session, or it could not be verified.".into());
+        }
+        let Some(t) = self.tabs.get(tab) else { return Err("The tab was closed.".into()) };
+        if t.stream.is_some() {
+            return Err("Compact in place is not supported in JSON tabs.".into());
+        }
+        if t.in_place.is_some() {
+            return Err("Another handover is already continuing in this tab.".into());
+        }
+        let from_name = self.title_of(session).to_owned();
+        let account = t.account.clone();
+        let set = t.auto.effective_point(self.config.compact.auto_point);
+        let decided = self.tabs.get_mut(tab).and_then(|t| t.auto.take_decided(&session.id));
+        if let crate::source::Source::Real(roots) = &self.source {
+            match &decided {
+                Some(decided) => crate::auto_handover::log_decided(roots, how, decided, set),
+                None => {
+                    let cli_dir = account
+                        .as_deref()
+                        .and_then(|slug| claude_switch_core::account(&self.config, slug).ok())
+                        .map(|a| a.cli_dir.clone());
+                    crate::auto_handover::log_handover(roots, how, session, cli_dir.as_deref(), set);
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut card = Card::new(&session.id, Phase::Compact, now);
+        card.percent = percent;
+        let Some(t) = self.tabs.get_mut(tab) else { return Err("The tab was closed.".into()) };
+        t.handover_card = None;
+        t.in_place = Some(InPlace {
+            from_session: session.id.clone(),
+            from_name: from_name.clone(),
+            name: from_name,
+            prompt: String::new(),
+            saved: PathBuf::new(),
+            file_prompt: false,
+            cwd: session.cwd.clone(),
+            basis: u64::MAX,
+            pending_auto: None,
+            auto_basis: None,
+            reused: false,
+            stage: Stage::Clear,
+            since: now,
+            delete_original: false,
+            goal: None,
+            token: token(),
+            seen: Seen {
+                progress: Some(card),
+                compact_in_place: true,
+                automatic_compact: automatic,
+                ..Seen::default()
+            },
+            linked: None,
+        });
+        self.ready_in_place_tab(tab);
+        let text = if self.tabs.active == Some(tab) {
+            "Compacting here: Claude Code compacts the conversation in the same session."
+        } else {
+            "Compacting in its tab: Claude Code compacts the conversation in the same session."
+        };
+        self.toast(text.into(), now);
+        Ok(())
     }
 
     fn begin_in_place(
@@ -631,6 +816,11 @@ impl AppState {
 
     pub(crate) fn in_place_failed(&mut self, tab: u64, reason: &str) {
         let Some(mut job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        if job.seen.compact_in_place && matches!(job.stage, Stage::Prompt | Stage::Sending) {
+            // Compaction already finished and re-armed the watcher; closing the tab or stopping
+            // here only skips the follow-up continue message.
+            return;
+        }
         let mut card = job.seen.progress.clone().unwrap_or_else(|| Card::for_job(&job));
         let job_name = job.from_name.clone();
         let given = reason;
@@ -673,16 +863,22 @@ impl AppState {
         // One that stopped only because a JSON tab's Claude Code stayed busy waits for rest the
         // same way, in front too: its card already says where the handover is, and the dialog
         // on top of it was unwanted (owner, 2026-12-04).
-        let automatic = job.pending_auto.is_some() || job.auto_basis.is_some();
+        let automatic = job.pending_auto.is_some() || job.auto_basis.is_some() || job.seen.automatic_compact;
         let behind = self.tabs.active != Some(tab);
         let blocker = crate::view::chat::visible_blocker(given).filter(|_| automatic && behind).or_else(|| {
             // Counted against the session's retries: a tab that never comes to rest asks in the end.
             crate::view::chat::rest_blocker(given).filter(|_| automatic && self.auto_count_try(tab, &job.from_session))
         });
         // The user's own Cancel: nothing to ask about or retry by itself (it would pop straight back).
-        let cancelled = given == crate::handover_progress::CANCELLED;
+        // A destination change cancels in-flight work and re-arms immediately for the new choice
+        // without downgrading the tab to ask-first.
+        let dest_changed = given == crate::handover_progress::DESTINATION_CHANGED;
+        let cancelled = dest_changed
+            || given == crate::handover_progress::CANCELLED
+            || given == crate::handover_progress::COMPACT_CANCELLED;
         match blocker {
             Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
+            None if dest_changed => self.auto_retry(tab, &job.from_session),
             // An automatic one the user cancelled is watched again, asking first, but only once
             // the context has grown (`rollover::REGROW`): not at once (review M1).
             None if cancelled && automatic => self.auto_rearm_after_cancel(tab, &job.from_session),
@@ -690,8 +886,9 @@ impl AppState {
             None => self.auto_ask_again(tab, &job.from_session),
         }
         let mut reason = reason.to_owned();
-        // A summary still in memory was paid for: keep it while it still covers the session.
-        if let Some(pending) = &job.pending_auto {
+        // A summary still in memory was paid for: keep it while it still covers the session,
+        // unless the handover was cancelled because the user changed where it continues.
+        if !dest_changed && let Some(pending) = &job.pending_auto {
             if !pending.current() {
                 reason.push_str(", and the session changed after the summary was made, so it was not kept");
             } else if let crate::source::Source::Real(roots) = &self.source
@@ -721,12 +918,29 @@ impl AppState {
                 names: (job.from_name.clone(), job.name.clone()),
             });
         }
-        let mut text = failure_text(&reason, &job.saved);
+        let compact_in_place = job.seen.compact_in_place;
+        let mut text = if dest_changed {
+            "Cancelled: you changed where it continues.".to_owned()
+        } else if compact_in_place {
+            format!("Stopped because {reason}.")
+        } else {
+            failure_text(&reason, &job.saved)
+        };
         // `/clear` ran, or may have: an empty session is no use, so the handover's first message
         // waits in the new session's message box for one Send (never sent by itself), now when
         // the tab shows that session, or once it does (`Offer`). That Send finishes it as the
         // handover (owner, 2026-12-01: no empty window after a handover).
-        let may_have_cleared = job.seen.clear_entered || crate::view::chat::clear_may_have_run(given);
+        let may_have_cleared =
+            !compact_in_place && (job.seen.clear_entered || crate::view::chat::clear_may_have_run(given));
+        if compact_in_place
+            && job.seen.clear_entered
+            && !cancelled
+            && let Some(t) = self.tabs.get_mut(tab)
+        {
+            // `/compact` already ran and may still finish after our timeout; watch for a late
+            // `compact_boundary` so the watcher still re-arms and cleans up hook files.
+            t.auto.late_compact = Some((job.from_session.clone(), job.seen.compact_floor));
+        }
         let stopped = &mut self.compact.auto.stopped_after_clear;
         if automatic && may_have_cleared && !stopped.iter().any(|s| s.eq_ignore_ascii_case(&job.from_session)) {
             stopped.push(job.from_session.clone());
@@ -782,7 +996,15 @@ impl AppState {
             t.handover_card = Some(card);
         }
         if cancelled {
-            let text = if automatic {
+            let text = if dest_changed {
+                "Cancelled: you changed where it continues."
+            } else if compact_in_place {
+                if automatic {
+                    "Compaction cancelled. Switch will ask again later, once the context has grown."
+                } else {
+                    "Compaction cancelled."
+                }
+            } else if automatic {
                 "Handover cancelled. Nothing was cleared. Switch will ask again later, once the context has grown."
             } else {
                 "Handover cancelled. Nothing was cleared."
@@ -922,6 +1144,96 @@ impl AppState {
             // What the summary covered at most: turns past its basis keep the original.
             let covered = job.seen.original.or(Some(crate::auto_handover::Stamp::covered_to(job.basis)));
             self.delete_after_in_place(tab, (&job.from_session, covered), &job.from_name, new);
+        }
+    }
+
+    /// In-place `/compact` finished (`compact_boundary` recorded in the same session's JSONL):
+    /// no successor, divider, or link applies; re-arm the auto-handover watcher for this session.
+    /// Automatic compactions then send one short continue message through the usual Chat gate;
+    /// manual compactions finish here without sending anything.
+    pub(crate) fn in_place_compacted(&mut self, tab: u64, now: Instant) {
+        let Some((from_session, from_name, automatic, prev_floor, token)) = self.tabs.get(tab).and_then(|t| {
+            let job = t.in_place.as_ref()?;
+            Some((
+                job.from_session.clone(),
+                job.from_name.clone(),
+                job.seen.automatic_compact,
+                job.seen.compact_floor,
+                job.token,
+            ))
+        }) else {
+            return;
+        };
+        let post_context = self.tabs.get(tab).and_then(|t| t.pane.as_ref()?.chat_info().effective_context());
+        let floor = self
+            .tabs
+            .get(tab)
+            .and_then(|t| t.pane.as_ref())
+            .map(crate::view::chat::goal::transcript_end)
+            .unwrap_or(prev_floor);
+        if let Some(t) = self.tabs.get_mut(tab) {
+            if let Some(pane) = t.pane.as_mut() {
+                pane.chat.finish_job_compact(token);
+            }
+            t.auto.rearm_after_compact(&from_session, floor, post_context);
+        }
+        // Remove any outstanding rollover hook files (line/ask/force) written before `/compact` so
+        // an old instruction cannot fire inside the freshly compacted session (also covers manual
+        // compaction, which bypasses `auto_handover_for`).
+        self.forget_rollover_hints(&from_session);
+        if automatic {
+            if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
+                job.stage = Stage::Prompt;
+                job.since = now;
+                job.prompt = COMPACT_CONTINUE.to_owned();
+                job.seen.compact_floor = floor;
+                job.seen.entered = false;
+                job.seen.prompt_retried = true;
+                if let Some(card) = &mut job.seen.progress {
+                    card.advance(crate::handover_progress::Phase::Continue, now);
+                }
+            }
+            return;
+        }
+        self.finish_compact_in_place(tab, &from_session, &from_name, now);
+    }
+
+    fn finish_compact_in_place(&mut self, tab: u64, from_session: &str, from_name: &str, now: Instant) {
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.in_place = None;
+            t.handover_card.take_if(|c| c.source == from_session);
+        }
+        let text = if self.tabs.active == Some(tab) {
+            "Compacted: this tab continues in the same session.".to_owned()
+        } else {
+            format!("Compacted: \"{from_name}\" continues in the same session.")
+        };
+        self.toast(text, now);
+    }
+
+    /// The follow-up continue message after an automatic compaction was entered through the gate.
+    pub(crate) fn in_place_compact_continued(&mut self, tab: u64, now: Instant) {
+        let Some((from_session, from_name)) = self
+            .tabs
+            .get(tab)
+            .and_then(|t| t.in_place.as_ref())
+            .map(|job| (job.from_session.clone(), job.from_name.clone()))
+        else {
+            return;
+        };
+        self.finish_compact_in_place(tab, &from_session, &from_name, now);
+    }
+
+    /// Compaction finished and the watcher is already re-armed, but the follow-up continue message
+    /// could not be sent (user typed something, or the gate refused/failed). Note it on the card
+    /// and do not retry in a loop or downgrade the tab to ask-first.
+    pub(crate) fn in_place_compact_continue_skipped(&mut self, tab: u64, reason: &str) {
+        let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.take()) else { return };
+        let mut card = job.seen.progress.clone().unwrap_or_else(|| Card::for_job(&job));
+        card.destination = self.tabs.get(tab).and_then(|t| t.pane.as_ref()?.pinned_id()).map(str::to_owned);
+        card.stop(&format!("Compacted in place, but {reason}."));
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.handover_card = Some(card);
         }
     }
 

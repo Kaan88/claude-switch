@@ -70,6 +70,7 @@ fn row(id: &str) -> Entry {
         chosen_folder: None,
         folder_default: None,
         handover_point: None,
+        handover_continue_in: None,
     }
 }
 

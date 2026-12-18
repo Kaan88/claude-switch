@@ -224,6 +224,16 @@ impl Chain {
         self.base = None;
     }
 
+    /// Re-arms the growth guard for a same-session compaction (`/compact`), where the session ID
+    /// stays unchanged: clears `from` so a later rollover counts again and sets the baseline from
+    /// the post-compaction context when known.
+    pub fn rearm_same_session(&mut self, session: &str, context: Option<u64>) {
+        if self.from.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(session)) {
+            self.from = None;
+        }
+        self.base = context.map(|c| (session.to_owned(), c));
+    }
+
     /// A sample of `session` at `context`: the first one after a rollover sets the base.
     pub fn observe(&mut self, session: &str, context: u64) {
         if self.from.as_deref().is_some_and(|from| !from.eq_ignore_ascii_case(session))
@@ -325,34 +335,57 @@ pub fn decide(f: &Facts<'_>, chain: &Chain, now: Instant) -> Decision {
 }
 
 /// The standing rule a tab gets with `--append-system-prompt` in the agent mode (static, so the
-/// cached prefix stays: the numbers come only in the hook's line). Claude Code cannot tell a model
-/// its token count.
-pub fn rule(new_tab: bool) -> String {
+/// cached prefix stays: the numbers and current destination come in the live hook line). Claude
+/// Code cannot tell a model its token count, and the user may change "Where it continues" while
+/// the session is running.
+pub fn rule() -> String {
     format!(
-        "Claude Switch rolls this session over to a fresh one before its context fills up. The same \
-     work then continues there from a handover with your own note on top. A short line from Claude Switch after a \
-     tool call tells you when the rollover window opens. From then on, at the next natural break (a step finished \
-     and committed, say), end your turn with your rollover note. Include what is done, what is in progress, \
-     what remains, and the next step. {JOBS} {} The last line says only {MARKER}. Never write that line before \
-     the window opens, in a subagent, in an answer that asks the user something, or together with a goal status line.",
-        readiness(new_tab)
+        "Claude Switch manages context rollovers for this session before its context fills up. \
+         A short line from Claude Switch after a tool call tells you when the window opens and what to do \
+         (either write a handover note for a fresh session, or finish your step for an in-place compaction). \
+         Wait for that live line and follow its instructions, ending your turn with a final line that says only \
+         {MARKER} at the next natural break. Never write {MARKER} before the window opens, in a subagent, in an \
+         answer that asks the user something, or together with a goal status line."
     )
 }
 
-/// A message for the agent from the PostToolUse hook, as a share of the window.
+/// A message for the agent from the PostToolUse hook, as a share of the window, when Switch will
+/// roll the session over to a fresh session (`FreshSession` or `NewTab`).
 pub fn hook_line(context: u64, band: &Band, new_tab: bool) -> String {
     let share = |tokens: u64| tokens * 100 / band.window.max(1);
     let (now, limit) = (share(context), share(band.force));
     let ready = readiness(new_tab);
+    let note = format!("Include what is done, what is in progress, what remains, and the next step. {JOBS} {ready}");
     if context >= band.at {
         format!(
             "Claude Switch: context at {now}%, past the rollover threshold; hard limit {limit}%. Finish the current \
-             step, then end your turn with your rollover note and the line {MARKER}. {ready}"
+             step, then end your turn with your rollover note and the line {MARKER}. {note}"
         )
     } else {
         format!(
             "Claude Switch: context at {now}%, rollover window open, hard limit {limit}%. At the next natural \
-             break, end your turn with your rollover note and the line {MARKER}. {ready}"
+             break, end your turn with your rollover note and the line {MARKER}. {note}"
+        )
+    }
+}
+
+/// The same PostToolUse hook line when Switch will compact this session in place (`/compact`):
+/// no rollover note is needed, background jobs keep running, and Switch sends a continue message
+/// once compaction finishes.
+pub fn compact_hook_line(context: u64, band: &Band) -> String {
+    let share = |tokens: u64| tokens * 100 / band.window.max(1);
+    let (now, limit) = (share(context), share(band.force));
+    if context >= band.at {
+        format!(
+            "Claude Switch: context at {now}%, past the compaction threshold; hard limit {limit}%. Finish the current \
+             step, then end your turn with the line {MARKER}. Switch will compact this session in place (no rollover \
+             note needed; background jobs keep running) and send a short message to resume right afterwards."
+        )
+    } else {
+        format!(
+            "Claude Switch: context at {now}%, compaction window open, hard limit {limit}%. At the next natural \
+             break, end your turn with the line {MARKER}. Switch will compact this session in place (no rollover \
+             note needed; background jobs keep running) and send a short message to resume right afterwards."
         )
     }
 }
@@ -412,7 +445,8 @@ pub fn hook_reply(
                 );
             }
             let line = take(session, Hint::Line)?;
-            let line: String = line.trim().chars().take(400).collect();
+            // Must fit the full `hook_line` (~620 chars) without truncating instructions.
+            let line: String = line.trim().chars().take(1000).collect();
             (!line.is_empty()).then(|| {
                 json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}}).to_string()
             })
@@ -519,6 +553,15 @@ pub fn idle_tokens_label(tokens: u64) -> String {
 pub fn idle_offer_text(offer: &IdleOffer) -> String {
     format!(
         "This tab has been idle for {} and holds {} tokens: the next message rewrites all of it to the cache. Hand over to a fresh session instead?",
+        idle_duration_label(offer.idle),
+        idle_tokens_label(offer.context),
+    )
+}
+
+/// Non-modal notice text for [`IdleOffer`] when the tab's effective choice is "This tab, same session".
+pub fn idle_compact_offer_text(offer: &IdleOffer) -> String {
+    format!(
+        "This tab has been idle for {} and holds {} tokens. Compact this session in place? Compacting a cold session re-reads the whole conversation once.",
         idle_duration_label(offer.idle),
         idle_tokens_label(offer.context),
     )
@@ -701,12 +744,18 @@ mod tests {
     #[test]
     fn the_hook_line_gives_the_numbers_as_shares_of_the_window() {
         let b = band(1_000_000, 400_000);
+        let in_place = hook_line(370_000, &b, false);
+        assert!(in_place.starts_with("Claude Switch: context at 37%, rollover window open, hard limit 44%."));
+        assert!(in_place.contains("Include what is done") && in_place.contains("Write the ready line even if"));
+        let new_tab = hook_line(400_000, &b, true);
+        assert!(new_tab.starts_with("Claude Switch: context at 40%, past the rollover threshold"));
+        assert!(new_tab.contains("Wait until background work you started has finished"));
+        let standing = rule();
+        assert!(standing.contains(MARKER) && !standing.contains('%'), "no numbers in the system prompt");
         assert!(
-            hook_line(370_000, &b, false)
-                .starts_with("Claude Switch: context at 37%, rollover window open, hard limit 44%.")
+            standing.contains("live line") && !standing.contains("Write the ready line even if"),
+            "standing rule stays destination-neutral: {standing}"
         );
-        assert!(hook_line(400_000, &b, true).starts_with("Claude Switch: context at 40%, past the rollover threshold"));
-        assert!(rule(false).contains(MARKER) && !rule(false).contains('%'), "no numbers in the system prompt");
     }
 
     #[test]
@@ -748,13 +797,42 @@ mod tests {
     }
 
     #[test]
-    fn the_stop_hook_and_system_prompt_describe_the_destination_and_open_jobs() {
+    fn hook_reply_delivers_full_hook_line_without_truncation() {
+        let b = band(1_000_000, 400_000);
+        let input = serde_json::json!({"session_id": S, "hook_event_name": "PostToolUse"});
+        for full in [
+            hook_line(370_000, &b, false),
+            hook_line(400_000, &b, true),
+            compact_hook_line(370_000, &b),
+            compact_hook_line(400_000, &b),
+        ] {
+            let reply =
+                hook_reply(HookEvent::PostToolUse, &input, |_, hint| (hint == Hint::Line).then(|| full.clone()))
+                    .expect("hook_reply must deliver the line");
+            let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            let delivered = parsed["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+            assert_eq!(delivered, full, "delivered text must not be truncated");
+            assert!(delivered.contains(MARKER), "delivered text must keep marker: {delivered}");
+        }
+        assert!(
+            compact_hook_line(400_000, &b).contains("resume right afterwards"),
+            "compact hook line tells the agent Switch will resume it after compaction"
+        );
+        assert!(
+            hook_line(370_000, &b, false).chars().count() > 400,
+            "regression guard: hook_line exceeds the old 400-char limit"
+        );
+    }
+
+    #[test]
+    fn the_stop_hook_and_live_hook_line_describe_the_destination_and_open_jobs() {
         let input = serde_json::json!({"session_id": S});
+        let b = band(1_000_000, 400_000);
         for (hint, new_tab) in [("50 in-place", false), ("50", true)] {
             let reply = hook_reply(HookEvent::Stop, &input, |_, _| Some(hint.into())).unwrap();
             let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
             assert_eq!(reply["reason"], ask(50, new_tab));
-            for text in [rule(new_tab), ask(50, new_tab)] {
+            for text in [hook_line(500_000, &b, new_tab), ask(50, new_tab)] {
                 assert!(text.contains("each running background job, its purpose and its task or job ID"));
                 assert!(
                     text.contains("job ID tell the next session it can fetch its result with `result` and steer it")
@@ -870,5 +948,15 @@ mod tests {
         following.observe(S, 100_000);
         assert!(!following.grown(S, 119_999));
         assert!(following.grown(S, 120_000));
+    }
+
+    #[test]
+    fn idle_compact_offer_text_explains_cold_re_read() {
+        let offer =
+            IdleOffer { session: S.into(), context: 180_000, idle: Duration::from_secs(75 * 60), usage_ms: 1_000 };
+        let text = idle_compact_offer_text(&offer);
+        assert!(text.contains("Compact this session in place?"), "{text}");
+        assert!(text.contains("re-reads the whole conversation once"), "{text}");
+        assert!(!text.contains("fresh session"), "{text}");
     }
 }

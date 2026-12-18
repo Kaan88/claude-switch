@@ -30,8 +30,12 @@ pub struct Preferences {
     /// default [`DEFAULT_IDLE_TOKENS`]).
     pub idle_tokens: u64,
     /// Where a handover continues: false (the default) is in place, in the tab that runs the
-    /// session (`/clear`, then the handover as the first message); true opens a new tab.
+    /// session; true opens a new tab. Paired with [`Self::compact_in_place`] so older Switch
+    /// builds reading `continueIn` (`"thisTab"` / `"newTab"`) still see a sane choice.
     pub new_tab: bool,
+    /// When `!new_tab`, true runs `/compact` in place to keep the same session ID (and Chrome tab
+    /// groups); false (the default) runs `/clear` and sends a handover note to a fresh session.
+    pub compact_in_place: bool,
     /// Remove a handed-over session (to the Recycle Bin) once its successor is done (ended or
     /// itself handed over). On by default (owner, 2026-12-14).
     pub cleanup_handed_over: bool,
@@ -52,6 +56,7 @@ impl Default for Preferences {
             idle_offer: true,
             idle_tokens: DEFAULT_IDLE_TOKENS,
             new_tab: false,
+            compact_in_place: false,
             cleanup_handed_over: true,
             focus: Default::default(),
         }
@@ -83,12 +88,67 @@ impl AutoHandover {
     }
 }
 
+/// Where a handover continues: in this tab (fresh session via `/clear` + note, or same session via
+/// `/compact`) or in a new tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContinueIn {
+    /// `/clear`, then the handover as the first message.
+    #[default]
+    FreshSession,
+    /// `/compact` in place, keeping the same session ID (Chrome tab groups and background jobs).
+    SameSession,
+    /// Open a new tab with the handover as the first message.
+    NewTab,
+}
+
+impl ContinueIn {
+    pub const OPTIONS: [(Self, &'static str, &'static str); 3] = [
+        (Self::FreshSession, "thisTab", "This tab, fresh session"),
+        (Self::SameSession, "sameSession", "This tab, same session"),
+        (Self::NewTab, "newTab", "A new tab"),
+    ];
+
+    pub fn index(self) -> usize {
+        Self::OPTIONS.iter().position(|(mode, _, _)| *mode == self).unwrap_or(0)
+    }
+
+    pub fn label(self) -> &'static str {
+        Self::OPTIONS[self.index()].2
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::FreshSession => "fresh session",
+            Self::SameSession => "same session",
+            Self::NewTab => "new tab",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        Self::OPTIONS[self.index()].1
+    }
+
+    pub fn parse(key: &str) -> Option<Self> {
+        Self::OPTIONS.iter().find(|(_, k, _)| *k == key).map(|(mode, _, _)| *mode)
+    }
+
+    /// Serializes a per-tab override for saved tabs (`terminal-tabs.json`).
+    pub fn to_json(self) -> Value {
+        Value::String(self.key().to_owned())
+    }
+
+    /// Parses a per-tab override serialized by [`Self::to_json`]; returns `None` if absent/invalid.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        value.as_str().and_then(Self::parse)
+    }
+}
+
 /// The range a set percentage may take: above it Claude Code may run out of room for the summary
 /// turn. The floor is the owner's 25 % set by hand (2026-12-04): lower, a 200K model would hand
 /// over at about the context a fresh session starts with, at its first turn end.
 pub const AUTO_PERCENT: std::ops::RangeInclusive<u8> = 25..=95;
 /// The range a set token count may take.
-pub const AUTO_TOKENS: std::ops::RangeInclusive<u64> = 50_000..=950_000;
+pub const AUTO_TOKENS: std::ops::RangeInclusive<u64> = 50_000..=1_000_000;
 /// The default point: about 250k tokens (owner, 2026-12-07), whatever the window.
 pub const DEFAULT_TOKENS: u64 = 250_000;
 /// The range the idle-handover offer token threshold may take.
@@ -192,7 +252,19 @@ impl Preferences {
                 .as_u64()
                 .filter(|n| IDLE_TOKENS.contains(n))
                 .unwrap_or(DEFAULT_IDLE_TOKENS),
-            new_tab: value["continueIn"].as_str() == Some("newTab"),
+            new_tab: match value["continueIn"].as_str() {
+                Some("newTab") => true,
+                Some(_) => false,
+                None => value["new_tab"].as_bool().unwrap_or(false),
+            },
+            compact_in_place: match value["continueIn"].as_str() {
+                Some("newTab") => false,
+                Some("sameSession") => true,
+                Some(_) => value["compactInPlace"].as_bool().unwrap_or(false),
+                None => {
+                    !value["new_tab"].as_bool().unwrap_or(false) && value["compactInPlace"].as_bool().unwrap_or(false)
+                }
+            },
             cleanup_handed_over: value["cleanupHandedOver"].as_bool().unwrap_or(true),
             focus: FocusKind::ALL.map(|kind| {
                 value["focus"][kind.key()].as_str().and_then(super::clean_focus).filter(|t| t != kind.built_in())
@@ -210,12 +282,30 @@ impl Preferences {
                 "trigger": self.trigger.key(), "scaleTold": self.scale_told},
             "idleOffer": {"enabled": self.idle_offer, "tokens": self.idle_tokens},
             "continueIn": if self.new_tab { "newTab" } else { "thisTab" },
+            "compactInPlace": self.compact_in_place && !self.new_tab,
             "cleanupHandedOver": self.cleanup_handed_over,
             "focus": FocusKind::ALL
                 .iter()
                 .filter_map(|kind| Some((kind.key().to_owned(), Value::from(self.focus[kind.index()].clone()?))))
                 .collect::<serde_json::Map<_, _>>(),
         })
+    }
+
+    /// Effective where-it-continues choice.
+    pub fn continue_in(&self) -> ContinueIn {
+        if self.new_tab {
+            ContinueIn::NewTab
+        } else if self.compact_in_place {
+            ContinueIn::SameSession
+        } else {
+            ContinueIn::FreshSession
+        }
+    }
+
+    /// Updates both `new_tab` and `compact_in_place` from a [`ContinueIn`] choice.
+    pub fn set_continue_in(&mut self, value: ContinueIn) {
+        self.new_tab = value == ContinueIn::NewTab;
+        self.compact_in_place = value == ContinueIn::SameSession;
     }
 
     /// The focus used for `kind` when the user gives none.

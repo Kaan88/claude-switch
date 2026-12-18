@@ -174,18 +174,16 @@ fn focus_from_file(path: &Path) -> Result<String, String> {
     Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
-/// Everything checked before any transcript is read: consent, OpenCode, the session, the account.
-struct Ready {
+/// Session and account resolved without requiring a summary writer (used to probe a running
+/// window for in-place compaction before running or checking the summary writer).
+struct SessionReady {
     roots: Roots,
     config: claude_switch_core::Config,
-    /// The OpenCode model, or `None` when Claude writes (`helpers`).
-    model: Option<String>,
-    program: std::path::PathBuf,
     session: Session,
     account: String,
 }
 
-fn ready(options: &Options) -> Result<Ready, String> {
+fn ready_session(options: &Options) -> Result<SessionReady, String> {
     let roots = Roots::from_env().ok_or(if cfg!(windows) {
         "USERPROFILE or APPDATA is not set."
     } else {
@@ -194,6 +192,26 @@ fn ready(options: &Options) -> Result<Ready, String> {
     let config = config::load(&roots);
     // The handover's writer runs Switch's own checked Claude Code when the window's tabs do.
     crate::cc_update::own::follow(Some(crate::cc_update::own::Own::at(&roots)), config.updates.own_copy);
+    let cwd = match &options.cwd {
+        Some(cwd) => Some(std::path::absolute(cwd).map_err(|_| "Invalid working folder.")?),
+        None if options.session == "latest" => {
+            Some(std::env::current_dir().map_err(|_| "Could not read the working folder.")?)
+        }
+        None => None,
+    };
+    let sessions = sessions::scan(&roots, &config);
+    let session = find(&sessions, &options.session, cwd.as_deref()).ok_or("No matching transcript was found.")?.clone();
+    let account = options.account.clone().unwrap_or_else(|| config.current.clone());
+    if options.open || options.account.is_some() {
+        claude_switch_core::account(&config, &account).map_err(|e| e.to_string())?;
+    }
+    Ok(SessionReady { roots, config, session, account })
+}
+
+fn ready_writer(
+    options: &Options,
+    config: &claude_switch_core::Config,
+) -> Result<(Option<String>, std::path::PathBuf), String> {
     // `--model` asks for OpenCode by name; otherwise the chosen writer, which is Claude unless
     // the user opted into OpenCode.
     let model = options.model.clone().or_else(|| match config.helpers.handover_writer(&config.compact) {
@@ -215,20 +233,57 @@ fn ready(options: &Options) -> Result<Ready, String> {
             None => compact_runner::claude()?,
         },
     };
-    let cwd = match &options.cwd {
-        Some(cwd) => Some(std::path::absolute(cwd).map_err(|_| "Invalid working folder.")?),
-        None if options.session == "latest" => {
-            Some(std::env::current_dir().map_err(|_| "Could not read the working folder.")?)
+    Ok((model, program))
+}
+
+/// An older Switch window that does not recognise `COMPACT_VERSION` refuses it with `NEWER_VERSION`
+/// or `UNKNOWN_VERSION`. Since an older window cannot have a `SameSession` tab, fall back to the
+/// normal summary path instead of failing every handover against that window.
+fn older_window_probe_refusal(message: &str) -> bool {
+    message == NEWER_VERSION
+        || message == UNKNOWN_VERSION
+        || message.starts_with("This came from a newer version of Claude Switch")
+        || message.starts_with("This came from a version of Claude Switch this window does not recognise")
+}
+
+/// Only an explicit `UseSummary` reply, an older window that does not know `COMPACT_VERSION`, or
+/// no running window may fall back to writing a summary; `NoAnswer` or a real error after the
+/// probe must not risk starting a second handover when the window may already have started
+/// `/compact`.
+fn interpret_probe_reply(sent: handover_pipe::Sent) -> Result<bool, Failed> {
+    match sent {
+        handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::Compacting)) => Ok(true),
+        handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::UseSummary)) | handover_pipe::Sent::NotRunning => {
+            Ok(false)
         }
-        None => None,
-    };
-    let sessions = sessions::scan(&roots, &config);
-    let session = find(&sessions, &options.session, cwd.as_deref()).ok_or("No matching transcript was found.")?.clone();
-    let account = options.account.clone().unwrap_or_else(|| config.current.clone());
-    if options.open || options.account.is_some() {
-        claude_switch_core::account(&config, &account).map_err(|e| e.to_string())?;
+        handover_pipe::Sent::Shown(message) if older_window_probe_refusal(&message) => Ok(false),
+        handover_pipe::Sent::Answered(Err(message)) if older_window_probe_refusal(&message) => Ok(false),
+        handover_pipe::Sent::Shown(message) => Err(Failed { message, shown: true }),
+        handover_pipe::Sent::Answered(Err(message)) | handover_pipe::Sent::NoAnswer(message) => {
+            Err(Failed { message, shown: false })
+        }
+        handover_pipe::Sent::Answered(Ok(_)) => Err(Failed {
+            message: "The running Claude Switch did not confirm whether to compact in place or write a handover."
+                .into(),
+            shown: false,
+        }),
     }
-    Ok(Ready { roots, config, model, program, session, account })
+}
+
+/// Asks the running window whether `session` should compact in place (`SameSession`) before
+/// spending time on or requiring a summary writer. Returns `Ok(true)` when compaction started.
+fn try_compact_in_place(sr: &SessionReady, options: &Options, caller: &Caller) -> Result<bool, Failed> {
+    if !options.open {
+        return Ok(false);
+    }
+    let probe = CompactProbe {
+        id: sr.session.id.clone(),
+        account: sr.account.clone(),
+        explicit_account: options.account.is_some(),
+        skill: caller.skill,
+    };
+    let payload = encode_compact_probe(&probe)?;
+    interpret_probe_reply(handover_pipe::send(&payload))
 }
 
 /// The account whose CLI folder is `config_dir` (the `CLAUDE_CONFIG_DIR` a tab of a further
@@ -261,12 +316,18 @@ fn in_claude_code() -> bool {
 /// The note that the Settings default agent was dropped, for a new tab, is returned for the
 /// background process to show; the foreground has printed it.
 fn run(options: Options) -> Result<Option<String>, Failed> {
-    let Ready { roots, config, model, program, session, account } = ready(&options)?;
+    let sr = ready_session(&options)?;
+    let caller = options.caller.clone().unwrap_or_else(|| caller_from_env(&sr.roots, &sr.config, &sr.session));
+    if try_compact_in_place(&sr, &options, &caller)? {
+        eprintln!("Claude Switch: compacting this session in place (/compact, same session ID).");
+        return Ok(None);
+    }
+    let (model, program) = ready_writer(&options, &sr.config)?;
+    let SessionReady { roots, config, session, account } = sr;
     if !options.job {
         log_start(&roots, &config, &session, &account, "command");
     }
     let account = account.as_str();
-    let caller = options.caller.clone().unwrap_or_else(|| caller_from_env(&roots, &config, &session));
     let in_claude_code = caller.skill;
     // The goal Switch keeps for the session, as the window last saved it, goes into the handover.
     let goal = Marks::load(&roots).ok().and_then(|marks| marks.goal(&session.id).map(str::to_owned));
@@ -327,7 +388,9 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
             );
             return Ok(None);
         }
-        handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::Shown)) => {
+        handover_pipe::Sent::Answered(Ok(
+            handover_pipe::Outcome::Compacting | handover_pipe::Outcome::Shown | handover_pipe::Outcome::UseSummary,
+        )) => {
             return Err("The running Claude Switch did not confirm opening a Claude tab.".into());
         }
         handover_pipe::Sent::NoAnswer(message) => return Err(message.into()),
@@ -430,7 +493,18 @@ pub struct Handoff {
 /// `claude-switch.exe`) can be a newer version than a window still open: a request is acted on
 /// only when its version is this one, so raise it whenever the request, or anything the window
 /// reads of what the command wrote, changes meaning (`version_refused` says why another is not).
+/// Lightweight probe sent to the running window before running the summary writer, so a
+/// `SameSession` tab compacts immediately without wasting a summary or failing on writer setup.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompactProbe {
+    pub id: String,
+    pub account: String,
+    pub explicit_account: bool,
+    pub skill: bool,
+}
+
 const REQUEST_VERSION: &str = "claude-switch-handover-4";
+const COMPACT_VERSION: &str = "claude-switch-handover-compact-1";
 /// What every version of the request and of the notices starts with (`background.rs`).
 const PROTOCOL: &str = "claude-switch-handover-";
 /// A request of a newer version: the window is the older one.
@@ -450,7 +524,7 @@ pub(crate) const UNKNOWN_VERSION: &str = "This came from a version of Claude Swi
 /// is older or newer than this window's version of the same kind (a kind it does not know is
 /// newer). One whose version is not a number says neither.
 fn version_refused(first: &str) -> &'static str {
-    let known = [REQUEST_VERSION, background::FAILED_VERSION, background::NOTE_VERSION];
+    let known = [REQUEST_VERSION, COMPACT_VERSION, background::FAILED_VERSION, background::NOTE_VERSION];
     let number = |line: &str| {
         let (kind, n) = line.rsplit_once('-')?;
         let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
@@ -459,6 +533,51 @@ fn version_refused(first: &str) -> &'static str {
     let Some((kind, theirs)) = number(first) else { return UNKNOWN_VERSION };
     let older = known.iter().filter_map(|line| number(line)).any(|(own_kind, own)| own_kind == kind && theirs < own);
     if older { OLDER_VERSION } else { NEWER_VERSION }
+}
+
+pub fn encode_compact_probe(probe: &CompactProbe) -> Result<Vec<u8>, String> {
+    window::words(&probe.id, &probe.account, "compact", None)?;
+    let lines = [
+        COMPACT_VERSION,
+        &probe.id,
+        &probe.account,
+        if probe.explicit_account { "as" } else { "-" },
+        if probe.skill { "skill" } else { "-" },
+    ];
+    let bytes = lines.join("\n").into_bytes();
+    if bytes.len() > handover_pipe::MAX_REQUEST {
+        return Err("The handover request is too long.".into());
+    }
+    Ok(bytes)
+}
+
+/// `None` when `bytes` is not a compact-in-place probe; otherwise the validated probe.
+pub fn decode_compact_probe(bytes: &[u8]) -> Option<Result<CompactProbe, String>> {
+    let prefix = format!("{COMPACT_VERSION}\n");
+    if !bytes.starts_with(prefix.as_bytes()) {
+        return None;
+    }
+    let invalid = "Invalid handover request.";
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return Some(Err(invalid.into())),
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let [version, id, account, explicit, skill] = lines[..] else {
+        return Some(Err(invalid.into()));
+    };
+    if version != COMPACT_VERSION || !matches!(explicit, "as" | "-") || !matches!(skill, "skill" | "-") {
+        return Some(Err(invalid.into()));
+    }
+    if let Err(e) = window::words(id, account, "compact", None) {
+        return Some(Err(e));
+    }
+    Some(Ok(CompactProbe {
+        id: id.into(),
+        account: account.into(),
+        explicit_account: explicit == "as",
+        skill: skill == "skill",
+    }))
 }
 
 /// The running window's request: the same validated words as the window arguments, one a line.
@@ -878,5 +997,51 @@ mod tests {
         let all = [make("a", "C:/Work", 3, 100), make("b", "c:/work/", 4, 4), make("c", "C:/Other", 10, 10)];
         assert_eq!(find(&all, "latest", Some(Path::new("C:\\Work"))).unwrap().id, "b");
         assert!(find(&all, "c", Some(Path::new("C:\\Work"))).is_none());
+    }
+
+    #[test]
+    fn compact_probe_round_trip_and_pipe_outcomes() {
+        let probe = CompactProbe {
+            id: "aaaaaaaa-0000-4000-8000-000000000001".into(),
+            account: "main".into(),
+            explicit_account: true,
+            skill: true,
+        };
+        let bytes = encode_compact_probe(&probe).unwrap();
+        assert_eq!(decode_compact_probe(&bytes).unwrap().unwrap(), probe);
+        assert!(decode_compact_probe(b"claude-switch-handover-4\nfoo").is_none());
+        assert_eq!(
+            handover_pipe::read_reply(&handover_pipe::reply(&handover_pipe::Answer::Done(
+                handover_pipe::Outcome::Compacting
+            ))),
+            handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::Compacting))
+        );
+        assert_eq!(
+            handover_pipe::read_reply(&handover_pipe::reply(&handover_pipe::Answer::Done(
+                handover_pipe::Outcome::UseSummary
+            ))),
+            handover_pipe::Sent::Answered(Ok(handover_pipe::Outcome::UseSummary))
+        );
+    }
+
+    #[test]
+    fn probe_fallback_only_allows_use_summary_or_not_running() {
+        use handover_pipe::{Outcome, Sent};
+        assert_eq!(interpret_probe_reply(Sent::Answered(Ok(Outcome::Compacting))).ok(), Some(true));
+        assert_eq!(interpret_probe_reply(Sent::Answered(Ok(Outcome::UseSummary))).ok(), Some(false));
+        assert_eq!(interpret_probe_reply(Sent::NotRunning).ok(), Some(false));
+        // Uncertain or failed replies must NOT fall back to writing a summary.
+        let no_answer = interpret_probe_reply(Sent::NoAnswer("timed out".into())).unwrap_err();
+        assert!(!no_answer.shown && no_answer.message.contains("timed out"));
+        let err = interpret_probe_reply(Sent::Answered(Err("unknown outcome".into()))).unwrap_err();
+        assert!(!err.shown && err.message.contains("unknown outcome"));
+        let shown = interpret_probe_reply(Sent::Shown("already continuing".into())).unwrap_err();
+        assert!(shown.shown && shown.message.contains("already continuing"));
+        assert!(interpret_probe_reply(Sent::Answered(Ok(Outcome::InPlace))).is_err());
+
+        // Older Switch window refusing the new compact probe falls back to the summary path.
+        assert_eq!(interpret_probe_reply(Sent::Shown(NEWER_VERSION.into())).ok(), Some(false));
+        assert_eq!(interpret_probe_reply(Sent::Shown(UNKNOWN_VERSION.into())).ok(), Some(false));
+        assert_eq!(interpret_probe_reply(Sent::Answered(Err(NEWER_VERSION.into()))).ok(), Some(false));
     }
 }

@@ -679,6 +679,13 @@ mod tests {
                     let room = (control.x - settings.form.rect_of_row(row).x - 28.0).max(40.0);
                     assert!(p.measure(Face::Ui, 13.5, name) <= room, "{label}: {name}");
                     assert!(p.measure(Face::Ui, 11.5, help) <= room, "{label}: {help} (room {room})");
+                    // The line under Where it continues changes with the choice: every one fits.
+                    if id == super::super::SET_CONTINUE_IN {
+                        for (choice, _, _) in claude_switch_core::compact::ContinueIn::OPTIONS {
+                            let help = super::super::continue_help(choice);
+                            assert!(p.measure(Face::Ui, 11.5, help) <= room, "{label}: {help} (room {room})");
+                        }
+                    }
                 }
                 settings.key(&st.config, &KeyName::Tab, mods, None);
                 let close = settings.form.close_rect();

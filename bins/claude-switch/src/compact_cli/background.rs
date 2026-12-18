@@ -25,15 +25,22 @@ const MAX_NOTICE: usize = 1500;
 /// Checks what can be checked quickly, hands the rest to a detached process and returns the
 /// one line for the caller.
 pub(super) fn start(options: Options) -> Result<String, String> {
-    let ready = super::ready(&options)?;
-    super::log_start(&ready.roots, &ready.config, &ready.session, &ready.account, "background command");
-    // Read now: the plugin removes its focus file as soon as this returns.
-    let focus = options.focus_file.as_deref().map(Path::new).map(super::focus_from_file).transpose()?;
-    let label = super::name_of(&ready.roots, &ready.session);
+    let sr = super::ready_session(&options)?;
+    let label = super::name_of(&sr.roots, &sr.session);
     // Read here, where the caller's environment still is: the detached process starts without
     // Claude Code's variables, so it could not tell the skill or its tab's account.
-    let caller = super::caller_from_env(&ready.roots, &ready.config, &ready.session);
-    let job = job_bytes(&job_args(&options, &ready.session.id), focus.as_deref(), &label, &caller)?;
+    let caller = super::caller_from_env(&sr.roots, &sr.config, &sr.session);
+    if super::try_compact_in_place(&sr, &options, &caller).map_err(|f| f.message)? {
+        return Ok(format!(
+            "Claude Switch is compacting \u{201c}{label}\u{201d} in place (/compact, same session ID). Nothing more \
+             to do in this chat."
+        ));
+    }
+    let _ = super::ready_writer(&options, &sr.config)?;
+    super::log_start(&sr.roots, &sr.config, &sr.session, &sr.account, "background command");
+    // Read now: the plugin removes its focus file as soon as this returns.
+    let focus = options.focus_file.as_deref().map(Path::new).map(super::focus_from_file).transpose()?;
+    let job = job_bytes(&job_args(&options, &sr.session.id), focus.as_deref(), &label, &caller)?;
     let key = new_key()?;
     let path = job_path(&key).ok_or("Invalid background job name.")?;
     write_new(&path, &job).map_err(|_| "Could not write the background handover job.")?;

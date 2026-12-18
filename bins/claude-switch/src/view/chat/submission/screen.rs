@@ -234,14 +234,9 @@ pub(in crate::view) fn clean_prompt(screen: &Screen) -> bool {
     prompt(screen).as_deref() == Some("")
 }
 
-/// A guarded /clear is six ASCII cells on one row, with the cursor just past it. The general
-/// paste reader ignores wrapping and surrounding whitespace; neither is safe evidence here.
-pub(super) fn exact_clear(screen: &Screen) -> bool {
-    exact_command(screen, "/clear")
-}
-
-/// The input holds exactly `command` (short, ASCII) on one row with the cursor just past it, as
-/// for [`exact_clear`]; sleeping's `/exit` is read so before its Enter (review V3-N1).
+/// The input holds exactly `command` (short, ASCII) on one row with the cursor just past it.
+/// Used for guarded handover slash commands (`/clear`, `/compact`) and sleeping's `/exit`
+/// before its Enter (review V3-N1).
 pub(in crate::view::chat) fn exact_command(screen: &Screen, command: &str) -> bool {
     let cursor = screen.cursor();
     if prompt(screen).as_deref() != Some(command) {
@@ -285,6 +280,29 @@ pub(in crate::view::chat) fn send_now_offered(screen: &Screen) -> bool {
         let text = text.trim().trim_start_matches(['⎿', ' ']);
         text.trim_end() == "Queued · ctrl+x ctrl+s to send now"
     })
+}
+
+/// Local `/compact` error shown directly above Claude Code's resting input box.
+/// Requires the newest `❯` prompt echo above the input box to be an exact `❯ /compact` (never a
+/// quoted `> /compact`, a `/compact ...` prefix, or an earlier failed `/compact` above a newer
+/// prompt/retry) and scans only the rows between that echo and the input box.
+pub(in crate::view::chat) fn compact_error(screen: &Screen) -> Option<&'static str> {
+    let (top, _) = input_box(screen)?;
+    let start = top.saturating_sub(8);
+    let newest_prompt = (start..top).rev().find(|&row| screen.row_text(row).trim_start().starts_with('❯'))?;
+    if screen.row_text(newest_prompt).trim() != "❯ /compact" {
+        return None;
+    }
+    for row in newest_prompt + 1..top {
+        let lower = screen.row_text(row).trim().to_ascii_lowercase();
+        if lower.contains("conversation too long") {
+            return Some("Claude Code reported that the conversation is too long to compact");
+        }
+        if lower.contains("error during compaction") || lower.contains("failed to compact") {
+            return Some("Claude Code reported an error during compaction");
+        }
+    }
+    None
 }
 
 /// The CLI's input box is on the screen with the cursor in it (empty or not) and no working line

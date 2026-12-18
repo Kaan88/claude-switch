@@ -137,7 +137,13 @@ impl Ui {
             if h > 0.0 && intersection(r, body).is_some() {
                 p.frame(r, 9.0, pal.pane, pal.line);
                 let x = r.x + 16.0;
-                let title = if card.failure.is_some() { "Handover stopped" } else { "Handing over to a fresh session" };
+                let title = if card.failure.is_some() {
+                    if card.current == Phase::Continue { "Compacted in place" } else { "Handover stopped" }
+                } else if matches!(card.current, Phase::Compact | Phase::Continue) {
+                    "Compacting in place"
+                } else {
+                    "Handing over to a fresh session"
+                };
                 let right = if card.failure.is_some() || card.cancellable { 78.0 } else { 16.0 };
                 p.text(Face::Semibold, 14.0, x, r.y + 18.0, title, pal.text, (r.w - right - 16.0).max(0.0));
                 let mut cy = r.y + 43.0;

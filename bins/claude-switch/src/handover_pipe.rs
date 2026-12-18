@@ -31,8 +31,12 @@ pub const REPLY_WAIT: Duration = Duration::from_secs(30);
 pub enum Outcome {
     /// Opened the handover in a new tab.
     NewTab,
-    /// Started continuing it in place, in the tab that runs the session.
+    /// Started continuing it in place, in the tab that runs the session (`/clear` + handover).
     InPlace,
+    /// Started compacting the session in place (`/compact`, same session ID).
+    Compacting,
+    /// The tab is not compacting in place: the CLI should write a handover summary as usual.
+    UseSummary,
     /// Showed a background handover's failure notice.
     Shown,
 }
@@ -66,6 +70,8 @@ pub fn reply(answer: &Answer) -> Vec<u8> {
     let (prefix, e) = match answer {
         Answer::Done(Outcome::NewTab) => return b"opened".to_vec(),
         Answer::Done(Outcome::InPlace) => return b"continuing".to_vec(),
+        Answer::Done(Outcome::Compacting) => return b"compacting".to_vec(),
+        Answer::Done(Outcome::UseSummary) => return b"summary".to_vec(),
         Answer::Done(Outcome::Shown) => return b"shown".to_vec(),
         Answer::Shown(e) => ("shown:", e),
         Answer::Failed(e) => ("failed:", e),
@@ -81,6 +87,8 @@ pub fn read_reply(bytes: &[u8]) -> Sent {
     match bytes {
         b"opened" => return Sent::Answered(Ok(Outcome::NewTab)),
         b"continuing" => return Sent::Answered(Ok(Outcome::InPlace)),
+        b"compacting" => return Sent::Answered(Ok(Outcome::Compacting)),
+        b"summary" => return Sent::Answered(Ok(Outcome::UseSummary)),
         b"shown" => return Sent::Answered(Ok(Outcome::Shown)),
         _ => {}
     }

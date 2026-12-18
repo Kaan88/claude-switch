@@ -518,6 +518,7 @@ impl AppState {
         if let Ok(tab) = result {
             let source = self.tabs.by_session(&request.parent, |t| t.id != tab).map(|t| t.id);
             let carried_point = source.and_then(|s| self.tabs.get(s)).and_then(|t| t.auto.point);
+            let carried_continue_in = source.and_then(|s| self.tabs.get(s)).and_then(|t| t.auto.continue_in);
             let carried_chain = carried_chain
                 .or_else(|| source.and_then(|s| self.tabs.get(s)).map(|t| t.auto.chain.carry(&request.parent)))
                 .unwrap_or_else(|| claude_switch_core::rollover::Chain::following(&request.parent));
@@ -530,6 +531,9 @@ impl AppState {
             if let Some(t) = self.tabs.get_mut(tab) {
                 if carried_point.is_some() {
                     t.auto.point = carried_point;
+                }
+                if carried_continue_in.is_some() {
+                    t.auto.continue_in = carried_continue_in;
                 }
                 t.auto.chain = carried_chain;
             }
@@ -828,6 +832,22 @@ impl AppState {
                 };
                 return crate::handover_pipe::reply(&answer);
             }
+            // A pre-summary probe: if the session's tab compacts in place (`SameSession`), start
+            // `/compact` immediately so the CLI skips the summary writer.
+            if let Some(probe) = crate::compact_cli::decode_compact_probe(&bytes) {
+                let answer = match probe {
+                    Err(e) => Answer::Failed(e),
+                    Ok(probe) => {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let ticket = Ticket::default();
+                        match post(Msg::HandoverCompact(Box::new(probe), tx, ticket.clone())) {
+                            Ok(()) => crate::handover_pipe::await_window(&rx, &ticket, REPLY_WAIT, TAKEN_WAIT),
+                            Err(e) => Answer::Failed(e),
+                        }
+                    }
+                };
+                return crate::handover_pipe::reply(&answer);
+            }
             let answer =
                 match crate::compact_cli::decode_request(&bytes).and_then(|a| crate::compact_cli::load(&roots, a)) {
                     // Shown here as well (the caller may run in the background, with nobody
@@ -849,6 +869,44 @@ impl AppState {
         });
     }
 
+    /// Pre-summary probe from `compact --open` or `/switch-compact`: if the tab's effective
+    /// destination is "This tab, same session", starts `/compact` immediately and returns
+    /// [`Outcome::Compacting`] so the CLI skips the summary writer. Otherwise returns
+    /// [`Outcome::UseSummary`] without touching the tab.
+    pub fn handover_compact_requested(
+        &mut self,
+        probe: crate::compact_cli::CompactProbe,
+    ) -> Result<crate::handover_pipe::Outcome, String> {
+        use crate::handover_pipe::Outcome;
+        let account = probe.explicit_account.then_some(probe.account.as_str());
+        let source_tab = self.handover_source_tab(&probe.id);
+        let Some(tab) = self.compact_in_place_target(&probe.id, account, source_tab) else {
+            return Ok(Outcome::UseSummary);
+        };
+        if let Some(why) = self.handover_continuing(&probe.id) {
+            self.warn("Handover not started", why.clone());
+            return Err(why);
+        }
+        self.auto_give_way(&probe.id);
+        let session = self
+            .by_id
+            .get(&probe.id)
+            .and_then(|&i| self.sessions.get(i))
+            .cloned()
+            .or_else(|| {
+                let file = self.tabs.get(tab)?.pane.as_ref()?.verified_transcript()?;
+                claude_switch_core::sessions::read_transcript(file)
+            })
+            .ok_or_else(|| "The session's transcript could not be read for compaction.".to_owned())?;
+        let how = if probe.skill { "command, from Claude Code, compact in place" } else { "command, compact in place" };
+        let result = self.start_compact_in_place(tab, &session, how, false, None).map(|()| Outcome::Compacting);
+        if let Err(e) = &result {
+            self.stopped_attempt(&probe.id, crate::handover_progress::Phase::Compact, std::time::Instant::now(), e);
+            self.error("Could not start compaction", e.clone());
+        }
+        result
+    }
+
     /// A request from another process, read by the pipe thread: in place in the tab that runs
     /// the session (as its account, when `--as` named one), else in a new tab.
     pub fn handover_requested(
@@ -868,6 +926,7 @@ impl AppState {
         self.auto_give_way(&source_id);
         let account = request.explicit_account.then_some(request.account.as_str());
         let source_tab = self.handover_source_tab(&source_id);
+        let compact_target = self.compact_in_place_target(&request.session.id, account, source_tab);
         let target = request
             .basis
             .and_then(|basis| Some((self.in_place_target(&request.session.id, account, source_tab)?, basis)));
@@ -882,7 +941,14 @@ impl AppState {
                 crate::auto_handover::Stamp::covered_to(basis)
             }
         };
-        let result = if let Some((tab, basis)) = target {
+        let result = if compact_target.is_some() {
+            // Version-4 summary requests never `/clear` a `SameSession` tab and never return the
+            // new `compacting` reply that older CLIs do not understand; only `CompactProbe`
+            // (`handover_compact_requested`) starts `/compact` and replies `compacting`.
+            Err("This tab is set to \"This tab, same session\". Run /compact directly or retry from Claude Switch \
+                 instead of opening a fresh-session handover."
+                .into())
+        } else if let Some((tab, basis)) = target {
             let names = (request.from.clone(), request.name.clone());
             self.continue_in_place(tab, &request.session, names, &request.text, (request.file.clone(), basis)).map(
                 |()| {
@@ -916,7 +982,12 @@ impl AppState {
             .map(|()| Outcome::NewTab)
         };
         if let Err(e) = &result {
-            self.stopped_attempt(&source_id, crate::handover_progress::Phase::Fresh, std::time::Instant::now(), e);
+            let phase = if compact_target.is_some() {
+                crate::handover_progress::Phase::Compact
+            } else {
+                crate::handover_progress::Phase::Fresh
+            };
+            self.stopped_attempt(&source_id, phase, std::time::Instant::now(), e);
             self.error("Could not open handover", e.clone());
         }
         result
@@ -1217,6 +1288,7 @@ mod tests {
             crate::term::Term::empty((80, 24)),
         );
         st.tabs.get_mut(source_tab).unwrap().auto.set_point(Some(compact::HardPoint::Tokens(400_000)));
+        st.tabs.get_mut(source_tab).unwrap().auto.set_continue_in(Some(compact::ContinueIn::NewTab));
         st.tabs.get_mut(source_tab).unwrap().auto.chain.rolled(&parent, std::time::Instant::now());
         let request = NewHandover {
             launch: launch::shell(&root),
@@ -1234,6 +1306,7 @@ mod tests {
         st.open_handover_tab(request).unwrap();
         let successor = st.tabs.by_session(&id, |t| t.id != source_tab).expect("successor tab opened");
         assert_eq!(successor.auto.point, Some(compact::HardPoint::Tokens(400_000)));
+        assert_eq!(successor.auto.continue_in, Some(compact::ContinueIn::NewTab));
         let mut chain = successor.auto.chain.clone();
         chain.observe(&id, 150_000);
         assert!(!chain.grown(&id, 169_999), "carried chain guards successor until +20K from first sample");

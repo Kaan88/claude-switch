@@ -61,47 +61,70 @@ pub(super) const CHECK: &str = "Open the terminal to check";
 pub(super) const CLEAR_CHANGED: &str = "The session changed after the handover was saved, so /clear was not sent.";
 /// A guarded `/clear` whose handover stopped before its Enter.
 pub(super) const CLEAR_STOPPED: &str = "The handover stopped, so its /clear was not entered.";
+pub(super) const COMPACT_STOPPED: &str = "The compaction stopped, so its /compact was not entered.";
 /// A guarded `/clear` with something of the user's in the box or typed since its keys.
 pub(super) const CLEAR_INPUT: &str =
     "Something was typed or is waiting in the box, so the handover's /clear was not entered.";
+pub(super) const COMPACT_INPUT: &str = "Something was typed or is waiting in the box, so /compact was not entered.";
 pub(crate) const WITHHELD_INPUT: &str = "something was typed or left in the box before /clear was entered";
+pub(crate) const WITHHELD_COMPACT_INPUT: &str = "something was typed or left in the box before /compact was entered";
 /// For the handover's step (`Chat::clear_withheld`).
 pub(crate) const WITHHELD_CHANGED: &str = "the old session changed after the handover was saved";
 /// The transcript ended in a record still being written when `/clear` was to be typed.
 pub(in crate::view::chat) const CLEAR_UNSETTLED: &str =
     "Claude Code is still writing the session's last record. The handover's /clear waits for it.";
 pub(crate) const WITHHELD_NOT_TAKEN: &str = "Claude Code did not take /clear";
+pub(crate) const WITHHELD_COMPACT_NOT_TAKEN: &str = "Claude Code did not take /compact";
 /// The handover's `/clear` did not show on the input in time, so its Enter was never written.
 /// Once Switch has taken exactly that line back off, the handover types it again
 /// (`in_place::CLEAR_TRIES`): a busy screen (a subagent's output, a goal's line) can hold the echo.
 pub(crate) const WITHHELD_NOT_SHOWN: &str = "Claude Code did not show /clear on its input line in time";
+pub(crate) const WITHHELD_COMPACT_NOT_SHOWN: &str = "Claude Code did not show /compact on its input line in time";
 /// Terminal input while the handover's `/clear` waited for its Enter: Switch let go of it.
 pub(crate) const WITHHELD_TERMINAL: &str = "you typed in the terminal while the handover's /clear waited for its \
     Enter, so Switch did not enter it (if your own Enter ran it, the session was cleared without the handover)";
+pub(crate) const WITHHELD_COMPACT_TERMINAL: &str = "you typed in the terminal while /compact waited for its Enter, \
+    so Switch did not enter it";
 /// Terminal input while Switch took back a `/clear` that Claude Code did not take after its Enter.
 pub(crate) const WITHHELD_TERMINAL_NOT_TAKEN: &str = "Claude Code did not take /clear after its Enter, and you \
     typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI input (if your own \
     Enter ran it, the session was cleared without the handover)";
+pub(crate) const WITHHELD_COMPACT_TERMINAL_NOT_TAKEN: &str = "Claude Code did not take /compact after its Enter, and \
+    you typed in the terminal while Switch was taking it back off, so /compact may still be on the CLI input";
 /// Terminal input while Switch took back a `/clear` that never showed in time (no Enter of
 /// Switch's was written; only the user's own Enter could have run it).
 pub(crate) const WITHHELD_TERMINAL_NOT_SHOWN: &str = "/clear did not show on the CLI input in time, and you typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI input (if your own Enter ran it, the session was cleared without the handover)";
+pub(crate) const WITHHELD_COMPACT_TERMINAL_NOT_SHOWN: &str = "/compact did not show on the CLI input in time, and you typed in the terminal while Switch was taking it back off, so /compact may still be on the CLI input";
 /// Terminal input while Switch took back a `/clear` whose Enter could not be written.
 pub(crate) const WITHHELD_TERMINAL_ENTER_FAILED: &str = "the Enter for /clear could not be written to the \
     terminal, and you typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI \
     input (if your own Enter ran it, the session was cleared without the handover)";
+pub(crate) const WITHHELD_COMPACT_TERMINAL_ENTER_FAILED: &str = "the Enter for /compact could not be written to the \
+    terminal, and you typed in the terminal while Switch was taking it back off, so /compact may still be on the CLI \
+    input";
 /// The Enter of `/clear` reported a failure, yet the input was found empty before any Ctrl+U.
 pub(crate) const WITHHELD_ENTER_UNSURE: &str = "the Enter for /clear reported a failure, but the CLI input was \
     then empty, so /clear may have run (if it did, the session was cleared without the handover)";
+pub(crate) const WITHHELD_COMPACT_ENTER_UNSURE: &str = "the Enter for /compact reported a failure, but the CLI input \
+    was then empty, so /compact may have run";
 pub(super) const CLEAR_MAY_HAVE_RUN: &str =
     "The Enter for the handover's /clear reported a failure, but the input is empty: /clear may have run.";
+pub(super) const COMPACT_MAY_HAVE_RUN: &str =
+    "The Enter for /compact reported a failure, but the input is empty: /compact may have run.";
 /// The Enter of the handover's `/clear` could not be written.
 pub(crate) const WITHHELD_ENTER_FAILED: &str =
     "the Enter for /clear could not be written to the terminal, so /clear was taken off the input again";
+pub(crate) const WITHHELD_COMPACT_ENTER_FAILED: &str =
+    "the Enter for /compact could not be written to the terminal, so /compact was taken off the input again";
 pub(crate) const WITHHELD_CLEAR_LEFT: &str =
     "the Enter for /clear could not be written to the terminal, and /clear is still on the CLI input";
+pub(crate) const WITHHELD_COMPACT_LEFT: &str =
+    "the Enter for /compact could not be written to the terminal, and /compact is still on the CLI input";
 /// In the box when the handover's `/clear` is left on the CLI input.
 pub(super) const CLEAR_LEFT: &str =
     "The handover's /clear could not be entered and is still on the CLI input: clear it in the terminal.";
+pub(super) const COMPACT_LEFT: &str =
+    "/compact could not be entered and is still on the CLI input: clear it in the terminal.";
 pub(super) const NO_QUIET_PROMPT: &str =
     "Claude Code's prompt is not ready, so nothing was sent. Wait a moment and try again.";
 pub(super) const NOT_EMPTY: &str =
@@ -521,9 +544,12 @@ impl Chat {
     }
 
     pub(super) fn stop_waiting(&mut self) {
-        if self.job_clear.is_some() && self.staging.echo.is_some() {
+        if let Some(clear) = &self.job_clear
+            && self.staging.echo.is_some()
+        {
             // Cancel the job, retaining the echo only for checked withdrawal, never Enter.
-            self.clear_withheld = Some(WITHHELD_NOT_TAKEN);
+            self.clear_withheld =
+                Some(if clear.guard.compact_in_place { WITHHELD_COMPACT_NOT_TAKEN } else { WITHHELD_NOT_TAKEN });
             return;
         }
         if self.managed_rename_in_flight() && !self.cancellable_wait() {
@@ -1079,8 +1105,12 @@ impl AppState {
     fn advance_submission_steps(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
         if super::in_place::own_first_message(tab) && super::in_place::first_target_changed(tab) {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
-            chat.interrupt_submission();
-            chat.refused("The handover destination changed. Draft kept.", None);
+            if chat.goal_echo_pending() {
+                chat.cancel_goal_echo(now);
+            } else {
+                chat.interrupt_submission();
+                chat.refused("The handover destination changed. Draft kept.", None);
+            }
             return true;
         }
         let drop_rename = tab.term.ended.is_some()
@@ -1132,7 +1162,7 @@ impl AppState {
                             .goal
                             .as_ref()
                             .is_none_or(|g| !g.active() || paste.wait_for_jobs && super::goal::mcp_holds(pane, g))
-                    || tab.in_place.is_some()
+                    || tab.in_place.is_some() && !super::in_place::own_first_message(tab)
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
                     || super::goal::live_shells(pane).any(|s| !paste.shells.contains(&s.tool))
@@ -1221,10 +1251,12 @@ impl AppState {
             // handover stopping for good; the echo's own deadline still ends the wait.
             // Read once a tick: whether its own job still waits for it, and what the session's
             // transcript is to the summary now.
+            let compact_job = chat.job_clear.as_ref().is_some_and(|clear| clear.guard.compact_in_place);
+            let stopped_msg = if compact_job { COMPACT_STOPPED } else { CLEAR_STOPPED };
             let guard = chat.job_clear.as_ref().map(|clear| (clear.guard.waits(job), clear.guard.cover()));
             let unsettled = guard == Some((true, Cover::Unsettled));
             let result = if guard.is_some_and(|(waits, _)| !waits || chat.clear_withheld.is_some()) {
-                Some(Err(CLEAR_STOPPED))
+                Some(Err(stopped_msg))
             } else if wait.rename {
                 // A tick can see a transient redraw, stale transcript state or a paused window
                 // between the two keys. Check the actual echo before expiring this wait, even
@@ -1244,7 +1276,11 @@ impl AppState {
             } else if may_write
                 && !unsettled
                 && chat.output_epoch != wait.stamp.epoch
-                && if guard.is_some() { screen::exact_clear(&tab.term.screen) } else { shown_exactly(tab, &wait.line) }
+                && if guard.is_some() {
+                    screen::exact_command(&tab.term.screen, &wait.line)
+                } else {
+                    shown_exactly(tab, &wait.line)
+                }
             {
                 Some(Ok(()))
             } else {
@@ -1255,7 +1291,7 @@ impl AppState {
                 let shows = if wait.rename {
                     screen::rename_echo(screen, &wait.line)
                 } else if guard.is_some() {
-                    screen::exact_clear(screen)
+                    screen::exact_command(screen, &wait.line)
                 } else {
                     shown_exactly(tab, &wait.line)
                 };
@@ -1268,22 +1304,47 @@ impl AppState {
                 // of the user's is in the box or was typed or sent since its keys (a /clear under
                 // it would leave the cleared session with the user's text and no handover).
                 let result = match (&result, &chat.job_clear) {
-                    (Ok(()), Some(_)) if guard != Some((true, Cover::Yes)) => {
-                        Err(if guard.is_some_and(|(waits, _)| waits) { CLEAR_CHANGED } else { CLEAR_STOPPED })
+                    (Ok(()), Some(clear)) if guard != Some((true, Cover::Yes)) => {
+                        Err(if guard.is_some_and(|(waits, _)| waits) {
+                            CLEAR_CHANGED
+                        } else if clear.guard.compact_in_place {
+                            COMPACT_STOPPED
+                        } else {
+                            CLEAR_STOPPED
+                        })
                     }
                     (Ok(()), Some(clear))
                         if chat.has_draft() || chat.queue.is_some() || chat.input_since(clear.typed) =>
                     {
-                        Err(CLEAR_INPUT)
+                        Err(if clear.guard.compact_in_place { COMPACT_INPUT } else { CLEAR_INPUT })
                     }
                     _ => result,
                 };
-                if let (Err(error), Some(_)) = (&result, &chat.job_clear) {
+                if let (Err(error), Some(clear)) = (&result, &chat.job_clear) {
+                    let compact = clear.guard.compact_in_place;
                     chat.clear_withheld = Some(match *error {
                         CLEAR_CHANGED => WITHHELD_CHANGED,
-                        CLEAR_INPUT => WITHHELD_INPUT,
-                        COMMAND_TIMEOUT => WITHHELD_NOT_SHOWN,
-                        _ => WITHHELD_NOT_TAKEN,
+                        CLEAR_INPUT | COMPACT_INPUT => {
+                            if compact {
+                                WITHHELD_COMPACT_INPUT
+                            } else {
+                                WITHHELD_INPUT
+                            }
+                        }
+                        COMMAND_TIMEOUT => {
+                            if compact {
+                                WITHHELD_COMPACT_NOT_SHOWN
+                            } else {
+                                WITHHELD_NOT_SHOWN
+                            }
+                        }
+                        _ => {
+                            if compact {
+                                WITHHELD_COMPACT_NOT_TAKEN
+                            } else {
+                                WITHHELD_NOT_TAKEN
+                            }
+                        }
                     });
                 }
                 match result {
@@ -1671,10 +1732,11 @@ impl AppState {
         let Some(retry) = &chat.staging.retry else { return };
         // A handover's /clear goes only while its own job still waits for it.
         let job = tab.in_place.as_ref().map(|job| (job.token, job.stage));
-        if chat.job_clear.as_ref().is_some_and(|clear| !clear.guard.holds(job)) {
+        if let Some(clear) = chat.job_clear.as_ref().filter(|clear| !clear.guard.holds(job)) {
+            let msg = if clear.guard.compact_in_place { COMPACT_STOPPED } else { CLEAR_STOPPED };
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             (chat.staging.retry, chat.job_clear) = (None, None);
-            chat.refused(CLEAR_STOPPED, None);
+            chat.refused(msg, None);
             return;
         }
         if !can_confirm(tab, now, retry.stamp, retry.into_turn)
@@ -1695,39 +1757,47 @@ impl AppState {
 fn not_shown_is_final(chat: &mut Chat) {
     if chat.clear_withheld == Some(WITHHELD_NOT_SHOWN) {
         chat.clear_withheld = Some(WITHHELD_NOT_TAKEN);
+    } else if chat.clear_withheld == Some(WITHHELD_COMPACT_NOT_SHOWN) {
+        chat.clear_withheld = Some(WITHHELD_COMPACT_NOT_TAKEN);
     }
 }
 
 fn settle_job_clear(tab: &mut Tab) -> bool {
     let Some(pane) = tab.pane.as_mut() else { return false };
     let chat = &mut pane.chat;
-    if chat.job_clear.is_none() {
+    let Some(clear) = &chat.job_clear else {
         return false;
-    }
+    };
+    let compact = clear.guard.compact_in_place;
+    let enter_failed = clear.enter_failed;
     let staging = &chat.staging;
     let in_flight = staging.echo.is_some() || staging.owned.is_some() || staging.retry.is_some();
-    let enter_failed = chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed);
+    let not_taken = if compact { WITHHELD_COMPACT_NOT_TAKEN } else { WITHHELD_NOT_TAKEN };
     match staging.result {
-        // Not taken back cleanly: a /clear that never showed is no longer one to type again.
+        // Not taken back cleanly: a command that never showed is no longer one to type again.
         Some(CommandResult::Taken | CommandResult::Unknown) => not_shown_is_final(chat),
         Some(CommandResult::Withdrawn) if enter_failed => {
-            chat.clear_withheld.get_or_insert(WITHHELD_ENTER_FAILED);
+            chat.clear_withheld.get_or_insert(if compact {
+                WITHHELD_COMPACT_ENTER_FAILED
+            } else {
+                WITHHELD_ENTER_FAILED
+            });
         }
         Some(CommandResult::Left) if enter_failed => {
             if chat.clear_withheld.is_none() {
-                chat.refused(CLEAR_LEFT, None);
+                chat.refused(if compact { COMPACT_LEFT } else { CLEAR_LEFT }, None);
             }
-            chat.clear_withheld.get_or_insert(WITHHELD_CLEAR_LEFT);
+            chat.clear_withheld.get_or_insert(if compact { WITHHELD_COMPACT_LEFT } else { WITHHELD_CLEAR_LEFT });
         }
         Some(CommandResult::Withdrawn) => {
-            chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
+            chat.clear_withheld.get_or_insert(not_taken);
         }
         Some(CommandResult::Left | CommandResult::Partial | CommandResult::Other) => {
             not_shown_is_final(chat);
-            chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
+            chat.clear_withheld.get_or_insert(not_taken);
         }
         None if !in_flight => {
-            chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
+            chat.clear_withheld.get_or_insert(not_taken);
         }
         None => return false,
     }
@@ -1742,19 +1812,22 @@ impl Chat {
         self.error.is_some() && self.retry.is_some()
     }
 
-    /// Why the handover stops when the user types in the terminal now, while its own `/clear` is
+    /// Why the handover stops when the user types in the terminal now, while its own command is
     /// typed and not taken: waiting for its echo or its Enter, or being taken back off the input
     /// (after an Enter Claude Code did not take, or one that could not be written).
     pub(in crate::view::chat) fn job_clear_terminal_reason(&self) -> Option<&'static str> {
         let clear = self.job_clear.as_ref()?;
+        let compact = clear.guard.compact_in_place;
         if self.staging.echo.is_some() || self.staging.retry.is_some() {
-            return Some(WITHHELD_TERMINAL);
+            return Some(if compact { WITHHELD_COMPACT_TERMINAL } else { WITHHELD_TERMINAL });
         }
         let owned = self.staging.owned.as_ref()?;
         matches!(owned.step, OwnedStep::Withdraw { .. }).then_some(if clear.enter_failed {
-            WITHHELD_TERMINAL_ENTER_FAILED
+            if compact { WITHHELD_COMPACT_TERMINAL_ENTER_FAILED } else { WITHHELD_TERMINAL_ENTER_FAILED }
         } else if clear.entered {
-            WITHHELD_TERMINAL_NOT_TAKEN
+            if compact { WITHHELD_COMPACT_TERMINAL_NOT_TAKEN } else { WITHHELD_TERMINAL_NOT_TAKEN }
+        } else if compact {
+            WITHHELD_COMPACT_TERMINAL_NOT_SHOWN
         } else {
             WITHHELD_TERMINAL_NOT_SHOWN
         })
@@ -1768,17 +1841,34 @@ impl Chat {
         guards.filter_map(|guard| guard.basis.clone())
     }
 
-    /// The handover is over: a `/clear` of its still waiting for a press of Enter (after a failed
+    /// The handover is over: a command of its still waiting for a press of Enter (after a failed
     /// write) is dropped; one still in the gate's hands checks the job itself and is withheld.
     pub(in crate::view::chat) fn end_job_clear(&mut self) {
         self.clear_withheld = None;
-        if self.job_clear.is_none() || self.staging.echo.is_some() || self.staging.owned.is_some() {
+        let Some(clear) = &self.job_clear else { return };
+        if self.staging.echo.is_some() || self.staging.owned.is_some() {
             return;
         }
+        let msg = if clear.guard.compact_in_place { COMPACT_STOPPED } else { CLEAR_STOPPED };
         if self.staging.retry.take().is_some() {
-            self.refused(CLEAR_STOPPED, None);
+            self.refused(msg, None);
         }
         self.job_clear = None;
+    }
+
+    /// The handover's own `/compact` already completed (`compact_boundary` arrived in the JSONL):
+    /// drop its finished command confirmation and slash flag so the post-compaction continue
+    /// message (or the user's next message) is not blocked by our own finished `/compact`.
+    pub(crate) fn finish_job_compact(&mut self, job: u64) {
+        let own = self.job_clear.as_ref().is_some_and(|c| c.guard.compact_in_place && c.guard.job == job && c.entered);
+        if own {
+            self.job_clear = None;
+            self.clear_withheld = None;
+            self.staging.owned.take_if(|o| !o.rename && o.goal.is_none() && o.line == "/compact");
+            self.staging.unseen.take_if(|line| line == "/compact");
+        }
+        self.slash = false;
+        self.cli_report.tracking = false;
     }
 }
 
@@ -1938,7 +2028,7 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         && pane.model.chat.delivery > owned.stamp.delivery;
     let layout = if owned.rename { screen::rename_layout(screen, &owned.line) } else { None };
     let exactly = if chat.job_clear.is_some() {
-        screen::exact_clear(screen)
+        screen::exact_command(screen, &owned.line)
     } else if owned.rename {
         layout.is_some()
     } else {
@@ -2096,11 +2186,18 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             if clean_prompt(screen)
                 && (rename && fresh && at_rest || goal && fresh && resting || !managed && (fresh || presses == 0))
             {
-                // The handover's /clear whose Enter reported a failure, gone before any Ctrl+U:
+                // The handover's command whose Enter reported a failure, gone before any Ctrl+U:
                 // not taken off by Switch, so it may have run.
-                if presses == 0 && chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed) {
-                    tab.pane.as_mut().unwrap().chat.clear_withheld = Some(WITHHELD_ENTER_UNSURE);
-                    return end(tab, CommandResult::Withdrawn, Some(CLEAR_MAY_HAVE_RUN));
+                if presses == 0
+                    && let Some(clear) = chat.job_clear.as_ref().filter(|clear| clear.enter_failed)
+                {
+                    let (withheld, notice) = if clear.guard.compact_in_place {
+                        (WITHHELD_COMPACT_ENTER_UNSURE, COMPACT_MAY_HAVE_RUN)
+                    } else {
+                        (WITHHELD_ENTER_UNSURE, CLEAR_MAY_HAVE_RUN)
+                    };
+                    tab.pane.as_mut().unwrap().chat.clear_withheld = Some(withheld);
+                    return end(tab, CommandResult::Withdrawn, Some(notice));
                 }
                 return end(tab, CommandResult::Withdrawn, Some(COMMAND_WITHDRAWN));
             }
@@ -2686,8 +2783,10 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
         if !rename {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             chat.queue = None;
-            let own_clear =
-                matches!(&input.completion, Completion::Command { line, from_editor: false } if line == "/clear");
+            let own_clear = matches!(
+                &input.completion,
+                Completion::Command { line, from_editor: false } if line == "/clear" || line == "/compact"
+            );
             if let Some(clear) = chat.job_clear.as_mut().filter(|_| own_clear) {
                 // The handover's /clear: no Press Enter for it later. The caller takes the line
                 // back off; `settle_job_clear` says what became of it.
@@ -2714,11 +2813,15 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
     // count as the other job's Enter (review C5, 2026-12-03).
     let text = tab.pane.as_ref().map_or("", |pane| pane.chat.editor.text.as_str());
     let job_own = own && tab.in_place.as_ref().is_some_and(|job| job.is_prompt(text));
-    if command == Some("/clear")
+    if matches!(command, Some("/clear" | "/compact"))
         && let Some(job) = &mut tab.in_place
         && tab.pane.as_ref().and_then(|p| p.chat.job_clear.as_ref()).is_some_and(|clear| clear.guard.job == job.token)
     {
         job.seen.clear_entered = true;
+        if job.seen.compact_in_place {
+            // Terminal input after this may be a message Claude Code queues behind `/compact`.
+            job.seen.compact_entered = Some(Instant::now());
+        }
         if let Some(clear) = tab.pane.as_mut().and_then(|p| p.chat.job_clear.as_mut()) {
             clear.entered = true;
         }

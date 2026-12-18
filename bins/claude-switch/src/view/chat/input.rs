@@ -105,7 +105,11 @@ impl AppState {
     /// The Handover chip when its skill is not installed: Switch's own handover dialog for the
     /// shown tab instead of a command Claude Code would not know. False when the skill is there.
     pub(super) fn handover_chip_dialog(&mut self) -> bool {
-        if self.handover_plugin_ready() {
+        let same_session = self.tabs.shown().is_some_and(|t| {
+            t.effective_continue_in(self.config.compact.continue_in())
+                == claude_switch_core::compact::ContinueIn::SameSession
+        });
+        if !same_session && self.handover_plugin_ready() {
             return false;
         }
         if let Some(id) = self.tabs.shown().map(|t| t.id) {
@@ -201,7 +205,16 @@ impl AppState {
             let point = tab.auto.effective_point(self.config.compact.auto_point);
             let label = crate::auto_handover::point_short_label(point);
             let source = if tab.auto.point.is_some() { "this tab's override" } else { "setting" };
-            return Some(format!("Hand over at {label} ({source}) · Right-click to change"));
+            let global_continue = self.config.compact.continue_in();
+            let effective_continue = tab.effective_continue_in(global_continue);
+            let dest = if tab.auto.continue_in.is_some() {
+                format!(" · {}", effective_continue.label())
+            } else if tab.is_stream_tab() && global_continue == claude_switch_core::compact::ContinueIn::SameSession {
+                format!(" · {} (JSON tab)", effective_continue.label())
+            } else {
+                String::new()
+            };
+            return Some(format!("Hand over at {label} ({source}){dest} · Right-click to change"));
         }
         let Target::Chat(Control::Detail(hit)) = target else { return None };
         let pane = tab.pane.as_ref()?;
@@ -653,6 +666,7 @@ impl AppState {
             // after its `/clear` waits there for the new session: a tab behind is read and its
             // gate driven as the one in front is.
             tab.in_place.is_some()
+                || tab.auto.late_compact.is_some()
                 || tab.handover_offer.as_ref().is_some_and(|offer| offer.put.is_none())
                 || tab.cli_rename.is_some()
                 || pane.chat.job_clear.is_some()

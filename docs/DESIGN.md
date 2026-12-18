@@ -1545,14 +1545,38 @@ native option before `--`; Switch uses it as the initial tab label and reads nat
 records on scan. `marks.json` records the launch name under the new UUID with the provenance (a
 failed spawn rolls both back); suggestions do not read it, as two sessions may share a name.
 
-**Settings → Handovers** holds, in order: **Where it continues** (This tab, the default, or A new
-tab; `compact.continueIn`), **Summary written by**, **Default focus text**, **New chat starts as**
-(new tabs only: a session continued in place keeps its process and agent), then **Hand over
-automatically**, **Hand over at** and, read only, **Claude Code would compact**. **Default focus text**, **Focus for
+**Settings → Handovers** holds, in order: **Where it continues** (**This tab, fresh session**, the
+default, **This tab, same session**, or **A new tab**; `compact.continueIn` stays `"thisTab"` or
+`"newTab"` for backward compatibility with older builds, paired with `compact.compactInPlace`),
+**Summary written by**, **Default focus text**, **New chat starts as** (new tabs only: a session
+continued in place keeps its process and agent), then **Hand over automatically**, **Hand over at**
+(token steps from 150K to 1M, percentages 25–70 %, or **Just before Claude Code would compact**)
+and, read only, **Claude Code's own compaction**. **Default focus text**, **Focus for
 coordination** and **Focus for non-code work** are the three picked focus texts (see above); each
 is built in until edited, saved as typed (`compact.focus`, at most 4,000 characters, control
 characters dropped), and its **Reset**, an emptied box, or the built-in text itself go back to the
 built-in text.
+
+**This tab, same session** skips summarizing and `/clear` altogether: it types `/compact` through
+the same terminal slash-command gate (same quiet-input checks, retries and stop rules, no wait on
+background jobs), shows a minimal **Compacting** card, and completes once the session's JSONL
+records a `compact_boundary` after the command was typed (extending past the 5-minute idle cap while
+Claude Code still shows a working indicator, or stopped showing it less than 5 seconds ago, up to 20
+minutes; a boundary that lands in that time still completes it). A compaction that finishes after
+the 20-minute cap is picked up late: the watcher re-arms and the hook files are removed as above,
+but no continue message is sent. The session ID stays unchanged (so
+Chrome tab groups and background jobs remain attached, and no successor/divider/link is recorded), a
+start-log line notes the compaction, and the auto-handover watcher re-arms for the same session
+using post-compaction context and a growth guard so it does not fire again immediately. After an
+automatic compaction (threshold, `ROLLOVER: READY`, hard-limit force, or accepted idle offer),
+Switch sends `"Compaction finished. Continue where you left off."` once through the usual Chat gate
+(no draft, quiet empty prompt, exact echo before Enter, never twice); if the user has typed
+something or the send fails, Switch notes it on the card and does not retry in a loop. Terminal
+input after `/compact`'s Enter, or a message record at or past where `/compact` was typed, counts
+as typed: Claude Code queues a message sent during compaction and submits it right after the
+boundary, and the continue message must not go on top of it. Manual
+compactions (dialog, chip, `/switch-compact`) send nothing afterwards. JSON/stream tabs fall back to
+**This tab, fresh session**.
 
 The editor's **Agent** picker is CLI-only. **Settings → Handovers → New chat starts as** is a
 choice, not a text box: **None (plain Claude)** first, then the agents every account has in its own
@@ -1859,22 +1883,25 @@ started for a session and was dropped or stopped is not started or offered again
 context has grown (`TabAuto::regrow`), so the same session does not hand over three times in
 eight minutes. The start log names the setting that decided ("set 250K of Opus 5.5's 1M").
 
-**Per-tab handover point** (owner, 2026-12-14). Any Claude tab can override the global **Hand over
-at** point (`TabAuto::point`, `Option<HardPoint>`) from the tab's context menu (**Hand over at…**),
-the command palette (**Hand over at…**), or by right-clicking the Context chip in Chat. The popup
-offers **Use the setting** (clears the override) and the same token, percentage, and Claude Code
-choices as **Settings → Handovers → Hand over at**. When set, the override replaces the global
-setting for that tab in both triggers (the fixed threshold and the agent window around it, including
-goal checks, hooks, notices, and start-log lines), and changing the global setting leaves overridden
-tabs alone. The Chat Context chip shows the override beside the token count (e.g., `120K / 400K`)
-with an accent highlight, and both the Context chip tooltip and the tab tooltip note the override.
-The override follows the tab across its own handover (both in place and into a new successor tab),
-across sleep/wake relaunches, and across saved/restored tabs (`handoverPoint` in
-`terminal-tabs.json`).
+**Per-tab handover overrides** (owner, 2026-12-14, extended 2026-12-18). Any Claude tab can
+override both the global **Hand over at** point (`TabAuto::point`, `Option<HardPoint>`) and **Where
+it continues** (`TabAuto::continue_in`, `Option<ContinueIn>`) from the tab's context menu (**Hand
+over at…**), the command palette (**Hand over at…**), or by right-clicking the Context chip in
+Chat. The popup names the tab's model, window and current usage in its header, offers **Use
+Settings › Handovers** (clears the override, showing the global value and any model cap) and
+model-specific labels and hints for tokens, percentages, **Just before Claude Code would compact**
+(read live from the tab's account limits), and **Where it continues**. When set, the overrides
+replace the global settings for that tab, and changing the global setting leaves overridden tabs
+alone. The Chat Context chip shows the point override beside the token count (e.g., `120K / 400K`)
+with an accent highlight, and both the Context chip tooltip and the tab tooltip note overrides.
+Both overrides follow the tab across its own handover (both in place and into a new successor tab),
+across sleep/wake relaunches, and across saved/restored tabs (`handoverPoint` and
+`handoverContinueIn` in `terminal-tabs.json`).
 
-**Claude Code would compact** shows, for the current account, where Claude Code's own compaction
-would come for the same two models and what in its settings decides it (its compaction window,
-an override, or its defaults). It matters only in tabs started without automatic handover:
+**Claude Code's own compaction** reads `autoCompactEnabled` from the current account's
+`.claude.json` (**Off** when false, else **On**) and shows in its help where Claude Code would
+compact for Opus from the account's live limits (its compaction window, override, or defaults),
+without naming the account. It matters only in tabs started without automatic handover:
 Switch's own tabs run with Claude Code's compaction off, so it cannot come first there, and
 Switch does not change the accounts' `settings.json` for it (the agreed option of raising
 `autoCompactWindow` to 1M where it would interfere was left: no watched tab can be interfered

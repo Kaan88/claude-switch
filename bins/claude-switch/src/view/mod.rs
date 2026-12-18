@@ -510,6 +510,11 @@ impl Pane {
         &self.model.chat
     }
 
+    #[cfg(test)]
+    pub(crate) fn chat_info_mut(&mut self) -> &mut claude_switch_core::transcript::ChatInfo {
+        &mut self.model.chat
+    }
+
     /// Where the transcript of `id`, the session this pane is pinned to, is or will be written:
     /// its verified file, else the file Claude Code is awaited to write (after `/clear`, in the
     /// project folder of the folder it runs in, or beside the session it came from).

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::menu::{Item, Menu};
+use mdshared_ui::menu::{Item, MarkedItem, Menu};
 
 use crate::dialogs::{self, Dialog, NameFor, Pending};
 use crate::state::{AppState, MenuKind, Target};
@@ -33,6 +33,11 @@ const OPEN_IN_CHAT: u32 = 100_023;
 const RETRY_OPENCODE: u32 = 100_024;
 const FLIP_OPENCODE: u32 = 100_025;
 pub(crate) const REVIEW_OPENCODE: u32 = 100_026;
+/// Non-selectable heading row in the per-tab handover menu.
+const HANDOVER_MENU_HEADING: u32 = u32::MAX;
+/// Per-tab "Where it continues" override items in `tab_handover_point_menu`.
+const CONTINUE_IN_USE_SETTING: u32 = 10_000;
+const CONTINUE_IN_BASE: u32 = 10_001;
 
 #[derive(Clone, Copy)]
 pub struct Drag {
@@ -146,9 +151,13 @@ impl AppState {
         }
         items.push(Item::new(COMPACT, "Hand over as…").enabled(tab.resume_id.is_some()));
         if tab.pane.is_some() {
-            let hint = match tab.auto.point {
-                Some(p) => crate::auto_handover::point_short_label(p),
-                None => "setting".to_owned(),
+            let hint = match (tab.auto.point, tab.auto.continue_in) {
+                (Some(p), Some(c)) => {
+                    format!("{} · {}", crate::auto_handover::point_short_label(p), c.short_label())
+                }
+                (Some(p), None) => crate::auto_handover::point_short_label(p),
+                (None, Some(c)) => c.short_label().to_owned(),
+                (None, None) => "setting".to_owned(),
             };
             items.push(Item::new(HANDOVER_POINT, "Hand over at…").hint(hint));
         }
@@ -308,33 +317,146 @@ impl AppState {
         crate::auto_handover::point_choices(std::iter::once(self.config.compact.auto_point).chain(override_point))
     }
 
-    /// Opens the per-tab "Hand over at…" popup menu for Claude tab `id`.
+    /// Opens the per-tab "Hand over at…" popup menu for Claude tab `id`, showing model-specific
+    /// handover points and the per-tab "Where it continues" override.
     pub fn tab_handover_point_menu(&mut self, id: u64, anchor: Rect) {
+        use claude_switch_core::compact::{ContinueIn, HardPoint};
         let Some(tab) = self.tabs.get(id).filter(|t| t.pane.is_some()) else { return };
         let current = tab.auto.point;
+        let current_continue = tab.auto.continue_in;
         let global = self.config.compact.auto_point;
-        let choices = self.tab_handover_point_choices(id);
-        let mut items = Vec::with_capacity(choices.len() + 1);
-        items.push(
-            Item::new(0, "Use the setting")
-                .hint(crate::auto_handover::point_short_label(global))
-                .checked(current.is_none()),
-        );
-        for (i, &point) in choices.iter().enumerate() {
-            let mut item = Item::new(i as u32 + 1, crate::auto_handover::point_choice_label(point))
-                .checked(current == Some(point));
-            if i == 0 {
-                item = item.sep();
+        let global_continue = self.config.compact.continue_in();
+        let chat_info = tab.pane.as_ref().map(|p| p.chat_info());
+        let model = chat_info.and_then(|c| c.model.as_deref());
+        let used = chat_info.and_then(|c| c.effective_context());
+        let context = used.unwrap_or(0);
+        let limits = tab
+            .account
+            .as_deref()
+            .and_then(|slug| claude_switch_core::account(&self.config, slug).ok())
+            .map(|a| crate::auto_handover::account_limits(&a.cli_dir, model))
+            .unwrap_or_default();
+        let window = crate::auto_handover::model_window(model, context, &limits);
+        let window_label = crate::auto_handover::tokens_label(window);
+        let model_name = model.map(crate::auto_handover::model_label);
+        let model_possessive = model_name.as_deref().map_or_else(|| "the model's".to_owned(), |m| format!("{m}'s"));
+        let tab_header = match (&model_name, used) {
+            (Some(name), Some(used)) => {
+                format!("This tab: {name}, {window_label} context, {} used", crate::auto_handover::tokens_label(used))
             }
-            items.push(item);
+            (Some(name), None) => format!("This tab: {name}, {window_label} context"),
+            (None, Some(used)) => {
+                format!("This tab: {window_label} context, {} used", crate::auto_handover::tokens_label(used))
+            }
+            (None, None) => format!("This tab: {window_label} context"),
+        };
+        let global_hint = {
+            let short = crate::auto_handover::point_short_label(global);
+            match global {
+                HardPoint::Tokens(t) => {
+                    let (_, capped) = crate::auto_handover::point(model, context, &limits, global);
+                    if t > capped {
+                        format!("{short}, stops at {}", crate::auto_handover::tokens_label(capped))
+                    } else {
+                        short
+                    }
+                }
+                _ => short,
+            }
+        };
+        let choices = self.tab_handover_point_choices(id);
+        let mut items: Vec<MarkedItem<u32>> = Vec::with_capacity(choices.len() + 10);
+        items.push(Item::new(HANDOVER_MENU_HEADING, tab_header).heading());
+        items.push(Item::new(0, "Use Settings › Handovers").hint(global_hint).checked(current.is_none()).into());
+        let mut saw_tokens = false;
+        let mut saw_percent = false;
+        for (i, &point) in choices.iter().enumerate() {
+            let item_id = i as u32 + 1;
+            match point {
+                HardPoint::Tokens(t) => {
+                    if !saw_tokens {
+                        saw_tokens = true;
+                        items.push(Item::new(HANDOVER_MENU_HEADING, "A fixed number of tokens").sep().heading());
+                    }
+                    let (_, at) = crate::auto_handover::point(model, context, &limits, point);
+                    let hint = if t > at {
+                        format!("stops at {}", crate::auto_handover::tokens_label(at))
+                    } else {
+                        let pct = (t * 100 + window / 2) / window.max(1);
+                        format!("{pct}% of {window_label}")
+                    };
+                    items.push(
+                        Item::new(item_id, format!("{} tokens", crate::auto_handover::tokens_label(t)))
+                            .hint(hint)
+                            .checked(current == Some(point))
+                            .into(),
+                    );
+                }
+                HardPoint::Percent(p) => {
+                    if !saw_percent {
+                        saw_percent = true;
+                        items.push(
+                            Item::new(HANDOVER_MENU_HEADING, format!("A share of {model_possessive} {window_label}"))
+                                .sep()
+                                .heading(),
+                        );
+                    }
+                    let (_, at) = crate::auto_handover::point(model, context, &limits, point);
+                    items.push(
+                        Item::new(item_id, format!("{p}% of {model_possessive} context"))
+                            .hint(crate::auto_handover::tokens_label(at))
+                            .checked(current == Some(point))
+                            .into(),
+                    );
+                }
+                HardPoint::Claude => {
+                    let (_, at) = crate::auto_handover::point(model, context, &limits, HardPoint::Claude);
+                    items.push(
+                        Item::new(item_id, "Just before Claude Code would compact")
+                            .hint(crate::auto_handover::tokens_label(at))
+                            .checked(current == Some(point))
+                            .sep()
+                            .into(),
+                    );
+                }
+            }
         }
-        self.menu = Some((MenuKind::TabHandoverPoint(id), Menu::new(items, 0.0, 0.0, false).around(anchor)));
+        let is_stream = tab.is_stream_tab();
+        let effective_global = if is_stream && global_continue == ContinueIn::SameSession {
+            format!("{} (JSON tab)", ContinueIn::FreshSession.label())
+        } else {
+            global_continue.label().to_owned()
+        };
+        items.push(Item::new(HANDOVER_MENU_HEADING, "Where it continues").sep().heading());
+        items.push(
+            Item::new(CONTINUE_IN_USE_SETTING, "Use Settings › Handovers")
+                .hint(effective_global)
+                .checked(current_continue.is_none())
+                .into(),
+        );
+        for (i, &(mode, _, label)) in ContinueIn::OPTIONS.iter().enumerate() {
+            let item = if is_stream && mode == ContinueIn::SameSession {
+                Item::new(CONTINUE_IN_BASE + i as u32, label).hint("terminal tabs only").enabled(false).checked(false)
+            } else {
+                Item::new(CONTINUE_IN_BASE + i as u32, label).checked(current_continue == Some(mode))
+            };
+            items.push(item.into());
+        }
+        self.menu = Some((MenuKind::TabHandoverPoint(id), Menu::new_marked(items, 0.0, 0.0, false).around(anchor)));
     }
 
-    /// Applies a selection from the per-tab "Hand over at…" menu (0 = "Use the setting").
+    /// Applies a selection from the per-tab "Hand over at…" menu.
     pub fn tab_handover_point_chosen(&mut self, now: Instant, id: u64, item: u32) {
         if item == 0 {
             self.set_tab_handover_point(now, id, None);
+        } else if item == CONTINUE_IN_USE_SETTING {
+            self.set_tab_continue_in(now, id, None);
+        } else if item >= CONTINUE_IN_BASE {
+            if let Some(&(mode, _, _)) =
+                claude_switch_core::compact::ContinueIn::OPTIONS.get((item - CONTINUE_IN_BASE) as usize)
+            {
+                self.set_tab_continue_in(now, id, Some(mode));
+            }
         } else if let Some(&point) = self.tab_handover_point_choices(id).get((item - 1) as usize) {
             self.set_tab_handover_point(now, id, Some(point));
         }
@@ -349,6 +471,28 @@ impl AppState {
     ) {
         let Some(tab) = self.tabs.get_mut(id).filter(|t| t.pane.is_some()) else { return };
         tab.auto.set_point(point);
+        self.autosave_soon(now);
+    }
+
+    /// Sets or clears (`None` = use the setting) tab `id`'s "Where it continues" override.
+    pub fn set_tab_continue_in(
+        &mut self,
+        now: Instant,
+        id: u64,
+        continue_in: Option<claude_switch_core::compact::ContinueIn>,
+    ) {
+        use claude_switch_core::compact::ContinueIn;
+        let global = self.config.compact.continue_in();
+        let Some(tab) = self.tabs.get_mut(id).filter(|t| t.pane.is_some()) else { return };
+        if tab.is_stream_tab() && continue_in == Some(ContinueIn::SameSession) {
+            return;
+        }
+        let old_effective = tab.effective_continue_in(global);
+        tab.auto.set_continue_in(continue_in);
+        let new_effective = tab.effective_continue_in(global);
+        if old_effective != new_effective {
+            self.on_tab_destination_changed(id, now);
+        }
         self.autosave_soon(now);
     }
 
@@ -584,9 +728,11 @@ mod tests {
                 panic!("handover point menu did not open")
             };
             assert_eq!(*menu_tab, tab);
-            assert_eq!(menu.items[0].label, "Use the setting");
-            assert!(menu.items[0].checked);
-            assert!(!menu.items[idx_400k + 1].checked);
+            let use_setting = menu.items.iter().find(|i| i.id == 0).unwrap();
+            assert_eq!(use_setting.label, "Use Settings › Handovers");
+            assert!(use_setting.checked);
+            let item_400k = menu.items.iter().find(|i| i.id == idx_400k as u32 + 1).unwrap();
+            assert!(!item_400k.checked);
         }
 
         // Choosing 400K sets the tab override and updates the Context chip tooltip.
@@ -603,7 +749,7 @@ mod tests {
             HardPoint::Tokens(400_000)
         );
 
-        // Choosing "Use the setting" (item 0) clears the override and reverts to the global setting.
+        // Choosing "Use Settings › Handovers" (item 0) clears the override and reverts to the global setting.
         app.tab_handover_point_chosen(now, tab, 0);
         assert_eq!(app.tabs.get(tab).unwrap().auto.point, None);
         assert_eq!(
@@ -612,5 +758,150 @@ mod tests {
         );
         let tip = app.session_tip(Target::Chat(crate::view::chat::Control::Context)).unwrap();
         assert!(tip.contains("30%") && tip.contains("setting"), "{tip}");
+
+        // Per-tab "Where it continues" override can be set and cleared from the same menu.
+        app.tab_handover_point_chosen(now, tab, CONTINUE_IN_BASE + 1);
+        assert_eq!(
+            app.tabs.get(tab).unwrap().auto.continue_in,
+            Some(claude_switch_core::compact::ContinueIn::SameSession)
+        );
+        app.tab_handover_point_chosen(now, tab, CONTINUE_IN_USE_SETTING);
+        assert_eq!(app.tabs.get(tab).unwrap().auto.continue_in, None);
+    }
+
+    #[test]
+    fn per_tab_handover_menu_labels_reflect_1m_and_200k_models_and_live_limits() {
+        use claude_switch_core::Roots;
+        use claude_switch_core::compact::{ContinueIn, HardPoint};
+        let scratch = crate::testing::Scratch::created("cs-tab-menu-models");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.home.join(".claude")).unwrap();
+        std::fs::write(roots.home.join(".claude").join("settings.json"), r#"{"autoCompactWindow":400000}"#).unwrap();
+        let mut app = AppState::new(Source::Real(roots), Some(false), Default::default());
+        app.config.compact.auto_point = HardPoint::Tokens(400_000);
+        app.config.compact.set_continue_in(ContinueIn::SameSession);
+        let tab = app.tabs.open(
+            NewTab { label: "tab".into(), color: [0; 3], session: Some("s1".into()), account: Some("main".into()) },
+            Term::empty((8, 4)),
+        );
+        let mut pane =
+            app.new_session_pane(crate::view::model::Source::File(scratch.join("s1.jsonl")), scratch.to_path_buf());
+        pane.chat_info_mut().model = Some("claude-opus-5-5".into());
+        pane.chat_info_mut().context = Some(312_000);
+        app.tabs.get_mut(tab).unwrap().pane = Some(pane);
+
+        // 1M model (Opus 5.5, 312K used) with 400K autoCompactWindow:
+        app.tab_handover_point_menu(tab, Rect::new(0.0, 0.0, 100.0, 24.0));
+        let Some((MenuKind::TabHandoverPoint(_), menu)) = &app.menu else { panic!() };
+        assert_eq!(menu.items[0].label, "This tab: Opus 5.5, 1M context, 312K used");
+        assert!(menu.is_heading(0));
+        let use_point = menu.items.iter().find(|i| i.id == 0).unwrap();
+        assert_eq!((use_point.label.as_str(), use_point.hint.as_str()), ("Use Settings › Handovers", "400K"));
+        assert!(menu.items.iter().any(|i| i.label == "A fixed number of tokens"));
+        assert!(menu.items.iter().any(|i| i.label == "A share of Opus 5.5's 1M"));
+        let t400 = menu.items.iter().find(|i| i.label == "400K tokens").unwrap();
+        assert_eq!(t400.hint, "40% of 1M");
+        let t1m = menu.items.iter().find(|i| i.label == "1M tokens").unwrap();
+        assert_eq!(t1m.hint, "stops at 950K");
+        let p40 = menu.items.iter().find(|i| i.label == "40% of Opus 5.5's context").unwrap();
+        assert_eq!(p40.hint, "400K");
+        let claude = menu.items.iter().find(|i| i.label == "Just before Claude Code would compact").unwrap();
+        assert_eq!(claude.hint, "380K");
+        let use_cont = menu.items.iter().find(|i| i.id == CONTINUE_IN_USE_SETTING).unwrap();
+        assert_eq!(
+            (use_cont.label.as_str(), use_cont.hint.as_str()),
+            ("Use Settings › Handovers", "This tab, same session")
+        );
+
+        // 200K model (Sonnet 4.6, 120K used, no custom window):
+        std::fs::write(scratch.join("home").join(".claude").join("settings.json"), "{}").unwrap();
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            pane.chat_info_mut().model = Some("claude-sonnet-4-6".into());
+            pane.chat_info_mut().context = Some(120_000);
+        }
+        app.tab_handover_point_menu(tab, Rect::new(0.0, 0.0, 100.0, 24.0));
+        let Some((MenuKind::TabHandoverPoint(_), menu)) = &app.menu else { panic!() };
+        assert_eq!(menu.items[0].label, "This tab: Sonnet 4.6, 200K context, 120K used");
+        let use_point = menu.items.iter().find(|i| i.id == 0).unwrap();
+        assert_eq!(use_point.hint, "400K, stops at 190K");
+        let t150 = menu.items.iter().find(|i| i.label == "150K tokens").unwrap();
+        assert_eq!(t150.hint, "75% of 200K");
+        let t400 = menu.items.iter().find(|i| i.label == "400K tokens").unwrap();
+        assert_eq!(t400.hint, "stops at 190K");
+        let p40 = menu.items.iter().find(|i| i.label == "40% of Sonnet 4.6's context").unwrap();
+        assert_eq!(p40.hint, "80K");
+        let claude = menu.items.iter().find(|i| i.label == "Just before Claude Code would compact").unwrap();
+        assert_eq!(claude.hint, "190K");
+    }
+
+    #[test]
+    fn stream_tab_disables_same_session_in_menu_and_tooltips_use_effective_choice() {
+        use claude_switch_core::compact::ContinueIn;
+        use mdshared_ui::gfx::Rect;
+        let scratch = crate::testing::Scratch::new("cs-stream-tab-menu");
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.config.compact.set_continue_in(ContinueIn::SameSession);
+        let tab = app.tabs.open(
+            NewTab { label: "json".into(), color: [0; 3], session: Some("s1".into()), account: Some("main".into()) },
+            Term::empty((8, 4)),
+        );
+        let pane =
+            app.new_session_pane(crate::view::model::Source::File(scratch.join("s1.jsonl")), scratch.to_path_buf());
+        let link: std::sync::Arc<dyn claude_switch_stream::child::Link + Sync> =
+            std::sync::Arc::new(claude_switch_stream::fake::Fake::new());
+        {
+            let t = app.tabs.get_mut(tab).unwrap();
+            t.pane = Some(pane);
+            t.stream = Some(crate::stream_tab::StreamTab::new(link, None, None));
+        }
+        app.tabs.active = Some(tab);
+
+        app.tab_handover_point_menu(tab, Rect::new(0.0, 0.0, 100.0, 24.0));
+        let Some((MenuKind::TabHandoverPoint(_), menu)) = &app.menu else { panic!() };
+        let use_cont = menu.items.iter().find(|i| i.id == CONTINUE_IN_USE_SETTING).unwrap();
+        assert_eq!(use_cont.hint, "This tab, fresh session (JSON tab)");
+        let same = menu.items.iter().find(|i| i.label == "This tab, same session").unwrap();
+        assert!(!same.enabled, "SameSession must be disabled on stream tabs");
+        assert!(!same.checked, "SameSession must not show checked on stream tabs");
+        assert_eq!(same.hint, "terminal tabs only");
+
+        // Trying to set SameSession on a stream tab is ignored.
+        app.set_tab_continue_in(Instant::now(), tab, Some(ContinueIn::SameSession));
+        assert_eq!(app.tabs.get(tab).unwrap().auto.continue_in, None);
+
+        // Tooltip reflects the real choice (fresh session, not same session).
+        let tip = app.session_tip(crate::state::Target::Chat(crate::view::chat::Control::Context)).unwrap();
+        assert!(tip.contains("This tab, fresh session"), "{tip}");
+        assert!(!tip.contains("same session"), "{tip}");
+    }
+
+    #[test]
+    fn switching_to_same_session_drops_pending_rollover_note() {
+        use claude_switch_core::compact::ContinueIn;
+        let scratch = crate::testing::Scratch::new("cs-drop-note-same-session");
+        let now = Instant::now();
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.config.compact.trigger = claude_switch_core::rollover::Mode::Agent;
+        let tab = app.tabs.open(
+            NewTab { label: "term".into(), color: [0; 3], session: Some("s1".into()), account: Some("main".into()) },
+            Term::empty((8, 4)),
+        );
+        let pane =
+            app.new_session_pane(crate::view::model::Source::File(scratch.join("s1.jsonl")), scratch.to_path_buf());
+        app.tabs.get_mut(tab).unwrap().pane = Some(pane);
+        app.tabs.get_mut(tab).unwrap().auto.note =
+            Some(crate::auto_handover::Note::Ask { session: "s1".into(), percent: 40, since: now });
+
+        app.set_tab_continue_in(now, tab, Some(ContinueIn::SameSession));
+        assert_eq!(app.tabs.get(tab).unwrap().auto.note, None, "per-tab switch drops pending Note::Ask");
+
+        // Also test rollover_ask_tick directly when global setting is SameSession.
+        app.tabs.get_mut(tab).unwrap().auto.set_continue_in(None);
+        app.config.compact.set_continue_in(ContinueIn::SameSession);
+        app.tabs.get_mut(tab).unwrap().auto.note =
+            Some(crate::auto_handover::Note::Ask { session: "s1".into(), percent: 40, since: now });
+        app.rollover_ask_tick(now, true);
+        assert_eq!(app.tabs.get(tab).unwrap().auto.note, None, "rollover_ask_tick drops Note::Ask under SameSession");
     }
 }

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use claude_switch_core::compact::{self, AutoHandover, HardPoint};
+use claude_switch_core::compact::{self, AutoHandover, ContinueIn, HardPoint};
 use claude_switch_core::rollover;
 use claude_switch_core::transcript::{
     BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork, ChatPhase as Phase, Reader,
@@ -55,6 +55,9 @@ pub struct TabAuto {
     /// Per-tab handover point override (`None` uses Settings › Handovers › "Hand over at").
     /// Carried across handovers, sleep/wake relaunches, and saved/restored tabs.
     pub point: Option<HardPoint>,
+    /// Per-tab "Where it continues" override (`None` uses Settings › Handovers).
+    /// Carried across handovers, sleep/wake relaunches, and saved/restored tabs.
+    pub continue_in: Option<ContinueIn>,
     /// Where the turn that gave the kept note started: a user prompt recorded past it drops the
     /// note (hours of the user's own work must not end in a roll on an old note).
     pub(crate) note_turn: Option<u64>,
@@ -115,6 +118,9 @@ pub struct TabAuto {
     /// Last tail sample read off the UI thread for the idle handover offer (used when the tab is
     /// in terminal mode with its Session view hidden so `pane.model.chat` is not polled).
     pub(crate) idle_sample: Option<IdleSample>,
+    /// `(session, floor)` of an in-place `/compact` that timed out after Enter: if a
+    /// `compact_boundary` at or past `floor` arrives later, re-arm the watcher and clean up hooks.
+    pub(crate) late_compact: Option<(String, u64)>,
 }
 
 /// Tail metadata read off the UI thread for the cold-cache idle handover offer.
@@ -826,11 +832,14 @@ fn scan_locked(cursor: &mut Cursor, file: &std::path::Path, floor: u64, yield_no
     }
 }
 
-/// The session a tab's process is attached to: where its background scan starts, and its
-/// transcript once verified (what a later switch carries from).
+/// The session a tab's process is attached to: where its background scan starts (`floor`), where
+/// rollover markers start counting (`marker_floor`, advanced after in-place `/compact` without
+/// hiding background jobs launched before it), and its transcript once verified (what a later
+/// switch carries from).
 struct Attachment {
     session: String,
     floor: u64,
+    marker_floor: u64,
     file: Option<PathBuf>,
 }
 
@@ -919,6 +928,11 @@ impl TabAuto {
         self.point.unwrap_or(global)
     }
 
+    /// This tab's "Where it continues" choice: its own override if set, else the global setting.
+    pub fn effective_continue_in(&self, global: ContinueIn) -> ContinueIn {
+        self.continue_in.unwrap_or(global)
+    }
+
     /// Sets or clears (`None` = use the setting) this tab's handover point override.
     /// Re-arms polling and window hints so the new threshold takes effect immediately.
     pub fn set_point(&mut self, point: Option<HardPoint>) {
@@ -930,18 +944,84 @@ impl TabAuto {
         }
     }
 
+    /// Sets or clears (`None` = use the setting) this tab's "Where it continues" override.
+    /// Does not reset in-flight handover or hint state; callers that change the tab's effective
+    /// destination invoke `AppState::on_tab_destination_changed`.
+    pub fn set_continue_in(&mut self, continue_in: Option<ContinueIn>) {
+        self.continue_in = continue_in;
+    }
+
+    /// Re-arms polling and hook state after the tab's effective destination changed.
+    /// Resets `forced` alongside removing the Force hook file so a hard-limit turn is still
+    /// stopped on the next poll if it remains over the limit.
+    pub(crate) fn on_destination_changed(&mut self) {
+        self.stamp = None;
+        self.told = None;
+        self.hook_ask = None;
+        self.forced = None;
+        self.kept = None;
+        self.background = None;
+        self.blocked = None;
+        self.late_compact = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stamp_and_told_for_test(&mut self, session: &str, size: u64, stage: u8) {
+        self.stamp = Some(Stamp::covered_to(size));
+        self.told = Some((session.to_owned(), stage));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_stamp_for_test(&self) -> bool {
+        self.stamp.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn told_stage_for_test(&self) -> Option<u8> {
+        self.told.as_ref().map(|(_, s)| *s)
+    }
+
+    /// Re-arms the watcher for the same session after an in-place `/compact` finishes.
+    /// Advances only `marker_floor` so earlier rollover markers are ignored while pre-compact
+    /// background jobs remain tracked by `floor` / `background_cursor`.
+    pub(crate) fn rearm_after_compact(&mut self, session: &str, floor: u64, post_context: Option<u64>) {
+        if self.done.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(session)) {
+            self.done = None;
+        }
+        self.stamp = None;
+        self.background = None;
+        self.blocked = None;
+        self.told = None;
+        self.hook_ask = None;
+        self.forced = None;
+        self.note = None;
+        self.note_turn = None;
+        self.late_compact = None;
+        if let Some(at) = self.attachment.as_mut().filter(|at| at.session.eq_ignore_ascii_case(session)) {
+            at.marker_floor = at.marker_floor.max(floor);
+        }
+        self.chain.rearm_same_session(session, post_context);
+        self.regrow = Some((session.to_owned(), post_context));
+    }
+
     /// The state for a new Claude Code process in the same tab (a sleeping tab woken): all of
-    /// it fresh, except what is told once per tab and the per-tab handover point override, which
+    /// it fresh, except what is told once per tab and the per-tab handover overrides, which
     /// stay (verification V1-N5, 2026-12-01: the small-window notice came again at every wake).
     pub(crate) fn relaunched(&self, managed: bool, hooks: bool) -> TabAuto {
         TabAuto {
             managed,
             point: self.point,
+            continue_in: self.continue_in,
             hooks,
             small_told: self.small_told,
             unwatched_told: self.unwatched_told,
             ..Default::default()
         }
+    }
+
+    /// Takes the cached decided sample for `session`, if it belongs to `session`.
+    pub(crate) fn take_decided(&mut self, session: &str) -> Option<Decided> {
+        self.decided.take().filter(|d| d.session.eq_ignore_ascii_case(session))
     }
 
     /// The same incremental journal as automatic handover. On the UI thread a busy
@@ -987,7 +1067,8 @@ impl TabAuto {
             _ => Cursor::default(),
         };
         let file = file.map(ToOwned::to_owned);
-        self.attachment = Some(Attachment { session: session.to_owned(), floor: floor(), file });
+        let floor = floor();
+        self.attachment = Some(Attachment { session: session.to_owned(), floor, marker_floor: floor, file });
         self.attachment_epoch = self.attachment_epoch.wrapping_add(1);
         self.job_retry = JobRetry::Ordinary;
         self.job_rebuilds = None;
@@ -1034,6 +1115,10 @@ impl TabAuto {
 
     fn floor(&self, session: &str) -> u64 {
         self.attachment.as_ref().filter(|at| at.session == session).map_or(0, |at| at.floor)
+    }
+
+    fn marker_floor(&self, session: &str) -> u64 {
+        self.attachment.as_ref().filter(|at| at.session == session).map_or(0, |at| at.marker_floor)
     }
 
     /// What the tab's mark says about an automatic handover of `session` that waits: for open
@@ -1192,7 +1277,8 @@ pub fn point(model: Option<&str>, context: u64, limits: &Limits, set: HardPoint)
 }
 
 /// The token counts offered in Settings › Handovers › "Hand over at" and the per-tab menu.
-pub(crate) const TOKEN_STEPS: [u64; 6] = [150_000, 200_000, 250_000, 300_000, 400_000, 500_000];
+pub(crate) const TOKEN_STEPS: [u64; 10] =
+    [150_000, 200_000, 250_000, 300_000, 400_000, 500_000, 600_000, 700_000, 800_000, 1_000_000];
 /// The percentages of the model's context offered in Settings › Handovers and the per-tab menu.
 pub(crate) const AUTO_STEPS: [u8; 6] = [25, 30, 40, 50, 60, 70];
 
@@ -1223,12 +1309,12 @@ pub(crate) fn point_choices(extras: impl IntoIterator<Item = HardPoint>) -> Vec<
     steps
 }
 
-/// Full label for a handover point choice in Settings and the per-tab menu.
+/// Full label for a handover point choice in Settings › Handovers.
 pub(crate) fn point_choice_label(point: HardPoint) -> String {
     match point {
         HardPoint::Tokens(t) => format!("{} tokens", tokens_label(t)),
-        HardPoint::Percent(p) => format!("{p}% of the model's context"),
-        HardPoint::Claude => "Where Claude Code would compact".to_owned(),
+        HardPoint::Percent(p) => format!("{p}% of the tab's model context"),
+        HardPoint::Claude => "Just before Claude Code would compact".to_owned(),
     }
 }
 
@@ -1456,7 +1542,7 @@ pub(crate) struct Decided {
 }
 
 /// An automatic start's line, with the numbers it was decided on.
-fn log_decided(roots: &Roots, how: &str, decided: &Decided, set: HardPoint) {
+pub(crate) fn log_decided(roots: &Roots, how: &str, decided: &Decided, set: HardPoint) {
     write_start_log(roots, &decided_line(how, decided, set));
 }
 
@@ -1572,7 +1658,7 @@ fn leave_hints(
     sample: &Sample,
     band: &rollover::Band,
     decided: &rollover::Decision,
-    (dir, automatic, new_tab): (&std::path::Path, bool, bool),
+    (dir, automatic, new_tab, compact_in_place): (&std::path::Path, bool, bool, bool),
 ) -> Option<String> {
     use crate::rollover_hook::{forget, leave, withdraw};
     use rollover::Hint;
@@ -1592,11 +1678,15 @@ fn leave_hints(
         0
     };
     let told = auto.told.as_ref().filter(|(s, _)| s == session).map_or(0, |(_, n)| *n);
-    if !sample.note_received
-        && stage > told
-        && leave(dir, session, Hint::Line, &rollover::hook_line(sample.context, band, new_tab)).is_ok()
-    {
-        auto.told = Some((session.to_owned(), stage));
+    if !sample.note_received && stage > told {
+        let line = if compact_in_place {
+            rollover::compact_hook_line(sample.context, band)
+        } else {
+            rollover::hook_line(sample.context, band, new_tab)
+        };
+        if leave(dir, session, Hint::Line, &line).is_ok() {
+            auto.told = Some((session.to_owned(), stage));
+        }
     }
     let noted = auto.note.as_ref().is_some_and(|n| n.session().eq_ignore_ascii_case(session));
     if sample.ended || !automatic {
@@ -1613,7 +1703,10 @@ fn leave_hints(
         return None;
     }
     let percent = (sample.context * 100 / band.window.max(1)).min(100);
-    if stage == 2
+    if compact_in_place {
+        withdraw(dir, session, Hint::Ask);
+        auto.hook_ask = None;
+    } else if stage == 2
         && !sample.ended
         && auto.hook_ask.as_deref() != Some(session)
         && auto.forced.as_deref() != Some(session)
@@ -1624,7 +1717,9 @@ fn leave_hints(
         auto.hook_ask = Some(session.to_owned());
     }
     // The Stop hook's ask was taken: the turn now writes the note.
-    let writing = auto.hook_ask.as_deref() == Some(session) && !crate::rollover_hook::waiting(dir, session, Hint::Ask);
+    let writing = !compact_in_place
+        && auto.hook_ask.as_deref() == Some(session)
+        && !crate::rollover_hook::waiting(dir, session, Hint::Ask);
     if let rollover::Decision::Force { percent } = decided
         && !noted
         && !writing
@@ -1636,24 +1731,34 @@ fn leave_hints(
         // run after a hook's stop).
         withdraw(dir, session, Hint::Ask);
         auto.hook_ask = None;
-        return Some(format!(
-            "Automatic handover: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, then asks for the agent's note."
-        ));
+        return Some(if compact_in_place {
+            format!(
+                "Automatic compaction: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, then compacts in place."
+            )
+        } else {
+            format!(
+                "Automatic handover: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, then asks for the agent's note."
+            )
+        });
     }
     None
 }
 
 /// A note asked for or waited for no longer belongs to a rollover that is due: the context fell
 /// below the window (`/compact`, a larger window, a higher threshold), or the handover no longer
-/// runs by itself. Otherwise the goal would hold on it for good (review F62). True when dropped.
+/// runs by itself, or the tab now compacts in place. Otherwise the goal would hold on it for good
+/// (review F62). True when dropped.
 fn drop_stale_note(
     tab: &mut crate::tabs::Tab,
     sample: &Sample,
     decided: &rollover::Decision,
     band: &rollover::Band,
-    (automatic, now): (bool, Instant),
+    (automatic, compact_in_place, now): (bool, bool, Instant),
 ) -> bool {
-    let stale = !automatic || !band.has_room() || *decided == rollover::Decision::Wait && sample.context < band.open;
+    let stale = compact_in_place
+        || !automatic
+        || !band.has_room()
+        || *decided == rollover::Decision::Wait && sample.context < band.open;
     stale && tab.drop_rollover_note(now)
 }
 
@@ -1684,7 +1789,7 @@ fn due(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> Option
 fn read(file: &std::path::Path) -> Option<(u64, Option<String>, bool)> {
     let chat = Reader::chat_tail(file, TAIL).ok()?;
     let ended = chat.pending.is_none() && chat.latest.is_some_and(|(_, phase)| phase == Phase::EndTurn);
-    Some((chat.context?, chat.model, ended))
+    Some((chat.effective_context()?, chat.model, ended))
 }
 
 /// As [`read`], with what the agent mode needs: the ended turn's final text when it lies past
@@ -1735,7 +1840,16 @@ fn answered(
     let answer = answer.filter(|(at, _)| *at >= floor).map(|(_, text)| text);
     let turn = chat.prompt.max(chat.delivery);
     let prompt = chat.message_prompt;
-    Some(Answered { context: chat.context?, model: chat.model, ended, answer, turn, prompt, hook_answered, sent_back })
+    Some(Answered {
+        context: chat.effective_context()?,
+        model: chat.model,
+        ended,
+        answer,
+        turn,
+        prompt,
+        hook_answered,
+        sent_back,
+    })
 }
 
 /// What a decision means for the tab now: the percentage when the handover is due (as the fixed
@@ -1834,10 +1948,16 @@ fn job_retry_delay(n: u32) -> Duration {
 /// Whether a rollover of `session` in this tab continues in the same process: the one answer
 /// the hook's line and ask, the composer's ask and its card all use (the standing rule given at
 /// launch cannot follow a later change). A demo pane stands for a running process.
-pub(crate) fn rollover_in_place(new_tab: bool, tab: &crate::tabs::Tab, session: &str) -> bool {
-    !new_tab
+pub(crate) fn rollover_in_place(global: ContinueIn, tab: &crate::tabs::Tab, session: &str) -> bool {
+    tab.effective_continue_in(global) != ContinueIn::NewTab
         && (tab.can_continue_in_place(session)
             || tab.pane.as_ref().is_some_and(|p| p.chat.is_demo()) && tab.resume_id.as_deref() == Some(session))
+}
+
+/// Whether a rollover of `session` in this tab compacts in place (`/compact`, keeping the session
+/// ID) instead of `/clear` + handover note.
+pub(crate) fn rollover_compact_in_place(global: ContinueIn, tab: &crate::tabs::Tab, session: &str) -> bool {
+    tab.effective_continue_in(global) == ContinueIn::SameSession && rollover_in_place(global, tab, session)
 }
 
 /// The tab's program runs (a demo pane stands for one, as in the in-place steps).
@@ -1921,7 +2041,7 @@ impl AppState {
         else {
             return false;
         };
-        crate::rollover_hook::add_to_launch(launch, &dir, &exe, self.config.compact.new_tab)
+        crate::rollover_hook::add_to_launch(launch, &dir, &exe)
     }
 
     /// Takes back every rollover hint left for `session` (a tab with the hooks starts, resumes or
@@ -1992,7 +2112,7 @@ impl AppState {
                     let elapsed =
                         t.auto.background.as_ref().is_some_and(|w| w.session == session && !w.paused && w.until <= now);
                     let can_continue_here = t.auto.background.as_ref().is_some_and(|w| w.work.carries_in_place())
-                        && !prefs.new_tab
+                        && t.effective_continue_in(prefs.continue_in()) != ContinueIn::NewTab
                         && t.can_continue_in_place(&session);
                     let old = if elapsed || can_continue_here { None } else { t.auto.stamp };
                     let cli_dir = t
@@ -2002,7 +2122,7 @@ impl AppState {
                         .map(|a| a.cli_dir.clone());
                     let background =
                         (can_auto && !t.auto.ask).then(|| (t.auto.background_cursor.clone(), t.auto.floor(&session)));
-                    let floor = t.auto.floor(&session);
+                    let floor = t.auto.marker_floor(&session);
                     let agent = (t.auto.chain.clone(), t.auto.has_note(&session));
                     let set = t.auto.effective_point(prefs.auto_point);
                     Some((t.id, session, file, old, cli_dir, background, t.auto.attachment_epoch, floor, agent, set))
@@ -2197,6 +2317,49 @@ impl AppState {
         self.auto_retry(tab, &of.id);
     }
 
+    /// Called whenever tab `id`'s effective "Where it continues" destination changed (per-tab
+    /// override or global Settings). Cancels any in-flight handover on this tab (summary writing,
+    /// waiting on background/note, or `/clear`/`/compact` not yet entered), clears stale hook
+    /// files, and re-arms the watcher for the new choice without downgrading to ask-first.
+    pub(crate) fn on_tab_destination_changed(&mut self, id: u64, now: Instant) {
+        const CANCEL_MSG: &str = "Cancelled: you changed where it continues.";
+        let (session, was_waiting) = match self.tabs.get_mut(id) {
+            Some(tab) => {
+                let waiting = tab.auto.background.is_some() || tab.auto.note.is_some();
+                tab.auto.on_destination_changed();
+                tab.drop_rollover_note(now);
+                (tab.resume_id.clone(), waiting)
+            }
+            None => return,
+        };
+        if let Some(session) = session {
+            self.forget_rollover_hints(&session);
+        }
+        let mut cancelled_any = false;
+        if let Some(Making { tab, job, mut card, session: of, .. }) = self.compact.auto.making.take_if(|m| m.tab == id)
+        {
+            job.cancel();
+            card.stop(CANCEL_MSG);
+            if let Some(t) = self.tabs.get_mut(tab) {
+                t.handover_card = Some(card);
+            }
+            self.auto_retry(tab, &of.id);
+            self.toast(CANCEL_MSG.into(), now);
+            cancelled_any = true;
+        }
+        let cancellable_in_place = self.tabs.get(id).and_then(|t| t.in_place.as_ref()).is_some_and(|job| {
+            job.stage == crate::handover_in_place::Stage::Clear
+                || job.stage == crate::handover_in_place::Stage::Follow && !job.seen.clear_entered
+        });
+        if cancellable_in_place {
+            self.in_place_failed(id, crate::handover_progress::DESTINATION_CHANGED);
+            cancelled_any = true;
+        }
+        if was_waiting && !cancelled_any {
+            self.toast(CANCEL_MSG.into(), now);
+        }
+    }
+
     /// An automatic handover for this tab is being written.
     pub(crate) fn auto_handover_making(&self, tab: u64) -> bool {
         self.compact.auto.making.as_ref().is_some_and(|making| making.tab == tab)
@@ -2236,7 +2399,7 @@ impl AppState {
             || !tab.auto.managed
             || tab.term.ended.is_some()
             || tab.auto.done.as_deref() == Some(session)
-            || at < tab.auto.floor(session)
+            || at < tab.auto.marker_floor(session)
             || !tab.auto.chain.grown(session, context)
             || rollover::marker(answer).is_none()
         {
@@ -2311,7 +2474,9 @@ impl AppState {
             {
                 continue;
             }
-            let in_place = rollover_in_place(self.config.compact.new_tab, tab, &sample.session);
+            let global_continue = self.config.compact.continue_in();
+            let in_place = rollover_in_place(global_continue, tab, &sample.session);
+            let compact_in_place = rollover_compact_in_place(global_continue, tab, &sample.session);
             let status = tab.auto.background_status(Some(&sample.session));
             tab.auto.stamp = Some(sample.stamp);
             let set = tab.auto.effective_point(self.config.compact.auto_point);
@@ -2333,22 +2498,42 @@ impl AppState {
             }
             sample.note_received = automatic && tab.auto.has_note(&sample.session);
             let decided = decision_for(&sample, self.config.compact.trigger, set, &limits, &tab.auto.chain, now);
-            changed |= drop_stale_note(tab, &sample, &decided, &band, (automatic, now));
+            changed |= drop_stale_note(tab, &sample, &decided, &band, (automatic, compact_in_place, now));
             if let Some(dir) = hint_dir.as_deref().filter(|_| !agent && tab.auto.hooks) {
                 // Launched with the hooks, now on a window too small: they stay silent.
                 crate::rollover_hook::forget(dir, &sample.session);
             }
             let hints = hint_dir.as_deref().filter(|_| agent && tab.auto.hooks);
             if let Some(dir) = hints {
-                toasts.extend(leave_hints(tab, &sample, &band, &decided, (dir, automatic, !in_place)));
+                toasts.extend(leave_hints(
+                    tab,
+                    &sample,
+                    &band,
+                    &decided,
+                    (dir, automatic, !in_place, compact_in_place),
+                ));
             }
             // The Stop hook took its ask, and the turn that ended answered its feedback.
-            let hook_asked = sample.hook_answered
+            let hook_asked = !compact_in_place
+                && sample.hook_answered
                 && hints.is_some_and(|dir| {
                     tab.auto.hook_ask.as_deref() == Some(sample.session.as_str())
                         && !crate::rollover_hook::waiting(dir, &sample.session, rollover::Hint::Ask)
                 });
-            let (due, asked) = rollover_due(tab, &sample, decided, (automatic, hook_asked), now);
+            let (due, asked) = if compact_in_place {
+                match decided {
+                    rollover::Decision::Roll { percent, .. } | rollover::Decision::AskNote { percent } => {
+                        (Some(percent), false)
+                    }
+                    rollover::Decision::AskUser { percent } => {
+                        tab.auto.ask = true;
+                        (Some(percent), false)
+                    }
+                    rollover::Decision::Wait | rollover::Decision::Force { .. } => (None, false),
+                }
+            } else {
+                rollover_due(tab, &sample, decided, (automatic, hook_asked), now)
+            };
             if let Some(dir) = hints
                 && matches!(tab.auto.note, Some(Note::Ask { .. } | Note::Ready { .. }))
             {
@@ -2366,7 +2551,8 @@ impl AppState {
                     .as_ref()
                     .filter(|w| w.session == sample.session)
                     .map(|w| now.saturating_duration_since(w.until - BACKGROUND_WAIT));
-                let decide = if automatic {
+                // Compact in place keeps the process and session, so it does not wait on background jobs.
+                let decide = if automatic && !compact_in_place {
                     let background = with_waiting_agents(tab, sample.background, in_place);
                     tab.auto.wait_for_background(&sample.session, background, in_place, now)
                 } else {
@@ -2456,7 +2642,7 @@ impl AppState {
         match tab.auto.note.as_ref().filter(|note| note.session() == id)? {
             // A new process's ask waits for open jobs first: the card says so.
             Note::Ask { since, .. }
-                if !rollover_in_place(self.config.compact.new_tab, tab, id)
+                if !rollover_in_place(self.config.compact.continue_in(), tab, id)
                     && crate::view::chat::goal::rollover_ask_waits_for_jobs(tab) =>
             {
                 Some(Card::new(id, HandoverPhase::Background, tab.auto.ask_seen.unwrap_or(*since)))
@@ -2518,6 +2704,24 @@ impl AppState {
         {
             crate::rollover_hook::forget(&dir, session);
         }
+        let compact_in_place = in_place
+            && self
+                .tabs
+                .get(tab)
+                .is_some_and(|t| rollover_compact_in_place(self.config.compact.continue_in(), t, session));
+        if automatic && compact_in_place {
+            let Some(t) = self.tabs.get_mut(tab) else { return };
+            t.auto.note = None;
+            t.auto.kept = None;
+            t.auto.chain.rolled(session, Instant::now());
+            if let Err(why) =
+                self.start_compact_in_place(tab, &source, "automatic, compact in place", true, Some(percent))
+            {
+                self.auto_failed(tab, session, &why);
+            }
+            return;
+        }
+        let Some(t) = self.tabs.get_mut(tab) else { return };
         // A summary kept from a try that stopped only for what the tab showed: continued with,
         // if the session is still as it saw it; a session that moved on gets a new one.
         let kept = t.auto.kept.take().filter(|k| k.session.eq_ignore_ascii_case(session));
@@ -2550,11 +2754,14 @@ impl AppState {
                 }
             }
             self.ask_tab_compact(tab, Some(&account));
-            let why = if wanted { " Approve a summary model once to let it run by itself." } else { "" };
             let scale = scale_words(set);
-            self.compact_notice(format!(
-                "The context is at {percent}% {scale}. Make a handover to continue in a new chat.{why}"
-            ));
+            let notice = if compact_in_place {
+                format!("The context is at {percent}% {scale}. Compact this session in place to continue.")
+            } else {
+                let why = if wanted { " Approve a summary model once to let it run by itself." } else { "" };
+                format!("The context is at {percent}% {scale}. Make a handover to continue in a new chat.{why}")
+            };
+            self.compact_notice(notice);
         }
     }
 
@@ -2977,8 +3184,10 @@ impl AppState {
         self.compact.auto.making = Some(Making {
             card,
             tab,
-            in_place: !self.config.compact.new_tab
-                && self.tabs.get(tab).is_some_and(|t| t.can_continue_in_place(&session.id)),
+            in_place: self.tabs.get(tab).is_some_and(|t| {
+                t.effective_continue_in(self.config.compact.continue_in()) != ContinueIn::NewTab
+                    && t.can_continue_in_place(&session.id)
+            }),
             session,
             from,
             account,
@@ -3290,7 +3499,9 @@ impl AppState {
             return;
         }
         let Some(tab) = self.tabs.get(tab_id) else { return };
-        let in_place = rollover_in_place(self.config.compact.new_tab, tab, &offer.session);
+        let global_continue = self.config.compact.continue_in();
+        let in_place = rollover_in_place(global_continue, tab, &offer.session);
+        let compact_in_place = rollover_compact_in_place(global_continue, tab, &offer.session);
         if in_place && let Some(why) = self.in_place_blocker(tab_id, &offer.session) {
             self.toast(format!("Cannot start handover yet: {why}."), now);
             return;
@@ -3316,6 +3527,12 @@ impl AppState {
         {
             crate::rollover_hook::forget(&dir, &offer.session);
         }
+        if compact_in_place {
+            if let Err(why) = self.start_compact_in_place(tab_id, &source, "idle offer, compact in place", true, None) {
+                self.auto_failed(tab_id, &offer.session, &why);
+            }
+            return;
+        }
         self.start_auto_handover(tab_id, source, account, None, sampled, in_place);
     }
 
@@ -3331,11 +3548,21 @@ impl AppState {
         use mdshared_ui::infobar::{ActionKind, Hit, InfoBar, Look, Severity, draw_infobar_with};
         const IDLE_ACCEPT: u32 = 1;
         const IDLE_DISMISS: u32 = 2;
-        let Some((_, offer)) = self.shown_idle_offer(now) else { return top };
-        let bar = InfoBar::new(Severity::Info, "", rollover::idle_offer_text(&offer))
+        let Some((tab_id, offer)) = self.shown_idle_offer(now) else { return top };
+        let compact_in_place = self
+            .tabs
+            .get(tab_id)
+            .is_some_and(|t| rollover_compact_in_place(self.config.compact.continue_in(), t, &offer.session));
+        let text = if compact_in_place {
+            rollover::idle_compact_offer_text(&offer)
+        } else {
+            rollover::idle_offer_text(&offer)
+        };
+        let accept = if compact_in_place { "Compact here" } else { "Hand over" };
+        let bar = InfoBar::new(Severity::Info, "", text)
             .closable(false)
             .inline_actions(true)
-            .action_with(IDLE_ACCEPT, "Hand over", ActionKind::Accent)
+            .action_with(IDLE_ACCEPT, accept, ActionKind::Accent)
             .action_with(IDLE_DISMISS, "Continue here", ActionKind::Subtle);
         let bw = (w - 16.0).max(0.0);
         let r = Rect::new(8.0, top + 8.0, bw, bar.height(p, bw));
@@ -3922,8 +4149,9 @@ mod tests {
         let tab = st.tabs.get_mut(id).unwrap();
         let band = rollover::band(1_000_000, 400_000);
         let at = |context, ended| Sample { session: S.into(), ..sample(context, ended) };
-        let hint =
-            |tab: &mut crate::tabs::Tab, s: &Sample, d: Decision| leave_hints(tab, s, &band, &d, (&dir, true, false));
+        let hint = |tab: &mut crate::tabs::Tab, s: &Sample, d: Decision| {
+            leave_hints(tab, s, &band, &d, (&dir, true, false, false))
+        };
         assert_eq!(hint(tab, &at(350_000, false), Decision::Wait), None);
         assert!(!waiting(&dir, S, Hint::Line), "below the window");
         hint(tab, &at(370_000, false), Decision::Wait);
@@ -3963,7 +4191,7 @@ mod tests {
         let band = rollover::band(1_000_000, 400_000);
         let at = |session: &str, context, ended| Sample { session: session.into(), ..sample(context, ended) };
         let hint = |tab: &mut crate::tabs::Tab, s: &Sample, d: Decision, automatic: bool| {
-            leave_hints(tab, s, &band, &d, (&dir, automatic, false))
+            leave_hints(tab, s, &band, &d, (&dir, automatic, false, false))
         };
         // A force an earlier process of the session left is gone at the first look (F67).
         leave(&dir, S, Hint::Force, "").unwrap();
@@ -4067,7 +4295,7 @@ ROLLOVER: READY"
         assert_eq!(small_window_notice(tab, prefs.trigger, &band), None, "once per tab");
         // A note left from a larger window is dropped.
         tab.auto.note = Some(Note::Asked { session: "s".into(), from: 0, at: now });
-        assert!(drop_stale_note(tab, &small, &rollover::Decision::Wait, &band, (true, Instant::now())));
+        assert!(drop_stale_note(tab, &small, &rollover::Decision::Wait, &band, (true, false, Instant::now())));
         // The same tab on a 1M model: the agent mode runs.
         let large = Sample { model: Some("claude-opus-4-6[1m]".into()), context: 950_000, ..small };
         assert_eq!(
@@ -4102,12 +4330,26 @@ ROLLOVER: READY"
         let asked = || Some(Note::Asked { session: "s".into(), from: 0, at: Instant::now() });
         let wait = rollover::Decision::Wait;
         tab.auto.note = asked();
-        assert!(!drop_stale_note(tab, &sample(380_000, false), &wait, &band, (true, Instant::now())), "a running turn");
-        assert!(drop_stale_note(tab, &sample(200_000, true), &wait, &band, (true, Instant::now())), "after a /compact");
+        assert!(
+            !drop_stale_note(tab, &sample(380_000, false), &wait, &band, (true, false, Instant::now())),
+            "a running turn"
+        );
+        assert!(
+            drop_stale_note(tab, &sample(200_000, true), &wait, &band, (true, false, Instant::now())),
+            "after a /compact"
+        );
         tab.auto.note = asked();
         let due = rollover::Decision::AskNote { percent: 41 };
-        assert!(!drop_stale_note(tab, &sample(410_000, true), &due, &band, (true, Instant::now())));
-        assert!(drop_stale_note(tab, &sample(410_000, true), &due, &band, (false, Instant::now())), "asks first now");
+        assert!(!drop_stale_note(tab, &sample(410_000, true), &due, &band, (true, false, Instant::now())));
+        assert!(
+            drop_stale_note(tab, &sample(410_000, true), &due, &band, (false, false, Instant::now())),
+            "asks first now"
+        );
+        tab.auto.note = asked();
+        assert!(
+            drop_stale_note(tab, &sample(410_000, true), &due, &band, (true, true, Instant::now())),
+            "switched to compact in place"
+        );
         assert_eq!(tab.auto.note, None);
     }
 
@@ -5452,6 +5694,211 @@ ROLLOVER: READY",
         // Sleep/wake relaunch preserves the per-tab override.
         let woken = st.tabs.get(a).unwrap().auto.relaunched(true, true);
         assert_eq!(woken.point, Some(HardPoint::Tokens(500_000)));
+    }
+
+    #[test]
+    fn same_session_keeps_force_and_window_hints_without_ask() {
+        use crate::rollover_hook::{leave, waiting};
+        use crate::{tabs::NewTab, term::Term};
+        use rollover::{Decision, Hint};
+        const S: &str = "aaaaaaaa-0000-4000-8000-0000000000c1";
+        let dir = std::env::temp_dir().join(format!("cs-rollover-compact-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(S.into()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        let band = rollover::band(1_000_000, 400_000);
+        let at = |context, ended| Sample { session: S.into(), ..sample(context, ended) };
+
+        // A stale Hint::Ask from before switching to SameSession is withdrawn.
+        leave(&dir, S, Hint::Ask, "40 in-place").unwrap();
+        tab.auto.hook_ask = Some(S.into());
+        assert_eq!(leave_hints(tab, &at(370_000, false), &band, &Decision::Wait, (&dir, true, false, true)), None);
+        assert!(waiting(&dir, S, Hint::Line), "timing window line is left for SameSession");
+        assert!(!waiting(&dir, S, Hint::Ask) && tab.auto.hook_ask.is_none(), "never asks for a note");
+        let line_text = std::fs::read_to_string(dir.join(format!("{S}.line"))).unwrap_or_default();
+        assert!(line_text.contains("compact this session in place"), "{line_text}");
+
+        // Past the threshold: still no Hint::Ask.
+        assert_eq!(leave_hints(tab, &at(400_000, false), &band, &Decision::Wait, (&dir, true, false, true)), None);
+        assert!(!waiting(&dir, S, Hint::Ask), "still no Stop hook ask");
+
+        // Hard limit: Hint::Force IS left with a compaction toast so long turns stop cleanly.
+        let toast =
+            leave_hints(tab, &at(440_000, false), &band, &Decision::Force { percent: 44 }, (&dir, true, false, true));
+        assert!(
+            toast.as_deref().is_some_and(|t| t.starts_with("Automatic compaction:") && t.contains("compacts in place")),
+            "{toast:?}"
+        );
+        assert!(waiting(&dir, S, Hint::Force), "hard-limit force is kept for SameSession");
+
+        // Once the forced turn ends, Hint::Force is withdrawn.
+        leave_hints(tab, &at(441_000, true), &band, &Decision::AskNote { percent: 44 }, (&dir, true, false, true));
+        assert!(!waiting(&dir, S, Hint::Force));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destination_change_resets_forced_so_hard_limit_rearms_force_hint() {
+        use crate::rollover_hook::waiting;
+        use crate::{tabs::NewTab, term::Term};
+        use rollover::{Decision, Hint};
+        const S: &str = "aaaaaaaa-0000-4000-8000-0000000000c9";
+        let scratch = crate::testing::Scratch::created("cs-dest-reset-forced");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let dir = crate::rollover_hook::state_dir(&roots).unwrap();
+        let mut st = AppState::new(Source::Real(roots), Some(false), Default::default());
+        st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(S.into()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let pane =
+            st.new_session_pane(crate::view::model::Source::File(scratch.join("s.jsonl")), scratch.to_path_buf());
+        {
+            let tab = st.tabs.get_mut(id).unwrap();
+            tab.pane = Some(pane);
+            tab.resume_id = Some(S.into());
+        }
+        let band = rollover::band(1_000_000, 400_000);
+        let at = |context| Sample { session: S.into(), ..sample(context, false) };
+
+        // Hard limit reached during FreshSession: Hint::Force written and `forced` set.
+        let tab = st.tabs.get_mut(id).unwrap();
+        assert!(
+            leave_hints(tab, &at(440_000), &band, &Decision::Force { percent: 44 }, (&dir, true, false, false))
+                .is_some()
+        );
+        assert!(waiting(&dir, S, Hint::Force));
+        assert_eq!(tab.auto.forced.as_deref(), Some(S));
+
+        // Destination changes mid-turn: Force file is removed AND `forced` is cleared.
+        st.set_tab_continue_in(Instant::now(), id, Some(ContinueIn::SameSession));
+        assert!(!waiting(&dir, S, Hint::Force), "old Force file removed");
+        assert_eq!(st.tabs.get(id).unwrap().auto.forced, None, "forced flag reset with the file");
+
+        // Next poll still over the hard limit: Force file is written again so the turn still stops.
+        let tab = st.tabs.get_mut(id).unwrap();
+        let toast = leave_hints(tab, &at(445_000), &band, &Decision::Force { percent: 44 }, (&dir, true, false, true));
+        assert!(toast.as_deref().is_some_and(|t| t.contains("compacts in place")), "{toast:?}");
+        assert!(waiting(&dir, S, Hint::Force), "force hint re-armed after destination change");
+    }
+
+    #[test]
+    fn per_tab_continue_in_preserves_state_when_effective_unchanged_and_toasts_when_cancelling_wait() {
+        use crate::rollover_hook::{leave, waiting};
+        use crate::{tabs::NewTab, term::Term};
+        use rollover::Hint;
+        const S: &str = "aaaaaaaa-0000-4000-8000-0000000000ca";
+        let now = Instant::now();
+        let scratch = crate::testing::Scratch::created("cs-tab-continue-unchanged");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let dir = crate::rollover_hook::state_dir(&roots).unwrap();
+        let mut st = AppState::new(Source::Real(roots), Some(false), Default::default());
+        st.config.compact.set_continue_in(ContinueIn::FreshSession);
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some(S.into()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        let pane =
+            st.new_session_pane(crate::view::model::Source::File(scratch.join("s.jsonl")), scratch.to_path_buf());
+        {
+            let tab = st.tabs.get_mut(id).unwrap();
+            tab.pane = Some(pane);
+            tab.resume_id = Some(S.into());
+            tab.auto.set_stamp_and_told_for_test(S, 100, 2);
+            tab.auto.hook_ask = Some(S.into());
+            tab.auto.forced = Some(S.into());
+            tab.auto.kept = Some(Kept {
+                session: S.into(),
+                file: scratch.join("s.jsonl"),
+                stamp: Stamp::covered_to(100),
+                saved: scratch.join("saved.md"),
+                basis: 100,
+                names: ("Old".into(), "New".into()),
+            });
+            tab.auto.background = Some(Waiting {
+                session: S.into(),
+                work: Background::Open(BackgroundWork::Agent),
+                until: now + BACKGROUND_WAIT,
+                paused: false,
+            });
+        }
+        leave(&dir, S, Hint::Line, "fresh line").unwrap();
+
+        // Picking FreshSession explicitly when Settings is already FreshSession leaves effective
+        // destination unchanged: must keep paid summary, background wait, hook state, and files.
+        st.set_tab_continue_in(now, id, Some(ContinueIn::FreshSession));
+        let tab = st.tabs.get(id).unwrap();
+        assert!(tab.auto.kept.is_some(), "paid summary preserved");
+        assert!(tab.auto.background.is_some(), "background wait preserved");
+        assert_eq!(tab.auto.told_stage_for_test(), Some(2), "told preserved");
+        assert_eq!(tab.auto.hook_ask.as_deref(), Some(S), "hook_ask preserved");
+        assert_eq!(tab.auto.forced.as_deref(), Some(S), "forced preserved");
+        assert!(waiting(&dir, S, Hint::Line), "hook file preserved");
+        assert!(st.toasts.find(|t| t.contains("Cancelled: you changed where it continues")).is_none());
+
+        // Switching to a genuinely different effective destination cancels the wait, clears state
+        // and hook files, and emits the "Cancelled" toast.
+        st.set_tab_continue_in(now, id, Some(ContinueIn::SameSession));
+        let tab = st.tabs.get(id).unwrap();
+        assert!(tab.auto.kept.is_none());
+        assert!(tab.auto.background.is_none());
+        assert_eq!(tab.auto.told_stage_for_test(), None);
+        assert_eq!(tab.auto.hook_ask, None);
+        assert_eq!(tab.auto.forced, None);
+        assert!(!waiting(&dir, S, Hint::Line));
+        assert!(
+            st.toasts.find(|t| t == "Cancelled: you changed where it continues.").is_some(),
+            "real destination change cancelling a wait must emit the Cancelled toast"
+        );
+    }
+
+    #[test]
+    fn rearm_after_compact_preserves_background_floor_while_advancing_marker_floor() {
+        use std::io::Write as _;
+        const S: &str = "aaaaaaaa-0000-4000-8000-0000000000c2";
+        let scratch = crate::testing::Scratch::created("cs-rearm-bg-floor");
+        let file = scratch.join(format!("{S}.jsonl"));
+        // Launch a background agent before /compact, plus an old ROLLOVER: READY marker.
+        let pre_compact = format!(
+            "{}{}",
+            launch("toolu_bg1", "agent-bg1"),
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\\n\\nROLLOVER: READY\"}]}}\n"
+        );
+        std::fs::write(&file, pre_compact).unwrap();
+        let pre_end = std::fs::metadata(&file).unwrap().len();
+
+        let mut auto = TabAuto::default();
+        auto.attach(S, || 0, Some(&file), false);
+        assert_eq!(auto.floor(S), 0);
+        assert_eq!(auto.marker_floor(S), 0);
+        assert!(matches!(
+            scan_background(&auto.background_cursor, &file, auto.floor(S), &|| false),
+            Background::Open(BackgroundWork::Agent)
+        ));
+
+        // /compact finishes at pre_end: rearm advances marker_floor but keeps background floor at 0.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":260000,"postTokens":22000}}}}"#
+            )
+            .unwrap();
+        }
+        let post_end = std::fs::metadata(&file).unwrap().len();
+        auto.rearm_after_compact(S, post_end, Some(22_000));
+        assert_eq!(auto.floor(S), 0, "background floor must stay before the pre-compact job");
+        assert_eq!(auto.marker_floor(S), post_end, "marker floor must advance past pre-compact markers");
+        assert!(pre_end < auto.marker_floor(S));
+        assert!(
+            matches!(
+                scan_background(&auto.background_cursor, &file, auto.floor(S), &|| false),
+                Background::Open(BackgroundWork::Agent)
+            ),
+            "pre-compact background work is still tracked after /compact"
+        );
+        // Once the job reports completion after /compact, background work clears.
+        append(&file, &done("agent-bg1", "toolu_bg1"));
+        assert!(matches!(scan_background(&auto.background_cursor, &file, auto.floor(S), &|| false), Background::Clear));
     }
 }
 
