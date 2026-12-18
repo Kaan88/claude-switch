@@ -126,13 +126,14 @@ fn a_hung_child_is_killed_with_what_it_started_without_a_window() {
         },
         10
     ));
+    let grandchild = Watched::new(grandchild.unwrap());
     child.leave();
     std::thread::sleep(Duration::from_millis(500));
     assert!(child.running(), "it does not leave by itself");
     // The end thread's kill: done when it returns, what it started without a window too.
     child.kill_and_wait();
     assert!(!child.running());
-    assert!(!alive(grandchild.unwrap()), "the windowless program it started is ended too");
+    assert!(!grandchild.alive(), "the windowless program it started is ended too");
 }
 
 /// A process that ends while a program it started holds its stdout gives no end of stream, and a
@@ -160,15 +161,17 @@ fn the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open() {
         },
         10
     ));
+    let grandchild = Watched::new(grandchild.unwrap());
     child.drain();
     let before = wakes.load(Ordering::SeqCst);
     let pid = child.pid().unwrap().to_string();
     kill(&pid);
     assert!(wait_for(|| wakes.load(Ordering::SeqCst) > before, 5), "the end wakes the window");
     assert!(child.has_news() && !child.running());
-    assert!(alive(grandchild.unwrap()), "its program still holds the pipe");
+    assert!(grandchild.alive(), "its program still holds the pipe");
+    // Returns once what it ended is gone.
     child.kill_and_wait();
-    assert!(!alive(grandchild.unwrap()));
+    assert!(!grandchild.alive());
 }
 
 #[test]
@@ -215,6 +218,54 @@ fn kill(pid: &str) {
 #[cfg(not(windows))]
 fn kill(pid: &str) {
     let _ = std::process::Command::new("kill").args(["-KILL", pid]).output();
+}
+
+/// A process found running, looked at from then on through a handle of its own on Windows: the
+/// handle keeps its number from going to another process. By number alone, `tasklist` once found
+/// an ended program "alive" in a full run (2026-12-17), where thousands of processes start and
+/// Windows soon gives a free number out again.
+struct Watched {
+    #[cfg(not(windows))]
+    pid: u32,
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl Watched {
+    #[cfg(windows)]
+    fn new(pid: u32) -> Watched {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        // SAFETY: a plain open; a null handle is checked.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!handle.is_null(), "process {pid} could be opened");
+        Watched { handle }
+    }
+
+    #[cfg(not(windows))]
+    fn new(pid: u32) -> Watched {
+        Watched { pid }
+    }
+
+    #[cfg(windows)]
+    fn alive(&self) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the handle is open and ours; a zero timeout only asks whether it has ended.
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
+    }
+
+    #[cfg(not(windows))]
+    fn alive(&self) -> bool {
+        alive(self.pid)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Watched {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and ours.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+    }
 }
 
 /// The name of a running process (`fake-claude`), or empty.

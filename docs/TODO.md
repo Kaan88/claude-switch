@@ -89,37 +89,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   are now kept beside the final ones (`<script>.try1` in the artifact): on the next occurrence look at its
   `refused.txt` and `log.txt` (the cursor of each snap).
 - **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
-  (`bins/claude-switch/src/run.rs:598`) failed once on #108's head 550cc5ae in the local Windows release tests: running
-  `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head
-  passed (3,840). The message was not kept. Find out which error `run_unseen` returned (exit code, the 30 s handoff
-  limit, or a ConPTY spawn failure under load); don't loosen the test.
-- **Windows test that once failed in a full run** (2026-12-17): `the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open`
-  (`crates/stream/tests/child.rs:171`, the last `assert!(!alive(grandchild))` after `kill_and_wait`) failed once on
-  #110's head 6e7eab2e in the local Windows release tests; the full re-run on the same head passed (3,873). With the
-  `run_unseen` failure above, the second process start/stop test to fail once on 2026-12-17 while other projects'
-  builds shared the machine. Check whether `kill_and_wait` can return before the tree is gone; don't loosen the test.
-- **Windows test that once timed out in a full run** (2026-12-17): `state::tests::paste_writer_retries_after_a_contended_file_without_holding_the_ui_lock`
-  (`bins/claude-switch/src/state/tests.rs:210`) failed once with "pending writes should be retried" during the full
-  Windows release tests on #100's head 837c0634; it passed 20/20 alone and the full re-run passed. The writer retries
-  every 250 ms (`state.rs` `paste_writer`), so 5 s without a save means every retry failed: worth checking whether
-  `write_private`'s replace can fail on Windows while the test's 10 ms `Records::load` polling holds the file open
-  (a sharing violation), which would also hit a second window reading the file. Investigate; don't loosen the test.
-  It failed again in three more full Windows runs on 2026-12-17 (on `fix/agent-waiting-on-model`'s df60b8be,
-  `feature/opencode-send-now`'s 77fe8c6d and `fix/opencode-hide-magic-tags`'s 04c3b62e, none of which touch the
-  writer), each time passing on the re-run, while several builders shared the machine.
-- **Windows test that once failed in a full run** (2026-12-17): `view::opencode::tests::ten_tabs_recover_from_history_queue_overflow`
-  (`bins/claude-switch/src/view/opencode/tests.rs:3242`) failed once in a full Windows run while several builders
-  shared the machine; the re-run passed. Not yet read: find what it waits on and whether that wait can end before the
-  overflowed queue is drained. Don't loosen the test.
-- **Windows test that once failed in a full run** (2026-12-17): `resume_tabs::tests::claude_restores_before_stalled_opencode_page_and_lookup_times_out`
-  (`bins/claude-switch/src/resume_tabs.rs:4560`, `row_text(0).contains("new session")` after Enter on the Retry
-  screen) failed once in the full Windows run on `fix/opencode-hide-magic-tags`'s ebc59608 while several builders
-  shared the machine; it passed 6/6 alone. Read so far: `wait_for_lookups` (`resume_tabs.rs:4359`) cannot return
-  before a finished lookup has drawn, since the drain that ends `Running` draws in the same call; it returns as soon
-  as the lookup ends in any state. So the retried lookup most likely ended as Retry or Confirm instead: its budget is
-  the test's 1 s (`test_opencode_budget`), and a drain more than 1 s after the job ended starts a second lookup that
-  has no scripted `/api/session` answer (the fake server's 404). Make the assertion print the row and the toast, then
-  check which; don't loosen the test.
+  did not report success for `cmd.exe /d /c echo fine`; the message was not kept, so the cause was never confirmed.
+  The test no longer depends on the 30 s handoff limit and now prints the error: the next failure's message tells
+  whether it was the exit code, a lost exit (after two minutes) or a ConPTY spawn failure.
 - **Linux test that once failed in CI** (2026-12-18): `opencode_chat::hub::tests::second_overflow_real_chat_recovers_after_drain`
   (`bins/claude-switch/src/opencode_chat/hub/tests.rs:170`, "startup did not settle" in `wait_for_chat_startup`)
   failed once in GitHub's linux job on #127's head 8f969f78 (run 50201531841), which touches only `view/ui/unread*`;

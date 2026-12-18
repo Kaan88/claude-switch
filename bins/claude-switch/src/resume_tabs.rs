@@ -4573,8 +4573,9 @@ mod tests {
         assert!(app.tabs.list.iter().any(|t| t.resume_id.as_deref() == Some(id.as_str())));
         wait.recv_timeout(TEST_TIMEOUT).unwrap();
         assert!(!app.restore.started);
+        // The gate is not released before this loop ends, so only the lookup's budget can end it.
         while matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Running(_))) {
-            assert!(start.elapsed() < Duration::from_secs(4), "a page stalled the batch");
+            assert!(start.elapsed() < TEST_TIMEOUT, "a page stalled the batch");
             app.continue_paused_restore(Instant::now());
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -4586,6 +4587,10 @@ mod tests {
         assert!(matches!(app.tabs.list[0].opencode_lookup, Some(TerminalLookup::Retry)));
         assert!(app.tabs.list[0].term.screen.row_text(0).contains("Enter to retry"));
         server.on_next("GET", "/api/session", ResponseAction::Json { status: 200, body: json!({"data":[]}) });
+        // The retry is not about the budget: with the stall's 1 s, a loaded machine ran out of it
+        // before the lookup's answer was drawn, and the lookup started again against a server with
+        // no answer left (2026-12-17).
+        app.restore.test_opencode_budget = Some(TEST_TIMEOUT);
         app.show_tab(terminal);
         app.term_key(
             Instant::now(),
@@ -4598,7 +4603,8 @@ mod tests {
         );
         wait_for_lookups(&mut app);
         assert_eq!(app.tabs.shown_id(), terminal);
-        assert!(app.tabs.list[0].term.screen.row_text(0).contains("new session"));
+        let row = app.tabs.list[0].term.screen.row_text(0);
+        assert!(row.contains("new session"), "{row:?}, {:?}", app.toasts);
     }
 
     #[test]

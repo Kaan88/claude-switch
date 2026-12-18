@@ -207,9 +207,12 @@ fn settings_changed_again_while_a_save_runs_are_saved_on_top_of_it() {
     assert!(s.info.as_ref().is_none_or(|i| i.severity() != Severity::Error), "no refusal");
 }
 
+/// Stepped through the writer's back-off, never by the clock: on a loaded machine full runs went
+/// past the 5 s the test used to wait for the save (each save flushes the file to disk).
 #[test]
 fn paste_writer_retries_after_a_contended_file_without_holding_the_ui_lock() {
     use claude_switch_core::pastes::Records;
+    use std::sync::mpsc;
     let scratch = crate::testing::Scratch::created("sent-pastes-writer");
     let path = scratch.join("sent-pastes.json");
     let lock = claude_switch_core::hold_lock(&scratch.join("sent-pastes.json.lock")).unwrap();
@@ -217,21 +220,36 @@ fn paste_writer_retries_after_a_contended_file_without_holding_the_ui_lock() {
     let now = 10;
     let ranges: Vec<_> = std::iter::once(0..1).collect();
     records.lock().unwrap().record("session", 10, &ranges, now);
-    let writer = super::paste_writer(path.clone(), records.clone());
+    // Each save attempt reports how it went; a failed one's back-off waits for the test's go.
+    let (attempt, attempts) = mpsc::channel();
+    let (go, gate) = mpsc::channel::<()>();
+    let (writer, thread) = super::paste_writer_with(path.clone(), records.clone(), move |saved| {
+        attempt.send(saved).unwrap();
+        if !saved {
+            let _ = gate.recv();
+        }
+    });
     writer.send(()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(350));
+    // The first save found the file locked and backs off, holding no lock of the window's.
+    assert_eq!(attempts.recv(), Ok(false));
     assert!(!path.exists());
     records.lock().unwrap().record("session", 20, &ranges, now);
     // A retry snapshots the latest records even without another wake.
     drop(lock);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // A retry may still fail for a moment (a virus scanner holding the new file); the writer
+    // goes on, as it did 20 times in the 5 s the test used to give it.
+    let mut retries = 0;
     loop {
-        let saved = Records::load(&path);
-        if saved.ranges("session", 20).is_some() {
-            assert_eq!(saved.ranges("session", 10), Some(ranges.as_slice()));
+        go.send(()).unwrap();
+        retries += 1;
+        if attempts.recv().unwrap() {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "pending writes should be retried");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(retries < 20, "pending writes should be retried");
     }
+    drop(writer);
+    thread.join().unwrap();
+    let saved = Records::load(&path);
+    assert_eq!(saved.ranges("session", 20), Some(ranges.as_slice()), "the retry saved the latest records");
+    assert_eq!(saved.ranges("session", 10), Some(ranges.as_slice()));
 }

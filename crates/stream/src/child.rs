@@ -571,6 +571,9 @@ mod job {
     /// How long after the process list the window list is taken: a window a program was opening
     /// as the list was taken has this long to show.
     const WINDOW_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+    /// How long [`Job::end_windowless`] waits, at most, for the processes it ended to be gone, as
+    /// Unix waits for the group to empty.
+    const END_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
     /// `ProcessConsoleHostProcess` of `NtQueryInformationProcess`: the pid of the process hosting
     /// a process's console (its low two bits are flags).
     const CONSOLE_HOST_CLASS: i32 = 49;
@@ -679,7 +682,10 @@ mod job {
 
         /// Ends what `crate::spare::to_end` allows of the job, Claude Code (`claude`) being ended
         /// already: the process list first, the window list after a short wait, each process
-        /// checked to be the job's on its own handle before it is ended. Blocks for the wait.
+        /// checked to be the job's on its own handle before it is ended. Blocks for the wait, and
+        /// then until each process it ended is gone: `TerminateProcess` only starts the end, so a
+        /// caller that returned at once could still find the process running (a loaded machine
+        /// showed it, 2026-12-17). That second wait is bounded by [`END_LIMIT`].
         pub fn end_windowless(&self, claude: u32) {
             if self.0.is_null() {
                 return;
@@ -691,12 +697,20 @@ mod job {
             let procs = processes();
             std::thread::sleep(WINDOW_GRACE);
             let windowed = windowed_pids();
+            let mut ended = Vec::new();
             for pid in crate::spare::to_end(claude, &procs, &job, &windowed) {
-                let Some(h) = open(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION) else { continue };
-                if self.holds(&h) {
-                    // SAFETY: an open handle to a process of this job.
-                    unsafe { TerminateProcess(h.0, 1) };
+                let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+                let Some(h) = open(pid, access) else { continue };
+                // SAFETY: an open handle to a process of this job.
+                if self.holds(&h) && unsafe { TerminateProcess(h.0, 1) } != 0 {
+                    ended.push(h);
                 }
+            }
+            let end = std::time::Instant::now() + END_LIMIT;
+            for h in ended {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                // SAFETY: the handle is open and has SYNCHRONIZE access.
+                unsafe { WaitForSingleObject(h.0, u32::try_from(left.as_millis()).unwrap_or(u32::MAX)) };
             }
         }
     }
