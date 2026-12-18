@@ -133,6 +133,8 @@ pub struct Pane {
     working: working::Working,
     cwd: PathBuf,
     next: Option<Instant>,
+    /// When a hidden tab whose mark turns reads its records next (`chat::input`, `MARK_POLL`).
+    mark_next: Option<Instant>,
     _demo: Option<crate::demo::Transcript>,
 }
 
@@ -477,6 +479,83 @@ impl Pane {
         self.named_ms
     }
 
+    /// Tests outside the view: a background shell as the records give it, running or ended.
+    #[cfg(test)]
+    pub(crate) fn set_background_shell(&mut self, id: &str, running: bool) {
+        use claude_switch_core::transcript::{BackgroundShell, ItemId, ShellKind, ShellStatus};
+        let status = if running { ShellStatus::Running } else { ShellStatus::Finished(Some(0)) };
+        match self.model.shells.iter_mut().find(|s| s.id == id) {
+            Some(shell) => shell.status = status,
+            None => self.model.shells.push(BackgroundShell {
+                kind: ShellKind::Command,
+                tool: ItemId { offset: u64::MAX / 2, block: 0 },
+                id: id.into(),
+                command: id.into(),
+                output: String::new(),
+                status,
+                start_ms: None,
+                end_ms: None,
+            }),
+        }
+        self.model.recount();
+    }
+
+    /// Tests outside the view: a background monitor, running, started at `start_ms`.
+    #[cfg(test)]
+    pub(crate) fn push_monitor(&mut self, id: &str, start_ms: i64) {
+        use claude_switch_core::transcript::{BackgroundShell, ItemId, ShellKind, ShellStatus};
+        self.model.shells.push(BackgroundShell {
+            kind: ShellKind::Monitor { expires_ms: None },
+            tool: ItemId { offset: u64::MAX / 2, block: 0 },
+            id: id.into(),
+            command: id.into(),
+            output: String::new(),
+            status: ShellStatus::Running,
+            start_ms: Some(start_ms),
+            end_ms: None,
+        });
+        self.model.recount();
+    }
+
+    /// Tests outside the view: an MCP task and a background agent's launch with no end recorded,
+    /// both started at `start_ms`.
+    #[cfg(test)]
+    pub(crate) fn push_open_tasks(&mut self, start_ms: Option<i64>) {
+        use claude_switch_core::transcript::{ItemId, LaunchKind, Launched, McpStatus, McpTask};
+        let tool = ItemId { offset: u64::MAX / 2, block: 0 };
+        self.model.mcp_tasks.push(McpTask {
+            tool,
+            id: "task".into(),
+            job: "job".into(),
+            name: "workers/run".into(),
+            worker_call: None,
+            status: McpStatus::Running,
+            start_ms,
+            end_ms: None,
+            summary: None,
+            result: None,
+            expires_ms: None,
+        });
+        self.model.launched.push(Launched {
+            at: tool,
+            id: "agent".into(),
+            kind: LaunchKind::Agent,
+            open: true,
+            workflow: None,
+            start_ms,
+            end: None,
+        });
+        self.model.recount();
+    }
+
+    /// Tests outside the view: the Claude Code process the tab runs started at this time (Unix
+    /// ms), or `None` once it exited.
+    #[cfg(test)]
+    pub(crate) fn set_process(&mut self, started: Option<i64>) {
+        use agent_status::Parent;
+        self.model.set_agent_parent(started.map_or(Parent::Exited, Parent::Running));
+    }
+
     /// See [`Pane::attached_at`]: `None` until the session is verified.
     pub(crate) fn attached_at(&self) -> Option<u64> {
         self.attached_at
@@ -752,6 +831,7 @@ impl AppState {
             working: Default::default(),
             cwd,
             next: None,
+            mark_next: None,
             _demo: None,
             chat,
         }

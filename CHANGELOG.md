@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Tab marks keep turning while background work runs.** After a turn ends, a Claude tab's star keeps turning, slower and with a smaller pulse, while its background shells, monitors, subagents or MCP tasks still run, and stops when they end; an OpenCode chat's ball stays lit, dimmer, while a shell or script runs on. The tooltip says "Background work runs".
 - **Compact in place ("This tab, same session").** Settings › Handovers and the per-tab Hand over at… menu now offer **This tab, same session**, which runs `/compact` through the slash-command gate without starting a new session so Chrome tab groups and background jobs stay attached; token handover steps extend to 1M with model-specific per-tab hints, and **Claude Code's own compaction** reflects the account's `autoCompactEnabled` setting.
 - Answers and messages are drawn with the same text renderer as the rest of the window: on Windows through DirectWrite, with glyphs fitted to the pixel grid vertically and slanted italics in fonts that have no italic. Text in the chat may look slightly different.
 - On Windows, the title bar keeps Switch's light or dark look after any Windows settings change; it went back to the system's mode.

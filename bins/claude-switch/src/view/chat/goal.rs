@@ -785,6 +785,25 @@ pub(super) fn live_shells(
     pane.model.shells.iter().filter(move |s| !s.is_monitor() && s.tool.offset >= from && pane.model.shell_running(s))
 }
 
+/// Background work the tab's mark turns for (`Tab::busy`): a subagent, a background shell or
+/// monitor, an MCP task or a launch that has not reported, each only while the Claude Code the tab
+/// runs can still report it. [`background_hold`] stays wider for sleep, a move and the goal: an
+/// unfinished task from before a resume or a restart holds those, as its end is not known, but it
+/// never turns the star (the side panel says "Unknown" or "Not reported").
+pub(crate) fn mark_background(pane: &crate::view::Pane) -> bool {
+    let model = &pane.model;
+    let from = pane.attached_at().unwrap_or(0);
+    // The root conversation's monitors whatever is selected, bounded as `live_shells` is.
+    let roots = if model.agent.is_some() { &model.root_shells } else { &model.shells };
+    agents_running(pane)
+        || live_shells(pane).next().is_some()
+        || roots.iter().any(|s| s.is_monitor() && s.tool.offset >= from && model.shell_running(s))
+        || model.mcp_tasks.iter().any(|task| task.tool.offset >= from && model.mcp_running(task))
+        || model.launched.iter().any(|task| {
+            task.at.offset >= from && model.live_parent_since(task.start_ms) && launched_open(model, task) == Some(true)
+        })
+}
+
 /// Counted from the root conversation whatever is selected: a monitor there may wake Claude while
 /// a subagent is shown.
 pub(crate) fn running_monitors(pane: &crate::view::Pane) -> usize {

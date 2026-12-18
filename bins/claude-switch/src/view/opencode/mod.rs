@@ -3182,6 +3182,17 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
     out
 }
 
+impl OpenCodePane {
+    /// A connected, loaded session that is still there: its run state and shells can be believed.
+    fn live_session(&self) -> bool {
+        self.attached()
+            && !self.status.deleted
+            && !self.status.session_missing
+            && !self.status.history_failed
+            && self.status.session.as_deref().is_some_and(crate::opencode_chat_tab::valid_id)
+    }
+}
+
 impl ChatPane for OpenCodePane {
     #[cfg(test)]
     fn reading_offset(&self) -> Option<f32> {
@@ -3445,14 +3456,15 @@ impl ChatPane for OpenCodePane {
 
     fn drain(&mut self, now: Instant) -> Drained {
         let before_title = self.title().map(str::to_owned);
-        let before_running = self.running();
+        let before_running = (self.running(), self.background_running());
         let before_attach = self.attach();
         let before_draft = self.composer.saved_draft().clone();
         let changed = OpenCodePane::drain(self);
         if !changed {
             return Drained::default();
         }
-        let strip = self.title().map(str::to_owned) != before_title || self.running() != before_running;
+        let strip = self.title().map(str::to_owned) != before_title
+            || (self.running(), self.background_running()) != before_running;
         let save = self.attach() != before_attach || self.composer.saved_draft() != &before_draft;
         let actions = self.session_actions(now);
         Drained { changed, strip, save, actions }
@@ -3481,12 +3493,11 @@ impl ChatPane for OpenCodePane {
 
     fn running(&self) -> bool {
         // A lost link leaves the last run state in place until the next sync.
-        self.attached()
-            && !self.status.deleted
-            && !self.status.session_missing
-            && !self.status.history_failed
-            && self.status.session.as_deref().is_some_and(crate::opencode_chat_tab::valid_id)
-            && matches!(self.status.run, RunState::Running | RunState::Stopping)
+        self.live_session() && matches!(self.status.run, RunState::Running | RunState::Stopping)
+    }
+
+    fn background_running(&self) -> bool {
+        self.live_session() && self.status.panels.shells.iter().any(|shell| shell.state.active())
     }
 
     fn awaiting_checkpoint(&self) -> bool {

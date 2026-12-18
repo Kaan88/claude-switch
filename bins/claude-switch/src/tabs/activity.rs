@@ -12,7 +12,20 @@ use std::time::{Duration, Instant};
 
 pub(crate) const TIMER: &str = "tab-activity";
 const STEP: Duration = Duration::from_millis(50);
+/// The step while every moving mark is background work's: its 3 s cycle has ten glyphs.
+const SLOW_STEP: Duration = Duration::from_millis(150);
 const CYCLE: Periodic = Periodic::new(Duration::from_millis(1500));
+/// Background work only: half the pace of a turn.
+const SLOW: Periodic = Periodic::new(Duration::from_millis(3000));
+/// How much of a turn's pulse and light background work shows.
+const DIM: f32 = 0.5;
+
+/// Where the marks are in their cycles: a turn's and background work's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Phase {
+    turn: f32,
+    background: f32,
+}
 
 #[derive(Default)]
 pub(crate) struct Activity {
@@ -22,9 +35,25 @@ pub(crate) struct Activity {
     pub(super) elapsed: Duration,
 }
 
+impl Phase {
+    /// Both cycles at `t`, for drawing a mark at one moment.
+    #[cfg(test)]
+    pub(super) fn at(t: f32) -> Self {
+        Self { turn: t, background: t }
+    }
+}
+
 impl Activity {
-    pub(super) fn phase(&self, motion: bool) -> f32 {
-        if motion && !self.paused { CYCLE.at(self.elapsed) } else { 0.45 }
+    pub(super) fn phase(&self, motion: bool) -> Phase {
+        if motion && !self.paused {
+            Phase { turn: CYCLE.at(self.elapsed), background: SLOW.at(self.elapsed) }
+        } else {
+            Phase { turn: 0.45, background: 0.45 }
+        }
+    }
+
+    pub(super) fn step(&self) -> Duration {
+        if self.marks.iter().all(|(_, m)| m.background) { SLOW_STEP } else { STEP }
     }
 
     /// True when the visible moving marks need one final still frame.
@@ -39,7 +68,8 @@ impl Activity {
             self.next = None;
             self.elapsed = Duration::ZERO;
         } else {
-            self.next.get_or_insert(now + STEP);
+            let step = self.step();
+            self.next.get_or_insert(now + step);
         }
         self.next
     }
@@ -101,15 +131,17 @@ impl Tabs {
             return;
         }
         // Count from the tick, so waiting for presentation doesn't add to the period.
-        self.activity.next = Some(cx.now() + STEP);
-        self.activity.elapsed += STEP;
+        let step = self.activity.step();
+        self.activity.next = Some(cx.now() + step);
+        self.activity.elapsed += step;
         if let Some(bounds) = self.activity.bounds() {
-            let current = self
-                .activity
-                .marks
-                .iter()
-                .all(|(id, _)| self.get(*id).is_some_and(|t| t.working(self.active == Some(*id))));
-            // A mark that stopped working is drawn by the full strip, not the animation.
+            // Also redrawn whole when a turn ends into background work, or background work
+            // becomes a turn: the mark changes its pace and strength. A mark that stopped
+            // working is drawn by the full strip, not the animation.
+            let current = self.activity.marks.iter().all(|(id, m)| {
+                self.get(*id).and_then(|t| t.busy(self.active == Some(*id))).map(|b| b == Busy::Background)
+                    == Some(m.background)
+            });
             cx.request_redraw(if current { bounds } else { strip_rect(TITLE_H, cx.size().0) });
         }
     }
@@ -152,6 +184,8 @@ pub(crate) struct Mark {
     pub(super) under: Rgb,
     pub(super) ink: Rgb,
     pub(super) working: bool,
+    /// Working on background work only ([`Busy::Background`]).
+    pub(super) background: bool,
     pub(super) waiting: bool,
 }
 
@@ -166,15 +200,16 @@ impl Mark {
         Rect::new(self.x - 8., self.y - 8., 16., 16.)
     }
 
-    pub(super) fn paint(self, p: &mut Painter, pal: &Palette, phase: f32) {
+    pub(super) fn paint(self, p: &mut Painter, pal: &Palette, phase: Phase) {
+        let (phase, glow) = if self.background { (phase.background, DIM) } else { (phase.turn, 1.) };
         let r = self.square();
         p.fill(r, self.under);
         match self.icon {
             Icon::Sessions => p.icon(glyph::OUTLINE, 13., self.x, self.y, self.ink),
             Icon::Terminal => p.icon(crate::opencode_tab::GLYPH, 13., self.x, self.y, self.ink),
             Icon::Dot(c) => p.rbox(Rect::new(self.x - 4.5, self.y - 4.5, 9., 9.), 4.5, c),
-            Icon::OpenCode => sphere(p, r, self.working.then_some(phase)),
-            Icon::Claude(c) => star(p, r, c, self.under, self.working.then_some(phase)),
+            Icon::OpenCode => sphere(p, r, self.working.then_some((phase, glow))),
+            Icon::Claude(c) => star(p, r, c, self.under, self.working.then_some((phase, glow))),
         }
         if self.waiting {
             let offset = if matches!(self.icon, Icon::Terminal | Icon::Dot(_)) { 0. } else { 2. };
@@ -186,14 +221,15 @@ impl Mark {
 // A fixed grid projected onto a hemisphere. Two broad moving lights change the
 // intensities, never the positions. Keep the pitch around three device pixels.
 // Without a phase the ball is unlit: the same tiles and rim under a faint even
-// light, so an idle OpenCode tab keeps the working ball's size and place.
-fn sphere(p: &mut Painter, r: Rect, phase: Option<f32>) {
+// light, so an idle OpenCode tab keeps the working ball's size and place. The
+// glow beside the phase scales the lights: background work lights it half as much.
+fn sphere(p: &mut Painter, r: Rect, phase: Option<(f32, f32)>) {
     let (l, t, right, bottom) = p.dev_rect(r);
     let radius = (right - l) as f32 / 2.;
     let half_grid = (radius / 3.3).floor();
-    let lights = phase.map(|phase| {
+    let lights = phase.map(|(phase, glow)| {
         let angle = TAU * phase;
-        ((angle - 2.4).sin_cos(), (2. * angle + 0.7).sin_cos())
+        (((angle - 2.4).sin_cos(), (2. * angle + 0.7).sin_cos()), glow)
     });
     for j in t..bottom {
         for i in l..right {
@@ -214,7 +250,9 @@ fn sphere(p: &mut Painter, r: Rect, phase: Option<f32>) {
             let dot = (0.53 + 0.49 * z + 0.5 - gap(x).hypot(gap(y))).clamp(0., 1.);
             let spot = |a: f32, b: f32, k: f32| (-k * ((x - a).powi(2) + (y - b).powi(2))).exp();
             let light = match lights {
-                Some(((sy, sx), (hy, hx))) => spot(0.52 * sx, 0.46 * sy, 3.8) + 0.62 * spot(-0.62 * hx, 0.56 * hy, 6.),
+                Some((((sy, sx), (hy, hx)), glow)) => {
+                    glow * (spot(0.52 * sx, 0.46 * sy, 3.8) + 0.62 * spot(-0.62 * hx, 0.56 * hy, 6.))
+                }
                 None => UNLIT,
             };
             let rim = (1. - z).powi(2) * (110. - 55. * (x + y));
@@ -228,13 +266,32 @@ fn sphere(p: &mut Painter, r: Rect, phase: Option<f32>) {
 /// The even light on the idle ball.
 const UNLIT: f32 = 0.15;
 
-fn star(p: &mut Painter, r: Rect, c: Rgb, under: Rgb, phase: Option<f32>) {
-    let (glyph, pulse) = match phase {
-        Some(t) => {
+/// How far towards its legible colour a star's ink goes at no pulse. Background work's pulse is
+/// half a turn's, so it starts a little higher: on average it is as strong as the idle star, and
+/// its slower pace and smaller pulse tell it apart.
+const TURN_INK: f32 = 0.88;
+const BACKGROUND_INK: f32 = 0.9;
+
+/// The star's ink at `pulse` (0 to 1).
+pub(super) fn star_ink(c: Rgb, under: Rgb, base: f32, pulse: f32) -> Rgb {
+    mix(under, mdshared_ui::tokens::legible(c, under, 4.0), base + 0.12 * pulse)
+}
+
+/// The lowest ink background work draws its star with.
+#[cfg(test)]
+pub(super) fn background_ink(c: Rgb, under: Rgb) -> Rgb {
+    star_ink(c, under, BACKGROUND_INK, 0.)
+}
+
+// The glow beside the phase scales the pulse: background work turns a smaller star.
+fn star(p: &mut Painter, r: Rect, c: Rgb, under: Rgb, phase: Option<(f32, f32)>) {
+    let (glyph, pulse, base) = match phase {
+        Some((t, glow)) => {
             let glyphs = ["✢", "✳", "✶", "✻", "✽", "✽", "✻", "✶", "✳", "✢"];
-            (glyphs[(t * 10.) as usize % 10], 0.5 - 0.5 * (TAU * t).cos())
+            let base = if glow < 1. { BACKGROUND_INK } else { TURN_INK };
+            (glyphs[(t * 10.) as usize % 10], glow * (0.5 - 0.5 * (TAU * t).cos()), base)
         }
-        None => ("✳", 0.55),
+        None => ("✳", 0.55, TURN_INK),
     };
     let size = 15. + 3. * pulse;
     // A glyph's line box is not its ink: centre the ink itself, on whole device
@@ -244,8 +301,7 @@ fn star(p: &mut Painter, r: Rect, c: Rgb, under: Rgb, phase: Option<f32>) {
     let y = (r.cy() * p.scale - oy).round();
     let clip = p.clip(r);
     let origin = p.offset(x / p.scale, y / p.scale);
-    let ink = mdshared_ui::tokens::legible(c, under, 4.0);
-    stamp(p, glyph, size, mix(under, ink, 0.88 + 0.12 * pulse));
+    stamp(p, glyph, size, star_ink(c, under, base, pulse));
     p.restore_offset(origin);
     p.restore(clip);
 }

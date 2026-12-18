@@ -78,14 +78,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
     call's answer ("started job_… on worker …"), show the job from its bridge state file in the working line and
     the background list, and link it to the Workers tab.
 
-- **Claude's tab mark should turn while background work runs** (owner, 2026-12-18, later). Today the star turns
-  only while a turn runs (`Tab::working`, `tabs.rs:192`: the chat gate's `turn_running()` or `attention.working`),
-  so it stops as soon as a turn ends, even with background shells, subagents or monitors still going. The owner
-  finds the mark not very useful that way. Also turn it while the session has background work open; Switch already
-  tracks that for handovers (`BackgroundWatch` in `auto_handover.rs`). Decide whether background-only work looks
-  different from a running turn (for example a slower turn), and do the same for OpenCode tabs if they have
-  background work.
-
 - **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
@@ -478,6 +470,12 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Claude's tab mark turns while background work runs** (owner, 2026-12-18; `Tab::busy`, DESIGN.md "Terminal
+  tabs"). After a turn the star keeps turning, at half the pace with half the pulse, while the session has
+  background work the running Claude Code can still report (`goal::mark_background`: shells, monitors, subagents,
+  MCP tasks, unreported launches; a JSON tab's own count); an OpenCode chat's ball stays lit, dimmer, while its side
+  panel lists a running shell or script. A hidden Claude terminal tab whose mark turns reads its records every 3 s.
+  Checked by unit tests and offscreen frames.
 - **Orphaned picture files from a crashed secondary window** (2026-12-17, done 2026-12-18). A first window's start
   now also removes the picture and overflow parts of a second window that died before its first tabs file, with or
   without its lock file, while it holds that window's lock and the tabs file is still missing

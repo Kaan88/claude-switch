@@ -172,6 +172,8 @@ impl AppState {
                                 if let Some(chat) = &tab.opencode_chat {
                                     let tip = if chat.running() {
                                         "OpenCode is working · closing this tab leaves it running"
+                                    } else if chat.background_running() {
+                                        "OpenCode shells or scripts run on · closing this tab leaves them running"
                                     } else if chat.unsent_count() > 0 {
                                         "Unsent message waiting · closing asks first"
                                     } else {
@@ -179,7 +181,10 @@ impl AppState {
                                     };
                                     return Some(tip.to_owned());
                                 }
-                                let working = tab.working(self.tabs.active == Some(id)).then_some("Claude is working");
+                                let working = tab.busy(self.tabs.active == Some(id)).map(|busy| match busy {
+                                    crate::tabs::Busy::Turn => "Claude is working",
+                                    crate::tabs::Busy::Background => "Background work runs",
+                                });
                                 let with_state = |tip: &str| match working {
                                     Some(state) => format!("{tip} · {state}"),
                                     None => tip.to_owned(),

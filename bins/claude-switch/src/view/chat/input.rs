@@ -13,6 +13,8 @@ use crate::view::model::Model;
 
 const SUBMISSION_POLL: Duration = Duration::from_millis(250);
 const RENAME_NOTICE_POLL: Duration = Duration::from_secs(1);
+/// How often a hidden tab whose mark turns reads its records (`Tab::busy`).
+const MARK_POLL: Duration = Duration::from_secs(3);
 
 pub fn layout_shortcut(name: &KeyName, mods: Mods, palette: bool, session_tab: bool) -> bool {
     palette && session_tab && *name == KeyName::F(6) && mods.none()
@@ -412,7 +414,7 @@ impl AppState {
         }
         let window_allows_writes = self.chat_window_allows_writes(minimized);
         let shown_reader = !minimized && self.session_visible(cx.size().0);
-        if self.progress_chat_tabs_with_reader(now, window_allows_writes, shown_reader) {
+        if self.progress_chat_tabs_with_reader(now, window_allows_writes, shown_reader, !minimized) {
             cx.request_redraw_all();
         }
         if self.handover_reads_tick(now, window_allows_writes) {
@@ -460,6 +462,8 @@ impl AppState {
                 cx.wake_at(now + SUBMISSION_POLL);
             } else if tab.watches_rename_notice(now) && (Some(tab.id) != active || !shown_reader) {
                 cx.wake_at(pane.next.filter(|at| *at > now).unwrap_or(now + RENAME_NOTICE_POLL));
+            } else if !minimized && Some(tab.id) != active && tab.stream.is_none() && tab.working(false) {
+                cx.wake_at(pane.mark_next.filter(|at| *at > now).unwrap_or(now + MARK_POLL));
             }
             if let Some(deadline) = submission::stage_deadline(&pane.chat, now) {
                 cx.wake_at(deadline);
@@ -480,13 +484,21 @@ impl AppState {
 
     #[cfg(test)]
     pub(super) fn progress_chat_tabs(&mut self, now: Instant, window_allows_writes: bool) -> bool {
-        self.progress_chat_tabs_with_reader(now, window_allows_writes, true)
+        self.progress_chat_tabs_with_reader(now, window_allows_writes, true, true)
     }
 
-    fn progress_chat_tabs_with_reader(&mut self, now: Instant, window_allows_writes: bool, shown_reader: bool) -> bool {
+    /// `mark_reads`: the window is not minimized, so hidden tabs' turning marks are seen.
+    fn progress_chat_tabs_with_reader(
+        &mut self,
+        now: Instant,
+        window_allows_writes: bool,
+        shown_reader: bool,
+        mark_reads: bool,
+    ) -> bool {
         let active = self.tabs.active;
         let menus_off = !self.config.chat.answer_menus;
         let mut redraw = false;
+        let mut followed = false;
         for tab in &mut self.tabs.list {
             let shown = Some(tab.id) == active;
             if let Some(pane) = &mut tab.pane
@@ -515,6 +527,20 @@ impl AppState {
                 || tab.rollover_watches()
                 || super::limit_wait::watches(tab, self.config.chat.continue_after_limit);
             if !shown && !work && !notice && !goal {
+                // A hidden tab's mark turns on what its records said when last read (otherwise
+                // every 30 s, `memory_due`): while it turns they are read every few seconds, so
+                // background work a turn started is known when it ends, and its end soon after.
+                if mark_reads
+                    && tab.working(false)
+                    && tab.pane.as_ref().is_some_and(|p| p.mark_next.is_none_or(|at| at <= now))
+                {
+                    let before = tab.busy(false);
+                    followed |= super::goal::refresh_for_memory(tab, now);
+                    if let Some(pane) = tab.pane.as_mut() {
+                        pane.mark_next = Some(now + MARK_POLL);
+                    }
+                    redraw |= before != tab.busy(false);
+                }
                 continue;
             }
             let Some(pane) = &mut tab.pane else { continue };
@@ -656,6 +682,11 @@ impl AppState {
             if self.record_pastes(session.as_deref(), found) && shown {
                 redraw = true;
             }
+        }
+        if followed {
+            // A hidden tab went on in another session: the list shows it so (as in `memory_due`).
+            self.rebuild_view();
+            redraw = true;
         }
         redraw
     }
