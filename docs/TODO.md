@@ -80,7 +80,14 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 - **Flaky `blocked` compat recording on 2.1.351** (2026-12-17). Run 50101399223 passed 5/5 only on its second
   recording; the first read both idle states (`refused`, `closed`) as `unknown` (no input, no send, no mode) while
   the list and marks read fine. The artifact keeps only the second recording, so the cause is unknown: if it recurs,
-  keep the failed try's recordings and see what the idle screen showed.
+  keep the failed try's recordings and see what the idle screen showed. Seen twice (2026-12-18): run 50078219754
+  (`--only blocked` too) read both idle states the same way on its first try and fine on its second. Both times it was
+  the run's first Claude Code start on a fresh runner; in full runs, where `blocked` is fifth, `refused` read fine.
+  `mode` came back `-` as well, and `mode` reads only the four rows under the cursor, so the cursor was most likely not
+  on the input row (or something stood between it and the footer) for the whole session, not a screen read half
+  drawn: `refused` is snapped after 1.5 s of quiet, and the dialogs in between read fine. A failed try's recordings
+  are now kept beside the final ones (`<script>.try1` in the artifact): on the next occurrence look at its
+  `refused.txt` and `log.txt` (the cursor of each snap).
 - **Windows test that once failed in a full run** (2026-12-17): `run::tests::an_unseen_run_reports_what_a_failing_program_said_and_nothing_for_a_good_one`
   (`bins/claude-switch/src/run.rs:598`) failed once on #108's head 550cc5ae in the local Windows release tests: running
   `cmd.exe /d /c echo fine` through `run_unseen` (a ConPTY) did not report success; the full re-run on the same head

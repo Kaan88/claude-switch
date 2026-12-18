@@ -411,7 +411,10 @@ printed it.
 ### What a run costs
 
 The scripts make about 32 model requests (15 of the 17 scripts talk to the model; a failed script
-is recorded once more before it counts). A full run with Haiku 5.5 on Claude Code 2.1.332 takes
+is recorded once more before it counts). The failed try's recordings are kept beside the final ones,
+in `<script>.try1` (`.try2` and on with `--retries`; also when `r` records a failed script again),
+so the uploaded artifact shows what a flaky try read; only the folder named after the script is
+checked, so a kept try changes no result. A failed try is a few files of a few kilobytes. A full run with Haiku 5.5 on Claude Code 2.1.332 takes
 four to six minutes and comes to about $0.13 at API prices (measured: 31 requests in 4:15, no
 script recorded twice; the four scripts about messages sent mid-turn and Branch are about $0.04 of
 it): nearly all of it is Claude

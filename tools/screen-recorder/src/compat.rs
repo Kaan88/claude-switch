@@ -760,6 +760,27 @@ fn run_script(setup: &Setup, run: &Run, i: usize) {
     scrub(setup, run, &out.join(name));
 }
 
+/// Moves the recordings of a try that did not read as expected to `<script>.try<attempt>` beside
+/// the script's folder, which the next try then writes afresh: the uploaded run keeps what the
+/// misread screens showed, not only the try that passed (a flaky `blocked` on 2.1.351 read its idle
+/// screens as `unknown` once and its recording was gone). The check reads only the folder named
+/// after the script, so a kept try changes no result. It was scrubbed when its try ended
+/// (`run_script`). Says what it did, for the run's lines.
+pub(crate) fn keep_failed_try(out: &Path, name: &str, attempt: u32) -> String {
+    let from = out.join(name);
+    if !from.is_dir() {
+        return "nothing recorded to keep".to_owned();
+    }
+    let kept = format!("{name}.try{attempt}");
+    let to = out.join(&kept);
+    // Left by an earlier run into the same `--out`.
+    let _ = std::fs::remove_dir_all(&to);
+    match std::fs::rename(&from, &to) {
+        Ok(()) => format!("this try kept in {kept}"),
+        Err(e) => format!("this try could not be kept: {e}"),
+    }
+}
+
 fn record_and_check(setup: &Setup, run: &Run, i: usize) {
     let (script, out, n, total) = {
         let mut shared = lock(&run.shared);
@@ -1140,7 +1161,8 @@ fn worker(setup: &Setup, run: &Run) {
                 shared.rows[i].status = Status::Queued;
                 shared.queue.push_front(i);
                 let name = shared.rows[i].script.name.clone();
-                shared.lines.push(format!("          {name}: recording it once more"));
+                let kept = keep_failed_try(&shared.out, &name, shared.rows[i].attempt);
+                shared.lines.push(format!("          {name}: recording it once more ({kept})"));
                 started = true;
             }
             _ => started = true,
@@ -1367,6 +1389,31 @@ mod tests {
             let looks = script.body.lines().any(|l| l.starts_with("memfiles "));
             assert_eq!(looks, script.memory_root, "{}: memfiles needs `#: memory-root`", script.name);
         }
+    }
+
+    /// A failed try's recordings stay beside the script's folder, named per try, and the next try
+    /// starts from an empty folder; a stale kept try of an earlier run into the same folder goes.
+    #[test]
+    fn a_failed_try_is_kept_beside_the_next_one() {
+        let out = std::env::temp_dir().join(format!("cs-recorder-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(out.join("blocked")).unwrap();
+        std::fs::create_dir_all(out.join("blocked.try2")).unwrap();
+        std::fs::write(out.join("blocked.try2/stale.ansi"), "earlier run").unwrap();
+        std::fs::write(out.join("blocked/refused.ansi"), "first try").unwrap();
+        assert_eq!(keep_failed_try(&out, "blocked", 1), "this try kept in blocked.try1");
+        assert_eq!(std::fs::read_to_string(out.join("blocked.try1/refused.ansi")).unwrap(), "first try");
+        assert!(!out.join("blocked").exists());
+        // The second try failed too.
+        std::fs::create_dir_all(out.join("blocked")).unwrap();
+        std::fs::write(out.join("blocked/refused.ansi"), "second try").unwrap();
+        assert_eq!(keep_failed_try(&out, "blocked", 2), "this try kept in blocked.try2");
+        assert_eq!(std::fs::read_to_string(out.join("blocked.try2/refused.ansi")).unwrap(), "second try");
+        assert!(!out.join("blocked.try2/stale.ansi").exists());
+        assert!(out.join("blocked.try1/refused.ansi").is_file());
+        // A try that recorded nothing leaves nothing to keep.
+        assert_eq!(keep_failed_try(&out, "blocked", 3), "nothing recorded to keep");
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[cfg(windows)]
