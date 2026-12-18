@@ -2818,6 +2818,10 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
         && tab.pane.as_ref().and_then(|p| p.chat.job_clear.as_ref()).is_some_and(|clear| clear.guard.job == job.token)
     {
         job.seen.clear_entered = true;
+        if job.seen.compact_in_place {
+            // Terminal input after this may be a message Claude Code queues behind `/compact`.
+            job.seen.compact_entered = Some(Instant::now());
+        }
         if let Some(clear) = tab.pane.as_mut().and_then(|p| p.chat.job_clear.as_mut()) {
             clear.entered = true;
         }

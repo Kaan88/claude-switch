@@ -1561,14 +1561,20 @@ built-in text.
 the same terminal slash-command gate (same quiet-input checks, retries and stop rules, no wait on
 background jobs), shows a minimal **Compacting** card, and completes once the session's JSONL
 records a `compact_boundary` after the command was typed (extending past the 5-minute idle cap while
-Claude Code still shows a working indicator, up to 20 minutes). The session ID stays unchanged (so
+Claude Code still shows a working indicator, or stopped showing it less than 5 seconds ago, up to 20
+minutes; a boundary that lands in that time still completes it). A compaction that finishes after
+the 20-minute cap is picked up late: the watcher re-arms and the hook files are removed as above,
+but no continue message is sent. The session ID stays unchanged (so
 Chrome tab groups and background jobs remain attached, and no successor/divider/link is recorded), a
 start-log line notes the compaction, and the auto-handover watcher re-arms for the same session
 using post-compaction context and a growth guard so it does not fire again immediately. After an
 automatic compaction (threshold, `ROLLOVER: READY`, hard-limit force, or accepted idle offer),
 Switch sends `"Compaction finished. Continue where you left off."` once through the usual Chat gate
 (no draft, quiet empty prompt, exact echo before Enter, never twice); if the user has typed
-something or the send fails, Switch notes it on the card and does not retry in a loop. Manual
+something or the send fails, Switch notes it on the card and does not retry in a loop. Terminal
+input after `/compact`'s Enter, or a message record at or past where `/compact` was typed, counts
+as typed: Claude Code queues a message sent during compaction and submits it right after the
+boundary, and the continue message must not go on top of it. Manual
 compactions (dialog, chip, `/switch-compact`) send nothing afterwards. JSON/stream tabs fall back to
 **This tab, fresh session**.
 

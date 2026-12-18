@@ -123,6 +123,14 @@ Fable review of v0.1.24..a6bdac95, 2026-12-17 (paths relative to `bins/claude-sw
   if the server comes up minutes later, the approved prompt is sent then. Add a deadline or a visible "will send when
   connected" state.
 
+Same-session compaction review, 2026-12-18 (paths relative to `bins/claude-switch/src/`):
+
+- **Unlikely (low)** — `handover_in_place.rs` `in_place_compacted`, `view/chat/in_place.rs` Prompt arm. The moved floor can give a false skip ("another message is already in progress") if Claude Code's own command record for `/compact` is read one poll after the boundary; check against a real transcript.
+- **Unlikely (low)** — `view/chat/in_place.rs` `late_compact_tick`. It sets `auto.ask = false` even when the ask came from an AskUser decision, not the timeout; it is set again on the next decision.
+- **Unlikely (low)** — `auto_handover.rs` `late_compact`. It stays set after a `/compact` error or Esc until the next compaction, session change or relaunch, and keeps the tab polled meanwhile.
+- **Unlikely (low)** — `view/chat/in_place.rs` compact Prompt arm. A minimized window holds the continue message until it is restored, possibly hours later; consider skipping it after a long hold.
+- **Owner's choice** — `handover_in_place.rs` `in_place_compacted`. The accepted idle offer also sends "Continue where you left off" though the agent had finished its turn; worth a look in use.
+
 ### v0.1.27 release review, 2026-12-17
 
 - `account_copy.rs:306,378–390,463–493`, `delete.rs:515–522` — A write to the running copy during adoption can fail the final stamp check. Switch warns and keeps the original as a duplicate without retrying deletion.

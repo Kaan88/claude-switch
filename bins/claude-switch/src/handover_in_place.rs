@@ -23,6 +23,9 @@ pub const COMPACT_WAIT: Duration = Duration::from_secs(300);
 /// Hard cap for `/compact` while Claude Code still shows a working indicator on screen (large
 /// 600K–1M contexts can take several minutes to compact).
 pub const COMPACT_MAX_WAIT: Duration = Duration::from_secs(20 * 60);
+/// Past [`COMPACT_WAIT`], how long the working indicator must stay away before the Follow stops:
+/// one frame without it (a redraw, a spinner between words) is no end of the compaction.
+pub const COMPACT_IDLE_GRACE: Duration = Duration::from_secs(5);
 /// From the moment Switch has typed `/clear` until Claude Code has taken it. The Enter follows the
 /// echo within a second; a `/clear` still waiting after this is taken back off the input and the
 /// handover stops (the session is untouched then).
@@ -150,6 +153,18 @@ pub(crate) struct Seen {
     /// For `compact_in_place`: transcript offset when `/compact` was typed; a `compact_boundary`
     /// system record at or past this offset completes the compaction.
     pub compact_floor: u64,
+    /// For `compact_in_place`: the transcript offset when `/compact` was typed, kept as it was
+    /// after `compact_floor` moves past the compaction's own records. Any message the user typed
+    /// at or past it (`message_prompt`, which leaves out the `/compact` command record) holds
+    /// back the continue message: Claude Code queues a message typed during compaction and
+    /// submits it right after `compact_boundary`, so both may be read in one poll.
+    pub compact_typed_floor: u64,
+    /// For `compact_in_place`: when `/compact`'s Enter was written. Terminal input after it may be
+    /// a message Claude Code queued during compaction: the continue message is then not sent.
+    pub compact_entered: Option<Instant>,
+    /// For `compact_in_place`: since when, past the idle cap, Claude Code has shown no working
+    /// indicator. The Follow stops only once that lasted [`COMPACT_IDLE_GRACE`].
+    pub compact_idle_since: Option<Instant>,
     /// For `compact_in_place`: when `Stage::Follow` started (adjusted for held time), bounding
     /// working extensions to [`COMPACT_MAX_WAIT`].
     pub compact_started: Option<Instant>,
@@ -315,6 +330,7 @@ impl InPlace {
                 self.since += held;
                 self.seen.typed = self.seen.typed.map(|at| at + held);
                 self.seen.compact_started = self.seen.compact_started.map(|at| at + held);
+                self.seen.compact_idle_since = None;
                 self.seen.held = None;
             }
             _ => {}

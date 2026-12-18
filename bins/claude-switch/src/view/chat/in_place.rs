@@ -165,6 +165,16 @@ pub(crate) fn clear_may_have_run(reason: &str) -> bool {
     .contains(&reason)
 }
 
+/// After an automatic `/compact`: the user sent something of their own since its Enter. Terminal
+/// input after the Enter may be a message Claude Code queued and submits right after
+/// `compact_boundary`, and a message record at or past where `/compact` was typed is one (the
+/// floor moved past the compaction's records may already be past it, when both were read in one
+/// poll). The continue message must not go on top of their instruction.
+fn compact_user_sent(pane: &crate::view::Pane, job: &crate::handover_in_place::InPlace) -> bool {
+    job.seen.compact_entered.zip(pane.chat.last_terminal_input).is_some_and(|(entered, input)| input > entered)
+        || pane.model.chat.message_prompt.is_some_and(|at| at >= job.seen.compact_typed_floor)
+}
+
 /// The gate runs before the handover step. Check the destination again before releasing its
 /// queued paste or Enter, including the manual retry of an Enter whose write failed.
 pub(super) fn first_target_changed(tab: &Tab) -> bool {
@@ -178,7 +188,8 @@ pub(super) fn first_target_changed(tab: &Tab) -> bool {
             || super::question::screens::agent_shown(&tab.term.screen)
             || pane.chat.identity_unverified
             || tab.resume_id.as_deref() != Some(job.from_session.as_str())
-            || pane.model.chat.prompt.is_some_and(|at| at >= job.seen.compact_floor);
+            || pane.model.chat.prompt.is_some_and(|at| at >= job.seen.compact_floor)
+            || compact_user_sent(pane, job);
     }
     pane.model.agent.is_some()
         || pane.chat.question.cli_agent.is_some()
@@ -586,6 +597,12 @@ impl AppState {
     fn late_compact_tick(&mut self) -> bool {
         let mut completed = Vec::new();
         for tab in &mut self.tabs.list {
+            // A handover or compaction started in the tab since owns its boundary and re-arming
+            // (`rearm_after_compact` clears this once it compacts): acting here as well would
+            // re-arm the watcher under it and could type a second `/compact`.
+            if tab.in_place.is_some() {
+                continue;
+            }
             let Some((session, floor)) = tab.auto.late_compact.clone() else { continue };
             if tab.resume_id.as_deref() != Some(session.as_str()) {
                 tab.auto.late_compact = None;
@@ -967,7 +984,30 @@ impl AppState {
             };
         }
         let unverified = tab.pane.as_ref().is_some_and(|pane| pane.chat.identity_unverified);
-        if now >= job.deadline() {
+        let past = now >= job.deadline();
+        // While `/compact` is running, large 600K–1M contexts can exceed the 5-minute idle cap:
+        // keep waiting as long as Claude Code still shows a working indicator, or stopped showing
+        // it less than `COMPACT_IDLE_GRACE` ago (one frame without it is no end), up to the
+        // 20-minute hard cap. The step goes on meanwhile, so a `compact_boundary` that lands then
+        // still finishes the compaction (and sends the continue message after an automatic one).
+        let hard_cap = job.seen.compact_started.unwrap_or(job.since) + crate::handover_in_place::COMPACT_MAX_WAIT;
+        let extended = past
+            && job.stage == Stage::Follow
+            && job.seen.compact_in_place
+            && job.seen.clear_entered
+            && now < hard_cap
+            && {
+                let working = super::submission::screen::working(&tab.term.screen);
+                let seen = &mut tab.in_place.as_mut().unwrap().seen;
+                if working {
+                    seen.compact_idle_since = None;
+                    true
+                } else {
+                    now < *seen.compact_idle_since.get_or_insert(now) + crate::handover_in_place::COMPACT_IDLE_GRACE
+                }
+            };
+        let Some(job) = &tab.in_place else { return Step::Wait };
+        if past && !extended {
             let chat = tab.pane.as_ref().map(|pane| &pane.chat);
             let terminal = chat.is_some_and(|chat| !chat.enabled);
             // What this job itself last met, never a notice someone else left in the box.
@@ -999,16 +1039,6 @@ impl AppState {
                 job.seen.follow_retried = true;
                 job.since = now;
                 return Step::Wait;
-            }
-            // While `/compact` is running, large 600K–1M contexts can exceed the 5-minute idle
-            // cap: keep waiting as long as Claude Code still shows a working indicator, up to the
-            // 20-minute hard cap.
-            if job.stage == Stage::Follow && job.seen.compact_in_place && job.seen.clear_entered {
-                let started = job.seen.compact_started.unwrap_or(job.since);
-                let hard_cap = started + crate::handover_in_place::COMPACT_MAX_WAIT;
-                if now < hard_cap && super::submission::screen::working(&tab.term.screen) {
-                    return Step::Wait;
-                }
             }
             if !waits_enter {
                 let compact = job.seen.compact_in_place;
@@ -1167,7 +1197,8 @@ impl AppState {
                 let compact_in_place = tab.in_place.as_ref().unwrap().seen.compact_in_place;
                 if compact_in_place {
                     let floor = super::goal::transcript_end(pane);
-                    tab.in_place.as_mut().unwrap().seen.compact_floor = floor;
+                    let seen = &mut tab.in_place.as_mut().unwrap().seen;
+                    (seen.compact_floor, seen.compact_typed_floor) = (floor, floor);
                 }
                 let job = tab.in_place.as_ref().unwrap();
                 let command = if compact_in_place { "/compact" } else { "/clear" };
@@ -1341,6 +1372,11 @@ impl AppState {
                 if pane.chat.has_draft() {
                     return Step::CompactContinueSkipped(
                         "you already typed in the message box, so Switch did not send the continue message",
+                    );
+                }
+                if compact_user_sent(pane, job) {
+                    return Step::CompactContinueSkipped(
+                        "you sent something of your own after /compact, so Switch did not send the continue message",
                     );
                 }
                 if pane.chat.locked()
@@ -4875,7 +4911,8 @@ Asked for.",
 
         // Timeout waiting for compact_boundary: fails with `/compact` wording, never adds to stopped_after_clear.
         let later = now + crate::handover_in_place::COMPACT_WAIT + Duration::from_secs(1);
-        assert!(r.st.in_place_tick(later));
+        assert!(!r.st.in_place_tick(later), "the indicator must stay away for the grace first");
+        assert!(r.st.in_place_tick(later + crate::handover_in_place::COMPACT_IDLE_GRACE));
         assert!(r.tab().in_place.is_none());
         let stopped = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("");
         assert!(!stopped.contains("/clear"), "must not mention /clear: {stopped}");
@@ -5254,5 +5291,198 @@ Asked for.",
         // Further ticks do not retry.
         assert!(!r.st.in_place_tick(now + Duration::from_secs(5)));
         assert_eq!(r.chat().writes.len(), 2);
+    }
+
+    /// An automatic `/compact` typed and entered through the real gate; returns the transcript,
+    /// the idle screen and the time after the Enter.
+    fn compact_entered_for_test(r: &mut Real, label: &str) -> (PathBuf, String, Instant) {
+        use claude_switch_core::compact::ContinueIn;
+        let mut now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, label, true, Some(40)).unwrap();
+        let rule = "─".repeat(80);
+        let idle = format!("\x1b[?2004h\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n\x1b[2;3H");
+        r.tab().term.feed(idle.as_bytes());
+        r.chat().demo = false;
+        r.chat().scripted = true;
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        let echoed_cmd = format!("\x1b[2J\x1b[H{rule}\r\n❯ /compact\r\n{rule}\r\n\x1b[2;11H");
+        r.tab().term.feed(echoed_cmd.as_bytes());
+        r.chat().output_epoch += 1;
+        now += super::super::QUIET;
+        AppState::advance_submission(r.tab(), now, true);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()]);
+        assert!(r.tab().in_place.as_ref().unwrap().seen.compact_entered.is_some());
+        (file, idle, now)
+    }
+
+    fn append_lines(file: &std::path::Path, lines: &[&str]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        for line in lines {
+            writeln!(f, "{line}").unwrap();
+        }
+    }
+
+    const BOUNDARY: &str = r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"manual","preTokens":400000,"postTokens":24000}}"#;
+
+    /// Review blocker (2026-12-18): a message the user typed during compaction, which Claude Code
+    /// submits right behind `compact_boundary`, read in the same poll as the boundary. The moved
+    /// floor is past it; the continue message must still not go on top of it.
+    #[test]
+    fn automatic_compact_skips_continue_after_a_queued_user_prompt_read_with_the_boundary() {
+        let mut r = Real::new("compact-auto-queued-prompt");
+        let (file, idle, mut now) = compact_entered_for_test(&mut r, "automatic, compact in place");
+        append_lines(
+            &file,
+            &[
+                BOUNDARY,
+                r#"{"type":"user","message":{"role":"user","content":"Now run the migration."}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":30000}}}"#,
+            ],
+        );
+        catch_up(&mut r.st, r.id);
+        r.tab().term.feed(idle.as_bytes());
+        r.chat().output_epoch += 1;
+        r.chat().last_output = Some(now - super::super::QUIET);
+        assert!(r.st.in_place_tick(now), "boundary observed");
+        for _ in 0..3 {
+            now += super::super::QUIET;
+            r.st.in_place_tick(now);
+            AppState::advance_submission(r.tab(), now, true);
+        }
+        assert!(r.tab().in_place.is_none(), "stopped, no retry loop");
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()], "no continue message written");
+        let note = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("").to_owned();
+        assert!(note.contains("of your own after /compact"), "{note}");
+        assert_eq!(r.tab().auto.done, None, "watcher stays re-armed");
+    }
+
+    /// The same, seen from the terminal: keys the user sent after `/compact`'s Enter hold the
+    /// continue message back even before their message is recorded.
+    #[test]
+    fn automatic_compact_skips_continue_after_terminal_input_since_its_enter() {
+        let mut r = Real::new("compact-auto-terminal-input");
+        let (file, idle, mut now) = compact_entered_for_test(&mut r, "automatic, compact in place");
+        let entered = r.tab().in_place.as_ref().unwrap().seen.compact_entered.unwrap();
+        r.chat().last_terminal_input = Some(entered + Duration::from_millis(1));
+        append_lines(&file, &[BOUNDARY]);
+        catch_up(&mut r.st, r.id);
+        r.tab().term.feed(idle.as_bytes());
+        r.chat().output_epoch += 1;
+        r.chat().last_output = Some(now - super::super::QUIET);
+        assert!(r.st.in_place_tick(now), "boundary observed");
+        now += super::super::QUIET;
+        r.st.in_place_tick(now);
+        assert!(r.tab().in_place.is_none());
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()], "no continue message written");
+        let note = r.tab().handover_card.as_ref().and_then(|c| c.failure.as_deref()).unwrap_or("").to_owned();
+        assert!(note.contains("of your own after /compact"), "{note}");
+    }
+
+    /// Terminal input after `/compact` also stops a continue message already pasted, before its
+    /// Enter (`first_target_changed`).
+    #[test]
+    fn terminal_input_after_compact_counts_as_a_changed_target_for_the_continue_enter() {
+        let mut r = Real::new("compact-auto-target-changed");
+        let (_file, _idle, _now) = compact_entered_for_test(&mut r, "automatic, compact in place");
+        let job = r.tab().in_place.as_mut().unwrap();
+        job.stage = Stage::Sending;
+        let entered = job.seen.compact_entered.unwrap();
+        assert!(!first_target_changed(r.tab()));
+        r.chat().last_terminal_input = Some(entered + Duration::from_millis(1));
+        assert!(first_target_changed(r.tab()));
+    }
+
+    /// Review (2026-12-18): a late boundary of a timed-out `/compact` is left to a compaction the
+    /// user started since in the same tab: no re-arm under it, nothing typed for it.
+    #[test]
+    fn late_compact_waits_while_another_job_runs_in_the_tab() {
+        use claude_switch_core::compact::ContinueIn;
+        let mut r = Real::new("late-compact-new-job");
+        let now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(30)).unwrap();
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        r.settle(now);
+        assert!(r.tab().in_place.as_ref().unwrap().seen.clear_entered);
+        let later = now + crate::handover_in_place::COMPACT_WAIT + Duration::from_secs(1);
+        let gone = later + crate::handover_in_place::COMPACT_IDLE_GRACE;
+        r.st.in_place_tick(later);
+        assert!(r.st.in_place_tick(gone), "timed out");
+        assert!(r.tab().auto.late_compact.is_some());
+        assert!(r.tab().auto.ask);
+
+        // The user compacts by hand meanwhile: a new job in the tab.
+        r.st.start_compact_in_place(r.id, &session, "dialog, compact in place", false, None).unwrap();
+        append_lines(&file, &[BOUNDARY]);
+        catch_up(&mut r.st, r.id);
+        assert!(!r.st.late_compact_tick(), "the running job owns the boundary");
+        assert!(r.tab().auto.late_compact.is_some());
+        assert!(r.tab().auto.ask, "not re-armed under the running job");
+
+        // Once no job runs, the late boundary is taken up as before.
+        r.tab().in_place = None;
+        assert!(r.st.late_compact_tick());
+        assert!(r.tab().auto.late_compact.is_none());
+        assert!(!r.tab().auto.ask);
+    }
+
+    /// Past the 5-minute cap, one frame without the working indicator does not end the Follow: it
+    /// must stay away for `COMPACT_IDLE_GRACE`; a boundary landing meanwhile still completes it.
+    #[test]
+    fn compact_past_the_idle_cap_needs_the_indicator_gone_for_the_grace_and_still_completes() {
+        use crate::handover_in_place::{COMPACT_IDLE_GRACE, COMPACT_WAIT};
+        let mut r = Real::new("compact-idle-grace");
+        let (file, idle, now) = compact_entered_for_test(&mut r, "automatic, compact in place");
+        let rule = "─".repeat(80);
+        let working = format!("\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n  esc to interrupt\x1b[2;3H");
+        let started = r.tab().in_place.as_ref().unwrap().seen.compact_started.unwrap();
+        let past = started + COMPACT_WAIT + Duration::from_secs(30);
+        r.tab().term.feed(working.as_bytes());
+        assert!(!r.st.in_place_tick(past));
+        // A frame without the indicator, then it is back, then gone again: still waiting.
+        r.tab().term.feed(idle.as_bytes());
+        assert!(!r.st.in_place_tick(past + Duration::from_secs(1)));
+        r.tab().term.feed(working.as_bytes());
+        assert!(!r.st.in_place_tick(past + Duration::from_secs(2)));
+        r.tab().term.feed(idle.as_bytes());
+        let gone = past + Duration::from_secs(3);
+        assert!(!r.st.in_place_tick(gone));
+        assert!(!r.st.in_place_tick(gone + COMPACT_IDLE_GRACE - Duration::from_millis(1)));
+        assert_eq!(r.stage(), Some(Stage::Follow));
+        // The boundary lands within the grace: compacted, the continue message follows.
+        append_lines(&file, &[BOUNDARY]);
+        catch_up(&mut r.st, r.id);
+        assert!(r.st.in_place_tick(gone + COMPACT_IDLE_GRACE - Duration::from_millis(1)));
+        assert_eq!(r.stage(), Some(Stage::Prompt), "completed, not timed out");
+        assert!(!r.tab().auto.ask);
+        let _ = now;
+    }
+
+    /// Without a boundary, the Follow stops once the indicator stayed away for the grace.
+    #[test]
+    fn compact_past_the_idle_cap_stops_after_the_grace_without_a_boundary() {
+        use crate::handover_in_place::{COMPACT_IDLE_GRACE, COMPACT_WAIT};
+        let mut r = Real::new("compact-idle-grace-stop");
+        let (_file, idle, _now) = compact_entered_for_test(&mut r, "automatic, compact in place");
+        r.tab().term.feed(idle.as_bytes());
+        let started = r.tab().in_place.as_ref().unwrap().seen.compact_started.unwrap();
+        let past = started + COMPACT_WAIT + Duration::from_secs(1);
+        assert!(!r.st.in_place_tick(past), "one tick without the indicator is not enough");
+        assert!(r.tab().in_place.is_some());
+        assert!(r.st.in_place_tick(past + COMPACT_IDLE_GRACE));
+        assert!(r.tab().in_place.is_none());
+        assert!(r.tab().auto.late_compact.is_some());
     }
 }
