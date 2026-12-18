@@ -1808,13 +1808,19 @@ mod tests {
     }
 
     #[test]
-    fn worker_mismatch_or_missing_result_blocks_the_pass() {
-        let mismatch = overall_with_worker("ok", "ok", "ok", "success", None, "mismatch").0;
-        assert_eq!(mismatch["result"], "mismatch");
-        assert_eq!(mismatch["issue"], "true");
-        let missing = overall_with_worker("ok", "ok", "ok", "success", None, "").0;
-        assert_eq!(missing["result"], "error");
-        assert_eq!(missing["unfinished"], "true");
+    fn the_workers_probe_never_changes_switchs_result() {
+        // Since 2a8f2022 a Workers mismatch, or a probe that did not finish, withholds only the
+        // `workers:` line (job `publish`, its own issue): Switch's pass, issue and marker are the
+        // screens', names' and JSON recordings' alone.
+        for worker in ["mismatch", "", "legacy", "ok"] {
+            let passed = overall_with_worker("ok", "ok", "ok", "success", None, worker).0;
+            assert_eq!(passed["result"], "ok", "{worker:?}");
+            assert_eq!(passed["issue"], "false", "{worker:?}");
+            assert_eq!(passed["unfinished"], "false", "{worker:?}");
+            let mismatch = overall_with_worker("mismatch", "ok", "ok", "success", None, worker).0;
+            assert_eq!(mismatch["result"], "mismatch", "{worker:?}");
+            assert_eq!(mismatch["issue"], "true", "{worker:?}");
+        }
     }
 
     fn overall_with_worker(
