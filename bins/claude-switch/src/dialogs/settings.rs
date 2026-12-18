@@ -481,6 +481,16 @@ fn model_options(st: &AppState) -> Vec<String> {
     models
 }
 
+/// The line under **Where it continues**, for each choice. Short enough for the help slot at the
+/// smallest window with Linux's wider UI font (`pages.rs`'s fit test checks all three).
+fn continue_help(continue_in: claude_switch_core::compact::ContinueIn) -> &'static str {
+    match continue_in {
+        claude_switch_core::compact::ContinueIn::FreshSession => "/clear + handover note; Chrome tabs stay behind.",
+        claude_switch_core::compact::ContinueIn::SameSession => "/compact: keeps Chrome tabs and background jobs.",
+        claude_switch_core::compact::ContinueIn::NewTab => "A new tab, with the handover as its first message.",
+    }
+}
+
 fn handovers(st: &AppState) -> Vec<Row> {
     let saved = st.config.compact.default_agent.as_deref();
     let names = agent_names(st);
@@ -570,15 +580,7 @@ fn handovers(st: &AppState) -> Vec<Row> {
         (false, None) => "Claude Haiku, on the session's account.",
     };
     let continue_in = prefs.continue_in();
-    let continue_help = match continue_in {
-        claude_switch_core::compact::ContinueIn::FreshSession => {
-            "/clear + handover note. Chrome tabs stay with old session."
-        }
-        claude_switch_core::compact::ContinueIn::SameSession => {
-            "/compact in place. Keeps Chrome tabs and background jobs."
-        }
-        claude_switch_core::compact::ContinueIn::NewTab => "Opens a new tab with the handover as the first message.",
-    };
+    let continue_help = continue_help(continue_in);
     let mut rows = vec![
         Row::choice(
             SET_CONTINUE_IN,
