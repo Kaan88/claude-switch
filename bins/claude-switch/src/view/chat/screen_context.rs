@@ -168,7 +168,7 @@ fn transcript_has(markdown: &str, keys: &[&str]) -> bool {
         contains(words(slice))
         // Parsing discards fence info strings and link destinations, and reads table cells
         // without markup. Only the transcript is parsed here, never the screen text.
-        || contains(words(&mdview_core::parse(slice).text))
+        || contains(words(&mdshared_md_core::parse(slice).text))
     };
     // Bound both lookups, including when rechecking a remembered item after a redraw.
     let head = markdown.floor_char_boundary(TRANSCRIPT_BYTES.min(markdown.len()));

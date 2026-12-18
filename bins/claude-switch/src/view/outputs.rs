@@ -254,9 +254,9 @@ fn urls(raw: &str, time: &str) -> Vec<Output> {
     {
         return Vec::new();
     }
-    let doc = mdview_core::parse(raw);
+    let doc = mdshared_md_core::parse(raw);
     let explicit = doc.spans.iter().filter_map(|span| {
-        let mdview_core::model::SpanKind::Link(index) = span.kind else { return None };
+        let mdshared_md_core::model::SpanKind::Link(index) = span.kind else { return None };
         let link = doc.links.get(index as usize).filter(|l| !l.wiki && !l.missing)?;
         let label = doc.text.get(span.start as usize..span.end as usize).unwrap_or("");
         Some((doc.str(link.dest).to_owned(), short(label, 100)))

@@ -492,9 +492,9 @@ Memory, CPU, sessions, first checks:
   was rendered as Markdown, which draws the mark but measures the bubble by its text, so the bubble was as wide as the
   column and too short for the line (the "3" lost its foot, the dot vanished). Such a message is now shown as typed
   (`view/preview.rs`, `validate_structure`); test `a_message_of_bare_markdown_marks_is_shown_whole_as_typed`. The
-  renderer itself now gives an empty item its marker's line (markdown-viewer-rs branch `fix/empty-list-item-height`,
-  3061d5d0, pinned here; no PR yet), so an answer ending in "2." while it streams keeps its number whole too. Not
-  seen in the running app.
+  renderer itself now gives an empty item its marker's line (the toolkit's `mdshared-md-render` since
+  markdown-shared-rs #410, which Switch uses in place of the markdown-viewer-rs fork it pinned before), so an
+  answer ending in "2." while it streams keeps its number whole too. Not seen in the running app.
 - **Hide Magic Context's `§N§` tags in the OpenCode chat** (owner, 2026-12-17). The chat's Markdown renderer
   hides them in the text it draws, per run of text each block holds (table cells too), never in code, HTML or link
   destinations. While a reply streams, an unfinished tag at its end (`[dro`, `§12`) waits for the rest; so does half
