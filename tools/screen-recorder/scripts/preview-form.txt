@@ -7,8 +7,10 @@
 # The first wait is for the question's footer: "Esc to cancel" ends it in every version, while its
 # rows changed in 2.1.340 ("Type something else" for "Type something.", no "Chat about this") and
 # a page whose options have previews had no free-text row before.
+# The question texts are pinned word for word: on 2.1.352 Haiku, told the previews are refused,
+# moved the drawings' explanation into the first question, which Chat then read as its title.
 start
-send Use the AskUserQuestion tool now (no other tools) with three questions at once. First: header "Layout", question "Which layout do you prefer?", multiSelect false, options "Boxed" with, in its preview field, three lines drawing a small box around the word Map with + - and |, and "Tree" with, in its preview field, three lines: cache/ then indented 12/ and 13/. Every option of every question has a one-line description; the drawings go only in the preview fields, never in the descriptions. Second: header "Extras", question "Which extras should it keep?", multiSelect true, options Logs, Metrics, Traces. Third: header "Name", question "How long a name?", multiSelect false, options Short, Long.
+send Use the AskUserQuestion tool now (no other tools) with three questions at once. First: header "Layout", question "Which layout do you prefer?", multiSelect false, options "Boxed" with, in its preview field, three lines drawing a small box around the word Map with + - and |, and "Tree" with, in its preview field, three lines: cache/ then indented 12/ and 13/. Every option of every question has a one-line description; the drawings go only in the preview fields, never in the descriptions. Second: header "Extras", question "Which extras should it keep?", multiSelect true, options Logs, Metrics, Traces. Third: header "Name", question "How long a name?", multiSelect false, options Short, Long. Use every question text exactly as given here, word for word, with nothing added to it. If the previews are refused, ask again with the same question texts and put what to compare in your reply, never in a question.
 sleep 800
 send \r
 wait Esc to cancel 90000
