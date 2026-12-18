@@ -16,11 +16,11 @@ use serde_json::{Value, json};
 
 const MAX_FILE: usize = 96 * 1024 * 1024;
 
-fn key(pic: &Picture) -> String {
+pub(super) fn key(pic: &Picture) -> String {
     URL_SAFE_NO_PAD.encode(pic.digest().expect("OpenCode pictures have a digest"))
 }
 
-fn valid(hash: &str) -> bool {
+pub(super) fn valid(hash: &str) -> bool {
     hash.len() == 43 && hash.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 

@@ -7,8 +7,11 @@
 //! its rows into what it offers to reopen, and removes the file once `terminal-tabs.json` holds
 //! them.
 //!
-//! A lock file found free and without its tabs file is removed. The lock is held while its name
-//! is removed, and a window that takes a lock looks its name up again afterwards
+//! A lock file found free and without its tabs file is removed, and so are the picture and
+//! overflow parts (`<name>.picture-<hash>`, `<name>.large-0`, `<name>.large-1`) of a window that
+//! died after writing them and before its first tabs file: only while that lock is held and the
+//! tabs file is still missing. A tabs file that is there keeps its parts, even one that cannot be
+//! read. The lock is held while its name is removed, and a window that takes a lock looks its name up again afterwards
 //! (`claude_switch_core::hold_lock`), so a window never ends up holding a lock that the others
 //! can no longer find.
 
@@ -98,10 +101,41 @@ impl Left {
     }
 }
 
+/// The side file a picture or overflow part of a window belongs to: `<side>.picture-<hash>`,
+/// `<side>.large-0` or `<side>.large-1`, `<side>` a name [`side_name`] accepts.
+fn part_owner(name: &str) -> Option<&str> {
+    let side = match name.rsplit_once(".picture-") {
+        Some((side, hash)) if super::pictures::valid(hash) => side,
+        _ => name.strip_suffix(".large-0").or_else(|| name.strip_suffix(".large-1"))?,
+    };
+    side_name(side).then_some(side)
+}
+
+/// A window that ended without a tabs file of its own (killed after it wrote a picture or an
+/// overflow part and before its first tabs file) left those parts, perhaps beside its lock. The
+/// lock is the proof that the window is gone: a running window holds it for its whole life and
+/// the system lets it go with the process, whatever became of its process id. So the parts go
+/// only while this window holds that lock and the tabs file is still missing (a window writes
+/// its tabs file only under its own lock); then the lock's name goes while it is held.
+fn sweep_parts(file: &Path) {
+    let lock = lock_path(file);
+    // A lock name that is not a plain file is not one this app made.
+    if fs::symlink_metadata(&lock).is_ok_and(|m| !m.is_file()) {
+        return;
+    }
+    let Some(held) = claude_switch_core::hold_lock(&lock) else { return };
+    if matches!(file.try_exists(), Ok(false)) {
+        super::disk::remove_parts(file);
+        let _ = fs::remove_file(&lock);
+    }
+    drop(held);
+}
+
 /// The files that second windows left behind when they ended without closing, beside
 /// `tabs_file`: each one's text, and the file to remove once its rows are saved elsewhere. A
 /// file whose lock is held belongs to a window still running and is left alone; so is one that
-/// cannot be read. A lock left without its file is removed.
+/// cannot be read. A lock left without its file is removed, and so are picture and overflow
+/// parts of a window that ended before it wrote its file ([`sweep_parts`]).
 pub fn orphans(tabs_file: &Path) -> Vec<((String, super::pictures::Files), Left)> {
     let Some(dir) = tabs_file.parent() else { return Vec::new() };
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -113,15 +147,21 @@ pub fn orphans(tabs_file: &Path) -> Vec<((String, super::pictures::Files), Left)
         .collect();
     names.sort_unstable();
     let mut found = Vec::new();
-    for name in names {
+    let mut bare = std::collections::BTreeSet::new();
+    for name in &names {
+        if let Some(side) = part_owner(name) {
+            bare.insert(side.to_owned());
+            continue;
+        }
         if let Some(side) = name.strip_suffix(LOCK) {
-            // A lock alone: its window ended before it wrote anything, or after it removed its file.
-            let lock = dir.join(&name);
-            if side_name(side) && plain_file(&lock) && !dir.join(side).exists() {
-                claude_switch_core::remove_free_lock(&lock);
+            if side_name(side) && !names.iter().any(|n| n == side) {
+                // A lock alone: its window ended before it wrote anything, or after it removed
+                // its file. Its parts, if any, go with it.
+                bare.insert(side.to_owned());
             }
             continue;
         }
+        let name = name.clone();
         let file = dir.join(&name);
         if !side_name(&name) || !plain_file(&file) || found.len() >= ADOPT_MAX {
             continue;
@@ -138,6 +178,12 @@ pub fn orphans(tabs_file: &Path) -> Vec<((String, super::pictures::Files), Left)
             // Another window took it in the meantime: the lock just made goes again.
             None if !file.exists() => Left { file, lock: Some(lock) }.remove(),
             None => {}
+        }
+    }
+    for side in bare {
+        let file = dir.join(side);
+        if matches!(file.try_exists(), Ok(false)) {
+            sweep_parts(&file);
         }
     }
     found
@@ -192,5 +238,101 @@ mod tests {
         let (file, lock) = (running.file.clone(), lock_path(&running.file));
         running.remove();
         assert!(!file.exists() && !lock.exists());
+    }
+
+    /// A picture as a window stages it before its tabs file: the name and bytes a real save makes.
+    fn stage_picture(side: &Path, byte: u8) -> PathBuf {
+        use claude_switch_core::transcript::Picture;
+        let pic = Picture::inline("image/png", vec![byte; 64]);
+        let hash = super::super::pictures::key(&pic);
+        let text =
+            serde_json::json!([{"kind": "opencode", "draftFiles": [{"pictureSha256": hash, "mime": "image/png"}]}]);
+        let files = super::super::pictures::Files::from([(hash.clone(), pic)]);
+        super::super::pictures::stage(side, &text.to_string(), &files).unwrap();
+        let mut name = side.as_os_str().to_owned();
+        name.push(format!(".picture-{hash}"));
+        let blob = PathBuf::from(name);
+        assert!(blob.is_file());
+        blob
+    }
+
+    #[test]
+    fn pictures_of_a_window_that_died_before_its_tabs_file_go_and_nothing_else_does() {
+        let scratch = crate::testing::Scratch::created("cs-side-pictures");
+        let dir = scratch.join("data");
+        let tabs = dir.join("terminal-tabs.json");
+        fs::create_dir_all(&dir).unwrap();
+        let hash = "a".repeat(43);
+        let part = |side: &str, tail: &str| dir.join(format!("{side}{tail}"));
+
+        // Killed after it wrote a picture and before its first tabs file: its lock is free.
+        let dead = dir.join("terminal-tabs-window-7-1.json");
+        let dead_pic = stage_picture(&dead, 1);
+        fs::write(lock_path(&dead), "").unwrap();
+        let dead_large = part("terminal-tabs-window-7-1.json", ".large-0");
+        fs::write(&dead_large, "x").unwrap();
+        // The same, with its lock name gone too (an older build removed lone locks only).
+        let no_lock = part("terminal-tabs-window-8-2.json", &format!(".picture-{hash}"));
+        fs::write(&no_lock, "x").unwrap();
+        // A window of a process id that is alive now (this test's own), but not the window that
+        // made the name: the lock decides, so a reused process id does not keep the file.
+        let reused = dir.join(format!("terminal-tabs-window-{}-5.json", std::process::id()));
+        let reused_pic = stage_picture(&reused, 2);
+        fs::write(lock_path(&reused), "").unwrap();
+
+        // A running window with a tabs file and a picture, and one starting: its lock is taken and
+        // its picture written, its tabs file not yet.
+        let mut running = Side::claim(&tabs).unwrap();
+        let running_pic = stage_picture(&running.file, 3);
+        fs::write(&running.file, "[]").unwrap();
+        running.written = Some("[]".into());
+        let starting = Side::claim(&tabs).unwrap();
+        let starting_pic = stage_picture(&starting.file, 4);
+        assert!(!starting.file.exists());
+
+        // Names that are not a window's parts, a folder with a part's name, and the same names
+        // outside Switch's folder.
+        let kept = [
+            part("terminal-tabs.json", &format!(".picture-{hash}")),
+            part("terminal-tabs-window-notes.json", &format!(".picture-{hash}")),
+            part("terminal-tabs-window-7-1.json", ".picture-short"),
+            part("terminal-tabs-window-7-1.json", ".large-2"),
+            part("terminal-tabs-window-7-1.json", &format!(".picture-{hash}.bak")),
+            scratch.join(format!("terminal-tabs-window-7-1.json.picture-{hash}")),
+            scratch.join("terminal-tabs-window-9-9.json.lock"),
+        ];
+        for file in &kept {
+            fs::write(file, "x").unwrap();
+        }
+        // A window that ended with a tabs file that cannot be read (left for repair): its lock is
+        // free, but the tabs file is there, so its picture stays.
+        let damaged = dir.join("terminal-tabs-window-12-1.json");
+        let damaged_pic = stage_picture(&damaged, 5);
+        fs::write(&damaged, "{").unwrap();
+        fs::write(lock_path(&damaged), "").unwrap();
+        let folder = part("terminal-tabs-window-11-1.json", &format!(".picture-{hash}"));
+        fs::create_dir(&folder).unwrap();
+
+        assert!(orphans(&tabs).is_empty(), "no tabs file was left to adopt");
+        for gone in [&dead_pic, &lock_path(&dead), &dead_large, &no_lock, &reused_pic, &lock_path(&reused)] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
+        assert!(!lock_path(&dir.join("terminal-tabs-window-8-2.json")).exists(), "the lock made to sweep goes");
+        for live in [&running_pic, &running.file, &lock_path(&running.file), &starting_pic, &lock_path(&starting.file)]
+        {
+            assert!(live.exists(), "{}", live.display());
+        }
+        assert!(kept.iter().all(|p| p.is_file()) && folder.is_dir());
+        assert!(damaged_pic.is_file() && damaged.is_file(), "a tabs file that is there keeps its parts");
+
+        // Once is enough: a second sweep (another window starting) changes nothing, and the
+        // starting window goes on to write its tabs file under its lock.
+        assert!(orphans(&tabs).is_empty());
+        assert!(starting_pic.exists() && running_pic.exists());
+        fs::write(&starting.file, "[]").unwrap();
+        starting.remove();
+        running.remove();
+        assert!(!starting_pic.exists() && !running_pic.exists());
+        assert!(kept.iter().all(|p| p.is_file()) && folder.is_dir() && damaged_pic.is_file());
     }
 }
