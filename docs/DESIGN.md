@@ -526,8 +526,8 @@ The bridge's server instances share a state folder, `%TEMP%\claude-workers` (Nod
 `TEMP`, then `TMP`), unless the MCP entry that starts one sets `WORKERS_STATE_DIR` in its
 environment: OpenCode's `cliworkers` server runs the native `workers-bridge.exe` with
 `~/.config/opencode/worker-bridge/state` (2026-12-18). Switch reads every folder the configs name
-besides the default (`bridge::folders`, `bridge_folders.rs`): OpenCode's `opencode.json` and
-`opencode.jsonc` (`mcp.<name>.environment` or `mcp.servers.<name>.environment`; `$XDG_CONFIG_HOME`
+besides the default (`bridge::folders`, `bridge_folders.rs`): OpenCode's `config.json`,
+`opencode.json` and `opencode.jsonc` (`mcp.<name>.environment` or `mcp.servers.<name>.environment`; `$XDG_CONFIG_HOME`
 or `~/.config`, and the file `OPENCODE_CONFIG` names), each account's `.claude.json` (`mcpServers`
 and each project's `mcpServers`, `env`) and the `.mcp.json` of the folders open in Claude tabs (not
 other tabs), there only for the servers the tab's account approved for that folder

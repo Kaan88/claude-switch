@@ -36,13 +36,13 @@ pub enum Kind {
     Project { approvals: PathBuf },
 }
 
-/// OpenCode's global config files, in the order OpenCode reads them: `opencode.json` and
-/// `opencode.jsonc` in `<config>/opencode`, where `<config>` is `$XDG_CONFIG_HOME` when absolute,
+/// OpenCode's global config files, in the order OpenCode reads them: the older `config.json`,
+/// `opencode.json` and `opencode.jsonc` in `<config>/opencode`, where `<config>` is `$XDG_CONFIG_HOME` when absolute,
 /// else `<home>/.config` (also on Windows); then the file `OPENCODE_CONFIG` names.
 pub fn opencode_files(home: &Path, xdg_config: Option<&Path>, custom: Option<&Path>) -> Vec<PathBuf> {
     let base = xdg_config.filter(|p| p.is_absolute()).map_or_else(|| home.join(".config"), Path::to_path_buf);
     let dir = base.join("opencode");
-    let mut files = vec![dir.join("opencode.json"), dir.join("opencode.jsonc")];
+    let mut files = vec![dir.join("config.json"), dir.join("opencode.json"), dir.join("opencode.jsonc")];
     files.extend(custom.filter(|p| p.is_absolute()).map(Path::to_path_buf));
     files
 }
@@ -540,14 +540,20 @@ mod tests {
     fn opencode_files_follow_xdg_and_the_custom_file() {
         let home = PathBuf::from(abs("home"));
         let files = opencode_files(&home, None, None);
-        assert_eq!(files[0], home.join(".config").join("opencode").join("opencode.json"));
+        assert_eq!(files[0], home.join(".config").join("opencode").join("config.json"));
+        assert_eq!(files[1], home.join(".config").join("opencode").join("opencode.json"));
         let xdg = PathBuf::from(abs("xdg"));
         let custom = PathBuf::from(abs("c.json"));
         let files = opencode_files(&home, Some(&xdg), Some(&custom));
         assert_eq!(
             files,
-            [xdg.join("opencode").join("opencode.json"), xdg.join("opencode").join("opencode.jsonc"), custom]
+            [
+                xdg.join("opencode").join("config.json"),
+                xdg.join("opencode").join("opencode.json"),
+                xdg.join("opencode").join("opencode.jsonc"),
+                custom
+            ]
         );
-        assert_eq!(opencode_files(&home, Some(Path::new("rel")), Some(Path::new("rel.json"))).len(), 2);
+        assert_eq!(opencode_files(&home, Some(Path::new("rel")), Some(Path::new("rel.json"))).len(), 3);
     }
 }

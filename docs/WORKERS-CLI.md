@@ -38,11 +38,25 @@
    cannot be read whole (Workers Desktop may be saving it) is read five times
    over about a second, then holds the update with the reason. The file name
    must be `workers-bridge.exe` (any case on Windows) or `workers-bridge`.
-   Choose Print JSON explicitly to stop using this gate. Not checked: the
-   OpenCode bridge copy `bridge\opencode-v1\workers-bridge.exe` and the
-   gateway, which also link the reader; standalone CLI updates, custom
-   configuration paths, already running processes and external installers
-   are outside Switch's control.
+   The copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`) links
+   the same reader and is checked the same way where OpenCode's global config
+   (`config.json`, `opencode.json` or `opencode.jsonc` in
+   `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`, and the file
+   `OPENCODE_CONFIG` names) registers it:
+   the `cliworkers` server under `mcp.servers` (or, older, under `mcp`), and
+   any other server whose program is the bridge. The program is the first
+   item of its `command`; anything else there is a wrapper and holds the
+   update, and the notice names the bridge "registered for OpenCode". A
+   server switched off (`enabled: false`, `disabled: true`) or no such entry
+   is not checked; a config that cannot be read whole holds the update like
+   the Workers file. OpenCode's copy alone stands for the Claude side only
+   when the primary account's `.claude.json` was read and names no bridge;
+   a missing one holds the update. Choose Print JSON explicitly to stop using this gate.
+   Not checked: the gateway, which also links the reader; standalone CLI
+   updates, OpenCode project configs, `OPENCODE_CONFIG_DIR`,
+   `OPENCODE_CONFIG_CONTENT` and other custom configuration paths,
+   already running processes and external installers are outside Switch's
+   control.
 
 ## Rollout and retest
 
