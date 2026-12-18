@@ -971,6 +971,37 @@ fn property_answer_before_and_after_event() {
     }
 }
 
+#[test]
+fn mcp_status_retries_a_failed_transport_and_shows_a_refusal_at_once() {
+    use crate::opencode_chat::panels::McpLoadState;
+
+    let mut h = Harness::new(attach_fresh());
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    // A hub resync or a dropped socket can fail the one MCP read; nothing else refreshes it.
+    for error in [RequestError::NotSent, RequestError::Lost] {
+        let (ticket, _) = h.take_call(|r| matches!(r, Request::Mcp { .. })).expect("mcp read");
+        h.reply(ticket, Err(error));
+        assert!(!matches!(h.status.panels.mcp, McpLoadState::Error(_)), "a failed transport is not the answer");
+        assert!(!h.pending.iter().any(|(_, r)| matches!(r, Request::Mcp { .. })), "retry waits for its delay");
+        h.advance(Duration::from_secs(10));
+        h.feed(Input::Tick);
+    }
+    let (ticket, request) = h.take_call(|r| matches!(r, Request::Mcp { .. })).expect("mcp retried");
+    assert_eq!(request, Request::Mcp { folder: PathBuf::from("/work") });
+    h.reply(ticket, Ok(json!({"data": {}})));
+    assert!(matches!(h.status.panels.mcp, McpLoadState::Ready(_)));
+
+    // A refusal is the server's answer: shown at once and not asked again.
+    let mut h = Harness::new(attach_fresh());
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (ticket, _) = h.take_call(|r| matches!(r, Request::Mcp { .. })).expect("mcp read");
+    h.reply(ticket, Err(RequestError::Refused { status: 500, tag: "Boom".into(), message: "no".into() }));
+    assert!(matches!(h.status.panels.mcp, McpLoadState::Error(_)));
+    h.advance(Duration::from_secs(10));
+    h.feed(Input::Tick);
+    assert!(!h.pending.iter().any(|(_, r)| matches!(r, Request::Mcp { .. })));
+}
+
 // ---- Sending rules (every rule tested with counted `Prompt` requests) --------------------------
 
 #[test]

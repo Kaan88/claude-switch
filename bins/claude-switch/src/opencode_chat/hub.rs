@@ -351,6 +351,8 @@ struct ChatEntry {
     outbox: Arc<Mutex<Outbox>>,
     wake: WakeFn,
     generation: u64,
+    /// `generation` for queued workers: a read whose generation was resynced away is not sent.
+    live_generation: Arc<AtomicU64>,
     wake_at: Option<Instant>,
     last_wake: Option<Instant>,
     wake_pending: bool,
@@ -371,6 +373,7 @@ impl ChatEntry {
             outbox: req.outbox,
             wake: req.wake,
             generation: 0,
+            live_generation: Arc::new(AtomicU64::new(0)),
             wake_at: None,
             last_wake: None,
             wake_pending: false,
@@ -383,6 +386,11 @@ impl ChatEntry {
             paused_until_drain: false,
             needs_full_resync: false,
         }
+    }
+
+    fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+        self.live_generation.store(generation, Ordering::SeqCst);
     }
 }
 
@@ -605,7 +613,7 @@ impl Coordinator {
         });
 
         if ready_info.is_some() {
-            entry.generation = self.next_generation;
+            entry.set_generation(self.next_generation);
         }
         self.chats.insert(chat_id, entry);
 
@@ -799,7 +807,7 @@ impl Coordinator {
                         if chat.mutation_cancel.is_cancelled() {
                             continue;
                         }
-                        chat.generation = generation;
+                        chat.set_generation(generation);
                         chat.overflow_latched = false;
                         chat.paused_until_drain = false;
                         needs_resync = std::mem::take(&mut chat.needs_full_resync);
@@ -899,7 +907,7 @@ impl Coordinator {
         }
         let new_gen = self.alloc_generation();
         let chat = self.chats.get_mut(&chat_id).unwrap();
-        chat.generation = new_gen;
+        chat.set_generation(new_gen);
         chat.needs_full_resync = false;
         self.local_inputs.push_back((chat_id, Input::Resync));
         self.local_inputs.push_back((chat_id, Input::Connected { generation: new_gen, version }));
@@ -1261,7 +1269,9 @@ impl Coordinator {
         let (Some(conn), Some(chat)) = (&self.active_conn, self.chats.get_mut(&chat_id)) else { return };
         let generation = chat.generation;
         let urgent = is_urgent(&request);
-        let (tickets, cancel) = if is_mutating(&request) {
+        let mutating = is_mutating(&request);
+        let live_generation = Arc::clone(&chat.live_generation);
+        let (tickets, cancel) = if mutating {
             (&mut chat.mutation_tickets, chat.mutation_cancel.clone())
         } else {
             (&mut chat.read_tickets, conn.request_cancel.clone())
@@ -1273,6 +1283,11 @@ impl Coordinator {
         let pool = if urgent { &self.urgent_pool } else { &self.normal_pool };
         let history = matches!(request, Request::Messages { cursor: None, .. });
         if !pool.try_submit_with_priority(history, move || {
+            // A resync already settled this read as lost. Free the slot without a request.
+            if !mutating && live_generation.load(Ordering::SeqCst) != generation {
+                send_call_done(&inbox, CallDone { chat_id, generation, ticket, result: Err(RequestError::NotSent) });
+                return;
+            }
             let result = client.call_in_location(
                 &request,
                 &cancel,

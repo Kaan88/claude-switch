@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An OpenCode chat's MCP list no longer stays at "Could not load MCP server status" when its one request was dropped or could not be queued while the chat caught up; it is asked again, and a refusal from the server still shows at once.
+
 ## 0.1.28 (2026-12-18)
 
 - **Compact in place ("This tab, same session").** Settings › Handovers and the per-tab Hand over at… menu now offer **This tab, same session**, which runs `/compact` through the slash-command gate without starting a new session so Chrome tab groups and background jobs stay attached; token handover steps extend to 1M with model-specific per-tab hints, and **Claude Code's own compaction** reflects the account's `autoCompactEnabled` setting.

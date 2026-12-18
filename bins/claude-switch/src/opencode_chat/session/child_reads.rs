@@ -52,7 +52,7 @@ impl Chat {
     pub(super) fn enqueue_read(&mut self, effects: &mut Vec<Effect>, call: PendingCall, attempt: u32) {
         let root = self.session.as_deref();
         let Some(id) = call.child_read().filter(|id| Some(*id) != root) else {
-            if let Some(request) = call.retry_read(self.generation, root) {
+            if let Some(request) = call.retry_read(self.generation, root, &self.folder) {
                 let ticket = self.call(effects, request, call);
                 if attempt > 0 {
                     self.read_attempts.insert(ticket, attempt);
@@ -171,7 +171,9 @@ impl Chat {
             if !self.can_read_child(&call) {
                 continue;
             }
-            let Some(request) = call.retry_read(self.generation, self.session.as_deref()) else { continue };
+            let Some(request) = call.retry_read(self.generation, self.session.as_deref(), &self.folder) else {
+                continue;
+            };
             let id = call.child_read().unwrap();
             let reads = &mut self.child_reads;
             reads.turn += 1;
