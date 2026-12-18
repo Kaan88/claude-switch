@@ -41,15 +41,19 @@ Worker jobs the chat started show in the Agents tab after its subagents. OpenCod
 workers bridge through its MCP server: a Code Mode script calls `tools.cliworkers.run`, seen only as
 an inner call of the `execute` part (`metadata.toolCalls`, its input without an answer), or the
 model calls `cliworkers_run` itself. The job id is in the answer ("started job_… on worker …",
-the script's own answer for a run inside it, one line per run); each id pairs with the run call of
-the same worker whose label its id spells, else the next in order, and a run that failed starts
-nothing. The card shows the bridge's state (Running, Queued, Done, Failed, Cancelled, Timed out,
+the script's own answer for a run inside it, one line per run; a script that returns something
+else gives the ids its own `result` calls waited on, else the bare job ids in its answer, at most
+one per run call); each id pairs with the run call of the same worker whose label its id spells
+(equal, or cut at the bridge's 32 characters), else either one; a call naming neither pairs only
+with an id that spells no label, and a run that failed starts nothing. Once the state file is read,
+its label, worker and effort win over the call's. The card shows the bridge's state (Running, Queued, Done, Failed, Cancelled, Timed out,
 Owner gone, or Not found while no folder holds its file), the label, the worker and the effort
 (`effort_label::worker_job`: the call's own, else the state file's, marked "(default)" when the
 bridge says so, else the worker's default) and the job id; a click opens it in the Workers tab. The
 state is read from whichever of the bridge's folders holds the job's file (`bridge::Watch`, off the
-window's thread): every second while a job may still run, every 15 seconds while the only open ones
-have no file yet, and never again once each has ended. Running worker jobs count in the Agents
+window's thread; OpenCode's folders first, so an id in two folders is OpenCode's): every second while
+a job runs with its owner there, every 15 seconds while the only open ones have no file yet (twelve
+times, then no more), and never again once each has ended or lost its owner. Running worker jobs count in the Agents
 badge and, as steps of their own ("Worker job Synthetic state fixture roundtrip · 2m 05s"), in the
 working line.
 

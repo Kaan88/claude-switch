@@ -310,7 +310,7 @@ pub fn scan_all(
     let mut jobs = Vec::new();
     let mut error = None;
     let mut read = false;
-    for dir in dirs {
+    for dir in dirs.iter().filter(|d| folders::local_dir(d)) {
         match scanners.entry(dir.clone()).or_default().scan(dir, ended, |_, _| true) {
             Ok(found) => {
                 read = true;
@@ -350,10 +350,11 @@ impl Watch {
                 continue;
             }
             let old = self.jobs.get(id).cloned();
-            if old.as_ref().and_then(|w| w.job.as_ref()).is_some_and(|j| !j.pending()) {
+            // Ended, or its owner gone (it can no longer end): final.
+            if old.as_ref().and_then(|w| w.job.as_ref()).is_some_and(|j| !j.live()) {
                 continue;
             }
-            let found = dirs.iter().find_map(|dir| {
+            let found = dirs.iter().filter(|d| folders::local_dir(d)).find_map(|dir| {
                 let path = dir.join(format!("{id}.json"));
                 let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
                 Some((dir.clone(), meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
@@ -378,9 +379,14 @@ impl Watch {
         self.jobs.get(id).and_then(|w| w.job.as_ref())
     }
 
-    /// Whether any watched job may still change: not found yet, or pending.
+    /// Whether any watched job may still change: not found yet, or running with its owner there.
     pub fn open(&self) -> bool {
-        self.jobs.values().any(|w| w.job.as_ref().is_none_or(Job::pending))
+        self.jobs.values().any(|w| w.job.as_ref().is_none_or(Job::live))
+    }
+
+    /// Whether `id` was looked for since it was asked for.
+    pub fn knows(&self, id: &str) -> bool {
+        self.jobs.contains_key(id)
     }
 }
 
@@ -476,6 +482,10 @@ pub struct CancelTarget {
 /// it is running, still names the confirmed owner PID and worker PID, and the held process still
 /// has the confirmed start time and satisfies `process::is_jobs`.
 pub fn cancel(target: &CancelTarget, alive: impl Fn(u32, u64) -> bool) -> Result<Ended, Refused> {
+    // Only a folder the rules of `folders` allow (a local drive) is ever read for a cancel.
+    if !folders::local_dir(&target.dir) {
+        return Err(Refused::Unreadable("its state folder is not on a local drive".into()));
+    }
     let job = Job::read(&target.dir, &target.id).map_err(|e| Refused::Unreadable(e.to_string()))?;
     match job.state {
         State::Running => {}

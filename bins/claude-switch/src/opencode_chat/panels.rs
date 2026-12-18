@@ -1012,14 +1012,14 @@ impl WorkerRun {
         self.state.as_ref().is_some_and(|j| j.live())
     }
 
-    /// Its label, else its id.
+    /// Its label (the bridge's file's once read, else the call's), else its id.
     pub fn name(&self) -> &str {
-        self.input.label.as_deref().or(self.state.as_ref().and_then(|j| j.label.as_deref())).unwrap_or(&self.job)
+        self.state.as_ref().and_then(|j| j.label.as_deref()).or(self.input.label.as_deref()).unwrap_or(&self.job)
     }
 
-    /// The worker it runs on.
+    /// The worker it runs on (the bridge's file's once read, else the call's).
     pub fn worker(&self) -> Option<&str> {
-        self.input.worker.as_deref().or(self.state.as_ref().and_then(|j| j.worker.as_deref()))
+        self.state.as_ref().and_then(|j| j.worker.as_deref()).or(self.input.worker.as_deref())
     }
 
     /// When it started running, by its file, else by its call.

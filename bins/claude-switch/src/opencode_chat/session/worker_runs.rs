@@ -3,8 +3,11 @@
 //! which shows only as an inner call of the `execute` part (`metadata.toolCalls`, with the run's
 //! input and no answer of its own), or the model calls the MCP tool `cliworkers_run` directly. Either
 //! way the job id is only in the answer: "started job_… on worker … (…)", the script's own answer
-//! for a run inside it (several when it ran several). Each id found is paired with the run call
-//! that started it, by its worker and the label its id spells, else in order.
+//! for a run inside it (several when it ran several). A script that returns something else gives
+//! its jobs through the `job`/`jobs` of its own `result` calls, else the bare job ids in its answer,
+//! at most one per run call. Each id found is paired with the run call that started it: by its
+//! worker and the label its id spells (exactly, or cut as the bridge cuts it), else by either; a
+//! call that names neither pairs only with an id that spells no label.
 
 use claude_switch_core::bridge::{self, WorkerCall};
 
@@ -13,6 +16,8 @@ use crate::opencode_chat::panels::WorkerRun;
 
 /// The most jobs one call is taken to have started.
 const MAX_PER_CALL: usize = 32;
+/// How many characters of a label's slug the bridge keeps in a job id.
+const LABEL_CUT: usize = 32;
 
 /// A run call: a script's inner `<server>.run`, or a direct `<server>_run`.
 fn is_run(name: &str) -> bool {
@@ -55,10 +60,55 @@ fn slug(label: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
-/// Whether the job id `job_<instance>_<n>-<label>` spells `label` (cut short as the bridge cuts it).
+/// The label part of a job id `job_<instance>_<n>-<label>`.
+fn spelt(job: &str) -> Option<&str> {
+    job.strip_prefix("job_").and_then(|r| r.split_once('-')).map(|(_, l)| l).filter(|l| !l.is_empty())
+}
+
+/// Whether the job id spells `label`: its slug, cut to the bridge's length (so "Lint" never
+/// matches a job of "Lint all").
 fn spells(job: &str, label: Option<&str>) -> bool {
-    let Some((_, spelt)) = job.strip_prefix("job_").and_then(|r| r.split_once('-')) else { return false };
-    label.is_some_and(|l| !spelt.is_empty() && slug(l).starts_with(spelt))
+    let (Some(spelt), Some(label)) = (spelt(job), label) else { return false };
+    let cut: String = slug(label).chars().take(LABEL_CUT).collect();
+    cut.trim_end_matches('-') == spelt
+}
+
+/// Valid job ids written anywhere in `text`, each once, at most `max`.
+fn bare_jobs(text: &str, max: usize) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices("job_") {
+        if text[..at].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let rest = &text[at..];
+        let end = rest.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'));
+        let id = rest[..end.unwrap_or(rest.len())].trim_end_matches('-');
+        if bridge::job_id(&format!("{id}.json")).is_some() && !found.iter().any(|j| j == id) {
+            found.push(id.to_owned());
+            if found.len() == max {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The jobs a script's own `result` calls waited on (`job`, or `jobs`).
+fn waited_jobs(tool: &ToolPart) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for call in tool.inner_calls.iter().filter(|c| c.tool.ends_with(".result")) {
+        let Some(input) = call.input.as_ref() else { continue };
+        let named = input["job"]
+            .as_str()
+            .into_iter()
+            .chain(input["jobs"].as_array().into_iter().flatten().filter_map(|v| v.as_str()));
+        for id in named {
+            if bridge::job_id(&format!("{id}.json")).is_some() && !found.iter().any(|j| j == id) {
+                found.push(id.to_owned());
+            }
+        }
+    }
+    found
 }
 
 /// The worker jobs `tool` started.
@@ -101,6 +151,15 @@ pub(crate) fn from_tool(tool: &ToolPart) -> Vec<WorkerRun> {
             found.push((job, worker, None));
         }
     }
+    if found.is_empty() {
+        // The script returned something else: the jobs it waited on, else the ids in its answer,
+        // never more than it made run calls.
+        let mut ids = waited_jobs(tool);
+        if ids.is_empty() {
+            ids = bare_jobs(&tool.output, calls.len());
+        }
+        found.extend(ids.into_iter().take(calls.len()).map(|id| (id, None, None)));
+    }
     for (job, worker, own) in found {
         let index = own.or_else(|| {
             let free = |i: &usize| !taken[*i];
@@ -109,12 +168,16 @@ pub(crate) fn from_tool(tool: &ToolPart) -> Vec<WorkerRun> {
                 let named = calls[i].input.as_ref().and_then(|v| v["worker"].as_str());
                 worker.is_some() && named == worker.as_deref()
             };
+            let unnamed = |i: usize| {
+                let input = calls[i].input.as_ref();
+                input.is_none_or(|v| v["label"].as_str().is_none() && v["worker"].as_str().is_none())
+            };
             let all = || (0..calls.len()).filter(free);
             all()
                 .find(|&i| same_worker(i) && spells(&job, label(i)))
                 .or_else(|| all().find(|&i| spells(&job, label(i))))
-                .or_else(|| all().find(|&i| same_worker(i)))
-                .or_else(|| all().next())
+                .or_else(|| all().find(|&i| same_worker(i) && label(i).is_none()))
+                .or_else(|| all().find(|&i| unnamed(i) && spelt(&job).is_none()))
         });
         if let Some(i) = index {
             taken[i] = true;
@@ -221,5 +284,47 @@ mod tests {
         );
         assert!(spells("job_gew_1-synthetic-state-fixture-roundtri", Some("Synthetic state: fixture roundtrip!")));
         assert!(!spells("job_gew_1-other", Some("Synthetic")));
+        // Not cut: equal only. "Lint" is not "Lint all", and the other way round.
+        assert!(spells("job_gew_4-lint", Some("Lint")));
+        assert!(!spells("job_gew_4-lint", Some("Lint all")));
+        assert!(!spells("job_gew_4-lint-all", Some("Lint")));
+        // Cut where the slug's dash fell: the dash goes.
+        assert!(spells("job_gew_5-cross-platform-workspace-readine", Some("Cross-platform workspace readiness")));
+    }
+
+    #[test]
+    fn a_script_without_the_started_line_takes_its_jobs_from_its_result_calls_or_bare_ids() {
+        let part = |text: &str, calls: serde_json::Value| {
+            json!({"type": "tool", "id": "call_9", "name": "execute",
+                "state": {"status": "completed", "input": {"code": "..."},
+                    "content": [{"type": "text", "text": text}], "metadata": {"toolCalls": calls}}})
+        };
+        let calls = json!([
+            {"tool": "cliworkers.run", "status": "completed", "input": {"worker": "flash", "label": "Lint all"}},
+            {"tool": "cliworkers.run", "status": "completed", "input": {"worker": "flash", "label": "Lint"}},
+            {"tool": "cliworkers.result", "status": "completed", "input": {"jobs": ["job_gew_7-lint", "job_gew_6-lint-all"]}}
+        ]);
+        let runs = from_tool(&ToolPart::from_snapshot(&part("{\"done\": 2}", calls)).unwrap());
+        let got: Vec<_> = runs.iter().map(|r| (r.job.as_str(), r.input.label.as_deref())).collect();
+        assert_eq!(got, [("job_gew_7-lint", Some("Lint")), ("job_gew_6-lint-all", Some("Lint all"))]);
+        // No result call: the bare ids of the answer, at most one per run call.
+        let calls = json!([{"tool": "cliworkers.run", "status": "completed", "input": {"label": "Lint"}}]);
+        let text = "{\"ids\":[\"job_gew_8-lint\",\"job_gew_1-old\"],\"x\":\"myjob_gew_2\"}";
+        let runs = from_tool(&ToolPart::from_snapshot(&part(text, calls)).unwrap());
+        assert_eq!(runs.iter().map(|r| r.job.as_str()).collect::<Vec<_>>(), ["job_gew_8-lint"]);
+        assert_eq!(runs[0].input.label.as_deref(), Some("Lint"));
+    }
+
+    #[test]
+    fn an_id_that_spells_another_label_is_never_paired_by_order() {
+        // A quoted old job in the answer with a label no call has: a run of its own, no call's input.
+        let part = json!({"type": "tool", "id": "call_8", "name": "execute",
+            "state": {"status": "completed", "input": {"code": "..."},
+                "content": [{"type": "text", "text": "started job_gew_9-fresh on worker deep. Earlier: started job_gew_1-old on worker deep."}],
+                "metadata": {"toolCalls": [{"tool": "cliworkers.run", "status": "completed", "input": {"worker": "deep", "label": "Fresh", "effort": "high"}}]}}});
+        let runs = from_tool(&ToolPart::from_snapshot(&part).unwrap());
+        assert_eq!(runs[0].input.effort.as_deref(), Some("high"));
+        assert_eq!(runs[1].job, "job_gew_1-old");
+        assert_eq!(runs[1].input.effort, None, "the fresh call's input is not given to the old job");
     }
 }

@@ -34,7 +34,8 @@ const HEAD_H: f32 = 46.0;
 const PAD: f32 = 24.0;
 const LABEL_W: f32 = 104.0;
 
-type ScanResult = (Vec<PathBuf>, io::Result<Vec<BridgeJob>>);
+/// The folders read, whether one of them exists, and their jobs.
+type ScanResult = (Vec<PathBuf>, bool, io::Result<Vec<BridgeJob>>);
 
 /// A job as the tab knows it: its state folder and its id.
 pub type JobKey = (PathBuf, String);
@@ -51,7 +52,9 @@ pub struct WorkersTab {
     /// The folders follow the configs (`bridge_folders`); otherwise `dirs` stays as given.
     configured: bool,
     /// A look at the configs for the folders, while the tab is hidden.
-    look: Option<Job<Vec<PathBuf>>>,
+    look: Option<Job<(Vec<PathBuf>, bool)>>,
+    /// One of the folders existed when last looked at (off the window's thread).
+    present: bool,
     demo: Option<DemoFolder>,
     scanners: Arc<Mutex<HashMap<PathBuf, Scanner>>>,
     scan: Option<Job<ScanResult>>,
@@ -282,7 +285,7 @@ impl WorkersTab {
     /// Reads `dir` alone (the tests).
     #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
-        Self { dirs: vec![dir], ..Default::default() }
+        Self { present: dir.is_dir(), dirs: vec![dir], ..Default::default() }
     }
 
     /// Reads every folder the configs set, besides the default (`bridge_folders`).
@@ -298,9 +301,10 @@ impl WorkersTab {
         }
     }
 
-    /// A folder exists: the tab belongs in the strip.
+    /// A folder existed when last looked at: the tab belongs in the strip. The look happens off
+    /// the window's thread ([`WorkersTab::look`], the scans): a folder may be slow to answer.
     pub fn available(&self) -> bool {
-        self.demo.is_some() || self.dirs.iter().any(|d| d.is_dir())
+        self.demo.is_some() || self.present
     }
 
     fn selected_job(&self) -> Option<&BridgeJob> {
@@ -313,7 +317,12 @@ impl WorkersTab {
     /// (a read looks them up too).
     pub fn look(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         if self.configured && self.look.is_none() && self.scan.is_none() {
-            self.look = Job::start(wake, |_, _| crate::bridge_folders::dirs()).ok();
+            self.look = Job::start(wake, |_, _| {
+                let dirs = crate::bridge_folders::dirs();
+                let present = dirs.iter().any(|d| d.is_dir());
+                (dirs, present)
+            })
+            .ok();
         }
     }
 
@@ -325,13 +334,14 @@ impl WorkersTab {
             let (scanners, demo) = (self.scanners.clone(), self.demo.is_some());
             self.scan = Job::start(wake.clone(), move |_, _| {
                 let dirs = if configured { crate::bridge_folders::dirs() } else { dirs };
+                let present = dirs.iter().any(|d| d.is_dir());
                 let mut scanners = scanners.lock().unwrap_or_else(|e| e.into_inner());
                 let jobs = if demo {
                     bridge::scan_all(&mut scanners, &dirs, ENDED, |pid, _| pid != DEMO_GONE)
                 } else {
                     bridge::scan_all(&mut scanners, &dirs, ENDED, bridge::process::owner_alive)
                 };
-                (dirs, jobs)
+                (dirs, present, jobs)
             })
             .ok();
         }
@@ -344,8 +354,8 @@ impl WorkersTab {
     pub fn take(&mut self) -> bool {
         let mut changed = false;
         if let Some(job) = self.look.as_ref().filter(|j| !j.running()) {
-            if let Some(dirs) = job.take() {
-                self.dirs = dirs;
+            if let Some((dirs, present)) = job.take() {
+                (self.dirs, self.present) = (dirs, present);
             }
             self.look = None;
         }
@@ -354,12 +364,15 @@ impl WorkersTab {
             self.scan = None;
             changed = true;
             match result {
-                Some((dirs, Ok(jobs))) => {
-                    self.dirs = dirs;
+                Some((dirs, present, Ok(jobs))) => {
+                    (self.dirs, self.present) = (dirs, present);
                     self.jobs = jobs;
                     self.error = None;
                 }
-                Some((_, Err(e))) => self.error = Some(e.to_string()),
+                Some((dirs, present, Err(e))) => {
+                    (self.dirs, self.present) = (dirs, present);
+                    self.error = Some(e.to_string());
+                }
                 None => {}
             }
             self.scanned = true;
@@ -691,15 +704,23 @@ impl AppState {
     /// `.claude.json` and the `.mcp.json` of the folders open in Claude tabs.
     fn set_bridge_files(&self) {
         let Some(roots) = self.source.roots() else { return };
-        let mut projects: Vec<PathBuf> = Vec::new();
-        for tab in &self.tabs.list {
-            if let Some(folder) = tab.pane.as_ref().map(|p| p.folder().to_path_buf()).or_else(|| tab.cwd.clone())
-                && !projects.contains(&folder)
+        let accounts = &self.config.accounts;
+        let mut projects: Vec<(PathBuf, claude_switch_core::Account)> = Vec::new();
+        // Claude tabs only (they have a launch folder), each with the account it runs as: a
+        // `.mcp.json` counts only for the servers that account approved for the folder.
+        for tab in self.tabs.list.iter().filter(|t| t.cwd.is_some()) {
+            let account = match tab.account.as_deref() {
+                Some(a) => accounts.iter().find(|x| x.slug == a || x.name == a),
+                None => accounts.iter().find(|x| x.primary),
+            };
+            let folder = tab.pane.as_ref().map(|p| p.folder().to_path_buf()).or_else(|| tab.cwd.clone());
+            if let (Some(folder), Some(account)) = (folder, account)
+                && !projects.iter().any(|(f, a)| *f == folder && a.slug == account.slug)
             {
-                projects.push(folder);
+                projects.push((folder, account.clone()));
             }
         }
-        let files = crate::bridge_folders::files(roots, &self.config.accounts, &projects);
+        let files = crate::bridge_folders::files(roots, accounts, &projects);
         crate::bridge_folders::set_files(&roots.home, files);
     }
 
@@ -744,6 +765,11 @@ impl AppState {
         let (dir, id) = key(job);
         let refused =
             |why: Refused| Some(((dir.clone(), id.clone()), Severity::Warning, "Not cancelled", why.to_string()));
+        // Only a job of a folder the configs still name (and `bridge::folders` allowed) is ended.
+        if !self.workers.dirs.iter().any(|d| bridge::folders::same_dir(d, &dir)) {
+            self.workers.notice = refused(Refused::Unreadable("its state folder is no longer one Switch reads".into()));
+            return;
+        }
         if job.state == bridge::State::Queued {
             self.workers.notice = refused(Refused::Queued);
             return;

@@ -15,16 +15,19 @@ pub(crate) fn join<'a>(pieces: impl IntoIterator<Item = Option<&'a str>>) -> Str
     pieces.into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
-/// The effort a worker job runs at: the one its `run` call named; else the bridge's state file's
-/// (`effort`, marked when `effortDefault`); else the worker's default from `workers.json`
-/// (`workers_page::job_effort`). `None` while nothing says.
+/// The effort a worker job runs at: the bridge's state file's once read (`effort`, marked when
+/// `effortDefault`: what the job really got); else the one its `run` call named; else the
+/// worker's default from `workers.json` (`workers_page::job_effort`). `None` while nothing says.
+///
+/// "medium (default)" names a default level that is known; where a runner names no level for a
+/// default run (OpenCode's subagents), callers show plain "default" instead: both meanings stay.
 pub(crate) fn worker_job(call: Option<&WorkerCall>, job: Option<&bridge::Job>) -> Option<String> {
-    if let Some(effort) = shown(call.and_then(|c| c.effort.as_deref()), false) {
-        return Some(effort);
-    }
     if let Some(job) = job
         && let Some(effort) = shown(job.effort.as_deref(), job.effort_default)
     {
+        return Some(effort);
+    }
+    if let Some(effort) = shown(call.and_then(|c| c.effort.as_deref()), false) {
         return Some(effort);
     }
     let worker = call.and_then(|c| c.worker.as_deref()).or(job.and_then(|j| j.worker.as_deref()));
@@ -48,9 +51,9 @@ mod tests {
         let job = bridge::Job::parse("job_gew_1-x", file.as_bytes(), &dir, 1).unwrap();
         let call =
             WorkerCall { worker: Some("codex-gpt-6.2-sol".into()), effort: Some("xhigh".into()), ..Default::default() };
-        assert_eq!(worker_job(Some(&call), Some(&job)).as_deref(), Some("xhigh"), "the call's own");
+        assert_eq!(worker_job(Some(&call), None).as_deref(), Some("xhigh"), "the call's own while no file is read");
+        assert_eq!(worker_job(Some(&call), Some(&job)).as_deref(), Some("medium (default)"), "the bridge's, once read");
         let call = WorkerCall { effort: None, ..call };
-        assert_eq!(worker_job(Some(&call), Some(&job)).as_deref(), Some("medium (default)"), "the bridge's");
         assert_eq!(worker_job(None, Some(&job)).as_deref(), Some("medium (default)"));
         // Nothing known of an unnamed worker here: nothing said.
         assert_eq!(worker_job(Some(&call), None), None);

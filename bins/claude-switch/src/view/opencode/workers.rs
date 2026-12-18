@@ -1,8 +1,10 @@
 //! The live state of the worker jobs an OpenCode chat started (`PanelSnapshot::workers`), read
 //! from the bridge's state files in any of its folders (`bridge_folders`) off the window's thread:
-//! once a second while one may still run, every 15 seconds while the only open ones have no file
-//! yet, and not again once each has ended. The rows show it in the Agents tab, the working line
-//! counts the running ones, and a row opens the job in the Workers tab.
+//! once a second while one runs with its owner there, every 15 seconds while the only open ones
+//! have no file yet (for three minutes, then no more), and not again once each has ended or lost
+//! its owner. OpenCode's folders are searched first: an id in two folders is taken from there. The
+//! rows show it in the Agents tab, the working line counts the running ones, and a row opens the
+//! job in the Workers tab.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,8 @@ use crate::opencode_chat::types::{Activity, Step, StepKind};
 const POLL: Duration = Duration::from_secs(1);
 /// How often a job whose file was not found is looked for again.
 const MISSING: Duration = Duration::from_secs(15);
+/// How many looks a job whose file is not found gets before it is no longer looked for.
+const MISSING_LOOKS: u32 = 12;
 
 type Dirs = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 type Alive = Arc<dyn Fn(u32, u64) -> bool + Send + Sync>;
@@ -27,6 +31,8 @@ pub(super) struct WorkerWatch {
     ids: Vec<String>,
     reading: Option<Job<()>>,
     next: Option<Instant>,
+    /// Looks in a row that found only missing files open.
+    missing_looks: u32,
     pub(super) wake: Option<crate::opencode_chat_tab::Wake>,
     dirs: Dirs,
     alive: Alive,
@@ -34,14 +40,23 @@ pub(super) struct WorkerWatch {
 
 impl Default for WorkerWatch {
     fn default() -> Self {
-        Self::with(Arc::new(crate::bridge_folders::dirs), Arc::new(bridge::process::owner_alive))
+        Self::with(Arc::new(crate::bridge_folders::opencode_first), Arc::new(bridge::process::owner_alive))
     }
 }
 
 impl WorkerWatch {
     /// Reads from the folders `dirs` gives, with `alive` judging a pending job's owner (tests).
     pub(super) fn with(dirs: Dirs, alive: Alive) -> Self {
-        Self { watch: Arc::default(), ids: Vec::new(), reading: None, next: None, wake: None, dirs, alive }
+        Self {
+            watch: Arc::default(),
+            ids: Vec::new(),
+            reading: None,
+            next: None,
+            missing_looks: 0,
+            wake: None,
+            dirs,
+            alive,
+        }
     }
 
     /// The jobs to follow, from a new status: a read is due at once when they changed.
@@ -49,6 +64,7 @@ impl WorkerWatch {
         let ids: Vec<String> = runs.iter().map(|r| r.job.clone()).collect();
         if ids != self.ids {
             self.ids = ids;
+            self.missing_looks = 0;
             self.next = (!self.ids.is_empty()).then_some(now);
         }
     }
@@ -81,10 +97,16 @@ impl WorkerWatch {
         job.take();
         self.reading = None;
         let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = self.ids.iter().any(|id| watch.get(id).is_some_and(bridge::Job::pending));
-        self.next = if pending {
+        // A job asked for while this read ran (not looked for yet) is read at once.
+        let unread = self.ids.iter().any(|id| !watch.knows(id));
+        let running = self.ids.iter().any(|id| watch.get(id).is_some_and(bridge::Job::live));
+        let missing = watch.open() && !running;
+        self.missing_looks = if missing { self.missing_looks + 1 } else { 0 };
+        self.next = if unread {
+            Some(now)
+        } else if running {
             Some(now + POLL)
-        } else if watch.open() {
+        } else if missing && self.missing_looks < MISSING_LOOKS {
             Some(now + MISSING)
         } else {
             None
@@ -210,5 +232,37 @@ mod tests {
         w.fill(&mut gone);
         assert_eq!(gone[0].state.as_ref().unwrap().state_word(), "Owner gone");
         assert!(!gone[0].live());
+        assert_eq!(w.deadline(), None, "an owner gone is final: no more reads");
+    }
+
+    #[test]
+    fn a_job_asked_for_during_a_read_is_read_next_and_a_missing_file_is_given_up() {
+        let scratch = crate::testing::Scratch::created("cs-oc-workers-race");
+        let dir = scratch.to_path_buf();
+        let dirs = vec![dir.clone()];
+        let mut w = WorkerWatch::with(Arc::new(move || dirs.clone()), Arc::new(|_, _| true));
+        let t0 = Instant::now();
+        w.want(&[run("job_gew_1-a", "a")], t0);
+        w.tick(t0);
+        // A second job arrives while the first read runs.
+        w.want(&[run("job_gew_1-a", "a"), run("job_gew_2-b", "b")], t0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while w.reading.as_ref().is_some_and(Job::running) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(w.collect(t0));
+        assert_eq!(w.deadline(), Some(t0), "the new job is read at once");
+        // Neither file ever appears: looked for every 15 s, then given up.
+        let mut now = t0;
+        for _ in 0..MISSING_LOOKS + 2 {
+            if w.deadline().is_none() {
+                break;
+            }
+            now = w.deadline().unwrap();
+            settle(&mut w, now);
+        }
+        assert_eq!(w.deadline(), None, "given up after {MISSING_LOOKS} looks");
+        assert!(now <= t0 + MISSING * MISSING_LOOKS);
     }
 }

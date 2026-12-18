@@ -88,9 +88,11 @@ pub(crate) fn fill(tasks: &mut [McpTask], session: Option<&str>, record: bool) {
     if tasks.is_empty() && !has_pending() {
         return;
     }
+    // The folders are looked up before the store is held, and only when there are tasks.
+    let dirs = if tasks.is_empty() { Vec::new() } else { crate::bridge_folders::dirs() };
     let Ok(mut guard) = STORE.lock() else { return };
     if let Some(store) = guard.as_mut() {
-        store.fill(tasks, session, record, &crate::bridge_folders::dirs(), claude_switch_core::usage::now_ms());
+        store.fill(tasks, session, record, &dirs, claude_switch_core::usage::now_ms());
         HAS_PENDING.store(store.has_pending(), Ordering::Release);
     }
 }

@@ -194,9 +194,11 @@ fn a_watched_job_is_found_in_any_folder_read_on_change_and_left_once_ended() {
         (opencode.as_path(), State::Running, Some("medium"))
     );
     assert!(!watch.refresh(std::slice::from_ref(&id), &dirs, |_, _| true), "unchanged");
-    // Its owner went: pending, owner gone.
-    assert!(watch.refresh(std::slice::from_ref(&id), &dirs, |_, _| false));
-    assert_eq!(watch.get(&id).unwrap().state_word(), "Owner gone");
+    // Its owner went: pending, owner gone, and final (never read again).
+    let mut gone = Watch::default();
+    assert!(gone.refresh(std::slice::from_ref(&id), &dirs, |_, _| false));
+    assert_eq!(gone.get(&id).unwrap().state_word(), "Owner gone");
+    assert!(!gone.open());
     put(&opencode.join(format!("{id}.json")), &state(&id, "done", json!({"finished": 2_000_000, "x": 1})));
     assert!(watch.refresh(std::slice::from_ref(&id), &dirs, |_, _| true));
     assert_eq!(watch.get(&id).unwrap().state, State::Done);

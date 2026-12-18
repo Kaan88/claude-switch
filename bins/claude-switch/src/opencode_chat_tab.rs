@@ -1367,8 +1367,11 @@ impl AppState {
                 HostAction::ShowWorkerJob(job, dir) => {
                     self.workers.select_asked(&job, dir.as_deref());
                     if !self.tabs.activate(crate::tabs::WORKERS) {
-                        let off =
-                            "Switch cannot find the worker bridge's job folder, so this job's output cannot be shown.";
+                        let off = if self.config.helpers.workers_on() {
+                            "The Workers tab shows once one of the workers bridge's job folders exists; none was found yet."
+                        } else {
+                            "The Workers tab is off: turn on \"Use claude-workers\" in Settings › OpenCode to see this job's output there."
+                        };
                         self.toast(off.into(), now);
                     }
                 }

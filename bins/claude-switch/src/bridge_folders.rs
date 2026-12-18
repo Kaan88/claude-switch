@@ -1,8 +1,10 @@
 //! The workers bridge's state folders, shared by the window: the default
-//! (`%TEMP%\claude-workers`) and each folder an MCP server entry sets with `WORKERS_STATE_DIR`
-//! (core's `bridge::folders`): OpenCode's config, each account's `.claude.json` and the `.mcp.json`
-//! of the folders open in Claude tabs. The config files are looked at at most once a second, from
-//! whichever reader asks ([`dirs`]), and read again only when one changed.
+//! (`%TEMP%\claude-workers`) and each local folder an MCP server entry sets with
+//! `WORKERS_STATE_DIR` (core's `bridge::folders`): OpenCode's config, each account's `.claude.json`
+//! and the `.mcp.json` of the folders open in Claude tabs, there only for the servers that tab's
+//! account approved for the folder. The config files are looked at at most once a second, from
+//! whichever reader asks ([`dirs`]), read again only when one changed, and read and parsed outside
+//! the shared lock: the window thread only ever takes it for a moment ([`set_files`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,12 +19,15 @@ const LOOK: Duration = Duration::from_secs(1);
 struct Shared {
     folders: Folders,
     looked: Option<Instant>,
+    /// A look is under way (outside the lock).
+    looking: bool,
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 
-/// The config files to look in for `roots`, `accounts` and the `projects` open in Claude tabs.
-pub(crate) fn files(roots: &Roots, accounts: &[Account], projects: &[PathBuf]) -> Vec<(PathBuf, Kind)> {
+/// The config files to look in for `roots` and `accounts`, and the folders open in Claude tabs
+/// with the account each tab runs as (`projects`).
+pub(crate) fn files(roots: &Roots, accounts: &[Account], projects: &[(PathBuf, Account)]) -> Vec<(PathBuf, Kind)> {
     // OpenCode follows `$XDG_CONFIG_HOME` where it is set, on every system.
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let custom = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
@@ -34,10 +39,12 @@ pub(crate) fn files(roots: &Roots, accounts: &[Account], projects: &[PathBuf]) -
     for account in accounts {
         files.push((claude_switch_core::accounts::claude_json(roots, account), Kind::Claude));
     }
-    for project in projects {
+    for (project, account) in projects {
         let file = project.join(".mcp.json");
-        if !files.iter().any(|(f, _)| *f == file) {
-            files.push((file, Kind::Claude));
+        let approvals = claude_switch_core::accounts::claude_json(roots, account);
+        let kind = Kind::Project { approvals };
+        if !files.iter().any(|(f, k)| *f == file && *k == kind) {
+            files.push((file, kind));
         }
     }
     files
@@ -46,22 +53,50 @@ pub(crate) fn files(roots: &Roots, accounts: &[Account], projects: &[PathBuf]) -
 /// Sets the files looked in from now on (at start, and when accounts or open folders change).
 pub(crate) fn set_files(home: &Path, files: Vec<(PathBuf, Kind)>) {
     let Ok(mut shared) = SHARED.lock() else { return };
-    let shared = shared
-        .get_or_insert_with(|| Shared { folders: Folders::new(bridge::folder(), home.to_path_buf()), looked: None });
+    let shared = shared.get_or_insert_with(|| Shared {
+        folders: Folders::new(bridge::folder(), home.to_path_buf()),
+        looked: None,
+        looking: false,
+    });
     if shared.folders.files() != files.as_slice() {
         shared.folders.set_files(files);
         shared.looked = None;
     }
 }
 
-/// The folders, the default first. The config files are looked at again when the last look is
-/// over a second old. Before [`set_files`] (the demo, tests): the default alone.
-pub(crate) fn dirs() -> Vec<PathBuf> {
-    let Ok(mut shared) = SHARED.lock() else { return vec![bridge::folder()] };
-    let Some(shared) = shared.as_mut() else { return vec![bridge::folder()] };
-    if shared.looked.is_none_or(|at| at.elapsed() >= LOOK) {
-        shared.folders.refresh();
-        shared.looked = Some(Instant::now());
+/// Looks at the config files again when the last look is over a second old, reading them outside
+/// the lock, and gives the folders as `pick` takes them. Before [`set_files`] (the demo, tests):
+/// the default alone.
+fn with_folders(pick: impl Fn(&Folders) -> Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut folders = {
+        let Ok(mut guard) = SHARED.lock() else { return vec![bridge::folder()] };
+        let Some(shared) = guard.as_mut() else { return vec![bridge::folder()] };
+        if shared.looking || shared.looked.is_some_and(|at| at.elapsed() < LOOK) {
+            return pick(&shared.folders);
+        }
+        shared.looking = true;
+        shared.folders.clone()
+    };
+    folders.refresh();
+    let Ok(mut guard) = SHARED.lock() else { return pick(&folders) };
+    let Some(shared) = guard.as_mut() else { return pick(&folders) };
+    shared.looking = false;
+    shared.looked = Some(Instant::now());
+    // The files changed meanwhile: what was read is for the old list, so it is not kept.
+    if shared.folders.files() == folders.files() {
+        shared.folders = folders;
+    } else {
+        shared.looked = None;
     }
-    shared.folders.dirs().to_vec()
+    pick(&shared.folders)
+}
+
+/// The folders, the default first.
+pub(crate) fn dirs() -> Vec<PathBuf> {
+    with_folders(|f| f.dirs().to_vec())
+}
+
+/// The folders with those OpenCode's config sets first (for an OpenCode chat's jobs).
+pub(crate) fn opencode_first() -> Vec<PathBuf> {
+    with_folders(Folders::opencode_first)
 }
