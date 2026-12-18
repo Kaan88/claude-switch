@@ -2979,8 +2979,14 @@ mod history {
     use std::sync::mpsc;
 
     fn open(hub: &Hub, folder: &Scratch, session: &str) -> OpenCodePane {
+        open_retrying(hub, folder, session, Duration::from_millis(500))
+    }
+
+    /// [`open`] with `unit` as the chat's first wait before a failed read is tried again.
+    fn open_retrying(hub: &Hub, folder: &Scratch, session: &str, unit: Duration) -> OpenCodePane {
         let attach = Attach { folder: folder.to_path_buf(), session: Some(session.into()), ..Default::default() };
-        let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
+        let chat = Chat::new(attach.clone()).with_read_retry_unit(unit);
+        let port = hub.open(attach.clone(), Box::new(chat), || {});
         let mut pane = OpenCodePane::with_attach(port, attach, Default::default());
         assert!(!pane.is_welcome());
         pane.text("keep this draft", Instant::now());
@@ -3180,7 +3186,13 @@ mod history {
                     );
                 }
             }
-            panes.push(open(&hub, &dir, &session));
+            // A full queue refuses most reads, and each refusal doubles that read's wait (half a
+            // second, then 1, 2 and 4). With those waits the recovery took 4 s of the 10 s limit,
+            // and one more refusal of a read on a loaded machine costs another 4 s: a full run once
+            // ran out (2026-12-17). Only the recovery is checked here, so the waits are made short
+            // and the limit is left for a hang.
+            let unit = if capacity.is_some() { Duration::from_millis(5) } else { Duration::from_millis(500) };
+            panes.push(open_retrying(&hub, &dir, &session, unit));
             if i == 0 {
                 started.recv_timeout(TEST_TIMEOUT).unwrap();
             }

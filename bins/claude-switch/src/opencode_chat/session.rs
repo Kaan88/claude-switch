@@ -267,6 +267,9 @@ pub struct Chat {
     children: children::Children,
     child_reads: child_reads::ChildReads,
     read_retries: Vec<(Instant, u32, Request, PendingCall)>,
+    /// The first wait before a failed read (history among them) is tried again; each further
+    /// failure doubles it. Half a second; a test that floods the queue on purpose shortens it.
+    read_retry_unit: Duration,
     read_attempts: HashMap<u64, u32>,
     conversation: Conversation,
     /// OpenCode's shells and Code Mode scripts for this session (`shell.*`, `experimental.job.*`).
@@ -324,6 +327,13 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// With `unit` as the first wait before a failed read is tried again.
+    #[cfg(test)]
+    pub fn with_read_retry_unit(mut self, unit: Duration) -> Self {
+        self.read_retry_unit = unit;
+        self
+    }
+
     pub fn new(attach: Attach) -> Self {
         let session = attach.session.filter(|s| !s.is_empty());
         let planned_session = if session.is_some() { None } else { attach.planned_session.filter(|s| !s.is_empty()) };
@@ -375,6 +385,7 @@ impl Chat {
             children: Default::default(),
             child_reads: Default::default(),
             read_retries: vec![],
+            read_retry_unit: Duration::from_millis(500),
             read_attempts: HashMap::new(),
             conversation: Conversation::default(),
             jobs: jobs::Jobs::default(),
@@ -1372,7 +1383,7 @@ impl Chat {
             && self.can_read_child(&call)
             && let Some(request) = call.retry_read(self.generation, self.session.as_deref())
         {
-            let delay = Duration::from_millis(500) * (1 << attempt.min(3));
+            let delay = self.read_retry_unit * (1 << attempt.min(3));
             self.read_retries.retain(|(_, _, r, _)| *r != request);
             self.read_retries.push((now + delay, attempt + 1, request, call));
             return;
@@ -1497,7 +1508,7 @@ impl Chat {
                             // even when the user can already choose Retry.
                             if sync.history_failures < HISTORY_ATTEMPTS || matches!(failure, Err(RequestError::NotSent))
                             {
-                                let delay = Duration::from_millis(500) * (1 << (sync.history_failures - 1));
+                                let delay = self.read_retry_unit * (1 << (sync.history_failures - 1));
                                 sync.history_retry_at = Some(now + delay);
                             }
                         }

@@ -88,10 +88,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   drawn: `refused` is snapped after 1.5 s of quiet, and the dialogs in between read fine. A failed try's recordings
   are now kept beside the final ones (`<script>.try1` in the artifact): on the next occurrence look at its
   `refused.txt` and `log.txt` (the cursor of each snap).
-- **Windows test that once failed in a full run** (2026-12-17): `view::opencode::tests::ten_tabs_recover_from_history_queue_overflow`
-  (`bins/claude-switch/src/view/opencode/tests.rs:3242`) failed once in a full Windows run while several builders
-  shared the machine; the re-run passed. Not yet read: find what it waits on and whether that wait can end before the
-  overflowed queue is drained. Don't loosen the test.
 - **Windows test that once failed in a full run** (2026-12-17): `resume_tabs::tests::claude_restores_before_stalled_opencode_page_and_lookup_times_out`
   (`bins/claude-switch/src/resume_tabs.rs:4560`, `row_text(0).contains("new session")` after Enter on the Retry
   screen) failed once in the full Windows run on `fix/opencode-hide-magic-tags`'s ebc59608 while several builders
