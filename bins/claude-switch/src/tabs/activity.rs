@@ -283,15 +283,20 @@ pub(super) fn background_ink(c: Rgb, under: Rgb) -> Rgb {
     star_ink(c, under, BACKGROUND_INK, 0.)
 }
 
+/// The eight-spoked star of the cycle. ✳ is also an emoji, and macOS draws it from Apple Color
+/// Emoji, as a green tile that ignores the tab's colour and is centred off by a pixel: there the
+/// thin eight-pointed star of the same Dingbats block, which has no emoji form, takes its place.
+const EIGHT: &str = if cfg!(target_os = "macos") { "✷" } else { "✳" };
+
 // The glow beside the phase scales the pulse: background work turns a smaller star.
 fn star(p: &mut Painter, r: Rect, c: Rgb, under: Rgb, phase: Option<(f32, f32)>) {
     let (glyph, pulse, base) = match phase {
         Some((t, glow)) => {
-            let glyphs = ["✢", "✳", "✶", "✻", "✽", "✽", "✻", "✶", "✳", "✢"];
+            let glyphs = ["✢", EIGHT, "✶", "✻", "✽", "✽", "✻", "✶", EIGHT, "✢"];
             let base = if glow < 1. { BACKGROUND_INK } else { TURN_INK };
             (glyphs[(t * 10.) as usize % 10], glow * (0.5 - 0.5 * (TAU * t).cos()), base)
         }
-        None => ("✳", 0.55, TURN_INK),
+        None => (EIGHT, 0.55, TURN_INK),
     };
     let size = 15. + 3. * pulse;
     // A glyph's line box is not its ink: centre the ink itself, on whole device
@@ -309,8 +314,8 @@ fn star(p: &mut Painter, r: Rect, c: Rgb, under: Rgb, phase: Option<(f32, f32)>)
 /// Draws the glyph from the device-pixel origin. The text call rounds only
 /// there, so the ink lands at the same place relative to any whole offset.
 fn stamp(p: &mut Painter, glyph: &str, size: f32, c: Rgb) {
-    // A second pass gives the hairlines of ✳ and ✢ more coverage on the pixel grid.
-    for _ in 0..if matches!(glyph, "✳" | "✢") { 2 } else { 1 } {
+    // A second pass gives the hairlines of the eight-spoked star and ✢ more coverage on the pixel grid.
+    for _ in 0..if glyph == EIGHT || glyph == "✢" { 2 } else { 1 } {
         p.text(Face::Ui, size, 0., 0., glyph, c, f32::INFINITY);
     }
 }

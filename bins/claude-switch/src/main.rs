@@ -84,6 +84,7 @@ mod termkeys;
 mod termtheme;
 #[cfg(test)]
 mod testing;
+mod text_hint;
 mod topbar;
 #[cfg(windows)]
 mod tray;

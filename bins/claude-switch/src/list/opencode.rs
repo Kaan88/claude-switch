@@ -3,6 +3,7 @@ use super::{
     model::{BUCKETS, Calendar, Filter},
     search::{Fields, Query},
 };
+use crate::text_hint::TextHint;
 use crate::{
     dialogs::{Dialog, Pending},
     opencode_chat::{
@@ -163,7 +164,7 @@ impl History {
                 (
                     s.updated,
                     Entry::new(key, format!("Open {}", s.title))
-                        .hint(format!("OpenCode · {}", folder_name(folder)))
+                        .text_hint(format!("OpenCode · {}", folder_name(folder)))
                         .group(2),
                 )
             })

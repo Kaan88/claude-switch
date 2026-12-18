@@ -5,6 +5,8 @@ name: CI
     branches:
       - main
   pull_request:
+  # Started by hand on a branch, every job runs, the macOS one too (it skips pull requests).
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

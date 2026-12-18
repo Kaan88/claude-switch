@@ -1,5 +1,6 @@
 //! Pointer and keyboard controls for the terminal tab strip.
 
+use crate::text_hint::TextHint;
 use std::time::Instant;
 
 use mdshared_ui::gfx::Rect;
@@ -110,7 +111,7 @@ impl AppState {
                 Item::new(OPEN_IN_TERMINAL, "Open in terminal").enabled(has_session),
                 Item::new(OPEN_FOLDER, "Open working folder").enabled(folder),
                 Item::new(RENAME, "Rename tab…").sep(),
-                Item::new(CLOSE, "Close").hint("session stays running"),
+                Item::new(CLOSE, "Close").text_hint("session stays running"),
                 Item::new(CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
             ];
             if tab.can_review_work() {
@@ -159,7 +160,7 @@ impl AppState {
                 (None, Some(c)) => c.short_label().to_owned(),
                 (None, None) => "setting".to_owned(),
             };
-            items.push(Item::new(HANDOVER_POINT, "Hand over at…").hint(hint));
+            items.push(Item::new(HANDOVER_POINT, "Hand over at…").text_hint(hint));
         }
         items.extend([
             Item::new(OPEN_FOLDER, "Open working folder").enabled(folder),
@@ -367,7 +368,7 @@ impl AppState {
         let choices = self.tab_handover_point_choices(id);
         let mut items: Vec<MarkedItem<u32>> = Vec::with_capacity(choices.len() + 10);
         items.push(Item::new(HANDOVER_MENU_HEADING, tab_header).heading());
-        items.push(Item::new(0, "Use Settings › Handovers").hint(global_hint).checked(current.is_none()).into());
+        items.push(Item::new(0, "Use Settings › Handovers").text_hint(global_hint).checked(current.is_none()).into());
         let mut saw_tokens = false;
         let mut saw_percent = false;
         for (i, &point) in choices.iter().enumerate() {
@@ -387,7 +388,7 @@ impl AppState {
                     };
                     items.push(
                         Item::new(item_id, format!("{} tokens", crate::auto_handover::tokens_label(t)))
-                            .hint(hint)
+                            .text_hint(hint)
                             .checked(current == Some(point))
                             .into(),
                     );
@@ -404,7 +405,7 @@ impl AppState {
                     let (_, at) = crate::auto_handover::point(model, context, &limits, point);
                     items.push(
                         Item::new(item_id, format!("{p}% of {model_possessive} context"))
-                            .hint(crate::auto_handover::tokens_label(at))
+                            .text_hint(crate::auto_handover::tokens_label(at))
                             .checked(current == Some(point))
                             .into(),
                     );
@@ -413,7 +414,7 @@ impl AppState {
                     let (_, at) = crate::auto_handover::point(model, context, &limits, HardPoint::Claude);
                     items.push(
                         Item::new(item_id, "Just before Claude Code would compact")
-                            .hint(crate::auto_handover::tokens_label(at))
+                            .text_hint(crate::auto_handover::tokens_label(at))
                             .checked(current == Some(point))
                             .sep()
                             .into(),
@@ -430,13 +431,16 @@ impl AppState {
         items.push(Item::new(HANDOVER_MENU_HEADING, "Where it continues").sep().heading());
         items.push(
             Item::new(CONTINUE_IN_USE_SETTING, "Use Settings › Handovers")
-                .hint(effective_global)
+                .text_hint(effective_global)
                 .checked(current_continue.is_none())
                 .into(),
         );
         for (i, &(mode, _, label)) in ContinueIn::OPTIONS.iter().enumerate() {
             let item = if is_stream && mode == ContinueIn::SameSession {
-                Item::new(CONTINUE_IN_BASE + i as u32, label).hint("terminal tabs only").enabled(false).checked(false)
+                Item::new(CONTINUE_IN_BASE + i as u32, label)
+                    .text_hint("terminal tabs only")
+                    .enabled(false)
+                    .checked(false)
             } else {
                 Item::new(CONTINUE_IN_BASE + i as u32, label).checked(current_continue == Some(mode))
             };

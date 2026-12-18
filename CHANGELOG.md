@@ -3,6 +3,8 @@
 ## Unreleased
 
 - An OpenCode chat's MCP list no longer stays at "Could not load MCP server status" when its one request was dropped or could not be queued while the chat caught up; it is asked again, and a refusal from the server still shows at once.
+- On macOS, menu and palette hints that are text show as written: "This tab, same session" read "This ⇥, same session", and a word that names a key (a folder called Home, say) turned into the key's symbol.
+- On macOS, a working Claude tab's star no longer shows a green emoji tile for one of its frames: that frame uses a thin eight-pointed star that takes the tab's colour.
 
 ## 0.1.28 (2026-12-18)
 

@@ -3,6 +3,7 @@
 //! marks and kept summary are removed. Refused while it runs, is open in a tab or is pinned,
 //! checked again at the moment of deletion. See DESIGN.md, "Deleting a session".
 
+use crate::text_hint::TextHint;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -135,13 +136,15 @@ pub enum Deleted {
 
 /// The row menu's item, disabled with the reason as its hint.
 pub fn row_item(block: Option<&'static str>) -> Item<u32> {
-    Item::new(DELETE_ROW, "Delete session…").enabled(block.is_none()).hint(block.unwrap_or(""))
+    Item::new(DELETE_ROW, "Delete session…").enabled(block.is_none()).text_hint(block.unwrap_or(""))
 }
 
 /// The row menu's copy-then-delete item, disabled with the reason the original could not be
 /// deleted (a running original can still be copied, but not deleted: so this item waits).
 pub fn copy_item(block: Option<&'static str>) -> Item<u32> {
-    Item::new(COPY_DELETE, "Open a copy, then delete the original…").enabled(block.is_none()).hint(block.unwrap_or(""))
+    Item::new(COPY_DELETE, "Open a copy, then delete the original…")
+        .enabled(block.is_none())
+        .text_hint(block.unwrap_or(""))
 }
 
 /// The row menu's items with the destructive pair in the error ink (2026-12-01: toolkit

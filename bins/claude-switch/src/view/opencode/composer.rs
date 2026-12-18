@@ -6,6 +6,7 @@ mod cards;
 mod pictures;
 pub(crate) use pictures::ReviewDraft;
 
+use crate::text_hint::TextHint;
 use std::time::{Duration, Instant};
 
 use mdshared_ui::anim::Animator;
@@ -1945,7 +1946,7 @@ fn build_sessions_cascade(
                 };
                 let mut item = Item::new(PickerChoice::Session(Some(row.id.clone())), title)
                     .checked(status.session.as_ref() == Some(&row.id))
-                    .hint(time);
+                    .text_hint(time);
                 item.separator_before = i == 0;
                 nodes.push(MarkedNode::new(item));
             }
