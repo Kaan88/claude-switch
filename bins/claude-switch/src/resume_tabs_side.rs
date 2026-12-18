@@ -7,8 +7,11 @@
 //! its rows into what it offers to reopen, and removes the file once `terminal-tabs.json` holds
 //! them.
 //!
-//! A lock file found free and without its tabs file is removed. The lock is held while its name
-//! is removed, and a window that takes a lock looks its name up again afterwards
+//! A lock file found free and without its tabs file is removed, and so are the picture and
+//! overflow parts (`<name>.picture-<hash>`, `<name>.large-0`, `<name>.large-1`) of a window that
+//! died after writing them and before its first tabs file: only while that lock is held and the
+//! tabs file is still missing. A tabs file that is there keeps its parts, even one that cannot be
+//! read. The lock is held while its name is removed, and a window that takes a lock looks its name up again afterwards
 //! (`claude_switch_core::hold_lock`), so a window never ends up holding a lock that the others
 //! can no longer find.
 
@@ -301,6 +304,12 @@ mod tests {
         for file in &kept {
             fs::write(file, "x").unwrap();
         }
+        // A window that ended with a tabs file that cannot be read (left for repair): its lock is
+        // free, but the tabs file is there, so its picture stays.
+        let damaged = dir.join("terminal-tabs-window-12-1.json");
+        let damaged_pic = stage_picture(&damaged, 5);
+        fs::write(&damaged, "{").unwrap();
+        fs::write(lock_path(&damaged), "").unwrap();
         let folder = part("terminal-tabs-window-11-1.json", &format!(".picture-{hash}"));
         fs::create_dir(&folder).unwrap();
 
@@ -314,6 +323,7 @@ mod tests {
             assert!(live.exists(), "{}", live.display());
         }
         assert!(kept.iter().all(|p| p.is_file()) && folder.is_dir());
+        assert!(damaged_pic.is_file() && damaged.is_file(), "a tabs file that is there keeps its parts");
 
         // Once is enough: a second sweep (another window starting) changes nothing, and the
         // starting window goes on to write its tabs file under its lock.
@@ -323,6 +333,6 @@ mod tests {
         starting.remove();
         running.remove();
         assert!(!starting_pic.exists() && !running_pic.exists());
-        assert!(kept.iter().all(|p| p.is_file()) && folder.is_dir());
+        assert!(kept.iter().all(|p| p.is_file()) && folder.is_dir() && damaged_pic.is_file());
     }
 }
