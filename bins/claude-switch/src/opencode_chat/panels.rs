@@ -981,7 +981,7 @@ impl Child {
         let more = if lines.next().is_some() { "…" } else { "" };
         let title = if first.is_empty() { self.name.clone() } else { format!("{} · {first}{more}", self.name) };
         let mut facts = vec![format!("{:?}", self.state)];
-        facts.extend(self.model.as_ref().map(|m| format!("{} · {}", m.id, m.effort())));
+        facts.extend(self.model.as_ref().map(|m| crate::effort_label::join([Some(m.id.as_str()), Some(m.effort())])));
         facts.push("Read only".into());
         (title, facts.join(" · "))
     }
