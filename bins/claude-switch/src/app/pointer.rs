@@ -81,6 +81,7 @@ impl AppState {
         // Settings' Peek button is drawn by the dialog, as its rows are.
         let home = |t: Target| match t {
             Target::Dialog(_) | Target::SettingsPeek => Layer::Dialog,
+            Target::MenuItem(_) => Layer::Menu,
             _ => Layer::Base,
         };
         let own = tip.is_some_and(|o| home(o.key) == layer);
@@ -243,10 +244,37 @@ impl AppState {
                 let anchor = self.settings_peek_tip().filter(|_| layer == Layer::Dialog)?;
                 Some(Over { key: Target::SettingsPeek, text: crate::dialogs::PEEK_TIP.into(), anchor })
             })
-            .or_else(|| self.sent_link_over(layer));
+            .or_else(|| self.sent_link_over(layer))
+            .or_else(|| self.menu_item_over(layer));
         changed |= self.tip.hover_at(cx.now(), over, self.mouse);
         cx.set_cursor(self.pointer_cursor(layer, hover, cx.size()));
         changed
+    }
+
+    /// The tooltip over a row of the open popup menu that has one (`menu_tips`). Disabled rows
+    /// are found here too: the menu highlights only enabled ones, and a disabled row's tip says
+    /// why it is off.
+    fn menu_item_over(&self, layer: Layer) -> Option<Over<Target>> {
+        if layer != Layer::Menu {
+            return None;
+        }
+        let (kind, menu) = self.menu.as_ref()?;
+        let (_, tips) = self.menu_tips.as_ref().filter(|(k, _)| k == kind)?;
+        let (x, y) = self.mouse;
+        if !menu.contains(x, y) {
+            return None;
+        }
+        let index = (0..menu.items.len()).find(|&i| menu.row_rect(i).contains(x, y))?;
+        let id = menu.items[index].id;
+        let text = tips.iter().find(|(tip, _)| *tip == id)?.1.clone();
+        Some(Over { key: Target::MenuItem(id), text, anchor: menu.row_rect(index) })
+    }
+
+    /// The tooltip text the open menu gives with the pointer at `(x, y)`, for tests.
+    #[cfg(test)]
+    pub(crate) fn menu_tip_at(&mut self, x: f32, y: f32) -> Option<String> {
+        self.mouse = (x, y);
+        self.menu_item_over(self.pointer_layer()).map(|over| over.text)
     }
 
     /// The tooltip over a link in one of the user's own messages in Chat: where it goes, as its

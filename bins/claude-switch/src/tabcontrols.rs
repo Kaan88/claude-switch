@@ -40,6 +40,55 @@ const HANDOVER_MENU_HEADING: u32 = u32::MAX;
 const CONTINUE_IN_USE_SETTING: u32 = 10_000;
 const CONTINUE_IN_BASE: u32 = 10_001;
 
+/// What a choice of "Where it continues" does, for its tooltip in the tab's menu.
+pub(crate) fn continue_in_tip(mode: claude_switch_core::compact::ContinueIn) -> &'static str {
+    use claude_switch_core::compact::ContinueIn;
+    match mode {
+        ContinueIn::FreshSession => {
+            "The handover writer (Haiku on the session's account, or OpenCode, as set in Settings › \
+             Handovers) summarises the transcript. This tab then clears and continues in a new session \
+             with that note. The main model never rereads the old conversation, so this is the cheapest \
+             choice once the prompt cache has expired."
+        }
+        ContinueIn::SameSession => {
+            "Runs Claude Code's own /compact in this tab and keeps the session ID, so Chrome tab groups \
+             and background jobs stay. The session's own model summarises the whole conversation, so once \
+             the prompt cache has expired it reads it all again at full price. Not available in JSON tabs \
+             (they use fresh session)."
+        }
+        ContinueIn::NewTab => {
+            "The handover writer summarises the transcript and a new tab continues with it as its first \
+             message. This tab stays as it is."
+        }
+    }
+}
+
+/// The tooltip of "This tab, same session" in a JSON tab, where it is off.
+const SAME_SESSION_OFF_TIP: &str = "Off in JSON tabs: Switch runs Claude Code's own /compact only in terminal \
+     tabs. A JSON tab continues in a fresh session instead.";
+
+/// The tooltips of the "Where it continues" rows of a tab's handover menu, by item id: the
+/// setting's row names what it gives in this tab (`global` is the setting).
+fn continue_in_tips(global: claude_switch_core::compact::ContinueIn, is_stream: bool) -> Vec<(u32, String)> {
+    use claude_switch_core::compact::ContinueIn;
+    let setting = if is_stream && global == ContinueIn::SameSession {
+        format!(
+            "Follows Settings › Handovers (now: {}). This JSON tab uses {} instead.",
+            global.label(),
+            ContinueIn::FreshSession.label()
+        )
+    } else {
+        format!("Follows Settings › Handovers (now: {}).", global.label())
+    };
+    let mut tips = vec![(CONTINUE_IN_USE_SETTING, setting)];
+    for (i, &(mode, _, _)) in ContinueIn::OPTIONS.iter().enumerate() {
+        let tip =
+            if is_stream && mode == ContinueIn::SameSession { SAME_SESSION_OFF_TIP } else { continue_in_tip(mode) };
+        tips.push((CONTINUE_IN_BASE + i as u32, tip.to_owned()));
+    }
+    tips
+}
+
 #[derive(Clone, Copy)]
 pub struct Drag {
     pub id: u64,
@@ -446,6 +495,8 @@ impl AppState {
             };
             items.push(item.into());
         }
+        let tips = continue_in_tips(global_continue, is_stream);
+        self.menu_tips = Some((MenuKind::TabHandoverPoint(id), tips));
         self.menu = Some((MenuKind::TabHandoverPoint(id), Menu::new_marked(items, 0.0, 0.0, false).around(anchor)));
     }
 
@@ -514,6 +565,18 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::{source::Source, tabs::NewTab, term::Term};
+
+    /// The tooltip the open menu shows over its row with item id `id`, the menu placed in a
+    /// 900 x 1400 window (tall enough that the menu does not scroll) as drawing places it.
+    fn menu_tip(app: &mut AppState, id: u32) -> Option<String> {
+        let (mut gfx, mut bitmap) = (mdshared_ui::gfx::Gfx::new(), mdshared_text::Bitmap::new(900, 1400));
+        let mut p = mdshared_ui::gfx::Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let (_, menu) = app.menu.as_mut().unwrap();
+        menu.place(&mut p, 900.0, 1400.0);
+        let index = menu.items.iter().position(|i| i.id == id).unwrap();
+        let row = menu.row_rect(index);
+        app.menu_tip_at(row.cx(), row.cy())
+    }
 
     fn tab(app: &mut AppState, session: Option<String>) -> u64 {
         app.tabs.open(NewTab { label: "Tab".into(), color: [0; 3], session, account: None }, Term::empty((80, 24)))
@@ -816,6 +879,18 @@ mod tests {
             (use_cont.label.as_str(), use_cont.hint.as_str()),
             ("Use Settings › Handovers", "This tab, same session")
         );
+        // Each "Where it continues" row explains itself on hover; the setting's names the choice.
+        assert_eq!(
+            menu_tip(&mut app, CONTINUE_IN_USE_SETTING).unwrap(),
+            "Follows Settings › Handovers (now: This tab, same session)."
+        );
+        let fresh = menu_tip(&mut app, CONTINUE_IN_BASE).unwrap();
+        assert!(fresh.contains("Haiku") && fresh.contains("OpenCode") && fresh.contains("cheapest"), "{fresh}");
+        let same = menu_tip(&mut app, CONTINUE_IN_BASE + 1).unwrap();
+        assert!(same.starts_with("Runs Claude Code's own /compact") && same.contains("full price"), "{same}");
+        assert_eq!(menu_tip(&mut app, CONTINUE_IN_BASE + 2).as_deref(), Some(continue_in_tip(ContinueIn::NewTab)));
+        assert_eq!(menu_tip(&mut app, HANDOVER_MENU_HEADING), None, "a heading has no tip");
+        assert_eq!(menu_tip(&mut app, 0), None, "the handover points keep their hints only");
 
         // 200K model (Sonnet 4.6, 120K used, no custom window):
         std::fs::write(scratch.join("home").join(".claude").join("settings.json"), "{}").unwrap();
@@ -869,6 +944,14 @@ mod tests {
         assert!(!same.enabled, "SameSession must be disabled on stream tabs");
         assert!(!same.checked, "SameSession must not show checked on stream tabs");
         assert_eq!(same.hint, "terminal tabs only");
+        // The disabled row still says why it is off, and the setting's row what this tab does.
+        assert_eq!(menu_tip(&mut app, CONTINUE_IN_BASE + 1).as_deref(), Some(SAME_SESSION_OFF_TIP));
+        assert_eq!(
+            menu_tip(&mut app, CONTINUE_IN_USE_SETTING).unwrap(),
+            "Follows Settings › Handovers (now: This tab, same session). This JSON tab uses This tab, fresh \
+             session instead."
+        );
+        assert_eq!(menu_tip(&mut app, CONTINUE_IN_BASE).as_deref(), Some(continue_in_tip(ContinueIn::FreshSession)));
 
         // Trying to set SameSession on a stream tab is ignored.
         app.set_tab_continue_in(Instant::now(), tab, Some(ContinueIn::SameSession));
