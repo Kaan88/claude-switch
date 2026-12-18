@@ -370,21 +370,22 @@ pub fn hook_line(context: u64, band: &Band, new_tab: bool) -> String {
 }
 
 /// The same PostToolUse hook line when Switch will compact this session in place (`/compact`):
-/// no rollover note is needed, and background jobs keep running.
+/// no rollover note is needed, background jobs keep running, and Switch sends a continue message
+/// once compaction finishes.
 pub fn compact_hook_line(context: u64, band: &Band) -> String {
     let share = |tokens: u64| tokens * 100 / band.window.max(1);
     let (now, limit) = (share(context), share(band.force));
     if context >= band.at {
         format!(
             "Claude Switch: context at {now}%, past the compaction threshold; hard limit {limit}%. Finish the current \
-             step, then end your turn with the line {MARKER} so Switch can compact this session in place (no rollover \
-             note needed; background jobs keep running)."
+             step, then end your turn with the line {MARKER}. Switch will compact this session in place (no rollover \
+             note needed; background jobs keep running) and send a short message to resume right afterwards."
         )
     } else {
         format!(
             "Claude Switch: context at {now}%, compaction window open, hard limit {limit}%. At the next natural \
-             break, end your turn with the line {MARKER} so Switch can compact this session in place (no rollover \
-             note needed; background jobs keep running)."
+             break, end your turn with the line {MARKER}. Switch will compact this session in place (no rollover \
+             note needed; background jobs keep running) and send a short message to resume right afterwards."
         )
     }
 }
@@ -799,7 +800,12 @@ mod tests {
     fn hook_reply_delivers_full_hook_line_without_truncation() {
         let b = band(1_000_000, 400_000);
         let input = serde_json::json!({"session_id": S, "hook_event_name": "PostToolUse"});
-        for full in [hook_line(370_000, &b, false), hook_line(400_000, &b, true), compact_hook_line(370_000, &b)] {
+        for full in [
+            hook_line(370_000, &b, false),
+            hook_line(400_000, &b, true),
+            compact_hook_line(370_000, &b),
+            compact_hook_line(400_000, &b),
+        ] {
             let reply =
                 hook_reply(HookEvent::PostToolUse, &input, |_, hint| (hint == Hint::Line).then(|| full.clone()))
                     .expect("hook_reply must deliver the line");
@@ -808,6 +814,10 @@ mod tests {
             assert_eq!(delivered, full, "delivered text must not be truncated");
             assert!(delivered.contains(MARKER), "delivered text must keep marker: {delivered}");
         }
+        assert!(
+            compact_hook_line(400_000, &b).contains("resume right afterwards"),
+            "compact hook line tells the agent Switch will resume it after compaction"
+        );
         assert!(
             hook_line(370_000, &b, false).chars().count() > 400,
             "regression guard: hook_line exceeds the old 400-char limit"

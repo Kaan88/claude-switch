@@ -172,6 +172,14 @@ pub(super) fn first_target_changed(tab: &Tab) -> bool {
         return false;
     };
     let Some(pane) = &tab.pane else { return true };
+    if job.seen.compact_in_place {
+        return pane.model.agent.is_some()
+            || pane.chat.question.cli_agent.is_some()
+            || super::question::screens::agent_shown(&tab.term.screen)
+            || pane.chat.identity_unverified
+            || tab.resume_id.as_deref() != Some(job.from_session.as_str())
+            || pane.model.chat.prompt.is_some_and(|at| at >= job.seen.compact_floor);
+    }
     pane.model.agent.is_some()
         || pane.chat.question.cli_agent.is_some()
         || super::question::screens::agent_shown(&tab.term.screen)
@@ -316,6 +324,11 @@ enum Step {
     Done(String),
     /// In-place `/compact` finished (`compact_boundary` recorded in the same session's JSONL).
     Compacted,
+    /// The follow-up continue message after an automatic compaction was entered through the gate.
+    CompactContinued,
+    /// Compaction finished, but the follow-up continue message could not be sent (user typed
+    /// something or the gate could not send it). Shown on the card with no retry loop.
+    CompactContinueSkipped(&'static str),
 }
 
 impl AppState {
@@ -498,7 +511,19 @@ impl AppState {
                     changed = true;
                 }
                 Step::Compacted => {
-                    self.in_place_compacted(id);
+                    self.in_place_compacted(id, now);
+                    changed = true;
+                }
+                Step::CompactContinued => {
+                    if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
+                        let _ = pane.chat.take_goal_outcome();
+                    }
+                    self.in_place_compact_continued(id, now);
+                    changed = true;
+                }
+                Step::CompactContinueSkipped(reason) => {
+                    self.unqueue_handover(id);
+                    self.in_place_compact_continue_skipped(id, reason);
                     changed = true;
                 }
             }
@@ -881,12 +906,12 @@ impl AppState {
             // Once `/compact` was entered, nothing more is written; we only watch for its boundary.
             (!(job.seen.compact_in_place && job.stage == Stage::Follow && job.seen.clear_entered))
                 .then_some(Held::Window)
-        } else if job.stage == Stage::Prompt && terminal {
+        } else if job.stage == Stage::Prompt && terminal && !job.seen.compact_in_place {
             Some(Held::Terminal)
-        } else if job.stage == Stage::Prompt && drawer {
+        } else if job.stage == Stage::Prompt && drawer && !job.seen.compact_in_place {
             // After `/clear` the user's click into the drawer must not run the clock out.
             Some(Held::Drawer)
-        } else if job.stage == Stage::Sending && !job.seen.entered && asks_enter {
+        } else if job.stage == Stage::Sending && !job.seen.entered && asks_enter && !job.seen.compact_in_place {
             Some(Held::Enter)
         } else {
             None
@@ -935,7 +960,11 @@ impl AppState {
         // Demo tabs run no program; their Chat view simulates the writes.
         let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
         if !tab.term.running() && !simulated {
-            return Step::Fail("the tab's program ended");
+            return if job.seen.compact_in_place && matches!(job.stage, Stage::Prompt | Stage::Sending) {
+                Step::CompactContinueSkipped("the tab's program ended before Switch could send the continue message")
+            } else {
+                Step::Fail("the tab's program ended")
+            };
         }
         let unverified = tab.pane.as_ref().is_some_and(|pane| pane.chat.identity_unverified);
         if now >= job.deadline() {
@@ -952,7 +981,7 @@ impl AppState {
             // After `/clear` the session is empty: a first message that could not go in time
             // gets its time once more before the handover stops (owner, 2026-12-01: a retry a
             // few minutes later went through where the first try left an empty window).
-            if job.stage == Stage::Prompt && !job.seen.prompt_retried {
+            if job.stage == Stage::Prompt && !job.seen.compact_in_place && !job.seen.prompt_retried {
                 let job = tab.in_place.as_mut().unwrap();
                 job.seen.prompt_retried = true;
                 job.since = now;
@@ -983,6 +1012,20 @@ impl AppState {
             }
             if !waits_enter {
                 let compact = job.seen.compact_in_place;
+                if compact && matches!(job.stage, Stage::Prompt | Stage::Sending) {
+                    if job.stage == Stage::Sending && tab.pane.as_ref().is_some_and(|p| p.chat.goal_withdrawing()) {
+                        return Step::Wait;
+                    }
+                    let reason = job.timeout_reason();
+                    if let Some(pane) = tab.pane.as_mut() {
+                        pane.chat.cancel_goal_echo(now);
+                        if pane.chat.editor.text == crate::handover_in_place::COMPACT_CONTINUE {
+                            pane.chat.editor.set(String::new());
+                            pane.chat.editor.clear_history();
+                        }
+                    }
+                    return Step::CompactContinueSkipped(reason);
+                }
                 return Step::Fail(match job.stage {
                     Stage::Clear if unverified || job.seen.unchecked => {
                         if compact {
@@ -1243,6 +1286,125 @@ impl AppState {
                 }
                 Step::Wait
             }
+            Stage::Prompt | Stage::Sending if job.seen.compact_in_place => {
+                if stage == Stage::Sending {
+                    if entered {
+                        return Step::CompactContinued;
+                    }
+                    if pane.chat.goal_echo_pending() || pane.chat.goal_withdrawing() {
+                        return Step::Wait;
+                    }
+                    let pane = tab.pane.as_mut().unwrap();
+                    let outcome = pane.chat.take_goal_outcome();
+                    if pane.chat.editor.text == crate::handover_in_place::COMPACT_CONTINUE {
+                        pane.chat.editor.set(String::new());
+                        pane.chat.editor.clear_history();
+                    }
+                    return Step::CompactContinueSkipped(if outcome == Some(super::submission::GoalOutcome::Failed) {
+                        "Claude Code did not take the continue message (check the terminal input line)"
+                    } else {
+                        "Claude Code did not take the continue message"
+                    });
+                }
+                // Stage::Prompt after automatic `/compact` finished: stop immediately with a card
+                // note if the user typed something or the view cannot take a message, wait briefly
+                // only while the prompt settles right after `compact_boundary`, and never retry in
+                // a loop once sent.
+                if !unverified && current.as_deref() != Some(from.as_str()) {
+                    return Step::CompactContinueSkipped(
+                        "the tab started another session before Switch could send the continue message",
+                    );
+                }
+                if pane.model.agent.is_some()
+                    || pane.chat.question.cli_agent.is_some()
+                    || super::question::screens::agent_shown(&tab.term.screen)
+                {
+                    return Step::CompactContinueSkipped(
+                        "a subagent's conversation is open, so Switch did not send the continue message",
+                    );
+                }
+                if pane.chat.error == Some(super::submission::FULLSCREEN) {
+                    return Step::CompactContinueSkipped(
+                        "Claude Code is in full-screen view, so Switch did not send the continue message",
+                    );
+                }
+                if !pane.chat.enabled {
+                    return Step::CompactContinueSkipped(
+                        "the tab shows its terminal instead of Chat, so Switch did not send the continue message",
+                    );
+                }
+                if shown && pane.chat.drawer_has_keyboard() {
+                    return Step::CompactContinueSkipped(
+                        "the keyboard is in the terminal drawer, so Switch did not send the continue message",
+                    );
+                }
+                if pane.chat.has_draft() {
+                    return Step::CompactContinueSkipped(
+                        "you already typed in the message box, so Switch did not send the continue message",
+                    );
+                }
+                if pane.chat.locked()
+                    || !pane.chat.outbox.is_empty()
+                    || pane.model.chat.prompt.is_some_and(|at| at >= job.seen.compact_floor)
+                {
+                    return Step::CompactContinueSkipped(
+                        "another message is already in progress, so Switch did not send the continue message",
+                    );
+                }
+                if !pane.chat.demo
+                    && super::submission::screen::prompt(&tab.term.screen).is_some_and(|text| !text.is_empty())
+                {
+                    return Step::CompactContinueSkipped(
+                        "there is already text on Claude Code's input line, so Switch did not send the continue message",
+                    );
+                }
+                if unverified
+                    || pane.chat.gate_retries()
+                    || !shown && !super::goal::current_sample(pane)
+                    || !pane.chat.demo
+                        && (!super::submission::screen::clean_prompt(&tab.term.screen)
+                            || super::submission::screen::working(&tab.term.screen)
+                            || !pane.chat.screen_resting(&tab.term, now))
+                {
+                    return Step::Wait;
+                }
+                let prompt = tab.in_place.as_ref().map(|j| j.prompt.clone()).unwrap_or_default();
+                let job = tab.in_place.as_mut().unwrap();
+                job.stage = Stage::Sending;
+                job.since = now;
+                let pane = tab.pane.as_mut().unwrap();
+                let before = (pane.chat.error, pane.chat.retry);
+                pane.chat.editor.set(prompt);
+                pane.chat.echo_first = true;
+                pane.chat.own_paste = Some((from, false));
+                Self::chat_send(tab, now, false);
+                let entered = tab.in_place.as_ref().is_some_and(|job| job.seen.entered);
+                let chat = &mut tab.pane.as_mut().unwrap().chat;
+                chat.echo_first = false;
+                chat.own_paste = None;
+                if entered && chat.error.is_none() && chat.editor.text.is_empty() {
+                    return Step::CompactContinued;
+                }
+                if chat.goal_echo_pending() || chat.goal_withdrawing() {
+                    return Step::Wait;
+                }
+                if chat.queue.is_some() {
+                    chat.stop_waiting();
+                }
+                let refused = chat.error;
+                chat.editor.set(String::new());
+                chat.editor.clear_history();
+                (chat.error, chat.retry) = before;
+                Step::CompactContinueSkipped(match refused {
+                    Some(super::submission::NOT_EMPTY) => {
+                        "there is already text on Claude Code's input line, so Switch did not send the continue message"
+                    }
+                    Some(super::submission::FULLSCREEN) => {
+                        "Claude Code is in full-screen view, so Switch did not send the continue message"
+                    }
+                    _ => "Claude Code was not ready to take the continue message",
+                })
+            }
             Stage::Prompt | Stage::Sending => {
                 let Some(new) = followed(pane, current.as_deref(), &from) else {
                     // The live record went missing for a moment (it is being rewritten, a scan
@@ -1350,7 +1512,12 @@ impl AppState {
 /// What the "Handover waiting" bar says for a job held for `why`.
 fn held_text(job: &crate::handover_in_place::InPlace, why: crate::handover_in_place::Held) -> String {
     if job.seen.compact_in_place {
-        return format!("The conversation of \"{}\" is waiting for /compact. {}", job.from_name, why.remedy());
+        let what = if matches!(job.stage, Stage::Prompt | Stage::Sending) {
+            "is waiting to send the continue message"
+        } else {
+            "is waiting for /compact"
+        };
+        return format!("The conversation of \"{}\" {what}. {}", job.from_name, why.remedy());
     }
     let state = if job.stage == Stage::Follow { "is waiting for /clear" } else { "was cleared" };
     format!(
@@ -4384,12 +4551,19 @@ Asked for.",
         }
         catch_up(&mut r.st, r.id);
         assert!(r.st.in_place_tick(now));
+        assert_eq!(r.stage(), Some(Stage::Prompt), "automatic compaction advances to sending the continue message");
+        assert_eq!(r.tab().auto.done, None, "auto-handover watcher re-armed for the same session");
+        assert!(r.tab().auto.regrow.is_some(), "growth guard prevents firing again immediately");
+        assert!(r.st.in_place_tick(now), "sends the continue message once");
         assert!(r.tab().in_place.is_none(), "compaction completed");
+        let pasted = format!("\x1b[200~{}\x1b[201~", crate::handover_in_place::COMPACT_CONTINUE);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec(), pasted.into_bytes(), b"\r".to_vec()]);
+        // Subsequent ticks never send the continue message a second time.
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(5)));
+        assert_eq!(r.chat().writes.len(), 4);
         assert_eq!(r.tab().resume_id.as_deref(), Some(OLD), "session ID stayed the same");
         assert!(r.st.marks.handed_over_to(OLD).is_none(), "no successor link recorded");
         assert!(r.st.marks.parent(OLD).is_none(), "no parent link recorded");
-        assert_eq!(r.tab().auto.done, None, "auto-handover watcher re-armed for the same session");
-        assert!(r.tab().auto.regrow.is_some(), "growth guard prevents firing again immediately");
         assert!(
             !r.tab().auto.regrown(OLD, 22_000, (1_000_000, 250_000)),
             "does not fire again immediately at post-compaction size"
@@ -4627,7 +4801,7 @@ Asked for.",
         r.st.source = crate::source::Source::Real(roots);
         crate::rollover_hook::leave(&dir, OLD, Hint::Line, "stale pre-compact line").unwrap();
         crate::rollover_hook::leave(&dir, OLD, Hint::Force, "").unwrap();
-        r.st.in_place_compacted(r.id);
+        r.st.in_place_compacted(r.id, Instant::now());
         assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Line), "line removed after manual compact");
         assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Force), "force removed after manual compact");
     }
@@ -4803,5 +4977,282 @@ Asked for.",
         assert!(r.tab().handover_card.is_none(), "stale timeout card cleared");
         assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Line), "stale line hook cleaned");
         assert!(!crate::rollover_hook::waiting(&dir, OLD, Hint::Force), "stale force hook cleaned");
+    }
+
+    #[test]
+    fn automatic_compact_sends_continue_message_once_after_exact_echo() {
+        use claude_switch_core::compact::ContinueIn;
+        use std::io::Write;
+
+        let mut r = Real::new("compact-auto-continue");
+        let mut now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(40)).unwrap();
+
+        // Use the real non-demo gate (with bracketed paste enabled, as Claude Code runs) so
+        // exact echo is required before Enter.
+        let rule = "─".repeat(80);
+        let idle = format!("\x1b[?2004h\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n\x1b[2;3H");
+        r.tab().term.feed(idle.as_bytes());
+        r.chat().demo = false;
+        r.chat().scripted = true;
+        r.chat().last_output = Some(now - super::super::QUIET);
+
+        // Type `/compact`, echo it, and enter it.
+        r.st.in_place_tick(now);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec()]);
+        let echoed_cmd = format!("\x1b[2J\x1b[H{rule}\r\n❯ /compact\r\n{rule}\r\n\x1b[2;11H");
+        r.tab().term.feed(echoed_cmd.as_bytes());
+        r.chat().output_epoch += 1;
+        now += super::super::QUIET;
+        AppState::advance_submission(r.tab(), now, true);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()]);
+        assert!(r.tab().in_place.as_ref().unwrap().seen.clear_entered);
+
+        // Claude Code finishes compacting and writes `compact_boundary`, returning to an idle prompt.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":400000,"postTokens":25000}}}}"#
+            )
+            .unwrap();
+        }
+        catch_up(&mut r.st, r.id);
+        r.tab().term.feed(idle.as_bytes());
+        r.chat().output_epoch += 1;
+        r.chat().last_output = Some(now);
+        assert!(r.st.in_place_tick(now), "boundary observed");
+        assert_eq!(r.stage(), Some(Stage::Prompt));
+
+        // While the screen is not yet quiet, nothing is written.
+        assert!(!r.st.in_place_tick(now));
+        assert_eq!(r.chat().writes.len(), 2);
+
+        // Once quiet, Switch pastes the continue message and waits for exact echo before Enter.
+        let pasted = format!("\x1b[200~{}\x1b[201~", crate::handover_in_place::COMPACT_CONTINUE);
+        now += super::super::QUIET;
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Sending));
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec(), pasted.as_bytes().to_vec()]);
+        assert!(!r.tab().in_place.as_ref().unwrap().seen.entered, "must wait for exact echo before Enter");
+
+        // Exact echo arrives on the CLI input line -> gate presses Enter once.
+        let echoed_msg =
+            format!("\x1b[2J\x1b[H{rule}\r\n❯ {}\r\n{rule}\r\n\x1b[2;55H", crate::handover_in_place::COMPACT_CONTINUE);
+        r.tab().term.feed(echoed_msg.as_bytes());
+        r.chat().output_epoch += 1;
+        r.chat().last_output = Some(now);
+        now += super::super::QUIET;
+        AppState::advance_submission(r.tab(), now, true);
+        assert!(r.tab().in_place.as_ref().unwrap().seen.entered);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec(), pasted.into_bytes(), b"\r".to_vec()]);
+
+        // Next tick finishes cleanly and never sends again.
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none());
+        assert!(r.tab().handover_card.is_none());
+        assert_eq!(r.tab().auto.done, None, "watcher re-armed");
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(10)));
+        assert_eq!(r.chat().writes.len(), 4, "never sent twice");
+    }
+
+    #[test]
+    fn manual_compact_sends_no_continue_message() {
+        use claude_switch_core::compact::ContinueIn;
+        use std::io::Write;
+
+        let mut r = Real::new("compact-manual-no-continue");
+        let now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "dialog, compact in place", false, None).unwrap();
+
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        r.settle(now);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()]);
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":200000,"postTokens":20000}}}}"#
+            )
+            .unwrap();
+        }
+        catch_up(&mut r.st, r.id);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none(), "manual compaction finishes right after boundary");
+        assert!(r.tab().handover_card.is_none());
+        assert_eq!(r.tab().auto.done, None, "watcher still re-arms");
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()], "manual compaction sends nothing after");
+    }
+
+    #[test]
+    fn automatic_compact_with_draft_skips_continue_and_notes_on_card() {
+        use claude_switch_core::compact::ContinueIn;
+        use std::io::Write;
+
+        let mut r = Real::new("compact-auto-draft");
+        let now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(40)).unwrap();
+
+        r.chat().last_output = Some(now - super::super::QUIET);
+        r.st.in_place_tick(now);
+        r.settle(now);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()]);
+
+        // User starts typing in the message box while `/compact` runs.
+        r.chat().editor.set("Wait, check the other branch first.".into());
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":400000,"postTokens":24000}}}}"#
+            )
+            .unwrap();
+        }
+        catch_up(&mut r.st, r.id);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none(), "stopped without retrying in a loop");
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()], "no continue message sent");
+        assert_eq!(r.chat().editor.text, "Wait, check the other branch first.", "user's draft untouched");
+        assert!(!r.tab().auto.ask, "compaction succeeded so tab is not downgraded to ask-first");
+        assert_eq!(r.tab().auto.done, None, "watcher stays re-armed");
+        let card = r.tab().handover_card.as_ref().expect("card explains why continue was skipped");
+        assert_eq!(card.current, crate::handover_progress::Phase::Continue);
+        let note = card.failure.as_deref().unwrap_or("");
+        assert!(note.contains("message box") && note.contains("continue message"), "{note}");
+    }
+
+    #[test]
+    fn automatic_compact_cli_input_text_skips_continue_without_retry_loop() {
+        use claude_switch_core::compact::ContinueIn;
+        use std::io::Write;
+
+        let mut r = Real::new("compact-auto-cli-input");
+        let mut now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(40)).unwrap();
+
+        let rule = "─".repeat(80);
+        let idle = format!("\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n\x1b[2;3H");
+        r.tab().term.feed(idle.as_bytes());
+        r.chat().demo = false;
+        r.chat().scripted = true;
+        r.chat().last_output = Some(now - super::super::QUIET);
+
+        r.st.in_place_tick(now);
+        let echoed_cmd = format!("\x1b[2J\x1b[H{rule}\r\n❯ /compact\r\n{rule}\r\n\x1b[2;11H");
+        r.tab().term.feed(echoed_cmd.as_bytes());
+        r.chat().output_epoch += 1;
+        now += super::super::QUIET;
+        AppState::advance_submission(r.tab(), now, true);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()]);
+
+        // User typed directly into Claude Code's terminal input line before compaction finished.
+        let typed = format!("\x1b[2J\x1b[H{rule}\r\n❯ next step\r\n{rule}\r\n\x1b[2;12H");
+        r.tab().term.feed(typed.as_bytes());
+        r.chat().output_epoch += 1;
+        r.chat().last_output = Some(now - super::super::QUIET);
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":400000,"postTokens":24000}}}}"#
+            )
+            .unwrap();
+        }
+        catch_up(&mut r.st, r.id);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none(), "stopped immediately, no retry loop");
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()], "nothing typed over CLI input");
+        assert!(!r.tab().auto.ask, "not downgraded to ask-first");
+        let card = r.tab().handover_card.as_ref().expect("card explains why continue was skipped");
+        let note = card.failure.as_deref().unwrap_or("");
+        assert!(note.contains("input line") && note.contains("continue message"), "{note}");
+        // Further ticks do nothing.
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(5)));
+        assert_eq!(r.chat().writes.len(), 2);
+    }
+
+    #[test]
+    fn automatic_compact_send_refusal_notes_on_card_without_retry_loop() {
+        use claude_switch_core::compact::ContinueIn;
+        use std::io::Write;
+
+        let mut r = Real::new("compact-auto-refused");
+        let mut now = Instant::now();
+        r.st.config.compact.set_continue_in(ContinueIn::SameSession);
+        r.tab().auto.managed = true;
+        r.tab().auto.done = Some(OLD.into());
+        let file = crate::view::handover_transcript(&r.root, &r.root, OLD);
+        let session = claude_switch_core::sessions::read_transcript(&file).unwrap();
+        r.st.start_compact_in_place(r.id, &session, "automatic, compact in place", true, Some(40)).unwrap();
+
+        let rule = "─".repeat(80);
+        let idle = format!("\x1b[?2004h\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n\x1b[2;3H");
+        r.tab().term.feed(idle.as_bytes());
+        r.chat().demo = false;
+        r.chat().scripted = true;
+        r.chat().last_output = Some(now - super::super::QUIET);
+
+        r.st.in_place_tick(now);
+        let echoed_cmd = format!("\x1b[2J\x1b[H{rule}\r\n❯ /compact\r\n{rule}\r\n\x1b[2;11H");
+        r.tab().term.feed(echoed_cmd.as_bytes());
+        r.chat().output_epoch += 1;
+        now += super::super::QUIET;
+        AppState::advance_submission(r.tab(), now, true);
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()]);
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":400000,"postTokens":24000}}}}"#
+            )
+            .unwrap();
+        }
+        catch_up(&mut r.st, r.id);
+        // Turn bracketed paste mode off after compaction so the gate refuses the continue paste.
+        let no_paste = format!("\x1b[?2004l\x1b[2J\x1b[H{rule}\r\n❯ \r\n{rule}\r\n\x1b[2;3H");
+        r.tab().term.feed(no_paste.as_bytes());
+        r.chat().output_epoch += 1;
+        r.chat().last_output = Some(now);
+        now += super::super::QUIET;
+        assert!(r.st.in_place_tick(now));
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none(), "send failure stops without a retry loop");
+        assert_eq!(r.chat().writes, [b"/compact".to_vec(), b"\r".to_vec()]);
+        assert!(r.chat().editor.text.is_empty(), "editor cleared after refused send");
+        assert!(!r.tab().auto.ask, "compaction succeeded so tab is not downgraded to ask-first");
+        assert_eq!(r.tab().auto.done, None, "watcher stays re-armed");
+        let card = r.tab().handover_card.as_ref().expect("card explains the send failure");
+        assert_eq!(card.current, crate::handover_progress::Phase::Continue);
+        let note = card.failure.as_deref().unwrap_or("");
+        assert!(note.contains("Compacted in place") && note.contains("continue message"), "{note}");
+        // Further ticks do not retry.
+        assert!(!r.st.in_place_tick(now + Duration::from_secs(5)));
+        assert_eq!(r.chat().writes.len(), 2);
     }
 }

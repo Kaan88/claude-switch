@@ -22,6 +22,7 @@ pub(crate) enum Phase {
     Fresh,
     Send,
     Compact,
+    Continue,
 }
 
 impl Phase {
@@ -35,6 +36,7 @@ impl Phase {
             Self::Fresh => "Starting a fresh session",
             Self::Send => "Sending the first message",
             Self::Compact => "Compacting",
+            Self::Continue => "Sending the continue message",
         }
     }
 
@@ -46,6 +48,7 @@ impl Phase {
             Self::Save => "Saved the handover",
             Self::Fresh => "Started the fresh session",
             Self::Compact => "Compacted",
+            Self::Continue => "Sent the continue message",
             _ => self.label(),
         }
     }
@@ -100,7 +103,10 @@ impl Card {
 
     pub fn for_job(job: &InPlace) -> Self {
         let phase = if job.seen.compact_in_place {
-            Phase::Compact
+            match job.stage {
+                Stage::Clear | Stage::Follow => Phase::Compact,
+                Stage::Prompt | Stage::Sending => Phase::Continue,
+            }
         } else {
             match job.stage {
                 Stage::Clear if job.pending_auto.is_some() => Phase::Save,

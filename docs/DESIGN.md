@@ -1560,11 +1560,17 @@ built-in text.
 **This tab, same session** skips summarizing and `/clear` altogether: it types `/compact` through
 the same terminal slash-command gate (same quiet-input checks, retries and stop rules, no wait on
 background jobs), shows a minimal **Compacting** card, and completes once the session's JSONL
-records a `compact_boundary` after the command was typed. The session ID stays unchanged (so Chrome
-tab groups and background jobs remain attached, and no successor/divider/link is recorded), a
+records a `compact_boundary` after the command was typed (extending past the 5-minute idle cap while
+Claude Code still shows a working indicator, up to 20 minutes). The session ID stays unchanged (so
+Chrome tab groups and background jobs remain attached, and no successor/divider/link is recorded), a
 start-log line notes the compaction, and the auto-handover watcher re-arms for the same session
-using post-compaction context and a growth guard so it does not fire again immediately. JSON/stream
-tabs fall back to **This tab, fresh session**.
+using post-compaction context and a growth guard so it does not fire again immediately. After an
+automatic compaction (threshold, `ROLLOVER: READY`, hard-limit force, or accepted idle offer),
+Switch sends `"Compaction finished. Continue where you left off."` once through the usual Chat gate
+(no draft, quiet empty prompt, exact echo before Enter, never twice); if the user has typed
+something or the send fails, Switch notes it on the card and does not retry in a loop. Manual
+compactions (dialog, chip, `/switch-compact`) send nothing afterwards. JSON/stream tabs fall back to
+**This tab, fresh session**.
 
 The editor's **Agent** picker is CLI-only. **Settings → Handovers → New chat starts as** is a
 choice, not a text box: **None (plain Claude)** first, then the agents every account has in its own

@@ -1105,8 +1105,12 @@ impl AppState {
     fn advance_submission_steps(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
         if super::in_place::own_first_message(tab) && super::in_place::first_target_changed(tab) {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
-            chat.interrupt_submission();
-            chat.refused("The handover destination changed. Draft kept.", None);
+            if chat.goal_echo_pending() {
+                chat.cancel_goal_echo(now);
+            } else {
+                chat.interrupt_submission();
+                chat.refused("The handover destination changed. Draft kept.", None);
+            }
             return true;
         }
         let drop_rename = tab.term.ended.is_some()
@@ -1158,7 +1162,7 @@ impl AppState {
                             .goal
                             .as_ref()
                             .is_none_or(|g| !g.active() || paste.wait_for_jobs && super::goal::mcp_holds(pane, g))
-                    || tab.in_place.is_some()
+                    || tab.in_place.is_some() && !super::in_place::own_first_message(tab)
                     || tab.cli_rename.is_some()
                     || pane.model.agent.is_some()
                     || super::goal::live_shells(pane).any(|s| !paste.shells.contains(&s.tool))
@@ -1850,6 +1854,21 @@ impl Chat {
             self.refused(msg, None);
         }
         self.job_clear = None;
+    }
+
+    /// The handover's own `/compact` already completed (`compact_boundary` arrived in the JSONL):
+    /// drop its finished command confirmation and slash flag so the post-compaction continue
+    /// message (or the user's next message) is not blocked by our own finished `/compact`.
+    pub(crate) fn finish_job_compact(&mut self, job: u64) {
+        let own = self.job_clear.as_ref().is_some_and(|c| c.guard.compact_in_place && c.guard.job == job && c.entered);
+        if own {
+            self.job_clear = None;
+            self.clear_withheld = None;
+            self.staging.owned.take_if(|o| !o.rename && o.goal.is_none() && o.line == "/compact");
+            self.staging.unseen.take_if(|line| line == "/compact");
+        }
+        self.slash = false;
+        self.cli_report.tracking = false;
     }
 }
 

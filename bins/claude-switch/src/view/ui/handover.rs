@@ -138,8 +138,8 @@ impl Ui {
                 p.frame(r, 9.0, pal.pane, pal.line);
                 let x = r.x + 16.0;
                 let title = if card.failure.is_some() {
-                    "Handover stopped"
-                } else if card.current == Phase::Compact {
+                    if card.current == Phase::Continue { "Compacted in place" } else { "Handover stopped" }
+                } else if matches!(card.current, Phase::Compact | Phase::Continue) {
                     "Compacting in place"
                 } else {
                     "Handing over to a fresh session"
