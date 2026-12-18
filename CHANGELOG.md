@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- **OpenCode's background server stops with Switch when Switch started it.** A server started with **Start server** is stopped when you close the last Switch window, unless a turn, a retry or a background shell still runs on it, or it was restarted or replaced meanwhile. A server Switch only connected to is never stopped, and neither an update restart nor closing a second window stops anything. Closing waits at most five seconds for it, after the window has gone.
-
 ## 0.1.28 (2026-12-18)
 
 - **Compact in place ("This tab, same session").** Settings › Handovers and the per-tab Hand over at… menu now offer **This tab, same session**, which runs `/compact` through the slash-command gate without starting a new session so Chrome tab groups and background jobs stay attached; token handover steps extend to 1M with model-specific per-tab hints, and **Claude Code's own compaction** reflects the account's `autoCompactEnabled` setting.
@@ -13,6 +11,7 @@
 - **Unread since.** Coming back to a chat tab, a Claude tab's Chat or an OpenCode chat, that got new messages while you were in another tab, a line such as "Unread since 20:41" marks where the new ones start, and the tab opens at it if you had been at the end. If you had scrolled up to read, you keep your place. The line goes when you leave the tab.
 - **Stop and send now in the OpenCode chat.** A message waiting during a turn now has a "Stop and send now" button: it cuts off OpenCode's current step, as Stop does, and the waiting messages go in at once as the next turn, each once. OpenCode cannot hand a message to a step that is still running as Claude Code's Send now does, so the button says it stops. It is greyed out while nothing runs or while a permission, question or Take back is still open, Tab reaches it, and its tooltip says what it does or why it waits.
 - **A message of only "3." (or "-", "#", ">") shows whole.** It was drawn as an empty Markdown list item, heading or quote in a bubble as wide as the conversation and too short for its line, so the "3" lost its bottom and looked like another script's letter; such a message is now shown as typed, and an answer that ends in an empty list item ("2." while it streams) keeps its last number whole.
+- **OpenCode's background server stops with Switch when Switch started it.** A server started with **Start server** is stopped when you close the last Switch window, unless a turn, a retry or a background shell still runs on it, or it was restarted or replaced meanwhile. A server Switch only connected to is never stopped, and neither an update restart nor closing a second window stops anything. Closing waits at most five seconds for it, after the window has gone.
 - Answers and messages are drawn with the same text renderer as the rest of the window: on Windows through DirectWrite, with glyphs fitted to the pixel grid vertically and slanted italics in fonts that have no italic. Text in the chat may look slightly different.
 - On Windows, the title bar keeps Switch's light or dark look after any Windows settings change; it went back to the system's mode.
 - On Linux under X11, the first window opens at its full size (it opened 72 px smaller each way), and a tray icon goes away at once when Switch closes. From the newer shared toolkit.
