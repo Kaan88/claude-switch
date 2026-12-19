@@ -155,6 +155,10 @@ struct Entry {
     handover_point: Option<claude_switch_core::compact::HardPoint>,
     /// Per-tab "Where it continues" override (`TabAuto::continue_in`); `None` uses the setting.
     handover_continue_in: Option<claude_switch_core::compact::ContinueIn>,
+    /// A native agent tab (`"kind": "native"`, `native_chat_tab`). Such a row is also marked
+    /// `opencode`, so nothing of a Claude row (account, rename, drafts) applies to it, and it is
+    /// routed before every OpenCode branch.
+    native: Option<crate::native_chat_tab::NativeTab>,
 }
 
 type RestoreTarget = (String, String);
@@ -521,7 +525,12 @@ impl Entry {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         }
+    }
+
+    fn native(cwd: PathBuf, active: bool, native: crate::native_chat_tab::NativeTab, offered: u8) -> Self {
+        Self { native: Some(native), offered, ..Self::opencode(cwd, active) }
     }
 
     fn opencode_chat(cwd: PathBuf, active: bool, chat: OpenCodeChatRow, offered: u8) -> Self {
@@ -560,13 +569,15 @@ impl Entry {
         if self.opencode_chat.is_some() {
             choice != Some(false) || !self.can_choose_opencode_mode()
         } else {
-            self.opencode && choice.or(self.chat).unwrap_or(false)
+            self.opencode && self.native.is_none() && choice.or(self.chat).unwrap_or(false)
         }
     }
 
     /// A draft, pending send or unconfirmed session id belongs in its native pane.
     fn can_choose_opencode_mode(&self) -> bool {
-        self.opencode && self.opencode_chat.as_ref().is_none_or(|oc| oc.session.is_some() && !self.has_saved_draft())
+        self.opencode
+            && self.native.is_none()
+            && self.opencode_chat.as_ref().is_none_or(|oc| oc.session.is_some() && !self.has_saved_draft())
     }
 
     fn has_saved_draft(&self) -> bool {
@@ -748,6 +759,17 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files
         );
     }
 }
+/// The rows the tabs would be saved as, as text, and the native tabs a saved text reopens.
+#[cfg(test)]
+pub(crate) fn saved_text(tabs: &Tabs) -> String {
+    encode(rows(tabs, false))
+}
+
+#[cfg(test)]
+pub(crate) fn native_rows(text: &str) -> Vec<(PathBuf, bool, crate::native_chat_tab::NativeTab)> {
+    decode(text).into_iter().filter_map(|e| Some((e.cwd.clone(), e.active, e.native?))).collect()
+}
+
 #[cfg(test)]
 fn decode(text: &str) -> VecDeque<Entry> {
     decode_with(text, &pictures::Files::new())
@@ -759,6 +781,14 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
     let mut oc_sessions = HashSet::new();
     let mut out: VecDeque<Entry> = VecDeque::new();
     for row in rows {
+        if row["kind"] == "native" {
+            if let Some(entry) = native_of(&row)
+                && oc_sessions.insert(offer::key(&entry))
+            {
+                out.push_back(entry);
+            }
+            continue;
+        }
         if row["kind"] == "opencode" && row["mode"] == "chat" {
             let Some(cwd) = row["folder"].as_str().map(PathBuf::from).filter(|p| p.is_absolute()) else {
                 continue;
@@ -851,6 +881,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
                     handover_continue_in: row
                         .get("handoverContinueIn")
                         .and_then(claude_switch_core::compact::ContinueIn::from_json),
+                    native: None,
                 },
             )
         })();
@@ -859,6 +890,21 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
         }
     }
     out
+}
+
+/// A native tab's row: `{"kind": "native", "folder", "active", "session", "endpoint", "model"}`.
+/// It has no `id`, so a Switch from before native tabs skips it and keeps the other rows.
+fn native_of(row: &Value) -> Option<Entry> {
+    let cwd = PathBuf::from(row["folder"].as_str()?);
+    let active = row["active"].as_bool()?;
+    let session = row["session"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s))?;
+    let text = |key: &str| row[key].as_str().filter(|s| !s.is_empty() && s.len() <= 256).map(str::to_owned);
+    let native = crate::native_chat_tab::NativeTab {
+        session: session.to_owned(),
+        endpoint: text("endpoint")?,
+        model: text("model")?,
+    };
+    cwd.is_absolute().then(|| Entry::native(cwd, active, native, offered_of(row)))
 }
 
 /// The saved tabs' text. Storage chooses inline or staged rows after encoding.
@@ -871,7 +917,16 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
         rows.into_iter()
             .filter_map(|row| {
                 let draft = row.draft.as_ref().and_then(bounded).map(|d| draft_json(&d));
-                let mut v = if let Some(oc) = &row.opencode_chat {
+                let mut v = if let Some(native) = &row.native {
+                    json!({
+                        "kind": "native",
+                        "folder": row.cwd.to_str()?,
+                        "active": row.active,
+                        "session": native.session,
+                        "endpoint": native.endpoint,
+                        "model": native.model,
+                    })
+                } else if let Some(oc) = &row.opencode_chat {
                     let mut obj = json!({
                         "kind": "opencode",
                         "mode": "chat",
@@ -1016,6 +1071,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             folder_default: t.open_folders.as_ref().and_then(|folders| folders.default.clone()),
             handover_point: t.auto.point,
             handover_continue_in: t.auto.continue_in,
+            native: None,
         })
     };
     // The exit's save keeps only verified sessions, with one exception: a tab whose session is
@@ -1092,6 +1148,10 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             {
                 row.active = tabs.active == Some(t.id);
                 return Some(row);
+            }
+            if let Some(native) = &t.native {
+                let folder = t.folder.clone()?;
+                return Some(Entry::native(folder, tabs.active == Some(t.id), native.clone(), 0));
             }
             if let Some(pane) = &t.opencode_chat
                 && t.flipping.is_none()
@@ -1675,6 +1735,7 @@ impl AppState {
                     folder_default: None,
                     handover_point: None,
                     handover_continue_in: None,
+                    native: None,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -2045,6 +2106,10 @@ impl AppState {
             }
             if self.autosave.unread {
                 self.restore.answered_unread.insert(entry.answer_key());
+            }
+            if let Some(native) = entry.native.clone() {
+                self.restore_native(entry, native);
+                continue;
             }
             if entry.opencode {
                 self.restore_opencode(entry);
@@ -2504,6 +2569,18 @@ impl AppState {
         );
         self.tabs.get_mut(id).unwrap().cwd = Some(item.cwd.clone());
         id
+    }
+
+    /// Reopens a native tab from its history file, with the endpoint and model it ran on.
+    fn restore_native(&mut self, item: Entry, native: crate::native_chat_tab::NativeTab) {
+        match self.open_native_agent_tab(&item.cwd, Some(native), None) {
+            Ok(id) => {
+                if item.active {
+                    self.restore.active = Some(id);
+                }
+            }
+            Err(reason) => self.restore_failed(&item, &reason),
+        }
     }
 
     fn restore_opencode(&mut self, item: Entry) {
@@ -3068,6 +3145,7 @@ mod tests {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -3121,6 +3199,7 @@ mod tests {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         };
         app.restore.pending = [entry.clone()].into();
         assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
@@ -3186,6 +3265,7 @@ mod tests {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -3229,6 +3309,7 @@ mod tests {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -3270,6 +3351,7 @@ mod tests {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -3447,6 +3529,7 @@ mod tests {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -3508,6 +3591,7 @@ mod tests {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -3635,6 +3719,7 @@ mod tests {
             folder_default: None,
             handover_point: None,
             handover_continue_in: None,
+            native: None,
         }
     }
 

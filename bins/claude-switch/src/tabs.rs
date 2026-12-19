@@ -102,6 +102,9 @@ pub struct Tab {
     pub opencode: Option<PathBuf>,
     /// Native chat. During a switch the terminal stays alive until attachment succeeds.
     pub opencode_chat: Option<Box<dyn crate::opencode_chat_tab::ChatPane>>,
+    /// A native agent tab (`native_chat_tab`): its chat is drawn by `opencode_chat`'s pane over
+    /// the agent's own link, and it is saved as its own row kind.
+    pub native: Option<crate::native_chat_tab::NativeTab>,
     /// Chat saved behind the terminal. Its session can differ from the launch hint.
     pub parked_chat: Option<(crate::opencode_chat::types::Attach, Option<crate::opencode_chat::types::DraftText>)>,
     /// Chat scroll position belongs only to the session left for the terminal.
@@ -567,6 +570,7 @@ impl Tabs {
             pane: None,
             opencode: None,
             opencode_chat: None,
+            native: None,
             parked_chat: None,
             chat_anchor: None,
             parked_answers: None,

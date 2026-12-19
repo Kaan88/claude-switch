@@ -29,8 +29,8 @@ pub(crate) use opencode_rows::update_opencode_rows;
 pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
-    CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NativeRead, OPENCODE, TERMINAL, refresh_helper_rows,
-    refresh_sessions_page, settings, settings_event, settings_page, take_claude_code_jobs,
+    CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NATIVE_AGENT, NativeRead, OPENCODE, TERMINAL,
+    refresh_helper_rows, refresh_sessions_page, settings, settings_event, settings_page, take_claude_code_jobs,
 };
 
 pub const OK: u32 = 1;
@@ -303,6 +303,11 @@ pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
 /// The New session picker for a folder only, starting an OpenCode tab.
 pub(crate) fn new_opencode_dialog(st: &AppState) -> Dialog {
     Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::OpenCode)))
+}
+
+/// The New session picker for a folder only, starting a native agent tab.
+pub(crate) fn new_native_dialog(st: &AppState) -> Dialog {
+    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::Native)))
 }
 
 /// The New session picker for a folder only, starting a Codex CLI tab.

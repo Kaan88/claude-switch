@@ -29,6 +29,7 @@ pub(crate) use claude_code::CLAUDE_CODE;
 pub(crate) use mcp::MCP_SERVERS;
 pub(crate) use mcp::Read as McpRead;
 pub(crate) use mcp::{Plan as McpPlan, run_plan as mcp_run};
+pub(crate) use native_page::NATIVE_AGENT;
 pub(crate) use native_page::Read as NativeRead;
 pub(crate) use pages::Settings;
 

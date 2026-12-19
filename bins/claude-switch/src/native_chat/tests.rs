@@ -143,13 +143,13 @@ fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\nthree\n");
     assert_eq!(pane.status.answers.processed, 1);
     assert_eq!(pane.status.answers.succeeded.back(), Some(&1));
-    let states: Vec<_> = pane
-        .items
-        .values()
-        .filter_map(|i| {
-            if let ItemKind::Tool { name, state, .. } = &i.kind { Some((name.clone(), state.clone())) } else { None }
-        })
-        .collect();
+    let states: Vec<_> =
+        pane.items
+            .values()
+            .filter_map(|i| {
+                if let ItemKind::Tool { name, state, .. } = &i.kind { Some((name.clone(), *state)) } else { None }
+            })
+            .collect();
     assert_eq!(states, vec![("Read".into(), ToolState::Ok), ("Edit".into(), ToolState::Ok)]);
 }
 

@@ -147,6 +147,8 @@ pub const FLIP_OPENCODE: u32 = 257;
 pub const OPEN_OPENCODE_CHAT: u32 = 256;
 pub const OPEN_CHAT_LABEL: &str = "Open in Switch's chat";
 pub const NEW_CODEX: u32 = 252;
+/// "New native agent tab…", in the main menu with `--native-agent` (`native_chat_tab`).
+pub const NEW_NATIVE: u32 = 258;
 pub const FIND_TERMINAL: u32 = 243;
 pub const SPLIT_RIGHT: u32 = 244;
 pub const SPLIT_DOWN: u32 = 245;
@@ -353,6 +355,7 @@ impl AppState {
             PASTE => self.paste(),
             NEW_SHELL => self.new_shell(now),
             NEW_OPENCODE => self.ask_new_opencode_tab(),
+            NEW_NATIVE => self.ask_new_native_tab(),
             FLIP_OPENCODE => {
                 if let Some(id) = self.tabs.active {
                     self.flip_opencode(id);
@@ -1902,9 +1905,14 @@ impl AppState {
 
     pub fn main_menu(&mut self, anchor: Rect) {
         let k = |id| self.keymap.hint(id);
-        let items = vec![
+        let mut items = vec![
             Item::new(SWITCHER, "Quick switcher").hint(if self.terminal_shown() { "Ctrl+Shift+P" } else { "Ctrl+P" }),
             Item::new(NEW_OPENCODE, "New OpenCode tab…"),
+        ];
+        if crate::native_flag::on() {
+            items.push(Item::new(NEW_NATIVE, "New native agent tab…"));
+        }
+        items.extend([
             Item::new(ACCOUNTS, "Accounts…"),
             Item::new(SETTINGS, "Settings…"),
             Item::new(crate::import_dialog::COMMAND, crate::import_dialog::LABEL),
@@ -1912,7 +1920,7 @@ impl AppState {
             Item::new(PALETTE, "Command palette").hint(k(PALETTE)).sep(),
             Item::new(WELCOME, "Welcome…"),
             Item::new(ABOUT, "About"),
-        ];
+        ]);
         let mut menu = Menu::new(items, 0.0, 0.0, true).around(anchor).min_width(200.0);
         menu.set_high_contrast(false);
         self.menu = Some((MenuKind::Main, menu));
