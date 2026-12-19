@@ -187,6 +187,10 @@ can use. Items inside a milestone are in order.
   `title:` and `in:` and in Ctrl+K, and open into a native tab on the endpoint that has their model.
   After the first finished turn the model names the session in one request with no tools; the title
   is saved as Claude Code's `ai-title` record, so a rename still comes first.
+- **S2 so far:** `/sessions` and `/model` work in a native tab (the status names the built-in
+  commands a chat answers; the rest go to the model as text). The picker lists the folder's saved
+  native sessions; a choice opens in its own tab, and a new session keeps the tab's endpoint, model
+  and edits switch. Custom commands wait on E4.
 - S3 is the item most able to lose work. Its tests come first: a file changed by hand between the
   turn and the undo is never overwritten without saying so; Redo after a restart; a file the turn
   created is removed, one it deleted comes back.

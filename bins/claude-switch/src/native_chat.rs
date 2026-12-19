@@ -19,8 +19,8 @@ use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCar
 use crate::opencode_chat::panels::{McpLoadState, TodoItem, TodoStatus};
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo, ModelRef,
-    Outgoing, PermissionAsk, Port, PromptText, RunState, SendState, SessionCheck, SessionList, Status, Step, StepKind,
-    Update,
+    Outgoing, PermissionAsk, Port, PromptText, RunState, SendState, SessionCheck, SessionList, SessionSummary,
+    SessionTarget, Status, Step, StepKind, Update,
 };
 use claude_switch_agent::tools::question::{self, Question};
 
@@ -43,6 +43,14 @@ pub struct Meter {
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
 }
+
+/// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
+pub type Lister = Arc<dyn Fn() -> Vec<SessionSummary> + Send + Sync>;
+/// A list read off the window thread, by request, until the next drain takes it.
+type Listed = Arc<Mutex<Option<(u64, Vec<SessionSummary>)>>>;
+
+/// The built-in slash commands a native tab answers.
+pub const CLIENT_COMMANDS: &[&str] = &["model", "sessions"];
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
@@ -76,6 +84,12 @@ struct Inner {
     pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
+    lister: Option<Lister>,
+    /// A list read for the picker, waiting for the next drain: its request and rows.
+    listed: Listed,
+    /// The last list given to the picker: a choice is checked against it.
+    known: Vec<SessionSummary>,
+    wake: Wake,
 }
 
 impl NativePort {
@@ -89,6 +103,12 @@ impl NativePort {
                 inner.status_changed = true;
             }
         }
+        self
+    }
+
+    /// Where the `/sessions` picker reads the folder's saved sessions; without it, it has none.
+    pub fn with_sessions(self, lister: Option<Lister>) -> NativePort {
+        self.inner.lock().unwrap().lister = lister;
         self
     }
 
@@ -114,6 +134,7 @@ impl NativePort {
             ..Status::default()
         };
         status.title = session.title();
+        status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.mcp = McpLoadState::Ready(Vec::new());
         status.panels.context.limit = context_window;
         let inner = Inner {
@@ -131,6 +152,10 @@ impl NativePort {
             send_after_stop: false,
             context_window,
             meter,
+            lister: None,
+            listed: Arc::new(Mutex::new(None)),
+            known: Vec::new(),
+            wake: wake.clone(),
         };
         NativePort { inner: Mutex::new(inner), wake }
     }
@@ -311,13 +336,30 @@ impl Inner {
                 self.forms.remove(&key.id);
                 self.answered(&key.id, Answer::Error("The user closed the questions without answering.".into()));
             }
-            Command::ListSessions { request } => {
-                self.status.sessions =
-                    Some(SessionList { request, rows: Err("A native tab has no session list yet.") });
-                self.status_changed = true;
-            }
-            Command::CheckSession { request, .. } => {
-                self.status.session_check = Some(SessionCheck { request, target: Err("Not a native session.") });
+            Command::ListSessions { request } => match self.lister.clone() {
+                None => {
+                    self.status.sessions =
+                        Some(SessionList { request, rows: Err("This tab keeps no saved sessions.") });
+                    self.status_changed = true;
+                }
+                Some(lister) => {
+                    let (listed, wake) = (self.listed.clone(), self.wake.clone());
+                    std::thread::spawn(move || {
+                        let rows = lister();
+                        *listed.lock().unwrap() = Some((request, rows));
+                        wake();
+                    });
+                }
+            },
+            Command::CheckSession { request, session } => {
+                let target = if session == self.session.id() {
+                    Err("This tab already shows that session.")
+                } else if self.known.iter().any(|s| s.id == session) {
+                    Ok(SessionTarget { id: session, project: None })
+                } else {
+                    Err("That session is no longer saved.")
+                };
+                self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
             }
             Command::Slash { operation, id, raw, .. } => self.refuse(operation, &id, raw.into()),
@@ -504,6 +546,12 @@ impl Inner {
     fn drain(&mut self) -> Vec<Update> {
         for e in self.session.drain() {
             self.event(e);
+        }
+        let listed = self.listed.lock().unwrap().take();
+        if let Some((request, rows)) = listed {
+            self.known = rows.clone();
+            self.status.sessions = Some(SessionList { request, rows: Ok(rows.into()) });
+            self.status_changed = true;
         }
         let mut out = std::mem::take(&mut self.early);
         if let Some(items) = self.build() {

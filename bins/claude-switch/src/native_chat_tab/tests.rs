@@ -428,3 +428,51 @@ fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).expect("reopened");
     assert_eq!(tab.native.as_ref().unwrap().model, "sonnet");
 }
+
+#[test]
+fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() {
+    let model = FakeModel::start(vec![]);
+    let (mut st, id, _file) = tab_with_history("picker", &model);
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.toggle_native_edits(id);
+    let edits = st.tabs.get(id).unwrap().native.as_ref().unwrap().edits;
+    assert!(edits);
+
+    // New session: same endpoint, model and switch, its own id and tab.
+    let before = st.tabs.list.len();
+    st.apply_opencode_actions(id, Instant::now(), vec![crate::opencode_chat_tab::HostAction::OpenSession(None)]);
+    assert_eq!(st.tabs.list.len(), before + 1);
+    let fresh = st.tabs.list.last().unwrap().native.clone().unwrap();
+    assert_ne!(fresh.session, native.session);
+    assert_eq!((fresh.endpoint.as_str(), fresh.model.as_str(), fresh.edits), ("Claude", "sonnet", true));
+
+    // A saved one: a session written in the folder earlier opens in its tab.
+    let roots = match &st.source {
+        Source::Real(roots) => roots.clone(),
+        Source::Demo => unreachable!(),
+    };
+    let other = crate::opencode_chat::new_session_id();
+    let file = claude_switch_core::config::native_history(&roots, &folder, &other);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    {
+        let (h, _) = claude_switch_agent::history::History::open(&file, &other, &folder, "sonnet").unwrap();
+        h.set_title("Earlier work").unwrap();
+    }
+    let target = crate::opencode_chat::types::SessionTarget { id: other.clone(), project: None };
+    st.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![crate::opencode_chat_tab::HostAction::OpenSession(Some(target.clone()))],
+    );
+    let opened = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == other)).expect("opened");
+    assert_eq!(opened.folder.as_deref(), Some(folder.as_path()));
+    // Again: the tab that has it shows, no second one.
+    let n = st.tabs.list.len();
+    st.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![crate::opencode_chat_tab::HostAction::OpenSession(Some(target))],
+    );
+    assert_eq!(st.tabs.list.len(), n);
+}

@@ -72,12 +72,20 @@ const BUILTIN_CLIENT_COMMANDS: &[(&str, &str, ClientAction)] = &[
     ("terminal", "Open session in terminal", ClientAction::Terminal),
 ];
 
+/// Whether the chat answers built-in command `name` (a native tab answers only some).
+fn answers(status: &Status, name: &str) -> bool {
+    status.client_commands.is_none_or(|names| names.contains(&name))
+}
+
 /// Builds the merged OpenCode command catalog (built-in client actions + server commands from
 /// `GET /api/command`), matching how OpenCode TUI and Desktop merge client actions with server
 /// commands.
 pub(super) fn catalog(status: &Status) -> Vec<SlashEntry> {
     let mut out = Vec::with_capacity(BUILTIN_CLIENT_COMMANDS.len() + status.commands.len());
     for &(name, description, action) in BUILTIN_CLIENT_COMMANDS {
+        if !answers(status, name) {
+            continue;
+        }
         out.push(SlashEntry {
             name: name.to_owned(),
             description: description.to_owned(),
@@ -133,7 +141,7 @@ pub(super) fn resolve_line(draft: &str, status: &Status) -> Option<SlashDispatch
         return None;
     }
     for &(name, _, action) in BUILTIN_CLIENT_COMMANDS {
-        if raw_name.eq_ignore_ascii_case(name) {
+        if raw_name.eq_ignore_ascii_case(name) && answers(status, name) {
             // Built-in client commands take no arguments; if the user wrote additional text after
             // the command name (e.g. `/model explain ...` or `/compact\nnotes`), never discard it.
             if !raw_args.is_empty() {
