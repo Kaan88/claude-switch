@@ -13,6 +13,8 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
 
+use crate::history::History;
+
 /// What the machine's steps produce.
 pub enum Effect {
     Conversation(ConversationEffect),
@@ -65,19 +67,40 @@ pub struct Store {
     id: String,
     conversation: Arc<Mutex<Conversation>>,
     observer: Arc<dyn Observer>,
+    history: Option<Arc<History>>,
 }
 
 impl Store {
-    pub fn new(id: impl Into<String>, conversation: Conversation, observer: Arc<dyn Observer>) -> Self {
-        Store { id: id.into(), conversation: Arc::new(Mutex::new(conversation)), observer }
+    pub fn new(
+        id: impl Into<String>,
+        conversation: Conversation,
+        observer: Arc<dyn Observer>,
+        history: Option<Arc<History>>,
+    ) -> Self {
+        Store { id: id.into(), conversation: Arc::new(Mutex::new(conversation)), observer, history }
     }
 
     pub fn snapshot(&self) -> Conversation {
         self.conversation.lock().unwrap().clone()
     }
 
-    pub fn append(&self, message: Message) {
+    pub fn append(&self, message: Message) -> Result<()> {
+        if let Some(h) = &self.history {
+            h.message(&message, None)?;
+        }
         self.conversation.lock().unwrap().push(message);
+        Ok(())
+    }
+
+    /// Writes the messages of one step, each whole, the usage on the assistant message it is for.
+    fn write(&self, batch: &mut Vec<(Message, Option<ProviderUsage>)>) -> Result<()> {
+        if let Some(h) = &self.history {
+            for (m, usage) in batch.iter() {
+                h.message(m, usage.as_ref())?;
+            }
+        }
+        batch.clear();
+        Ok(())
     }
 }
 
@@ -92,17 +115,43 @@ impl SessionLoader<Loaded> for Store {
 #[async_trait]
 impl EffectHandler<Loaded, Effect> for Store {
     async fn apply_effects(&self, _session: &Loaded, effects: &mut [Effect], _emit: &Emitter) -> Result<()> {
+        // A step's streamed pieces come as many appends of one message: written as one record.
+        let mut batch: Vec<(Message, Option<ProviderUsage>)> = Vec::new();
+        let mut usage: Option<ProviderUsage> = None;
         for effect in effects.iter_mut() {
             match effect {
-                Effect::Usage(usage) => self.observer.usage(usage),
-                Effect::Conversation(effect) => apply(&mut self.conversation.lock().unwrap(), effect),
+                Effect::Usage(u) => {
+                    self.observer.usage(u);
+                    usage = Some((**u).clone());
+                }
+                Effect::Conversation(ConversationEffect::AppendMessage(m)) => {
+                    self.conversation.lock().unwrap().push(m.clone());
+                    match batch.last_mut() {
+                        Some((last, _)) if last.id.is_some() && last.id == m.id => {
+                            let mut one = Conversation::new_unvalidated([last.clone()]);
+                            one.push(m.clone());
+                            *last = one.messages()[0].clone();
+                        }
+                        _ => {
+                            let u = if m.role == rmcp::model::Role::Assistant { usage.take() } else { None };
+                            batch.push((m.clone(), u));
+                        }
+                    }
+                }
+                Effect::Conversation(effect) => {
+                    self.write(&mut batch)?;
+                    if let Some(h) = &self.history {
+                        h.change(effect)?;
+                    }
+                    apply(&mut self.conversation.lock().unwrap(), effect);
+                }
             }
         }
-        Ok(())
+        self.write(&mut batch)
     }
 }
 
-fn apply(conversation: &mut Conversation, effect: &ConversationEffect) {
+pub(crate) fn apply(conversation: &mut Conversation, effect: &ConversationEffect) {
     match effect {
         ConversationEffect::AppendMessage(message) => conversation.push(message.clone()),
         ConversationEffect::ReplaceConversation(new) => *conversation = new.clone(),

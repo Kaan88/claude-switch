@@ -1,0 +1,227 @@
+//! N2: the JSONL history. Written in Claude Code's record shape, read back to the same
+//! conversation, append only, and readable by Switch's transcript reader and handover.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, FakeModel, Tokens};
+use claude_switch_agent::history::History;
+use claude_switch_agent::{Config, Event, Format, Secret, Session};
+use claude_switch_core::transcript::{ItemKind, Reader};
+use oi_kit_provider_types::conversation::message::Message;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let p = std::env::temp_dir().join(format!("cs-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn session(model: &FakeModel, file: &Path) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    (Session::open_file("sess-1", config, file, wake).unwrap(), rx)
+}
+
+fn idle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut all = Vec::new();
+    loop {
+        all.extend(s.drain());
+        if all.iter().any(|e| matches!(e, Event::Idle(_))) {
+            while s.is_running() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return all;
+        }
+        assert!(Instant::now() < deadline, "{all:?}");
+        let _ = wake.recv_timeout(Duration::from_millis(100));
+    }
+}
+
+fn json(c: &oi_kit_provider_types::conversation::Conversation) -> serde_json::Value {
+    serde_json::to_value(c.messages()).unwrap()
+}
+
+#[test]
+fn a_session_reopens_where_it_was() {
+    let dir = Dir::new("reopen");
+    let file = dir.0.join("native").join("sess-1.jsonl");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &["first answer, ", "in pieces"],
+            &[],
+            Tokens { input: 900, output: 12, cache_read: 800, cache_write: 50 },
+        ),
+        fake::anthropic_turn(&["second"], &[], Tokens::default()),
+    ]);
+    let before = {
+        let (s, wake) = session(&model, &file);
+        s.send("hello");
+        idle(&s, &wake);
+        s.conversation()
+    };
+    assert_eq!(before.len(), 2);
+    let (s, wake) = session(&model, &file);
+    assert_eq!(json(&s.conversation()), json(&before));
+    // It goes on from there: the second request carries the first turn.
+    s.send("again");
+    idle(&s, &wake);
+    let body = model.model_requests()[1].json();
+    let text = body["messages"].to_string();
+    assert!(text.contains("first answer, in pieces") && text.contains("hello"), "{text}");
+
+    // The assistant record carries Claude Code's usage, the cached part apart.
+    let lines: Vec<serde_json::Value> =
+        std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let first_answer = lines.iter().find(|l| l["type"] == "assistant").unwrap();
+    assert_eq!(first_answer["message"]["usage"]["cache_read_input_tokens"], 800);
+    assert_eq!(first_answer["message"]["usage"]["input_tokens"], 900, "Claude Code counts input without the cache");
+    assert_eq!(first_answer["message"]["content"][0]["text"], "first answer, in pieces");
+    assert_eq!(lines[1]["parentUuid"], lines[0]["uuid"]);
+}
+
+#[test]
+fn the_file_is_only_ever_appended_to() {
+    let dir = Dir::new("append");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["one"], &[], Tokens::default()),
+        fake::anthropic_turn(&["two"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = session(&model, &file);
+    s.send("a");
+    idle(&s, &wake);
+    let first = std::fs::read(&file).unwrap();
+    s.send("b");
+    idle(&s, &wake);
+    let second = std::fs::read(&file).unwrap();
+    assert!(second.len() > first.len());
+    assert_eq!(&second[..first.len()], &first[..], "earlier records unchanged");
+}
+
+#[test]
+fn a_last_line_cut_short_is_dropped_not_fatal() {
+    let dir = Dir::new("torn");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["kept"], &[], Tokens::default())]);
+    {
+        let (s, wake) = session(&model, &file);
+        s.send("a");
+        idle(&s, &wake);
+    }
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes.extend_from_slice(br#"{"type":"user","message":{"role":"user","content":"cut sh"#);
+    std::fs::write(&file, &bytes).unwrap();
+    let (history, conversation) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    assert_eq!(conversation.len(), 2);
+    // The next record starts on a line of its own.
+    history.message(&Message::user().with_text("after").with_generated_id_if_missing(), None).unwrap();
+    let (_, again) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    assert_eq!(again.len(), 3);
+}
+
+fn tool_turn(history: &History) {
+    let mut call = CallToolRequestParams::new("Bash");
+    call = call.with_arguments(serde_json::json!({"command": "cargo test"}).as_object().unwrap().clone());
+    let mut edit = CallToolRequestParams::new("Edit");
+    edit = edit.with_arguments(
+        serde_json::json!({"file_path": "/w/src/lib.rs", "old_string": "a", "new_string": "b"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let messages = [
+        Message::user().with_text("Fix the failing test please").with_generated_id_if_missing(),
+        Message::assistant()
+            .with_text("Running the tests first.")
+            .with_tool_request("call-1", Ok(call))
+            .with_generated_id_if_missing(),
+        Message::user()
+            .with_tool_response("call-1", Ok(CallToolResult::success(vec![ContentBlock::text("1 failed")])))
+            .with_generated_id_if_missing(),
+        Message::assistant().with_tool_request("call-2", Ok(edit)).with_generated_id_if_missing(),
+        Message::user()
+            .with_tool_response("call-2", Ok(CallToolResult::error(vec![ContentBlock::text("declined")])))
+            .with_generated_id_if_missing(),
+        Message::assistant().with_text("Done: the test passes now.").with_generated_id_if_missing(),
+    ];
+    for m in &messages {
+        history.message(m, None).unwrap();
+    }
+}
+
+#[test]
+fn tool_calls_and_results_round_trip() {
+    let dir = Dir::new("tools");
+    let file = dir.0.join("s.jsonl");
+    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    tool_turn(&history);
+    let (_, read) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    assert_eq!(read.len(), 6);
+    let tool_result = &serde_json::to_value(&read.messages()[4]).unwrap();
+    assert!(tool_result.to_string().contains("declined"));
+    assert!(tool_result.to_string().contains("\"isError\":true"), "{tool_result}");
+}
+
+#[test]
+fn switchs_transcript_reader_sees_prompts_answers_and_tool_cards() {
+    let dir = Dir::new("reader");
+    let file = dir.0.join("s.jsonl");
+    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    tool_turn(&history);
+    let reader = Reader::open(&file, 1 << 20).unwrap();
+    let kinds: Vec<&ItemKind> = reader.items().map(|(_, item)| &item.kind).collect();
+    assert!(
+        kinds.iter().any(|k| matches!(k, ItemKind::Prompt { text, .. } if text == "Fix the failing test please")),
+        "{kinds:#?}"
+    );
+    assert!(
+        kinds.iter().any(
+            |k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.contains("Done: the test passes now."))
+        )
+    );
+    let tools: Vec<&str> = kinds
+        .iter()
+        .filter_map(|k| if let ItemKind::Tool { name, .. } = k { Some(name.as_str()) } else { None })
+        .collect();
+    assert_eq!(tools, ["Bash", "Edit"], "{kinds:#?}");
+}
+
+#[test]
+fn the_handover_reads_prompts_files_and_commands() {
+    let dir = Dir::new("handover");
+    let file = dir.0.join("s.jsonl");
+    let (history, _) = History::open(&file, "sess-1", Path::new("/w"), "sonnet").unwrap();
+    tool_turn(&history);
+    let session = claude_switch_core::sessions::read_transcript(&file).expect("a session");
+    let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();
+    let mut seen = String::new();
+    let markdown = handover
+        .make("", claude_switch_core::compact::PART_CHARS, |body| {
+            seen.push_str(body);
+            Ok(r#"{"goal":"fix the test"}"#.into())
+        })
+        .unwrap();
+    assert!(seen.contains("Running the tests first") && seen.contains("Done: the test passes now."), "{seen}");
+    assert!(markdown.contains("Fix the failing test please"), "{markdown}");
+    assert!(markdown.contains("/w/src/lib.rs"), "{markdown}");
+    assert!(markdown.contains("cargo test"), "{markdown}");
+}
