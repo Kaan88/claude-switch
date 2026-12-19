@@ -237,7 +237,7 @@ fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     st.native_lives.get_mut(&id).unwrap().offered = false;
     st.config.compact.auto = AutoHandover::Automatic;
     st.check_native_points(Instant::now());
-    assert!(st.native_lives[&id].handover.is_some(), "automatic: started");
+    assert!(st.native_lives[&id].handover.is_some(), "automatic: started (a full conversation does not wait)");
 }
 
 #[test]
@@ -476,4 +476,91 @@ fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() 
         vec![crate::opencode_chat_tab::HostAction::OpenSession(Some(target))],
     );
     assert_eq!(st.tabs.list.len(), n);
+}
+
+#[test]
+fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Done: the parser is fixed."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"goal":"finish the parser","errors":"none"}"#], &[], Tokens::default()),
+    ]);
+    let (mut st, id, file) = tab_with_history("compact", &model);
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(saved.session.clone(), config, &file, wake).unwrap();
+        s.send("Fix the parser please");
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
+    wait(&mut st, "the tab idle", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
+    st.native_lives[&id].meter.tokens.store(150_000, Ordering::Relaxed);
+    st.ask_native_compaction(id);
+    assert!(st.native_lives[&id].compaction.is_some(), "the summary is being written");
+    wait(&mut st, "compacted", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session, "the same session");
+    let summary = model.model_requests()[1].json().to_string();
+    assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
+    // Reopened from its file, the session goes on from the summary.
+    let config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+    let s = claude_switch_agent::Session::open_file(saved.session, config, &file, std::sync::Arc::new(|| {})).unwrap();
+    let shown = s.shown();
+    assert!(
+        shown.iter().any(|x| matches!(&x.kind, claude_switch_agent::shown::ShownKind::Compacted(t) if t.contains("finish the parser"))),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_point_at_once() {
+    let model = FakeModel::start(Vec::new());
+    let set = |st: &mut AppState, id: u64, tokens: u64, since: Instant| {
+        st.config.compact.auto_point = HardPoint::Tokens(160_000);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.set_continue_in(ContinueIn::SameSession);
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(since);
+        live.meter.tokens.store(tokens, Ordering::Relaxed);
+    };
+    let now = Instant::now();
+    // Past half the point: early, once the cache has gone cold (the wait from Settings).
+    let (mut st, id, _) = tab_with_history("cold", &model);
+    st.config.native_agent.cold_minutes = Some(55);
+    let cold = std::time::Duration::from_secs(55 * 60);
+    set(&mut st, id, 90_000, now);
+    st.check_native_points(now);
+    assert!(!st.native_lives[&id].writing(), "warm: not yet");
+    assert_eq!(st.native_cold_deadline(), Some(now + cold), "the window wakes when it is cold");
+    st.check_native_points(now + cold);
+    assert!(st.native_lives[&id].compaction.is_some(), "cold: compacted");
+    assert_eq!(st.native_cold_deadline(), None);
+    // Below half the point: nothing, cold or not.
+    let (mut st, id, _) = tab_with_history("below", &model);
+    set(&mut st, id, 70_000, now);
+    st.check_native_points(now + cold);
+    assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
+    // At the point it lands at once, warm or not.
+    let (mut st, id, _) = tab_with_history("point", &model);
+    set(&mut st, id, 170_000, now);
+    st.check_native_points(now);
+    assert!(st.native_lives[&id].compaction.is_some(), "at the point");
+    // An endpoint that caches nothing between turns (GPT through the gateway) never lands early.
+    let (mut st, id, _) = tab_with_history("gpt", &model);
+    st.config.native_agent.endpoints[0].format = NativeFormat::OpenAi;
+    set(&mut st, id, 90_000, now);
+    st.check_native_points(now + cold);
+    assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
 }

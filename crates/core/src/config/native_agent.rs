@@ -153,7 +153,16 @@ pub struct NativeAgent {
     /// This computer's opaque id for ChatGPT sign-in (never an email or a user id); made at the
     /// first sign-in and kept, so OpenAI sees one installation.
     pub chatgpt_host_id: Option<String>,
+    /// How long a native tab waits after its last turn before an early compaction may land, in
+    /// minutes (roadmap M5 L1): the gateway's idle limit, after which the cache is cold anyway.
+    /// `None`: [`COLD_MINUTES`].
+    pub cold_minutes: Option<u32>,
 }
+
+/// The gateway's idle limit by default (claude-workers' `--followup-timeout 1800`).
+pub const COLD_MINUTES: u32 = 30;
+/// The choices Settings offer for [`NativeAgent::cold_minutes`].
+pub const COLD_CHOICES: [u32; 6] = [5, 15, 30, 45, 55, 60];
 
 const MAX_SERVERS: usize = 64;
 
@@ -358,7 +367,21 @@ impl NativeAgent {
             .as_str()
             .filter(|h| h.starts_with("urn:uuid:") && h.len() <= 64 && h.is_ascii())
             .map(str::to_owned);
-        NativeAgent { endpoints, rules, mcp, mcp_imported: v["mcpImported"] == true, mcp_allowed, chatgpt_host_id }
+        let cold_minutes = v["coldMinutes"].as_u64().filter(|m| (1..=240).contains(m)).map(|m| m as u32);
+        NativeAgent {
+            endpoints,
+            rules,
+            mcp,
+            mcp_imported: v["mcpImported"] == true,
+            mcp_allowed,
+            chatgpt_host_id,
+            cold_minutes,
+        }
+    }
+
+    /// How long a tab waits for its cache to go cold.
+    pub fn cold_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.cold_minutes.unwrap_or(COLD_MINUTES)) * 60)
     }
 
     /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
@@ -447,6 +470,7 @@ impl NativeAgent {
         json!({
             "endpoints": endpoints, "rules": rules, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
+            "coldMinutes": self.cold_minutes,
         })
     }
 }
@@ -525,8 +549,11 @@ mod tests {
             ],
             rules: Vec::new(),
             chatgpt_host_id: Some("urn:uuid:11111111-2222-3333-4444-555555555555".into()),
+            cold_minutes: Some(55),
             ..NativeAgent::default()
         };
+        assert_eq!(saved.cold_wait(), std::time::Duration::from_secs(55 * 60));
+        assert_eq!(NativeAgent::default().cold_wait(), std::time::Duration::from_secs(30 * 60));
         assert_eq!(NativeAgent::read(&saved.json()), saved);
         assert!(!saved.json().to_string().contains("access"), "no token in the settings");
         assert_eq!(NativeAgent::read(&Value::Null), NativeAgent::default());

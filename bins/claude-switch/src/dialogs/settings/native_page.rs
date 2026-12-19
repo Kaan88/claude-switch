@@ -66,6 +66,8 @@ pub(super) const IMPORT_MCP: u32 = 15093;
 const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
+/// How long a tab waits for its cache to go cold before an early compaction (M5 L1).
+pub(super) const COLD_WAIT: u32 = 15096;
 const SHOWN_ALLOWED: usize = 300;
 
 /// What a worker thread brings back for one endpoint.
@@ -115,6 +117,7 @@ pub(super) fn owns(id: u32) -> bool {
     (NEW_NAME..LAST).contains(&id)
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
+        || id == COLD_WAIT
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
 }
 
@@ -235,7 +238,20 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     ]);
     rows.extend(rule_rows(st));
     rows.extend(mcp_rows(st));
+    rows.push(Row::header("Compaction"));
+    rows.push(cold_row(st));
     rows
+}
+
+/// How long a native tab waits after its last turn before an early compaction (M5 L1): the
+/// gateway's idle limit, after which its cache is cold anyway.
+fn cold_row(st: &AppState) -> Row {
+    use claude_switch_core::config::{COLD_CHOICES, COLD_MINUTES};
+    let labels: Vec<String> = COLD_CHOICES.iter().map(|m| format!("{m} minutes")).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let minutes = st.config.native_agent.cold_minutes.unwrap_or(COLD_MINUTES);
+    let at = COLD_CHOICES.iter().position(|m| *m == minutes).unwrap_or(2);
+    Row::choice(COLD_WAIT, "Wait for a cold cache", &labels, at).help("Match the gateway's idle time.")
 }
 
 /// Switch's MCP servers, the form for a new one, and the projects' servers allowed to run.
@@ -636,6 +652,11 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         }
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
+        (COLD_WAIT, Some(Value::Choice(c))) => {
+            let choices = claude_switch_core::config::COLD_CHOICES;
+            st.config.native_agent.cold_minutes = Some(choices[c.min(choices.len() - 1)]);
+            save(st);
+        }
         (id, value)
             if (MCP_FIRST..=BROWSER).contains(&id) || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) =>
         {

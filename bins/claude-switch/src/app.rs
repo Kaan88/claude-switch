@@ -108,6 +108,7 @@ impl AppState {
             self.handover_held(cx.now()),
             self.typing.due(),
             self.cc_update_deadline(cx.now()),
+            self.native_cold_deadline(),
         ]
         .into_iter()
         .flatten()
