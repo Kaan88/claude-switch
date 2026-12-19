@@ -81,7 +81,11 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             Arc::new(OpenAiProviderBuilder::new(client).base_path("chat/completions").name("gateway-openai").build())
         }
         Format::Responses => {
-            let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
+            let auth = match &config.signed {
+                Some(signed) => AuthMethod::Custom(Box::new(crate::chatgpt::Auth(signed.clone()))),
+                None if key.is_empty() => AuthMethod::NoAuth,
+                None => AuthMethod::BearerToken(key),
+            };
             let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
             model = model.with_merged_request_params(HashMap::from([
                 ("reasoning_effort".to_string(), json!(effort)),
