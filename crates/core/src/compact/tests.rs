@@ -277,7 +277,7 @@ fn oversized_evidence_and_escaped_merges_fit_the_request_budget_without_losing_t
             tail |= request.contains("TAIL_MARK");
         }
         let response: serde_json::Map<String, Value> =
-            KEYS.into_iter().map(|key| (key.into(), json!("\\".repeat(800)))).collect();
+            KEYS.into_iter().map(|key| (key.into(), json!("\\".repeat(700)))).collect();
         Ok(Value::Object(response).to_string())
     })
     .unwrap();
@@ -323,7 +323,7 @@ fn extracts_wrapped_fields_but_never_mistakes_reasoning_or_placeholders_for_a_su
 
 #[test]
 fn a_trailing_partial_object_never_replaces_a_more_complete_answer() {
-    let full = r#"{"goal":"Ship 0.1.9","stands":"Tests pass","in_flight":"none","decisions":"Keep the gate","instructions":"Use spaces","open":"Docs","not_verified":"Clippy"}"#;
+    let full = r#"{"goal":"Ship 0.1.9","stands":"Tests pass","in_flight":"none","decisions":"Keep the gate","instructions":"Use spaces","errors":"None left","open":"Docs","not_verified":"Clippy"}"#;
     let answer = format!(r#"{full} Note: the config {{"instructions": "use tabs"}} was left unchanged."#);
     let parsed = fields(&answer).unwrap();
     assert_eq!(parsed[0], "Ship 0.1.9");
@@ -427,9 +427,9 @@ fn a_summary_that_only_says_none_is_empty_and_a_field_given_as_a_list_is_read() 
     let t = TempDir::new("compact-none-and-lists");
     let (s, _) = fixture(&t, &[message("assistant", json!("evidence"))]);
     let data = Handover::read(s, "fixture".into()).unwrap();
-    // Every field answered, none with anything to hand over: as empty as seven unknowns.
+    // Every field answered, none with anything to hand over: as empty as all unknowns.
     let nothing = r#"{"goal":"None.","stands":"nothing","in_flight":"None","decisions":"-","instructions":"none",
-        "open":"N/A","not_verified":"unknown"}"#;
+        "errors":"none","open":"N/A","not_verified":"unknown"}"#;
     let error = data.make("", PART_CHARS, |_| Ok(nothing.into())).unwrap_err();
     assert_eq!(error, "The final summary contains no usable handover fields.");
     let long_empty = json!({"goal": "None.\n".repeat(500)});
@@ -441,8 +441,8 @@ fn a_summary_that_only_says_none_is_empty_and_a_field_given_as_a_list_is_read() 
     // A list of strings is a field, not an unknown one (which would have made this summary empty).
     let lists = r#"{"open":["Write the docs", " ", "Run clippy"],"decisions":[],"stands":[{"not":"text"}]}"#;
     let parsed = fields(lists).unwrap();
-    assert_eq!(parsed[5], "- Write the docs\n- Run clippy");
-    assert!(parsed.iter().enumerate().all(|(i, field)| i == 5 || field == "unknown"));
+    assert_eq!(parsed[6], "- Write the docs\n- Run clippy");
+    assert!(parsed.iter().enumerate().all(|(i, field)| i == 6 || field == "unknown"));
     let text = data.make("", PART_CHARS, |_| Ok(lists.into())).unwrap();
     assert!(text.contains("> - Write the docs\n> - Run clippy"));
 }
@@ -670,7 +670,7 @@ fn the_basis_is_the_transcript_length_when_it_was_read() {
 }
 
 #[test]
-fn seven_fields_a_visible_cut_the_recent_files_and_a_stale_task_list() {
+fn every_field_a_visible_cut_the_recent_files_and_a_stale_task_list() {
     let t = TempDir::new("compact-format");
     let mut blocks: Vec<Value> =
         (0..35).map(|i| tool("Edit", &format!("e{i}"), json!({"file_path": format!("C:/w/f{i}.md")}))).collect();
@@ -1019,4 +1019,43 @@ fn marker_naming_another_session_or_unexpected_file_is_ignored_and_rejected() {
     assert!(settle_opened(&roots, &broken).is_err());
     assert!(broken.with_extension("unopened").is_file());
     release_owner(&roots);
+}
+
+#[test]
+fn a_failed_calls_error_text_reaches_the_summarizer_and_gets_its_own_section() {
+    let t = TempDir::new("compact-errors");
+    let long = format!("Exit code 101\n{}\nFIRST_KEPT_TAIL\n{}", "noise line\n".repeat(40), "tail\n".repeat(6));
+    let failure = format!("{long}thread 'cache' panicked at src/cache.rs:42:9: EXACT_PANIC");
+    let result = |id: &str, text: &str, error: bool| {
+        message("user", json!([{"type":"tool_result","tool_use_id":id,"content":text,"is_error":error}]))
+    };
+    let (s, _) = fixture(
+        &t,
+        &[
+            message("user", json!("Fix the cache test")),
+            message("assistant", json!([tool("Bash", "b1", json!({"command": "cargo test"}))])),
+            result("b1", &failure, true),
+            message("assistant", json!([tool("Bash", "b2", json!({"command": "rm -rf target"}))])),
+            result("b2", "The user doesn't want to proceed with this tool use. DECLINED_TEXT", true),
+            message("assistant", json!([tool("Read", "r1", json!({"file_path": "C:/w/a.rs"}))])),
+            result("r1", "SUCCESS_TEXT", false),
+        ],
+    );
+    let data = Handover::read(s, "fixture".into()).unwrap();
+    let mut sent = String::new();
+    let out = data
+        .make("", PART_CHARS, |request| {
+            sent.push_str(request);
+            Ok(json!({"goal": "Fix the cache test", "errors": "`EXACT_PANIC` at src/cache.rs:42; still open"})
+                .to_string())
+        })
+        .unwrap();
+    assert!(sent.contains("Tool Shell failed:") && sent.contains("EXACT_PANIC"), "{sent}");
+    assert!(sent.contains("Exit code 101") && sent.contains("[...]"), "the first line and a mark for the cut");
+    assert!(!sent.contains("FIRST_KEPT_TAIL") || sent.matches("noise line").count() == 0, "only the end is kept");
+    assert!(!sent.contains("noise line"), "the middle is left out");
+    assert!(!sent.contains("DECLINED_TEXT"), "a declined call is not a failure");
+    assert!(!sent.contains("SUCCESS_TEXT"), "a successful result is not sent");
+    assert!(sent.contains("errors: failures that still matter"), "the request asks for the field");
+    assert!(out.contains("## Errors and fixes\n\n> `EXACT_PANIC` at src/cache.rs:42; still open"), "{out}");
 }
