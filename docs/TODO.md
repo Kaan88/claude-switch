@@ -54,6 +54,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Two macOS tests that fail now and then** (seen 2026-12-19 on the CI runs for #159 and #163, each passing on
+  the same code in the next run): `dialogs::settings::pages::tests::with_mica_or_acrylic_a_peek_leaves_the_material_showing_as_without_settings`
+  (pages.rs:1242) and `cc_update::install::tests::a_frozen_installer_is_in_its_group_held_still_and_ended_with_it`
+  (install.rs:856). Neither touches the native agent; the cause is not found yet.
+
 - **Native agent: what the Fable review left** (2026-12-19; `docs/NATIVE-AGENT-HANDOFF.md`, "Left, with
   the reason"): subagents' edits not undone; no lock between two writers of one session file; the Linux
   sandbox does not limit chmod or chown outside the folder; and the lows listed there.
