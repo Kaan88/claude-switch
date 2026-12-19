@@ -106,8 +106,8 @@ are on the table. Whether to go on and retire OpenCode is decided from those num
 - **R** Memory: every model call is a Claude Code or Codex process on the gateway's machine, alive
   for the whole turn while tool calls wait (8 runs at a time by default). The memory saving on the
   owner's PC holds when the gateway runs on another machine, as its Linux install and Claude
-  Workers' "connect a gateway server" expect; on the same PC those processes come back (N9 counts
-  them then).
+  Workers' "connect a gateway server" expect; on the same PC those processes come back. The owner's gateway
+  runs on another machine (owner, 2026-12-19), so N9 measures his PC only.
 
 ### Codex (Apache-2.0, has a `NOTICE` file)
 
@@ -377,8 +377,8 @@ OpenCode, on the same work?
 - **What is counted.** OpenCode side: the OpenCode server process and every process under it
   (shells, language servers, MCP servers it starts), attributed to the tab. Native side: Switch's
   own process, as the **difference** to a baseline taken with the same window and no agent tab,
-  plus the tab's shell children. If the gateway runs on the same PC, its CLI processes for the
-  tab's requests count on the native side too. Counted both ways so neither side hides memory in a child or in
+  plus the tab's shell children. The gateway runs on another machine (owner, 2026-12-19), so its
+  CLI processes are not on the PC and not counted; OpenCode is pointed at the same gateway. Counted both ways so neither side hides memory in a child or in
   the host.
 - **Measure:** private bytes (commit) and working set, sampled every 2 seconds, peak and median.
   Private bytes is the headline: working set drops when Windows trims, and Switch itself trims
