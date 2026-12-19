@@ -170,25 +170,46 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// A short stable mark of what it runs: a project's entry allowed under one mark asks again
-    /// when its command, arguments or environment change.
+    /// A stable mark of what it runs: a project's entry allowed under one mark asks again when
+    /// its command, arguments or environment change. SHA-256 over each part with its kind and
+    /// length, so no two different entries share a mark.
     pub fn fingerprint(&self) -> String {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut eat = |s: &str| {
-            for b in s.bytes().chain(std::iter::once(0)) {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut eat = |kind: u8, s: &str| {
+            ctx.update(&[kind]);
+            ctx.update(&(s.len() as u64).to_le_bytes());
+            ctx.update(s.as_bytes());
         };
-        eat(&self.command);
+        eat(b'c', &self.command);
         for a in &self.args {
-            eat(a);
+            eat(b'a', a);
         }
         for (k, v) in &self.env {
-            eat(k);
-            eat(v);
+            eat(b'k', k);
+            eat(b'v', v);
         }
-        format!("{hash:016x}")
+        ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// What it runs, as the user is shown it before allowing it: the command and its arguments,
+    /// and the names of the variables it sets (their values may be keys).
+    pub fn shown(&self) -> String {
+        let mut words = vec![self.command.clone()];
+        words.extend(self.args.iter().cloned());
+        let quote = |w: &String| {
+            if !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || "-_./:=@+,%".contains(c)) {
+                w.clone()
+            } else {
+                format!("\"{}\"", w.replace('\\', "\\\\").replace('"', "\\\""))
+            }
+        };
+        let line = words.iter().map(quote).collect::<Vec<_>>().join(" ");
+        if self.env.is_empty() {
+            line
+        } else {
+            let names: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
+            format!("{line} (sets {})", names.join(", "))
+        }
     }
 }
 
@@ -492,9 +513,13 @@ impl NativeAgent {
         (run, waiting)
     }
 
-    /// Allows the project server `name` of `folder` as its `.mcp.json` has it now.
-    pub fn allow_mcp(&mut self, folder: &std::path::Path, name: &str) -> bool {
+    /// Allows the project server `name` of `folder` as the user was shown it (`fingerprint`):
+    /// false when `.mcp.json` has changed it since, so it is shown again.
+    pub fn allow_mcp(&mut self, folder: &std::path::Path, name: &str, fingerprint: &str) -> bool {
         let Some(s) = project_mcp(folder).into_iter().find(|s| s.name == name) else { return false };
+        if s.fingerprint() != fingerprint {
+            return false;
+        }
         let a = AllowedMcp { folder: folder.display().to_string(), name: s.name.clone(), fingerprint: s.fingerprint() };
         self.mcp_allowed.retain(|x| !(x.name == a.name && x.folder == a.folder));
         self.mcp_allowed.push(a);
@@ -776,8 +801,9 @@ mod mcp_tests {
         let (run, waiting) = n.mcp_for(&folder);
         assert!(run.is_empty());
         assert_eq!(waiting.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["db"], "http is not read yet");
-        assert!(n.allow_mcp(&folder, "db"));
-        assert!(!n.allow_mcp(&folder, "nope"));
+        assert!(!n.allow_mcp(&folder, "db", "not-what-was-shown"), "only the entry as shown is allowed");
+        assert!(n.allow_mcp(&folder, "db", &waiting[0].fingerprint()));
+        assert!(!n.allow_mcp(&folder, "nope", &waiting[0].fingerprint()));
         let (run, waiting) = n.mcp_for(&folder);
         assert_eq!((run.len(), waiting.len()), (1, 0));
         assert_eq!(run[0].args, ["--ro"]);

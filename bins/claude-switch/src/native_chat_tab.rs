@@ -316,8 +316,15 @@ impl AppState {
             let Some(tab) = self.tabs.get(id) else { continue };
             let (Some(native), Some(folder)) = (tab.native.clone(), tab.folder.clone()) else { continue };
             let mut allowed = false;
-            for name in &names {
-                allowed |= self.config.native_agent.allow_mcp(&folder, name);
+            for (name, mark) in &names {
+                if self.config.native_agent.allow_mcp(&folder, name, mark) {
+                    allowed = true;
+                } else {
+                    self.note(
+                        &format!("{name} was not started"),
+                        "Its entry in .mcp.json changed after you allowed it. Type /mcp to see it again.".into(),
+                    );
+                }
             }
             if !allowed {
                 continue;
@@ -557,11 +564,14 @@ impl AppState {
         config.private_folders = self.native_private_folders();
         self.import_native_mcp();
         let (run, waiting) = self.config.native_agent.mcp_for(folder);
+        let settings_list = self.config.native_agent.mcp.clone();
         config.mcp_servers = run
             .into_iter()
             .map(|s| {
-                // Browse's reading tools run without asking; acting ones ask (M4 A6).
-                let quiet = if claude_switch_core::config::is_browse(&s) {
+                // Browse's reading tools run without asking; acting ones ask (M4 A6). Only for
+                // Browse from Settings' own list: a project's `.mcp.json` cannot name itself so.
+                let from_settings = settings_list.iter().any(|x| x.enabled && *x == s);
+                let quiet = if from_settings && claude_switch_core::config::is_browse(&s) {
                     claude_switch_core::config::BROWSE_READING.iter().map(|t| (*t).to_owned()).collect()
                 } else {
                     Vec::new()
@@ -599,7 +609,7 @@ impl AppState {
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
                 .with_models(self.native_models())
                 .with_sessions(self.native_lister(folder))
-                .with_mcp_waiting(waiting.into_iter().map(|s| s.name).collect());
+                .with_mcp_waiting(waiting.into_iter().map(|s| (s.name.clone(), s.shown(), s.fingerprint())).collect());
         let attach =
             Attach { folder: folder.to_path_buf(), planned_session: Some(native.session.clone()), ..Attach::default() };
         let mut pane =

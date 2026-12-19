@@ -53,7 +53,8 @@ pub struct Meter {
     pub switch: Mutex<Option<ModelRef>>,
     /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
     /// Settings and starts the tab's session again once its turn is over.
-    pub allow_mcp: Mutex<Vec<String>>,
+    /// Project servers allowed with `/mcp allow`: name and the mark of the entry as shown.
+    pub allow_mcp: Mutex<Vec<(String, String)>>,
     /// `/compact` was asked (M5 L1): the window writes the summary once the tab is idle.
     pub compact: std::sync::atomic::AtomicBool,
     /// The session's version (`Session::version`): a summary applies only to the conversation
@@ -155,7 +156,8 @@ struct Inner {
     /// Where `~/.claude` is; `None` reads only the project's commands.
     home: Option<PathBuf>,
     /// The folder's `.mcp.json` servers that wait for `/mcp allow`, by name.
-    mcp_waiting: Vec<String>,
+    /// The folder's `.mcp.json` servers not allowed yet: name, what runs, and its mark.
+    mcp_waiting: Vec<(String, String, String)>,
     /// The subagent whose conversation the pane shows instead of the tab's.
     viewing: Option<String>,
     /// The subagent and its conversation's version the items were built from.
@@ -205,7 +207,7 @@ impl NativePort {
     }
 
     /// The servers of the folder's `.mcp.json` that wait for `/mcp allow`: shown, not run.
-    pub fn with_mcp_waiting(self, names: Vec<String>) -> NativePort {
+    pub fn with_mcp_waiting(self, names: Vec<(String, String, String)>) -> NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.mcp_waiting = names;
@@ -1009,7 +1011,7 @@ impl Inner {
                 },
             })
             .collect();
-        rows.extend(self.mcp_waiting.iter().map(|name| McpServer {
+        rows.extend(self.mcp_waiting.iter().map(|(name, _, _)| McpServer {
             name: name.clone(),
             title: None,
             status: McpStatus::Other(MCP_NOT_ALLOWED.into()),
@@ -1026,12 +1028,14 @@ impl Inner {
         use claude_switch_agent::mcp::ServerState;
         if let Some(name) = text.strip_prefix("allow").filter(|_| text.split_whitespace().next() == Some("allow")) {
             let name = name.trim();
-            if let Some(name) = self.mcp_waiting.iter().find(|w| w.as_str() == name).cloned() {
-                self.mcp_waiting.retain(|w| *w != name);
-                self.meter.allow_mcp.lock().unwrap().push(name.clone());
+            if let Some((name, shown, mark)) = self.mcp_waiting.iter().find(|w| w.0 == name).cloned() {
+                self.mcp_waiting.retain(|w| w.0 != name);
+                self.meter.allow_mcp.lock().unwrap().push((name.clone(), mark));
                 self.mcp_panel();
                 self.notice(&format!(
-                    "{name} is allowed in this folder while its .mcp.json entry stays the same. It starts once this turn is over."
+                    "{name} is allowed in this folder to run {shown}, while its .mcp.json entry stays the same. It \
+                     starts once this turn is over; if the entry has changed by then, it is not started and waits \
+                     to be allowed again."
                 ));
             } else {
                 self.notice(&format!("No server named \"{name}\" waits in this folder's .mcp.json."));
@@ -1048,9 +1052,9 @@ impl Inner {
                 ServerState::Failed(why) => format!("{}: did not start. {why}", s.name),
             })
             .collect();
-        for name in &self.mcp_waiting {
+        for (name, shown, _) in &self.mcp_waiting {
             lines.push(format!(
-                "{name}: in this folder's .mcp.json, not allowed yet. Type /{MCP} allow {name} to run it."
+                "{name}: in this folder's .mcp.json, not allowed yet. It would run: {shown}. Type /{MCP} allow {name} to run it."
             ));
         }
         if lines.is_empty() {
