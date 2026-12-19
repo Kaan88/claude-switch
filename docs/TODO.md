@@ -54,6 +54,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Native agent: what the Fable review left** (2026-12-19; `docs/NATIVE-AGENT-HANDOFF.md`, "Left, with
+  the reason"): subagents' edits not undone; no lock between two writers of one session file; the Linux
+  sandbox does not limit chmod or chown outside the folder; and the lows listed there.
+
 - **Native agent: end of turn told before the session settled** (found 2026-12-19 while building M5). A
   session queued its Idle event before it marked itself not running, so a reader woken by Idle could still see it
   running and wait for a wake that never came: a subagent's driver then hung, which is likely why
