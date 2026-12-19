@@ -150,6 +150,15 @@ impl Handover {
                     turn.work.push(Work::Tool(format!("Tool {kind}")));
                 }
                 Entry::Tool { .. } => {}
+                // The native agent replaced its conversation: only what follows counts.
+                Entry::Reset => {
+                    turns = vec![Turn::default()];
+                    files.clear();
+                    commands.clear();
+                    tools.clear();
+                    calls = Calls::default();
+                    order = 0;
+                }
                 // The text of a failed call is kept, so an exact error survives the handover.
                 Entry::Failed { id, text } => {
                     let kind = tools.get(&id).copied().unwrap_or("Other");

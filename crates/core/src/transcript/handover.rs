@@ -18,6 +18,51 @@ pub(crate) enum Entry {
         id: String,
         text: String,
     },
+    /// The native agent replaced its conversation (an undo made final, a compaction): what came
+    /// before is set aside, and the entries that follow are the conversation as it now is.
+    Reset,
+}
+
+/// The native agent's wrapping of a message sent while it worked (`claude_switch_agent::steer`):
+/// the user's own words are inside it.
+const STEER_OPEN: &str = "<system-reminder>\nThe user sent this while you were working. Read it before you go on:\n\n";
+const STEER_CLOSE: &str = "\n</system-reminder>";
+
+fn unwrap_steer(text: &str) -> &str {
+    text.strip_prefix(STEER_OPEN).and_then(|t| t.strip_suffix(STEER_CLOSE)).unwrap_or(text)
+}
+
+/// A native agent `replace` record: the conversation as it now is, read as prompts and answers
+/// the model reads. An earlier summary is kept as work, not as the user's words.
+fn replaced(value: &Value, visit: &mut impl FnMut(Entry)) {
+    visit(Entry::Reset);
+    for m in value["conversation"].as_array().into_iter().flatten() {
+        let meta = &m["metadata"];
+        if meta["agentVisible"] != true {
+            continue;
+        }
+        let text = blocks(&m["content"])
+            .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.trim().is_empty() {
+            continue;
+        }
+        match m["role"].as_str() {
+            Some("user") if meta["compactionSummary"] == true => {
+                visit(Entry::Assistant(format!("Summary of the conversation before this point:\n{text}")))
+            }
+            Some("user") if meta["userVisible"] == true => {
+                let own = crate::prompt_clean::user_blocks(std::iter::once(unwrap_steer(&text))).collect::<Vec<_>>();
+                let own = own.join("\n");
+                if !own.is_empty() {
+                    visit(Entry::Prompt(m["created"].as_i64().map(|s| s.to_string()), own));
+                }
+            }
+            Some("assistant") if meta["userVisible"] == true => visit(Entry::Assistant(text)),
+            _ => {}
+        }
+    }
 }
 
 /// How much of a failed call's text the handover keeps: its first line, and its last lines.
@@ -78,6 +123,15 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
         if oversized {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
         }
+        if line.windows(14).any(|w| w == b"\"native-agent\"")
+            && let Ok(value) = serde_json::from_slice::<Value>(&line)
+            && value["type"] == "native-agent"
+            && value["op"] == "replace"
+        {
+            replaced(&value, &mut visit);
+            native_is_latest = false;
+            continue;
+        }
         if let Some((kind, value)) = message_line(&line)
             && !flag(&value, "isSidechain")
             && !flag(&value, "isCompactSummary")
@@ -105,13 +159,14 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
                             visit(Entry::Failed { id, text });
                         }
                     }
-                    let parts = content.as_str().into_iter().chain(blocks(content).filter_map(|block| {
-                        match block["type"].as_str()? {
-                            "text" => block["text"].as_str(),
-                            "image" => Some("[picture]"),
-                            _ => None,
-                        }
-                    }));
+                    let parts =
+                        content.as_str().map(unwrap_steer).into_iter().chain(blocks(content).filter_map(|block| {
+                            match block["type"].as_str()? {
+                                "text" => block["text"].as_str().map(unwrap_steer),
+                                "image" => Some("[picture]"),
+                                _ => None,
+                            }
+                        }));
                     let text = if crate::prompt_clean::main_user(&value) {
                         crate::prompt_clean::user_blocks(parts).collect::<Vec<_>>().join("\n")
                     } else {
