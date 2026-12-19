@@ -199,10 +199,46 @@ pub fn declined_with(reason: &str) -> String {
     format!("The user declined to run this tool, and said: {}", reason.trim())
 }
 
+/// A session's events in the order they happened. What the running turn streams comes through
+/// oi-kit's channel, the rest straight from the code that knows it: whatever the channel holds goes
+/// in before anything else does, so neither overtakes the other.
+#[derive(Default)]
+struct Stream {
+    events: Vec<Event>,
+    turn: Option<tokio::sync::mpsc::UnboundedReceiver<AgentEvent>>,
+}
+
+impl Stream {
+    fn streamed(&mut self, e: AgentEvent) {
+        if let AgentEvent::Message(m) = e {
+            event::from_message(&m, &mut self.events);
+        }
+    }
+
+    /// Takes in what the channel holds.
+    fn catch_up(&mut self) {
+        while let Some(e) = self.turn.as_mut().and_then(|t| t.try_recv().ok()) {
+            self.streamed(e);
+        }
+    }
+
+    /// The same, for the task that waits for the channel: ready once the turn has let go of it.
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        while let Some(turn) = self.turn.as_mut() {
+            match turn.poll_recv(cx) {
+                std::task::Poll::Ready(Some(e)) => self.streamed(e),
+                std::task::Poll::Ready(None) => self.turn = None,
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        std::task::Poll::Ready(())
+    }
+}
+
 /// The queue the window drains, and the call that wakes it.
 #[derive(Clone)]
 struct Events {
-    queue: Arc<Mutex<Vec<Event>>>,
+    queue: Arc<Mutex<Stream>>,
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<String>>>,
@@ -212,7 +248,9 @@ impl Events {
     /// Queues `event` without waking the window: for a caller that holds the session's state and
     /// wakes once it has let go ([`Self::wake`]).
     fn queue(&self, event: Event) {
-        self.queue.lock().unwrap().push(event);
+        let mut q = self.queue.lock().unwrap();
+        q.catch_up();
+        q.events.push(event);
     }
 
     fn wake(&self) {
@@ -223,8 +261,9 @@ impl Events {
         let mut any = false;
         {
             let mut q = self.queue.lock().unwrap();
+            q.catch_up();
             for e in events {
-                q.push(e);
+                q.events.push(e);
                 any = true;
             }
         }
@@ -736,7 +775,9 @@ impl Session {
 
     /// The events since the last call.
     pub fn drain(&self) -> Vec<Event> {
-        std::mem::take(&mut *self.inner.events.queue.lock().unwrap())
+        let mut q = self.inner.events.queue.lock().unwrap();
+        q.catch_up();
+        std::mem::take(&mut q.events)
     }
 
     /// The conversation as stored.
@@ -1012,18 +1053,21 @@ impl Inner {
             Step::Inference(Arc::new(runner)),
         ];
         let machine = StateMachine::new(steps, cancel.clone());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let emit = Emitter::new(tx, cancel.clone());
+        self.events.queue.lock().unwrap().turn = Some(rx);
         let events = self.events.clone();
-        let forward = tokio::spawn(async move {
-            while let Some(e) = rx.recv().await {
-                if let AgentEvent::Message(m) = e {
-                    let mut out = Vec::new();
-                    event::from_message(&m, &mut out);
-                    events.push(out);
-                }
+        let forward = tokio::spawn(std::future::poll_fn(move |cx| {
+            let (polled, any) = {
+                let mut q = events.queue.lock().unwrap();
+                let before = q.events.len();
+                (q.poll(cx), q.events.len() > before)
+            };
+            if any {
+                events.wake();
             }
-        });
+            polled
+        }));
         let retried = self.events.clone();
         let retried = Arc::new(move |r| retried.push([Event::Retry(r)]));
         let result = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
