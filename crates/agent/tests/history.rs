@@ -367,6 +367,7 @@ fn every_turn_names_its_conversation_to_the_gateway_in_both_formats() {
         let turn = |t: &str| match format {
             Format::Anthropic => fake::anthropic_turn(&[t], &[], Tokens::default()),
             Format::OpenAi => fake::openai_turn(&[t], &[], None),
+            Format::Responses => fake::responses_turn(&[t], &[], Tokens::default()),
         };
         let model = FakeModel::start(vec![turn("one"), turn("two")]);
         let (tx, rx) = mpsc::channel();

@@ -92,8 +92,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   card in the Agents panel, gone with an undone turn; the bridge's state folders include the native MCP list's
   `WORKERS_STATE_DIR`; the update check reads the native list's bridge like OpenCode's). Left out of A5: state folders
   set by a project's `.mcp.json` server allowed with `/mcp allow`. A7 (checked: OpenAI's docs open plan usage to
-  open-source apps that run locally, no waitlist; details in docs/NATIVE-CHATGPT-SIGNIN.md). Next: A8 (Responses
-  format), then A9 (the sign-in).
+  open-source apps that run locally, no waitlist; details in docs/NATIVE-CHATGPT-SIGNIN.md). A8 (an endpoint's format can be "OpenAI Responses":
+  `/v1/responses`, the system prompt as `instructions`, `store` off, streamed, the effort as `reasoning`; checked
+  against the test server only). Next: A9 (the sign-in).
 - **Flaky agent test** (found 2026-12-19 while building M4 A2). `a_message_sent_the_moment_the_asks_arrive_starts_
   the_next_turn` (crates/agent/tests/write_tools.rs) failed once in seven full runs of the agent's tests on Linux,
   under load, and not in 25 runs of its own file. The failure text was not kept. Look for a race between `send`

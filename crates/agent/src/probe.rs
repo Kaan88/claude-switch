@@ -38,8 +38,8 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
                 request = request.header("x-api-key", key);
             }
         }
-        Format::OpenAi if !key.is_empty() => request = request.bearer_auth(key),
-        Format::OpenAi => {}
+        Format::OpenAi | Format::Responses if !key.is_empty() => request = request.bearer_auth(key),
+        Format::OpenAi | Format::Responses => {}
     }
     let body = crate::runtime::get().block_on(async {
         let response = request.send().await.map_err(|e| clean(config, &e.to_string()))?;
@@ -53,7 +53,7 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     };
     let catalogue = match config.format {
         Format::Anthropic => "anthropic",
-        Format::OpenAi => "openai",
+        Format::OpenAi | Format::Responses => "openai",
     };
     let mut out: Vec<Listed> = Vec::new();
     for m in data {
@@ -83,7 +83,7 @@ pub fn takes_pictures(format: Format, model: &str) -> Option<bool> {
     use oi_kit_provider_types::canonical::{CanonicalModelRegistry, Modality, map_to_canonical_model};
     let catalogue = match format {
         Format::Anthropic => "anthropic",
-        Format::OpenAi => "openai",
+        Format::OpenAi | Format::Responses => "openai",
     };
     let registry = CanonicalModelRegistry::bundled().ok()?;
     let id = map_to_canonical_model(catalogue, model, &registry)?;
@@ -147,7 +147,7 @@ pub fn estimate_cost(format: Format, model: &str, usage: &crate::Usage) -> Optio
     use oi_kit_provider_types::conversation::token_usage::Usage;
     let catalogue = match format {
         Format::Anthropic => "anthropic",
-        Format::OpenAi => "openai",
+        Format::OpenAi | Format::Responses => "openai",
     };
     let registry = CanonicalModelRegistry::bundled().ok()?;
     let id = map_to_canonical_model(catalogue, model, &registry)?;

@@ -31,6 +31,8 @@ pub enum Format {
     OpenAi,
     /// Anthropic Messages, for Claude models.
     Anthropic,
+    /// OpenAI Responses, as ChatGPT sign-in takes it (roadmap M4 A8).
+    Responses,
 }
 
 impl Format {
@@ -38,6 +40,7 @@ impl Format {
         match self {
             Format::OpenAi => "openai",
             Format::Anthropic => "anthropic",
+            Format::Responses => "responses",
         }
     }
 }
@@ -262,7 +265,11 @@ impl NativeAgent {
             if name.is_empty() || base_url.is_empty() || endpoints.iter().any(|x| x.name == name) {
                 continue;
             }
-            let format = if e["format"] == "anthropic" { Format::Anthropic } else { Format::OpenAi };
+            let format = match e["format"].as_str() {
+                Some("anthropic") => Format::Anthropic,
+                Some("responses") => Format::Responses,
+                _ => Format::OpenAi,
+            };
             let key_env = e["keyEnv"].as_str().map(str::trim).filter(|s| valid_env(s)).map(str::to_owned);
             let mut models: Vec<Model> = Vec::new();
             for m in e["models"].as_array().into_iter().flatten().take(MAX_MODELS) {
@@ -479,6 +486,13 @@ mod tests {
                     base_url: "http://gw:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
                     models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None, efforts: Vec::new() }],
+                },
+                Endpoint {
+                    name: "ChatGPT".into(),
+                    format: Format::Responses,
+                    base_url: "https://api.openai.com/v1".into(),
+                    key_env: None,
+                    models: Vec::new(),
                 },
             ],
             rules: Vec::new(),

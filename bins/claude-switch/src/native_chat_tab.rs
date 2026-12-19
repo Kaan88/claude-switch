@@ -82,6 +82,7 @@ pub(crate) fn agent_config_at(
     let format = match e.format {
         NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
         NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
+        NativeFormat::Responses => claude_switch_agent::Format::Responses,
     };
     let mut c =
         claude_switch_agent::Config::new(format, e.base_url.clone(), claude_switch_agent::Secret::new(key), model);
@@ -151,6 +152,7 @@ impl AppState {
                 let format = match e.format {
                     NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
                     NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
+                    NativeFormat::Responses => claude_switch_agent::Format::Responses,
                 };
                 out.push(crate::opencode_chat::types::ModelInfo {
                     provider: e.name.clone(),

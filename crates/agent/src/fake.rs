@@ -285,6 +285,36 @@ pub fn openai_turn(text_pieces: &[&str], calls: &[Call], usage: Option<Tokens>) 
     Reply::Sse(out)
 }
 
+/// OpenAI Responses: `response.created`, text deltas, each call as a finished `function_call`
+/// output item, then `response.completed` with the usage.
+pub fn responses_turn(text_pieces: &[&str], calls: &[Call], usage: Tokens) -> Reply {
+    let mut out = Vec::new();
+    let mut n = 0;
+    let mut ev = |data: Value| {
+        n += 1;
+        let mut data = data;
+        data["sequence_number"] = json!(n);
+        (now(), format!("data: {data}\n\n"))
+    };
+    let response = |status: &str| json!({"id": "resp_fake", "object": "response", "created_at": 1, "status": status, "model": "fake", "output": []});
+    out.push(ev(json!({"type": "response.created", "response": response("in_progress")})));
+    for p in text_pieces {
+        out.push(ev(json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0,
+                           "content_index": 0, "delta": p})));
+    }
+    for (i, Call(id, name, input)) in calls.iter().enumerate() {
+        out.push(ev(json!({"type": "response.output_item.done", "output_index": i + 1,
+                           "item": {"type": "function_call", "id": format!("fc_{i}"), "status": "completed",
+                                    "call_id": id, "name": name, "arguments": input.to_string()}})));
+    }
+    let mut done = response("completed");
+    done["usage"] = json!({"input_tokens": usage.input, "output_tokens": usage.output,
+                           "total_tokens": usage.input + usage.output,
+                           "input_tokens_details": {"cached_tokens": usage.cache_read}});
+    out.push(ev(json!({"type": "response.completed", "response": done})));
+    Reply::Sse(out)
+}
+
 /// Anthropic Messages: `message_start` with the input and cache counts, text in pieces, each
 /// tool call whole (its arguments in one `input_json_delta`), then `message_delta` with the stop
 /// reason and the output count.

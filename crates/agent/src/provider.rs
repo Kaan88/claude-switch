@@ -12,6 +12,12 @@ use oi_kit_providers::base::Provider;
 use oi_kit_providers::openai::OpenAiProviderBuilder;
 use serde_json::json;
 
+use async_trait::async_trait;
+use oi_kit_provider_types::base::MessageStream;
+use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::errors::ProviderError;
+use rmcp::model::Tool;
+
 use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
 /// The gateway keeps one Claude process per conversation that sends this, so the history stays
@@ -74,6 +80,16 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             model = model.with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort))]));
             Arc::new(OpenAiProviderBuilder::new(client).base_path("chat/completions").name("gateway-openai").build())
         }
+        Format::Responses => {
+            let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
+            let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            model = model.with_merged_request_params(HashMap::from([
+                ("reasoning_effort".to_string(), json!(effort)),
+                ("store".to_string(), json!(false)),
+            ]));
+            let inner = OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build();
+            Arc::new(Instructions { inner: Arc::new(inner) })
+        }
         Format::Anthropic => {
             let auth = if key.is_empty() {
                 AuthMethod::NoAuth
@@ -97,6 +113,48 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
         }
     };
     Ok(Client { provider, model })
+}
+
+/// The Responses API through oi-kit with the system prompt as `instructions`: ChatGPT sign-in
+/// refuses a `system` message, which oi-kit's Responses request would otherwise start with.
+struct Instructions {
+    inner: Arc<dyn Provider>,
+}
+
+#[async_trait]
+impl Provider for Instructions {
+    fn get_name(&self) -> &str {
+        self.inner.get_name()
+    }
+
+    async fn stream(
+        &self,
+        model_config: &ModelConfig,
+        system: &str,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream, ProviderError> {
+        let config = if system.is_empty() {
+            model_config.clone()
+        } else {
+            model_config
+                .clone()
+                .with_merged_request_params(HashMap::from([("instructions".to_string(), json!(system))]))
+        };
+        self.inner.stream(&config, "", messages, tools).await
+    }
+
+    async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {
+        self.inner.get_context_limit(model, override_limit).await
+    }
+
+    fn retry_config(&self) -> oi_kit_provider_types::retry::RetryConfig {
+        self.inner.retry_config()
+    }
+
+    async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
+        self.inner.fetch_supported_models().await
+    }
 }
 
 #[cfg(test)]
