@@ -14,9 +14,10 @@ use oi_kit_agent::tool::ToolOperation;
 use oi_kit_agent::tool_approval::{ToolApprovalOperation, confirmation_response_message};
 use oi_kit_agent::unhandled_tool_calls::UnhandledToolCallsOperation;
 use oi_kit_provider_types::conversation::Conversation;
-use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
 use oi_kit_provider_types::permission::Permission;
+use rmcp::model::{CallToolResult, ContentBlock};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
@@ -52,10 +53,17 @@ struct State {
 }
 
 /// The user's answer to a call that asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Once,
     Reject,
+    /// Rejected, with the user's words for the model: they become the call's result.
+    RejectWith(String),
+}
+
+/// What the model reads for a call the user turned down with words of their own.
+pub fn declined_with(reason: &str) -> String {
+    format!("The user declined to run this tool, and said: {}", reason.trim())
 }
 
 /// The queue the window drains, and the call that wakes it.
@@ -179,9 +187,21 @@ impl Session {
         state.asking.remove(at);
         let permission = match answer {
             Answer::Once => Permission::AllowOnce,
-            Answer::Reject => Permission::DenyOnce,
+            Answer::Reject | Answer::RejectWith(_) => Permission::DenyOnce,
         };
-        if let Err(e) = self.inner.store.append(confirmation_response_message(id, permission)) {
+        let mut saved = self.inner.store.append(confirmation_response_message(id, permission));
+        // The reason is the call's result, so the approval step has nothing left to answer for it.
+        if let (Ok(()), Answer::RejectWith(reason)) = (&saved, &answer)
+            && let Some(result) = self.declined_result(id, reason)
+        {
+            let mut out = Vec::new();
+            event::from_message(&result, &mut out);
+            saved = self.inner.store.append(result);
+            if saved.is_ok() {
+                self.inner.events.push(out);
+            }
+        }
+        if let Err(e) = saved {
             state.asking.clear();
             drop(state);
             self.inner.finish(End::Failed {
@@ -199,6 +219,24 @@ impl Session {
         drop(state);
         let inner = self.inner.clone();
         crate::runtime::get().spawn(async move { inner.run(cancel).await });
+    }
+
+    /// The error result that carries the user's reason, for the waiting call `id`.
+    fn declined_result(&self, id: &str, reason: &str) -> Option<Message> {
+        let conversation = self.inner.store.snapshot();
+        let request = conversation.messages().iter().rev().find_map(|m| {
+            m.content.iter().find_map(|c| match c {
+                MessageContent::ToolRequest(r) if r.id == id => Some(r.clone()),
+                _ => None,
+            })
+        })?;
+        let mut result = Message::user().with_generated_id_if_missing();
+        result.add_tool_response_with_metadata(
+            request.id.clone(),
+            Ok(CallToolResult::error(vec![ContentBlock::text(declined_with(reason))])),
+            request.metadata.as_ref(),
+        );
+        Some(result)
     }
 
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting

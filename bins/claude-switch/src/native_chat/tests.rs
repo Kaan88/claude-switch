@@ -181,7 +181,7 @@ fn a_rejected_edit_leaves_the_file_and_the_turn_ends() {
 }
 
 #[test]
-fn a_reject_with_a_reason_leaves_the_call_unrun_and_sends_the_reason() {
+fn a_reject_with_a_reason_leaves_the_call_unrun_and_gives_the_reason_as_its_result() {
     let dir = tempfile_dir("reason");
     let model = FakeModel::start(vec![
         fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "rm -rf build"}))], Tokens::default()),
@@ -200,7 +200,11 @@ fn a_reject_with_a_reason_leaves_the_call_unrun_and_sends_the_reason() {
                 .iter()
                 .any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.starts_with("Understood")))
     });
-    assert!(pane.kinds().iter().any(|k| matches!(k, ItemKind::Prompt { text, .. } if text == "Keep the build folder")));
+    assert!(
+        !pane.kinds().iter().any(|k| matches!(k, ItemKind::Prompt { text, .. } if text == "Keep the build folder"))
+    );
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains(&claude_switch_agent::declined_with("Keep the build folder")), "{second}");
     let bash = pane.kinds().into_iter().find_map(|k| match k {
         ItemKind::Tool { name, state, .. } if name == "Bash" => Some(*state),
         _ => None,

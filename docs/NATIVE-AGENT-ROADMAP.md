@@ -151,7 +151,7 @@ can use. Items inside a milestone are in order.
 |---|---|---|
 | P1 | Saved rules and Always | 3 |
 | P2 | Codex command safety behind the rules | 3 |
-| P3 | Reject with a reason | 0.5 |
+| P3 | Reject with a reason (done: the reason is the call's result) | 0.5 |
 | P4 | Steer, queue, Take back, Stop and send now | 3 |
 | P5 | Question forms | 2 |
 | P6 | To-dos and Tasks (done: `TodoWrite`, the Tasks panel shows its newest list) | 1 |

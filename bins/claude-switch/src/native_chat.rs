@@ -205,18 +205,13 @@ impl Inner {
             Command::Stop => self.stop(),
             Command::Permission { key, decision, message } => {
                 self.status.answers.processed += 1;
-                match message.filter(|m| decision == Decision::Reject && !m.trim().is_empty()) {
-                    // "No, and tell the agent what to do instead": the call is left unrun and the
-                    // reason starts the next turn, as a message sent while it asks does.
-                    Some(reason) => {
-                        self.session.send(reason);
-                        self.status.asks.retain(|a| !matches!(a, Ask::Permission(_)));
-                    }
-                    None => {
-                        let answer = if decision == Decision::Reject { Answer::Reject } else { Answer::Once };
-                        self.session.answer(&key.id, answer);
-                    }
-                }
+                // "No, and tell the agent what to do instead": the reason is the call's result.
+                let answer = match message.filter(|m| !m.trim().is_empty()) {
+                    _ if decision != Decision::Reject => Answer::Once,
+                    Some(reason) => Answer::RejectWith(reason),
+                    None => Answer::Reject,
+                };
+                self.session.answer(&key.id, answer);
                 let n = self.status.answers.processed;
                 self.status.answers.succeeded.push_back(n);
                 while self.status.answers.succeeded.len() > 64 {
