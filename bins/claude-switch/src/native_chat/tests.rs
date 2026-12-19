@@ -232,6 +232,39 @@ fn a_long_conversation_draws_its_last_page_and_earlier_adds_one() {
 }
 
 #[test]
+fn a_background_shell_shows_in_the_shells_panel_until_it_is_ended() {
+    let dir = tempfile_dir("shells");
+    let command = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call(
+                "b1",
+                "Bash",
+                json!({"command": command, "run_in_background": true, "description": "Wait a minute"}),
+            )],
+            Tokens::default(),
+        ),
+        answer("Started."),
+        fake::anthropic_turn(&[], &[Call("k1", "KillShell", json!({"shell_id": "bash_1"}))], Tokens::default()),
+        answer("Ended."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Start the wait");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!("a permission ask") };
+    let key = ask.key.clone();
+    assert!(pane.port.send(Command::Permission { key, decision: Decision::Once, message: None }));
+    pane.until("started", |p| p.status.run == RunState::Idle && !p.status.panels.shells.is_empty());
+    let shell = &pane.status.panels.shells[0];
+    assert_eq!((shell.title.as_str(), shell.state, shell.ended), ("Wait a minute", ChildState::Running, None));
+    assert!(shell.started.is_some());
+    pane.send(2, "msg-2", "End it");
+    pane.until("ended", |p| p.status.panels.shells.first().is_some_and(|s| s.state == ChildState::Stopped));
+    assert!(pane.status.panels.shells[0].ended.is_some());
+}
+
+#[test]
 fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     let dir = tempfile_dir("edit");
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();

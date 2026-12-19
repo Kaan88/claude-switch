@@ -1,0 +1,111 @@
+//! M3 S5: background shells. Bash with run_in_background answers at once; BashOutput reads what
+//! is new and whether it runs; KillShell ends the shell and what it started; the session's end
+//! ends them all.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::tools::shells::{BashOutput, Ending, KillShell};
+use claude_switch_agent::tools::{Context, Handler, bash};
+use serde_json::{Map, Value, json};
+
+fn obj(v: Value) -> Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+fn context() -> Arc<Context> {
+    let dir = std::env::temp_dir().join(format!("cs-agent-shells-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    Arc::new(Context::new(dir))
+}
+
+fn start(cx: &Context, command: &str) -> String {
+    let input = obj(json!({"command": command, "run_in_background": true, "description": "a test shell"}));
+    let answer = claude_switch_agent::runtime::get().block_on(bash::run(cx, &input, &[])).unwrap();
+    let id = answer.split("ID: ").nth(1).unwrap().split('.').next().unwrap().to_owned();
+    assert!(id.starts_with("bash_"), "{answer}");
+    id
+}
+
+fn read(cx: &Context, id: &str, filter: Option<&str>) -> String {
+    let mut input = json!({"bash_id": id});
+    if let Some(f) = filter {
+        input["filter"] = json!(f);
+    }
+    BashOutput.call(cx, &obj(input)).unwrap()
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+const TWO_LINES_THEN_WAIT: &str = "Write-Output one; Write-Output two; Start-Sleep -Seconds 60";
+#[cfg(not(windows))]
+const TWO_LINES_THEN_WAIT: &str = "echo one; echo two; sleep 60";
+
+#[cfg(windows)]
+const QUICK: &str = "Write-Output done; exit 3";
+#[cfg(not(windows))]
+const QUICK: &str = "echo done; exit 3";
+
+#[test]
+fn a_background_shell_answers_at_once_and_its_output_is_read_in_parts() {
+    let cx = context();
+    let started = Instant::now();
+    let id = start(&cx, TWO_LINES_THEN_WAIT);
+    assert!(started.elapsed() < Duration::from_secs(20), "did not wait for the command");
+    let list = cx.shells.list();
+    assert_eq!((list.len(), list[0].title.as_str(), list[0].ended.clone()), (1, "a test shell", None));
+    let seen = std::sync::Mutex::new(String::new());
+    until("two lines", || {
+        let out = read(&cx, &id, None);
+        assert!(out.starts_with("Status: running"), "{out}");
+        let mut seen = seen.lock().unwrap();
+        seen.push_str(&out);
+        seen.contains("one") && seen.contains("two")
+    });
+    // Each read takes what was new: nothing is left now.
+    let again = read(&cx, &id, None);
+    assert!(again.starts_with("Status: running") && again.contains("(no new output)"), "{again}");
+    assert!(read(&cx, &id, Some("^zzz")).contains("(no new output)"));
+
+    let killed = KillShell.call(&cx, &obj(json!({"shell_id": id}))).unwrap();
+    assert!(killed.contains("Ended"), "{killed}");
+    let cx3 = cx.clone();
+    until("ended", move || cx3.shells.list()[0].ended.is_some());
+    assert_eq!(cx.shells.list()[0].ended.as_ref().unwrap().0, Ending::Killed);
+    assert!(read(&cx, &id, None).starts_with("Status: ended with KillShell"));
+}
+
+#[test]
+fn a_finished_shell_reports_its_exit_code_and_unknown_ids_are_refused() {
+    let cx = context();
+    let id = start(&cx, QUICK);
+    let cx2 = cx.clone();
+    until("finished", move || cx2.shells.list()[0].ended.is_some());
+    assert_eq!(cx.shells.list()[0].ended.as_ref().unwrap().0, Ending::Exit(3));
+    let out = read(&cx, &id, Some("done"));
+    assert!(out.starts_with("Status: finished, exit code 3") && out.contains("done"), "{out}");
+    assert!(BashOutput.call(&cx, &obj(json!({"bash_id": "bash_99"}))).is_err());
+    assert!(KillShell.call(&cx, &obj(json!({"shell_id": id}))).unwrap().contains("already ended"));
+}
+
+#[test]
+fn dropping_the_session_ends_its_shells() {
+    let cx = context();
+    let marker = cx.cwd.join(format!("marker-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    #[cfg(windows)]
+    let command = format!("Start-Sleep -Seconds 3; Set-Content -Path '{}' -Value x", marker.display());
+    #[cfg(not(windows))]
+    let command = format!("sleep 3; touch '{}'", marker.display());
+    start(&cx, &command);
+    drop(cx);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!marker.exists(), "the shell ran on after its session ended");
+}

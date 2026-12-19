@@ -22,6 +22,7 @@ mod glob;
 mod grep;
 pub mod question;
 mod read;
+pub mod shells;
 mod todo;
 mod write;
 
@@ -39,6 +40,8 @@ pub type Output = std::result::Result<String, String>;
 pub struct Context {
     pub cwd: PathBuf,
     read: Mutex<HashMap<PathBuf, Stamp>>,
+    /// Background shells: they end with the session.
+    pub shells: Arc<shells::Shells>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -57,7 +60,7 @@ impl Stamp {
 
 impl Context {
     pub fn new(cwd: PathBuf) -> Context {
-        Context { cwd, read: Mutex::default() }
+        Context { cwd, read: Mutex::default(), shells: Arc::default() }
     }
 
     /// An absolute path, or one taken from the tab's folder.
@@ -133,9 +136,15 @@ impl Tools {
                 Arc::new(glob::Glob),
                 Arc::new(todo::TodoWrite),
                 Arc::new(question::AskUserQuestion),
+                Arc::new(shells::BashOutput),
+                Arc::new(shells::KillShell),
             ],
             Some(env_remove),
         )
+    }
+
+    pub fn context(&self) -> &Arc<Context> {
+        &self.cx
     }
 
     pub fn names(&self) -> Vec<String> {

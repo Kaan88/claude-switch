@@ -36,7 +36,11 @@ pub fn schema() -> Value {
         "properties": {
             "command": {"type": "string", "description": "The command to run"},
             "timeout": {"type": "integer", "description": "Milliseconds before it is ended (at most 600000)"},
-            "description": {"type": "string", "description": "What the command does, in a few words"}
+            "description": {"type": "string", "description": "What the command does, in a few words"},
+            "run_in_background": {
+                "type": "boolean",
+                "description": "Start it and answer at once with an ID; read its output with BashOutput, end it with KillShell"
+            }
         },
         "required": ["command"],
         "additionalProperties": false
@@ -46,6 +50,9 @@ pub fn schema() -> Value {
 /// Runs the command. Dropping the future ends the process tree.
 pub async fn run(cx: &Context, input: &serde_json::Map<String, Value>, env_remove: &[String]) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
+    if super::flag(input, "run_in_background") == Some(true) {
+        return cx.shells.start(cx, &command, string(input, "description"), env_remove);
+    }
     let timeout =
         Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
     let mut cmd = shell(&command);
@@ -105,7 +112,7 @@ impl Drop for EndOnDrop {
     }
 }
 
-fn shell(command: &str) -> Command {
+pub(crate) fn shell(command: &str) -> Command {
     #[cfg(windows)]
     {
         let program = if which("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" };
@@ -165,7 +172,7 @@ pub fn middle_cut(text: String, max: usize) -> String {
 }
 
 #[cfg(unix)]
-mod tree {
+pub(crate) mod tree {
     use std::os::unix::process::CommandExt as _;
     use std::process::{Child, Command};
     use std::sync::Mutex;
@@ -219,7 +226,7 @@ mod tree {
 }
 
 #[cfg(windows)]
-mod tree {
+pub(crate) mod tree {
     use std::os::windows::io::AsRawHandle as _;
     use std::process::{Child, Command};
     use std::sync::Mutex;
