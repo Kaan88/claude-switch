@@ -312,6 +312,59 @@ fn a_queued_message_goes_in_after_the_steps_results_or_comes_back() {
 }
 
 #[test]
+fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
+    use crate::opencode_chat::types::FieldKind;
+    let dir = tempfile_dir("form");
+    let input = json!({"questions": [
+        {"question": "Which database?", "header": "Database", "multiSelect": false,
+         "options": [{"label": "SQLite", "description": "a file"}, {"label": "Postgres", "description": "a server"}]},
+        {"question": "Which parts?", "header": "Parts", "multiSelect": true,
+         "options": [{"label": "API", "description": ""}, {"label": "UI", "description": ""}]}
+    ]});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("q1", "AskUserQuestion", input.clone())], Tokens::default()),
+        answer("SQLite, API and docs."),
+        fake::anthropic_turn(&[], &[Call("q2", "AskUserQuestion", input)], Tokens::default()),
+        answer("Fine, I'll choose."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Set it up");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Form(form) = pane.status.asks[0].clone() else { panic!("{:?}", pane.status.asks) };
+    let fields = form.fields.clone().unwrap();
+    assert_eq!(fields.len(), 2);
+    assert_eq!((fields[0].title.as_str(), fields[0].description.as_str()), ("Database", "Which database?"));
+    assert!(matches!(&fields[0].kind, FieldKind::One { options, custom: true } if options[1].value == "Postgres"));
+    assert!(matches!(&fields[1].kind, FieldKind::Many { custom: true, .. }));
+    let mut reply = serde_json::Map::new();
+    reply.insert("q0".into(), json!("SQLite"));
+    reply.insert("q1".into(), json!(["API", "docs"]));
+    assert!(pane.port.send(Command::FormReply { key: form.key, answer: reply }));
+    pane.until("answered", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds()
+                .iter()
+                .any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.starts_with("SQLite")))
+    });
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains(r#"\"Which database?\"=\"SQLite\""#), "{second}");
+    assert!(second.contains(r#"\"Which parts?\"=\"API, docs\""#), "{second}");
+
+    pane.send(2, "msg-2", "Again");
+    pane.until("asked again", |p| !p.status.asks.is_empty());
+    let Ask::Form(form) = pane.status.asks[0].clone() else { panic!() };
+    assert!(pane.port.send(Command::FormCancel { key: form.key }));
+    pane.until("closed", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds()
+                .iter()
+                .any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.starts_with("Fine")))
+    });
+    let fourth = model.model_requests()[3].json()["messages"].to_string();
+    assert!(fourth.contains("closed the questions without answering"), "{fourth}");
+}
+
+#[test]
 fn commands_only_opencode_has_are_refused_with_their_text_put_back() {
     let dir = tempfile_dir("refuse");
     let model = FakeModel::start(Vec::new());
