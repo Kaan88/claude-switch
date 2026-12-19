@@ -28,7 +28,8 @@ fn main() {
                 // Its own environment, for the tests that look for a key in it.
                 Some("echo") if msg["params"]["arguments"]["text"] == "print-environment" => {
                     let all: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
-                    json!({"content": [{"type": "text", "text": format!("environment:\n{}", all.join("\n"))}]})
+                    let id = std::process::id();
+                    json!({"content": [{"type": "text", "text": format!("environment of {id}:\n{}", all.join("\n"))}]})
                 }
                 Some("echo") => json!({"content": [{"type": "text",
                     "text": format!("echo: {}", msg["params"]["arguments"]["text"].as_str().unwrap_or_default())}]}),

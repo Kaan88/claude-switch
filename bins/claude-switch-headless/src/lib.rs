@@ -6,6 +6,7 @@ pub mod args;
 pub mod input;
 pub mod job;
 pub mod output;
+mod pipe;
 pub mod setup;
 
 /// How the program ends. The result event says the same in its `error_kind`.
@@ -21,7 +22,7 @@ pub mod exit {
     pub const LIMIT: i32 = 4;
     /// The endpoint's account is out of usage or credits, or kept refusing for its rate limit.
     pub const USAGE_LIMIT: i32 = 5;
-    /// Nobody reads stdout any more.
+    /// Nobody reads stdout any more, or not all of it was taken.
     pub const STDOUT_CLOSED: i32 = 6;
     pub const CANCELLED: i32 = 130;
 }

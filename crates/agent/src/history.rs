@@ -27,8 +27,11 @@ pub struct History {
     model: String,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
-    /// The endpoint's key, taken out of whatever is written (an error text may repeat it).
-    key: String,
+    /// Takes the endpoint's key out of whatever is written (an error text may repeat it).
+    redactor: crate::redact::Redactor,
+    /// Writing a record that holds this fails, for tests.
+    #[cfg(test)]
+    pub(crate) broken: Mutex<Option<String>>,
 }
 
 struct State {
@@ -55,25 +58,29 @@ impl History {
             model: model.into(),
             state: Mutex::new(State { file, parent }),
             title: Mutex::new(title),
-            key: String::new(),
+            redactor: Default::default(),
+            #[cfg(test)]
+            broken: Default::default(),
         };
         Ok((history, conversation))
     }
 
     /// Keeps `key` out of every record written from here on.
     pub fn without_key(mut self, key: &crate::Secret) -> History {
-        self.key = key.expose().to_owned();
+        self.redactor = crate::redact::Redactor::new(key);
         self
     }
 
-    fn write(&self, file: &mut File, record: &Value) -> io::Result<()> {
-        let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
-        if let Some(clean) = crate::config::redact(&line, &self.key) {
-            line = clean;
+    fn write(&self, file: &mut File, mut record: Value) -> io::Result<()> {
+        #[cfg(test)]
+        if self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b)) {
+            return Err(io::Error::other("the disk is full"));
         }
-        line.push('\n');
+        self.redactor.json(&mut record);
+        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        line.push(b'\n');
         // One write per record: a crash can cut only the last line.
-        file.write_all(line.as_bytes())?;
+        file.write_all(&line)?;
         file.flush()
     }
 
@@ -86,7 +93,7 @@ impl History {
     /// shows it, and a rename still comes first.
     pub fn set_title(&self, title: &str) -> io::Result<()> {
         let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
-        self.write(&mut self.state.lock().unwrap().file, &record)?;
+        self.write(&mut self.state.lock().unwrap().file, record)?;
         self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
         Ok(())
     }
@@ -100,7 +107,7 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let uuid = uuid::Uuid::new_v4().to_string();
         let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        self.write(&mut state.file, &record)?;
+        self.write(&mut state.file, record)?;
         state.parent = Some(uuid);
         Ok(())
     }
@@ -123,7 +130,7 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let mut record = json!({"type": OWN_TYPE, "timestamp": now(), "sessionId": self.session_id});
         record.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        self.write(&mut state.file, &record)
+        self.write(&mut state.file, record)
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {

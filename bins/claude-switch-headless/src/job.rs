@@ -2,17 +2,17 @@
 //! the running one, every ask declined, and an end that leaves nothing running.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
-use claude_switch_agent::command_safety::{self, Shell};
 use claude_switch_agent::mcp::ServerState;
-use claude_switch_agent::retry::Retry;
 use claude_switch_agent::tools::shells::Ending;
-use claude_switch_agent::{Answer, End, Event, Failure, Format, Session, Usage};
+use claude_switch_agent::{End, Event, Failure, Format, Session, Usage, Wake};
 use serde_json::{Value, json};
 
-use crate::args::{Args, Mode};
+use crate::args::Args;
 use crate::output::Out;
 use crate::{Stop, exit, input};
 
@@ -25,10 +25,77 @@ pub enum Msg {
     BadInput(String),
     /// Stdin closed.
     Eof,
-    Retry(Retry),
     /// Ctrl+C, a signal, or the end of the program that started this one.
     Cancel(&'static str),
     StdoutClosed,
+}
+
+/// How many lines of stdin may be under way: read, and not yet in the conversation. The reader
+/// waits behind them, so that a flood of input stays in the pipe.
+const LINES: usize = 32;
+
+/// What the main loop reads.
+pub struct Inbox {
+    msgs: Receiver<Msg>,
+    lines: Receiver<()>,
+    /// A wake is under way: one is enough for any number of events.
+    awake: Arc<AtomicBool>,
+}
+
+/// Where the program's threads write to it.
+#[derive(Clone)]
+pub struct Mailbox {
+    msgs: Sender<Msg>,
+    lines: SyncSender<()>,
+    awake: Arc<AtomicBool>,
+}
+
+pub fn inbox() -> (Mailbox, Inbox) {
+    let (tx, msgs) = mpsc::channel();
+    let (line, lines) = mpsc::sync_channel(LINES);
+    let awake = Arc::<AtomicBool>::default();
+    (Mailbox { msgs: tx, lines: line, awake: awake.clone() }, Inbox { msgs, lines, awake })
+}
+
+impl Mailbox {
+    pub fn send(&self, msg: Msg) {
+        let _ = self.msgs.send(msg);
+    }
+
+    /// A line of stdin; waits while [`LINES`] are under way.
+    pub fn line(&self, line: String) {
+        let _ = self.lines.send(());
+        self.send(Msg::Line(line));
+    }
+
+    pub fn waker(&self) -> Wake {
+        let this = self.clone();
+        Arc::new(move || {
+            if !this.awake.swap(true, Ordering::SeqCst) {
+                this.send(Msg::Wake);
+            }
+        })
+    }
+}
+
+impl Inbox {
+    /// The next message; a timeout when there is none by `until`.
+    pub fn next(&self, until: Option<Instant>) -> Result<Msg, RecvTimeoutError> {
+        let msg = match until {
+            Some(t) => self.msgs.recv_timeout(t.saturating_duration_since(Instant::now()))?,
+            None => self.msgs.recv().map_err(|_| RecvTimeoutError::Disconnected)?,
+        };
+        if matches!(msg, Msg::Wake) {
+            // Before the events are taken: one that comes from here on wakes again.
+            self.awake.store(false, Ordering::SeqCst);
+        }
+        Ok(msg)
+    }
+
+    /// A line is dealt with: the reader may bring another.
+    pub fn line_done(&self) {
+        let _ = self.lines.try_recv();
+    }
 }
 
 /// How long a stopped turn may take to wind up before the result is written without it.
@@ -38,10 +105,10 @@ pub struct Job<'a> {
     session: Session,
     out: &'a Out,
     args: &'a Args,
+    inbox: &'a Inbox,
     format: Format,
-    /// The ids of the messages sent and not yet in the conversation, oldest first; a message
-    /// without an id, and this program's own, are `None`.
-    sent: VecDeque<Option<String>>,
+    /// The messages sent and not yet in the conversation, oldest first.
+    sent: VecDeque<Sent>,
     turn: Option<Turn>,
     /// A message's text and reasoning, gathered until it is whole.
     text: String,
@@ -63,15 +130,20 @@ pub struct Job<'a> {
     last: i32,
 }
 
+struct Sent {
+    uuid: Option<String>,
+    /// It came as a line of stdin; otherwise it is this program's own.
+    line: bool,
+}
+
 /// What the result event of a turn says.
 struct Turn {
     started: Instant,
     uuids: Vec<String>,
     /// The answer since the last tool call.
     answer: Vec<String>,
+    /// Model calls, failed ones too.
     calls: u32,
-    /// The next piece of the model is the first of a new call.
-    new_call: bool,
     usage: Usage,
     denied: Vec<Value>,
 }
@@ -83,7 +155,6 @@ impl Turn {
             uuids: Vec::new(),
             answer: Vec::new(),
             calls: 0,
-            new_call: true,
             usage: Usage::default(),
             denied: Vec::new(),
         }
@@ -91,12 +162,13 @@ impl Turn {
 }
 
 impl<'a> Job<'a> {
-    pub fn new(session: Session, out: &'a Out, args: &'a Args) -> Job<'a> {
+    pub fn new(session: Session, out: &'a Out, args: &'a Args, inbox: &'a Inbox) -> Job<'a> {
         let format = session.format();
         Job {
             session,
             out,
             args,
+            inbox,
             format,
             sent: VecDeque::new(),
             turn: None,
@@ -116,10 +188,7 @@ impl<'a> Job<'a> {
     }
 
     /// Runs the job to its end and gives the exit code. `deadline` is the job's time limit.
-    pub fn run(mut self, inbox: &Receiver<Msg>, deadline: Option<Instant>) -> i32 {
-        // Calls that asked when the session was last closed ask again: the first prompt leaves
-        // them unrun.
-        self.session.drain();
+    pub fn run(mut self, deadline: Option<Instant>) -> i32 {
         self.init();
         loop {
             self.events();
@@ -128,50 +197,45 @@ impl<'a> Job<'a> {
             {
                 return code;
             }
-            let wait = self.waiting.map(|since| since + self.args.background_wait);
-            let msg = match [deadline, wait].into_iter().flatten().min() {
-                Some(until) => inbox.recv_timeout(until.saturating_duration_since(Instant::now())),
-                None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
-            match msg {
-                Ok(Msg::Wake) => {}
-                Ok(Msg::Line(line)) if line.trim().is_empty() => {}
+            // Looked at on every pass: an inbox that is never empty must not hold off a limit.
+            let now = Instant::now();
+            if deadline.is_some_and(|d| now >= d) {
+                let limit = self.args.timeout.unwrap_or_default().as_secs();
+                let why = format!("The job was stopped at its time limit of {limit} seconds.");
+                return self.stop(Stop::new("time_limit", exit::LIMIT, why));
+            }
+            let mut wait = self.waiting.map(|since| since + self.args.background_wait);
+            if wait.is_some_and(|w| now >= w) {
+                (self.waiting, wait) = (None, None);
+                self.outwaited = true;
+                self.session.end_shells();
+            }
+            match self.inbox.next([deadline, wait].into_iter().flatten().min()) {
+                Ok(Msg::Wake) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Msg::Line(line)) if line.trim().is_empty() => self.inbox.line_done(),
                 Ok(Msg::Line(line)) => match input::message(&line) {
                     Ok(m) => {
                         // What happened before the message came is told first.
                         self.events();
                         self.prompted = true;
-                        self.send(m.prompt, m.uuid);
+                        self.send(m.prompt, Sent { uuid: m.uuid, line: true });
                     }
-                    Err(why) => return self.stop(Stop::input(why), inbox),
+                    Err(why) => return self.stop(Stop::input(why)),
                 },
-                Ok(Msg::BadInput(why)) => return self.stop(Stop::input(why), inbox),
+                Ok(Msg::BadInput(why)) => return self.stop(Stop::input(why)),
                 Ok(Msg::Eof) => {
                     self.closed = true;
                     if !self.prompted {
-                        return self.stop(Stop::input("Stdin closed before a prompt came."), inbox);
+                        return self.stop(Stop::input("Stdin closed before a prompt came."));
                     }
                 }
-                Ok(Msg::Retry(r)) => self.retry(&r),
-                Ok(Msg::Cancel(why)) => return self.stop(Stop::new("cancelled", exit::CANCELLED, why), inbox),
+                Ok(Msg::Cancel(why)) => return self.stop(Stop::new("cancelled", exit::CANCELLED, why)),
                 Ok(Msg::StdoutClosed) => {
                     let why = "Nobody reads stdout any more, so the job was stopped.";
-                    return self.stop(Stop::new("stdout_closed", exit::STDOUT_CLOSED, why), inbox);
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        let limit = self.args.timeout.unwrap_or_default().as_secs();
-                        let why = format!("The job was stopped at its time limit of {limit} seconds.");
-                        return self.stop(Stop::new("time_limit", exit::LIMIT, why), inbox);
-                    }
-                    if wait.is_some_and(|w| Instant::now() >= w) {
-                        self.waiting = None;
-                        self.outwaited = true;
-                        self.session.end_shells();
-                    }
+                    return self.stop(Stop::new("stdout_closed", exit::STDOUT_CLOSED, why));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return self.stop(Stop::new("internal", exit::FAILED, "The job lost its input."), inbox);
+                    return self.stop(Stop::new("internal", exit::FAILED, "The job lost its input."));
                 }
             }
         }
@@ -212,7 +276,7 @@ impl<'a> Job<'a> {
                  the job. If it is done, give your final report.",
                 ended.join("\n")
             );
-            self.send(text.into(), None);
+            self.send(text.into(), Sent { uuid: None, line: false });
             return None;
         }
         if !self.running_shells.is_empty() {
@@ -223,9 +287,9 @@ impl<'a> Job<'a> {
         self.closed.then_some(self.last)
     }
 
-    fn send(&mut self, prompt: claude_switch_agent::Prompt, uuid: Option<String>) {
+    fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) {
         self.waiting = None;
-        self.sent.push_back(uuid);
+        self.sent.push_back(sent);
         self.session.send(prompt);
     }
 
@@ -263,15 +327,15 @@ impl<'a> Job<'a> {
             Event::Taken(n) => {
                 self.flush();
                 for _ in 0..n {
-                    let uuid = self.sent.pop_front().flatten();
-                    self.turn().uuids.extend(uuid);
+                    let Some(sent) = self.sent.pop_front() else { break };
+                    self.dealt_with(&sent);
+                    self.turn().uuids.extend(sent.uuid);
                 }
             }
             Event::Text { message, text } => {
                 if message != self.message || !self.thought.is_empty() {
                     self.flush();
                 }
-                self.model_spoke();
                 self.message = message;
                 self.text.push_str(&text);
             }
@@ -279,13 +343,11 @@ impl<'a> Job<'a> {
                 if message != self.message || !self.text.is_empty() {
                     self.flush();
                 }
-                self.model_spoke();
                 self.message = message;
                 self.thought.push_str(&text);
             }
             Event::ToolCall { message, id, name, input } => {
                 self.flush();
-                self.model_spoke();
                 self.turn().answer.clear();
                 self.note_shell_read(&id, &name, &input);
                 let input = if input.is_object() { input } else { json!({"invalid": input}) };
@@ -293,7 +355,6 @@ impl<'a> Job<'a> {
             }
             Event::ToolResult { id, output, is_error } => {
                 self.flush();
-                self.turn().new_call = true;
                 if let Some(shell) = self.reading.remove(&id)
                     && output.starts_with("Status: ")
                     && !output.starts_with("Status: running")
@@ -316,27 +377,28 @@ impl<'a> Job<'a> {
                     *self.cost.get_or_insert(0.0) += usd;
                 }
             }
-            Event::Ask { id, name, input } => {
-                let why = self.declined(&name, &input);
-                self.deny(&id, &name, &input, None);
-                self.session.answer(&id, Answer::Error(why));
-            }
-            Event::Children => {
-                for child in self.session.children() {
-                    for ask in child.asks {
-                        let why = self.declined(&ask.name, &ask.input);
-                        self.deny(&ask.id, &ask.name, &ask.input, Some(&child.call));
-                        self.session.answer_child(&child.id, &ask.id, Answer::Error(why));
-                    }
-                }
-            }
             Event::Shells => self.shells(),
             Event::Mcp => self.mcp(),
             Event::Unsent(texts) => {
-                let kept = self.sent.len().saturating_sub(texts.len());
-                self.sent.truncate(kept);
+                // The newest ones: what went in before them is taken already.
+                for sent in self.sent.split_off(self.sent.len().saturating_sub(texts.len())) {
+                    self.dealt_with(&sent);
+                }
             }
-            Event::Title(_) => {}
+            Event::Calling => self.turn().calls += 1,
+            Event::Retry(r) => self.event_out(
+                "system",
+                json!({"subtype": "api_retry", "attempt": r.attempt, "max_retries": r.max, "error": r.error}),
+            ),
+            Event::Declined { id, name, input, parent } => {
+                let mut denial = json!({"tool_name": name, "tool_use_id": id, "tool_input": input});
+                if let Some(parent) = parent {
+                    denial["parent_tool_use_id"] = json!(parent);
+                }
+                self.turn().denied.push(denial);
+            }
+            // Nothing asks here (`setup::config`), and nobody names the session.
+            Event::Ask { .. } | Event::Children | Event::Title(_) => {}
             Event::Idle(end) => {
                 self.flush();
                 // A background command's start or end that came with the turn's last step.
@@ -353,13 +415,6 @@ impl<'a> Job<'a> {
                 };
                 self.result(stop, text);
             }
-        }
-    }
-
-    fn model_spoke(&mut self) {
-        let turn = self.turn();
-        if std::mem::take(&mut turn.new_call) {
-            turn.calls += 1;
         }
     }
 
@@ -385,14 +440,6 @@ impl<'a> Job<'a> {
                             "content": [block]},
                 "parent_tool_use_id": null,
             }),
-        );
-    }
-
-    fn retry(&mut self, r: &Retry) {
-        self.events();
-        self.event_out(
-            "system",
-            json!({"subtype": "api_retry", "attempt": r.attempt, "max_retries": r.max, "error": r.error}),
         );
     }
 
@@ -440,53 +487,6 @@ impl<'a> Job<'a> {
         );
     }
 
-    fn deny(&mut self, id: &str, name: &str, input: &Value, parent: Option<&str>) {
-        let mut denial = json!({"tool_name": name, "tool_use_id": id, "tool_input": input});
-        if let Some(parent) = parent {
-            denial["parent_tool_use_id"] = json!(parent);
-        }
-        self.turn().denied.push(denial);
-    }
-
-    /// What the model reads for a call that would have asked. The decision is the crate's rules'
-    /// (it asked); this only says why, as far as that can be told.
-    fn declined(&self, name: &str, input: &Value) -> String {
-        let allowed = &self.args.allowed;
-        let why = match name {
-            "Bash" => {
-                let checked = command_safety::check(Shell::here(), input["command"].as_str().unwrap_or_default());
-                if checked.dangerous {
-                    "the safety checks call this command dangerous.".to_owned()
-                } else if self.args.mode == Mode::Auto {
-                    "it would run or reach outside the sandbox.".to_owned()
-                } else if allowed.commands.is_empty() {
-                    "this job may not run commands. Use Read, Grep and Glob.".to_owned()
-                } else {
-                    format!(
-                        "this job runs only commands that start with: {}. Each part of the command must be one of \
-                         them, with no redirection, variable or substitution.",
-                        allowed.commands.join("; ")
-                    )
-                }
-            }
-            "Write" | "Edit" => {
-                if self.args.mode != Mode::DontAsk || allowed.edits {
-                    "this job may change only files inside the working folder, and never .mcp.json or .claude/."
-                        .to_owned()
-                } else if allowed.paths.is_empty() {
-                    "this job may not change files. Describe the change in your final message.".to_owned()
-                } else {
-                    format!("this job may change only these files: {}.", allowed.paths.join(", "))
-                }
-            }
-            _ => format!("{name} was not allowed for this job."),
-        };
-        format!(
-            "Not run: {why} Nobody is there to approve it, so do not repeat the call. Go on without it, and say in your \
-             final message what was left undone."
-        )
-    }
-
     /// The turn's result event.
     fn result(&mut self, stop: Option<Stop>, subtype: Option<&str>) {
         let turn = self.turn.take().unwrap_or_else(Turn::new);
@@ -515,8 +515,14 @@ impl<'a> Job<'a> {
         self.event_out("result", event);
     }
 
+    fn dealt_with(&self, sent: &Sent) {
+        if sent.line {
+            self.inbox.line_done();
+        }
+    }
+
     /// Stops what runs, waits for it to wind up, and writes the last result.
-    fn stop(mut self, stop: Stop, inbox: &Receiver<Msg>) -> i32 {
+    fn stop(mut self, stop: Stop) -> i32 {
         self.session.stop();
         self.session.end_shells();
         let until = Instant::now() + WIND_UP;
@@ -524,7 +530,7 @@ impl<'a> Job<'a> {
             let running = self.session.is_running();
             for event in self.session.drain() {
                 // The result below stands for the stopped turn's.
-                if !matches!(event, Event::Idle(_) | Event::Ask { .. }) {
+                if !matches!(event, Event::Idle(_)) {
                     self.event(event);
                 }
             }
@@ -532,7 +538,7 @@ impl<'a> Job<'a> {
             if !running || left.is_zero() {
                 break;
             }
-            let _ = inbox.recv_timeout(left.min(Duration::from_millis(50)));
+            let _ = self.inbox.next(Some(Instant::now() + left.min(Duration::from_millis(50))));
         }
         self.flush();
         if !self.running_shells.is_empty() {

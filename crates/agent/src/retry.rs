@@ -3,6 +3,7 @@
 //! binary's tests notice when its words change).
 
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Metadata, Subscriber, span};
@@ -17,15 +18,25 @@ pub struct Retry {
     pub error: String,
 }
 
-/// Calls `told` for every retry in this process from now on. Once per process; `false` when
-/// something already listens to the log.
-pub fn watch(told: impl Fn(Retry) + Send + Sync + 'static) -> bool {
-    tracing::subscriber::set_global_default(Listener { told: Box::new(told) }).is_ok()
+type Told = Arc<dyn Fn(Retry) + Send + Sync>;
+
+tokio::task_local! {
+    /// The session whose turn the running task is.
+    static TOLD: Told;
 }
 
-struct Listener {
-    told: Box<dyn Fn(Retry) + Send + Sync>,
+/// Turns it on for the process: from now on a session's retries come as [`crate::Event::Retry`], in
+/// order with its other events. `false` when something already listens to the log.
+pub fn listen() -> bool {
+    tracing::subscriber::set_global_default(Listener).is_ok()
 }
+
+/// Runs a turn with `told` hearing of its retries.
+pub(crate) async fn telling<T>(told: Told, turn: impl Future<Output = T>) -> T {
+    TOLD.scope(told, turn).await
+}
+
+struct Listener;
 
 const TARGET: &str = "oi_kit_provider_types::retry";
 const START: &str = "Request failed, retrying (";
@@ -54,7 +65,7 @@ impl Subscriber for Listener {
         let mut message = Message::default();
         event.record(&mut message);
         if let Some(retry) = parse(&message.0) {
-            (self.told)(retry);
+            let _ = TOLD.try_with(|told| told(retry));
         }
     }
     fn enter(&self, _: &span::Id) {}

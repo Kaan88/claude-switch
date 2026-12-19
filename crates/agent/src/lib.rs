@@ -20,6 +20,7 @@ pub mod orphans;
 pub mod probe;
 pub mod prompt;
 pub mod provider;
+pub mod redact;
 pub mod retry;
 pub mod rules;
 pub mod runtime;

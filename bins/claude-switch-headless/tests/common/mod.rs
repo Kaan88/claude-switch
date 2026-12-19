@@ -252,30 +252,56 @@ pub fn calls(calls: &[Call]) -> Reply {
     fake::anthropic_turn(&[], calls, Tokens { input: 100, output: 10, cache_read: 0, cache_write: 0 })
 }
 
-/// A script in the job's folder that writes its process id to `pid` and then sleeps, and the
-/// command that runs it.
+/// A script in the job's folder that starts a process of its own, writes both process ids to `pid`
+/// and then sleeps; and the command that runs it.
 pub fn sleeper(place: &Place) -> String {
     if cfg!(windows) {
-        std::fs::write(place.work.join("wait.ps1"), "Set-Content -Path pid -Value $PID\nStart-Sleep -Seconds 300\n")
-            .unwrap();
+        let script = "$c = Start-Process powershell -NoNewWindow -PassThru -ArgumentList \
+                      '-NoProfile','-Command','Start-Sleep -Seconds 300'\n\
+                      Set-Content -Path pid.part -Value \"$PID $($c.Id)\"\nMove-Item pid.part pid\n\
+                      Start-Sleep -Seconds 300\n";
+        std::fs::write(place.work.join("wait.ps1"), script).unwrap();
         "powershell -NoProfile -ExecutionPolicy Bypass -File wait.ps1".into()
     } else {
-        std::fs::write(place.work.join("wait.sh"), "echo $$ > pid\nsleep 300\n").unwrap();
+        let script = "sleep 300 &\necho $$ $! > pid.part\nmv pid.part pid\nwait\n";
+        std::fs::write(place.work.join("wait.sh"), script).unwrap();
         "sh wait.sh".into()
     }
 }
 
-/// The sleeper's process id, once it runs.
-pub fn pid(place: &Place) -> u32 {
+/// The process ids of the sleeper and of what it started, once both run.
+pub fn pids(place: &Place) -> Vec<u32> {
     let deadline = Instant::now() + LIMIT;
     loop {
-        if let Ok(text) = std::fs::read_to_string(place.work.join("pid"))
-            && let Ok(pid) = text.trim().trim_start_matches('\u{feff}').parse()
-        {
-            return pid;
+        if let Ok(text) = std::fs::read_to_string(place.work.join("pid")) {
+            return text.trim_start_matches('\u{feff}').split_whitespace().map(|p| p.parse().unwrap()).collect();
         }
         assert!(Instant::now() < deadline, "the command did not start");
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until the model has been asked `n` times.
+pub fn asked(model: &FakeModel, n: usize) {
+    let deadline = Instant::now() + LIMIT;
+    while model.model_requests().len() < n {
+        assert!(Instant::now() < deadline, "the model was not asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The exit code of a program whose output this test does not read.
+pub fn code(child: &mut Child) -> Option<i32> {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("it still runs");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -302,10 +328,10 @@ pub fn alive(pid: u32) -> bool {
     }
 }
 
-pub fn gone(pid: u32) {
+pub fn gone(pids: &[u32]) {
     let deadline = Instant::now() + Duration::from_secs(15);
-    while alive(pid) {
-        assert!(Instant::now() < deadline, "process {pid} still runs");
+    while let Some(pid) = pids.iter().find(|p| alive(**p)) {
+        assert!(Instant::now() < deadline, "process {pid} of {pids:?} still runs");
         std::thread::sleep(Duration::from_millis(50));
     }
 }

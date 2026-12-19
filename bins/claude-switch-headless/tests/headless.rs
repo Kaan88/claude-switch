@@ -5,6 +5,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use claude_switch_agent::Secret;
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply};
 use common::*;
 use serde_json::{Value, json};
@@ -120,22 +121,54 @@ fn edits_stay_in_the_folder_and_out_of_the_agents_own_files() {
     assert_eq!(end.last()["permission_denials"].as_array().unwrap().len(), 3);
 }
 
+/// Real containment, where CI has a sandbox: a command writes in the folder and not outside it.
+#[cfg(unix)]
 #[test]
-fn auto_mode_runs_in_the_sandbox_or_refuses_to_start() {
+fn auto_mode_keeps_commands_in_the_sandbox() {
+    claude_switch_agent::sandbox::available().expect("CI's Linux and macOS have a sandbox");
     let place = Place::new("auto");
-    let model =
-        FakeModel::start(vec![bash("t1", "echo made > made.txt"), bash("t2", "rm -rf made.txt"), says("Done.")]);
+    // The temporary folders, where the test's own are, may be written from inside.
+    let outside =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("outside-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&outside).unwrap();
+    let escaped = outside.join("escaped.txt");
+    let model = FakeModel::start(vec![
+        bash("t1", "echo made > made.txt"),
+        bash("t2", &format!("echo out > '{}'", escaped.display())),
+        bash("t3", "rm -rf made.txt"),
+        calls(&[Call("t4", "Bash", json!({"command": "echo x", "outside_sandbox": true}))]),
+        says("Done."),
+    ]);
     let end = run(&place, &model, &["--permission-mode", "auto"], "go");
-    if claude_switch_agent::sandbox::available().is_err() {
-        assert_eq!((end.code, end.last()["error_kind"].as_str()), (Some(2), Some("start")));
-        assert!(end.last()["result"].as_str().unwrap().contains("sandbox"));
-        assert!(model.requests().is_empty(), "nothing ran without the sandbox");
-        return;
-    }
     assert_eq!(end.code, Some(0), "{}", end.stderr);
     assert!(place.work.join("made.txt").exists(), "{:#?}", end.events);
-    let denied = end.last()["permission_denials"].to_string();
-    assert!(denied.contains("t2") && !denied.contains("t1"), "{denied}");
+    assert!(!escaped.exists(), "it left the sandbox");
+    let results = end.blocks("tool_result");
+    let t2 = results.iter().find(|b| b["tool_use_id"] == "t2").unwrap();
+    assert!(t2["is_error"] == true && !t2["content"].as_str().unwrap().starts_with("Not run"), "it ran: {t2}");
+    let denied: Vec<&str> = end.last()["permission_denials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["tool_use_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(denied, ["t3", "t4"]);
+    let _ = std::fs::remove_dir_all(outside);
+}
+
+/// Where there is no sandbox. (Where Windows has one, its own tests run it.)
+#[cfg(windows)]
+#[test]
+fn auto_mode_without_a_sandbox_does_not_start() {
+    if claude_switch_agent::sandbox::available().is_ok() {
+        return;
+    }
+    let place = Place::new("auto");
+    let model = FakeModel::start(vec![says("Never asked.")]);
+    let end = run(&place, &model, &["--permission-mode", "auto"], "go");
+    assert_eq!((end.code, end.last()["error_kind"].as_str()), (Some(2), Some("start")));
+    assert!(end.last()["result"].as_str().unwrap().contains("sandbox"));
+    assert!(model.requests().is_empty(), "nothing ran without the sandbox");
 }
 
 #[test]
@@ -188,6 +221,16 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
     assert!(refused(&place.home, &id).contains("belongs to"));
     assert!(refused(&place.work, "00000000-0000-4000-8000-000000000000").contains("no session"));
     refused(&place.work, "../../etc/passwd");
+    // A file that does not say whose session it is, and where.
+    let unknown = "11111111-1111-4111-8111-111111111111";
+    for text in [
+        "".to_owned(),
+        json!({"type": "user"}).to_string(),
+        json!({"op": "start", "sessionId": id, "cwd": "/"}).to_string(),
+    ] {
+        std::fs::write(place.sessions.join(format!("{unknown}.jsonl")), text).unwrap();
+        assert!(refused(&place.work, unknown).contains("which folder"));
+    }
 
     let end = run(&place, &model, &["--resume", &id], "Which word?");
     assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Plum.")));
@@ -208,6 +251,7 @@ fn a_failing_provider_is_tried_again_and_then_ends_the_turn() {
     assert_eq!(retries.iter().map(|r| r["attempt"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
     assert!(retries[0]["error"].as_str().unwrap().contains("the backend is down"), "{}", retries[0]);
     let last = end.last();
+    assert_eq!(last["num_turns"], 1, "a failed model call is one too");
     assert_eq!(
         (last["subtype"].as_str(), last["error_kind"].as_str()),
         (Some("error_during_execution"), Some("provider"))
@@ -354,11 +398,9 @@ fn a_background_command_that_never_ends_does_not_hold_the_job() {
         says("Started."),
         says("Report."),
     ]);
-    let end = run(&place, &model, &["--allowedTools", &format!("Bash({command}:*)"), "--background-wait", "5"], "go");
+    let end = run(&place, &model, &["--allowedTools", &format!("Bash({command}:*)"), "--background-wait", "8"], "go");
     assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Report.")), "{}", end.stderr);
-    if let Ok(pid) = std::fs::read_to_string(place.work.join("pid")) {
-        gone(pid.trim().parse().unwrap());
-    }
+    gone(&pids(&place));
 }
 
 #[test]
@@ -372,33 +414,71 @@ fn the_limits_end_the_job() {
 
     let command = sleeper(&place);
     let model = FakeModel::start(vec![bash("t1", &command)]);
-    let end = run(&place, &model, &["--allowedTools", &format!("Bash({command}:*)"), "--timeout", "8"], "go");
+    let end = run(&place, &model, &["--allowedTools", &format!("Bash({command}:*)"), "--timeout", "10"], "go");
     assert_eq!((end.code, end.last()["subtype"].as_str()), (Some(4), Some("error_timeout")), "{}", end.last());
     assert_eq!(end.last()["error_kind"], "time_limit");
-    gone(pid(&place));
+    gone(&pids(&place));
+}
+
+/// Stdin that never stops: the job's inbox is never empty.
+#[test]
+fn a_flood_of_input_does_not_hold_off_the_time_limit() {
+    let place = Place::new("flood");
+    let model = FakeModel::start(Vec::new());
+    let mut job = place.start(&model, &["--timeout", "3"]);
+    let mut stdin = job.stdin.take().unwrap();
+    let flood = std::thread::spawn(move || {
+        let lines = b"\n".repeat(64 * 1024);
+        while std::io::Write::write_all(&mut stdin, &lines).is_ok() {}
+    });
+    let began = Instant::now();
+    let end = job.end();
+    assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
+    assert_eq!((end.code, end.last()["error_kind"].as_str()), (Some(4), Some("time_limit")));
+    flood.join().unwrap();
 }
 
 /// A job in the middle of a command that sleeps, and that command's process.
-fn busy(place: &Place, model: &FakeModel, command: impl FnOnce(&[&str]) -> std::process::Command) -> (Job, u32) {
+fn busy(place: &Place, model: &FakeModel, command: impl FnOnce(&[&str]) -> std::process::Command) -> (Job, Vec<u32>) {
     let line = sleeper(place);
     model.push(bash("t1", &line));
     let mut job = Job::start(command(&["--allowedTools", &format!("Bash({line}:*)")]));
     job.prompt("u1", "go");
     job.until("the call", |e| e["message"]["content"][0]["type"] == "tool_use");
-    let pid = pid(place);
-    assert!(alive(pid));
-    (job, pid)
+    let pids = pids(place);
+    assert!(pids.len() == 2 && pids.iter().all(|p| alive(*p)));
+    (job, pids)
 }
 
 #[test]
 fn killed_outright_it_leaves_nothing_running_and_the_session_resumes() {
     let place = Place::new("killed");
-    let model = FakeModel::start(Vec::new());
-    let (mut job, pid) = busy(&place, &model, |a| place.command(&model, a));
+    let config = place.root.join("mcp.json");
+    let server = env!("CARGO_BIN_EXE_headless-fake-mcp");
+    std::fs::write(&config, json!({"mcpServers": {"fake": {"command": server}}}).to_string()).unwrap();
+    // A server, a background command, and a command in the foreground, each with a child.
+    let line = sleeper(&place);
+    let model = FakeModel::start(vec![calls(&[
+        Call("t1", "mcp__fake__echo", json!({"text": "print-environment"})),
+        Call("t2", "Bash", json!({"command": line, "run_in_background": true})),
+    ])]);
+    let rule = format!("Bash({line}:*)");
+    let more = ["--mcp-config", config.to_str().unwrap(), "--allowedTools", &rule, "mcp__fake"];
+    let mut job = place.start(&model, &more);
+    job.prompt("u1", "go");
+    let environment = job.until("the server's answer", |e| e["message"]["content"][0]["tool_use_id"] == "t1");
+    let text = environment["message"]["content"][0]["content"].as_str().unwrap();
+    let mut all = vec![text.split(['\u{20}', ':']).nth(2).unwrap().parse().unwrap()];
+    all.extend(pids(&place));
+    std::fs::remove_file(place.work.join("pid")).unwrap();
+    model.push(bash("t3", &line));
+    asked(&model, 2);
+    all.extend(pids(&place));
+    assert!(all.len() == 5 && all.iter().all(|p| alive(*p)), "{all:?}");
     let id = job.seen[0]["session_id"].as_str().unwrap().to_owned();
     job.child.kill().unwrap();
     job.child.wait().unwrap();
-    gone(pid);
+    gone(&all);
     // The call that was cut off is not run again.
     std::fs::remove_file(place.work.join("pid")).unwrap();
     model.push(says("Back."));
@@ -418,7 +498,7 @@ fn a_signal_cancels_in_order() {
         unsafe { libc::kill(job.child.id() as i32, signal) };
         let end = job.end();
         assert_eq!((end.code, end.last()["error_kind"].as_str()), (Some(130), Some("cancelled")), "{}", end.stderr);
-        gone(pid);
+        gone(&pid);
     }
 }
 
@@ -444,7 +524,7 @@ fn ctrl_break_cancels_in_order() {
     assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, job.child.id()) }, 0);
     let end = job.end();
     assert_eq!((end.code, end.last()["error_kind"].as_str()), (Some(130), Some("cancelled")), "{}", end.stderr);
-    gone(pid);
+    gone(&pid);
 }
 
 /// `direct` started by a shell that waits for it.
@@ -481,34 +561,76 @@ fn a_killed_parent_ends_the_job() {
     let result = job.result();
     assert_eq!(result["error_kind"], "cancelled", "{result}");
     assert!(result["result"].as_str().unwrap().contains("has ended"), "{result}");
-    gone(pid);
+    gone(&pid);
 }
 
+/// Nothing is written after the reader has gone: the job must notice by itself.
 #[test]
-fn a_closed_stdout_ends_the_job() {
+fn a_closed_stdout_ends_a_silent_job() {
+    // In the middle of a model call that never answers, with a command running beside it.
     let place = Place::new("stdout");
-    let model = FakeModel::start(Vec::new());
     let line = sleeper(&place);
-    let (open, gate) = std::sync::mpsc::channel();
-    model.push(calls(&[Call("t1", "Bash", json!({"command": line, "run_in_background": true}))]));
-    model.push(Reply::Gate(gate, Box::new(says("Nobody hears this."))));
-    let mut c = place.command(&model, &["--allowedTools", &format!("Bash({line}:*)")]);
+    let (_never, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        calls(&[Call("t1", "Bash", json!({"command": line, "run_in_background": true}))]),
+        Reply::Gate(gate, Box::new(says("Nobody hears this."))),
+    ]);
+    let mut child = place.command(&model, &["--allowedTools", &format!("Bash({line}:*)")]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, format!("{}\n", user("u1", "go")).as_bytes()).unwrap();
+    let pid = pids(&place);
+    asked(&model, 2);
+    std::thread::sleep(Duration::from_millis(500));
+    drop(child.stdout.take());
+    assert_eq!(code(&mut child), Some(6));
+    gone(&pid);
+
+    // Waiting for a prompt, with stdin open.
+    let mut child = place.command(&model, &[]).spawn().unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    std::io::BufRead::read_line(&mut out, &mut String::new()).unwrap();
+    drop(out);
+    assert_eq!(code(&mut child), Some(6));
+}
+
+/// Readers that hold on but do not read.
+#[test]
+fn a_stalled_reader_gets_no_success() {
+    let place = Place::new("stalled");
+    // Stdout: more than a pipe holds, and the exit code says that it was not taken.
+    let long = "word ".repeat(200_000);
+    let model = FakeModel::start(vec![says(&long)]);
+    let mut child = place.command(&model, &[]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, format!("{}\n", user("u1", "go")).as_bytes()).unwrap();
+    drop(stdin);
+    assert_eq!(code(&mut child), Some(6));
+    // Cancelling works then too: the limit ends a job whose events nobody takes.
+    let model = FakeModel::start(vec![says(&long)]);
+    let mut child = place.command(&model, &["--timeout", "3"]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, format!("{}\n", user("u1", "go")).as_bytes()).unwrap();
+    assert_eq!(code(&mut child), Some(6));
+
+    // Stderr: a pipe that is full from the start holds up neither the result nor the end.
+    let (_unread, mut full) = std::io::pipe().unwrap();
+    let mut c = place.command(&model, &[]);
+    c.stderr(full.try_clone().unwrap());
+    std::thread::spawn(move || {
+        let _ = std::io::Write::write_all(&mut full, &vec![b'x'; 4 * 1024 * 1024]);
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    model
+        .push(Reply::status(401, json!({"type": "error", "error": {"type": "authentication_error", "message": "no"}})));
     let mut child = c.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     std::io::Write::write_all(&mut stdin, format!("{}\n", user("u1", "go")).as_bytes()).unwrap();
-    let pid = pid(&place);
-    drop(child.stdout.take());
-    open.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "it still runs");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(status.code(), Some(6));
-    gone(pid);
+    drop(stdin);
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
+    assert!(out.lines().last().unwrap().contains("\"error_kind\":\"auth\""), "{out}");
+    assert_eq!(code(&mut child), Some(1));
 }
 
 #[test]
@@ -532,7 +654,7 @@ fn input_that_is_not_a_prompt_ends_the_job() {
     job.write("oops");
     let end = job.end();
     assert_eq!((end.code, end.last()["error_kind"].as_str()), (Some(2), Some("input")));
-    gone(pid);
+    gone(&pid);
 }
 
 #[test]
@@ -579,4 +701,105 @@ fn a_saved_endpoint_of_claude_switch() {
         assert_eq!(end.code, Some(2));
         assert!(end.last()["result"].as_str().unwrap().contains(why), "{}", end.last());
     }
+}
+
+/// Whichever way the key comes, a variable that holds it, and those Claude Switch's settings name,
+/// stay with this program.
+#[test]
+fn a_command_gets_no_key_wherever_it_came_from() {
+    let print = if cfg!(windows) { "cmd /c set" } else { "printenv" };
+    let rule = format!("Bash({print}:*)");
+    for source in ["variable", "stdin", "saved"] {
+        let place = Place::new(source);
+        let model = FakeModel::start(vec![bash("t1", print), says("Done.")]);
+        let settings = json!({"nativeAgent": {
+            "endpoints": [{"name": "Gateway", "format": "anthropic", "baseUrl": model.url, "keyEnv": "SAVED_KEY",
+                           "models": [{"id": "big"}]}],
+            "search": [{"name": "Find", "kind": "brave", "baseUrl": "", "keyEnv": "SEARCH_KEY"}]
+        }});
+        for dir in [place.home.clone(), place.home.join("Library").join("Application Support")] {
+            std::fs::create_dir_all(dir.join("claude-switch")).unwrap();
+            std::fs::write(dir.join("claude-switch").join("config.json"), settings.to_string()).unwrap();
+        }
+        let given = ["--model", "big", "--api-format", "anthropic", "--base-url", &model.url, "--allowedTools", &rule];
+        let mut c = match source {
+            "saved" => place.bare(&["--model", "big", "--endpoint", "Gateway", "--allowedTools", &rule]),
+            "stdin" => place.bare(&[&given[..], &["--api-key-stdin"]].concat()),
+            _ => place.bare(&[&given[..], &["--api-key-env", KEY_VARIABLE]].concat()),
+        };
+        c.env("SAVED_KEY", if source == "saved" { KEY } else { "another-secret" });
+        c.env("SEARCH_KEY", "a-search-secret").env("UNRELATED", format!("Bearer {KEY}")).env("STAYS", "yes");
+        let mut job = Job::start(c);
+        if source == "stdin" {
+            job.write(KEY);
+        }
+        job.prompt("u1", "go");
+        job.close();
+        let end = job.end();
+        assert_eq!(end.code, Some(0), "{source}: {}", end.stderr);
+        let printed = end.blocks("tool_result")[0]["content"].as_str().unwrap().to_owned();
+        assert!(printed.contains("STAYS=yes"), "{source}: {printed}");
+        for name in [KEY_VARIABLE, "SAVED_KEY", "SEARCH_KEY", "UNRELATED"] {
+            assert!(!printed.contains(name), "{source}: {name} in {printed}");
+        }
+    }
+}
+
+/// The words that give the events and the session's file their shape are never taken for the key
+/// (`redact::WORDS`).
+#[test]
+fn the_records_words_cannot_be_the_key() {
+    let place = Place::new("words");
+    let refused = {
+        let model = FakeModel::start(Vec::new());
+        let mut c = place.command(&model, &[]);
+        c.env(KEY_VARIABLE, "assistant");
+        let mut job = Job::start(c);
+        job.close();
+        job.end()
+    };
+    assert_eq!((refused.code, refused.last()["error_kind"].as_str()), (Some(2), Some("start")));
+
+    let model = FakeModel::start(vec![
+        Reply::status(500, json!({"type": "error", "error": {"type": "api_error", "message": "busy"}})),
+        calls(&[
+            Call("t1", "Bash", json!({"command": "echo hi", "run_in_background": true})),
+            Call("t2", "Write", json!({"file_path": "a", "content": "x"})),
+            Call("t3", "Read", json!({"file_path": "no"})),
+        ]),
+        says("One."),
+        says("Two."),
+        says("Three."),
+    ]);
+    let end = run(&place, &model, &["--allowedTools", "Bash(echo:*)"], "go");
+    assert_eq!(end.code, Some(0), "{}", end.stderr);
+    fn words(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Array(all) => all.iter().for_each(|v| words(v, out)),
+            Value::Object(o) => {
+                for (k, v) in o {
+                    out.push(k.clone());
+                    if ["type", "subtype", "role", "op", "userType", "version", "status"].contains(&k.as_str()) {
+                        out.extend(v.as_str().map(str::to_owned));
+                    }
+                    // What a call says is the model's, and what a tool of its own is named too.
+                    if k != "input" && k != "tool_input" {
+                        words(v, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for line in end.raw.lines().chain(place.history().lines()).filter(|l| l.starts_with('{')) {
+        words(&serde_json::from_str(line).unwrap(), &mut all);
+    }
+    all.sort();
+    all.dedup();
+    let missing: Vec<&String> = all
+        .iter()
+        .filter(|w| w.len() >= 8 && claude_switch_agent::redact::Redactor::can_hide(&Secret::new(w.as_str())))
+        .collect();
+    assert!(missing.is_empty(), "add to redact::WORDS: {missing:?}");
 }

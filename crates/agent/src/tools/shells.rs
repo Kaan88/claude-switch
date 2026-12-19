@@ -123,16 +123,14 @@ impl Shells {
         let (reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
         let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
         cmd.stdout(writer).stderr(writer2);
-        tree::prepare(&mut cmd);
-        let child = cmd.spawn().map_err(|e| format!("Cannot start the shell: {e}"))?;
-        drop(cmd);
+        let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
         let id = format!("bash_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
         let shell = Arc::new(Background {
             id: id.clone(),
             title,
             started_ms: now_ms(),
-            tree: Arc::new(tree::Tree::new(child)?),
+            tree: Arc::new(tree),
             out: Mutex::new(Buffer::default()),
             killed: AtomicBool::new(false),
             end: Mutex::new(None),
