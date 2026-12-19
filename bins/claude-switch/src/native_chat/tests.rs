@@ -109,6 +109,10 @@ fn a_new_tab_is_ready_and_empty_and_a_turn_shows_prompt_and_answer() {
     assert!(pane.status.outgoing.is_empty(), "the sent message left the outbox");
     assert_eq!(pane.status.session.as_deref(), Some("native-1"));
     assert_eq!(pane.status.panels.context.tokens, Some(105));
+    let b = pane.status.panels.context.step_breakdown.unwrap();
+    assert_eq!((b.input, b.output, b.cache_read + b.cache_write), (100, 5, 0));
+    assert_eq!(pane.status.panels.context.step_model.as_ref().map(|m| m.id.as_str()), Some("sonnet"));
+    assert_eq!(pane.status.panels.context.estimated, Some(false), "no price known for the gateway's name");
     assert_eq!(pane.resets, 1, "only the first build is a reset");
 }
 
@@ -441,6 +445,35 @@ fn a_model_picked_is_shown_and_handed_to_the_window() {
     assert_eq!(pane.status.model.as_ref(), Some(&pick));
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
+}
+
+#[test]
+fn a_priced_model_adds_up_its_estimated_cost() {
+    let dir = tempfile_dir("cost");
+    let big = Tokens { input: 1_000_000, output: 100_000, ..Tokens::default() };
+    let model =
+        FakeModel::start(vec![fake::anthropic_turn(&["one"], &[], big), fake::anthropic_turn(&["two"], &[], big)]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "claude-sonnet-4-5");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    let session = Session::open("native-cost", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "claude-sonnet-4-5".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane.send(1, "msg-1", "One");
+    pane.until("first", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    let first = pane.status.panels.context.total_cost_nanos;
+    assert!(first > 0 && pane.status.panels.context.estimated == Some(true), "{:?}", pane.status.panels.context);
+    pane.send(2, "msg-2", "Two");
+    pane.until("second", |p| p.status.run == RunState::Idle && p.items.len() >= 4);
+    assert_eq!(pane.status.panels.context.total_cost_nanos, 2 * first, "the session's sum");
 }
 
 #[test]

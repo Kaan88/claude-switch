@@ -373,6 +373,27 @@ impl Inner {
                     .context_window
                     .filter(|w| *w > 0)
                     .map(|w| ((100 * (u.input + u.output)) as f64 / w as f64).round() as u32);
+                // As OpenCode counts a step: input without the cached part, which is apart.
+                context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
+                    input: u.input.saturating_sub(u.cache_read + u.cache_write),
+                    output: u.output,
+                    reasoning: 0,
+                    cache_read: u.cache_read,
+                    cache_write: u.cache_write,
+                });
+                context.step_model = self.status.model.clone();
+                // An estimate from the catalogue's prices; once one call is priced, the sum is.
+                let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
+                match claude_switch_agent::probe::estimate_cost(self.session.format(), model, &u) {
+                    Some(usd) => {
+                        let nanos = (usd * 1e9).round() as u64;
+                        context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
+                        context.root_cost_nanos = context.total_cost_nanos;
+                        context.estimated = Some(true);
+                    }
+                    None if context.estimated != Some(true) => context.estimated = Some(false),
+                    None => {}
+                }
                 self.status_changed = true;
             }
             Event::Ask { id, name, input } if name == question::NAME => {

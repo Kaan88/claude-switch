@@ -74,6 +74,9 @@ pub struct ContextUsage {
     pub root_cost_nanos: u64,
     pub descendant_cost_nanos: u64,
     pub descendant_count: usize,
+    /// A native tab's cost is Switch's own estimate from catalogue prices (decision E9):
+    /// `Some(true)` priced, `Some(false)` no price known for the model; `None`: OpenCode's figure.
+    pub estimated: Option<bool>,
 }
 
 impl ContextUsage {
