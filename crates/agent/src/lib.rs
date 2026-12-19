@@ -21,6 +21,7 @@ pub mod session;
 pub mod shown;
 pub mod steer;
 mod store;
+pub mod subagents;
 pub mod tools;
 pub mod undo;
 

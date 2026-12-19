@@ -124,6 +124,7 @@ pub trait Handler: Send + Sync {
 /// The tools as an oi-kit tool provider.
 pub struct Tools {
     cx: Arc<Context>,
+    subagents: Option<Arc<crate::subagents::Subagents>>,
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
     shell: Option<Vec<String>>,
@@ -146,7 +147,7 @@ impl Tools {
             let Value::Object(schema) = bash::schema() else { unreachable!() };
             definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(), Arc::new(schema)));
         }
-        Tools { cx, handlers, shell, definitions }
+        Tools { cx, handlers, shell, definitions, subagents: None }
     }
 
     /// The read-only tools (N3).
@@ -174,6 +175,16 @@ impl Tools {
         )
     }
 
+    /// Adds the Task tool, after Bash: its subagents run with `subagents`.
+    pub(crate) fn with_subagents(mut self, subagents: Arc<crate::subagents::Subagents>, models: &[String]) -> Tools {
+        let Value::Object(schema) = crate::subagents::schema(models) else { unreachable!() };
+        let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
+        self.definitions
+            .insert(at, Tool::new(crate::subagents::NAME, crate::subagents::description(models), Arc::new(schema)));
+        self.subagents = Some(subagents);
+        self
+    }
+
     pub fn context(&self) -> &Arc<Context> {
         &self.cx
     }
@@ -192,7 +203,7 @@ impl ToolProvider<Loaded> for Tools {
     async fn call(
         &self,
         session: &Loaded,
-        _request_id: &str,
+        request_id: &str,
         call: CallToolRequestParams,
         _emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
@@ -201,6 +212,15 @@ impl ToolProvider<Loaded> for Tools {
         {
             let input = call.arguments.unwrap_or_default();
             return Ok(match bash::run(&self.cx, &input, env_remove).await {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            });
+        }
+        if call.name == crate::subagents::NAME
+            && let Some(subagents) = &self.subagents
+        {
+            use oi_kit_agent::machine::MachineSession as _;
+            return Ok(match subagents.run(session.conversation(), request_id).await {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });

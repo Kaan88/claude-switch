@@ -17,8 +17,8 @@ use claude_switch_agent::{Answer, End, Event, Failure, Session};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
 
 use crate::opencode_chat::panels::{
-    ChildState, DiffLoadState, FileDiffItem, FileDiffStatus, MAX_DIFF_FILES, MAX_PATCH_BYTES, McpLoadState, Shell,
-    TodoItem, TodoStatus,
+    Child, ChildState, DiffLoadState, FileDiffItem, FileDiffStatus, MAX_DIFF_FILES, MAX_PATCH_BYTES, McpLoadState,
+    Shell, TodoItem, TodoStatus,
 };
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
@@ -26,9 +26,11 @@ use crate::opencode_chat::types::{
     SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
+use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::undo::{FileChange, Staged};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -58,6 +60,9 @@ type Listed = Arc<Mutex<Option<(u64, Vec<SessionSummary>)>>>;
 
 /// Prompts, with what follows each, in one page of a long conversation.
 pub const PAGE_PROMPTS: usize = 40;
+
+/// The tab's own command: how many subagents run at once (E10: 4 unless set in the chat).
+pub const SUBAGENTS: &str = "subagents";
 
 /// The built-in slash commands a native tab answers.
 pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
@@ -99,6 +104,10 @@ struct Inner {
     custom: Vec<CustomCommand>,
     /// Where `~/.claude` is; `None` reads only the project's commands.
     home: Option<PathBuf>,
+    /// The subagent whose conversation the pane shows instead of the tab's.
+    viewing: Option<String>,
+    /// The subagent and its conversation's version the items were built from.
+    child_built: Option<(String, u64)>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
     /// How many pages of prompts are drawn, from the newest (Earlier adds one).
@@ -192,6 +201,8 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            viewing: None,
+            child_built: None,
             custom: Vec::new(),
             home: claude_switch_agent::commands::home(),
             page: PAGE_PROMPTS,
@@ -283,19 +294,137 @@ impl Inner {
         self.meter.always.lock().unwrap().push((command, ask.save));
     }
 
-    /// Gives the session the user's answer to call `id` and takes its card away.
-    fn answered(&mut self, id: &str, answer: Answer) {
-        self.session.answer(id, answer);
+    /// A call that waits for the user, the session's own (`subagent` none) or a subagent's: a
+    /// form for questions, else a permission card.
+    fn add_ask(&mut self, session: &str, id: String, name: String, input: Value, subagent: Option<String>) {
+        let key = AskKey { session: session.to_owned(), id: id.clone(), revision: 0 };
+        if name == question::NAME {
+            match question::questions(&input) {
+                Ok(questions) => {
+                    let mut form = form_ask(key, &questions);
+                    form.subagent = subagent;
+                    self.status.asks.push(Ask::Form(form));
+                    self.forms.insert(id, questions);
+                    self.status_changed = true;
+                }
+                // Questions the form cannot show go back to the model as an error.
+                Err(e) => {
+                    let answer = Answer::Error(format!("The questions could not be shown: {e}"));
+                    if session == self.session.id() {
+                        self.session.answer(&id, answer);
+                        if self.status.asks.is_empty() {
+                            self.start_turn();
+                        }
+                    } else {
+                        self.session.answer_child(session, &id, answer);
+                    }
+                }
+            }
+            return;
+        }
+        let save = if subagent.is_some() {
+            // A subagent's card offers no Always: the rule would be the tab's, decided on a
+            // call the user may not be reading closely.
+            Vec::new()
+        } else {
+            claude_switch_agent::rules::Rules::would_save(
+                self.session.cwd(),
+                claude_switch_agent::command_safety::Shell::here(),
+                &name,
+                &input,
+            )
+        };
+        let resources = ["command", "file_path", "path"]
+            .iter()
+            .find_map(|k| input[*k].as_str())
+            .map(|s| vec![s.to_owned()])
+            .unwrap_or_default();
+        self.status.asks.push(Ask::Permission(PermissionAsk {
+            key,
+            subagent,
+            action: name.to_lowercase(),
+            resources,
+            save,
+            message: None,
+            incomplete: false,
+        }));
+        self.status_changed = true;
+    }
+
+    /// The Agents panel and the subagents' asks, as the session has them now.
+    fn children(&mut self) {
+        let list = self.session.children();
+        let endpoint = self.status.model.as_ref().map(|m| m.provider.clone()).unwrap_or_default();
+        let rows: Vec<Child> = list
+            .iter()
+            .map(|c| Child {
+                model: Some(ModelRef { provider: endpoint.clone(), id: c.model.clone(), variant: None }),
+                id: c.id.clone(),
+                parent: self.session.id().to_owned(),
+                name: c.kind.clone(),
+                title: c.title.clone(),
+                state: match c.state {
+                    SubState::Waiting => ChildState::Waiting,
+                    SubState::Running | SubState::Asking => ChildState::Running,
+                    SubState::Done => ChildState::Finished,
+                    SubState::Failed => ChildState::Failed,
+                    SubState::Stopped => ChildState::Stopped,
+                },
+                started: c.started_ms,
+                ended: c.ended_ms,
+            })
+            .collect();
+        if *self.status.panels.children != rows {
+            self.status.panels.children = Arc::new(rows);
+            self.status_changed = true;
+        }
+        // Asks of children that no longer wait go; new ones come.
+        let own = self.session.id().to_owned();
+        let waiting: Vec<(String, String)> =
+            list.iter().flat_map(|c| c.asks.iter().map(|a| (c.id.clone(), a.id.clone()))).collect();
+        let before = self.status.asks.len();
+        self.status.asks.retain(|a| {
+            let k = match a {
+                Ask::Permission(p) => &p.key,
+                Ask::Form(f) => &f.key,
+            };
+            k.session == own || waiting.contains(&(k.session.clone(), k.id.clone()))
+        });
+        if self.status.asks.len() != before {
+            self.status_changed = true;
+        }
+        for c in &list {
+            for a in &c.asks {
+                let shown = self.status.asks.iter().any(|x| match x {
+                    Ask::Permission(p) => p.key.session == c.id && p.key.id == a.id,
+                    Ask::Form(f) => f.key.session == c.id && f.key.id == a.id,
+                });
+                if !shown {
+                    let who = if c.title.is_empty() { c.kind.clone() } else { c.title.clone() };
+                    self.add_ask(&c.id, a.id.clone(), a.name.clone(), a.input.clone(), Some(who));
+                }
+            }
+        }
+    }
+
+    /// Gives the user's answer to call `id` of `session` (the tab's or a subagent's) and takes
+    /// its card away.
+    fn answered(&mut self, session: &str, id: &str, answer: Answer) {
+        if session == self.session.id() {
+            self.session.answer(id, answer);
+        } else {
+            self.session.answer_child(session, id, answer);
+        }
         let n = self.status.answers.processed;
         self.status.answers.succeeded.push_back(n);
         while self.status.answers.succeeded.len() > 64 {
             self.status.answers.succeeded.pop_front();
         }
         self.status.asks.retain(|a| match a {
-            Ask::Permission(p) => p.key.id != id,
-            Ask::Form(f) => f.key.id != id,
+            Ask::Permission(p) => p.key.id != id || p.key.session != session,
+            Ask::Form(f) => f.key.id != id || f.key.session != session,
         });
-        if self.status.asks.is_empty() {
+        if self.status.asks.is_empty() && session == self.session.id() {
             self.start_turn();
         }
         self.status_changed = true;
@@ -360,7 +489,7 @@ impl Inner {
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
                 };
-                self.answered(&key.id, answer);
+                self.answered(&key.session, &key.id, answer);
             }
             Command::FormReply { key, answer } => {
                 self.status.answers.processed += 1;
@@ -374,12 +503,16 @@ impl Inner {
                         _ => Vec::new(),
                     })
                     .collect();
-                self.answered(&key.id, Answer::Reply(question::reply(&questions, &answers)));
+                self.answered(&key.session, &key.id, Answer::Reply(question::reply(&questions, &answers)));
             }
             Command::FormCancel { key } => {
                 self.status.answers.processed += 1;
                 self.forms.remove(&key.id);
-                self.answered(&key.id, Answer::Error("The user closed the questions without answering.".into()));
+                self.answered(
+                    &key.session,
+                    &key.id,
+                    Answer::Error("The user closed the questions without answering.".into()),
+                );
             }
             Command::ListSessions { request } => match self.lister.clone() {
                 None => {
@@ -406,6 +539,24 @@ impl Inner {
                 };
                 self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
+            }
+            Command::Slash { operation, id, name, text, .. } if name.eq_ignore_ascii_case(SUBAGENTS) => {
+                self.ack(operation);
+                let _ = id;
+                match text.trim().parse::<usize>() {
+                    Ok(n) if n > 0 => {
+                        let set = self.session.set_subagent_limit(n);
+                        self.notice(&format!("Up to {set} subagents run at once in this tab."));
+                        self.load_commands();
+                    }
+                    _ => {
+                        let now = self.session.subagent_limit();
+                        self.notice(&format!(
+                            "Up to {now} subagents run at once in this tab. Type /{SUBAGENTS} and a number from 1 to {MAX} to change it.",
+                            MAX = claude_switch_agent::subagents::MAX_LIMIT
+                        ));
+                    }
+                }
             }
             Command::Slash { operation, id, name, text, raw } => {
                 match self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
@@ -491,6 +642,17 @@ impl Inner {
                 self.status_changed = true;
             }
             Command::Agent(_) => self.notice(NOT_HERE),
+            Command::ViewChild(id) => {
+                let id = id.filter(|id| self.status.panels.children.iter().any(|c| c.id == *id));
+                if id != self.viewing {
+                    self.viewing = id.clone();
+                    self.status.panels.viewing = id;
+                    self.child_built = None;
+                    // Back to the tab's own conversation: drawn whole again.
+                    self.built = None;
+                    self.status_changed = true;
+                }
+            }
             Command::RefreshDiff => self.turn_diff(),
             // Nothing to retry, start or refresh.
             _ => {}
@@ -549,46 +711,11 @@ impl Inner {
                 }
                 self.status_changed = true;
             }
-            Event::Ask { id, name, input } if name == question::NAME => {
-                let key = AskKey { session: self.session.id().to_owned(), id: id.clone(), revision: 0 };
-                match question::questions(&input) {
-                    Ok(questions) => {
-                        self.status.asks.push(Ask::Form(form_ask(key, &questions)));
-                        self.forms.insert(id, questions);
-                        self.status_changed = true;
-                    }
-                    // Questions the form cannot show go back to the model as an error.
-                    Err(e) => {
-                        self.session.answer(&id, Answer::Error(format!("The questions could not be shown: {e}")));
-                        if self.status.asks.is_empty() {
-                            self.start_turn();
-                        }
-                    }
-                }
-            }
             Event::Ask { id, name, input } => {
-                let save = claude_switch_agent::rules::Rules::would_save(
-                    self.session.cwd(),
-                    claude_switch_agent::command_safety::Shell::here(),
-                    &name,
-                    &input,
-                );
-                let resources = ["command", "file_path", "path"]
-                    .iter()
-                    .find_map(|k| input[*k].as_str())
-                    .map(|s| vec![s.to_owned()])
-                    .unwrap_or_default();
-                self.status.asks.push(Ask::Permission(PermissionAsk {
-                    key: AskKey { session: self.session.id().to_owned(), id, revision: 0 },
-                    subagent: None,
-                    action: name.to_lowercase(),
-                    resources,
-                    save,
-                    message: None,
-                    incomplete: false,
-                }));
-                self.status_changed = true;
+                let session = self.session.id().to_owned();
+                self.add_ask(&session, id, name, input, None);
             }
+            Event::Children => self.children(),
             Event::Unsent(texts) => {
                 // The queued messages the stopped turn did not take: held for the user.
                 let n = texts.len().min(self.waiting.len());
@@ -675,7 +802,8 @@ impl Inner {
             self.status_changed = true;
         }
         let mut out = std::mem::take(&mut self.early);
-        if let Some(items) = self.build() {
+        let items = if self.viewing.is_some() { self.build_child() } else { self.build() };
+        if let Some(items) = items {
             out.push(items);
         }
         self.activity();
@@ -756,11 +884,19 @@ impl Inner {
     /// Reads the custom commands again; the slash menu offers them.
     fn load_commands(&mut self) {
         self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
-        let infos: Vec<CommandInfo> = self
-            .custom
-            .iter()
-            .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() })
-            .collect();
+        let mut infos = vec![CommandInfo {
+            name: SUBAGENTS.into(),
+            description: format!(
+                "How many subagents run at once in this tab, now {}: /{SUBAGENTS} 2",
+                self.session.subagent_limit()
+            ),
+        }];
+        infos.extend(
+            self.custom
+                .iter()
+                .filter(|c| c.name != SUBAGENTS)
+                .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
+        );
         if infos != self.status.commands {
             self.status.commands = infos;
             self.status_changed = true;
@@ -804,6 +940,51 @@ impl Inner {
             self.status.panels.diff = diff;
             self.status_changed = true;
         }
+    }
+
+    /// The items of the subagent being viewed, whole when it was just opened.
+    fn build_child(&mut self) -> Option<Update> {
+        let id = self.viewing.clone()?;
+        let child = self.session.child(&id);
+        let version = child.as_ref().map_or(u64::MAX, |c| c.version());
+        let first = self.child_built.as_ref().is_none_or(|(built, _)| *built != id);
+        if !first && self.child_built.as_ref().is_some_and(|(_, v)| *v == version) {
+            return None;
+        }
+        self.child_built = Some((id, version));
+        let mut items = BTreeMap::new();
+        let mut message_ids = BTreeMap::new();
+        if let Some(child) = &child {
+            let running = child.is_running() || child.is_asking();
+            for s in child.shown() {
+                let id = ItemId { offset: s.message as u64, block: s.block };
+                message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
+                items.insert(id, item(&s, running));
+            }
+        }
+        let message_ids = Arc::new(message_ids);
+        if first {
+            self.items = items.clone();
+            return Some(Update::Items {
+                message_ids,
+                reset: true,
+                upsert: items.into_iter().collect(),
+                remove: Vec::new(),
+            });
+        }
+        let upsert: Vec<(ItemId, Item)> = items
+            .iter()
+            .filter(|(id, item)| self.items.get(id) != Some(item))
+            .map(|(id, i)| (*id, i.clone()))
+            .collect();
+        let remove: Vec<ItemId> = self.items.keys().filter(|id| !items.contains_key(id)).copied().collect();
+        self.items = items;
+        (!upsert.is_empty() || !remove.is_empty()).then_some(Update::Items {
+            message_ids,
+            reset: false,
+            upsert,
+            remove,
+        })
     }
 
     /// The Shells panel: the session's background shells, as they stand.

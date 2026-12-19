@@ -222,7 +222,7 @@ can use. Items inside a milestone are in order.
   created is removed, one it deleted comes back.
 - From here the native tab can be the owner's daily tab. "Experimental" comes off.
 
-### M4. Subagents, MCP, workers (17 to 20 days)
+### M4. Subagents, MCP, workers, browser (19 to 23 days)
 
 | | Item | Days |
 |---|---|---|
@@ -231,10 +231,26 @@ can use. Items inside a milestone are in order.
 | A3 | MCP client | 5 |
 | A4 | MCP panel, settings, import from OpenCode's config | 2 |
 | A5 | Workers bridge cards, folders, update gate | 3 |
+| A6 | Browser: OpenCode Browse (MIT) as an MCP server, Chrome and Firefox | 2 to 3 |
 
 - **Ends when** a native tab starts two subagents on a cheaper model and a workers job, and all
   three show in the Agents tab with model, effort and state.
 - A3 before A5: the bridge is an MCP server. A1 and A3 do not depend on each other and can swap.
+- **A6, browser** (owner, 2026-12-19: a Chrome and Firefox extension is a must; wait for M4 rather
+  than a stopgap). It is OpenCode Browse (github.com/anomalyco/browse, MIT), which his OpenCode
+  config already runs as the `browse` MCP server: a stdio server any MCP client can use, with a
+  Chrome extension and a Firefox WebExtension (beta, Firefox 140+) or Firefox's WebDriver BiDi.
+  After A3: offer Browse in the MCP list, ask `browse mcp --tools plain` (a client not named
+  opencode gets 3 tools otherwise), and count its tools in the fixed tool list. Windows: `browse.exe`
+  is unsigned, so Smart App Control blocks it. Research:
+  `/mnt/project-files/claude-switch/browser-extension-research.md` (not in the repository).
+- **A1 done:** the Task tool starts a subagent: a child session on the tab's model, or another of
+  the same endpoint that the call names (E10, owner 2026-12-19), with the tab's folder, rules and
+  tools but no Task. The Task calls of one reply run at once, 4 unless `/subagents N` sets another
+  number for the tab (1 to 16). A child's asks show in the tab with its title, with no Always.
+  Stopping the tab stops its children. The Agents panel lists them with model and state, and a row
+  opens the child's conversation. A child's history is `<session>.agents/<child>.jsonl`. Not yet:
+  agent files and `subagent_type` beyond general-purpose (A2), a Settings default for the number.
 - A1 is where the history shape (plan, D3) is strained first. Check before starting how
   `C/transcript` reads Claude Code's sidechain records, and write children the same way.
 
@@ -348,7 +364,7 @@ decision, after M6's headless binary.
 | E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The OpenCode terminal tab stays in any case; it is small. |
 | E8 | Web search | (a) none built in; (b) a built-in tool with a search key | **(a).** An MCP server covers it. |
 | E9 | Cost shown | (a) tokens always, cost when oi-kit's catalogue has a price; (b) tokens only | **(a)**, marked as an estimate.  **Owner chose this, 2026-12-19.** |
-| E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. |
+| E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. **Owner chose: the tab's model by default, 4 at once changeable from the chat, and a call or agent file may name a higher or lower model, 2026-12-19.** |
 | E11 | Sandboxing | (a) parked; (b) in M6 | **(a).** Come back to it if rules and asking prove too noisy or too weak. |
 | E12 | Milestone order | as written, or M4 before M3 if workers and subagents matter more than undo | **As written.** M3 makes it a daily tab; M4 is larger and riskier. **Owner chose this, 2026-12-19.** |
 
