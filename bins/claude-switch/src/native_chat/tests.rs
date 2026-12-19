@@ -41,7 +41,7 @@ fn open_port(model: &FakeModel, cwd: &std::path::Path) -> (NativePort, mpsc::Rec
     config.system_prompt = "Test.".into();
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
-    (NativePort::new(session, model_ref, Some(200_000), wake), rx)
+    (NativePort::new(session, model_ref, Some(200_000), Default::default(), wake), rx)
 }
 
 impl Pane {

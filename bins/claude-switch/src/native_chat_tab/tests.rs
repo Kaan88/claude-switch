@@ -5,6 +5,7 @@ use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
 use super::*;
 use crate::source::Source;
+use claude_switch_core::compact::{AutoHandover, HardPoint};
 
 fn endpoint(url: &str) -> Endpoint {
     Endpoint {
@@ -112,4 +113,116 @@ fn a_row_whose_endpoint_is_gone_says_so() {
     let saved = NativeTab { session: "ses_x".into(), endpoint: "Removed".into(), model: "m".into() };
     let why = st.open_native_agent_tab(&dir, Some(saved), None).unwrap_err();
     assert!(why.contains("Removed"), "{why}");
+}
+
+#[test]
+fn the_handover_point_reads_tokens_percent_and_claudes() {
+    assert!(super::past(HardPoint::Tokens(100_000), 100_000, Some(1_000_000)));
+    assert!(!super::past(HardPoint::Tokens(100_000), 99_999, Some(1_000_000)));
+    // Never past the window: a point above it counts at 95% of it.
+    assert!(super::past(HardPoint::Tokens(250_000), 190_000, Some(200_000)));
+    assert!(super::past(HardPoint::Percent(80), 160_000, Some(200_000)));
+    assert!(!super::past(HardPoint::Percent(80), 160_000, None), "no window, no percent");
+    assert!(super::past(HardPoint::Claude, 80_000, Some(100_000)));
+}
+
+/// A native tab on a real settings folder, and its history file.
+fn tab_with_history(name: &str, model: &FakeModel) -> (AppState, u64, PathBuf) {
+    let scratch = crate::testing::Scratch::created(&format!("cs-native-handover-{name}"));
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::mem::forget(scratch);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.source = Source::Real(roots.clone());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.drain(Instant::now());
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    let file = claude_switch_core::config::native_history(&roots, &dir, &session);
+    (st, id, file)
+}
+
+fn wait(st: &mut AppState, what: &str, done: impl Fn(&mut AppState) -> bool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while !done(st) {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        st.take_native_handovers();
+        st.drain_opencode_chats(Instant::now());
+    }
+}
+
+#[test]
+fn a_handover_continues_in_a_new_session_in_the_same_tab() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Done: the parser is fixed."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"goal":"finish the parser"}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&["Going on from the handover."], &[], Tokens::default()),
+    ]);
+    let (mut st, id, file) = tab_with_history("continue", &model);
+    // One real turn through the tab, so the file holds a prompt and an answer.
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    assert!(pane.attached());
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = file.parent().unwrap().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(session.clone(), config, &file, wake).unwrap();
+        s.send("Fix the parser please");
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    st.start_native_handover(id);
+    wait(&mut st, "a new session", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().session != session);
+    assert!(file.exists(), "the earlier conversation's file stays");
+    let summary = model.model_requests()[1].json().to_string();
+    // The model sees the assistant's work only; the user's prompts go into the handover verbatim.
+    assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
+    assert!(!summary.contains("Fix the parser please"), "{summary}");
+    // The new session's first message is the handover, sent by itself.
+    wait(&mut st, "the handover sent", |_| model.model_requests().len() >= 3);
+    let first = model.model_requests()[2].json()["messages"].to_string();
+    assert!(first.contains("finish the parser") && first.contains("Fix the parser please"), "{first}");
+}
+
+#[test]
+fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("point", &model);
+    st.config.compact.auto_point = HardPoint::Percent(50);
+    let live = st.native_lives.get(&id).unwrap();
+    live.meter.idle.store(true, Ordering::Relaxed);
+    live.meter.tokens.store(150_000, Ordering::Relaxed);
+    st.config.compact.auto = AutoHandover::Off;
+    st.check_native_points(Instant::now());
+    assert!(st.info.is_none() && !st.native_lives[&id].offered, "off: nothing");
+    st.config.compact.auto = AutoHandover::Ask;
+    st.check_native_points(Instant::now());
+    assert!(st.info.is_some() && st.native_lives[&id].offered, "ask: said once");
+    assert!(st.native_lives[&id].handover.is_none());
+    st.info = None;
+    st.check_native_points(Instant::now());
+    assert!(st.info.is_none(), "not said twice");
+    // A conversation the model refused as too long is said even with the setting off.
+    st.native_lives.get_mut(&id).unwrap().offered = false;
+    st.config.compact.auto = AutoHandover::Off;
+    st.native_lives[&id].meter.tokens.store(0, Ordering::Relaxed);
+    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
+    st.check_native_points(Instant::now());
+    assert!(st.info.is_some());
+    st.native_lives.get_mut(&id).unwrap().offered = false;
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.check_native_points(Instant::now());
+    assert!(st.native_lives[&id].handover.is_some(), "automatic: started");
 }

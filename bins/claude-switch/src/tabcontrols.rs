@@ -10,13 +10,13 @@ use mdshared_ui::menu::{Item, MarkedItem, Menu};
 use crate::dialogs::{self, Dialog, NameFor, Pending};
 use crate::state::{AppState, MenuKind, Target};
 
-const RENAME: u32 = 0;
-const CLOSE: u32 = 1;
-const CLOSE_OTHERS: u32 = 2;
+pub(crate) const RENAME: u32 = 0;
+pub(crate) const CLOSE: u32 = 1;
+pub(crate) const CLOSE_OTHERS: u32 = 2;
 const COMPACT: u32 = 3;
 const COPY_BASE: u32 = 4;
 /// Above every `COPY_BASE + account` id.
-const OPEN_FOLDER: u32 = 100_000;
+pub(crate) const OPEN_FOLDER: u32 = 100_000;
 const FIND: u32 = 100_001;
 const SPLIT_RIGHT: u32 = 100_002;
 const SPLIT_DOWN: u32 = 100_003;
@@ -152,6 +152,11 @@ impl AppState {
 
     pub fn tab_menu(&mut self, id: u64, anchor: Rect) {
         let Some(tab) = self.tabs.get(id) else { return };
+        if tab.native.is_some() {
+            let items = self.native_tab_menu_items(id);
+            self.menu = Some((MenuKind::Tab(id), Menu::new(items, 0.0, 0.0, false).around(anchor)));
+            return;
+        }
         if tab.is_opencode_chat() {
             let folder = self.tab_folder(id).is_some();
             let has_session = tab.opencode_chat_session().is_some();
@@ -233,6 +238,7 @@ impl AppState {
     pub fn tab_menu_chosen(&mut self, now: Instant, id: u64, item: u32) {
         let Some(tab) = self.tabs.get(id) else { return };
         match item {
+            crate::native_chat_tab::NATIVE_HANDOVER => self.start_native_handover(id),
             RENAME => {
                 let title = tab
                     .rename

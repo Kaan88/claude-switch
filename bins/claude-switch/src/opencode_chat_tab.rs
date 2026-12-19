@@ -1238,6 +1238,7 @@ impl AppState {
             self.apply_opencode_actions(tab_id, now, actions);
             shown_changed = true;
         }
+        self.check_native_points(now);
         if save {
             self.autosave_soon(now);
         }
