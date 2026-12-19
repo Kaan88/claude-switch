@@ -112,8 +112,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   without asking; a project's hides a user's of the same name). L2 (the handover preview's "Open in…" offers "In native agent" once an
   endpoint has a model: a new native tab in the session's folder sends the handover as its first message; the
   original session is kept). L3 (each native endpoint's models are writers in the handover dialog, after a consent of their
-  own per endpoint; the remembered OpenCode model that automatic handovers use is left as it was. Not done: the
-  native endpoint as the search-by-meaning model).
+  own per endpoint; the remembered OpenCode model that automatic handovers use is left as it was. A native endpoint's
+  model can also be the search-by-meaning model, in Settings › Sessions, under the same ask before anything is
+  sent).
 - **Flaky agent test** (found 2026-12-19 while building M4 A2). `a_message_sent_the_moment_the_asks_arrive_starts_
   the_next_turn` (crates/agent/tests/write_tools.rs) failed once in seven full runs of the agent's tests on Linux,
   under load, and not in 25 runs of its own file. The failure text was not kept. Look for a race between `send`
