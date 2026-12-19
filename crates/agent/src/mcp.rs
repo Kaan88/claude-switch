@@ -74,6 +74,8 @@ impl std::fmt::Debug for Mcp {
 pub struct Mcp {
     specs: Vec<ServerSpec>,
     cwd: PathBuf,
+    /// Variables the servers start without (keys, Claude Code's own), as Bash's commands.
+    env_remove: Vec<String>,
     session: String,
     started: OnceCell<()>,
     servers: Mutex<Vec<Server>>,
@@ -86,7 +88,7 @@ fn clean(name: &str) -> String {
 }
 
 impl Mcp {
-    pub(crate) fn new(session: &str, cwd: PathBuf, specs: Vec<ServerSpec>) -> Mcp {
+    pub(crate) fn new(session: &str, cwd: PathBuf, specs: Vec<ServerSpec>, env_remove: Vec<String>) -> Mcp {
         let servers = specs
             .iter()
             .map(|s| Server {
@@ -99,6 +101,7 @@ impl Mcp {
             .collect();
         Mcp {
             specs,
+            env_remove,
             cwd,
             session: session.to_owned(),
             started: OnceCell::new(),
@@ -129,7 +132,9 @@ impl Mcp {
         self.started
             .get_or_init(|| async {
                 let starts = self.specs.iter().map(|spec| async move {
-                    let result = tokio::time::timeout(START_LIMIT, connect(spec, &self.cwd, &self.session)).await;
+                    let result =
+                        tokio::time::timeout(START_LIMIT, connect(spec, &self.cwd, &self.session, &self.env_remove))
+                            .await;
                     let result = match result {
                         Ok(r) => r,
                         Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
@@ -218,9 +223,13 @@ async fn connect(
     spec: &ServerSpec,
     cwd: &std::path::Path,
     session: &str,
+    env_remove: &[String],
 ) -> Result<(Arc<McpClient>, Vec<Tool>, Option<String>), String> {
     let mut command = tokio::process::Command::new(&spec.command);
     command.args(&spec.args);
+    for key in env_remove {
+        command.env_remove(key);
+    }
     let env: HashMap<_, _> = spec.env.iter().cloned().collect();
     command.envs(env);
     let ctx = ConnectContext {

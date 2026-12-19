@@ -59,6 +59,8 @@ pub struct Context {
     /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
     /// write, since a link made after the decision could lead out of the folder.
     folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Folders the tools never read: Switch's settings folder, which holds the keys on Linux.
+    pub private: Vec<PathBuf>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -86,7 +88,25 @@ impl Context {
             rules: None,
             sandboxed_calls: Arc::default(),
             folder_calls: Arc::default(),
+            private: Vec::new(),
         }
+    }
+
+    /// Folders the tools never read, as given and as the system resolves them.
+    pub fn with_private(mut self, folders: &[PathBuf]) -> Context {
+        for f in folders {
+            self.private.push(f.clone());
+            if let Ok(real) = std::fs::canonicalize(f) {
+                self.private.push(real);
+            }
+        }
+        self
+    }
+
+    /// Whether `path` is in one of the private folders, links resolved where it exists.
+    pub fn is_private(&self, path: &Path) -> bool {
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.private.iter().any(|p| real.starts_with(p) || path.starts_with(p))
     }
 
     pub fn with_rules(mut self, rules: crate::rules::SharedRules) -> Context {

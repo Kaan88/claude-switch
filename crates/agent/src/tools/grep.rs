@@ -6,7 +6,6 @@ use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use serde_json::{Value, json};
 
-use super::glob::walker;
 use super::{Context, Handler, Output, cap, flag, number, shown, string};
 
 pub const MAX_OUTPUT: usize = 30_000;
@@ -73,7 +72,7 @@ impl Handler for Grep {
         let mut entries: Vec<String> = Vec::new();
         let mut size = 0;
         let full = |entries: &Vec<String>, size: usize| limit.is_some_and(|l| entries.len() >= l) || size > MAX_OUTPUT;
-        for entry in walker(&root).build().flatten() {
+        for entry in super::glob::walker_for(cx, &root).build().flatten() {
             if full(&entries, size) {
                 break;
             }

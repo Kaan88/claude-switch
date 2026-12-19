@@ -358,7 +358,11 @@ pub struct Signed {
     grant: tokio::sync::Mutex<Grant>,
     token_url: String,
     save: Box<dyn Fn(&Grant) + Send + Sync>,
+    /// Signed out: no more tokens, refreshes or saves.
+    ended: std::sync::atomic::AtomicBool,
 }
+
+const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native agent.";
 
 impl std::fmt::Debug for Signed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -368,18 +372,39 @@ impl std::fmt::Debug for Signed {
 
 impl Signed {
     pub fn new(grant: Grant, token_url: String, save: impl Fn(&Grant) + Send + Sync + 'static) -> Arc<Signed> {
-        Arc::new(Signed { grant: tokio::sync::Mutex::new(grant), token_url, save: Box::new(save) })
+        Arc::new(Signed {
+            grant: tokio::sync::Mutex::new(grant),
+            token_url,
+            save: Box::new(save),
+            ended: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Ends this sign-in everywhere it is used: the tabs holding it get no more tokens, and a
+    /// refresh under way is not kept.
+    pub fn end(&self) {
+        self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The access token, refreshed first when it ends within two minutes.
     pub async fn access(&self) -> Result<String, String> {
         let mut grant = self.grant.lock().await;
+        if self.is_ended() {
+            return Err(SIGNED_OUT.into());
+        }
         if grant.expires_at - now() > EARLY.as_secs() as i64 {
             return Ok(grant.access.clone());
         }
         let (url, old) = (self.token_url.clone(), grant.clone());
         let new =
             tokio::task::spawn_blocking(move || refresh_blocking(&url, &old)).await.map_err(|e| e.to_string())??;
+        if self.is_ended() {
+            return Err(SIGNED_OUT.into());
+        }
         (self.save)(&new);
         *grant = new;
         Ok(grant.access.clone())
@@ -388,9 +413,15 @@ impl Signed {
     /// Refreshes now, whatever the time left (after the API refused the token).
     async fn force(&self) -> Result<(), String> {
         let mut grant = self.grant.lock().await;
+        if self.is_ended() {
+            return Err(SIGNED_OUT.into());
+        }
         let (url, old) = (self.token_url.clone(), grant.clone());
         let new =
             tokio::task::spawn_blocking(move || refresh_blocking(&url, &old)).await.map_err(|e| e.to_string())??;
+        if self.is_ended() {
+            return Err(SIGNED_OUT.into());
+        }
         (self.save)(&new);
         *grant = new;
         Ok(())
@@ -448,5 +479,28 @@ mod tests {
     fn a_host_id_is_an_opaque_uuid_urn() {
         let id = new_host_id();
         assert!(id.starts_with("urn:uuid:") && id.len() == 45, "{id}");
+    }
+
+    #[test]
+    fn an_ended_sign_in_gives_no_more_tokens() {
+        let grant = Grant {
+            client_id: "c".into(),
+            access: "tok".into(),
+            refresh: "r".into(),
+            id_token: None,
+            expires_at: now() + 3600,
+            scope: String::new(),
+            email: None,
+        };
+        let saved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = saved.clone();
+        let s = Signed::new(grant, "https://x.invalid/token".into(), move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let rt = crate::runtime::get();
+        assert_eq!(rt.block_on(s.access()).unwrap(), "tok");
+        s.end();
+        assert!(rt.block_on(s.access()).unwrap_err().contains("Signed out"));
+        assert_eq!(saved.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

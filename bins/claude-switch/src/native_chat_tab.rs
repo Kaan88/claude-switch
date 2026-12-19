@@ -175,6 +175,7 @@ impl AppState {
         let mut rules = claude_switch_agent::rules::Rules::new(&commands, &paths, native.edits);
         rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
         rules.auto_network = native.network;
+        rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();
         rules
     }
 
@@ -330,6 +331,32 @@ impl AppState {
             if let Err(why) = self.switch_native_model(id, m) {
                 self.error("The MCP server was not started", why);
             }
+        }
+    }
+
+    /// Variables a native tab's commands and MCP servers run without: Claude Code's and
+    /// Anthropic's, every endpoint's and search provider's key variable, and the other known key
+    /// variables, so a command cannot print a key into the conversation.
+    pub(crate) fn native_env_remove(&self) -> Vec<String> {
+        let mut names = claude_switch_core::launch::scrubbed_names();
+        let na = &self.config.native_agent;
+        names.extend(na.endpoints.iter().filter_map(|e| e.key_env.clone()));
+        names.extend(na.search.iter().filter_map(|p| p.key_env.clone()));
+        for known in ["OPENAI_API_KEY", "OPENCODE_SERVER_PASSWORD", "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY"] {
+            names.push(known.to_owned());
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Switch's settings folder: the tools never read it, since on Linux the keys are kept there.
+    pub(crate) fn native_private_folders(&self) -> Vec<PathBuf> {
+        match &self.source {
+            crate::source::Source::Real(roots) => {
+                roots.config_file().parent().map(|p| vec![p.to_path_buf()]).unwrap_or_default()
+            }
+            crate::source::Source::Demo => Vec::new(),
         }
     }
 
@@ -526,6 +553,8 @@ impl AppState {
         let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
         config.cwd = folder.to_path_buf();
         config.rules = self.native_rules(folder, native).shared();
+        config.shell_env_remove = self.native_env_remove();
+        config.private_folders = self.native_private_folders();
         self.import_native_mcp();
         let (run, waiting) = self.config.native_agent.mcp_for(folder);
         config.mcp_servers = run
