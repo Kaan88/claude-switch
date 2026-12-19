@@ -41,7 +41,7 @@ jobs:
           cargo build --release -p claude-switch
           f=target/release/claude-switch; [ -f $f.exe ] && f=$f.exe
           echo "BASE=$(wc -c < $f | tr -d ' ')" >> $GITHUB_ENV
-          git checkout HEAD -- bins/claude-switch
+          git checkout HEAD -- bins/claude-switch Cargo.lock
       - name: With the agent linked
         run: |
           start=$(date +%s)
