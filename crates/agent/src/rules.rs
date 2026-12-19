@@ -176,12 +176,12 @@ impl Rules {
         }
     }
 
-    /// Whether a Bash call runs unasked only because of auto mode: it must then run in the
-    /// sandbox.
+    /// Pin the sandbox decision across a Settings change. Windows also pins
+    /// commands that match a saved rule while auto mode is on.
     pub fn allows_only_sandboxed(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> bool {
         name == bash::NAME
             && self.allows(cwd, shell, name, input)
-            && !Rules { auto: false, ..self.clone() }.allows(cwd, shell, name, input)
+            && ((cfg!(windows) && self.auto) || !Rules { auto: false, ..self.clone() }.allows(cwd, shell, name, input))
     }
 
     /// Whether a call that would ask may run without asking.
@@ -189,7 +189,7 @@ impl Rules {
         match name {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return false };
-                // An explicit request outside Windows auto mode always needs a decision.
+                // A saved command cannot authorize leaving the Windows sandbox.
                 if cfg!(windows) && self.auto && bash::outside(input) {
                     return false;
                 }
@@ -544,6 +544,19 @@ mod tests {
             !rules.allows(&cwd, Shell::Bash, "Write", &json!({"file_path": "src/x.rs"})),
             "`*` stays in one folder"
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_auto_mode_keeps_saved_commands_in_the_sandbox() {
+        let cwd = dir("auto-saved");
+        let mut rules = Rules::new(&["git status".into()], &[], false);
+        let input = json!({"command": "git status", "outside_sandbox": true});
+        assert!(rules.allows(&cwd, Shell::PowerShell, "Bash", &input));
+        rules.auto = true;
+        assert!(!rules.allows(&cwd, Shell::PowerShell, "Bash", &input));
+        assert!(rules.allows_only_sandboxed(&cwd, Shell::PowerShell, "Bash", &json!({"command":"git status"})));
+        assert!(!rules.allows(&cwd, Shell::PowerShell, "Edit", &json!({"file_path":".git/hooks/pre-commit"})));
     }
 
     #[test]

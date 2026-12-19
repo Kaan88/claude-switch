@@ -136,7 +136,7 @@ fn smoke() {
         println!("Protected: {relative}");
     }
 
-    let listener = (38200..38220).find_map(|port| std::net::TcpListener::bind(([127, 0, 0, 1], port)).ok()).unwrap();
+    let listener = (38200..38220).find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok()).unwrap();
     let port = listener.local_addr().unwrap().port();
     let script = format!(
         "try {{ $s=[Net.Sockets.TcpClient]::new('127.0.0.1',{port}); $s.Dispose(); 'connected' }} catch [Net.Sockets.SocketException] {{ 'denied' }}"
@@ -156,7 +156,7 @@ fn cancellation(cwd: &Path) {
     cmd.current_dir(cwd);
     let mut wrapped = command(&Sandbox::for_folder(cwd, false), cmd).unwrap();
     let child = wrapped.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let tree = crate::tools::bash::tree::Tree::new(child).unwrap();
+    let tree = crate::tools::bash::tree::Tree::new(child, true).unwrap();
     let until = Instant::now() + Duration::from_secs(25);
     let pid: u32 = loop {
         if let Ok(text) = std::fs::read_to_string(cwd.join("child.pid"))

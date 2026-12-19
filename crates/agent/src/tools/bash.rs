@@ -97,7 +97,7 @@ pub async fn run(
     tree::prepare(&mut cmd);
     let child = cmd.spawn().map_err(|e| format!("Cannot start the shell: {e}"))?;
     drop(cmd); // the pipe's write ends: only the child holds them now
-    let guard = Arc::new(tree::Tree::new(child)?);
+    let guard = Arc::new(tree::Tree::new(child, sandbox.is_some())?);
     // Ends the tree when this future is dropped (the turn was stopped), though the waiter holds it too.
     let _end_on_drop = EndOnDrop(guard.clone());
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -238,7 +238,7 @@ pub(crate) mod tree {
     }
 
     impl Tree {
-        pub fn new(child: Child) -> Result<Tree, String> {
+        pub fn new(child: Child, _sandboxed: bool) -> Result<Tree, String> {
             Ok(Tree { pgid: child.id() as i32, child: Mutex::new(Some(child)) })
         }
 
@@ -301,7 +301,7 @@ pub(crate) mod tree {
     unsafe impl Sync for Tree {}
 
     impl Tree {
-        pub fn new(child: Child) -> Result<Tree, String> {
+        pub fn new(child: Child, sandboxed: bool) -> Result<Tree, String> {
             // SAFETY: plain Win32 calls on a handle this function owns; checked for failure.
             unsafe {
                 let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -312,15 +312,22 @@ pub(crate) mod tree {
                 }
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(
+                let limited = SetInformationJobObject(
                     job,
                     JobObjectExtendedLimitInformation,
                     &info as *const _ as *const _,
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
-                // A process the shell starts before this call would be outside the job; PowerShell
-                // starts none that early.
-                AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+                // MXC owns a second, inner job, assigned before its workload resumes.
+                // Require the outer job as well so closing Switch also ends the launcher.
+                let assigned = AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+                if sandboxed && (limited == 0 || assigned == 0) {
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    CloseHandle(job);
+                    return Err("Cannot put the MXC launcher in a kill-on-close job.".into());
+                }
                 Ok(Tree { job, child: Mutex::new(Some(child)) })
             }
         }
