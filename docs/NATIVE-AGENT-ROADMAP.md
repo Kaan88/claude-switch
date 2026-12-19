@@ -154,7 +154,7 @@ can use. Items inside a milestone are in order.
 | P3 | Reject with a reason | 0.5 |
 | P4 | Steer, queue, Take back, Stop and send now | 3 |
 | P5 | Question forms | 2 |
-| P6 | To-dos and Tasks | 1 |
+| P6 | To-dos and Tasks (done: `TodoWrite`, the Tasks panel shows its newest list) | 1 |
 | P7 | Provider profiles, model picker, effort variants | 4 |
 | P8 | Pictures in prompts | 1.5 |
 | P9 | Context and cost panel | 1 |
@@ -303,7 +303,7 @@ decision, after M6's headless binary.
 
 | | Decision | Options | Suggested |
 |---|---|---|---|
-| E0 | Go on after M1 | (a) only if N9 meets D6; (b) regardless | **(a).** Memory is the reason for all of it. |
+| E0 | Go on after M1 | (a) only if N9 meets D6; (b) regardless | **(a).** Memory is the reason for all of it. **Owner chose (b), 2026-12-19.** |
 | E1 | How undo restores files | (a) before-images of files Write and Edit touched; (b) a shadow git snapshot of the folder per turn, as OpenCode does | **(a).** No git needed, small, exact for the tools. Its gap (Bash changes) is said on the card. Look at (b) only if the gap bites. |
 | E2 | Compaction of our own | (a) borrow oi-kit's in M5; (b) handover in place only | **Decide at the end of M4** from use. If asked now: **(a)**, since a compacted session keeps its file, title and undo history. |
 | E3 | How far Always goes | (a) command prefixes and path globs, never a dangerous or unparsed command; (b) also a per-tab "allow everything in this folder" | **(a)**, plus one switch per tab: allow Write and Edit inside the tab's folder. No allow-all for commands. |

@@ -224,7 +224,7 @@ fn the_model_reads_a_file_and_answers() {
     assert_eq!(reqs[0].json()["tools"].to_string(), reqs[1].json()["tools"].to_string());
     let names: Vec<String> =
         reqs[0].json()["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["Read", "Write", "Edit", "Bash", "Grep", "Glob"]);
+    assert_eq!(names, ["Read", "Write", "Edit", "Bash", "Grep", "Glob", "TodoWrite"]);
     let second = reqs[1].json()["messages"].to_string();
     assert!(second.contains("tool_result") && second.contains("the answer is 42"), "{second}");
 }
