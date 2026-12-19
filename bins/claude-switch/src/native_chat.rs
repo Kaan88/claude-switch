@@ -46,6 +46,8 @@ pub struct Meter {
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
 pub type Lister = Arc<dyn Fn() -> Vec<SessionSummary> + Send + Sync>;
+/// A list read off the window thread, by request, until the next drain takes it.
+type Listed = Arc<Mutex<Option<(u64, Vec<SessionSummary>)>>>;
 
 /// The built-in slash commands a native tab answers.
 pub const CLIENT_COMMANDS: &[&str] = &["model", "sessions"];
@@ -84,7 +86,7 @@ struct Inner {
     forms: BTreeMap<String, Vec<Question>>,
     lister: Option<Lister>,
     /// A list read for the picker, waiting for the next drain: its request and rows.
-    listed: Arc<Mutex<Option<(u64, Vec<SessionSummary>)>>>,
+    listed: Listed,
     /// The last list given to the picker: a choice is checked against it.
     known: Vec<SessionSummary>,
     wake: Wake,
