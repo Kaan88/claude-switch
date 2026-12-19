@@ -23,6 +23,12 @@ pub struct Rules {
     paths: Vec<(String, GlobMatcher)>,
     /// Write and Edit run unasked anywhere inside the tab's folder (the tab's own switch).
     pub folder_edits: bool,
+    /// Auto mode (decision E11): commands run unasked inside the sandbox, and Write and Edit
+    /// unasked inside the folder. A dangerous command, and one asked to run outside the sandbox,
+    /// still ask.
+    pub auto: bool,
+    /// The network is on inside the sandbox.
+    pub auto_network: bool,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -66,6 +72,41 @@ const RUNNERS: &[&str] = &[
     "invoke-command",
 ];
 
+/// Programs that reach past the sandbox through a local service (a session bus, launchd, Apple
+/// Events, a container daemon) or end processes outside it: auto mode asks for them.
+const LEAVE_SANDBOX: &[&str] = &[
+    "systemd-run",
+    "systemctl",
+    "loginctl",
+    "machinectl",
+    "busctl",
+    "dbus-send",
+    "gdbus",
+    "qdbus",
+    "dbus-launch",
+    "flatpak-spawn",
+    "osascript",
+    "open",
+    "launchctl",
+    "docker",
+    "podman",
+    "nerdctl",
+    "kubectl",
+    "kill",
+    "killall",
+    "pkill",
+    "xdg-open",
+    "gio",
+];
+
+/// Whether a plain command's program is one of [`LEAVE_SANDBOX`], or a runner wrapping one.
+fn leaves_sandbox(words: &[String]) -> bool {
+    words.iter().take(4).any(|w| {
+        let name = program_name(w);
+        LEAVE_SANDBOX.contains(&name.as_str())
+    })
+}
+
 impl Rules {
     /// Rules from their saved text: command prefixes and path globs. Ones that do not read are
     /// left out.
@@ -101,6 +142,14 @@ impl Rules {
         }
     }
 
+    /// Whether a Bash call runs unasked only because of auto mode: it must then run in the
+    /// sandbox.
+    pub fn allows_only_sandboxed(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> bool {
+        name == bash::NAME
+            && self.allows(cwd, shell, name, input)
+            && !Rules { auto: false, ..self.clone() }.allows(cwd, shell, name, input)
+    }
+
     /// Whether a call that would ask may run without asking.
     pub fn allows(&self, cwd: &Path, shell: Shell, name: &str, input: &Value) -> bool {
         match name {
@@ -110,12 +159,23 @@ impl Rules {
                 if checked.dangerous {
                     return false;
                 }
+                // Auto mode reads the plain commands when it can, and otherwise every word of the
+                // script (a redirection, say), so a program that leaves the sandbox always asks.
+                let leaves = match &checked.commands {
+                    Some(commands) => commands.iter().any(|words| leaves_sandbox(words)),
+                    None => script
+                        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\')))
+                        .any(|w| LEAVE_SANDBOX.contains(&program_name(w).as_str())),
+                };
+                if self.auto && !leaves && !bash::outside(input) && crate::sandbox::available().is_ok() {
+                    return true;
+                }
                 let Some(commands) = checked.commands else { return false };
                 commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
             }
             "Write" | "Edit" => {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
-                self.folder_edits || self.paths.iter().any(|(_, m)| m.is_match(&rel))
+                self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
             _ => false,
         }

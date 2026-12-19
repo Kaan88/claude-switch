@@ -21,7 +21,7 @@ fn context() -> Arc<Context> {
 
 fn start(cx: &Context, command: &str) -> String {
     let input = obj(json!({"command": command, "run_in_background": true, "description": "a test shell"}));
-    let answer = claude_switch_agent::runtime::get().block_on(bash::run(cx, &input, &[])).unwrap();
+    let answer = claude_switch_agent::runtime::get().block_on(bash::run(cx, "t", &input, &[])).unwrap();
     let id = answer.split("ID: ").nth(1).unwrap().split('.').next().unwrap().to_owned();
     assert!(id.starts_with("bash_"), "{answer}");
     id

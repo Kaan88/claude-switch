@@ -97,6 +97,8 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
         model: "sonnet".into(),
         edits: false,
         effort: None,
+        auto: false,
+        network: false,
     };
     let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref(), Some(&saved));
@@ -123,6 +125,8 @@ fn a_row_whose_endpoint_is_gone_says_so() {
         model: "m".into(),
         edits: false,
         effort: None,
+        auto: false,
+        network: false,
     };
     let why = st.open_native_agent_tab(&dir, Some(saved), None).unwrap_err();
     assert!(why.contains("Removed"), "{why}");
@@ -338,6 +342,21 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     st.sync_native_rules();
     assert!(!allows(&st, b, "Bash", &build));
     assert!(allows(&st, a, "Write", &edit), "the switch stays");
+
+    // Auto mode, where there is a sandbox: kept with the row and through a change in Settings.
+    if claude_switch_agent::sandbox::available().is_ok() {
+        let anything = serde_json::json!({"command": "make test"});
+        assert!(!allows(&st, b, "Bash", &anything));
+        st.toggle_native_auto(b);
+        st.toggle_native_network(b);
+        assert!(allows(&st, b, "Bash", &anything) && !allows(&st, a, "Bash", &anything));
+        st.sync_native_rules();
+        assert!(allows(&st, b, "Bash", &anything), "a Settings change keeps auto mode");
+        assert!(st.native_lives[&b].rules.read().unwrap().auto_network);
+        let text = crate::resume_tabs::saved_text(&st.tabs);
+        assert!(text.contains(r#""auto":true"#) && text.contains(r#""network":true"#), "{text}");
+        assert!(crate::resume_tabs::native_rows(&text).iter().any(|(_, _, n)| n.auto && n.network));
+    }
 }
 
 #[test]

@@ -17,6 +17,8 @@ pub struct Policy {
     pub cwd: std::path::PathBuf,
     /// MCP tools that only read and run without asking, by session name.
     pub quiet: Vec<String>,
+    /// Where a Bash call allowed only by auto mode is noted, so it runs sandboxed or not at all.
+    pub sandboxed_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 #[async_trait]
@@ -34,7 +36,11 @@ impl ToolApproval<Loaded> for Policy {
                 Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let shell = crate::command_safety::Shell::here();
-                    if self.rules.read().unwrap().allows(&self.cwd, shell, &call.name, &input) {
+                    let rules = self.rules.read().unwrap();
+                    if rules.allows(&self.cwd, shell, &call.name, &input) {
+                        if rules.allows_only_sandboxed(&self.cwd, shell, &call.name, &input) {
+                            self.sandboxed_calls.lock().unwrap().insert(r.id.clone());
+                        }
                         ApprovalDecision::Allow
                     } else {
                         ApprovalDecision::Ask { prompt: None }

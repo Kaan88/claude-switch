@@ -61,6 +61,10 @@ pub struct NativeTab {
     pub edits: bool,
     /// The effort level picked in the model picker (`low` ... `max`); `None`: high.
     pub effort: Option<String>,
+    /// Auto mode (decision E11): commands run unasked in the sandbox.
+    pub auto: bool,
+    /// The network is on in auto mode's sandbox.
+    pub network: bool,
 }
 
 /// The key an endpoint uses: its variable's value, else the saved one; empty when there is none
@@ -166,9 +170,12 @@ fn default_model(st: &AppState) -> Option<(String, String)> {
 impl AppState {
     /// The rules a native tab in `folder` runs by: Settings' rules for that folder and for every
     /// folder, and the tab's own switch.
-    pub(crate) fn native_rules(&self, folder: &Path, edits: bool) -> claude_switch_agent::rules::Rules {
+    pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
         let (commands, paths) = self.config.native_agent.rules_for(folder);
-        claude_switch_agent::rules::Rules::new(&commands, &paths, edits)
+        let mut rules = claude_switch_agent::rules::Rules::new(&commands, &paths, native.edits);
+        rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
+        rules.auto_network = native.network;
+        rules
     }
 
     /// Gives every open native tab its rules again, after Settings or a tab's switch changed.
@@ -176,7 +183,7 @@ impl AppState {
         for (id, live) in &self.native_lives {
             let Some(tab) = self.tabs.get(*id) else { continue };
             let (Some(native), Some(folder)) = (&tab.native, &tab.folder) else { continue };
-            *live.rules.write().unwrap() = self.native_rules(folder, native.edits);
+            *live.rules.write().unwrap() = self.native_rules(folder, native);
         }
     }
 
@@ -326,6 +333,26 @@ impl AppState {
         }
     }
 
+    /// The tab's auto mode: commands run unasked in the sandbox (decision E11).
+    pub(crate) fn toggle_native_auto(&mut self, id: u64) {
+        if let Err(why) = claude_switch_agent::sandbox::available() {
+            self.note("Auto mode is not available", format!("Auto mode needs the sandbox, and {why}"));
+            return;
+        }
+        let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
+        native.auto = !native.auto;
+        self.sync_native_rules();
+        self.autosave_soon(Instant::now());
+    }
+
+    /// Whether auto mode's sandbox lets commands use the network.
+    pub(crate) fn toggle_native_network(&mut self, id: u64) {
+        let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
+        native.network = !native.network;
+        self.sync_native_rules();
+        self.autosave_soon(Instant::now());
+    }
+
     /// The tab's switch for edits inside its folder.
     pub(crate) fn toggle_native_edits(&mut self, id: u64) {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
@@ -378,6 +405,8 @@ impl AppState {
                     model,
                     edits: false,
                     effort: None,
+                    auto: false,
+                    network: false,
                 }
             }
         };
@@ -419,7 +448,15 @@ impl AppState {
             .and_then(|m| endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e, m.clone())))
             .or_else(|| endpoints.iter().find_map(|e| Some((e, e.models.first()?.id.clone()))))
             .ok_or("No endpoint of Settings › Native agent has a model read.")?;
-        let native = NativeTab { session, endpoint: endpoint.name.clone(), model, edits: false, effort: None };
+        let native = NativeTab {
+            session,
+            endpoint: endpoint.name.clone(),
+            model,
+            edits: false,
+            effort: None,
+            auto: false,
+            network: false,
+        };
         self.open_native_agent_tab(folder, Some(native), None)
     }
 
@@ -488,7 +525,7 @@ impl AppState {
         let endpoint = self.endpoint(&native.endpoint)?;
         let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
         config.cwd = folder.to_path_buf();
-        config.rules = self.native_rules(folder, native.edits).shared();
+        config.rules = self.native_rules(folder, native).shared();
         self.import_native_mcp();
         let (run, waiting) = self.config.native_agent.mcp_for(folder);
         config.mcp_servers = run
@@ -555,11 +592,19 @@ impl AppState {
         use crate::text_hint::TextHint as _;
         use mdshared_ui::menu::Item;
         let writing = self.native_lives.get(&id).is_some_and(Live::writing);
+        let native = self.tabs.get(id).and_then(|t| t.native.as_ref());
+        let sandboxed = claude_switch_agent::sandbox::available().is_ok();
         vec![
             Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
-                .checked(self.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.edits))
+                .checked(native.is_some_and(|n| n.edits)),
+            Item::new(NATIVE_AUTO, "Auto mode: run commands in a sandbox without asking")
+                .checked(sandboxed && native.is_some_and(|n| n.auto))
+                .enabled(sandboxed),
+            Item::new(NATIVE_NETWORK, "Let auto mode use the network")
+                .checked(native.is_some_and(|n| n.network))
+                .enabled(sandboxed && native.is_some_and(|n| n.auto))
                 .sep(),
             Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder").enabled(self.tab_folder(id).is_some()),
             Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
@@ -887,6 +932,8 @@ pub(crate) const NATIVE_HANDOVER: u32 = 100_030;
 pub(crate) const NATIVE_COMPACT: u32 = 100_032;
 /// The tab's switch: Write and Edit run without asking anywhere inside its folder.
 pub(crate) const NATIVE_EDITS: u32 = 100_031;
+pub(crate) const NATIVE_AUTO: u32 = 100_033;
+pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window
 /// and it is unknown. Claude Code's own point has no meaning here; the window's 80% stands for it.
