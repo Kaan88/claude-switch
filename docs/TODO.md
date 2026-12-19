@@ -54,6 +54,30 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Claude Code 2.1.332 to 2.1.353 against Switch** (read 2026-12-20: changelog, docs, strings in the installed program, our
+  code; nothing was seen in the running app, though 2.1.353 passed the compatibility check). Most urgent first:
+  1. **Unknown transcript record types count as "the conversation changed"** (being fixed, branch
+     `fix/transcript-record-types`): `api-request-route`, `call-started`, `repl-mode`, `file-history-delta` are missing at
+     `auto_handover.rs:385`, `handed_over.rs:104`, `duplicates.rs:70`. Expected: finished summaries judged stale, originals not
+     cleaned up, duplicates skipped, account copies not verified.
+  2. **"Blocked by auto mode: Run anyway?" has no card in Chat** (since 2.1.347; since 2.1.353 only when auto mode gives a
+     reason). `question/screens.rs:80` and `screen_permission_prompt` in `attention.rs` know only "Do you want to…" and
+     "Would you like to…", so the "needs you" mark may be missing too. Record a block with a reason first. Offer once,
+     this session, always. Medium.
+  3. **Code Mode** ran in the owner's three newest sessions though it is documented as off by default: a `REPL` tool, the
+     real calls as rows marked `isVirtual`, and `Poll`. Check Chat for doubled cards, false "may be waiting" and missing
+     edits; show the real calls with the code folded away; add a compat script. Medium.
+  4. "Claude Code's own point" assumes 95% of 1M (`auto_handover.rs:48`, `:1262`, text in `dialogs/settings.rs:193`); the default
+     window is becoming 400K (since 2.1.334, compacting near 367K). `alias_key` maps `sonnet` to 4.6 and `haiku` to 4.5; both
+     are 5.5 now. Small; the owner's own settings are not affected.
+  5. Further accounts no longer read `~/.claude` instructions by themselves (2.1.347). Switch links `CLAUDE.md`, so it works;
+     add `rules` to `share.rs:15` and warn when the link is broken. Small.
+  6. `/changelog` (2.1.345) is missing from Chat's command list (`commands.rs:72`, `builtins.txt:77`). Small.
+  7. Worth using: `claude agents --json --all` to back up the screen reading; the `Interrupt` hook (2.1.335) for goals and tab
+     marks; the model and context window in hooks (2.1.345) for handover points; `p` in `/workflows` to resume; sync
+     `showNotificationPreviews` (2.1.348); `earlier_results` in `claude -p` output (2.1.353) for the workers' reader.
+  Nothing of ours can be dropped: accounts, goals, usage, side questions, worktrees and handovers have no full replacement.
+
 - **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
   sign in of claude from windows shell breaks main account login"). Seen on the owner's PC: after `/login` in a shell the
   main account and a second one held the same login. Cause: the first account is `~/.claude` and `~/.claude.json`
