@@ -35,6 +35,9 @@ pub struct Meter {
     pub full: std::sync::atomic::AtomicBool,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
+    /// What "Always" saved since the window last looked: command prefixes (`true`) or path
+    /// globs, already in the session's rules; the window keeps them in Settings.
+    pub always: Mutex<Vec<(bool, Vec<String>)>>,
 }
 
 /// What a native tab says when asked for something only OpenCode does.
@@ -168,6 +171,25 @@ impl Inner {
         self.status_changed = true;
     }
 
+    /// "Always" for call `id`: what its card offered to save goes into the session's rules now and
+    /// to the window, which keeps it in Settings.
+    fn always(&mut self, id: &str) {
+        let Some(ask) = self.status.asks.iter().find_map(|a| match a {
+            Ask::Permission(p) if p.key.id == id && !p.save.is_empty() => Some(p.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let command = ask.action == "bash";
+        {
+            let mut rules = self.session.rules().write().unwrap();
+            for pattern in &ask.save {
+                if command { rules.add_command(pattern) } else { rules.add_path(pattern) }
+            }
+        }
+        self.meter.always.lock().unwrap().push((command, ask.save));
+    }
+
     /// Gives the session the user's answer to call `id` and takes its card away.
     fn answered(&mut self, id: &str, answer: Answer) {
         self.session.answer(id, answer);
@@ -236,6 +258,9 @@ impl Inner {
             Command::Stop => self.stop(),
             Command::Permission { key, decision, message } => {
                 self.status.answers.processed += 1;
+                if decision == Decision::Always {
+                    self.always(&key.id);
+                }
                 // "No, and tell the agent what to do instead": the reason is the call's result.
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
                     _ if decision != Decision::Reject => Answer::Once,
@@ -338,6 +363,12 @@ impl Inner {
                 }
             }
             Event::Ask { id, name, input } => {
+                let save = claude_switch_agent::rules::Rules::would_save(
+                    self.session.cwd(),
+                    claude_switch_agent::command_safety::Shell::here(),
+                    &name,
+                    &input,
+                );
                 let resources = ["command", "file_path", "path"]
                     .iter()
                     .find_map(|k| input[*k].as_str())
@@ -348,7 +379,7 @@ impl Inner {
                     subagent: None,
                     action: name.to_lowercase(),
                     resources,
-                    save: Vec::new(),
+                    save,
                     message: None,
                     incomplete: false,
                 }));

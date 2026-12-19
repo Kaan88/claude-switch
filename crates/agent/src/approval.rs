@@ -1,5 +1,5 @@
-//! Asking first: Write, Edit and Bash wait for the user's answer; reads run unasked
-//! (docs/NATIVE-AGENT-PLAN.md, section 5). Every call asks: no answer is remembered.
+//! Asking first: Write, Edit and Bash wait for the user's answer unless a saved rule covers the
+//! call (`crate::rules`); reads run unasked (docs/NATIVE-AGENT-PLAN.md, section 5).
 
 use std::collections::HashSet;
 
@@ -12,7 +12,10 @@ use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageCo
 use crate::store::Loaded;
 use crate::tools::ASKING;
 
-pub struct Policy;
+pub struct Policy {
+    pub rules: crate::rules::SharedRules,
+    pub cwd: std::path::PathBuf,
+}
 
 #[async_trait]
 impl ToolApproval<Loaded> for Policy {
@@ -25,7 +28,15 @@ impl ToolApproval<Loaded> for Policy {
         Ok(requests
             .iter()
             .map(|r| match &r.tool_call {
-                Ok(call) if ASKING.contains(&call.name.as_ref()) => ApprovalDecision::Ask { prompt: None },
+                Ok(call) if ASKING.contains(&call.name.as_ref()) => {
+                    let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+                    let shell = crate::command_safety::Shell::here();
+                    if self.rules.read().unwrap().allows(&self.cwd, shell, &call.name, &input) {
+                        ApprovalDecision::Allow
+                    } else {
+                        ApprovalDecision::Ask { prompt: None }
+                    }
+                }
                 _ => ApprovalDecision::Allow,
             })
             .collect())

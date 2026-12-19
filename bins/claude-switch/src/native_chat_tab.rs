@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use claude_switch_core::compact::{AutoHandover, HardPoint};
-use claude_switch_core::config::{Endpoint, NativeFormat};
+use claude_switch_core::config::{Endpoint, NativeFormat, NativeRule, NativeRuleKind};
 use mdshared_app::job::Job;
 
 use crate::opencode_chat::types::{Attach, DraftText, ModelRef};
@@ -28,9 +28,14 @@ const SUMMARIZER: &str =
 #[derive(Default)]
 pub(crate) struct Live {
     meter: Arc<crate::native_chat::Meter>,
+    /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
+    rules: claude_switch_agent::rules::SharedRules,
     offered: bool,
     handover: Option<Job<Result<String, String>>>,
 }
+
+/// A native tab's pane with the parts the window keeps of it.
+type NativeParts = (Box<dyn ChatPane>, Arc<crate::native_chat::Meter>, claude_switch_agent::rules::SharedRules);
 
 /// The open native tabs' [`Live`] parts, by tab id.
 pub(crate) type Lives = HashMap<u64, Live>;
@@ -42,6 +47,8 @@ pub struct NativeTab {
     /// The endpoint's name in Settings › Native agent.
     pub endpoint: String,
     pub model: String,
+    /// Write and Edit run without asking anywhere inside the tab's folder (decision E3).
+    pub edits: bool,
 }
 
 /// The key an endpoint uses: its variable's value, else the saved one; empty when there is none.
@@ -76,6 +83,56 @@ fn default_model(st: &AppState) -> Option<(String, String)> {
 }
 
 impl AppState {
+    /// The rules a native tab in `folder` runs by: Settings' rules for that folder and for every
+    /// folder, and the tab's own switch.
+    pub(crate) fn native_rules(&self, folder: &Path, edits: bool) -> claude_switch_agent::rules::Rules {
+        let (commands, paths) = self.config.native_agent.rules_for(folder);
+        claude_switch_agent::rules::Rules::new(&commands, &paths, edits)
+    }
+
+    /// Gives every open native tab its rules again, after Settings or a tab's switch changed.
+    pub(crate) fn sync_native_rules(&mut self) {
+        for (id, live) in &self.native_lives {
+            let Some(tab) = self.tabs.get(*id) else { continue };
+            let (Some(native), Some(folder)) = (&tab.native, &tab.folder) else { continue };
+            *live.rules.write().unwrap() = self.native_rules(folder, native.edits);
+        }
+    }
+
+    /// Keeps in Settings what "Always" saved in the native tabs, for their folders, and gives the
+    /// other tabs in the same folder the new rules.
+    fn keep_native_always(&mut self) {
+        let mut added = false;
+        for (id, live) in &self.native_lives {
+            let saved = std::mem::take(&mut *live.meter.always.lock().unwrap());
+            let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.as_ref()).and_then(|f| f.to_str()) else {
+                continue;
+            };
+            for (command, patterns) in saved {
+                let kind = if command { NativeRuleKind::Command } else { NativeRuleKind::Path };
+                for pattern in patterns {
+                    let rule = NativeRule { folder: Some(folder.to_owned()), kind, pattern };
+                    if !self.config.native_agent.rules.contains(&rule) {
+                        self.config.native_agent.rules.push(rule);
+                        added = true;
+                    }
+                }
+            }
+        }
+        if added {
+            self.save_config();
+            self.sync_native_rules();
+        }
+    }
+
+    /// The tab's switch for edits inside its folder.
+    pub(crate) fn toggle_native_edits(&mut self, id: u64) {
+        let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
+        native.edits = !native.edits;
+        self.sync_native_rules();
+        self.autosave_soon(Instant::now());
+    }
+
     /// "New native agent tab…": the folder picker, or Settings › Native agent when no endpoint
     /// has a model yet.
     pub(crate) fn ask_new_native_tab(&mut self) {
@@ -114,12 +171,12 @@ impl AppState {
             None => {
                 let (endpoint, model) =
                     default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?;
-                NativeTab { session: crate::opencode_chat::new_session_id(), endpoint, model }
+                NativeTab { session: crate::opencode_chat::new_session_id(), endpoint, model, edits: false }
             }
         };
-        let (pane, meter) = self.native_pane(folder, &native, draft, false)?;
+        let (pane, meter, rules) = self.native_pane(folder, &native, draft, false)?;
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
-        self.native_lives.insert(id, Live { meter, ..Live::default() });
+        self.native_lives.insert(id, Live { meter, rules, ..Live::default() });
         Ok(id)
     }
 
@@ -141,11 +198,13 @@ impl AppState {
         native: &NativeTab,
         draft: Option<DraftText>,
         handover: bool,
-    ) -> Result<(Box<dyn ChatPane>, Arc<crate::native_chat::Meter>), String> {
+    ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let key = key_of(&self.source, &endpoint)?;
         let mut config = agent_config(&endpoint, key, &native.model);
         config.cwd = folder.to_path_buf();
+        config.rules = self.native_rules(folder, native.edits).shared();
+        let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
         let session = match &self.source {
@@ -178,7 +237,7 @@ impl AppState {
         if self.window_focused {
             pane.focus(Instant::now(), true);
         }
-        Ok((pane, meter))
+        Ok((pane, meter, rules))
     }
 
     /// The native tab's menu: no terminal, picker or flip, as OpenCode's has.
@@ -188,6 +247,9 @@ impl AppState {
         let writing = self.native_lives.get(&id).is_some_and(|l| l.handover.is_some());
         vec![
             Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
+            Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
+                .checked(self.tabs.get(id).and_then(|t| t.native.as_ref()).is_some_and(|n| n.edits))
+                .sep(),
             Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder").enabled(self.tab_folder(id).is_some()),
             Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
             Item::new(crate::tabcontrols::CLOSE, "Close").text_hint("ends its turn"),
@@ -263,11 +325,11 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
-        let (pane, meter) = self.native_pane(&folder, &native, Some(text.into()), true)?;
+        let (pane, meter, rules) = self.native_pane(&folder, &native, Some(text.into()), true)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
-        self.native_lives.insert(id, Live { meter, ..Live::default() });
+        self.native_lives.insert(id, Live { meter, rules, ..Live::default() });
         let now = Instant::now();
         self.autosave_soon(now);
         self.toast("Handed over to a new session. The earlier conversation stays in its file.".into(), now);
@@ -278,6 +340,7 @@ impl AppState {
     /// once, or started, when the context passes it or the model says the conversation is full.
     pub(crate) fn check_native_points(&mut self, now: Instant) {
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
+        self.keep_native_always();
         let prefs = &self.config.compact;
         let mut start = Vec::new();
         let mut offer = Vec::new();
@@ -335,6 +398,8 @@ impl AppState {
 
 /// "Hand over to a new session" in a native tab's menu.
 pub(crate) const NATIVE_HANDOVER: u32 = 100_030;
+/// The tab's switch: Write and Edit run without asking anywhere inside its folder.
+pub(crate) const NATIVE_EDITS: u32 = 100_031;
 
 /// Whether `tokens` of context are past `point` in a window of `window` tokens. Claude Code's own
 /// point has no meaning here; the window's 80% stands for it.

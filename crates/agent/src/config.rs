@@ -85,6 +85,8 @@ pub struct Config {
     /// Variables Bash's commands run without: Switch's sanitized shell environment (Claude
     /// Code's own variables), so no session variable and no key reaches a command.
     pub shell_env_remove: Vec<String>,
+    /// What runs without asking; the window adds to them while the session runs.
+    pub rules: crate::rules::SharedRules,
 }
 
 impl Config {
@@ -100,6 +102,7 @@ impl Config {
             cwd: std::env::current_dir().unwrap_or_default(),
             system_prompt: String::new(),
             shell_env_remove: Vec::new(),
+            rules: crate::rules::Rules::default().shared(),
         }
     }
 }

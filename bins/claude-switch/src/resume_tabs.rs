@@ -934,6 +934,7 @@ fn native_of(row: &Value) -> Option<Entry> {
         session: session.to_owned(),
         endpoint: text("endpoint")?,
         model: text("model")?,
+        edits: row["edits"] == true,
     };
     cwd.is_absolute().then(|| Entry::native(cwd, active, native, read_requests(row), offered_of(row)))
 }
@@ -957,6 +958,9 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                         "endpoint": native.endpoint,
                         "model": native.model,
                     });
+                    if native.edits {
+                        obj["edits"] = json!(true);
+                    }
                     write_requests(&mut obj, &row.native_requests);
                     obj
                 } else if let Some(oc) = &row.opencode_chat {

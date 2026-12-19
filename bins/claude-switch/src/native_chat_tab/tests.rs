@@ -90,7 +90,12 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
     let mut st = AppState::new(Source::Demo, None, Default::default());
     st.source = Source::Real(roots);
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
-    let saved = NativeTab { session: "ses_native_saved".into(), endpoint: "Claude".into(), model: "sonnet".into() };
+    let saved = NativeTab {
+        session: "ses_native_saved".into(),
+        endpoint: "Claude".into(),
+        model: "sonnet".into(),
+        edits: false,
+    };
     let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref(), Some(&saved));
     // What the tab's pane was given: the stored conversation, whole.
@@ -110,7 +115,7 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
 fn a_row_whose_endpoint_is_gone_says_so() {
     let mut st = AppState::new(Source::Demo, None, Default::default());
     let dir = folder("gone");
-    let saved = NativeTab { session: "ses_x".into(), endpoint: "Removed".into(), model: "m".into() };
+    let saved = NativeTab { session: "ses_x".into(), endpoint: "Removed".into(), model: "m".into(), edits: false };
     let why = st.open_native_agent_tab(&dir, Some(saved), None).unwrap_err();
     assert!(why.contains("Removed"), "{why}");
 }
@@ -280,4 +285,49 @@ fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
     let tab = st.tabs.get(id).unwrap();
     assert!(!tab.attention.pending_signal() && !tab.attention.marked, "the seen question is not new after a restart");
     assert_eq!(tab.attention.request_marks().values().copied().collect::<Vec<_>>(), vec![true]);
+}
+
+#[test]
+fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
+    use claude_switch_agent::command_safety::Shell;
+    use claude_switch_core::config::{NativeRule, NativeRuleKind};
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("always");
+    let a = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+    assert_ne!(a, b);
+    let build = serde_json::json!({"command": "cargo build --release"});
+    let allows = |st: &AppState, id: u64, name: &str, input: &serde_json::Value| {
+        st.native_lives[&id].rules.read().unwrap().allows(&dir, Shell::here(), name, input)
+    };
+    assert!(!allows(&st, b, "Bash", &build));
+    // What the port does on Always: the rule is in its own session and waits for the window.
+    st.native_lives[&a].meter.always.lock().unwrap().push((true, vec!["cargo build".into()]));
+    st.check_native_points(Instant::now());
+    let rule = NativeRule {
+        folder: Some(dir.to_str().unwrap().into()),
+        kind: NativeRuleKind::Command,
+        pattern: "cargo build".into(),
+    };
+    assert_eq!(st.config.native_agent.rules, vec![rule]);
+    assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");
+    let elsewhere = folder("always-elsewhere");
+    let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
+    assert!(!st.native_lives[&c].rules.read().unwrap().allows(&elsewhere, Shell::here(), "Bash", &build));
+
+    // The tab's switch: edits inside the folder, this tab only, kept with its row.
+    let edit = serde_json::json!({"file_path": "notes.md"});
+    st.toggle_native_edits(a);
+    assert!(allows(&st, a, "Write", &edit) && !allows(&st, b, "Write", &edit));
+    let text = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(text.contains(r#""edits":true"#), "{text}");
+    assert!(crate::resume_tabs::native_rows(&text).iter().any(|(_, _, n)| n.edits));
+
+    // A rule removed in Settings leaves the open tabs at once.
+    st.config.native_agent.rules.clear();
+    st.sync_native_rules();
+    assert!(!allows(&st, b, "Bash", &build));
+    assert!(allows(&st, a, "Write", &edit), "the switch stays");
 }

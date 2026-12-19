@@ -6,10 +6,13 @@
 //! system's credential store (`claude_switch_core::secret`, D4); it is never in the settings file,
 //! a notice or a log. An endpoint can name an environment variable instead. Reading the models
 //! (`/v1/models`) and Test (one short request) run on a worker thread.
+//!
+//! Saved rules (roadmap M2 P1) are listed under the endpoints, each with Remove: what "Always"
+//! saved, for one folder or every folder.
 use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row};
-use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel, valid_env};
+use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel, NativeRuleKind, valid_env};
 use mdshared_app::job::Job;
 use mdshared_ui::settings::Value;
 
@@ -36,6 +39,9 @@ const REMOVE: u32 = 8;
 const KEY_ENV: u32 = 9;
 /// A model's context window: `MODEL + its place`, up to 64 models.
 const MODEL: u32 = 20;
+/// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
+const RULE: u32 = 13700;
+const SHOWN_RULES: usize = 300;
 
 /// What a worker thread brings back for one endpoint.
 enum Done {
@@ -69,7 +75,7 @@ impl std::fmt::Debug for Read {
 }
 
 pub(super) fn owns(id: u32) -> bool {
-    (NEW_NAME..LAST).contains(&id)
+    (NEW_NAME..LAST).contains(&id) || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
 }
 
 /// The endpoint and the part of it an id stands for.
@@ -177,6 +183,32 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::text(NEW_URL, "Address", page.new_url.clone()).placeholder("http://gateway:8080"),
         Row::action(ADD, "The endpoint above", "Add"),
     ]);
+    rows.extend(rule_rows(st));
+    rows
+}
+
+/// The saved rules, newest last, each with Remove.
+fn rule_rows(st: &AppState) -> Vec<Row> {
+    let rules = &st.config.native_agent.rules;
+    let mut rows = vec![Row::header("Saved rules")];
+    if rules.is_empty() {
+        rows.push(Row::header("None yet: Always on a question saves one here"));
+        return rows;
+    }
+    for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
+        let what = match r.kind {
+            NativeRuleKind::Command => format!("Commands starting with {}", r.pattern),
+            NativeRuleKind::Path => format!("Edits of {}", r.pattern),
+        };
+        let place = match &r.folder {
+            Some(f) => format!("In {f}"),
+            None => "In every folder".to_owned(),
+        };
+        rows.push(Row::action(RULE + i as u32, what, "Remove").help(place));
+    }
+    if rules.len() > SHOWN_RULES {
+        rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
+    }
     rows
 }
 
@@ -204,6 +236,15 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             return;
         }
         (ADD, None) => add(st),
+        (id, None) if (RULE..RULE + SHOWN_RULES as u32).contains(&id) => {
+            let i = (id - RULE) as usize;
+            if i >= st.config.native_agent.rules.len() {
+                return;
+            }
+            st.config.native_agent.rules.remove(i);
+            save(st);
+            st.sync_native_rules();
+        }
         (id, value) => {
             let Some((i, part)) = part(id) else { return };
             if i >= st.config.native_agent.endpoints.len() {

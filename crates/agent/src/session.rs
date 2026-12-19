@@ -278,6 +278,16 @@ impl Session {
         }
     }
 
+    /// The folder its tools run in.
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.inner.config.cwd
+    }
+
+    /// The rules this session runs calls by, shared: what is added shows from the next call.
+    pub fn rules(&self) -> &crate::rules::SharedRules {
+        &self.inner.config.rules
+    }
+
     /// Takes a message back from those waiting behind the turn. False when it already went in.
     pub fn take_back(&self, text: &str) -> bool {
         let mut state = self.inner.state.lock().unwrap();
@@ -399,7 +409,10 @@ impl Inner {
                 Arc::new(crate::machine::Preparer { system: self.config.system_prompt.clone() }),
             );
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
-        let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy));
+        let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy {
+            rules: self.config.rules.clone(),
+            cwd: self.config.cwd.clone(),
+        }));
         let state = self.state.clone();
         let take: crate::steer::Take = Arc::new(move || state.lock().unwrap().queue.drain(..).collect());
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
