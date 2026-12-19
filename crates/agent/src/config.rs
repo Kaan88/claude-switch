@@ -11,6 +11,9 @@ pub enum Format {
     OpenAi,
     /// Anthropic Messages (`/v1/messages`), for Claude models: keeps the cache and thinking fields.
     Anthropic,
+    /// OpenAI Responses (`/v1/responses`): what ChatGPT sign-in takes (roadmap M4 A8). The system
+    /// prompt goes as `instructions`, `store` is off, and the whole history goes every time.
+    Responses,
 }
 
 /// How hard the model thinks. Always sent: the gateway runs Claude with thinking off when a

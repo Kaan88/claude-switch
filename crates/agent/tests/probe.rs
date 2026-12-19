@@ -28,7 +28,9 @@ fn the_model_list_is_read_in_both_formats() {
         assert!(request.path.ends_with("/models"), "{}", request.path);
         match format {
             Format::Anthropic => assert_eq!(request.header("x-api-key"), Some(KEY)),
-            Format::OpenAi => assert_eq!(request.header("authorization"), Some(format!("Bearer {KEY}").as_str())),
+            Format::OpenAi | Format::Responses => {
+                assert_eq!(request.header("authorization"), Some(format!("Bearer {KEY}").as_str()))
+            }
         }
     }
 }

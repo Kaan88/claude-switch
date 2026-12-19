@@ -49,16 +49,18 @@ fn prompts(s: &Session) -> Vec<String> {
 
 #[test]
 fn a_message_sent_during_a_step_goes_in_after_its_results() {
-    for format in [Format::Anthropic, Format::OpenAi] {
+    for format in [Format::Anthropic, Format::OpenAi, Format::Responses] {
         let (gate_tx, gate_rx) = mpsc::channel();
         let call = [Call("c1", "TodoWrite", todo())];
         let first = match format {
             Format::Anthropic => fake::anthropic_turn(&[], &call, Tokens::default()),
             Format::OpenAi => fake::openai_turn(&[], &call, None),
+            Format::Responses => fake::responses_turn(&[], &call, Tokens::default()),
         };
         let last = match format {
             Format::Anthropic => fake::anthropic_turn(&["Using tabs."], &[], Tokens::default()),
             Format::OpenAi => fake::openai_turn(&["Using tabs."], &[], None),
+            Format::Responses => fake::responses_turn(&["Using tabs."], &[], Tokens::default()),
         };
         let model = FakeModel::start(vec![Reply::Gate(gate_rx, Box::new(first)), last]);
         let (s, wake) = open(&model, format);
@@ -70,7 +72,8 @@ fn a_message_sent_during_a_step_goes_in_after_its_results() {
         assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
         let requests = model.model_requests();
         assert_eq!(requests.len(), 2, "{format:?}");
-        let second = requests[1].json()["messages"].to_string();
+        let key = if format == Format::Responses { "input" } else { "messages" };
+        let second = requests[1].json()[key].to_string();
         let wrapped = serde_json::to_string(&steer::wrap("use tabs")).unwrap();
         let wrapped = &wrapped[1..wrapped.len() - 1];
         assert!(second.contains(wrapped), "{format:?}: {second}");

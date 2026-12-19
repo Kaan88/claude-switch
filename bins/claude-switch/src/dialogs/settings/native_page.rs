@@ -21,7 +21,7 @@ use mdshared_app::job::Job;
 use mdshared_ui::settings::Value;
 
 pub(crate) const NATIVE_AGENT: &str = "Native agent";
-const FORMATS: [&str; 2] = ["OpenAI-compatible", "Anthropic"];
+const FORMATS: [&str; 3] = ["OpenAI-compatible", "Anthropic", "OpenAI Responses"];
 
 /// The form for a new endpoint.
 pub(super) const NEW_NAME: u32 = 12000;
@@ -117,12 +117,17 @@ fn id(index: usize, part: u32) -> u32 {
 fn format_index(format: NativeFormat) -> usize {
     match format {
         NativeFormat::OpenAi => 0,
+        NativeFormat::Responses => 2,
         NativeFormat::Anthropic => 1,
     }
 }
 
 fn format_of(index: usize) -> NativeFormat {
-    if index == 1 { NativeFormat::Anthropic } else { NativeFormat::OpenAi }
+    match index {
+        1 => NativeFormat::Anthropic,
+        2 => NativeFormat::Responses,
+        _ => NativeFormat::OpenAi,
+    }
 }
 
 fn store_name() -> &'static str {
@@ -140,13 +145,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let mut rows = Vec::new();
     for (i, e) in st.config.native_agent.endpoints.iter().enumerate() {
         rows.push(Row::header(format!("{} · {}", e.name, FORMATS[format_index(e.format)])));
-        rows.push(Row::choice(id(i, FORMAT), "Format", &FORMATS, format_index(e.format)).help(
-            if e.format == NativeFormat::Anthropic {
-                "Claude models; keeps prompt caching."
-            } else {
-                "GPT models, Chat Completions."
-            },
-        ));
+        rows.push(Row::choice(id(i, FORMAT), "Format", &FORMATS, format_index(e.format)).help(match e.format {
+            NativeFormat::Anthropic => "Claude models; keeps prompt caching.",
+            NativeFormat::OpenAi => "GPT models, Chat Completions.",
+            NativeFormat::Responses => "GPT models, Responses; what ChatGPT sign-in uses.",
+        }));
         rows.push(
             Row::text(id(i, URL), "Address", e.base_url.clone())
                 .placeholder("http://gateway:8080")
@@ -469,7 +472,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.native_page.new_name = t;
             return;
         }
-        (NEW_FORMAT, Some(Value::Choice(c))) => st.native_page.new_format = c.min(1),
+        (NEW_FORMAT, Some(Value::Choice(c))) => st.native_page.new_format = c.min(FORMATS.len() - 1),
         (NEW_URL, Some(Value::Text(t))) => {
             st.native_page.new_url = t;
             return;
@@ -781,6 +784,8 @@ mod tests {
         apply(&mut st, id(0, KEY_ENV), Some(Value::Text("GATEWAY_KEY".into())));
         apply(&mut st, id(0, KEY_ENV), Some(Value::Text("not a; name".into())));
         assert_eq!(st.config.native_agent.endpoints[0].key_env.as_deref(), Some("GATEWAY_KEY"));
+        apply(&mut st, id(0, FORMAT), Some(Value::Choice(2)));
+        assert_eq!(st.config.native_agent.endpoints[0].format, NativeFormat::Responses);
         apply(&mut st, id(0, FORMAT), Some(Value::Choice(0)));
         assert_eq!(st.config.native_agent.endpoints[0].format, NativeFormat::OpenAi);
         apply(&mut st, id(0, REMOVE), None);
