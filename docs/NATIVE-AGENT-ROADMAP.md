@@ -222,7 +222,7 @@ can use. Items inside a milestone are in order.
   created is removed, one it deleted comes back.
 - From here the native tab can be the owner's daily tab. "Experimental" comes off.
 
-### M4. Subagents, MCP, workers, browser (19 to 23 days)
+### M4. Subagents, MCP, workers, browser, ChatGPT sign-in (24 to 29 days)
 
 | | Item | Days |
 |---|---|---|
@@ -232,6 +232,9 @@ can use. Items inside a milestone are in order.
 | A4 | MCP panel, settings, import from OpenCode's config | 2 |
 | A5 | Workers bridge cards, folders, update gate | 3 |
 | A6 | Browser: OpenCode Browse (MIT) as an MCP server, Chrome and Firefox | 2 to 3 |
+| A7 | ChatGPT sign-in, step 1: confirm in OpenAI's own docs that it is open to Switch | 0.5 |
+| A8 | ChatGPT sign-in, step 2: the Responses wire format (pulled forward from M6) | 2 to 3 |
+| A9 | ChatGPT sign-in, step 3: the sign-in, token refresh in the credential store | 2 |
 
 - **Ends when** a native tab starts two subagents on a cheaper model and a workers job, and all
   three show in the Agents tab with model, effort and state.
@@ -244,6 +247,20 @@ can use. Items inside a milestone are in order.
   opencode gets 3 tools otherwise), and count its tools in the fixed tool list. Windows: `browse.exe`
   is unsigned, so Smart App Control blocks it. Research:
   `/mnt/project-files/claude-switch/browser-extension-research.md` (not in the repository).
+- **A7 to A9, ChatGPT sign-in** (owner, 2026-12-19: "Add it"). OpenAI's "Sign in with ChatGPT"
+  would let a native tab use the owner's ChatGPT plan with no CLI and no gateway: an OAuth sign-in
+  in the browser with a callback to a local port, a client registered on the fly for open-source
+  and local tools, then requests to the public Responses API (`/v1/responses`, `store: false`,
+  `stream: true`, the whole history each time). Rules as described: it runs on the user's own
+  machine, keeps the tokens locally (the credential store, D4), charges nothing for the plan and
+  serves only the user's own requests; ChatGPT's private backend is not to be called. Usage comes
+  from the same pool as Codex, with a weekly cap per app. This came from two write-ups, not
+  OpenAI's docs, and one says apps that are not partners wait on a list. **A7 checks that first,
+  in OpenAI's own docs; if it is not open to Switch, A8 and A9 stop there and the owner hears why.**
+  A8 builds the Responses format on oi-kit's Responses path (it was in M6: through the gateway it
+  gains nothing, but a direct OpenAI endpoint needs it). A9 adds the endpoint kind "ChatGPT
+  sign-in" in Settings › Native agent. This reverses the plan's "no provider logins" for this one,
+  sanctioned route only. They come after A5, in order.
 - **A1 done:** the Task tool starts a subagent: a child session on the tab's model, or another of
   the same endpoint that the call names (E10, owner 2026-12-19), with the tab's folder, rules and
   tools but no Task. The Task calls of one reply run at once, 4 unless `/subagents N` sets another
@@ -283,9 +300,7 @@ can use. Items inside a milestone are in order.
 
 - **A headless binary** on `crates/agent`, so claude-workers can use it as an engine (5 days here;
   the bridge's side is claude-workers' work).
-- **Responses API** as a second wire format, for OpenAI's reasoning models (2 to 3 days; oi-kit
-  holds a Responses path). No gain through the owner's gateway, whose Responses route keeps no
-  state and skips reasoning items; only worth it for a direct OpenAI endpoint.
+- **Responses API**: moved to M4 as A8, for ChatGPT sign-in.
 - **Removing the OpenCode chat backend** (`B/opencode_chat`, about 34,000 lines) once two releases
   have passed with no need for it (3 days). The pane stays; it is the native tab's.
 - Parked, not estimated into M6: **sandboxing** of commands (Codex `windows-sandbox-rs` needs an
@@ -325,7 +340,7 @@ decision, after M6's headless binary.
 | Magic Context plugin and sidebar | An OpenCode plugin | Compaction; handover suggestions 3 and 4 on the TODO |
 | OpenCode plugins | No plugin API of ours | MCP, skills, custom commands, agent files |
 | OpenCode config and Config Studio | Not our config | Settings › Native agent; one-time MCP import |
-| Provider logins | Subscription logins are not allowed to a third-party harness | API keys in the OS store |
+| Provider logins | Subscription logins are not allowed to a third-party harness | API keys in the OS store; ChatGPT's own sign-in for local tools is A7 to A9 (owner, 2026-12-19), if OpenAI's docs confirm it is open |
 | Chat ⇄ Terminal | No terminal program exists | A shell split |
 | Server start, version gate, reconnect, uncertain sends, Resend, Adopt | No server | Nothing needed |
 | Two clients on one session | One process owns the file | A lock file and a notice |
