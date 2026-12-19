@@ -54,6 +54,42 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
+  sign in of claude from windows shell breaks main account login"). Seen on the owner's PC: after `/login` in a shell the
+  main account and a second one held the same login. Cause: the first account is `~/.claude` and `~/.claude.json`
+  (`accounts.rs` `claude_json`, `primary_cli_dir`), which is also what `claude` uses in any shell without
+  `CLAUDE_CONFIG_DIR`; the other accounts have folders of their own and are not affected. To decide with the owner:
+  - (a) give the main account a folder of its own like the others, so shells and Switch never share a login. The clean
+    fix; it needs a careful move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item,
+    sessions and settings that are shared with `~/.claude`).
+  - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one".
+    Small. Today only the note about two accounts on one login can show it, and only when the new login is already
+    another account in Switch.
+
+- **Side panel: running subagents, workers and shells belong at the top** (owner, 2026-12-20, seen in OpenCode chats:
+  "in a random order within the list, not visible unless I scroll down instead of being pinned to the top"). It affects
+  native tabs too, which use the same panel (`view/opencode/panel.rs` `build_cards`). Read in the code, not reproduced:
+  - Agents: all subagents come first, finished ones included, and worker jobs after them, so a running worker sits below
+    every finished subagent. Sort both as one list: active first, newest first, then the ended ones.
+  - Shells: the panel draws the list as it comes. OpenCode's is sorted with active ones first (`reducer.rs:383`); a native
+    tab's is not (`native_chat.rs` `shells`), oldest first, so a running shell is at the bottom. Sort in the panel, for both.
+  - To check: whether the panel keeps its scroll position when something new starts above it, and entries whose start
+    time is unknown (0 or none).
+
+- **Reminder: Fable research on OpenCode and our optimizations** (owner, 2026-12-20): what else to borrow from OpenCode
+  and where Switch can be made lighter and faster. Before the stable work on native tabs, not now: first comes an
+  almost feature-complete test build. Start from `docs/OPENCODE-BORROW.md`, which holds all of the first research.
+- **Native tabs: the memory round, for the stable version** (owner, 2026-12-20: "leave optimizations for stable"). The
+  seven places, the code to borrow and how to measure against OpenCode 2.6 are in `docs/OPENCODE-BORROW.md`. After the
+  Fable research.
+
+- **Reminder: go over Settings as a whole with the owner** (owner, 2026-12-20): "it probably needs
+  reorganization and redesign." Not to be started alone, and after the first usable version of native
+  tabs. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what
+  applies to Claude tabs, OpenCode tabs or native tabs is hard to tell (Handovers' "continue in" was
+  taken by native tabs by mistake), and Settings › Native agent grows long (endpoints and all
+  providers, search, rules, MCP servers, instructions, skills, waits).
+
 - **Native agent: what the Fable review left** (2026-12-19; `docs/NATIVE-AGENT-HANDOFF.md`, "Left, with
   the reason"): subagents' edits not undone; no lock between two writers of one session file; the Linux
   sandbox does not limit chmod or chown outside the folder; and the lows listed there.
