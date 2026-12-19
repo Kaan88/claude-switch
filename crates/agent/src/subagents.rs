@@ -17,7 +17,8 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::MessageContent;
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::agents::AgentFile;
+use crate::config::{Config, Effort};
 use crate::event::{End, Event};
 use crate::session::{Answer, Session};
 
@@ -30,7 +31,7 @@ below. Do it with your tools, then end with a reply that holds everything that a
 since it sees only your last message. You cannot ask that agent anything; ask the user only \
 when the task cannot go on without them.";
 
-pub fn description(models: &[String]) -> String {
+pub fn description(models: &[String], agents: &[AgentFile]) -> String {
     let mut text = "Starts a subagent for one self-contained task: searching or reading widely, or \
          work that can go on beside other work. It has the same tools except Task, works in the same \
          folder, and answers with one final message, which is this call's result. Several Task calls \
@@ -42,6 +43,12 @@ pub fn description(models: &[String]) -> String {
             " model runs it on another model than yours, for a harder task or a cheaper one: one of {}.",
             models.join(", ")
         ));
+    }
+    if !agents.is_empty() {
+        text.push_str(" subagent_type picks an agent with its own instructions (general-purpose if left out):");
+        for a in agents {
+            text.push_str(&format!("\n- {}: {}", a.name, a.description));
+        }
     }
     text
 }
@@ -106,7 +113,12 @@ struct Child {
     kind: String,
     title: String,
     model: String,
+    effort: Option<Effort>,
     prompt: String,
+    /// The agent file's instructions and tools, for a `subagent_type` other than general-purpose.
+    agent: Option<AgentFile>,
+    /// Why it cannot start (an agent that does not exist).
+    refused: Option<String>,
     started_ms: i64,
     session: OnceLock<Session>,
     run: Mutex<Run>,
@@ -133,6 +145,8 @@ pub struct Subagents {
     place: tokio::sync::Notify,
     children: Mutex<Vec<Arc<Child>>>,
     notify: Mutex<Option<Notify>>,
+    /// The agent files of the folder and the user, read when the session opens.
+    agents: Vec<AgentFile>,
 }
 
 fn now_ms() -> i64 {
@@ -144,6 +158,7 @@ fn now_ms() -> i64 {
 impl Subagents {
     /// `config` is the parent's, its system prompt assembled; children's files go in `dir`.
     pub(crate) fn new(parent: &str, config: Config, dir: Option<PathBuf>) -> Subagents {
+        let agents = crate::agents::load(&config.cwd, config.claude_home.as_deref());
         Subagents {
             parent: parent.to_owned(),
             config,
@@ -153,7 +168,12 @@ impl Subagents {
             place: tokio::sync::Notify::new(),
             children: Mutex::default(),
             notify: Mutex::default(),
+            agents,
         }
+    }
+
+    pub(crate) fn agents(&self) -> &[AgentFile] {
+        &self.agents
     }
 
     pub(crate) fn set_notify(&self, notify: Notify) {
@@ -272,14 +292,28 @@ impl Subagents {
         }
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
         let kind = Some(text("subagent_type")).filter(|k| !k.is_empty()).unwrap_or_else(|| "general-purpose".into());
-        let model = Some(text("model")).filter(|m| !m.is_empty()).unwrap_or_else(|| self.config.model.clone());
+        let agent = self.agents.iter().find(|a| a.name == kind).cloned();
+        let refused = (agent.is_none() && kind != "general-purpose").then(|| {
+            let names: Vec<&str> =
+                std::iter::once("general-purpose").chain(self.agents.iter().map(|a| a.name.as_str())).collect();
+            format!("There is no agent named {kind}. These are: {}.", names.join(", "))
+        });
+        let mut models = self.config.subagent_models.clone();
+        models.push(self.config.model.clone());
+        let model = Some(text("model"))
+            .filter(|m| !m.is_empty())
+            .or_else(|| crate::agents::resolve_model(agent.as_ref().and_then(|a| a.model.as_deref()), &models))
+            .unwrap_or_else(|| self.config.model.clone());
         let child = Arc::new(Child {
             id: format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple()),
             call: call.to_owned(),
             kind,
             title: text("description"),
             model,
+            effort: agent.as_ref().and_then(|a| a.effort),
             prompt: text("prompt"),
+            agent,
+            refused,
             started_ms: now_ms(),
             session: OnceLock::new(),
             run: Mutex::new(Run { state: ChildState::Waiting, ended_ms: None, asks: Vec::new(), result: None }),
@@ -309,6 +343,9 @@ impl Subagents {
 
     /// Waits for a place, runs the child to its end and gives its last message.
     async fn drive(&self, child: &Child) -> Result<String, String> {
+        if let Some(why) = &child.refused {
+            return Err(why.clone());
+        }
         if child.prompt.is_empty() {
             return Err("prompt is required.".into());
         }
@@ -336,6 +373,15 @@ impl Subagents {
         let mut config = self.config.clone();
         config.model = child.model.clone();
         config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
+        if let Some(agent) = &child.agent {
+            config
+                .system_prompt
+                .push_str(&format!("\n\nYour instructions, as the {} agent:\n\n{}", agent.name, agent.prompt));
+            config.tools_only = agent.tools.clone();
+        }
+        if let Some(effort) = child.effort {
+            config.effort = effort;
+        }
         config.subagent_models = Vec::new();
         config.child = true;
         let woke = Arc::new(tokio::sync::Notify::new());

@@ -2,6 +2,7 @@
 //! wire formats, oi-kit's step machine, and a blocking front for the window. No tokio, oi-kit or
 //! rmcp type crosses this crate's public face except through `Session::conversation`.
 
+pub mod agents;
 mod approval;
 pub mod command_safety;
 pub mod commands;

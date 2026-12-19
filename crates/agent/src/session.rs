@@ -256,12 +256,15 @@ impl Session {
         let undo = Arc::new(crate::undo::Undo::open(undo_dir));
         let cx = Context::new(config.cwd.clone()).with_undo(undo.clone());
         let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone());
+        if let Some(names) = &config.tools_only {
+            tools = tools.only(names);
+        }
         let subagents = (!config.child).then(|| {
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
             Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir))
         });
         if let Some(s) = &subagents {
-            tools = tools.with_subagents(s.clone(), &config.subagent_models);
+            tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
         }
         let tools = Arc::new(tools);
         {

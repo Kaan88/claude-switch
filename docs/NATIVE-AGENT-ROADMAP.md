@@ -251,6 +251,14 @@ can use. Items inside a milestone are in order.
   Stopping the tab stops its children. The Agents panel lists them with model and state, and a row
   opens the child's conversation. A child's history is `<session>.agents/<child>.jsonl`. Not yet:
   agent files and `subagent_type` beyond general-purpose (A2), a Settings default for the number.
+- **A2 done (agent files):** Claude Code's agent files (E4), `~/.claude/agents` and the project's
+  `.claude/agents`, the project's first. `name`, `description`, `tools`, `model` and `effort` are
+  read; the Task tool lists them, and `subagent_type` picks one: its body joins the child's system
+  prompt, its tools are the child's only ones, its model is an endpoint id or an alias (`haiku`
+  finds the first id holding it; `inherit` or a name the endpoint lacks is the tab's model), and a
+  `model` in the call comes first. An unknown name is refused with the list. Not built: an agent
+  picker for the tab itself. Claude Code's agents are subagents, and picking one mid-conversation
+  would change the system prompt, which restarts the gateway's kept process.
 - A1 is where the history shape (plan, D3) is strained first. Check before starting how
   `C/transcript` reads Claude Code's sidechain records, and write children the same way.
 

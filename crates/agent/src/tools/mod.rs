@@ -175,12 +175,30 @@ impl Tools {
         )
     }
 
+    /// Keeps only the tools named in `names` (an agent file's list).
+    pub(crate) fn only(mut self, names: &[String]) -> Tools {
+        let keep = |n: &str| names.iter().any(|x| x == n);
+        self.definitions.retain(|t| keep(&t.name));
+        self.handlers.retain(|h| keep(h.name()));
+        if !keep(bash::NAME) {
+            self.shell = None;
+        }
+        self
+    }
+
     /// Adds the Task tool, after Bash: its subagents run with `subagents`.
-    pub(crate) fn with_subagents(mut self, subagents: Arc<crate::subagents::Subagents>, models: &[String]) -> Tools {
+    pub(crate) fn with_subagents(
+        mut self,
+        subagents: Arc<crate::subagents::Subagents>,
+        models: &[String],
+        agents: &[crate::agents::AgentFile],
+    ) -> Tools {
         let Value::Object(schema) = crate::subagents::schema(models) else { unreachable!() };
         let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
-        self.definitions
-            .insert(at, Tool::new(crate::subagents::NAME, crate::subagents::description(models), Arc::new(schema)));
+        self.definitions.insert(
+            at,
+            Tool::new(crate::subagents::NAME, crate::subagents::description(models, agents), Arc::new(schema)),
+        );
         self.subagents = Some(subagents);
         self
     }
