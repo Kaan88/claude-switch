@@ -192,6 +192,46 @@ fn without_saved_sessions_the_picker_says_so() {
 }
 
 #[test]
+fn a_long_conversation_draws_its_last_page_and_earlier_adds_one() {
+    let dir = tempfile_dir("pages");
+    let model = FakeModel::start((0..5).map(|i| answer(&format!("answer {i}"))).collect());
+    let (port, woke) = open_port(&model, &dir);
+    let mut pane = Pane {
+        port: port.with_page(2),
+        woke,
+        items: BTreeMap::new(),
+        status: Status::default(),
+        put_back: Vec::new(),
+        resets: 0,
+    };
+    for i in 0..5u64 {
+        pane.send(i + 1, &format!("msg-{i}"), &format!("prompt {i}"));
+        pane.until("answered", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    }
+    let prompts = |p: &Pane| -> Vec<String> {
+        p.items
+            .values()
+            .filter_map(|i| match &i.kind {
+                ItemKind::Prompt { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(prompts(&pane), ["prompt 3", "prompt 4"]);
+    assert!(pane.status.has_earlier);
+    let before = pane.status.earlier_result;
+    assert!(pane.port.send(Command::Earlier));
+    pane.drain();
+    assert_eq!(prompts(&pane), ["prompt 1", "prompt 2", "prompt 3", "prompt 4"]);
+    assert!(pane.status.earlier_result > before && pane.status.has_earlier);
+    assert!(pane.port.send(Command::Earlier));
+    pane.drain();
+    assert_eq!(prompts(&pane).len(), 5);
+    assert!(!pane.status.has_earlier);
+    assert_eq!(pane.resets, 1, "pages are added, not redrawn");
+}
+
+#[test]
 fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     let dir = tempfile_dir("edit");
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();

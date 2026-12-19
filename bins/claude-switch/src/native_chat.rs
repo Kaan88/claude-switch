@@ -49,6 +49,9 @@ pub type Lister = Arc<dyn Fn() -> Vec<SessionSummary> + Send + Sync>;
 /// A list read off the window thread, by request, until the next drain takes it.
 type Listed = Arc<Mutex<Option<(u64, Vec<SessionSummary>)>>>;
 
+/// Prompts, with what follows each, in one page of a long conversation.
+pub const PAGE_PROMPTS: usize = 40;
+
 /// The built-in slash commands a native tab answers.
 pub const CLIENT_COMMANDS: &[&str] = &["model", "sessions"];
 
@@ -84,6 +87,10 @@ struct Inner {
     pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
+    /// How many pages of prompts are drawn, from the newest (Earlier adds one).
+    pages: usize,
+    /// Prompts in a page: `PAGE_PROMPTS`, fewer in tests.
+    page: usize,
     lister: Option<Lister>,
     /// A list read for the picker, waiting for the next drain: its request and rows.
     listed: Listed,
@@ -103,6 +110,12 @@ impl NativePort {
                 inner.status_changed = true;
             }
         }
+        self
+    }
+
+    #[cfg(test)]
+    fn with_page(self, page: usize) -> NativePort {
+        self.inner.lock().unwrap().page = page;
         self
     }
 
@@ -152,6 +165,8 @@ impl NativePort {
             send_after_stop: false,
             context_window,
             meter,
+            pages: 1,
+            page: PAGE_PROMPTS,
             lister: None,
             listed: Arc::new(Mutex::new(None)),
             known: Vec::new(),
@@ -381,8 +396,16 @@ impl Inner {
                     *self.meter.switch.lock().unwrap() = Some(m);
                 }
             }
+            Command::Earlier => {
+                if self.status.has_earlier {
+                    self.pages += 1;
+                    self.built = self.built.map(|_| u64::MAX);
+                }
+                self.status.earlier_result += 1;
+                self.status_changed = true;
+            }
             Command::Agent(_) | Command::RevertStage { .. } | Command::RevertClear { .. } => self.notice(NOT_HERE),
-            // Nothing to page, retry, start or refresh.
+            // Nothing to retry, start or refresh.
             _ => {}
         }
     }
@@ -600,6 +623,18 @@ impl Inner {
         let first = self.built.is_none();
         self.built = Some(version);
         let shown = self.session.shown();
+        // Only the last pages of a long conversation are drawn; Earlier adds a page.
+        let cutoff = shown
+            .iter()
+            .filter(|s| matches!(s.kind, ShownKind::Prompt(_)))
+            .rev()
+            .nth(self.pages * self.page - 1)
+            .map_or(0, |s| s.message);
+        let has_earlier = cutoff > 0;
+        if has_earlier != self.status.has_earlier {
+            self.status.has_earlier = has_earlier;
+            self.status_changed = true;
+        }
         // A call that waits for the user's answer is still running, not failed.
         let running = self.session.is_running() || self.session.is_asking();
         let mut items = BTreeMap::new();
@@ -615,6 +650,9 @@ impl Inner {
                 prompts += 1;
             }
             next = next.max(s.message + 1);
+            if s.message < cutoff {
+                continue;
+            }
             let id = ItemId { offset: s.message as u64, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
             let mut item = item(s, running);
