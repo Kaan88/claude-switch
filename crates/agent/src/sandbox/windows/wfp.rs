@@ -128,7 +128,7 @@ pub fn install(id: &str, sid: &str) -> Res<()> {
         ok("The network filters' layer cannot be added", unsafe {
             FwpmSubLayerAdd0(engine.0, &sublayer, null_mut())
         })?;
-        for (name, layer) in LAYERS.into_iter().chain(old_layers()) {
+        for (name, layer) in LAYERS {
             let mut condition = FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_USER_ID,
                 matchType: FWP_MATCH_EQUAL,
@@ -160,7 +160,8 @@ pub fn install(id: &str, sid: &str) -> Res<()> {
 }
 
 fn delete_all(engine: &Engine, id: &str) -> Res<()> {
-    for (name, _) in LAYERS.into_iter().chain(OLD) {
+    // Also remove the first prototype's bind filters. Never install them.
+    for name in LAYERS.map(|(name, _)| name).into_iter().chain(["bind v4", "bind v6"]) {
         // SAFETY: an open engine and a key, here and below.
         gone("A network filter cannot be removed", unsafe { FwpmFilterDeleteByKey0(engine.0, &key(id, name)) })?;
     }
@@ -180,10 +181,3 @@ pub fn remove(id: &str) -> Res<()> {
     engine.transaction(|| delete_all(&engine, id))
 }
 
-// TEMPORARY, for finding the cause on a hosted runner: the first version's filters.
-const OLD: [(&str, GUID); 2] =
-    [("bind v4", FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4), ("bind v6", FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6)];
-
-fn old_layers() -> Vec<(&'static str, GUID)> {
-    if std::env::var_os("CS_OLD_FILTERS").is_some() { OLD.to_vec() } else { Vec::new() }
-}

@@ -64,7 +64,7 @@ mod tests {
     /// The decision only: nothing here starts, sets up or removes anything.
     #[test]
     fn only_a_machine_that_can_be_thrown_away_is_let_through() {
-        assert!(!std::hint::black_box(ALLOW_REAL_MACHINES));
+        const { assert!(!ALLOW_REAL_MACHINES) };
         let hosted = Machine {
             variable: VALUE.into(),
             actions: "true".into(),

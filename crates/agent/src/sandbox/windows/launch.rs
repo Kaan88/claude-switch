@@ -35,18 +35,8 @@ pub fn run(folder: &Path, network: bool, command: &[OsString], trial: bool) -> R
     let cwd = plain(&cwd).ok_or("the working folder is on a network share, which the sandbox does not cover")?;
     let program = find(program, &cwd).ok_or_else(|| format!("{} was not found", program.to_string_lossy()))?;
     let may = vec![open_folder(&setup, folder)?, open_folder(&setup, &setup.temp())?];
-    // Held while the sandbox checks that it cannot connect here.
-    let probe = match network {
-        true => None,
-        false => Some(
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| format!("the network block cannot be checked: {e}"))?,
-        ),
-    };
-    let port = match &probe {
-        Some(l) => Some(l.local_addr().map_err(|e| format!("the network block cannot be checked: {e}"))?.port()),
-        None => None,
-    };
+    // Hold both endpoints until the helper exits.
+    let probe = (!network).then(super::probe::listen).transpose()?;
     let knob = |k: &str, d: &str| -> Vec<String> {
         std::env::var(k).unwrap_or(d.into()).split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect()
     };
@@ -56,7 +46,7 @@ pub fn run(folder: &Path, network: bool, command: &[OsString], trial: bool) -> R
         env: environment(&setup),
         cwd: wide(&cwd),
         may,
-        probe: port,
+        probe: probe.as_ref().map(|(port, ..)| *port),
         restrict: knob("CS_RESTRICT", "logon,S-1-5-12"),
         disable: knob("CS_DISABLE", "user,S-1-5-4,S-1-2-1"),
     };
@@ -81,7 +71,14 @@ fn sign_in(setup: &Setup, account: &str, password: &str, request: &Request) -> R
     let (reader, mut writer) = std::io::pipe().map_err(|e| format!("the sandbox cannot be started: {e}"))?;
     // Only what Windows itself needs: the command's own variables travel in the request.
     let system = std::env::var("SystemRoot").map_err(|_| "Windows' folder is not known")?;
-    let env = wide(format!("SystemDrive={}\0SystemRoot={system}\0windir={system}\0", &system[..2]));
+    // The helper checks the machine independently, even after switching accounts.
+    let mut vars = String::new();
+    for key in [super::guard::VARIABLE, "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT"] {
+        if let Ok(value) = std::env::var(key) {
+            vars.push_str(&format!("{key}={value}\0"));
+        }
+    }
+    let env = wide(format!("{vars}SystemDrive={}\0SystemRoot={system}\0windir={system}\0", &system[..2]));
     let mut secret = wide(password);
     let mut desktop = wide("");
     // SAFETY: every buffer outlives the call; the handles it returns are owned below.

@@ -6,8 +6,6 @@
 
 use std::ffi::c_void;
 use std::io::Read as _;
-use std::net::{TcpStream, UdpSocket};
-use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_READ, HANDLE, SetHandleInformation, WAIT_OBJECT_0,
@@ -98,7 +96,7 @@ pub fn run() -> Res<i32> {
         return Err("The request names no folder.".into());
     }
     if let Some(port) = request.probe {
-        no_network(port)?;
+        super::probe::verify(port)?;
     }
     let base = own_token(
         TOKEN_DUPLICATE
@@ -114,20 +112,6 @@ pub fn run() -> Res<i32> {
     let token = restricted(&base, &request, &logon, &user)?;
     let station = Station::new(&logon)?;
     start(&request, &token, &station)
-}
-
-/// The network block is there and works: this account's sockets are refused by Windows itself. A
-/// connection that gets through, or fails for another reason, stops the command from running.
-fn no_network(port: u16) -> Res<()> {
-    const WSAEACCES: i32 = 10013;
-    let refused = |r: std::io::Result<()>, what: &str| match r {
-        Err(e) if e.raw_os_error() == Some(WSAEACCES) => Ok(()),
-        Err(e) => Err(format!("the network block cannot be checked ({what}: {e}); set the sandbox up again in Settings")),
-        Ok(()) => Err(format!("the network block is not in force ({what} worked); set the sandbox up again in Settings")),
-    };
-    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    refused(TcpStream::connect_timeout(&at, Duration::from_secs(5)).map(drop), "a TCP connection")?;
-    refused(UdpSocket::bind("127.0.0.1:0").and_then(|s| s.send_to(b"x", at)).map(drop), "a UDP packet")
 }
 
 fn logon_sid(token: HANDLE) -> Res<String> {

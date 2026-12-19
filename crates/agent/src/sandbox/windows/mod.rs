@@ -18,6 +18,7 @@ mod guard;
 mod inside;
 mod job;
 mod launch;
+mod probe;
 mod setup;
 mod state;
 mod sys;
