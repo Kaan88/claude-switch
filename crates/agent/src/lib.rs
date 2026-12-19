@@ -2,6 +2,7 @@
 //! wire formats, oi-kit's step machine, and a blocking front for the window. No tokio, oi-kit or
 //! rmcp type crosses this crate's public face except through `Session::conversation`.
 
+mod approval;
 pub mod config;
 pub mod event;
 #[cfg(any(test, feature = "fake"))]
@@ -16,4 +17,4 @@ pub mod tools;
 
 pub use config::{Config, Effort, Format, Secret};
 pub use event::{End, Event, Failure, Usage};
-pub use session::{Session, Wake};
+pub use session::{Answer, Session, Wake};

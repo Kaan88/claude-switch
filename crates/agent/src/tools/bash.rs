@@ -1,0 +1,290 @@
+//! Bash: one shell command in the tab's folder. PowerShell on Windows (`pwsh` when found, else
+//! Windows PowerShell), `bash` elsewhere (`sh` without it). The whole process tree is ended on a
+//! timeout or when the turn is stopped: a process group on Unix, a Job Object on Windows.
+
+use std::io::Read as _;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::{Context, Output, number, string};
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+pub const MAX_OUTPUT: usize = 30_000;
+
+pub const NAME: &str = "Bash";
+
+pub fn description() -> &'static str {
+    if cfg!(windows) {
+        "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
+         Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
+         Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not commands, to \
+         read and search files."
+    } else {
+        "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
+         600000). Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not \
+         commands, to read and search files."
+    }
+}
+
+pub fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "The command to run"},
+            "timeout": {"type": "integer", "description": "Milliseconds before it is ended (at most 600000)"},
+            "description": {"type": "string", "description": "What the command does, in a few words"}
+        },
+        "required": ["command"],
+        "additionalProperties": false
+    })
+}
+
+/// Runs the command. Dropping the future ends the process tree.
+pub async fn run(cx: &Context, input: &serde_json::Map<String, Value>, env_remove: &[String]) -> Output {
+    let command = string(input, "command").ok_or("command is required.")?.to_string();
+    let timeout =
+        Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
+    let mut cmd = shell(&command);
+    cmd.current_dir(&cx.cwd).stdin(Stdio::null());
+    for key in env_remove {
+        cmd.env_remove(key);
+    }
+    let (reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
+    cmd.stdout(writer).stderr(writer2);
+    tree::prepare(&mut cmd);
+    let child = cmd.spawn().map_err(|e| format!("Cannot start the shell: {e}"))?;
+    drop(cmd); // the pipe's write ends: only the child holds them now
+    let guard = Arc::new(tree::Tree::new(child)?);
+    // Ends the tree when this future is dropped (the turn was stopped), though the waiter holds it too.
+    let _end_on_drop = EndOnDrop(guard.clone());
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let collect = {
+        let output = output.clone();
+        let mut reader = reader;
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                output.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        })
+    };
+    let waiter = {
+        let guard = guard.clone();
+        tokio::task::spawn_blocking(move || guard.wait())
+    };
+    let status = match tokio::time::timeout(timeout, waiter).await {
+        Ok(Ok(status)) => Some(status),
+        _ => None,
+    };
+    // Whatever the shell left running is ended with it, so the output pipe closes.
+    guard.end();
+    let _ = tokio::task::spawn_blocking(move || collect.join()).await;
+    let bytes = std::mem::take(&mut *output.lock().unwrap());
+    let text = middle_cut(String::from_utf8_lossy(&bytes).into_owned(), MAX_OUTPUT);
+    match status {
+        None => Err(format!("{text}\n\nThe command did not finish in {} seconds and was ended.", timeout.as_secs())),
+        Some(Ok(0)) => Ok(if text.trim().is_empty() { "(no output)".into() } else { text }),
+        Some(Ok(code)) => Err(format!("{text}\n\nExit code {code}")),
+        Some(Err(e)) => Err(format!("{text}\n\nThe command could not be waited for: {e}")),
+    }
+}
+
+struct EndOnDrop(Arc<tree::Tree>);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+fn shell(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let program = if which("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" };
+        let mut c = Command::new(program);
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n\
+             {command}\n\
+             if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
+        );
+        c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let program = if which("bash") { "bash" } else { "sh" };
+        let mut c = Command::new(program);
+        c.args(["-c", command]);
+        c
+    }
+}
+
+fn which(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+}
+
+/// Keeps the start and the end, which is where a command's useful output usually is.
+pub fn middle_cut(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let half = max / 2;
+    let mut head = half;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - half;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}\n\n[... {} characters cut ...]\n\n{}", &text[..head], tail - head, &text[tail..])
+}
+
+#[cfg(unix)]
+mod tree {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Child, Command};
+    use std::sync::Mutex;
+
+    /// The shell leads a process group of its own; ending the group ends what it started.
+    pub fn prepare(cmd: &mut Command) {
+        cmd.process_group(0);
+    }
+
+    pub struct Tree {
+        pgid: i32,
+        child: Mutex<Option<Child>>,
+    }
+
+    impl Tree {
+        pub fn new(child: Child) -> Result<Tree, String> {
+            Ok(Tree { pgid: child.id() as i32, child: Mutex::new(Some(child)) })
+        }
+
+        pub fn wait(&self) -> std::io::Result<i32> {
+            loop {
+                {
+                    let mut slot = self.child.lock().unwrap();
+                    let Some(child) = slot.as_mut() else { return Err(std::io::Error::other("ended")) };
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status.code().unwrap_or_else(|| {
+                            use std::os::unix::process::ExitStatusExt as _;
+                            128 + status.signal().unwrap_or(0)
+                        }));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        pub fn end(&self) {
+            // SAFETY: killpg with a group this tree made; a group already gone is ESRCH, ignored.
+            unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+            if let Some(mut child) = self.child.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod tree {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::process::{Child, Command};
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        TerminateJobObject,
+    };
+
+    pub fn prepare(_cmd: &mut Command) {}
+
+    /// The shell and everything it starts run in one Job Object, ended together.
+    pub struct Tree {
+        job: HANDLE,
+        child: Mutex<Option<Child>>,
+    }
+
+    // SAFETY: the job handle is only used through the Job Object calls, which take any thread.
+    unsafe impl Send for Tree {}
+    unsafe impl Sync for Tree {}
+
+    impl Tree {
+        pub fn new(child: Child) -> Result<Tree, String> {
+            // SAFETY: plain Win32 calls on a handle this function owns; checked for failure.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    let mut child = child;
+                    let _ = child.kill();
+                    return Err("Cannot start the shell: no Job Object".into());
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                // A process the shell starts before this call would be outside the job; PowerShell
+                // starts none that early.
+                AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+                Ok(Tree { job, child: Mutex::new(Some(child)) })
+            }
+        }
+
+        pub fn wait(&self) -> std::io::Result<i32> {
+            loop {
+                {
+                    let mut slot = self.child.lock().unwrap();
+                    let Some(child) = slot.as_mut() else { return Err(std::io::Error::other("ended")) };
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status.code().unwrap_or(1));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        pub fn end(&self) {
+            // SAFETY: the job handle is valid until drop.
+            unsafe { TerminateJobObject(self.job, 1) };
+            if let Some(mut child) = self.child.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            self.end();
+            // SAFETY: closed once, here.
+            unsafe { CloseHandle(self.job) };
+        }
+    }
+}

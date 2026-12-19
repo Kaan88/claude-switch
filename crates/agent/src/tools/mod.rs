@@ -16,13 +16,18 @@ use serde_json::Value;
 
 use crate::store::Loaded;
 
+pub mod bash;
+mod edit;
 mod glob;
 mod grep;
 mod read;
+mod write;
 
+pub use edit::Edit;
 pub use glob::Glob;
 pub use grep::Grep;
 pub use read::Read;
+pub use write::Write;
 
 /// Output of one call. `Err` is shown to the model as the call's error.
 pub type Output = std::result::Result<String, String>;
@@ -83,24 +88,53 @@ pub trait Handler: Send + Sync {
 pub struct Tools {
     cx: Arc<Context>,
     handlers: Vec<Arc<dyn Handler>>,
+    /// Whether Bash is offered, and the variables its commands run without.
+    shell: Option<Vec<String>>,
     definitions: Vec<Tool>,
 }
 
+/// The tools that change something, and so ask first (docs/NATIVE-AGENT-PLAN.md, section 5).
+pub const ASKING: [&str; 3] = ["Write", "Edit", bash::NAME];
+
 impl Tools {
-    pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>) -> Tools {
-        let definitions = handlers
+    pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>, shell: Option<Vec<String>>) -> Tools {
+        let mut definitions: Vec<Tool> = handlers
             .iter()
             .map(|h| {
                 let Value::Object(schema) = h.schema() else { panic!("{} schema is an object", h.name()) };
                 Tool::new(h.name(), h.description(), Arc::new(schema))
             })
             .collect();
-        Tools { cx, handlers, definitions }
+        if shell.is_some() {
+            let Value::Object(schema) = bash::schema() else { unreachable!() };
+            definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(), Arc::new(schema)));
+        }
+        Tools { cx, handlers, shell, definitions }
     }
 
     /// The read-only tools (N3).
     pub fn reading(cx: Arc<Context>) -> Tools {
-        Tools::new(cx, vec![Arc::new(read::Read), Arc::new(grep::Grep), Arc::new(glob::Glob)])
+        Tools::new(cx, vec![Arc::new(read::Read), Arc::new(grep::Grep), Arc::new(glob::Glob)], None)
+    }
+
+    /// All six, in Claude Code's order: Read, Write, Edit, Bash, Grep, Glob. `env_remove` are the
+    /// variables commands run without (Switch's sanitized shell environment).
+    pub fn all(cx: Arc<Context>, env_remove: Vec<String>) -> Tools {
+        Tools::new(
+            cx,
+            vec![
+                Arc::new(read::Read),
+                Arc::new(write::Write),
+                Arc::new(edit::Edit),
+                Arc::new(grep::Grep),
+                Arc::new(glob::Glob),
+            ],
+            Some(env_remove),
+        )
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.definitions.iter().map(|t| t.name.to_string()).collect()
     }
 }
 
@@ -117,6 +151,15 @@ impl ToolProvider<Loaded> for Tools {
         call: CallToolRequestParams,
         _emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
+        if call.name == bash::NAME
+            && let Some(env_remove) = &self.shell
+        {
+            let input = call.arguments.unwrap_or_default();
+            return Ok(match bash::run(&self.cx, &input, env_remove).await {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            });
+        }
         let Some(handler) = self.handlers.iter().find(|h| h.name() == call.name).cloned() else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!("No tool named {}.", call.name))]));
         };

@@ -11,10 +11,12 @@ use oi_kit_agent::machine::{StateMachine, Step};
 use oi_kit_agent::max_turns::MaxTurnsOperation;
 use oi_kit_agent::operation::Emitter;
 use oi_kit_agent::tool::ToolOperation;
+use oi_kit_agent::tool_approval::{ToolApprovalOperation, confirmation_response_message};
 use oi_kit_agent::unhandled_tool_calls::UnhandledToolCallsOperation;
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
+use oi_kit_provider_types::permission::Permission;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
@@ -45,6 +47,15 @@ struct State {
     running: bool,
     cancel: Option<CancellationToken>,
     queue: VecDeque<String>,
+    /// Calls waiting for the user's answer; the turn goes on when every one is answered.
+    asking: Vec<String>,
+}
+
+/// The user's answer to a call that asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Once,
+    Reject,
 }
 
 /// The queue the window drains, and the call that wakes it.
@@ -108,7 +119,7 @@ impl Session {
         let client = provider::build(&config)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file);
-        let tools = Arc::new(Tools::reading(Arc::new(Context::new(config.cwd.clone()))));
+        let tools = Arc::new(Tools::all(Arc::new(Context::new(config.cwd.clone())), config.shell_env_remove.clone()));
         Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state: Mutex::default() }) })
     }
 
@@ -116,7 +127,8 @@ impl Session {
         &self.inner.id
     }
 
-    /// Sends a message. While a turn runs it waits and goes when the turn ends.
+    /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
+    /// for an answer, they are left unrun and the message starts the next turn.
     pub fn send(&self, text: impl Into<String>) {
         let text = text.into();
         let mut state = self.inner.state.lock().unwrap();
@@ -124,32 +136,85 @@ impl Session {
             state.queue.push_back(text);
             return;
         }
+        let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.running = true;
         let cancel = CancellationToken::new();
         state.cancel = Some(cancel.clone());
         drop(state);
         let inner = self.inner.clone();
-        if let Err(e) = inner.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
-            inner.finish(End::Failed {
+        crate::runtime::get().spawn(async move {
+            if unanswered {
+                inner.close_asks().await;
+            }
+            if let Err(e) = inner.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
+                inner.finish(End::Failed {
+                    kind: event::Failure::Other,
+                    message: format!("Could not save the message: {e}"),
+                });
+                return;
+            }
+            inner.run(cancel).await
+        });
+    }
+
+    /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the
+    /// last waiting call is answered, the turn goes on.
+    pub fn answer(&self, id: &str, answer: Answer) {
+        let mut state = self.inner.state.lock().unwrap();
+        let Some(at) = state.asking.iter().position(|a| a == id) else { return };
+        state.asking.remove(at);
+        let permission = match answer {
+            Answer::Once => Permission::AllowOnce,
+            Answer::Reject => Permission::DenyOnce,
+        };
+        if let Err(e) = self.inner.store.append(confirmation_response_message(id, permission)) {
+            state.asking.clear();
+            drop(state);
+            self.inner.finish(End::Failed {
                 kind: event::Failure::Other,
-                message: format!("Could not save the message: {e}"),
+                message: format!("Could not save the answer: {e}"),
             });
             return;
         }
+        if !state.asking.is_empty() {
+            return;
+        }
+        state.running = true;
+        let cancel = CancellationToken::new();
+        state.cancel = Some(cancel.clone());
+        drop(state);
+        let inner = self.inner.clone();
         crate::runtime::get().spawn(async move { inner.run(cancel).await });
     }
 
-    /// Stops the running turn. Messages waiting behind it come back as [`Event::Unsent`].
+    /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
+    /// behind the turn come back as [`Event::Unsent`].
     pub fn stop(&self) {
         let mut state = self.inner.state.lock().unwrap();
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
         let unsent: Vec<String> = state.queue.drain(..).collect();
+        let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
+        if asking {
+            state.running = true;
+        }
         drop(state);
         if !unsent.is_empty() {
             self.inner.events.push([Event::Unsent(unsent)]);
         }
+        if asking {
+            let inner = self.inner.clone();
+            crate::runtime::get().spawn(async move {
+                inner.close_asks().await;
+                inner.finish(End::Stopped);
+            });
+        }
+    }
+
+    /// Whether calls wait for an answer.
+    pub fn is_asking(&self) -> bool {
+        !self.inner.state.lock().unwrap().asking.is_empty()
     }
 
     pub fn is_running(&self) -> bool {
@@ -189,7 +254,14 @@ impl Inner {
     async fn run(self: Arc<Self>, mut cancel: CancellationToken) {
         loop {
             let end = self.turn(cancel.clone()).await;
-            self.events.push([Event::Idle(end)]);
+            if end.is_none() {
+                // Calls wait for an answer: the turn is paused, not over.
+                let mut state = self.state.lock().unwrap();
+                state.running = false;
+                state.cancel = None;
+                return;
+            }
+            self.events.push([Event::Idle(end.unwrap())]);
             let next = {
                 let mut state = self.state.lock().unwrap();
                 match state.queue.pop_front() {
@@ -220,15 +292,26 @@ impl Inner {
         }
     }
 
-    /// One user turn: the machine runs until the model stops or the turn is stopped.
-    async fn turn(&self, cancel: CancellationToken) -> End {
+    /// Answers every call that waits as left unrun (the machine's own "interrupted" result), so
+    /// the history stays whole.
+    async fn close_asks(&self) {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let _ = self.turn(cancel).await;
+    }
+
+    /// One user turn: the machine runs until the model stops, the turn is stopped, or calls wait
+    /// for an answer (`None`: the asks are out as events).
+    async fn turn(&self, cancel: CancellationToken) -> Option<End> {
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
             InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
                 Arc::new(crate::machine::Preparer { system: self.config.system_prompt.clone() }),
             );
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
+        let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy));
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
+            Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
@@ -252,14 +335,21 @@ impl Inner {
         drop(machine);
         let _ = forward.await;
         if cancel.is_cancelled() {
-            return End::Stopped;
+            return Some(End::Stopped);
         }
         match result {
             Ok(loaded) => {
                 use oi_kit_agent::machine::MachineSession;
-                event::end_of(loaded.conversation().and_then(|c| c.last()))
+                let conversation = loaded.conversation()?;
+                let asks = crate::approval::pending(conversation);
+                if !asks.is_empty() {
+                    self.state.lock().unwrap().asking = asks.iter().map(|a| a.id.clone()).collect();
+                    self.events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
+                    return None;
+                }
+                Some(event::end_of(conversation.last()))
             }
-            Err(e) => End::Failed { kind: event::Failure::Other, message: e.to_string() },
+            Err(e) => Some(End::Failed { kind: event::Failure::Other, message: e.to_string() }),
         }
     }
 }
