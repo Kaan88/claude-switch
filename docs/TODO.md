@@ -102,7 +102,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   needs his PC, and the loopback path `/auth/callback` is a guess OpenAI's docs did not name. Not done: the ID token's
   signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
 - **Native agent M5, long sessions, in and out, retirement** (roadmap M5). L1 (compaction) waits on decision E2. Done:
-  L5 (WebFetch: one page as text, HTML as Markdown, cut at 100000 characters; it asks first like a command).
+  L5 (WebFetch: one page as text, HTML as Markdown, cut at 100000 characters; it asks first like a command). L6 (skills from Claude Code's
+  folders, `~/.claude/skills/<name>/SKILL.md` and the project's, as E4 chose: the Skill tool lists them and loads one
+  without asking; a project's hides a user's of the same name).
 - **Flaky agent test** (found 2026-12-19 while building M4 A2). `a_message_sent_the_moment_the_asks_arrive_starts_
   the_next_turn` (crates/agent/tests/write_tools.rs) failed once in seven full runs of the agent's tests on Linux,
   under load, and not in 25 runs of its own file. The failure text was not kept. Look for a race between `send`

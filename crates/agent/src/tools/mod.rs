@@ -129,6 +129,8 @@ pub struct Tools {
     mcp: Option<Arc<crate::mcp::Mcp>>,
     /// An agent file's tool list, which MCP tools are held to as well.
     only: Option<Vec<String>>,
+    /// The skills the Skill tool loads; none: no Skill tool.
+    skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
@@ -152,7 +154,7 @@ impl Tools {
             let Value::Object(schema) = bash::schema() else { unreachable!() };
             definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(), Arc::new(schema)));
         }
-        Tools { cx, handlers, shell, definitions, subagents: None, mcp: None, only: None }
+        Tools { cx, handlers, shell, definitions, subagents: None, mcp: None, only: None, skills: Vec::new() }
     }
 
     /// The read-only tools (N3).
@@ -210,6 +212,17 @@ impl Tools {
         self
     }
 
+    /// Adds the Skill tool, after the session's own tools, when there are skills (M5 L6).
+    pub(crate) fn with_skills(mut self, skills: Vec<crate::skills::SkillFile>) -> Tools {
+        if skills.is_empty() || self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == crate::skills::NAME)) {
+            return self;
+        }
+        let Value::Object(schema) = crate::skills::schema(&skills) else { unreachable!() };
+        self.definitions.push(Tool::new(crate::skills::NAME, crate::skills::description(&skills), Arc::new(schema)));
+        self.skills = skills;
+        self
+    }
+
     /// Adds the MCP servers' tools, which come after the session's own.
     pub(crate) fn with_mcp(mut self, mcp: Arc<crate::mcp::Mcp>) -> Tools {
         self.mcp = Some(mcp);
@@ -259,6 +272,13 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(mcp) = &self.mcp
         {
             return Ok(mcp.call(&call.name, call.arguments, request_id).await);
+        }
+        if call.name == crate::skills::NAME && !self.skills.is_empty() {
+            let input = call.arguments.unwrap_or_default();
+            return Ok(match crate::skills::run(&self.skills, &input) {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            });
         }
         if call.name == crate::subagents::NAME
             && let Some(subagents) = &self.subagents
