@@ -266,6 +266,52 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
 }
 
 #[test]
+fn a_queued_message_goes_in_after_the_steps_results_or_comes_back() {
+    let dir = tempfile_dir("steer");
+    let todo = json!({"todos": [{"content": "Look", "status": "in_progress", "activeForm": "Looking"}]});
+    let (gate, open_gate) = mpsc::channel::<()>();
+    let model = FakeModel::start(vec![
+        Reply::Gate(
+            open_gate,
+            Box::new(fake::anthropic_turn(&[], &[Call("t1", "TodoWrite", todo.clone())], Tokens::default())),
+        ),
+        fake::anthropic_turn(&[], &[Call("t2", "TodoWrite", todo)], Tokens::default()),
+        answer("Tabs it is."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Tidy the file");
+    pane.send(2, "msg-2", "use tabs");
+    pane.send(3, "msg-3", "never mind");
+    pane.drain();
+    assert!(pane.port.send(Command::TakeBack { operation: 4, id: "msg-3".into() }));
+    pane.drain();
+    assert_eq!(pane.put_back, vec!["never mind".to_owned()]);
+    gate.send(()).unwrap();
+    pane.until("done", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "Tabs it is."))
+    });
+    assert!(pane.status.outgoing.is_empty(), "{:?}", pane.status.outgoing);
+    let prompts: Vec<_> = pane
+        .kinds()
+        .into_iter()
+        .filter_map(|k| match k {
+            ItemKind::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, vec!["Tidy the file", "use tabs"]);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 3, "one turn, three calls");
+    assert!(requests[1].json()["messages"].to_string().contains("use tabs"));
+    assert!(!requests[2].json()["messages"].to_string().contains("never mind"));
+    // Once in, it stays in.
+    assert!(pane.port.send(Command::TakeBack { operation: 5, id: "msg-2".into() }));
+    pane.drain();
+    assert_eq!(pane.put_back.len(), 1);
+}
+
+#[test]
 fn commands_only_opencode_has_are_refused_with_their_text_put_back() {
     let dir = tempfile_dir("refuse");
     let model = FakeModel::start(Vec::new());

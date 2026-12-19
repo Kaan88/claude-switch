@@ -186,15 +186,23 @@ impl Inner {
             }
             Command::TakeBack { operation, id } => {
                 self.ack(operation);
-                let held = self.status.outgoing.iter().position(|o| o.id == id && o.state != SendState::Queued);
-                match held {
-                    Some(i) => {
-                        let o = self.status.outgoing.remove(i);
-                        self.early.push(Update::PutBack { id: o.id, text: o.text });
-                        self.status_changed = true;
-                    }
-                    None => self.notice("A queued message goes in after this step; press Stop to take it back."),
+                let Some(i) = self.status.outgoing.iter().position(|o| o.id == id) else { return };
+                let o = &self.status.outgoing[i];
+                // A queued message is still in the session's queue until the step's results are
+                // in; one that already went in cannot come back.
+                let back = match o.state {
+                    SendState::Queued => self.session.take_back(&o.text.full),
+                    SendState::Sending => false,
+                    _ => true,
+                };
+                if !back {
+                    self.notice("That message already went in, so it can't be taken back.");
+                    return;
                 }
+                let o = self.status.outgoing.remove(i);
+                self.waiting.retain(|(w, _)| *w != o.id);
+                self.early.push(Update::PutBack { id: o.id, text: o.text });
+                self.status_changed = true;
             }
             Command::Adopt { operation, unsent } => {
                 self.ack(operation);

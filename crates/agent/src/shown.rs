@@ -62,7 +62,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
         for (j, content) in message.content.iter().enumerate() {
             let kind = match content {
                 MessageContent::Text(t) if message.role == Role::User && !t.text.is_empty() => {
-                    ShownKind::Prompt(t.text.clone())
+                    ShownKind::Prompt(crate::steer::unwrap(&t.text).to_owned())
                 }
                 MessageContent::Text(t) if message.role == Role::Assistant && !t.text.is_empty() => {
                     ShownKind::Answer(t.text.clone())

@@ -40,7 +40,7 @@ struct Inner {
     store: Store,
     tools: Arc<Tools>,
     events: Events,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
@@ -132,7 +132,7 @@ impl Session {
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file);
         let tools = Arc::new(Tools::all(Arc::new(Context::new(config.cwd.clone())), config.shell_env_remove.clone()));
-        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state: Mutex::default() }) })
+        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state: Arc::default() }) })
     }
 
     pub fn id(&self) -> &str {
@@ -254,6 +254,18 @@ impl Session {
         }
     }
 
+    /// Takes a message back from those waiting behind the turn. False when it already went in.
+    pub fn take_back(&self, text: &str) -> bool {
+        let mut state = self.inner.state.lock().unwrap();
+        match state.queue.iter().position(|t| t == text) {
+            Some(at) => {
+                state.queue.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether calls wait for an answer.
     pub fn is_asking(&self) -> bool {
         !self.inner.state.lock().unwrap().asking.is_empty()
@@ -359,12 +371,15 @@ impl Inner {
             );
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
         let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy));
+        let state = self.state.clone();
+        let take: crate::steer::Take = Arc::new(move || state.lock().unwrap().queue.drain(..).collect());
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
+            Step::Operation(Arc::new(crate::steer::Steer { take })),
             Step::Inference(Arc::new(runner)),
         ];
         let machine = StateMachine::new(steps, cancel.clone());
