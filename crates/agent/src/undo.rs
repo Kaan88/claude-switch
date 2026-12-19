@@ -189,6 +189,18 @@ impl Undo {
         &undo.dir
     }
 
+    /// The files the turn of prompt `anchor` changed, each with its content before the turn
+    /// (`None`: there was none), in the order first changed.
+    pub fn turn_files(&self, anchor: &str) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .iter()
+            .filter(|e| e.anchor == anchor)
+            .map(|e| (e.path.clone(), e.before.as_ref().and_then(|b| std::fs::read(self.blob_path(b)).ok())))
+            .collect()
+    }
+
     pub fn staged(&self) -> Option<Staged> {
         self.state.lock().unwrap().staged.clone()
     }

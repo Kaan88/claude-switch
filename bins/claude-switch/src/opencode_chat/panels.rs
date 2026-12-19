@@ -21,8 +21,8 @@ use crate::opencode_chat::types::ModelRef;
 
 const MAX_MCP_SERVERS: usize = 128;
 const MAX_TODOS: usize = 256;
-const MAX_DIFF_FILES: usize = 256;
-const MAX_PATCH_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_DIFF_FILES: usize = 256;
+pub(crate) const MAX_PATCH_BYTES: usize = 512 * 1024;
 pub(super) const MAX_CHILDREN_PER_PAGE: usize = 64;
 const MAX_CHILD_PAGES: usize = 8;
 
