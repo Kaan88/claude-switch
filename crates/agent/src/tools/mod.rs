@@ -21,12 +21,14 @@ mod edit;
 mod glob;
 mod grep;
 mod read;
+mod todo;
 mod write;
 
 pub use edit::Edit;
 pub use glob::Glob;
 pub use grep::Grep;
 pub use read::Read;
+pub use todo::TodoWrite;
 pub use write::Write;
 
 /// Output of one call. `Err` is shown to the model as the call's error.
@@ -117,7 +119,7 @@ impl Tools {
         Tools::new(cx, vec![Arc::new(read::Read), Arc::new(grep::Grep), Arc::new(glob::Glob)], None)
     }
 
-    /// All six, in Claude Code's order: Read, Write, Edit, Bash, Grep, Glob. `env_remove` are the
+    /// All seven, in Claude Code's order: Read, Write, Edit, Bash, Grep, Glob, TodoWrite. `env_remove` are the
     /// variables commands run without (Switch's sanitized shell environment).
     pub fn all(cx: Arc<Context>, env_remove: Vec<String>) -> Tools {
         Tools::new(
@@ -128,6 +130,7 @@ impl Tools {
                 Arc::new(edit::Edit),
                 Arc::new(grep::Grep),
                 Arc::new(glob::Glob),
+                Arc::new(todo::TodoWrite),
             ],
             Some(env_remove),
         )
