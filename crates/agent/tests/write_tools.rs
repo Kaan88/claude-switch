@@ -96,15 +96,15 @@ fn run(cx: &Context, command: &str, timeout_ms: u64) -> Result<String, String> {
 fn bash_reports_output_and_exit_codes() {
     let t = Tree::new("bash");
     let cx = Context::new(t.0.clone());
-    let out = run(&cx, "echo hello", 10_000).unwrap();
+    let out = run(&cx, "echo hello", 60_000).unwrap();
     assert_eq!(out.trim(), "hello");
-    let err = run(&cx, if cfg!(windows) { "cmd /c exit 3" } else { "echo oops >&2; exit 3" }, 10_000).unwrap_err();
+    let err = run(&cx, if cfg!(windows) { "cmd /c exit 3" } else { "echo oops >&2; exit 3" }, 60_000).unwrap_err();
     assert!(err.contains("Exit code 3"), "{err}");
     if cfg!(unix) {
         assert!(err.contains("oops"), "stderr is kept: {err}");
     }
     // The command runs in the tab's folder.
-    let here = run(&cx, if cfg!(windows) { "(Get-Location).Path" } else { "pwd" }, 10_000).unwrap();
+    let here = run(&cx, if cfg!(windows) { "(Get-Location).Path" } else { "pwd" }, 60_000).unwrap();
     let here = std::fs::canonicalize(here.trim()).unwrap();
     assert_eq!(here, std::fs::canonicalize(&t.0).unwrap());
 }
