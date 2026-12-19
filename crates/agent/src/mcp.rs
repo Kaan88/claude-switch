@@ -87,6 +87,11 @@ fn clean(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
 }
 
+/// What the names of `server`'s tools start with in a session, before the `__` and the tool.
+pub fn tool_prefix(server: &str) -> String {
+    format!("{PREFIX}{}", clean(server))
+}
+
 impl Mcp {
     pub(crate) fn new(session: &str, cwd: PathBuf, specs: Vec<ServerSpec>, env_remove: Vec<String>) -> Mcp {
         let servers = specs
@@ -232,6 +237,8 @@ async fn connect(
     }
     let env: HashMap<_, _> = spec.env.iter().cloned().collect();
     command.envs(env);
+    #[cfg(unix)]
+    crate::orphans::register(command.as_std_mut());
     let ctx = ConnectContext {
         timeout: CALL_LIMIT,
         client_name: "claude-switch".into(),

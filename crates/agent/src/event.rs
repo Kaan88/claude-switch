@@ -20,6 +20,9 @@ pub enum Event {
     Idle(End),
     /// Messages sent while a turn ran that were not sent because the turn was stopped.
     Unsent(Vec<String>),
+    /// This many sent messages went into the conversation, in the order they were sent: one that
+    /// started a turn, or ones the running turn took between two steps. Before that turn's `Idle`.
+    Taken(usize),
     /// A call waits for the user's answer (`Session::answer`). Several come in the order made;
     /// the turn goes on once all are answered.
     Ask { id: String, name: String, input: serde_json::Value },

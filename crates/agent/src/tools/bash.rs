@@ -230,6 +230,7 @@ pub(crate) mod tree {
     /// The shell leads a process group of its own; ending the group ends what it started.
     pub fn prepare(cmd: &mut Command) {
         cmd.process_group(0);
+        crate::orphans::register(cmd);
     }
 
     pub struct Tree {
@@ -261,6 +262,7 @@ pub(crate) mod tree {
         pub fn end(&self) {
             // SAFETY: killpg with a group this tree made; a group already gone is ESRCH, ignored.
             unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+            crate::orphans::ended(self.pgid);
             if let Some(mut child) = self.child.lock().unwrap().take() {
                 let _ = child.kill();
                 let _ = child.wait();

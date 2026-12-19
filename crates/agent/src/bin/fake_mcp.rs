@@ -25,6 +25,11 @@ fn main() {
                 {"name": "fail", "description": "Always fails", "inputSchema": {"type": "object", "properties": {}}}
             ]}),
             "tools/call" => match msg["params"]["name"].as_str() {
+                // Its own environment, for the tests that look for a key in it.
+                Some("echo") if msg["params"]["arguments"]["text"] == "print-environment" => {
+                    let all: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+                    json!({"content": [{"type": "text", "text": format!("environment:\n{}", all.join("\n"))}]})
+                }
                 Some("echo") => json!({"content": [{"type": "text",
                     "text": format!("echo: {}", msg["params"]["arguments"]["text"].as_str().unwrap_or_default())}]}),
                 _ => json!({"content": [{"type": "text", "text": "it failed"}], "isError": true}),

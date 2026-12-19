@@ -227,6 +227,7 @@ impl Session {
     ) -> anyhow::Result<Session> {
         let id = id.into();
         let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+        let history = history.without_key(&config.api_key);
         Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
     }
 
@@ -291,6 +292,7 @@ impl Session {
         }
         tools = tools.with_skills(crate::skills::load(&config.cwd, config.claude_home.as_deref()));
         tools = tools.with_search(config.search.clone());
+        tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
         {
             let events = events.clone();
@@ -446,6 +448,21 @@ impl Session {
         self.inner.tools.context().shells.list()
     }
 
+    /// Ends every background shell that still runs.
+    pub fn end_shells(&self) {
+        self.inner.tools.context().shells.end_all();
+    }
+
+    /// The tools offered to the model, by name; the MCP servers' are known once they started.
+    pub fn tool_names(&self) -> Vec<String> {
+        let mut names = self.inner.tools.names();
+        if let Some(m) = &self.inner.config.shared_mcp {
+            let without = &self.inner.config.tools_without;
+            names.extend(m.tools().into_iter().map(|t| t.name.to_string()).filter(|n| !without.contains(n)));
+        }
+        names
+    }
+
     /// Another handle on this session.
     pub(crate) fn handle(&self) -> Session {
         Session { inner: self.inner.clone() }
@@ -526,7 +543,9 @@ impl Session {
         state.running = true;
         let cancel = CancellationToken::new();
         state.cancel = Some(cancel.clone());
+        self.inner.events.queue(Event::Taken(1));
         drop(state);
+        self.inner.events.wake();
         let inner = self.inner.clone();
         crate::runtime::get().spawn(async move {
             if unanswered {
@@ -735,8 +754,11 @@ impl Inner {
         let mut state = self.state.lock().unwrap();
         state.running = false;
         state.cancel = None;
-        state.queue.clear();
+        let unsent: Vec<String> = state.queue.drain(..).map(|p| p.text).collect();
         drop(state);
+        if !unsent.is_empty() {
+            self.events.push([Event::Unsent(unsent)]);
+        }
         self.events.push([Event::Idle(end)]);
     }
 
@@ -765,6 +787,9 @@ impl Inner {
                 // the session no longer running (when nothing was queued), and a message sent now
                 // starts its turn after this Idle, not before it. The wake comes once it is let go.
                 self.events.queue(Event::Idle(end.unwrap()));
+                if next.is_some() {
+                    self.events.queue(Event::Taken(1));
+                }
                 next
             };
             self.events.wake();
@@ -807,7 +832,14 @@ impl Inner {
             folder_calls: self.tools.cx.folder_calls(),
         }));
         let state = self.state.clone();
-        let take: crate::steer::Take = Arc::new(move || state.lock().unwrap().queue.drain(..).collect());
+        let taken = self.events.clone();
+        let take: crate::steer::Take = Arc::new(move || {
+            let prompts: Vec<Prompt> = state.lock().unwrap().queue.drain(..).collect();
+            if !prompts.is_empty() {
+                taken.push([Event::Taken(prompts.len())]);
+            }
+            prompts
+        });
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),

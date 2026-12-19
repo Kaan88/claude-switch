@@ -100,6 +100,16 @@ impl Shells {
         self.list.lock().unwrap().iter().find(|b| b.id == id).cloned()
     }
 
+    /// Ends every shell that still runs.
+    pub fn end_all(&self) {
+        let running: Vec<_> =
+            self.list.lock().unwrap().iter().filter(|b| b.end.lock().unwrap().is_none()).cloned().collect();
+        for shell in running {
+            shell.killed.store(true, Ordering::SeqCst);
+            shell.tree.end();
+        }
+    }
+
     /// Starts `command` in the background and answers with its id.
     pub(crate) fn start(
         self: &Arc<Self>,

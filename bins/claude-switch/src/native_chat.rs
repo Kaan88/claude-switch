@@ -746,7 +746,7 @@ impl Inner {
         match e {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
-            Event::ToolCall { .. } | Event::ToolResult { .. } => {}
+            Event::ToolCall { .. } | Event::ToolResult { .. } | Event::Taken(_) => {}
             Event::Usage(u) => {
                 self.meter.tokens.store(u.input + u.output, std::sync::atomic::Ordering::Relaxed);
                 let context = &mut self.status.panels.context;

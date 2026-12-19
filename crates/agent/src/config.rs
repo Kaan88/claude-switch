@@ -73,6 +73,19 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Keys shorter than this are not looked for in text: taking them out would cut ordinary words.
+const SHORTEST_KEY: usize = 8;
+
+/// A line of JSON with the key taken out wherever a string holds it; `None` when none does.
+pub fn redact(line: &str, key: &str) -> Option<String> {
+    if key.len() < SHORTEST_KEY {
+        return None;
+    }
+    let quoted = serde_json::to_string(key).ok()?;
+    let escaped = &quoted[1..quoted.len() - 1];
+    line.contains(escaped).then(|| line.replace(escaped, "[key removed]"))
+}
+
 /// The smallest `max_tokens` sent: below 32000 the gateway cuts the visible answer at about four
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
@@ -111,6 +124,9 @@ pub struct Config {
     pub child: bool,
     /// Only these tools, by name (an agent file's `tools`); `None` is all.
     pub tools_only: Option<Vec<String>>,
+    /// These tools, by name, are not offered (the headless binary's `--disallowedTools`, and the
+    /// question form, which nobody answers there).
+    pub tools_without: Vec<String>,
     /// The home folder whose `.claude/agents` holds the user's agent files; `None` reads only the
     /// project's.
     pub claude_home: Option<PathBuf>,
@@ -143,6 +159,7 @@ impl Config {
             subagent_models: Vec::new(),
             child: false,
             tools_only: None,
+            tools_without: Vec::new(),
             claude_home: crate::commands::home(),
             mcp_servers: Vec::new(),
             shared_mcp: None,
