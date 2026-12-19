@@ -76,7 +76,7 @@ work while the conversation still fits.
   whether the model knows. `news.rs` makes the message from what ended and was not told. Nothing of
   it is in the queue of the user's messages, so Stop cannot give it back as unsent text.
 - `session.rs` decides when: `Steer` between two steps, the end of a turn, or `wake_soon` at rest.
-  After an answer of the user the news waits one step, so it never stands beside the answer.
+  After an answer in the user's words the news waits one step, so it never stands beside the answer.
 - The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
   readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
 - When a session opens, its conversation is read for work whose end is not in it.

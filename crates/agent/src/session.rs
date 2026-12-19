@@ -111,8 +111,8 @@ struct State {
     quiet: bool,
     /// The session was closed.
     closed: bool,
-    /// The turn goes on from an answer of the user: news waits for a later step, so the model does
-    /// not read it as part of the answer.
+    /// The turn goes on from words of the user (a question's answer, a reason for a no): news waits
+    /// for a later step, so the model does not read it as part of them.
     answered: bool,
     /// News a turn took, until it is known to be saved: the message's id and what it told of.
     carried: Vec<(String, Vec<Arc<Background>>)>,
@@ -625,6 +625,7 @@ impl Session {
             return;
         }
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
+        state.answered = false;
         state.quiet = false;
         let cancel = state.start();
         drop(state);
@@ -651,6 +652,7 @@ impl Session {
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return };
         state.asking.remove(at);
+        state.answered |= !matches!(answer, Answer::Once | Answer::Reject);
         let permission = match answer {
             Answer::Once => Permission::AllowOnce,
             Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) => Permission::DenyOnce,
@@ -686,7 +688,6 @@ impl Session {
             return;
         }
         state.quiet = false;
-        state.answered = true;
         let cancel = state.start();
         drop(state);
         let inner = self.inner.clone();

@@ -138,6 +138,14 @@ fn sent(model: &FakeModel, n: usize) -> String {
     model.model_requests()[n].json()["messages"].to_string()
 }
 
+/// What request `n` tells of background work: only those messages, since the commands themselves
+/// hold the words they will write.
+fn news(model: &FakeModel, n: usize) -> String {
+    let body = model.model_requests()[n].json();
+    let texts = body["messages"].as_array().unwrap().iter().flat_map(|m| m["content"].as_array().unwrap());
+    texts.filter_map(|c| c["text"].as_str()).filter(|t| t.contains("<task-notification>")).collect()
+}
+
 #[test]
 fn the_end_of_a_command_starts_a_turn_in_an_idle_session() {
     let model =
@@ -149,7 +157,7 @@ fn the_end_of_a_command_starts_a_turn_in_an_idle_session() {
     t.go("a");
     t.turns(2);
     assert_eq!((t.wakes(), model.model_requests().len()), (1, 3));
-    let news = sent(&model, 2);
+    let news = news(&model, 2);
     for part in ["<task-id>bash_1</task-id>", "work b1", "exit code 3", "built it", "not a message from the user"] {
         assert!(news.contains(part), "{part}: {news}");
     }
@@ -179,9 +187,10 @@ fn a_running_turn_hears_of_it_after_the_current_tool() {
     t.turns(1);
     t.calm();
     assert_eq!((t.idles(), t.wakes(), model.model_requests().len()), (1, 0, 3), "{:?}", t.events);
+    let news = news(&model, 2);
+    assert!(news.starts_with("<system-reminder>\n<task-notification>") && news.contains("built it"), "{news}");
     let last = sent(&model, 2);
-    assert!(last.contains("<system-reminder>\\n<task-notification>") && last.contains("built it"), "{last}");
-    assert!(last.find("looked").unwrap() < last.find("<task-notification>").unwrap(), "after the results: {last}");
+    assert!(last.find("looked\\r\\n").or(last.find("looked\\n")).unwrap() < last.find("<task-notification>").unwrap());
 }
 
 #[test]
@@ -195,7 +204,7 @@ fn several_endings_at_once_make_one_message() {
     t.turns(2);
     t.calm();
     assert_eq!((t.wakes(), model.model_requests().len()), (1, 3));
-    let news = sent(&model, 2);
+    let news = news(&model, 2);
     assert!(news.contains("<task-id>bash_1<") && news.contains("<task-id>bash_2<"), "{news}");
     assert_eq!(t.background().len(), 2);
 }
@@ -208,11 +217,14 @@ fn a_command_at_its_time_limit_moves_to_the_background_and_its_end_is_told() {
     t.s.send("build");
     t.turns(1);
     let moved = sent(&model, 1);
-    assert!(moved.contains("was moved to the background with ID: bash_1") && !moved.contains("late"), "{moved}");
+    assert!(
+        moved.contains("was moved to the background with ID: bash_1") && moved.contains("(no output yet)"),
+        "{moved}"
+    );
     assert_eq!(t.s.shells()[0].ended, None, "it was not ended");
     t.go("a");
     t.turns(2);
-    assert!(sent(&model, 2).contains("late"));
+    assert!(news(&model, 2).contains("late"));
     assert_eq!(t.s.shells()[0].ended.as_ref().unwrap().0, Ending::Exit(0));
 }
 
@@ -263,8 +275,9 @@ fn after_stop_the_news_waits_for_the_next_message() {
     assert!(!t.events.iter().any(|e| matches!(e, Event::Unsent(_))), "nothing of it comes back as the user's text");
     t.s.send("and now?");
     t.turns(2);
-    let news = sent(&model, 2);
-    assert!(news.find("built it").unwrap() < news.find("and now?").unwrap(), "{news}");
+    assert!(news(&model, 2).contains("built it"));
+    let last = sent(&model, 2);
+    assert!(last.find("<task-notification>").unwrap() < last.find("and now?").unwrap(), "{last}");
 }
 
 #[test]
@@ -287,7 +300,7 @@ fn a_waiting_question_is_answered_before_the_news_comes() {
     t.s.answer("q1", Answer::Reply("A".into()));
     t.turns(2);
     assert!(!sent(&model, 2).contains("<task-notification>"), "not beside the user's answer");
-    assert!(sent(&model, 3).contains("built it") && t.wakes() == 1);
+    assert!(news(&model, 3).contains("built it") && t.wakes() == 1);
 }
 
 #[test]
@@ -312,7 +325,7 @@ fn after_a_failed_call_no_turn_starts_by_itself() {
         assert_eq!((t.wakes(), model.model_requests().len()), (1, 3), "{status}");
         t.s.send("go on");
         t.turns(3);
-        let news = sent(&model, 3);
+        let news = news(&model, 3);
         assert!(news.contains("built it") && news.contains("and this"), "{news}");
     }
 }
@@ -339,7 +352,7 @@ fn a_staged_undo_is_not_made_final_by_news() {
     assert!(t.wakes() == 0 && t.s.staged().is_some());
     t.s.redo(false).unwrap();
     t.turns(3);
-    assert!(sent(&model, 3).contains("built it") && sent(&model, 3).contains("hi"));
+    assert!(news(&model, 3).contains("built it") && sent(&model, 3).contains("\"hi\""));
 }
 
 #[test]
@@ -364,9 +377,9 @@ fn a_session_reopened_after_its_command_died_is_told_and_waits_for_nothing() {
     assert_eq!((t.wakes(), model.model_requests().len()), (0, 3), "opening a session starts nothing");
     t.s.send("well?");
     t.turns(1);
-    let news = sent(&model, 3);
-    assert!(news.contains("work b1\\\" ended when the session was closed"), "{news}");
-    assert!(!news.contains("work b2\\\" ended when"), "its end was told before: {news}");
+    let news = news(&model, 3);
+    assert!(news.contains("work b1\" ended when the session was closed"), "{news}");
+    assert!(!news.contains("work b2\" ended when"), "its end was told before: {news}");
     // Told once, and the new command has an ID of its own.
     t.s.send("again");
     t.turns(2);
@@ -423,10 +436,10 @@ fn workers_jobs_outlast_the_turn_and_each_answer_comes_back() {
     assert_eq!(t.wakes(), 0, "the agent cancelled the third itself");
     std::fs::write(dir.join("job_1-build.done"), "All tests pass.").unwrap();
     t.turns(3);
-    assert!(sent(&model, 4).contains("All tests pass.") && !sent(&model, 4).contains("Two findings."));
+    assert!(news(&model, 4).contains("All tests pass.") && !news(&model, 4).contains("Two findings."));
     std::fs::write(dir.join("job_2-review.done"), "Two findings.").unwrap();
     t.turns(4);
-    assert!(sent(&model, 5).contains("Two findings."));
+    assert!(news(&model, 5).contains("Two findings."));
     assert_eq!(t.wakes(), 2);
 }
 
@@ -447,8 +460,8 @@ fn a_job_running_when_the_session_closed_can_be_found_again() {
     let mut t = open_with(&model, &dir, |c| c.mcp_servers = vec![bridge(&dir)]);
     t.s.send("well?");
     t.turns(1);
-    let news = sent(&model, 2);
-    assert!(news.contains("cliworkers result job_1-build\\\" ended when the session was closed"), "{news}");
+    let news = news(&model, 2);
+    assert!(news.contains("cliworkers result job_1-build\" ended when the session was closed"), "{news}");
     assert!(news.contains("keeps its answer under its job ID"), "{news}");
     assert!(sent(&model, 3).contains("All tests pass."));
 }
