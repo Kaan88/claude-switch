@@ -98,8 +98,30 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 
 **No new features until native tabs are stable on Windows** (owner, 2026-12-20). What is already
 under way is finished: the Windows sandbox (on Microsoft's MXC), the headless binary, the cold wait
-per endpoint, and all of oi-kit's model providers. One exception, agreed the same day: global
-instructions and skills of Switch's own (E13).
+per endpoint, and all of oi-kit's model providers. Agreed on the same day for the first usable version:
+
+- **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
+  must be added in first version."
+- **Global instructions and skills folders of Switch's own** (E13), Claude's as the fallback; 64 KiB of
+  project instructions, with a notice when a file is cut or grows long.
+- **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
+  `instructions` ([#64542](https://github.com/anomalyco/opencode/pull/64542)). Measured first, fixed if so.
+
+This makes an **almost feature-complete test build**, which the owner wants first. Optimizations wait for the
+stable version: the memory round, the comparison with OpenCode 2.6's Rust desktop app and the code to
+borrow are in `OPENCODE-BORROW.md`, with a Fable research pass before they start.
+
+**The test is real work** (owner, 2026-12-20): the development of Switch itself goes on in a native tab of the test
+build. What that needs, to be checked before the move:
+
+- a handover from the Claude tab into a native tab ("In native agent"), Claude and GPT through the gateway;
+- the claude-workers bridge, with jobs of up to 4 hours: started, messaged, cancelled, and the agent woken by their
+  answers (a call to an MCP server ends after 10 minutes today);
+- subagents on another model, skills, the global and project instructions;
+- the owner's standing rules for Switch: they are in Claude Code's memory folder, which native tabs do not read, so
+  they go into this repository's `AGENTS.md`;
+- the test build in a folder of its own, so that building Switch never replaces or ends the running one;
+- the way back: the session handed over to a Claude tab if the test build fails.
 
 ### After native tabs are stable on Windows
 
@@ -113,12 +135,12 @@ auto mode is not offered and commands ask. The current sandbox stays until then.
 
 ### Candidates from OpenCode, for later
 
-None is agreed; the owner picks once native tabs are stable. Read on 2026-12-20 from the docs, releases
+None is agreed; the owner picks once native tabs are stable (number 1, waking the agent, moved to the
+first version; see M6). Read on 2026-12-20 from the docs, releases
 and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is from reading our code.
 
 | | Candidate | Today in native tabs | Source |
 |---|---|---|---|
-| 1 | Wake the agent when a background command, subagent or worker job ends; a timed-out command moves to the background | The panel updates, the agent is not told; a timed-out command is killed | [#63699](https://github.com/anomalyco/opencode/pull/63699) |
 | 2 | Goals, with a separate reviewer that says when the goal is met | Only in Claude tabs | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
 | 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Task blocks and is one-shot | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
 | 4 | `/btw`: a side question that is not added to the conversation | Only in Claude tabs. Check that it does not restart the gateway's kept process | [docs](https://opencode.ai/docs/cli/tui) |
