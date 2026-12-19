@@ -59,8 +59,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows), N1 (model
   client and loop; the owner still records the two fixtures with `examples/record.rs`), N2 (history), N3 (Read, Grep,
   Glob), N4 (Write, Edit, Bash, asking first), N5 (system prompt), N6 (settings and keys), N7 (the native tab), N8
-  (handover in place). Built on branches and waiting for their turn: N9 to N9 (`native/n9-memory` ..
-  `native/n9-memory`).
+  (handover in place), N9 (the sampler; the numbers are the owner's). The memory comparison is the owner's to run on
+  his PC (steps in the plan, section 7).
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
@@ -498,6 +498,8 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Native agent N9: the memory sampler** (2026-12-19, `tools/agent-mem.ps1`). The steps for the owner's PC are in
+  the plan, section 7; the numbers are still to be taken.
 - **Native agent N8: handover in place** (2026-12-19, `native_chat_tab.rs`). Written by the tab's own model, at the
   Handovers point or from the tab's menu, continued in a new session in the same tab.
 - **Native agent N7: the native tab** (2026-12-19, `native_chat.rs`, `native_chat_tab.rs`). The OpenCode chat pane

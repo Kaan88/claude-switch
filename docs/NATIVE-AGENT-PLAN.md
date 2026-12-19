@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 to N8 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N8 done and N9's tools built (its numbers are the owner's), see the outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -471,6 +471,9 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   point override, the divider and `marks.json` mark, and `docs/DESIGN.md`.
 ### N9. The memory comparison (2 days, section 7)
 
+- **Outcome (2026-12-19).** `tools/agent-mem.ps1` and `tools/agent-mem/task.md`, and the steps
+  below in section 7. The comparison itself is the owner's to run; the CI memory guard is not
+  written yet.
 ## 7. The memory comparison (item N9)
 
 **Question:** on the owner's PC, how much memory does one more agent tab cost, native against
