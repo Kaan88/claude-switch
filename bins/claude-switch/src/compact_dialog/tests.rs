@@ -556,6 +556,33 @@ fn in_opencode_never_deletes_the_original_even_with_the_box_ticked() {
 }
 
 #[test]
+fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original() {
+    use claude_switch_core::config::{Endpoint as NativeEndpoint, NativeFormat, NativeModel};
+    let mut st = app();
+    let now = Instant::now();
+    let source = st.selected_session().unwrap().clone();
+    let dialog = Compact::new(&st, source.clone(), None);
+    assert!(!dialog.native && !dialog.elsewhere_actions().iter().any(|(_, id)| *id == NATIVE), "no endpoint yet");
+    st.config.native_agent.endpoints.push(NativeEndpoint {
+        name: "Claude".into(),
+        format: NativeFormat::Anthropic,
+        base_url: "http://gw".into(),
+        key_env: None,
+        chatgpt: false,
+        models: vec![NativeModel { id: "sonnet".into(), context_window: None, efforts: Vec::new() }],
+    });
+    let mut dialog = Compact::new(&st, source.clone(), None);
+    assert!(dialog.elsewhere_actions().iter().any(|(_, id)| *id == NATIVE));
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
+    let before = st.tabs.list.len();
+    dialog.click(&mut st, now, NATIVE, 0.0);
+    assert_eq!(st.tabs.list.len(), before + 1, "a native tab opened");
+    assert!(st.tabs.list.iter().any(|t| t.native.is_some()));
+    assert!(st.by_id.contains_key(&source.id));
+    assert!(st.toasts.find(|t| t == NATIVE_KEEPS).is_some(), "says the original was kept");
+}
+
+#[test]
 fn without_opencode_claude_writes_and_the_dialog_says_so() {
     let mut st = app();
     st.config.helpers = Default::default();

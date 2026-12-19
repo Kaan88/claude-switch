@@ -26,6 +26,8 @@ const MODEL: u32 = 10;
 /// Said in the handover window when OpenCode, which writes the summary, is not installed.
 /// "In OpenCode" with "Delete the original session afterwards" ticked: the original stays.
 pub(crate) const OPENCODE_KEEPS: &str = "The original session was kept: In OpenCode never deletes it, as Switch cannot check that OpenCode took the handover.";
+/// The same for "In native agent".
+pub(crate) const NATIVE_KEEPS: &str = "The original session was kept: In native agent never deletes it.";
 /// The same for "In Codex CLI" and "In ChatGPT app".
 pub(crate) const ELSEWHERE_KEEPS: &str = "The original session was kept: Switch cannot check that Codex or ChatGPT took the handover, so it never deletes it then.";
 /// The first entry of the writer list: Claude Code with Haiku on the session's own account, used
@@ -55,6 +57,8 @@ pub(crate) const JSON_BOX: u32 = 24;
 /// "In Codex CLI" and "In ChatGPT app", offered only when installed (`codex_open`).
 pub(crate) const CODEX: u32 = 25;
 pub(crate) const CHATGPT: u32 = 26;
+/// "In native agent" (roadmap M5 L2): a new native tab in the session's folder.
+pub(crate) const NATIVE: u32 = 27;
 /// "Open in… ▾": a menu of the two above.
 pub(crate) const OPEN_IN: u32 = 27;
 const OPEN_IN_LABEL: &str = "Open in…  ▾";
@@ -147,6 +151,8 @@ pub struct Compact {
     pub(crate) tried_opencode: bool,
     /// Codex CLI and the ChatGPT app, as installed when the dialog opened.
     pub(crate) offers: crate::codex_open::Offers,
+    /// An endpoint of Settings › Native agent has a model: "In native agent" is offered.
+    pub(crate) native: bool,
     /// Claude was picked in the writer list by the user.
     pub(crate) claude_chosen: bool,
     /// Said under the writer: who writes and why (`refresh_note`).
@@ -514,6 +520,7 @@ impl Compact {
             model: 0,
             tried_opencode: false,
             offers: if st.source.is_demo() { Default::default() } else { st.compact.offers.unwrap_or_default() },
+            native: st.config.native_agent.endpoints.iter().any(|e| !e.models.is_empty()),
             claude_chosen: false,
             note: None,
             focus: Editor::default(),
@@ -968,6 +975,25 @@ impl Compact {
         Ok(())
     }
 
+    /// "In native agent": a new native tab in the session's folder, the handover its first message.
+    /// Like In OpenCode, the original session is never deleted here.
+    fn open_in_native(&mut self, st: &mut AppState) -> Result<(), String> {
+        if let Some(why) = st.handover_continuing(&self.session.id) {
+            return Err(why);
+        }
+        st.auto_give_way(&self.session.id);
+        compact_open::validate_prompt(&self.preview.text)?;
+        if let Source::Real(roots) = &st.source {
+            let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
+            self.saved = Some(saved);
+        }
+        st.continue_in_native(&self.session, &self.preview.text)?;
+        if self.delete_original {
+            st.toast(NATIVE_KEEPS.into(), Instant::now());
+        }
+        Ok(())
+    }
+
     /// The handover's file, saved marked unopened before it goes to Codex or ChatGPT so a
     /// refusal or crash leaves it offered at the next start and settling retires every earlier
     /// revision covered by this review.
@@ -1065,7 +1091,7 @@ impl Compact {
     /// False closes the dialog; the caller hands it to `AppState::compact_closed`, which keeps
     /// a handover being written, or a written one not acted on, and cancels anything else.
     pub fn click(&mut self, st: &mut AppState, now: Instant, id: u32, x: f32) -> bool {
-        if self.settling(now) && matches!(id, OK | OPENCODE | CODEX | CHATGPT | DELETE_ORIGINAL | JSON_BOX) {
+        if self.settling(now) && matches!(id, OK | OPENCODE | CODEX | CHATGPT | NATIVE | DELETE_ORIGINAL | JSON_BOX) {
             return true;
         }
         match id {
@@ -1092,6 +1118,16 @@ impl Compact {
                 }
                 Err(e) => self.error(e),
             },
+            NATIVE if self.phase == Phase::Preview && self.choice.is_none() && self.native => {
+                match self.open_in_native(st) {
+                    Ok(()) => {
+                        self.acted = true;
+                        self.opened(st);
+                        return false;
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
             CODEX | CHATGPT
                 if self.phase == Phase::Preview
                     && self.choice.is_none()
