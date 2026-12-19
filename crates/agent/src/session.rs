@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::event::{self, End, Event, Usage};
+use crate::history::History;
 use crate::provider::{self, Client};
 use crate::store::{Loaded, Observer, Store};
 
@@ -76,12 +77,33 @@ impl Observer for Events {
 }
 
 impl Session {
-    /// A session with the given history (empty for a new one).
+    /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
+        Self::with_store(id.into(), config, history, None, wake)
+    }
+
+    /// A session kept in a JSONL file: read back if it exists, every change appended to it.
+    pub fn open_file(
+        id: impl Into<String>,
+        config: Config,
+        file: &std::path::Path,
+        wake: Wake,
+    ) -> anyhow::Result<Session> {
         let id = id.into();
+        let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+        Self::with_store(id, config, conversation, Some(Arc::new(history)), wake)
+    }
+
+    fn with_store(
+        id: String,
+        config: Config,
+        history: Conversation,
+        file: Option<Arc<History>>,
+        wake: Wake,
+    ) -> anyhow::Result<Session> {
         let client = provider::build(&config)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
-        let store = Store::new(id.clone(), history, Arc::new(events.clone()));
+        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file);
         Ok(Session { inner: Arc::new(Inner { id, config, client, store, events, state: Mutex::default() }) })
     }
 
@@ -101,8 +123,14 @@ impl Session {
         let cancel = CancellationToken::new();
         state.cancel = Some(cancel.clone());
         drop(state);
-        self.inner.store.append(Message::user().with_text(text).with_generated_id_if_missing());
         let inner = self.inner.clone();
+        if let Err(e) = inner.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
+            inner.finish(End::Failed {
+                kind: event::Failure::Other,
+                message: format!("Could not save the message: {e}"),
+            });
+            return;
+        }
         crate::runtime::get().spawn(async move { inner.run(cancel).await });
     }
 
@@ -143,6 +171,16 @@ impl Drop for Session {
 }
 
 impl Inner {
+    /// Ends the turn without running it.
+    fn finish(&self, end: End) {
+        let mut state = self.state.lock().unwrap();
+        state.running = false;
+        state.cancel = None;
+        state.queue.clear();
+        drop(state);
+        self.events.push([Event::Idle(end)]);
+    }
+
     async fn run(self: Arc<Self>, mut cancel: CancellationToken) {
         loop {
             let end = self.turn(cancel.clone()).await;
@@ -163,7 +201,15 @@ impl Inner {
                 }
             };
             match next {
-                Some(text) => self.store.append(Message::user().with_text(text).with_generated_id_if_missing()),
+                Some(text) => {
+                    if let Err(e) = self.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
+                        self.finish(End::Failed {
+                            kind: event::Failure::Other,
+                            message: format!("Could not save the message: {e}"),
+                        });
+                        return;
+                    }
+                }
                 None => return,
             }
         }

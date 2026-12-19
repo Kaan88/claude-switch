@@ -667,6 +667,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "claude-switch-agent",
+ "claude-switch-core",
  "oi-kit-agent",
  "oi-kit-provider-types",
  "oi-kit-providers",
@@ -676,6 +677,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]

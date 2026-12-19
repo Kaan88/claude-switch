@@ -6,6 +6,7 @@ pub mod config;
 pub mod event;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+pub mod history;
 mod machine;
 pub mod provider;
 pub mod runtime;
