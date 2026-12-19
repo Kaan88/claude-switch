@@ -935,6 +935,8 @@ fn native_of(row: &Value) -> Option<Entry> {
         endpoint: text("endpoint")?,
         model: text("model")?,
         edits: row["edits"] == true,
+        auto: row["auto"] == true,
+        network: row["network"] == true,
         effort: row["effort"]
             .as_str()
             .filter(|e| claude_switch_core::config::NATIVE_EFFORTS.contains(e))
@@ -964,6 +966,12 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                     });
                     if native.edits {
                         obj["edits"] = json!(true);
+                    }
+                    if native.auto {
+                        obj["auto"] = json!(true);
+                    }
+                    if native.network {
+                        obj["network"] = json!(true);
                     }
                     if let Some(effort) = &native.effort {
                         obj["effort"] = json!(effort);

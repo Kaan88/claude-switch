@@ -89,7 +89,7 @@ fn shell_input(command: &str, timeout_ms: u64) -> serde_json::Map<String, Value>
 }
 
 fn run(cx: &Context, command: &str, timeout_ms: u64) -> Result<String, String> {
-    claude_switch_agent::runtime::get().block_on(bash::run(cx, &shell_input(command, timeout_ms), &[]))
+    claude_switch_agent::runtime::get().block_on(bash::run(cx, "t", &shell_input(command, timeout_ms), &[]))
 }
 
 #[test]

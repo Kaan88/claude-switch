@@ -53,6 +53,9 @@ pub struct Context {
     anchor: Mutex<Option<String>>,
     /// The session's rules: whether the tab is in auto mode, so Bash runs sandboxed.
     rules: Option<crate::rules::SharedRules>,
+    /// Bash calls that ran unasked only because of auto mode, by call id: they run in the sandbox
+    /// or not at all, even if auto mode was turned off between the decision and the run.
+    sandboxed_calls: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -78,6 +81,7 @@ impl Context {
             undo: None,
             anchor: Mutex::default(),
             rules: None,
+            sandboxed_calls: Arc::default(),
         }
     }
 
@@ -88,12 +92,27 @@ impl Context {
 
     /// The sandbox a Bash call runs in: the tab's in auto mode, unless the call asked to run
     /// outside it (and so was asked about). None outside auto mode, or where there is no sandbox.
-    pub fn sandbox_for(&self, input: &serde_json::Map<String, Value>) -> Option<crate::sandbox::Sandbox> {
-        let rules = self.rules.as_ref()?.read().unwrap();
-        if !rules.auto || flag(input, bash::OUTSIDE) == Some(true) || crate::sandbox::available().is_err() {
-            return None;
+    pub fn sandbox_for(
+        &self,
+        request_id: &str,
+        input: &serde_json::Map<String, Value>,
+    ) -> std::result::Result<Option<crate::sandbox::Sandbox>, String> {
+        let required = self.sandboxed_calls.lock().unwrap().remove(request_id);
+        let network = self.rules.as_ref().is_some_and(|r| r.read().unwrap().auto_network);
+        if required {
+            crate::sandbox::available()
+                .map_err(|why| format!("This command was allowed for the sandbox only, and {why}"))?;
+            return Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)));
         }
-        Some(crate::sandbox::Sandbox::for_folder(&self.cwd, rules.auto_network))
+        let auto = self.rules.as_ref().is_some_and(|r| r.read().unwrap().auto);
+        if !auto || bash::outside(&Value::Object(input.clone())) || crate::sandbox::available().is_err() {
+            return Ok(None);
+        }
+        Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)))
+    }
+
+    pub(crate) fn sandboxed_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
+        self.sandboxed_calls.clone()
     }
 
     pub fn with_undo(mut self, undo: Arc<crate::undo::Undo>) -> Context {
@@ -151,7 +170,7 @@ pub trait Handler: Send + Sync {
 
 /// The tools as an oi-kit tool provider.
 pub struct Tools {
-    cx: Arc<Context>,
+    pub(crate) cx: Arc<Context>,
     mcp: Option<Arc<crate::mcp::Mcp>>,
     /// An agent file's tool list, which MCP tools are held to as well.
     only: Option<Vec<String>>,
@@ -303,7 +322,7 @@ impl ToolProvider<Loaded> for Tools {
             && let Some(env_remove) = &self.shell
         {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match bash::run(&self.cx, &input, env_remove).await {
+            return Ok(match bash::run(&self.cx, request_id, &input, env_remove).await {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
@@ -395,4 +414,24 @@ pub fn cap(mut text: String, max: usize) -> String {
 /// A path as shown to the model: with the system's separators.
 pub fn shown(path: &Path) -> String {
     path.display().to_string()
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+
+    /// A call allowed only by auto mode runs in the sandbox even when auto mode was turned off
+    /// before it ran (the window replaces the rules when Settings or a switch change).
+    #[test]
+    fn a_call_allowed_by_auto_mode_stays_sandboxed_or_does_not_run() {
+        let rules = crate::rules::Rules::new(&[], &[], false).shared();
+        let cx = Context::new(std::env::temp_dir()).with_rules(rules);
+        cx.sandboxed_calls().lock().unwrap().insert("t1".into());
+        let input = serde_json::Map::new();
+        match crate::sandbox::available() {
+            Ok(()) => assert!(cx.sandbox_for("t1", &input).unwrap().is_some()),
+            Err(_) => assert!(cx.sandbox_for("t1", &input).is_err()),
+        }
+        assert!(cx.sandbox_for("t2", &input).unwrap().is_none(), "auto mode is off for other calls");
+    }
 }

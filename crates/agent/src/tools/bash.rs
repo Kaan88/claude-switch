@@ -19,6 +19,17 @@ pub const NAME: &str = "Bash";
 /// The input field that asks to run a command outside auto mode's sandbox.
 pub const OUTSIDE: &str = "outside_sandbox";
 
+/// Whether the call asks to run outside the sandbox: `true`, or anything but a plain no, so the
+/// decision to ask and the run read it the same way and a doubtful value asks.
+pub fn outside(input: &Value) -> bool {
+    match &input[OUTSIDE] {
+        Value::Bool(b) => *b,
+        Value::String(s) => !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "false" | "no" | "0"),
+        Value::Null => false,
+        _ => true,
+    }
+}
+
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and the temporary folders can be written, and the network is off unless the user \
      allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
@@ -66,9 +77,14 @@ pub fn schema() -> Value {
 }
 
 /// Runs the command. Dropping the future ends the process tree.
-pub async fn run(cx: &Context, input: &serde_json::Map<String, Value>, env_remove: &[String]) -> Output {
+pub async fn run(
+    cx: &Context,
+    request_id: &str,
+    input: &serde_json::Map<String, Value>,
+    env_remove: &[String],
+) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
-    let sandbox = cx.sandbox_for(input);
+    let sandbox = cx.sandbox_for(request_id, input)?;
     if super::flag(input, "run_in_background") == Some(true) {
         return cx.shells.start(cx, &command, string(input, "description"), env_remove, sandbox.as_ref());
     }

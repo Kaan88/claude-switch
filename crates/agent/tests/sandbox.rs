@@ -124,3 +124,36 @@ fn auto_mode_runs_commands_unasked_in_the_sandbox_and_asks_to_leave_it() {
     assert!(work.join("made.txt").exists(), "the first ran unasked in the folder");
     assert!(!escaped.exists(), "the second was kept in by the sandbox");
 }
+
+#[test]
+fn auto_mode_asks_for_a_doubtful_outside_flag_and_for_programs_that_leave_the_sandbox() {
+    use claude_switch_agent::command_safety::Shell;
+    use claude_switch_agent::rules::Rules;
+    let cwd = outside("rules");
+    let mut rules = Rules::new(&[], &[], false);
+    rules.auto = true;
+    let allows = |r: &Rules, input: serde_json::Value| r.allows(&cwd, Shell::Bash, "Bash", &input);
+    assert!(allows(&rules, json!({"command": "echo hi"})));
+    assert!(rules.allows_only_sandboxed(&cwd, Shell::Bash, "Bash", &json!({"command": "echo hi"})));
+    for doubtful in [json!(true), json!("true"), json!("yes"), json!(1)] {
+        assert!(!allows(&rules, json!({"command": "echo hi", "outside_sandbox": doubtful})), "{doubtful}");
+    }
+    assert!(allows(&rules, json!({"command": "echo hi", "outside_sandbox": "false"})));
+    for leaves in
+        ["systemd-run --user sh -c id", "osascript -e x", "kill -9 -1", "/usr/bin/docker ps", "echo x | busctl"]
+    {
+        assert!(!allows(&rules, json!({"command": leaves})), "{leaves}");
+    }
+}
+
+#[test]
+fn a_redirection_runs_in_auto_mode_unless_it_names_a_program_that_leaves() {
+    use claude_switch_agent::command_safety::Shell;
+    use claude_switch_agent::rules::Rules;
+    let cwd = outside("redirect");
+    let mut rules = Rules::new(&[], &[], false);
+    rules.auto = true;
+    let allows = |c: &str| rules.allows(&cwd, Shell::Bash, "Bash", &json!({ "command": c }));
+    assert!(allows("echo made > made.txt"));
+    assert!(!allows("systemd-run --user sh > out.txt"));
+}

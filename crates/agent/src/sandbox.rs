@@ -2,13 +2,17 @@
 //! and the temporary folders are writable, everything else is read-only, and the network is off
 //! unless the tab allows it. Reading is not limited.
 //!
-//! - **Linux:** Landlock for files (kernel 5.13 or later) and a seccomp filter that refuses IP
-//!   sockets, both set in the child before it runs the shell. Nothing to install.
+//! - **Linux:** Landlock for files (ABI 3, kernel 6.2 or later, so truncating is covered too) and
+//!   a seccomp filter that allows only Unix sockets, both set in the child before it runs the shell.
+//!   Where Landlock has scoping (ABI 6, kernel 6.12), abstract Unix sockets and signals to
+//!   processes outside the sandbox are refused too. Nothing to install.
 //! - **macOS:** `/usr/bin/sandbox-exec` with a profile written here.
 //! - **Windows:** not built yet; auto mode is not offered.
 //!
-//! Known limits: a Unix socket stays reachable (on Linux and macOS), so a program that talks to a
-//! local daemon through one (Docker's, for one) is not stopped by the sandbox.
+//! Known limits: a Unix socket file stays reachable, so a program that talks to a local daemon
+//! through one (Docker's, systemd's user bus) is not stopped by the sandbox itself; the commands
+//! that do that ask even in auto mode ([`crate::rules`]). Changing a file's mode or owner outside
+//! the folder is not limited on Linux.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -84,9 +88,16 @@ mod imp {
     const REFER: u64 = 1 << 13;
     const TRUNCATE: u64 = 1 << 14;
 
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    const SCOPE_SIGNAL: u64 = 1 << 1;
+    /// The oldest Landlock this uses: ABI 3 handles truncating.
+    const MIN_ABI: i64 = 3;
+
     #[repr(C)]
     struct RulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -102,8 +113,11 @@ mod imp {
 
     pub fn available() -> Result<(), String> {
         match abi() {
-            n if n >= 1 => Ok(()),
-            _ => Err("This Linux has no Landlock (kernel 5.13 or later, with Landlock on), so commands \
+            n if n >= MIN_ABI => Ok(()),
+            n if n >= 1 => Err("this Linux's Landlock is too old (kernel 6.2 or later is needed), so commands \
+                                cannot be sandboxed."
+                .into()),
+            _ => Err("this Linux has no Landlock (kernel 6.2 or later, with Landlock on), so commands \
                       cannot be sandboxed."
                 .into()),
         }
@@ -132,19 +146,29 @@ mod imp {
 
     /// The ruleset, made in the parent: only the restriction itself happens in the child.
     fn ruleset(sandbox: &Sandbox) -> Result<OwnedFd, String> {
-        let rights = write_rights(abi());
-        let attr = RulesetAttr { handled_access_fs: rights };
-        // SAFETY: `attr` lives across the call and its size is passed.
-        let fd = unsafe { libc::syscall(SYS_CREATE_RULESET, &attr, std::mem::size_of::<RulesetAttr>(), 0u32) };
+        let abi = abi();
+        let rights = write_rights(abi);
+        let scoped = if abi >= 6 { SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL } else { 0 };
+        let attr = RulesetAttr { handled_access_fs: rights, handled_access_net: 0, scoped };
+        // Older kernels take only the first field: pass the size they know.
+        let size = if abi >= 6 { std::mem::size_of::<RulesetAttr>() } else { std::mem::size_of::<u64>() };
+        // SAFETY: `attr` lives across the call, and `size` is no larger than it.
+        let fd = unsafe { libc::syscall(SYS_CREATE_RULESET, &attr, size, 0u32) };
         if fd < 0 {
             return Err(format!("The sandbox could not be made: {}", std::io::Error::last_os_error()));
         }
         // SAFETY: a new descriptor the kernel just returned, owned here alone.
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        let mut paths: Vec<&std::path::Path> = sandbox.writable.iter().map(|p| p.as_path()).collect();
-        // A command writes its output to /dev/null and the terminal's devices.
-        paths.push(std::path::Path::new("/dev"));
-        for path in paths {
+        // Folders get every write right; a command's devices get writing to the file only.
+        let file_rights = WRITE_FILE | TRUNCATE;
+        let mut paths: Vec<(&std::path::Path, u64)> = sandbox.writable.iter().map(|p| (p.as_path(), rights)).collect();
+        for dev in ["/dev/null", "/dev/zero", "/dev/full", "/dev/tty"] {
+            paths.push((std::path::Path::new(dev), file_rights));
+        }
+        for dev in ["/dev/pts", "/dev/shm"] {
+            paths.push((std::path::Path::new(dev), rights));
+        }
+        for (path, allowed) in paths {
             let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| "A folder name has a NUL in it.")?;
             // SAFETY: a valid C string; the descriptor is closed by OwnedFd.
             let raw = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
@@ -153,7 +177,7 @@ mod imp {
             }
             // SAFETY: as above.
             let dir = unsafe { OwnedFd::from_raw_fd(raw) };
-            let rule = PathBeneath { allowed_access: rights, parent_fd: dir.as_raw_fd() };
+            let rule = PathBeneath { allowed_access: allowed, parent_fd: dir.as_raw_fd() };
             // SAFETY: `rule` lives across the call.
             let r = unsafe {
                 libc::syscall(SYS_ADD_RULE, ruleset.as_raw_fd(), RULE_PATH_BENEATH, &rule as *const PathBeneath, 0u32)
@@ -169,7 +193,7 @@ mod imp {
         Ok(ruleset)
     }
 
-    /// A seccomp filter: `socket` for IPv4 and IPv6 fails with EACCES, and so does
+    /// A seccomp filter: `socket` for anything but a Unix socket fails with EACCES, and so does
     /// `io_uring_setup`, whose rings can open sockets past the filter.
     fn no_network_filter() -> Vec<libc::sock_filter> {
         #[cfg(target_arch = "x86_64")]
@@ -195,10 +219,9 @@ mod imp {
             s(RET_K, 0, 0, KILL),
             s(JEQ_K, 0, 1, libc::SYS_io_uring_setup as u32),
             s(RET_K, 0, 0, refuse),
-            s(JEQ_K, 0, 4, libc::SYS_socket as u32),
+            s(JEQ_K, 0, 3, libc::SYS_socket as u32),
             s(LD_W_ABS, 0, 0, 16), // the first argument's low half: the address family
-            s(JEQ_K, 1, 0, libc::AF_INET as u32),
-            s(JEQ_K, 0, 1, libc::AF_INET6 as u32),
+            s(JEQ_K, 1, 0, libc::AF_UNIX as u32),
             s(RET_K, 0, 0, refuse),
             s(RET_K, 0, 0, ALLOW),
         ]
@@ -256,6 +279,11 @@ mod imp {
             "  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\")\n  (regex #\"^/dev/tty\") \
              (regex #\"^/dev/fd/\") (literal \"/dev/ptmx\") (regex #\"^/dev/ttys\"))\n",
         );
+        // Apple Events and Launch Services would start programs outside the sandbox.
+        p.push_str(
+            "(deny appleevent-send)\n(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") \
+             (global-name \"com.apple.coreservices.appleevents\"))\n",
+        );
         if !sandbox.network {
             p.push_str(
                 "(deny network-outbound (remote ip \"*:*\"))\n(deny network-inbound (local ip \"*:*\"))\n(deny network-bind (local ip \"*:*\"))\n",
@@ -272,7 +300,7 @@ mod imp {
             d.push(w.as_os_str());
             out.arg("-D").arg(d);
         }
-        out.arg(cmd.get_program()).args(cmd.get_args());
+        out.arg(cmd.get_program()).args(cmd.get_args()).stdin(std::process::Stdio::null());
         if let Some(dir) = cmd.get_current_dir() {
             out.current_dir(dir);
         }
