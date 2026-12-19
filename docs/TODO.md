@@ -54,6 +54,18 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
+  sign in of claude from windows shell breaks main account login"). Seen on the owner's PC: after `/login` in a shell the
+  main account and a second one held the same login. Cause: the first account is `~/.claude` and `~/.claude.json`
+  (`accounts.rs` `claude_json`, `primary_cli_dir`), which is also what `claude` uses in any shell without
+  `CLAUDE_CONFIG_DIR`; the other accounts have folders of their own and are not affected. To decide with the owner:
+  - (a) give the main account a folder of its own like the others, so shells and Switch never share a login. The clean
+    fix; it needs a careful move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item,
+    sessions and settings that are shared with `~/.claude`).
+  - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one".
+    Small. Today only the note about two accounts on one login can show it, and only when the new login is already
+    another account in Switch.
+
 - **Side panel: running subagents, workers and shells belong at the top** (owner, 2026-12-20, seen in OpenCode chats:
   "in a random order within the list, not visible unless I scroll down instead of being pinned to the top"). It affects
   native tabs too, which use the same panel (`view/opencode/panel.rs` `build_cards`). Read in the code, not reproduced:
