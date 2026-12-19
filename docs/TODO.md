@@ -61,6 +61,13 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   Glob), N4 (Write, Edit, Bash, asking first), N5 (system prompt), N6 (settings and keys), N7 (the native tab), N8
   (handover in place), N9 (the sampler; the numbers are the owner's). The memory comparison is the owner's to run on
   his PC (steps in the plan, section 7).
+- **Native agent M2, a tab to leave working** (owner said go on without the memory numbers, 2026-12-19, E0;
+  roadmap M2). Each item on its own branch, stacked on the first milestone's, merged in order. Done: P6 (TodoWrite and
+  the Tasks panel), P3 (a reason with No is the call's result), P4 (steering after a step's results, Take back), P5
+  (questions as a form), P10 (waiting marks kept over a restart; a closed tab's questions ask again), P2 (Codex's
+  command checks, tree-sitter), P1 (Always and saved rules per folder, the tab's switch for edits, Settings list;
+  E3 as the owner chose). Left: P7 (providers, model picker, effort), P8 (pictures), P9 (context and cost: E9 is
+  open), then the `--native-agent` flag comes off.
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails

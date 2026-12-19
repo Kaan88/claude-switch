@@ -149,7 +149,7 @@ can use. Items inside a milestone are in order.
 
 | | Item | Days |
 |---|---|---|
-| P1 | Saved rules and Always | 3 |
+| P1 | Saved rules and Always (done: Always saves a command's start or a folder's files per folder; the tab menu's switch for edits; Settings lists and removes them) | 3 |
 | P2 | Codex command safety behind the rules (done: `crates/agent/src/command_safety`, Codex 8aedba0c) | 3 |
 | P3 | Reject with a reason (done: the reason is the call's result) | 0.5 |
 | P4 | Steer, queue, Take back, Stop and send now (done: steered after a step's results; Take back until it goes in) | 3 |
