@@ -23,9 +23,13 @@ use super::state::{Changes, Place, Setup, lock, password};
 use super::sys::{Handle, Res, Sid, last, plain, wide};
 
 /// Runs `command` in the sandbox, writing in `folder` and the sandbox's temporary folder.
-pub fn run(folder: &Path, network: bool, command: &[OsString]) -> Res<i32> {
+/// `trial`: a first command, run to finish the setup.
+pub fn run(folder: &Path, network: bool, command: &[OsString], trial: bool) -> Res<i32> {
     let place = Place::own()?;
     let setup = Setup::load(&place)?;
+    if !trial {
+        setup.is_ready()?;
+    }
     let program = command.first().ok_or("No command was given.")?;
     let cwd = std::env::current_dir().map_err(|e| format!("the working folder cannot be found: {e}"))?;
     let cwd = plain(&cwd).ok_or("the working folder is on a network share, which the sandbox does not cover")?;

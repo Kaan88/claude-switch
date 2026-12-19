@@ -87,6 +87,14 @@ pub struct Setup {
 }
 
 impl Setup {
+    /// Whether the setup was finished, and for these accounts.
+    pub fn is_ready(&self) -> Res<()> {
+        match std::fs::read_to_string(ready(&self.root)) {
+            Ok(sid) if sid == self.offline => Ok(()),
+            _ => Err("the sandbox's setup was not finished; set it up again in Settings › Native agent".into()),
+        }
+    }
+
     pub fn helper(&self) -> PathBuf {
         helper_in(&self.root)
     }
@@ -133,6 +141,25 @@ impl Setup {
             return Err(format!("the sandbox's helper program is gone; {AGAIN}"));
         }
         Ok(setup)
+    }
+}
+
+/// Written last of all, once commands ran in both accounts, and taken away first: without it the
+/// sandbox is not offered, however much of it is there.
+fn ready(root: &Path) -> PathBuf {
+    own(root).join("ready")
+}
+
+pub fn set_ready(setup: &Setup) -> Res<()> {
+    std::fs::write(ready(&setup.root), &setup.offline).map_err(|e| format!("The setup cannot be finished: {e}"))
+}
+
+pub fn unset_ready(root: &Path) -> Res<()> {
+    match std::fs::remove_file(ready(root)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("the sandbox cannot be switched off: {e}"))
+        }
+        _ => Ok(()),
     }
 }
 

@@ -1,5 +1,10 @@
-//! The network block: Windows Filtering Platform filters that refuse every socket of the offline
-//! sandbox account, in every direction, for every protocol, loopback included.
+//! The network block: Windows Filtering Platform filters that refuse the offline sandbox account
+//! every connection out, every packet, every listening socket and every connection in, for every
+//! protocol, loopback included.
+//!
+//! **Never filter the layers where a port is taken** (`ALE_RESOURCE_ASSIGNMENT`) by the account
+//! alone: see docs/NATIVE-WINDOWS-SANDBOX.md, "The frozen PC". Taking a port stays allowed here;
+//! nothing can be sent or received through it.
 //!
 //! The way the filters are made and scoped to an account follows OpenAI Codex's
 //! `windows-sandbox-rs/src/wfp.rs` at 8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e (Apache-2.0),
@@ -18,10 +23,8 @@ use super::sys::{Descriptor, Res, code, wide};
 
 const RPC_C_AUTHN_DEFAULT: u32 = 0xFFFF_FFFF;
 
-/// The layers where a socket is made, bound, listens, connects or is connected to.
-const LAYERS: [(&str, GUID); 8] = [
-    ("bind v4", FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4),
-    ("bind v6", FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6),
+/// The layers where a socket listens, connects (or sends its first packet) or is connected to.
+const LAYERS: [(&str, GUID); 6] = [
     ("listen v4", FWPM_LAYER_ALE_AUTH_LISTEN_V4),
     ("listen v6", FWPM_LAYER_ALE_AUTH_LISTEN_V6),
     ("connect v4", FWPM_LAYER_ALE_AUTH_CONNECT_V4),
@@ -89,6 +92,7 @@ fn blob() -> FWP_BYTE_BLOB {
 
 /// Blocks every socket of the account with SID `sid`. Replaces an earlier block of this sandbox.
 pub fn install(id: &str, sid: &str) -> Res<()> {
+    super::guard::allowed()?;
     let engine = Engine::open()?;
     // A filter's user condition is a security descriptor that grants "match" to the account.
     let who = Descriptor::parse(&format!("O:LSD:(A;;CC;;;{sid})"))?;
@@ -124,7 +128,7 @@ pub fn install(id: &str, sid: &str) -> Res<()> {
         ok("The network filters' layer cannot be added", unsafe {
             FwpmSubLayerAdd0(engine.0, &sublayer, null_mut())
         })?;
-        for (name, layer) in LAYERS {
+        for (name, layer) in LAYERS.into_iter().chain(old_layers()) {
             let mut condition = FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_USER_ID,
                 matchType: FWP_MATCH_EQUAL,
@@ -156,7 +160,7 @@ pub fn install(id: &str, sid: &str) -> Res<()> {
 }
 
 fn delete_all(engine: &Engine, id: &str) -> Res<()> {
-    for (name, _) in LAYERS {
+    for (name, _) in LAYERS.into_iter().chain(OLD) {
         // SAFETY: an open engine and a key, here and below.
         gone("A network filter cannot be removed", unsafe { FwpmFilterDeleteByKey0(engine.0, &key(id, name)) })?;
     }
@@ -171,6 +175,15 @@ fn delete_all(engine: &Engine, id: &str) -> Res<()> {
 }
 
 pub fn remove(id: &str) -> Res<()> {
+    super::guard::allowed()?;
     let engine = Engine::open()?;
     engine.transaction(|| delete_all(&engine, id))
+}
+
+// TEMPORARY, for finding the cause on a hosted runner: the first version's filters.
+const OLD: [(&str, GUID); 2] =
+    [("bind v4", FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4), ("bind v6", FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6)];
+
+fn old_layers() -> Vec<(&'static str, GUID)> {
+    if std::env::var_os("CS_OLD_FILTERS").is_some() { OLD.to_vec() } else { Vec::new() }
 }

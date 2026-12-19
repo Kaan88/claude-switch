@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_PIPE_CONNECTED, GetLastError, HANDLE};
@@ -20,16 +21,19 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessId, INFINITE, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetProcessId, INFINITE, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE,
     TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use super::acl::{self, READ};
-use super::state::{Changes, Open, Place, Setup, helper_in, instance, lock, save_passwords};
+use super::state::{
+    Changes, Open, Place, Setup, helper_in, instance, lock, save_passwords, set_ready, unset_ready,
+};
 use super::sys::{Descriptor, Handle, Res, Sid, account_sid, last, own_sid, own_token, random, token_info, token_user, wide};
-use super::{FLAG, accounts, launch, wfp};
+use super::{FLAG, accounts, guard, launch, wfp};
 
 fn elevated() -> Res<bool> {
     let buf = token_info(own_token(TOKEN_QUERY)?.0, TokenElevation)?;
@@ -37,18 +41,19 @@ fn elevated() -> Res<bool> {
     Ok(unsafe { (*buf.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0 })
 }
 
-/// Sets the sandbox up, letting its accounts read `reads`. When a step fails, what was made is
-/// taken away again.
+/// How long the elevated half may take. It is a few hundred milliseconds of work.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// Sets the sandbox up, letting its accounts read `reads`. Anything an earlier setup left, whole or
+/// not, is removed first; when a step fails, what was made is taken away again.
 pub fn set_up(reads: &[PathBuf]) -> Res<()> {
+    guard::allowed()?;
     let place = Place::own()?;
-    // An earlier setup's changes to the user's folders name accounts that are about to change.
-    undo_changes(&place)?;
+    switch_off(&place)?;
     let (offline, online) = (accounts::new_password()?, accounts::new_password()?);
     ask(&json!({"do": "set up", "user": place.user, "instance": instance(), "offline": offline, "online": online}))?;
-    let done = finish(&place, reads, &offline, &online);
-    if let Err(why) = done {
-        let undone = remove();
-        return Err(match undone {
+    if let Err(why) = finish(&place, reads, &offline, &online) {
+        return Err(match remove() {
             Ok(()) => format!("{why}. What was set up has been removed again"),
             Err(e) => format!("{why}. Removing what was set up failed too: {e}"),
         });
@@ -70,23 +75,42 @@ fn finish(place: &Place, reads: &[PathBuf], offline: &str, online: &str) -> Res<
             launch::let_pass(&setup, &mut changes, path, &group)?;
         }
     }
-    super::try_out()
+    super::try_out()?;
+    set_ready(&setup)
 }
 
 /// Takes everything the setup made away, and every change to the permissions of the user's files.
+/// Works from any half-finished state, and when there is nothing to remove.
 pub fn remove() -> Res<()> {
+    guard::allowed()?;
     let place = Place::own()?;
-    undo_changes(&place)?;
-    ask(&json!({"do": "remove", "user": place.user, "instance": instance()}))
+    let damaged = switch_off(&place)?;
+    ask(&json!({"do": "remove", "user": place.user, "instance": instance()}))?;
+    match damaged {
+        None => Ok(()),
+        Some(why) => Err(format!(
+            "the sandbox was removed, but {why}, so folders it opened may still name its accounts in their permissions"
+        )),
+    }
 }
 
-fn undo_changes(place: &Place) -> Res<()> {
+/// First what offers the sandbox, then its entries in the permissions of the user's files. `Some`
+/// when the list of those cannot be read any more: nothing is gained by keeping the rest then.
+fn switch_off(place: &Place) -> Res<Option<String>> {
     let root = place.root()?;
     if !root.join("user").exists() {
-        return Ok(());
+        return Ok(None);
     }
-    let _held = lock(&root)?;
-    let mut changes = Changes::load(&root)?;
+    unset_ready(&root)?;
+    match Changes::load(&root) {
+        Ok(_) => undo_changes(&root).map(|()| None),
+        Err(why) => Ok(Some(why)),
+    }
+}
+
+fn undo_changes(root: &Path) -> Res<()> {
+    let _held = lock(root)?;
+    let mut changes = Changes::load(root)?;
     if changes.group.is_empty() {
         return Ok(());
     }
@@ -106,15 +130,16 @@ fn undo_changes(place: &Place) -> Res<()> {
     });
     changes.reads.retain(|p| undo(p, if p.exists() { acl::revoke(p, &[&group]) } else { Ok(()) }));
     changes.passes.retain(|p| undo(p, if p.exists() { acl::set_alone(p, &group, None) } else { Ok(()) }));
-    changes.save(&root)?;
+    changes.save(root)?;
     if left.is_empty() { Ok(()) } else { Err(format!("some permissions could not be taken back: {}", left.join("; "))) }
 }
 
 /// Has the elevated half do `request`: in this process when it is elevated already, else in one
 /// started for it.
 fn ask(request: &Value) -> Res<()> {
+    guard::allowed()?;
     if elevated()? {
-        return work(request);
+        return work_limited(request);
     }
     let name = format!(r"\\.\pipe\claude-switch-sandbox-{:032x}", u128::from_le_bytes(random()?));
     let user = own_sid()?;
@@ -159,7 +184,13 @@ fn ask(request: &Value) -> Res<()> {
     let mut pipe = unsafe { File::from_raw_handle(raw) };
     let lost = |e| format!("The setup stopped before it was done: {e}");
     send(&mut pipe, request.to_string().as_bytes()).map_err(lost)?;
-    let answer = receive(&mut pipe).map_err(lost)?;
+    // The other side keeps to its own limit; this one is for when it cannot even answer.
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tell.send(receive(&mut pipe)));
+    let answer = match told.recv_timeout(LIMIT + RESCUE + Duration::from_secs(10)) {
+        Ok(a) => a.map_err(lost)?,
+        Err(_) => return Err("Windows did not finish the change in time; restart the computer, then remove the sandbox".into()),
+    };
     // SAFETY: an open process handle.
     unsafe { WaitForSingleObject(process.0, 30_000) };
     match serde_json::from_slice::<Value>(&answer) {
@@ -217,6 +248,7 @@ fn receive(from: &mut File) -> std::io::Result<Vec<u8>> {
 
 /// The elevated process: one request from the pipe, done, and answered.
 pub fn serve(name: &str) -> Res<()> {
+    guard::allowed()?;
     use std::os::windows::fs::OpenOptionsExt as _;
     const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
     if !name.starts_with(r"\\.\pipe\claude-switch-sandbox-") {
@@ -231,11 +263,48 @@ pub fn serve(name: &str) -> Res<()> {
         .map_err(|e| format!("The setup's pipe cannot be opened: {e}"))?;
     let text = receive(&mut pipe).map_err(|e| format!("The setup's request cannot be read: {e}"))?;
     let done = serde_json::from_slice::<Value>(&text).map_err(|_| "The setup's request is broken.".to_owned());
-    let answer = match done.and_then(|r| work(&r)) {
+    let answer = match done.and_then(|r| work_limited(&r)) {
         Ok(()) => json!({"ok": true}),
         Err(why) => json!({"ok": false, "why": why}),
     };
     send(&mut pipe, answer.to_string().as_bytes()).map_err(|e| format!("The setup's answer cannot be sent: {e}"))
+}
+
+/// How long taking the network block away may take when the rest got stuck.
+const RESCUE: Duration = Duration::from_secs(15);
+
+/// [`work`], for no longer than [`LIMIT`]. Past it, this sandbox's processes are ended and its
+/// network block is taken away before anything else, and the caller is told.
+fn work_limited(request: &Value) -> Res<()> {
+    let within = |limit: Duration, job: Box<dyn FnOnce() -> Res<()> + Send>| {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(job()));
+        told.recv_timeout(limit).ok()
+    };
+    let own = request.clone();
+    if let Some(done) = within(LIMIT, Box::new(move || work(&own))) {
+        return done;
+    }
+    let place = Place::of(
+        request["user"].as_str().unwrap_or_default(),
+        request["instance"].as_str().unwrap_or_default(),
+    );
+    let rescued = within(
+        RESCUE,
+        Box::new(move || {
+            end_processes(&sids(&place));
+            wfp::remove(&place.id)
+        }),
+    );
+    let late = format!("the change took more than {} seconds and was given up", LIMIT.as_secs());
+    Err(match rescued {
+        Some(Ok(())) => format!("{late}; the network block is off again. Remove the sandbox, then try again"),
+        _ => format!("{late}, and the network block could not be taken away; restart the computer, then remove the sandbox"),
+    })
+}
+
+fn sids(place: &Place) -> Vec<String> {
+    [false, true].iter().filter_map(|n| account_sid(&place.account(*n))).collect()
 }
 
 fn work(request: &Value) -> Res<()> {
@@ -258,8 +327,9 @@ fn work(request: &Value) -> Res<()> {
 
 fn make(place: &Place, offline: &str, online: &str) -> Res<()> {
     let root = place.root()?;
-    // Whatever was there is replaced, so nothing another program left in it counts.
-    clear(&root)?;
+    // From nothing: what an earlier setup left, or another program put there, does not count, and
+    // the filters are never changed while a command of ours runs.
+    unmake(place)?;
     let parent = Place::parent()?;
     folder(&parent, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)")?;
     folder(&root, &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;{0})", place.user))?;
@@ -288,18 +358,14 @@ fn make(place: &Place, offline: &str, online: &str) -> Res<()> {
 fn unmake(place: &Place) -> Res<()> {
     let root = place.root()?;
     let _ = std::fs::remove_file(root.join("setup.json"));
-    let names = [place.account(false), place.account(true)];
-    let sids: Vec<String> = names.iter().filter_map(|n| account_sid(n)).collect();
-    end_processes(&sids);
+    // The processes before their network block, the block before the accounts it names.
+    end_processes(&sids(place));
     let mut left = Vec::new();
-    for n in &names {
-        left.extend(accounts::delete_user(n).err());
+    left.extend(wfp::remove(&place.id).err());
+    for network in [false, true] {
+        left.extend(accounts::delete_user(&place.account(network)).err());
     }
     left.extend(accounts::delete_group(&place.group()).err());
-    // The accounts first: while one is there, its network block is too.
-    if left.is_empty() {
-        left.extend(wfp::remove(&place.id).err());
-    }
     left.extend(clear(&root).err());
     // Only when no other user's sandbox is in it.
     let _ = std::fs::remove_dir(Place::parent()?);
@@ -329,7 +395,7 @@ fn clear(root: &Path) -> Res<()> {
     std::fs::remove_dir_all(root).map_err(|e| format!("{} cannot be removed: {e}", root.display()))
 }
 
-/// Ends every process that runs as one of the accounts.
+/// Ends every process that runs as one of the accounts, and waits until they are gone.
 fn end_processes(sids: &[String]) {
     // SAFETY: plain calls on handles owned here, and a structure of the size it says.
     unsafe {
@@ -337,9 +403,10 @@ fn end_processes(sids: &[String]) {
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         let mut more = Process32FirstW(list.0, &mut e) != 0;
+        let mut ended = Vec::new();
         while more {
             if let Some(p) = Handle::new(OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
                 0,
                 e.th32ProcessID,
             )) {
@@ -348,10 +415,14 @@ fn end_processes(sids: &[String]) {
                     let t = Handle(t);
                     if token_user(t.0).is_ok_and(|u| sids.contains(&u)) {
                         TerminateProcess(p.0, 1);
+                        ended.push(p);
                     }
                 }
             }
             more = Process32NextW(list.0, &mut e) != 0;
+        }
+        for p in ended {
+            WaitForSingleObject(p.0, 5_000);
         }
     }
 }

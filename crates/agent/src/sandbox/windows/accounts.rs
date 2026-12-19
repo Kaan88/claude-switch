@@ -108,6 +108,11 @@ pub fn add_user(name: &str, about: &str, password: &str, group: &str) -> Res<Str
     Ok(sid)
 }
 
+/// Whether anything of this name is left in Windows.
+pub fn exists(name: &str) -> bool {
+    account_sid(name).is_some()
+}
+
 pub fn delete_user(name: &str) -> Res<()> {
     if let Some(sid) = account_sid(name) {
         rights(&Sid::parse(&sid)?, false)?;

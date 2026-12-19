@@ -203,3 +203,24 @@ pub fn random<const N: usize>() -> Res<[u8; N]> {
     ring::rand::SystemRandom::new().fill(&mut b).map_err(|_| "Windows gave no random numbers.".to_owned())?;
     Ok(b)
 }
+
+/// A text value under HKEY_LOCAL_MACHINE.
+pub fn registry_text(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let mut buf = [0u16; 256];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: NUL-ended names, and a buffer of the size given.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(key).as_ptr(),
+            wide(value).as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let len = buf.iter().position(|c| *c == 0)?;
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
