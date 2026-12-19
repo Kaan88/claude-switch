@@ -6,7 +6,45 @@ use std::io::BufReader;
 pub(crate) enum Entry {
     Prompt(Option<String>, String),
     Assistant(String),
-    Tool { id: String, kind: &'static str, path: Option<String>, command: Option<String> },
+    Tool {
+        id: String,
+        kind: &'static str,
+        path: Option<String>,
+        command: Option<String>,
+    },
+    /// A tool call that came back as an error (`is_error`), with the start and end of its text.
+    /// A call the user declined is not a failure and is left out.
+    Failed {
+        id: String,
+        text: String,
+    },
+}
+
+/// How much of a failed call's text the handover keeps: its first line, and its last lines.
+const FAILED_TAIL_LINES: usize = 8;
+const FAILED_CHARS: usize = 800;
+
+fn failure_excerpt(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || ["The user doesn't want to", "The user declined"].iter().any(|p| text.starts_with(p)) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let mut kept: Vec<&str> = Vec::new();
+    if lines.len() > FAILED_TAIL_LINES + 1 {
+        kept.push(lines[0]);
+        kept.push("[...]");
+        kept.extend(&lines[lines.len() - FAILED_TAIL_LINES..]);
+    } else {
+        kept.extend(&lines);
+    }
+    let joined = kept.join("\n");
+    if joined.chars().count() <= FAILED_CHARS {
+        return Some(joined);
+    }
+    // Keep the end, where the error usually is.
+    let skip = joined.chars().count() - FAILED_CHARS;
+    Some(format!("[...]{}", joined.chars().skip(skip).collect::<String>()))
 }
 
 pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl FnMut(Entry)) -> io::Result<Vec<Task>> {
@@ -26,6 +64,8 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
     let mut tasks = Vec::new();
     let mut native = native_tasks::Tasks::default();
     let mut native_is_latest = false;
+    // Calls to the task tools: their results (task subjects included) stay local, failed or not.
+    let mut plan_calls = std::collections::HashSet::<String>::new();
     loop {
         if cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Handover cancelled"));
@@ -49,6 +89,21 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
                 LineKind::User if value["message"]["role"].as_str().is_none_or(|r| r == "user") => {
                     if native.results(content, &value["toolUseResult"]) {
                         native_is_latest = true;
+                    }
+                    for block in blocks(content).filter(|b| b["type"] == "tool_result" && b["is_error"] == true) {
+                        let Some(id) = string(&block["tool_use_id"]).filter(|id| !plan_calls.contains(id)) else {
+                            continue;
+                        };
+                        let text = match &block["content"] {
+                            Value::String(text) => text.clone(),
+                            other => blocks(other)
+                                .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        };
+                        if let Some(text) = failure_excerpt(&text) {
+                            visit(Entry::Failed { id, text });
+                        }
                     }
                     let parts = content.as_str().into_iter().chain(blocks(content).filter_map(|block| {
                         match block["type"].as_str()? {
@@ -83,6 +138,9 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
                             }
                         } else if let Some((id, name, input)) = tool_use(block) {
                             native.call(id, name, input);
+                            if matches!(name, "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TodoWrite") {
+                                plan_calls.insert(id.to_owned());
+                            }
                             if let Some(plan) = Plan::parse(name, input) {
                                 native_is_latest = false;
                                 match plan {
