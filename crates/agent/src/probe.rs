@@ -1,0 +1,92 @@
+//! What Settings › Native agent asks of an endpoint, off the window thread: its models
+//! (`/v1/models`) and one tiny request (Test). Both block; call them from a worker thread.
+
+use std::time::Duration;
+
+use oi_kit_provider_types::base::model_info_for_provider_model;
+use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_providers::anthropic::ANTHROPIC_API_VERSION;
+use serde_json::Value;
+
+use crate::config::{Config, Format};
+
+/// A model the endpoint lists, with the context window the endpoint gives it (when it says) or
+/// else oi-kit's catalogue (when it knows the id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub window: Option<u64>,
+}
+
+/// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
+pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
+    crate::runtime::install_crypto();
+    let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
+    let key = config.api_key.expose();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| clean(config, &e.to_string()))?;
+    let mut request = client.get(&url);
+    match config.format {
+        Format::Anthropic => {
+            request = request.header("anthropic-version", ANTHROPIC_API_VERSION);
+            if !key.is_empty() {
+                request = request.header("x-api-key", key);
+            }
+        }
+        Format::OpenAi if !key.is_empty() => request = request.bearer_auth(key),
+        Format::OpenAi => {}
+    }
+    let body = crate::runtime::get().block_on(async {
+        let response = request.send().await.map_err(|e| clean(config, &e.to_string()))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|e| clean(config, &e.to_string()))?;
+        if status.is_success() { Ok(text) } else { Err(clean(config, &format!("{status}: {}", text.trim()))) }
+    })?;
+    let value: Value = serde_json::from_str(&body).map_err(|_| "The endpoint's model list is not JSON.".to_owned())?;
+    let Some(data) = value["data"].as_array() else {
+        return Err("The endpoint's answer has no model list (`data`).".to_owned());
+    };
+    let catalogue = match config.format {
+        Format::Anthropic => "anthropic",
+        Format::OpenAi => "openai",
+    };
+    let mut out: Vec<Listed> = Vec::new();
+    for m in data {
+        let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if out.iter().any(|x| x.id == id) {
+            continue;
+        }
+        // The gateway may give the window itself (claude-workers issue #47); several names are in use.
+        let given = ["context_window", "context_length", "max_context_length", "max_input_tokens"]
+            .iter()
+            .find_map(|k| m[*k].as_u64())
+            .filter(|w| *w >= 1_000);
+        let window = given.or_else(|| model_info_for_provider_model(catalogue, id).context_limit.map(|w| w as u64));
+        out.push(Listed { id: id.to_owned(), window });
+    }
+    Ok(out)
+}
+
+/// One short request to `config.model`; its answer's first words on success.
+pub fn test(config: &Config) -> Result<String, String> {
+    let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
+    crate::runtime::get().block_on(async {
+        let ask = Message::user().with_text("Reply with the single word OK.");
+        let (reply, _) = client
+            .provider
+            .complete(&client.model, "You are a connection test.", &[ask], &[])
+            .await
+            .map_err(|e| clean(config, &e.to_string()))?;
+        let text: String = reply.as_concat_text().split_whitespace().take(8).collect::<Vec<_>>().join(" ");
+        Ok(if text.is_empty() { "answered".to_owned() } else { text })
+    })
+}
+
+/// An error's text without the key, in case a server echoed it.
+fn clean(config: &Config, text: &str) -> String {
+    let key = config.api_key.expose();
+    let text = if key.len() >= 4 { text.replace(key, "<key>") } else { text.to_owned() };
+    text.chars().take(300).collect()
+}
