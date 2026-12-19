@@ -472,8 +472,9 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 ### N9. The memory comparison (2 days, section 7)
 
 - **Outcome (2026-12-19).** `tools/agent-mem.ps1` and `tools/agent-mem/task.md`, and the steps
-  below in section 7. The comparison itself is the owner's to run; the CI memory guard is not
-  written yet.
+  below in section 7. The comparison itself is the owner's to run. The CI guard is
+  `crates/agent/tests/memory.rs` (Linux): three sessions of a 150-call turn each must add less
+  than 60 MB of resident memory; a debug build added about 30 MB in a cloud session.
 ## 7. The memory comparison (item N9)
 
 **Question:** on the owner's PC, how much memory does one more agent tab cost, native against
