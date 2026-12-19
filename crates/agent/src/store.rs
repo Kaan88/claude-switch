@@ -60,6 +60,8 @@ impl MachineSession for Loaded {
 /// Told about every change, after it is stored: the session front turns them into events.
 pub trait Observer: Send + Sync {
     fn usage(&self, usage: &ProviderUsage);
+    /// A message sent while the turn ran is in the conversation.
+    fn steered(&self);
 }
 
 #[derive(Clone)]
@@ -122,9 +124,12 @@ impl Store {
 
     /// Writes the messages of one step, each whole, the usage on the assistant message it is for.
     fn write(&self, batch: &mut Vec<(Message, Option<ProviderUsage>)>) -> Result<()> {
-        if let Some(h) = &self.history {
-            for (m, usage) in batch.iter() {
+        for (m, usage) in batch.iter() {
+            if let Some(h) = &self.history {
                 h.message(m, usage.as_ref())?;
+            }
+            if m.metadata.steer {
+                self.observer.steered();
             }
         }
         batch.clear();

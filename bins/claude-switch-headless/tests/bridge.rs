@@ -94,7 +94,8 @@ impl Reader {
                 }
             }
             "result" => {
-                self.flights.clear();
+                // The bridge forgets them here; a job that ended its turn itself must leave none.
+                assert!(self.flights.is_empty(), "calls without a result: {:?}", self.flights);
                 self.results += 1;
                 let text = ev["result"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
                 let answer = text.clone().unwrap_or_else(|| self.turn_texts.join("\n\n"));

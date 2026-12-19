@@ -204,6 +204,8 @@ pub fn declined_with(reason: &str) -> String {
 struct Events {
     queue: Arc<Mutex<Vec<Event>>>,
     wake: Wake,
+    /// Messages the running turn took between two steps and has not saved yet.
+    steering: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Events {
@@ -240,6 +242,11 @@ impl Observer for Events {
         }
         self.push([Event::Usage(Usage::from_provider(usage))]);
     }
+
+    fn steered(&self) {
+        self.steering.lock().unwrap().pop_front();
+        self.push([Event::Taken(1)]);
+    }
 }
 
 impl Session {
@@ -273,7 +280,7 @@ impl Session {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
         let client = provider::build_for_session(&config, &id)?;
-        let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
+        let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
         let undo_dir = match &file {
@@ -332,7 +339,9 @@ impl Session {
         }
         if let Some(s) = &subagents {
             let events = events.clone();
+            let relayed = events.clone();
             s.set_notify(Arc::new(move || events.push([Event::Children])));
+            s.set_relay(Arc::new(move |e| relayed.push([e])));
         }
         if let Some(m) = mcp.as_ref().filter(|_| own_mcp) {
             let events = events.clone();
@@ -342,7 +351,10 @@ impl Session {
         // paused at them.
         let asks = crate::approval::pending(&store.snapshot());
         let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), quiet: true, ..State::default() };
-        events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
+        // Where nobody answers they stay unrun: the next message closes them.
+        if config.unattended.is_none() {
+            events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
+        }
         let state = Arc::new(Mutex::new(state));
         let titling = AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some()));
         let inner = Arc::new(Inner {
@@ -576,9 +588,7 @@ impl Session {
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.quiet = false;
         let cancel = state.start();
-        self.inner.events.queue(Event::Taken(1));
         drop(state);
-        self.inner.events.wake();
         let inner = self.inner.clone();
         crate::runtime::get().spawn(async move {
             if unanswered {
@@ -587,11 +597,10 @@ impl Session {
             // A staged undo is made final before the next message, whichever way it is sent, so
             // the model never reads undone turns over files that were put back.
             if let Err(e) = inner.commit_staged() {
-                inner.finish(End::Failed { kind: event::Failure::Other, message: e });
+                inner.finish(End::Failed { kind: event::Failure::Other, message: e }, Some(text.text));
                 return;
             }
-            // What ended meanwhile goes in before the message, as a message of its own.
-            if inner.enter_news() && inner.enter(&text) {
+            if inner.enter(Some(text)) {
                 inner.run(cancel).await
             }
         });
@@ -630,10 +639,8 @@ impl Session {
         if let Err(e) = saved {
             state.asking.clear();
             drop(state);
-            self.inner.finish(End::Failed {
-                kind: event::Failure::Other,
-                message: format!("Could not save the answer: {e}"),
-            });
+            let message = format!("Could not save the answer: {e}");
+            self.inner.finish(End::Failed { kind: event::Failure::Other, message }, None);
             return;
         }
         if !state.asking.is_empty() {
@@ -677,15 +684,16 @@ impl Session {
         if asking {
             state.running = true;
         }
-        drop(state);
         if !unsent.is_empty() {
-            self.inner.events.push([Event::Unsent(unsent)]);
+            self.inner.events.queue(Event::Unsent(unsent));
         }
+        drop(state);
+        self.inner.events.wake();
         if asking {
             let inner = self.inner.clone();
             crate::runtime::get().spawn(async move {
                 inner.close_asks().await;
-                inner.finish(End::Stopped);
+                inner.finish(End::Stopped, None);
             });
         }
     }
@@ -822,7 +830,7 @@ impl Inner {
                 state.start()
             };
             inner.events.wake();
-            if inner.enter_news() {
+            if inner.enter(None) {
                 inner.run(cancel).await;
             }
         });
@@ -839,37 +847,44 @@ impl Inner {
         Some((message, ended))
     }
 
-    /// Puts the news, if any, into the conversation at the start of a turn. False: it could not be
-    /// saved, and the turn is over.
-    fn enter_news(&self) -> bool {
-        let Some((message, ended)) = self.take_news(false) else { return true };
-        self.saved(self.store.append(message), || ended.iter().for_each(|b| b.set_told(false)))
-    }
-
-    /// Puts the user's message into the conversation at the start of a turn.
-    fn enter(&self, prompt: &Prompt) -> bool {
-        self.saved(self.store.append(prompt.message(prompt.text.clone())), || {})
-    }
-
-    fn saved(&self, result: anyhow::Result<()>, lost: impl FnOnce()) -> bool {
-        let Err(e) = result else { return true };
-        lost();
-        self.finish(End::Failed { kind: event::Failure::Other, message: format!("Could not save the message: {e}") });
+    /// Saves what starts a turn and tells of it: the news of background work, if any, then the
+    /// user's message, each a message of its own. Ends the turn when it cannot be saved.
+    fn enter(&self, prompt: Option<Prompt>) -> bool {
+        let news = self.take_news(false);
+        let mut saved = Ok(());
+        if let Some((message, ended)) = news {
+            saved = self.store.append(message);
+            if saved.is_err() {
+                ended.iter().for_each(|b| b.set_told(false));
+            }
+        }
+        if let (Ok(()), Some(prompt)) = (&saved, &prompt) {
+            saved = self.store.append(prompt.message(prompt.text.clone()));
+            if saved.is_ok() {
+                self.events.push([Event::Taken(1)]);
+            }
+        }
+        let Err(e) = saved else { return true };
+        let message = format!("Could not save the message: {e}");
+        self.finish(End::Failed { kind: event::Failure::Other, message }, prompt.map(|p| p.text));
         false
     }
 
-    /// Ends the turn without running it.
-    fn finish(&self, end: End) {
+    /// Ends the turn without running it. `lost` is the message that should have started it: it
+    /// comes back with the ones that waited.
+    fn finish(&self, end: End, lost: Option<String>) {
         let mut state = self.state.lock().unwrap();
         state.running = false;
         state.cancel = None;
         state.quiet = true;
-        let unsent: Vec<String> = state.queue.drain(..).map(|p| p.text).collect();
-        drop(state);
+        let unsent: Vec<String> = lost.into_iter().chain(state.queue.drain(..).map(|p| p.text)).collect();
+        // Queued under the lock: a message sent from now on starts its turn after them.
         if !unsent.is_empty() {
-            self.events.push([Event::Unsent(unsent)]);
+            self.events.queue(Event::Unsent(unsent));
         }
-        self.events.push([Event::Idle(end)]);
+        self.events.queue(Event::Idle(end));
+        drop(state);
+        self.events.wake();
     }
 
     async fn run(self: Arc<Self>, mut cancel: CancellationToken) {
@@ -892,6 +907,13 @@ impl Inner {
                 }
                 // After Stop, an error or a limit only the user starts the next turn.
                 state.quiet |= end != End::Done;
+                // Messages the turn took and could not save: they come back, and the ones behind
+                // them too, so that none overtakes another.
+                let mut unsent: Vec<String> = self.events.steering.lock().unwrap().drain(..).collect();
+                if !unsent.is_empty() {
+                    unsent.extend(state.queue.drain(..).map(|p| p.text));
+                    self.events.queue(Event::Unsent(unsent));
+                }
                 let next = match state.queue.pop_front() {
                     Some(text) if !cancel.is_cancelled() => {
                         state.quiet = false;
@@ -910,20 +932,18 @@ impl Inner {
                 // the session no longer running (when nothing was queued), and a message sent now
                 // starts its turn after this Idle, not before it. The wake comes once it is let go.
                 self.events.queue(Event::Idle(end));
-                match &next {
-                    Some(Next::Prompt(_)) => self.events.queue(Event::Taken(1)),
-                    Some(Next::News) => self.events.queue(Event::Woke),
-                    None => {}
+                if matches!(next, Some(Next::News)) {
+                    self.events.queue(Event::Woke);
                 }
                 next
             };
             self.events.wake();
-            let entered = match next {
-                Some(Next::Prompt(text)) => self.enter_news() && self.enter(&text),
-                Some(Next::News) => self.enter_news(),
+            let prompt = match next {
+                Some(Next::Prompt(prompt)) => Some(prompt),
+                Some(Next::News) => None,
                 None => return,
             };
-            if !entered {
+            if !self.enter(prompt) {
                 return;
             }
         }
@@ -942,7 +962,13 @@ impl Inner {
     async fn turn(self: &Arc<Self>, cancel: CancellationToken) -> Option<End> {
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
             InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
-                Arc::new(crate::machine::Preparer { system: self.config.system_prompt.clone() }),
+                Arc::new(crate::machine::Preparer {
+                    system: self.config.system_prompt.clone(),
+                    calling: {
+                        let events = self.events.clone();
+                        Box::new(move || events.push([Event::Calling]))
+                    },
+                }),
             );
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
         let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy {
@@ -951,14 +977,19 @@ impl Inner {
             quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
             sandboxed_calls: self.tools.cx.sandboxed_calls(),
             folder_calls: self.tools.cx.folder_calls(),
+            unattended: self.config.unattended.clone(),
+            declined: {
+                let events = self.events.clone();
+                Box::new(move |c| {
+                    events.push([Event::Declined { id: c.id, name: c.name, input: c.input, parent: None }])
+                })
+            },
         }));
         let state = self.state.clone();
-        let taken = self.events.clone();
+        let steering = self.events.steering.clone();
         let take: crate::steer::Take = Arc::new(move || {
             let prompts: Vec<Prompt> = state.lock().unwrap().queue.drain(..).collect();
-            if !prompts.is_empty() {
-                taken.push([Event::Taken(prompts.len())]);
-            }
+            steering.lock().unwrap().extend(prompts.iter().map(|p| p.text.clone()));
             prompts
         });
         let this = self.clone();
@@ -993,7 +1024,9 @@ impl Inner {
                 }
             }
         });
-        let result = machine.run(&self.store, &self.id, &emit).await;
+        let retried = self.events.clone();
+        let retried = Arc::new(move |r| retried.push([Event::Retry(r)]));
+        let result = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
         drop(emit);
         drop(machine);
         let _ = forward.await;
@@ -1021,5 +1054,58 @@ impl Inner {
             }
             Err(e) => Some(End::Failed { kind: event::Failure::Other, message: e.to_string() }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{self, Call, FakeModel, Reply, Tokens};
+    use crate::{Format, Secret};
+    use std::time::{Duration, Instant};
+
+    /// The turn's events that say where messages went.
+    fn told(s: &Session, idles: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut out = Vec::new();
+        while out.iter().filter(|e: &&String| e.starts_with("idle")).count() < idles {
+            assert!(Instant::now() < deadline, "{out:?}");
+            std::thread::sleep(Duration::from_millis(10));
+            out.extend(s.drain().into_iter().filter_map(|e| match e {
+                Event::Taken(n) => Some(format!("taken {n}")),
+                Event::Unsent(texts) => Some(format!("unsent {}", texts.join(","))),
+                Event::Idle(End::Failed { .. }) => Some("idle failed".into()),
+                Event::Idle(_) => Some("idle".into()),
+                _ => None,
+            }));
+        }
+        out
+    }
+
+    /// Only a message that is saved counts as taken; one that could not be saved comes back, with
+    /// those behind it, before the turn's end is told.
+    #[test]
+    fn a_message_that_cannot_be_saved_comes_back() {
+        let dir = std::env::temp_dir().join(format!("cs-agent-unsaved-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (open, gate) = std::sync::mpsc::channel();
+        let read =
+            fake::anthropic_turn(&[], &[Call("t1", "Glob", serde_json::json!({"pattern": "*"}))], Tokens::default());
+        let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(read))]);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let s = Session::open_file("s", config, &dir.join("s.jsonl"), Arc::new(|| ())).unwrap();
+        *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = Some("unsavable".into());
+
+        s.send("unsavable one");
+        assert_eq!(told(&s, 1), ["unsent unsavable one", "idle failed"]);
+
+        s.send("good");
+        s.send("unsavable two");
+        open.send(()).unwrap();
+        assert_eq!(told(&s, 1), ["taken 1", "unsent unsavable two", "idle failed"]);
+        assert!(!s.is_running());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

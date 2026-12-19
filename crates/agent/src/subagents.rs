@@ -134,6 +134,7 @@ struct Run {
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
+type Relay = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// A session's children.
 pub struct Subagents {
@@ -145,6 +146,8 @@ pub struct Subagents {
     place: tokio::sync::Notify,
     children: Mutex<Vec<Arc<Child>>>,
     notify: Mutex<Option<Notify>>,
+    /// Takes a child's events that belong in the parent's own stream.
+    relay: OnceLock<Relay>,
     /// The agent files of the folder and the user, read when the session opens.
     agents: Vec<AgentFile>,
 }
@@ -168,6 +171,7 @@ impl Subagents {
             place: tokio::sync::Notify::new(),
             children: Mutex::default(),
             notify: Mutex::default(),
+            relay: OnceLock::new(),
             agents,
         }
     }
@@ -178,6 +182,10 @@ impl Subagents {
 
     pub(crate) fn set_notify(&self, notify: Notify) {
         *self.notify.lock().unwrap() = Some(notify);
+    }
+
+    pub(crate) fn set_relay(&self, relay: Relay) {
+        let _ = self.relay.set(relay);
     }
 
     fn changed(&self) {
@@ -418,6 +426,16 @@ impl Subagents {
                         changed = true;
                     }
                     Event::Idle(e) => end = Some(e),
+                    Event::Declined { id, name, input, .. } => {
+                        if let Some(relay) = self.relay.get() {
+                            relay(Event::Declined { id, name, input, parent: Some(child.call.clone()) });
+                        }
+                    }
+                    Event::Retry(r) => {
+                        if let Some(relay) = self.relay.get() {
+                            relay(Event::Retry(r));
+                        }
+                    }
                     _ => {}
                 }
             }

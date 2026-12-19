@@ -2,18 +2,22 @@
 //! servers, and the session's file with its lock.
 
 use std::fs::{File, OpenOptions};
-use std::io::BufRead as _;
+use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use claude_switch_agent::command_safety::{self, Shell};
+use claude_switch_agent::config::Unattended;
+use claude_switch_agent::history::OWN_TYPE;
 use claude_switch_agent::mcp::{ServerSpec, tool_prefix};
 use claude_switch_agent::rules::Rules;
 use claude_switch_agent::{Config, Format, Secret};
 use claude_switch_core::Roots;
 use claude_switch_core::config as settings;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Stop;
-use crate::args::{Args, KeyFrom, Mode, Target};
+use crate::args::{Allowed, Args, KeyFrom, Mode, Target};
 
 /// Variables that hold a key whatever the job's endpoint is.
 const KEY_VARIABLES: &[&str] =
@@ -28,31 +32,20 @@ pub struct Endpoint {
     pub context_window: Option<u64>,
     /// The endpoint's other models, which the Task tool may name.
     pub models: Vec<String>,
-    /// Variables that hold an endpoint's key.
+    /// The variable it came from.
     pub variables: Vec<String>,
 }
 
-/// The key in variable `name`, which leaves this process's environment with every other variable
-/// that holds the same key, so nothing it starts inherits it.
-fn take_key(name: &str) -> Result<Secret, Stop> {
-    let key = std::env::var(name).map_err(|_| Stop::start(format!("The variable {name} is not set.")))?;
-    let holding: Vec<_> = std::env::vars_os()
-        .filter(|(_, v)| v.to_str().is_some_and(|v| v.trim() == key.trim()))
-        .map(|(k, _)| k)
-        .collect();
-    for variable in holding {
-        // SAFETY: no other thread runs yet (`endpoint`'s promise).
-        unsafe { std::env::remove_var(variable) };
-    }
-    checked_key(&key)
+fn variable(name: &str) -> Result<Secret, Stop> {
+    checked_key(&std::env::var(name).map_err(|_| Stop::start(format!("The variable {name} is not set.")))?)
 }
 
-/// Reads the endpoint. It changes the environment, so it is called before any thread is started.
+/// Reads the endpoint.
 pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
     let name = match &args.target {
         Target::Given { format, base_url, key } => {
             let (key, variables) = match key {
-                KeyFrom::Variable(name) => (Some(take_key(name)?), vec![name.clone()]),
+                KeyFrom::Variable(name) => (Some(variable(name)?), vec![name.clone()]),
                 KeyFrom::Nothing => (Some(Secret::default()), Vec::new()),
                 KeyFrom::Stdin => (None, Vec::new()),
             };
@@ -86,7 +79,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         return Err(Stop::start(format!("{name} is a ChatGPT sign-in, which only Claude Switch itself can use.")));
     }
     let key = match &e.key_env {
-        Some(variable) => take_key(variable)?,
+        Some(name) => variable(name)?,
         None => claude_switch_core::secret::read(roots, &e.name)
             .map_err(|why| Stop::start(format!("The saved key of {name} cannot be read: {why}")))?
             .map(Secret::new)
@@ -103,7 +96,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         key: Some(key),
         context_window: args.context_window.or_else(|| listed.and_then(|m| m.context_window)),
         models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
-        variables: all.iter().filter_map(|e| e.key_env.clone()).collect(),
+        variables: Vec::new(),
     })
 }
 
@@ -115,6 +108,27 @@ pub fn checked_key(key: &str) -> Result<Secret, Stop> {
     Ok(Secret::new(key))
 }
 
+/// The variables commands and MCP servers start without, wherever the key came from: Claude Code's
+/// and Anthropic's, the known key variables, the ones Claude Switch's settings name for its
+/// endpoints and search providers, and every one that holds the key.
+fn excluded_variables(endpoint: &Endpoint, key: &Secret, roots: Option<&Roots>) -> Vec<String> {
+    let mut names = claude_switch_core::launch::scrubbed_names();
+    names.extend(KEY_VARIABLES.iter().map(|k| (*k).to_owned()));
+    names.extend(endpoint.variables.iter().cloned());
+    if let Some(roots) = roots {
+        let saved = settings::load(roots).native_agent;
+        names.extend(saved.endpoints.into_iter().filter_map(|e| e.key_env));
+        names.extend(saved.search.into_iter().filter_map(|p| p.key_env));
+    }
+    if !key.is_empty() {
+        let holds = |v: &std::ffi::OsStr| v.to_str().is_some_and(|v| v.contains(key.expose()));
+        names.extend(std::env::vars_os().filter(|(_, v)| holds(v)).filter_map(|(k, _)| k.into_string().ok()));
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// The session's settings: everything but its file.
 pub fn config(
     args: &Args,
@@ -123,7 +137,14 @@ pub fn config(
     cwd: &Path,
     roots: Option<&Roots>,
 ) -> Result<Config, Stop> {
+    if !claude_switch_agent::redact::Redactor::can_hide(&key) {
+        return Err(Stop::start(
+            "This key is a word that the events themselves use, so it could not be kept out of them.",
+        ));
+    }
+    let variables = excluded_variables(endpoint, &key, roots);
     let mut c = Config::new(endpoint.format, endpoint.base_url.clone(), key, &args.model);
+    c.shell_env_remove = variables;
     c.cwd = cwd.to_path_buf();
     c.effort = args.effort;
     c.context_window = endpoint.context_window;
@@ -136,9 +157,6 @@ pub fn config(
     }
     // Claude Switch's settings folder: on Linux it holds its keys.
     c.private_folders = roots.and_then(|r| r.config_file().parent().map(Path::to_path_buf)).into_iter().collect();
-    c.shell_env_remove = claude_switch_core::launch::scrubbed_names();
-    c.shell_env_remove.extend(endpoint.variables.iter().cloned());
-    c.shell_env_remove.extend(KEY_VARIABLES.iter().map(|k| (*k).to_owned()));
 
     let edits = args.allowed.edits || args.mode == Mode::AcceptEdits;
     let mut rules = Rules::new(&args.allowed.commands, &args.allowed.paths, edits);
@@ -167,9 +185,50 @@ pub fn config(
     c.wake = false;
     c.tools_without = args.disallowed.clone();
     c.tools_without.push(claude_switch_agent::tools::question::NAME.to_owned());
+    c.unattended = Some(Unattended(Arc::new({
+        let (mode, allowed) = (args.mode, args.allowed.clone());
+        move |name, input| declined(mode, &allowed, name, input)
+    })));
     c.system_prompt = claude_switch_agent::prompt::system(&claude_switch_agent::prompt::Environment::here(cwd));
     c.system_prompt.push_str(&job_prompt(args));
     Ok(c)
+}
+
+/// What the model reads for a call that would have asked. The decision is the crate's rules' (it
+/// would have asked); this only says why, as far as that can be told.
+fn declined(mode: Mode, allowed: &Allowed, name: &str, input: &Value) -> String {
+    let why = match name {
+        "Bash" => {
+            let checked = command_safety::check(Shell::here(), input["command"].as_str().unwrap_or_default());
+            if checked.dangerous {
+                "the safety checks call this command dangerous.".to_owned()
+            } else if mode == Mode::Auto {
+                "it would run or reach outside the sandbox.".to_owned()
+            } else if allowed.commands.is_empty() {
+                "this job may not run commands. Use Read, Grep and Glob.".to_owned()
+            } else {
+                format!(
+                    "this job runs only commands that start with: {}. Each part of the command must be one of them, \
+                     with no redirection, variable or substitution.",
+                    allowed.commands.join("; ")
+                )
+            }
+        }
+        "Write" | "Edit" => {
+            if mode != Mode::DontAsk || allowed.edits {
+                "this job may change only files inside the working folder, and never .mcp.json or .claude/.".to_owned()
+            } else if allowed.paths.is_empty() {
+                "this job may not change files. Describe the change in your final message.".to_owned()
+            } else {
+                format!("this job may change only these files: {}.", allowed.paths.join(", "))
+            }
+        }
+        _ => format!("{name} was not allowed for this job."),
+    };
+    format!(
+        "Not run: {why} Nobody is there to approve it, so do not repeat the call. Go on without it, and say in your \
+         final message what was left undone."
+    )
 }
 
 /// What the model is told of the job: nobody is there, and what may run.
@@ -255,8 +314,18 @@ fn mcp_servers(file: &Path) -> Result<Vec<ServerSpec>, Stop> {
 pub struct Saved {
     pub id: String,
     pub file: PathBuf,
-    pub new: bool,
+    /// The length of a new session's file before anything was said in it.
+    empty: Option<u64>,
     _lock: File,
+}
+
+impl Saved {
+    /// A new session nothing was said in is no session to resume: its file goes.
+    pub fn tidy(&self) {
+        if self.empty.is_some() && std::fs::metadata(&self.file).ok().map(|m| m.len()) == self.empty {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
 }
 
 /// Where sessions are kept without `--session-dir`: the binary's own folder, not Claude Switch's.
@@ -307,19 +376,25 @@ pub fn session(args: &Args, cwd: &Path) -> Result<Saved, Stop> {
         std::fs::TryLockError::WouldBlock => Stop::session(format!("Session {id} is in use by another process.")),
         std::fs::TryLockError::Error(e) => Stop::session(format!("Cannot lock session {id}: {e}")),
     })?;
-    if args.resume.is_some()
-        && let Some(folder) = started_in(&file)
-    {
-        let same = match (std::fs::canonicalize(&folder), std::fs::canonicalize(cwd)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => folder == cwd,
-        };
-        if !same {
-            let folder = folder.display();
-            return Err(Stop::session(format!("Session {id} belongs to {folder}. Resume it in that folder.")));
-        }
+    if args.resume.is_none() {
+        // On disk before the id is told to anybody: whose session it is, and where it works.
+        let start = json!({"type": OWN_TYPE, "op": "start", "sessionId": id, "cwd": cwd.to_string_lossy()});
+        let line = format!("{start}\n");
+        std::fs::write(&file, &line).map_err(|e| Stop::start(format!("Cannot write {}: {e}", file.display())))?;
+        return Ok(Saved { id, file, empty: Some(line.len() as u64), _lock: lock });
     }
-    Ok(Saved { id, file, new: args.resume.is_none(), _lock: lock })
+    let Some(folder) = started_in(&file, &id) else {
+        return Err(Stop::session(format!("The file of session {id} does not say which folder it belongs to.")));
+    };
+    let same = match (std::fs::canonicalize(&folder), std::fs::canonicalize(cwd)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => folder == cwd,
+    };
+    if !same {
+        let folder = folder.display();
+        return Err(Stop::session(format!("Session {id} belongs to {folder}. Resume it in that folder.")));
+    }
+    Ok(Saved { id, file, empty: None, _lock: lock })
 }
 
 fn make_private(dir: &Path) -> std::io::Result<()> {
@@ -330,13 +405,13 @@ fn make_private(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-/// The folder the session was started in, from its first message.
-fn started_in(file: &Path) -> Option<PathBuf> {
-    let reader = std::io::BufReader::new(File::open(file).ok()?);
-    reader.lines().map_while(Result::ok).find_map(|l| {
-        let v: Value = serde_json::from_str(&l).ok()?;
-        v["cwd"].as_str().map(PathBuf::from)
-    })
+/// The folder session `id` was started in, from its first line.
+fn started_in(file: &Path, id: &str) -> Option<PathBuf> {
+    let mut line = String::new();
+    // A path is no longer than this on any system.
+    std::io::BufReader::new(File::open(file).ok()?).take(256 * 1024).read_line(&mut line).ok()?;
+    let v: Value = serde_json::from_str(&line).ok()?;
+    (v["op"] == "start" && v["sessionId"] == id).then(|| v["cwd"].as_str().map(PathBuf::from)).flatten()
 }
 
 #[cfg(test)]

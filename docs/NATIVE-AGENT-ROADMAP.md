@@ -100,7 +100,8 @@ under way is finished: the Windows sandbox (on Microsoft's MXC), the headless bi
 per endpoint, and all of oi-kit's model providers. Agreed on the same day for the first usable version:
 
 - **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
-  must be added in first version."
+  must be added in first version." Built (2026-12-20, `docs/NATIVE-AGENT.md`, "Background
+  work"), after OpenCode; not yet tried with the real bridge and a real model. Subagents still block.
 - **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
   project instructions, with a notice when a file is cut or grows long.
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache

@@ -257,11 +257,10 @@ pub(crate) fn spawn(
     let (mut reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
-    tree::prepare(&mut cmd);
-    let child = cmd.spawn().map_err(|e| format!("Cannot start the shell: {e}"))?;
-    drop(cmd); // the pipe's write ends: only the child holds them now
+    // Takes the command, and with it the pipe's write ends: only the child holds them now.
+    let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
-    let shell = Arc::new(Background::new(title, call, Work::Command(tree::Tree::new(child)?)));
+    let shell = Arc::new(Background::new(title, call, Work::Command(tree)));
     let collect = {
         let shell = shell.clone();
         std::thread::spawn(move || {

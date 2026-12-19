@@ -2,17 +2,19 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Instant;
 
-use claude_switch_agent::{Secret, Session, orphans, retry, runtime};
+use claude_switch_agent::orphans::{self, Parent};
+use claude_switch_agent::{Secret, Session, retry, runtime};
 use claude_switch_core::Roots;
 use claude_switch_headless::args::{self, Args, Parsed};
-use claude_switch_headless::job::{Job, Msg};
+use claude_switch_headless::job::{Inbox, Job, Mailbox, Msg, inbox};
 use claude_switch_headless::output::Out;
 use claude_switch_headless::{Stop, exit, input, setup};
 
 fn main() {
+    let parent = Parent::capture();
     let given: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|a| a.into_string()).collect();
     let parsed = given.map_err(|_| "An argument is not valid text.".to_owned()).and_then(args::parse);
     let code = match parsed {
@@ -24,41 +26,42 @@ fn main() {
             eprintln!("claude-switch-headless {}", env!("CARGO_PKG_VERSION"));
             exit::OK
         }
-        Ok(Parsed::Run(args)) => start(&args),
+        Ok(Parsed::Run(args)) => start(&args, parent),
         Err(why) => {
             let out = Out::start(|| {});
             out.failed_to_start("", &Stop::start(why));
-            out.finish();
-            exit::USAGE
+            end(&out, exit::USAGE)
         }
     };
     // Not a return from main: threads may still wait on stdin.
     std::process::exit(code);
 }
 
-fn start(args: &Args) -> i32 {
-    let began = Instant::now();
-    // Before any thread: the helper process is forked, and the key's variable is removed.
-    hide_from_other_processes();
-    let orphans = orphans::end_with_this_process();
-    let roots = Roots::from_env();
-    let endpoint = setup::endpoint(args, roots.as_ref());
+/// The exit code, once everything is written: whoever did not get all of it is told so.
+fn end(out: &Out, code: i32) -> i32 {
+    if out.finish() { code } else { exit::STDOUT_CLOSED }
+}
 
-    let (tx, inbox) = mpsc::channel();
+fn start(args: &Args, parent: Parent) -> i32 {
+    let began = Instant::now();
+    hide_from_other_processes();
+    // Before any thread: the helper process is forked.
+    let orphans = orphans::end_with_this_process();
+
+    let (mail, inbox) = inbox();
     let out = {
-        let tx = tx.clone();
-        Out::start(move || {
-            let _ = tx.send(Msg::StdoutClosed);
-        })
+        let mail = mail.clone();
+        Out::start(move || mail.send(Msg::StdoutClosed))
     };
-    if let Ok(setup::Endpoint { key: Some(key), .. }) = &endpoint {
-        out.hide(key.expose());
-    }
-    let code = match orphans.map_err(Stop::start).and(endpoint) {
-        Ok(endpoint) => {
-            let run = || run(args, endpoint, roots.as_ref(), &out, tx, &inbox, began);
+    let code = match orphans {
+        Ok(()) => {
+            let run = || run(args, parent, &out, &mail, &inbox, began);
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
-                Ok(code) => code,
+                Ok(Ok(code)) => code,
+                Ok(Err(stop)) => {
+                    out.failed_to_start("", &stop);
+                    stop.code
+                }
                 Err(_) => {
                     let why = "The program failed by a fault of its own; stderr says where.";
                     out.failed_to_start("", &Stop::new("internal", exit::FAILED, why));
@@ -66,61 +69,38 @@ fn start(args: &Args) -> i32 {
                 }
             }
         }
-        Err(stop) => {
-            out.failed_to_start("", &stop);
-            stop.code
+        Err(why) => {
+            out.failed_to_start("", &Stop::start(why));
+            exit::USAGE
         }
     };
-    out.finish();
-    code
+    end(&out, code)
 }
 
-fn run(
-    args: &Args,
-    endpoint: setup::Endpoint,
-    roots: Option<&Roots>,
-    out: &Out,
-    tx: Sender<Msg>,
-    inbox: &Receiver<Msg>,
-    began: Instant,
-) -> i32 {
+fn run(args: &Args, parent: Parent, out: &Out, mail: &Mailbox, inbox: &Inbox, began: Instant) -> Result<i32, Stop> {
     let deadline = args.timeout.map(|t| began + t);
-    cancel_on_signals(&tx);
-    {
-        let tx = tx.clone();
-        orphans::when_parent_ends(move || {
-            let _ = tx.send(Msg::Cancel("The program that started this job has ended."));
-        });
+    cancel_on_signals(mail);
+    if let Parent::Unknown(why) = &parent {
+        out.say(&format!("The program that started this job is not watched: {why}."));
     }
     {
-        let tx = tx.clone();
-        retry::watch(move |r| {
-            let _ = tx.send(Msg::Retry(r));
-        });
+        let mail = mail.clone();
+        parent.when_it_ends(move || mail.send(Msg::Cancel("The program that started this job has ended.")));
     }
-    read_stdin(tx.clone());
+    retry::listen();
 
-    let opened = match endpoint.key.clone() {
-        Some(key) => Ok(key),
-        None => key_from_stdin(inbox, deadline),
-    }
-    .and_then(|key| {
-        out.hide(key.expose());
-        open(args, &endpoint, key, roots, tx)
-    });
-    let (session, saved) = match opened {
-        Ok(opened) => opened,
-        Err(stop) => {
-            out.failed_to_start("", &stop);
-            return stop.code;
-        }
+    let roots = Roots::from_env();
+    let endpoint = setup::endpoint(args, roots.as_ref())?;
+    read_stdin(mail.clone());
+    let key = match endpoint.key.clone() {
+        Some(key) => key,
+        None => key_from_stdin(inbox, deadline)?,
     };
-    let code = Job::new(session, out, args).run(inbox, deadline);
-    // A new session nothing was said in is no session to resume.
-    if saved.new && std::fs::metadata(&saved.file).is_ok_and(|m| m.len() == 0) {
-        let _ = std::fs::remove_file(&saved.file);
-    }
-    code
+    out.hide(&key);
+    let (session, saved) = open(args, &endpoint, key, roots.as_ref(), mail)?;
+    let code = Job::new(session, out, args, inbox).run(deadline);
+    saved.tidy();
+    Ok(code)
 }
 
 fn open(
@@ -128,45 +108,38 @@ fn open(
     endpoint: &setup::Endpoint,
     key: Secret,
     roots: Option<&Roots>,
-    tx: Sender<Msg>,
+    mail: &Mailbox,
 ) -> Result<(Session, setup::Saved), Stop> {
     let cwd = std::env::current_dir().map_err(|e| Stop::start(format!("The working folder cannot be read: {e}")))?;
     let config = setup::config(args, endpoint, key, &cwd, roots)?;
     let saved = setup::session(args, &cwd)?;
-    let wake = Arc::new(move || {
-        let _ = tx.send(Msg::Wake);
-    });
-    let session = Session::open_file(saved.id.clone(), config, &saved.file, wake)
+    let session = Session::open_file(saved.id.clone(), config, &saved.file, mail.waker())
         .map_err(|e| Stop::session(format!("Session {} cannot be opened: {e}", saved.id)))?;
     Ok((session, saved))
 }
 
-fn read_stdin(tx: Sender<Msg>) {
+fn read_stdin(mail: Mailbox) {
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         loop {
-            let msg = match input::line(&mut stdin) {
-                Ok(Some(line)) => Msg::Line(line),
-                Ok(None) => Msg::Eof,
-                Err(why) => Msg::BadInput(why),
-            };
-            let more = matches!(msg, Msg::Line(_));
-            if tx.send(msg).is_err() || !more {
-                return;
+            match input::line(&mut stdin) {
+                Ok(Some(line)) => mail.line(line),
+                Ok(None) => return mail.send(Msg::Eof),
+                Err(why) => return mail.send(Msg::BadInput(why)),
             }
         }
     });
 }
 
 /// The first line of stdin, for `--api-key-stdin`.
-fn key_from_stdin(inbox: &Receiver<Msg>, deadline: Option<Instant>) -> Result<Secret, Stop> {
-    let msg = match deadline {
-        Some(d) => inbox.recv_timeout(d.saturating_duration_since(Instant::now())),
-        None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
-    };
-    match msg {
-        Ok(Msg::Line(line)) => setup::checked_key(&line),
+fn key_from_stdin(inbox: &Inbox, deadline: Option<Instant>) -> Result<Secret, Stop> {
+    match inbox.next(deadline) {
+        Ok(Msg::Line(line)) => {
+            inbox.line_done();
+            setup::checked_key(&line)
+        }
         Ok(Msg::Cancel(why)) => Err(Stop::new("cancelled", exit::CANCELLED, why)),
+        Ok(Msg::StdoutClosed) => Err(Stop::new("stdout_closed", exit::STDOUT_CLOSED, "Nobody reads stdout.")),
         Err(RecvTimeoutError::Timeout) => {
             Err(Stop::new("time_limit", exit::LIMIT, "The key did not come on stdin within the time limit."))
         }
@@ -176,14 +149,14 @@ fn key_from_stdin(inbox: &Receiver<Msg>, deadline: Option<Instant>) -> Result<Se
 
 /// The first signal stops the job in order; a second one ends the program at once, and what it
 /// started with it.
-fn cancel_on_signals(tx: &Sender<Msg>) {
+fn cancel_on_signals(mail: &Mailbox) {
     static ASKED: AtomicBool = AtomicBool::new(false);
-    let tx = tx.clone();
+    let mail = mail.clone();
     let cancel = Arc::new(move |why: &'static str| {
         if ASKED.swap(true, Ordering::SeqCst) {
             std::process::exit(exit::CANCELLED);
         }
-        let _ = tx.send(Msg::Cancel(why));
+        mail.send(Msg::Cancel(why));
     });
     macro_rules! on {
         ($signal:expr, $why:literal) => {{

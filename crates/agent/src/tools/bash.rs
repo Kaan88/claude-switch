@@ -208,58 +208,145 @@ pub fn middle_cut(text: String, max: usize) -> String {
     format!("{}\n\n[... {} characters cut ...]\n\n{}", &text[..head], tail - head, &text[tail..])
 }
 
+/// The ends of a started process's pipes, where it was given any.
+pub(crate) struct Pipes {
+    pub stdin: Option<std::process::ChildStdin>,
+    pub stdout: Option<std::process::ChildStdout>,
+    pub stderr: Option<std::process::ChildStderr>,
+}
+
+impl Pipes {
+    fn of(child: &mut std::process::Child) -> Pipes {
+        Pipes { stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take() }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) mod tree {
-    use std::os::unix::process::CommandExt as _;
-    use std::process::{Child, Command};
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::process::{Child, Command, ExitStatus};
     use std::sync::Mutex;
 
-    /// The shell leads a process group of its own; ending the group ends what it started.
-    pub fn prepare(cmd: &mut Command) {
-        cmd.process_group(0);
-        crate::orphans::register(cmd);
-    }
+    use crate::orphans::Registration;
 
+    /// A process and what it starts: it leads a process group of its own, and ending the group
+    /// ends them. The group's number is the process's, which the system gives to nobody else until
+    /// the process is reaped; so it is signalled, taken off the helper's list and only then
+    /// reaped, once, under one lock.
     pub struct Tree {
         pgid: i32,
-        child: Mutex<Option<Child>>,
+        owned: Mutex<Option<(Child, Registration)>>,
     }
 
     impl Tree {
-        pub fn new(child: Child) -> Result<Tree, String> {
-            Ok(Tree { pgid: child.id() as i32, child: Mutex::new(Some(child)) })
+        pub fn spawn(mut cmd: Command) -> std::io::Result<(Tree, super::Pipes)> {
+            cmd.process_group(0);
+            // Dropped, and so taken off the list, when the start fails.
+            let registration = Registration::new(&mut cmd);
+            let mut child = cmd.spawn()?;
+            let pipes = super::Pipes::of(&mut child);
+            Ok((Tree { pgid: child.id() as i32, owned: Mutex::new(Some((child, registration))) }, pipes))
         }
 
+        /// Waits for the process, then ends what it left running.
         pub fn wait(&self) -> std::io::Result<i32> {
             loop {
                 {
-                    let mut slot = self.child.lock().unwrap();
-                    let Some(child) = slot.as_mut() else { return Err(std::io::Error::other("ended")) };
-                    if let Some(status) = child.try_wait()? {
-                        return Ok(status.code().unwrap_or_else(|| {
-                            use std::os::unix::process::ExitStatusExt as _;
-                            128 + status.signal().unwrap_or(0)
-                        }));
+                    let mut owned = self.owned.lock().unwrap();
+                    if owned.is_none() {
+                        return Err(std::io::Error::other("ended"));
+                    }
+                    match self.exited() {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            let status =
+                                self.finish(&mut owned).unwrap_or_else(|| Err(std::io::Error::other("ended")))?;
+                            return Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+                        }
+                        Err(e) => {
+                            // Reaped behind this program's back: the number may be another's now.
+                            *owned = None;
+                            return Err(e);
+                        }
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
 
-        pub fn end(&self) {
-            // SAFETY: killpg with a group this tree made; a group already gone is ESRCH, ignored.
-            unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
-            crate::orphans::ended(self.pgid);
-            if let Some(mut child) = self.child.lock().unwrap().take() {
-                let _ = child.kill();
-                let _ = child.wait();
+        /// Whether the process has ended, leaving it unreaped.
+        fn exited(&self) -> std::io::Result<bool> {
+            // SAFETY: writes into a local value; a zeroed one reads as "nobody ended".
+            unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+                if libc::waitid(libc::P_PID, self.pgid as libc::id_t, &mut info, options) != 0 {
+                    let e = std::io::Error::last_os_error();
+                    return if e.kind() == std::io::ErrorKind::Interrupted { Ok(false) } else { Err(e) };
+                }
+                Ok(info.si_pid() == self.pgid)
             }
+        }
+
+        fn finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<std::io::Result<ExitStatus>> {
+            let (mut child, registration) = owned.take()?;
+            // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
+            unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+            let _ = child.kill();
+            drop(registration);
+            Some(child.wait())
+        }
+
+        /// Ends the process and what it started. Again, or after [`Self::wait`], it does nothing.
+        pub fn end(&self) {
+            self.finish(&mut self.owned.lock().unwrap());
+        }
+
+        #[cfg(test)]
+        pub fn owns(&self) -> bool {
+            self.owned.lock().unwrap().is_some()
         }
     }
 
     impl Drop for Tree {
         fn drop(&mut self) {
             self.end();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sh(script: &str) -> Tree {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            Tree::spawn(c).unwrap().0
+        }
+
+        /// The number of a group is signalled only while its leader is held: once waited for, a
+        /// later end (or the drop) has nothing left to signal.
+        #[test]
+        fn a_finished_tree_is_let_go_of_once() {
+            let tree = sh("exit 3");
+            while !tree.exited().unwrap() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // SAFETY: signal 0 only asks. The ended process still holds its number.
+            assert_eq!(unsafe { libc::kill(tree.pgid, 0) }, 0);
+            assert!(tree.owns());
+            assert_eq!(tree.wait().unwrap(), 3);
+            assert!(!tree.owns());
+            tree.end();
+            assert!(tree.wait().is_err());
+        }
+
+        #[test]
+        fn ending_tells_a_waiter() {
+            let tree = sh("sleep 60");
+            tree.end();
+            assert!(!tree.owns() && tree.wait().is_err());
+            assert_eq!(sh("kill -9 $$").wait().unwrap(), 137);
         }
     }
 }
@@ -277,8 +364,6 @@ pub(crate) mod tree {
         TerminateJobObject,
     };
 
-    pub fn prepare(_cmd: &mut Command) {}
-
     /// The shell and everything it starts run in one Job Object, ended together.
     pub struct Tree {
         job: HANDLE,
@@ -290,14 +375,20 @@ pub(crate) mod tree {
     unsafe impl Sync for Tree {}
 
     impl Tree {
-        pub fn new(child: Child) -> Result<Tree, String> {
+        pub fn spawn(mut cmd: Command) -> std::io::Result<(Tree, super::Pipes)> {
+            let mut child = cmd.spawn()?;
+            let pipes = super::Pipes::of(&mut child);
+            Ok((Tree::new(child)?, pipes))
+        }
+
+        fn new(child: Child) -> std::io::Result<Tree> {
             // SAFETY: plain Win32 calls on a handle this function owns; checked for failure.
             unsafe {
                 let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if job.is_null() {
                     let mut child = child;
                     let _ = child.kill();
-                    return Err("Cannot start the shell: no Job Object".into());
+                    return Err(std::io::Error::other("no Job Object"));
                 }
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

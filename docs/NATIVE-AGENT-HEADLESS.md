@@ -67,14 +67,20 @@ A flag, or a value, that is not listed here is an error.
 
 ## The key
 
-It comes from a variable, from stdin or from Claude Switch's store, never as an argument. Commands and
-MCP servers do not inherit it: its variable, and any other that holds the same value, is taken out of
-the environment, as are Claude Code's and Anthropic's variables, the variables of Claude Switch's
-saved endpoints (with `--endpoint`), and a few known key variables. A key of 8 characters or more is
-also cut out of every event, stderr and the session's file (`[key removed]`), since an endpoint's
-error may repeat it. On Linux the process is not readable by others of the same user
-(`PR_SET_DUMPABLE`). On Windows and macOS a program of the same user can read another's starting
-environment, so `--api-key-stdin` is the safest way there.
+It comes from a variable, from stdin or from Claude Switch's store, never as an argument. Wherever it
+came from, commands and MCP servers start without every variable that holds it, without Claude Code's
+and Anthropic's variables, a few known key variables, and the ones Claude Switch's settings name for
+its endpoints and search providers.
+
+A key of 8 characters or more is also cut out of every event, stderr and the session's file
+(`[key removed]`), since an endpoint's error may repeat it. Text and the names in a call's input are
+searched before they are written, so a line is always whole JSON; a number that happens to look like
+the key is left. A key that is part of a word the events use themselves (`assistant`, say) could not
+be kept out and is refused at the start.
+
+On Linux the process is not readable by others of the same user (`PR_SET_DUMPABLE`). On Windows and
+macOS a program of the same user can read another's starting environment, so `--api-key-stdin` is the
+safest way there.
 
 `--endpoint` reads Claude Switch's settings and credential store through `claude-switch-core`, with no
 window code. An endpoint signed in with ChatGPT is refused: renewing its tokens replaces the saved
@@ -133,7 +139,7 @@ people go to stderr.
 - `result`: the answer after the last tool call, or the error's text.
 - `error_kind`, on errors: `auth`, `context_full`, `usage_limit`, `provider`, `turn_limit`,
   `time_limit`, `cancelled`, `input`, `start`, `session`, `stdout_closed` or `internal`.
-- `num_turns` (model calls), `duration_ms` and `usage` of the turn, in Claude Code's fields.
+- `num_turns` (model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields.
   Subagents' tokens are not counted.
 - `total_cost_usd` of the job so far, an estimate from the catalogue's prices; `null` when the model
   has none there.
@@ -159,7 +165,7 @@ time limit is ended, and an MCP call is given up after 10 minutes.
 | 3 | The session to resume is missing, in use, or belongs to another folder |
 | 4 | The time limit or the turn limit |
 | 5 | The endpoint's account is out of usage or credits, or kept answering 429 |
-| 6 | stdout was closed |
+| 6 | Nobody reads stdout any more, or its reader had not taken everything 10 seconds after the end |
 | 130 | Cancelled: Ctrl+C, SIGTERM, SIGHUP, or the program that started the job has ended |
 
 ## Cancelling
@@ -170,11 +176,16 @@ second one ends the program at once. Killing the process outright works too.
 However the program ends, what it started ends with it: commands, background commands, subagents and
 MCP servers. On Windows the process is in a Job Object that ends with it. On Linux and macOS a small
 second process of the same program waits for the first one's end and then kills the process groups that
-are left; it shows in the process list while a job runs. A command that leaves its process group on
+are left; it shows in the process list while a job runs. Without it no job and no command is started. A command that leaves its process group on
 purpose (`setsid`) gets away on those two.
 
-The job also ends when the program that started it does. A job started through a script that does not
-wait for it ends with the script.
+The job also ends when stdout has no reader any more, within a second, whether or not it has something
+to write; and when the program that started it ends. A job started through a script that does not wait
+for it ends with the script. Where the starting program cannot be watched (on Unix, when it was the
+system's first process, as in a container), stderr says so.
+
+Readers that stall do not hold the job up: the limits and a cancel still work, and notes for stderr are
+dropped. At most 32 lines of stdin are taken in before the model has read them; more wait in the pipe.
 
 ## Sessions
 
@@ -187,7 +198,7 @@ Each session is a file of its own, `<id>.jsonl`, in the history format of the wi
 | Linux | `$XDG_STATE_HOME` or `~/.local/state`, then `claude-switch-headless/sessions` |
 
 They do not show in Claude Switch's Sessions list. `--resume` works in the folder the session was
-started in, and one process at a time has a session (`<id>.lock`, held until the process ends). A tool
+started in (its first line says which), and one process at a time has a session (`<id>.lock`, held until the process ends). A tool
 call cut off by a kill is not run again. Nothing is deleted by itself.
 
 ## Differences from Claude Code's stream-json
