@@ -150,7 +150,7 @@ can use. Items inside a milestone are in order.
 | | Item | Days |
 |---|---|---|
 | P1 | Saved rules and Always | 3 |
-| P2 | Codex command safety behind the rules | 3 |
+| P2 | Codex command safety behind the rules (done: `crates/agent/src/command_safety`, Codex 8aedba0c) | 3 |
 | P3 | Reject with a reason (done: the reason is the call's result) | 0.5 |
 | P4 | Steer, queue, Take back, Stop and send now (done: steered after a step's results; Take back until it goes in) | 3 |
 | P5 | Question forms (done: `AskUserQuestion` as a form; answers are its result) | 2 |
@@ -306,7 +306,7 @@ decision, after M6's headless binary.
 | E0 | Go on after M1 | (a) only if N9 meets D6; (b) regardless | **(a).** Memory is the reason for all of it. **Owner chose (b), 2026-12-19.** |
 | E1 | How undo restores files | (a) before-images of files Write and Edit touched; (b) a shadow git snapshot of the folder per turn, as OpenCode does | **(a).** No git needed, small, exact for the tools. Its gap (Bash changes) is said on the card. Look at (b) only if the gap bites. |
 | E2 | Compaction of our own | (a) borrow oi-kit's in M5; (b) handover in place only | **Decide at the end of M4** from use. If asked now: **(a)**, since a compacted session keeps its file, title and undo history. |
-| E3 | How far Always goes | (a) command prefixes and path globs, never a dangerous or unparsed command; (b) also a per-tab "allow everything in this folder" | **(a)**, plus one switch per tab: allow Write and Edit inside the tab's folder. No allow-all for commands. |
+| E3 | How far Always goes | (a) command prefixes and path globs, never a dangerous or unparsed command; (b) also a per-tab "allow everything in this folder" | **(a)**, plus one switch per tab: allow Write and Edit inside the tab's folder. No allow-all for commands. **Owner chose this, 2026-12-19.** |
 | E4 | Where agents, commands and skills live | (a) Claude Code's folders (`.claude/agents`, `.claude/commands`, `.claude/skills`, user and project); (b) OpenCode's; (c) our own | **(a).** The owner's Claude tabs already use them, and the file shapes are close to what is needed. |
 | E5 | MCP config | (a) a global list in Switch's own config, plus the project's `.mcp.json` with approval per server; (b) read OpenCode's config live | **(a)**, with a one-time import from OpenCode's. A project file must never start a server unasked. |
 | E6 | Old OpenCode history | (a) one-off import through the running server; (b) leave it in OpenCode | **(a)**, read-only until continued, no syncing afterwards. Cut it if the owner has nothing there he wants. |
