@@ -23,7 +23,7 @@ pub const ISSUER: &str = "https://auth.openai.com";
 pub const API: &str = "https://api.openai.com/v1";
 /// The scope that lets Switch use the user's ChatGPT plan.
 pub const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
-const SCOPES: &str = "openid profile email offline_access chatgpt.tokens.use.direct";
+const SCOPES: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 /// The client id of a first sign-in: OpenAI issues Switch's own in the callback.
 pub const DYNAMIC: &str = "dynamic_agent_client";
 /// The name OpenAI shows for Switch on the consent page and in ChatGPT's Settings › Usage.
@@ -99,7 +99,8 @@ fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder().timeout(HTTP_LIMIT).build().map_err(|e| e.to_string())
 }
 
-/// Reads the sign-in server's endpoints from its discovery document.
+/// Reads the sign-in server's endpoints from its discovery document. Only https addresses are
+/// taken, except from a stand-in server on this computer.
 pub fn discover(issuer: &str) -> Result<Endpoints, String> {
     let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
     let client = client()?;
@@ -110,7 +111,10 @@ pub fn discover(issuer: &str) -> Result<Endpoints, String> {
         }
         r.json::<Value>().await.map_err(|_| "OpenAI's sign-in answered something unreadable".to_owned())
     })?;
-    let s = |k: &str| v[k].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned);
+    const LOCAL: &str = "http://127.0.0.1:";
+    let local = issuer.starts_with(LOCAL);
+    let safe = |u: &&str| u.starts_with("https://") || (local && u.starts_with(LOCAL));
+    let s = |k: &str| v[k].as_str().filter(safe).map(str::to_owned);
     Ok(Endpoints {
         authorize: s("authorization_endpoint").ok_or("OpenAI's sign-in names no authorization address")?,
         token: s("token_endpoint").ok_or("OpenAI's sign-in names no token address")?,
@@ -143,12 +147,32 @@ impl std::fmt::Debug for Pending {
     }
 }
 
+/// Where the browser comes back to. The default, any free port on `127.0.0.1`, is what OpenAI's docs
+/// ask for; they say the port may vary, the path may not, and `localhost` is not to be used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Return {
+    /// 0: any free port.
+    pub port: u16,
+    /// Names `localhost` in the address instead of `127.0.0.1` (the listener stays on `127.0.0.1`).
+    pub localhost: bool,
+}
+
 /// Starts a sign-in: a listener on `127.0.0.1` and the address to open in the browser. A first
 /// sign-in (`client_id` none) registers Switch for `host_id`, an opaque id kept for this computer.
 pub fn begin(endpoints: &Endpoints, client_id: Option<&str>, host_id: &str) -> Result<Pending, String> {
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("No port for the sign-in: {e}"))?;
+    begin_at(endpoints, client_id, host_id, Return::default())
+}
+
+/// [`begin`] with the return address chosen.
+pub fn begin_at(
+    endpoints: &Endpoints,
+    client_id: Option<&str>,
+    host_id: &str,
+    back: Return,
+) -> Result<Pending, String> {
+    let listener = TcpListener::bind(("127.0.0.1", back.port)).map_err(|e| format!("No port for the sign-in: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect = format!("http://127.0.0.1:{port}/auth/callback");
+    let redirect = format!("http://{}:{port}/auth/callback", if back.localhost { "localhost" } else { "127.0.0.1" });
     let (state, nonce, verifier) = (random(24)?, random(24)?, random(48)?);
     let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()));
     let mut url = url::Url::parse(&endpoints.authorize).map_err(|e| e.to_string())?;
@@ -255,6 +279,10 @@ impl Pending {
         };
         if client_id == DYNAMIC {
             return Err("OpenAI did not register Claude Switch; try signing in again.".into());
+        }
+        // Signing in again must keep the client id OpenAI issued before.
+        if self.client_id != DYNAMIC && client_id != self.client_id {
+            return Err("OpenAI's answer was for another registration; try signing in again.".into());
         }
         let form = [
             ("grant_type", "authorization_code"),
@@ -411,7 +439,7 @@ impl Signed {
     }
 
     /// Refreshes now, whatever the time left (after the API refused the token).
-    async fn force(&self) -> Result<(), String> {
+    pub async fn force(&self) -> Result<(), String> {
         let mut grant = self.grant.lock().await;
         if self.is_ended() {
             return Err(SIGNED_OUT.into());

@@ -21,9 +21,11 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   `agent_name_hint` ("Claude Switch") and a stable opaque `ext_agent_host_id`
   (`urn:uuid:…` is accepted; never an email or user id). OpenAI issues a `client_id` bound to the
   user and workspace; Switch keeps it with the tokens and uses it from then on. No secret, no API key.
-- **OAuth with PKCE** and a loopback callback on `127.0.0.1`; fresh state, nonce and PKCE each time.
-  Scopes: the identity scopes, `offline_access`, and `chatgpt.tokens.use.direct` (plan usage; check
-  it is in the granted scopes before sending any request). Resource: `https://api.openai.com/v1`.
+- **OAuth with PKCE** and a loopback callback; fresh state, nonce and PKCE each time. The redirect is
+  `http://127.0.0.1:<port>/auth/callback`: any free port, never `localhost`, and always the same path.
+  Scopes: `openid profile email`, `offline_access`, `resource.invoke` and
+  `chatgpt.tokens.use.direct` (plan usage; check it is in the granted scopes before sending any
+  request). Resource: `https://api.openai.com/v1`.
   The authorize and revocation endpoints come from
   `https://auth.openai.com/.well-known/openid-configuration`; tokens from
   `https://auth.openai.com/api/accounts/oauth/token`.
@@ -33,7 +35,9 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 - **Sign out:** revoke the refresh token (`token`, `token_type_hint=refresh_token`, `client_id`).
 - **Requests:** `POST https://api.openai.com/v1/responses` with `Authorization: Bearer <access token>`,
   `store: false`, `stream: true`, the whole context in `input` every time, and the system prompt
-  as `instructions` (a `system` message item is refused).
+  as `instructions` or a developer message (a `system` message item is refused).
+- **Models:** `GET https://api.openai.com/v1/models` answers `{"models": [{"slug", "display_name",
+  "visibility"}]}` with this token, not the usual `data`; only `visibility: "list"` is to be shown.
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
   D4), never in `config.json`, logs, URLs or tab rows.
 
@@ -47,11 +51,21 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 - Settings › Native agent: "Sign in with ChatGPT", then per endpoint Sign in again, Sign out (which
   also ends the sign-in at OpenAI) and Open (ChatGPT's usage page).
 
+## Checking it against OpenAI
+
+`cargo run -p claude-switch-agent --example chatgpt_signin` opens the sign-in (press Allow), then runs
+two turns with a tool, compares what OpenAI caches of a system text sent as `instructions` and as a
+developer message, forces a refresh, and always revokes the sign-in at the end. It prints one line a
+step, keeps the tokens in memory and saves nothing. Options: `--model <id>`, `--port <n>`,
+`--localhost`, `--no-browser`. Each run registers Switch anew at OpenAI; the entry can be removed in
+ChatGPT's settings.
+
 Not done here: the private ChatGPT backend that some tools call is banned by OpenAI and Switch never
 uses it.
 
 ## Sources
 
 - https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt
-- https://developers.openai.com/siwc/token-sharing-open-source
+- https://developers.openai.com/siwc/token-sharing-open-source (its pages "Sign in", "Models and
+  inference" and "Preview limitations" hold the details above)
 - https://developers.openai.com/siwc/llms-full.txt

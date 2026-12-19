@@ -44,10 +44,9 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
    Fill the table in section 7. L8 repeats it with subagents and an MCP server running.
 2. **ChatGPT sign-in (A9):** Settings › Native agent › "Sign in with ChatGPT".
    It listens on `127.0.0.1` on a free port and asks OpenAI to come back to
-   `http://127.0.0.1:<port>/auth/callback`. OpenAI's docs did not name the address it expects, so if
-   the browser fails on the way back, the fixed address (Codex uses port 1455) is the first thing to
-   try in `crates/agent/src/chatgpt.rs`. Then one turn, to see the Responses format against the real
-   service.
+   `http://127.0.0.1:<port>/auth/callback`, as OpenAI's docs ask. Run
+   `cargo run -p claude-switch-agent --example chatgpt_signin` first: it checks the sign-in, two turns,
+   a refresh and the sign-out against the real service (`NATIVE-CHATGPT-SIGNIN.md`).
 3. **Browser (A6):** Browse from Settings › Native agent › MCP servers (or import OpenCode's config, which
    already runs it as `browse`), with the Chrome extension and the Firefox add-on (Firefox 140+;
    reload it after each Firefox restart). `browse.exe` is unsigned, so Smart App Control may block it.

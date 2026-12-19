@@ -62,6 +62,8 @@ pub struct FakeModel {
     script: Arc<Mutex<VecDeque<Reply>>>,
     /// The answer to `GET /v1/models` (status and body); none gives a 404.
     models: Arc<Mutex<Option<(u16, String)>>>,
+    /// The answers to other `GET`s, by path (a sign-in server's discovery document).
+    pages: Arc<Mutex<HashMap<String, String>>>,
     /// Off: requests are answered but not kept (a long run's bodies would be most of the memory).
     recording: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -73,19 +75,22 @@ impl FakeModel {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
         let models = Arc::new(Mutex::new(None));
+        let pages = Arc::new(Mutex::new(HashMap::new()));
         let recording = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (reqs, scr, list, rec) = (requests.clone(), script.clone(), models.clone(), recording.clone());
+        let served = pages.clone();
         thread::Builder::new()
             .name("fake-model".into())
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
                     let (reqs, scr, list, rec) = (reqs.clone(), scr.clone(), list.clone(), rec.clone());
-                    thread::spawn(move || serve(stream, &reqs, &scr, &list, &rec));
+                    let pages = served.clone();
+                    thread::spawn(move || serve(stream, &reqs, &scr, &list, &pages, &rec));
                 }
             })
             .unwrap();
-        FakeModel { url, requests, script, models, recording }
+        FakeModel { url, requests, script, models, pages, recording }
     }
 
     /// Whether requests are kept for [`Self::requests`] (on at the start).
@@ -96,6 +101,11 @@ impl FakeModel {
     /// What `GET /v1/models` answers from now on.
     pub fn set_models(&self, status: u16, body: Value) {
         *self.models.lock().unwrap() = Some((status, body.to_string()));
+    }
+
+    /// What `GET path` answers from now on.
+    pub fn set_page(&self, path: &str, body: Value) {
+        self.pages.lock().unwrap().insert(path.to_owned(), body.to_string());
     }
 
     /// Adds replies to the end of the script.
@@ -118,6 +128,7 @@ fn serve(
     requests: &Mutex<Vec<Recorded>>,
     script: &Mutex<VecDeque<Reply>>,
     models: &Mutex<Option<(u16, String)>>,
+    pages: &Mutex<HashMap<String, String>>,
     recording: &std::sync::atomic::AtomicBool,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -149,12 +160,15 @@ fn serve(
         if reader.read_exact(&mut body).is_err() {
             return;
         }
+        let page = pages.lock().unwrap().get(&path).filter(|_| method == "GET").cloned();
         let listing = method == "GET" && path.trim_end_matches('/').ends_with("/models");
         if recording.load(std::sync::atomic::Ordering::Relaxed) {
             requests.lock().unwrap().push(Recorded { method: method.clone(), path, headers, body });
         }
         let reply = if method == "POST" {
             script.lock().unwrap().pop_front()
+        } else if let Some(body) = page {
+            Some(Reply::Status { status: 200, headers: Vec::new(), body })
         } else if listing {
             models.lock().unwrap().clone().map(|(status, body)| Reply::Status { status, headers: Vec::new(), body })
         } else {

@@ -16,6 +16,11 @@ use claude_switch_agent::{Config, Event, Format, Secret, Session};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::json;
 
+/// The check the user runs against the real service, here against the scripted server.
+#[allow(dead_code)]
+#[path = "../examples/chatgpt_signin.rs"]
+mod signin;
+
 fn param(url: &str, key: &str) -> Option<String> {
     url::Url::parse(url).ok()?.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
 }
@@ -60,7 +65,7 @@ fn a_first_sign_in_registers_checks_the_state_and_exchanges_the_code() {
     assert_eq!(param(&url, "resource").as_deref(), Some(chatgpt::API));
     assert!(param(&url, "scope").unwrap().split(' ').any(|s| s == chatgpt::PLAN_SCOPE));
     let redirect = param(&url, "redirect_uri").unwrap();
-    assert!(redirect.starts_with("http://127.0.0.1:"), "{redirect}");
+    assert!(redirect.starts_with("http://127.0.0.1:") && redirect.ends_with("/auth/callback"), "{redirect}");
     let (state, nonce) = (param(&url, "state").unwrap(), param(&url, "nonce").unwrap());
     server.push(tokens("at-1", Some("rt-1"), &nonce, 3600));
     let browse = std::thread::spawn(move || {
@@ -124,4 +129,139 @@ fn a_token_that_ends_soon_is_refreshed_once_and_a_responses_session_sends_it() {
         events.extend(s.drain());
     }
     assert_eq!(model.model_requests()[0].header("authorization"), Some("Bearer at-2"));
+}
+
+#[test]
+fn signing_in_again_keeps_the_client_id_and_refuses_another() {
+    let endpoints =
+        Endpoints { authorize: "https://a.example/x".into(), token: "https://a.invalid".into(), revoke: None };
+    let back = chatgpt::Return { port: 0, localhost: true };
+    let pending = chatgpt::begin_at(&endpoints, Some("app_1"), &chatgpt::new_host_id(), back).unwrap();
+    let url = pending.url().to_owned();
+    assert_eq!(param(&url, "client_id").as_deref(), Some("app_1"));
+    assert_eq!(param(&url, "agent_name_hint"), None);
+    let redirect = param(&url, "redirect_uri").unwrap();
+    assert!(redirect.starts_with("http://localhost:"), "{redirect}");
+    let (redirect, state) = (redirect.replace("localhost", "127.0.0.1"), param(&url, "state").unwrap());
+    let browse = std::thread::spawn(move || browser(&format!("{redirect}?code=c&state={state}&client_id=app_2")));
+    let why = pending.finish(Duration::from_secs(10)).unwrap_err();
+    browse.join().unwrap();
+    assert!(why.contains("another registration"), "{why}");
+}
+
+/// Runs the check against a scripted server; `replies` answer the requests after the code's exchange.
+fn check(scope: &'static str, replies: Vec<Reply>) -> (usize, String, Vec<String>) {
+    let server = Arc::new(FakeModel::start(Vec::new()));
+    let at = |path: &str| format!("{}{path}", server.url);
+    server.set_page(
+        "/.well-known/openid-configuration",
+        json!({"authorization_endpoint": at("/authorize"), "token_endpoint": at("/oauth/token"),
+               "revocation_endpoint": at("/oauth/revoke")}),
+    );
+    server.set_models(
+        200,
+        json!({"models": [{"slug": "hidden-one", "visibility": "hide"}, {"slug": "gpt-6.2-sol", "visibility": "list"}]}),
+    );
+    let replies = Mutex::new(replies);
+    let behind = server.clone();
+    let open = move |url: &str| {
+        let (state, nonce) = (param(url, "state").unwrap(), param(url, "nonce").unwrap());
+        let mut first = tokens("at-secret-1", Some("rt-secret-1"), &nonce, 3600);
+        if let Reply::Status { body, .. } = &mut first {
+            *body = body.replace("openid offline_access chatgpt.tokens.use.direct", scope);
+        }
+        behind.push(first);
+        for r in replies.lock().unwrap().drain(..) {
+            behind.push(r);
+        }
+        let back = format!("{}?code=the-code&state={state}&client_id=app_1", param(url, "redirect_uri").unwrap());
+        std::thread::spawn(move || browser(&back));
+        Ok(())
+    };
+    let options = signin::Options {
+        issuer: server.url.clone(),
+        api: at("/v1"),
+        model: None,
+        back: chatgpt::Return::default(),
+        pause: Duration::ZERO,
+        open: Box::new(open),
+    };
+    let mut out = Vec::new();
+    let failed = signin::run(&options, &mut out);
+    let out = String::from_utf8(out).unwrap();
+    for secret in ["at-secret", "rt-secret", "the-code", "kaan@example.com", "e30."] {
+        assert!(!out.contains(secret), "{secret} was printed:\n{out}");
+    }
+    let sent = server.model_requests();
+    let paths = sent.iter().map(|r| format!("{} {}", r.path, r.header("authorization").unwrap_or("-"))).collect();
+    let dead = String::from_utf8(sent.last().unwrap().body.clone()).unwrap();
+    assert!(dead.contains("grant_type=refresh_token"), "{dead}");
+    for r in sent.iter().filter(|r| r.path == "/v1/responses") {
+        let body = r.json();
+        assert_eq!((&body["store"], &body["stream"]), (&json!(false), &json!(true)));
+        assert!(body["input"].is_array());
+        // OpenAI's "Preview limitations" lists these as refused with a ChatGPT plan.
+        for no in
+            ["max_output_tokens", "metadata", "temperature", "top_p", "truncation", "user", "previous_response_id"]
+        {
+            assert!(body.get(no).is_none(), "{no}: {}", body[no]);
+        }
+    }
+    (failed, out, paths)
+}
+
+const PLAN: &str = "openid offline_access resource.invoke chatgpt.tokens.use.direct";
+
+fn refused() -> Reply {
+    Reply::status(400, json!({"error": "invalid_grant"}))
+}
+
+#[test]
+fn the_check_against_openai_ends_the_sign_in_also_after_a_failed_turn() {
+    // The scripted model cannot know the random word, so the first turn fails after the tool ran.
+    let read = fake::Call("call_1", "Read", json!({"file_path": "note.txt"}));
+    let used = Tokens { input: 2000, output: 5, cache_read: 1500, ..Tokens::default() };
+    let replies = vec![
+        fake::responses_turn(&[], &[read], used),
+        fake::responses_turn(&["No idea."], &[], used),
+        fake::responses_turn(&["OK"], &[], used),
+        fake::responses_turn(&["OK"], &[], used),
+        fake::responses_turn(&["OK"], &[], used),
+        // The developer form turned down is a result, not a failure.
+        fake::error(false, 400, "invalid_request_error", "no developer role"),
+        tokens("at-secret-2", Some("rt-secret-2"), "n", 3600),
+        fake::responses_turn(&["OK"], &[], Tokens::default()),
+        Reply::status(200, json!({})),
+        refused(),
+    ];
+    let (failed, out, sent) = check(PLAN, replies);
+    assert_eq!(failed, 1, "{out}");
+    assert!(out.contains("1 listed, the first is gpt-6.2-sol"), "{out}");
+    assert!(out.contains("the file was read but its word is not in the answer"), "{out}");
+    assert!(out.contains("cache, instructions, request 3: accepted; input 2000, of it cached 1500, output 5"), "{out}");
+    assert!(out.contains("result  cache, developer message, request 1: refused (400"), "{out}");
+    assert!(out.contains("3000 cached + 1000 uncached"), "{out}");
+    assert!(out.contains("ok      refresh after the sign-out"), "{out}");
+    let expected = [
+        "/oauth/token -",
+        "/v1/responses Bearer at-secret-1",
+        "/v1/responses Bearer at-secret-1",
+        "/v1/responses Bearer at-secret-1",
+        "/v1/responses Bearer at-secret-1",
+        "/v1/responses Bearer at-secret-1",
+        "/v1/responses Bearer at-secret-1",
+        "/oauth/token -",
+        "/v1/responses Bearer at-secret-2",
+        "/oauth/revoke -",
+        "/oauth/token -",
+    ];
+    assert_eq!(sent, expected);
+}
+
+#[test]
+fn the_check_ends_a_sign_in_without_the_plan() {
+    let (failed, out, sent) = check("openid", vec![Reply::status(200, json!({})), refused()]);
+    assert_eq!(failed, 1, "{out}");
+    assert!(out.contains("failed  plan scope"), "{out}");
+    assert_eq!(sent, ["/oauth/token -", "/oauth/revoke -", "/oauth/token -"]);
 }

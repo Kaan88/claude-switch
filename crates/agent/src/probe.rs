@@ -53,7 +53,8 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
         if status.is_success() { Ok(text) } else { Err(clean(config, &format!("{status}: {}", text.trim()))) }
     })?;
     let value: Value = serde_json::from_str(&body).map_err(|_| "The endpoint's model list is not JSON.".to_owned())?;
-    let Some(data) = value["data"].as_array() else {
+    // With a ChatGPT sign-in OpenAI answers `models`, each with a `slug`, not `data` with an `id`.
+    let Some(data) = value["data"].as_array().or_else(|| value["models"].as_array()) else {
         return Err("The endpoint's answer has no model list (`data`).".to_owned());
     };
     let catalogue = match config.format {
@@ -62,7 +63,12 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     };
     let mut out: Vec<Listed> = Vec::new();
     for m in data {
-        let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if m["visibility"].as_str().is_some_and(|v| v != "list") {
+            continue;
+        }
+        let Some(id) = m["id"].as_str().or(m["slug"].as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
         if out.iter().any(|x| x.id == id) {
             continue;
         }
