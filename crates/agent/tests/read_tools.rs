@@ -295,3 +295,63 @@ fn a_conflict_from_the_gateway_ends_the_turn_with_its_words() {
     let tools = reqs[0].json()["tools"].clone();
     assert!(reqs.iter().all(|r| r.json()["tools"] == tools), "the same tool list on every request");
 }
+
+#[test]
+fn project_instructions_come_nearest_first_and_are_capped() {
+    use claude_switch_agent::prompt::{INSTRUCTIONS_LIMIT, instructions};
+    let t = Tree::new("instructions");
+    t.file("AGENTS.md", "Top rules.");
+    t.file("CLAUDE.md", "Not read: AGENTS.md wins in the same folder.");
+    t.file("sub/CLAUDE.md", "Sub rules.");
+    let text = instructions(&t.0.join("sub"));
+    let sub = text.find("Sub rules.").unwrap();
+    let top = text.find("Top rules.").unwrap();
+    assert!(sub < top, "{text}");
+    assert!(!text.contains("Not read"));
+    let big = Tree::new("instructions-big");
+    big.file("AGENTS.md", "x".repeat(INSTRUCTIONS_LIMIT + 5000));
+    let text = instructions(&big.0);
+    assert!(text.len() < INSTRUCTIONS_LIMIT + 400, "{}", text.len());
+    assert!(text.contains("was cut at 32 KiB"));
+}
+
+#[test]
+fn the_system_prompt_is_the_same_on_every_request_of_a_session() {
+    let t = Tree::new("stable");
+    t.file("AGENTS.md", "Always answer in French.");
+    t.file("a.txt", "a\n");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("t1", "Read", json!({"file_path": "a.txt"}))], Tokens::default()),
+        fake::anthropic_turn(&["fini"], &[], Tokens::default()),
+        fake::anthropic_turn(&["encore"], &[], Tokens::default()),
+    ]);
+    let (tx, wake) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = t.0.clone();
+    let s = Session::open(
+        "s",
+        config,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+    s.send("hi");
+    until_idle(&s, &wake);
+    while s.is_running() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.send("again");
+    until_idle(&s, &wake);
+    let systems: Vec<String> = model.model_requests().iter().map(|r| r.json()["system"].to_string()).collect();
+    assert_eq!(systems.len(), 3);
+    assert!(systems.iter().all(|x| x == &systems[0]));
+    assert!(
+        systems[0].contains("Always answer in French.")
+            && systems[0].contains(&*t.0.to_string_lossy().replace('\\', "\\\\")),
+        "{}",
+        systems[0]
+    );
+}

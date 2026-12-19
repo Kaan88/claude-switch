@@ -58,8 +58,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   `docs/NATIVE-AGENT-ROADMAP.md`). One branch per step N0 to N9, merged when CI is green on all three systems; N9 (the
   memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows), N1 (model
   client and loop; the owner still records the two fixtures with `examples/record.rs`), N2 (history), N3 (Read, Grep,
-  Glob), N4 (Write, Edit, Bash, asking first). Built on branches and waiting for their turn: N5 to N9
-  (`native/n5-prompt` .. `native/n9-memory`).
+  Glob), N4 (Write, Edit, Bash, asking first), N5 (system prompt). Built on branches and waiting for their turn: N6 to
+  N9 (`native/n6-settings` .. `native/n9-memory`).
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
@@ -497,6 +497,8 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Native agent N5: the system prompt and project instructions** (2026-12-19, `crates/agent/src/prompt.rs`).
+  `AGENTS.md` or `CLAUDE.md` per folder, nearest first, capped; the same text on every request of a session.
 - **Native agent N4: Write, Edit, Bash and asking first** (2026-12-19, `crates/agent/src/tools/`). Edits checked
   against the file as read, Bash in its own process tree with a timeout, and the three asking before they run.
 - **Native agent N3: Read, Grep and Glob** (2026-12-19, `crates/agent/src/tools/`). On ripgrep's crates, in

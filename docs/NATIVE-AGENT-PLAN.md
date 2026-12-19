@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 to N4 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N5 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -381,6 +381,11 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   session (providers cache a stable prefix).
 - **Owner's PC:** judging answers. This is where most later tuning goes.
 
+- **Outcome (2026-12-19).** `prompt.rs`: a system prompt of Switch's own (no text taken from
+  OpenCode or Codex), an environment block (system, shell, folder, date, branch read from
+  `.git/HEAD`, worktrees too), and the project's instructions: in each folder from the tab's up to
+  the root, `AGENTS.md`, else `CLAUDE.md`, nearest first, cut at 32 KiB with a note. Assembled once
+  per session, so every request of a session sends the same text and the provider's cache holds.
 ### N6. Provider settings and the keys (2 to 3 days)
 
 - **Adds:** Settings › Native agent: one row per endpoint of the gateway, each with its format
