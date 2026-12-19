@@ -34,6 +34,8 @@ pub enum Kind {
     /// A project's `.mcp.json`, whose servers count only when the account whose `.claude.json`
     /// this names approved them for the project (the `.mcp.json`'s folder).
     Project { approvals: PathBuf },
+    /// Switch's own `config.json`: the native agent's MCP list (`nativeAgent.mcp`).
+    Native,
 }
 
 /// OpenCode's global config files, in the order OpenCode reads them: the older `config.json`,
@@ -77,6 +79,17 @@ pub fn in_opencode(config: &Value, home: &Path) -> Vec<PathBuf> {
             continue;
         }
         push_dir(&mut found, server.get("environment"), home);
+    }
+    found
+}
+
+/// The state folders the native agent's MCP servers set (Switch's `nativeAgent.mcp`, switched on).
+pub fn in_native(config: &Value, home: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for server in config.pointer("/nativeAgent/mcp").and_then(Value::as_array).into_iter().flatten() {
+        if server.get("enabled").and_then(Value::as_bool) != Some(false) {
+            push_dir(&mut found, server.get("env"), home);
+        }
     }
     found
 }
@@ -252,6 +265,7 @@ fn read(path: &Path, kind: &Kind, home: &Path) -> Option<Vec<PathBuf>> {
     match kind {
         Kind::OpenCode => Some(in_opencode(&parse(path, true)?, home)),
         Kind::Claude => Some(in_claude(&parse(path, false)?, home)),
+        Kind::Native => Some(in_native(&parse(path, false)?, home)),
         Kind::Project { approvals } => {
             let mcp = parse(path, false)?;
             if stamp(approvals).is_none() {
@@ -402,6 +416,17 @@ mod tests {
         });
         assert_eq!(in_claude(&file, &home), [PathBuf::from(abs("a")), PathBuf::from(abs("b"))]);
         assert!(in_claude(&json!({"mcpServers": {"workers": {"command": "node"}}}), &home).is_empty());
+    }
+
+    #[test]
+    fn the_native_agents_servers_set_their_folders_when_switched_on() {
+        let home = PathBuf::from(abs("home"));
+        let file = json!({"nativeAgent": {"mcp": [
+            {"name": "cliworkers", "command": "workers-bridge", "env": {"WORKERS_STATE_DIR": abs("n"), "KEY": "s"}, "enabled": true},
+            {"name": "old", "command": "workers-bridge", "env": {"WORKERS_STATE_DIR": abs("off")}, "enabled": false},
+        ]}});
+        assert_eq!(in_native(&file, &home), [PathBuf::from(abs("n"))]);
+        assert!(in_native(&json!({}), &home).is_empty());
     }
 
     #[test]

@@ -824,8 +824,10 @@ impl AppState {
     ) -> install::Counting {
         let (sender, receiver) = std::sync::mpsc::channel();
         self.cc_update.rechecked = Some((base.clone(), receiver));
-        let target =
-            self.source.roots().map(|roots| workers::Target::new(roots, &self.config.accounts, version.to_string()));
+        let target = self.source.roots().map(|roots| {
+            workers::Target::new(roots, &self.config.accounts, version.to_string())
+                .with_native(&self.config.native_agent.mcp)
+        });
         lookup::counting(base, fetch, remembered, self.cc_update.checked.withdrawn.clone(), sender, target)
     }
 

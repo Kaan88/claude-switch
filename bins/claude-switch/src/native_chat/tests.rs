@@ -999,3 +999,35 @@ fn a_native_pane_draws_empty_and_with_an_ask() {
         draw(&mut pane, pal, &format!("ask-{theme}"));
     }
 }
+
+#[test]
+fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
+    use claude_switch_agent::shown::Shown;
+    let tool = |message, id: &str, name: &str, result: Option<(&str, bool)>| Shown {
+        message,
+        block: 0,
+        message_id: None,
+        created: 1_700_000_000,
+        kind: ShownKind::Tool {
+            id: id.into(),
+            name: name.into(),
+            input: json!({"label": "Lint all", "effort": "high"}),
+            result: result.map(|(t, e)| (t.to_owned(), e)),
+        },
+        pictures: Vec::new(),
+    };
+    let shown = vec![
+        tool(1, "c1", "mcp__cliworkers__run", Some(("started job_gew_1-lint-all on worker codex (gpt).", false))),
+        tool(2, "c2", "mcp__cliworkers__run", Some(("started job_gew_2-lint-all", true))),
+        tool(3, "c3", "mcp__cliworkers__status", Some(("started job_gew_3-x", false))),
+        tool(4, "c4", "mcp__cliworkers__run", None),
+        tool(5, "c5", "mcp__cliworkers__run", Some(("started job_gew_5-later", false))),
+    ];
+    let runs = worker_runs_of(&shown, None);
+    assert_eq!(runs.iter().map(|r| r.job.as_str()).collect::<Vec<_>>(), ["job_gew_1-lint-all", "job_gew_5-later"]);
+    assert_eq!(runs[0].call, "c1");
+    assert_eq!(runs[0].input.label.as_deref(), Some("Lint all"));
+    assert_eq!(runs[0].input.worker.as_deref(), Some("codex"));
+    assert_eq!(runs[0].started, Some(1_700_000_000_000));
+    assert_eq!(worker_runs_of(&shown, Some(5)).len(), 1, "an undone turn's jobs leave the panel");
+}

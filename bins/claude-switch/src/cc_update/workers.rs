@@ -11,6 +11,8 @@ pub(super) struct Target {
     profiles: Vec<PathBuf>,
     /// OpenCode's global config files, which may register the bridge copy it runs.
     opencode: Vec<PathBuf>,
+    /// The bridges the native agent's MCP list runs (Settings › Native agent, switched on).
+    native: Vec<String>,
     /// The wait between reads of a settings file that could not be read whole.
     pause: Duration,
 }
@@ -134,7 +136,18 @@ impl Target {
         let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         let custom = std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from);
         let opencode = opencode_files(&roots.home, xdg.as_deref(), custom.as_deref());
-        Self { version, settings: roots.workers_file(), profiles, opencode, pause: PAUSE }
+        Self { version, settings: roots.workers_file(), profiles, opencode, native: Vec::new(), pause: PAUSE }
+    }
+
+    /// The bridges the native agent runs: its MCP servers named `cliworkers` or whose program is
+    /// the bridge, switched on (roadmap M4 A5).
+    pub fn with_native(mut self, servers: &[claude_switch_core::config::NativeMcpServer]) -> Self {
+        self.native = servers
+            .iter()
+            .filter(|s| s.enabled && (s.name == "cliworkers" || bridge_name(Path::new(&s.command))))
+            .map(|s| s.command.clone())
+            .collect();
+        self
     }
 
     /// `Err` is the whole reason Workers holds the version, said after "could not be installed:"
@@ -198,6 +211,15 @@ impl Target {
                 }
             }
         }
+        // The native agent's copy is checked the same way.
+        let mut native = std::collections::HashSet::new();
+        for cmd in &self.native {
+            if native.insert(cmd.clone()) && !matches_bridge(Path::new(cmd), id) {
+                return Err(format!(
+                    "update Claude Workers before installing Claude Code {version}: the Workers bridge registered for Switch's native agent ({cmd}) does not carry the reader checked with {version}"
+                ));
+            }
+        }
         // With no Claude bridge checked, a missing primary `.claude.json` says nothing about what
         // Claude runs: said first, and OpenCode's copy alone does not stand for it.
         if checked.is_empty() && !primary_read {
@@ -206,7 +228,7 @@ impl Target {
                 self.profiles[0].display()
             ));
         }
-        if checked.is_empty() && opencode.is_empty() {
+        if checked.is_empty() && opencode.is_empty() && native.is_empty() {
             return Err(
                 "Claude Workers runs Claude in CLI mode, but no Workers bridge is registered in Claude's settings (mcpServers.workers) or OpenCode's (mcp cliworkers), so its reader could not be checked and the update waits"
                     .into(),
@@ -227,6 +249,33 @@ mod tests {
         target.pause = Duration::ZERO;
         target.opencode = opencode_files(&roots.home, None, None);
         target
+    }
+
+    #[test]
+    fn the_native_agents_bridge_is_checked_and_a_switched_off_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots { home: dir.path().into(), appdata: dir.path().into() };
+        let id = claude_cli_compat::MARKER.split(':').nth(1).unwrap();
+        let record = format!("workers: 2.1.346 {id}\n");
+        let bridge = dir.path().join(format!("workers-bridge{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&bridge, "old bridge").unwrap();
+        let server = |enabled| claude_switch_core::config::NativeMcpServer {
+            name: "cliworkers".into(),
+            command: bridge.display().to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            enabled,
+        };
+        let target = quiet(Target::new(&roots, &[], "2.1.346".into()), &roots).with_native(&[server(true)]);
+        fs::create_dir_all(target.settings.parent().unwrap()).unwrap();
+        fs::write(&target.settings, r#"{"claudeMode":"cli"}"#).unwrap();
+        fs::write(&target.profiles[0], "{}").unwrap();
+        let why = target.check(record.as_bytes()).unwrap_err();
+        assert!(why.contains("registered for Switch's native agent"), "{why}");
+        fs::write(&bridge, claude_cli_compat::MARKER).unwrap();
+        target.check(record.as_bytes()).unwrap();
+        let off = quiet(Target::new(&roots, &[], "2.1.346".into()), &roots).with_native(&[server(false)]);
+        assert!(off.check(record.as_bytes()).unwrap_err().contains("no Workers bridge is registered"));
     }
 
     #[test]
