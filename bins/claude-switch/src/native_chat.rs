@@ -16,13 +16,14 @@ use claude_switch_agent::shown::{Shown, ShownKind};
 use claude_switch_agent::{Answer, End, Event, Failure, Session};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
 
-use crate::opencode_chat::panels::{McpLoadState, TodoItem, TodoStatus};
+use crate::opencode_chat::panels::{ChildState, McpLoadState, Shell, TodoItem, TodoStatus};
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo, ModelRef,
     Outgoing, PermissionAsk, Port, PromptText, RunState, SendState, SessionCheck, SessionList, SessionSummary,
     SessionTarget, Status, Step, StepKind, Update,
 };
 use claude_switch_agent::tools::question::{self, Question};
+use claude_switch_agent::tools::shells::Ending;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -510,6 +511,7 @@ impl Inner {
                     self.set_outgoing(&id, text, SendState::Held);
                 }
             }
+            Event::Shells => self.shells(),
             Event::Title(title) => {
                 self.status.title = Some(title);
                 self.status_changed = true;
@@ -615,6 +617,28 @@ impl Inner {
     }
 
     /// The items again when the conversation or the streamed text changed.
+    /// The Shells panel: the session's background shells, as they stand.
+    fn shells(&mut self) {
+        let shells: Vec<Shell> = self
+            .session
+            .shells()
+            .into_iter()
+            .map(|s| {
+                let (state, ended) = match s.ended {
+                    None => (ChildState::Running, None),
+                    Some((Ending::Exit(0), at)) => (ChildState::Finished, Some(at)),
+                    Some((Ending::Killed, at)) => (ChildState::Stopped, Some(at)),
+                    Some((_, at)) => (ChildState::Failed, Some(at)),
+                };
+                Shell { state, ended, script: false, title: s.title, started: Some(s.started_ms) }
+            })
+            .collect();
+        if shells != self.status.panels.shells {
+            self.status.panels.shells = shells;
+            self.status_changed = true;
+        }
+    }
+
     fn build(&mut self) -> Option<Update> {
         let version = self.session.version();
         if self.built == Some(version) && self.live.is_empty() {

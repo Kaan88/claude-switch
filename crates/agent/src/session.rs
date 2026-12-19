@@ -209,6 +209,10 @@ impl Session {
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let tools = Arc::new(Tools::all(Arc::new(Context::new(config.cwd.clone())), config.shell_env_remove.clone()));
+        {
+            let events = events.clone();
+            tools.context().shells.set_notify(Arc::new(move || events.push([Event::Shells])));
+        }
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
         let asks = crate::approval::pending(&store.snapshot());
@@ -221,6 +225,11 @@ impl Session {
 
     pub fn id(&self) -> &str {
         &self.inner.id
+    }
+
+    /// The session's background shells, oldest first.
+    pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
+        self.inner.tools.context().shells.list()
     }
 
     /// The saved session's title, if it has one.

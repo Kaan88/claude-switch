@@ -193,6 +193,11 @@ can use. Items inside a milestone are in order.
   and edits switch. Custom commands wait on E4.
 - **S6 done:** a native tab draws the last 40 prompts and what follows them; scrolling to the top
   adds 40 more (Earlier). The conversation stays whole in memory, since the model needs all of it.
+- **S5 done:** Bash takes `run_in_background`, and `BashOutput` (new output since the last read,
+  with a `filter`) and `KillShell` are tools. A shell keeps the newest 1 MB of its output, shows in
+  the Shells panel while it runs and after, and ends with its session. Stop leaves it running, as
+  Claude Code does. A shell has no Stop button in the panel yet.
+- **E1 chosen:** copies of edited files (owner, 2026-12-19).
 - S3 is the item most able to lose work. Its tests come first: a file changed by hand between the
   turn and the undo is never overwritten without saying so; Redo after a restart; a file the turn
   created is removed, one it deleted comes back.
@@ -315,7 +320,7 @@ decision, after M6's headless binary.
 | | Decision | Options | Suggested |
 |---|---|---|---|
 | E0 | Go on after M1 | (a) only if N9 meets D6; (b) regardless | **(a).** Memory is the reason for all of it. **Owner chose (b), 2026-12-19.** |
-| E1 | How undo restores files | (a) before-images of files Write and Edit touched; (b) a shadow git snapshot of the folder per turn, as OpenCode does | **(a).** No git needed, small, exact for the tools. Its gap (Bash changes) is said on the card. Look at (b) only if the gap bites. |
+| E1 | How undo restores files | (a) before-images of files Write and Edit touched; (b) a shadow git snapshot of the folder per turn, as OpenCode does | **(a).** No git needed, small, exact for the tools. Its gap (Bash changes) is said on the card. Look at (b) only if the gap bites. **Owner chose this, 2026-12-19.** |
 | E2 | Compaction of our own | (a) borrow oi-kit's in M5; (b) handover in place only | **Decide at the end of M4** from use. If asked now: **(a)**, since a compacted session keeps its file, title and undo history. |
 | E3 | How far Always goes | (a) command prefixes and path globs, never a dangerous or unparsed command; (b) also a per-tab "allow everything in this folder" | **(a)**, plus one switch per tab: allow Write and Edit inside the tab's folder. No allow-all for commands. **Owner chose this, 2026-12-19.** |
 | E4 | Where agents, commands and skills live | (a) Claude Code's folders (`.claude/agents`, `.claude/commands`, `.claude/skills`, user and project); (b) OpenCode's; (c) our own | **(a).** The owner's Claude tabs already use them, and the file shapes are close to what is needed. |
