@@ -31,7 +31,8 @@ pub(crate) struct Live {
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
     rules: claude_switch_agent::rules::SharedRules,
     offered: bool,
-    handover: Option<Job<Result<String, String>>>,
+    /// The handover summary being written, and the session's version it is written from.
+    handover: Option<(Job<Result<String, String>>, u64)>,
     /// The compaction summary being written (M5 L1), and the session's version it is written from.
     compaction: Option<(Job<Result<String, String>>, u64)>,
     /// Past its point and waiting for its cache to go cold: when it will be.
@@ -741,9 +742,10 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
+        let basis = self.native_lives.get(&id).map_or(0, |l| l.meter.version.load(Ordering::Relaxed));
         match self.native_summary_job(id) {
             Ok(job) => {
-                self.native_lives.entry(id).or_default().handover = Some(job);
+                self.native_lives.entry(id).or_default().handover = Some((job, basis));
                 self.toast("Writing the handover…".into(), Instant::now());
             }
             Err(why) => self.error("The handover was not written", why),
@@ -789,10 +791,13 @@ impl AppState {
             .filter(|(_, l)| l.compaction.as_ref().is_some_and(|(j, _)| !j.running()))
             .map(|(id, _)| *id)
             .collect();
-        for id in &compacted {
+        let mut compacted: Vec<(u64, bool)> = compacted.into_iter().map(|id| (id, false)).collect();
+        for (id, written) in &mut compacted {
             let Some(live) = self.native_lives.get_mut(id) else { continue };
             let Some((job, basis)) = live.compaction.take() else { continue };
-            let result = match job.take() {
+            let taken = job.take();
+            *written = matches!(taken, Some(Ok(_)));
+            let result = match taken {
                 Some(Ok(text)) => Ok((text, basis)),
                 Some(Err(why)) => Err(format!("The conversation was not compacted: {why}")),
                 None => Err("The conversation was not compacted: the summary stopped before it ended.".into()),
@@ -802,11 +807,12 @@ impl AppState {
         if !compacted.is_empty() {
             // The panes compact their sessions at this drain.
             self.drain_opencode_chats(Instant::now());
-            // A compacted conversation starts over toward its point; a failed one is not tried
-            // again by itself.
-            for id in &compacted {
+            // A compacted conversation starts over toward its point, and one the session turned
+            // down (it moved on, or a turn ran) is tried again at the next idle. Only a summary
+            // the writer could not write is not tried again by itself.
+            for (id, written) in &compacted {
                 if let Some(live) = self.native_lives.get_mut(id)
-                    && live.meter.tokens.load(Ordering::Relaxed) == 0
+                    && (*written || live.meter.tokens.load(Ordering::Relaxed) == 0)
                 {
                     live.offered = false;
                 }
@@ -819,12 +825,27 @@ impl AppState {
         let done: Vec<u64> = self
             .native_lives
             .iter()
-            .filter(|(_, l)| l.handover.as_ref().is_some_and(|j| !j.running()))
+            .filter(|(_, l)| l.handover.as_ref().is_some_and(|(j, _)| !j.running()))
             .map(|(id, _)| *id)
             .collect();
         for id in &done {
-            let result = self.native_lives.get_mut(id).and_then(|l| l.handover.take()).and_then(|j| j.take());
-            match result {
+            let Some((job, basis)) = self.native_lives.get_mut(id).and_then(|l| l.handover.take()) else { continue };
+            // The conversation must be as it was when the summary was started, and at rest: a
+            // message sent meanwhile would be in neither the summary nor the new session.
+            let moved = self.native_lives.get(id).is_some_and(|l| {
+                !l.meter.idle.load(Ordering::Relaxed) || l.meter.version.load(Ordering::Relaxed) != basis
+            });
+            if moved {
+                if let Some(live) = self.native_lives.get_mut(id) {
+                    live.offered = false;
+                }
+                self.toast(
+                    "The handover waits: the conversation moved on while it was written.".into(),
+                    Instant::now(),
+                );
+                continue;
+            }
+            match job.take() {
                 Some(Ok(text)) => {
                     if let Err(why) = self.continue_native_here(*id, text) {
                         self.error("The handover was not continued", why);
@@ -892,8 +913,11 @@ impl AppState {
             // may land early, from half the point, but only once the cache has gone cold anyway.
             // At the point itself it lands at once.
             let caches = endpoint.as_ref().is_some_and(|e| e.format == NativeFormat::Anthropic || e.chatgpt);
+            // Early only when it stays in the same session: a handover to a new one is left to
+            // the point.
             let early = !at_point
                 && caches
+                && prefs.continue_in() == ContinueIn::SameSession
                 && prefs.auto == AutoHandover::Automatic
                 && point.is_some_and(|p| tokens >= p / 2 && tokens > 0);
             if !at_point && !early {

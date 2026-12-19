@@ -243,3 +243,28 @@ fn undo_and_compaction_do_not_cross() {
     s.compact("A summary.", s.version()).unwrap();
     assert!(s.stage_undo(&prompts[0], false).unwrap_err().contains("compacted"));
 }
+
+#[test]
+fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
+    let dir = Dir::new("handover-undone");
+    let model = two_turns(&dir);
+    let (s, wake) = session(&model, &dir);
+    s.send("first PROMPT_ONE");
+    idle(&s, &wake);
+    s.send("second PROMPT_TWO");
+    idle(&s, &wake);
+    s.stage_undo(&prompt_ids(&s)[1], false).unwrap();
+    s.commit_undo().unwrap();
+    let file = dir.0.join("native").join("s.jsonl");
+    let session = claude_switch_core::sessions::read_transcript(&file).expect("a session");
+    let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();
+    let mut seen = String::new();
+    let markdown = handover
+        .make("", claude_switch_core::compact::PART_CHARS, |body| {
+            seen.push_str(body);
+            Ok(r#"{"goal":"x"}"#.into())
+        })
+        .unwrap();
+    assert!(markdown.contains("PROMPT_ONE") && !markdown.contains("PROMPT_TWO"), "{markdown}");
+    assert!(seen.contains("First.") && !seen.contains("Second."), "{seen}");
+}
