@@ -76,7 +76,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 - **Native agent M4, subagents, MCP, workers, browser** (roadmap M4). Done: A1 (subagents, Task, `/subagents N`,
   the Agents panel; E10 as the owner chose). Added A6 (Chrome and Firefox through OpenCode Browse as an MCP
   server, after A3; the owner chose this over a stopgap, 2026-12-19). Added A7 to A9 (ChatGPT sign-in, owner 2026-12-19:
-  check OpenAI's docs first, then the Responses format and the sign-in). A2 (agent files from Claude Code's folders). Next: A3 (MCP client).
+  check OpenAI's docs first, then the Responses format and the sign-in). A2 (agent files from Claude Code's folders). A3 (MCP client, E5 as the owner chose: Settings' own list,
+  copied once from OpenCode's local servers when the first native tab opens; a project's `.mcp.json` server shows as
+  "not allowed yet" until `/mcp allow NAME`, kept per folder while its entry stays the same; MCP tools always ask).
+  Left out of A3: HTTP servers (stdio only), and stopping a stuck server from the panel. Next: A4 (the MCP list in
+  Settings › Native agent), then A6 (browser).
 - **Flaky agent test** (found 2026-12-19 while building M4 A2). `a_message_sent_the_moment_the_asks_arrive_starts_
   the_next_turn` (crates/agent/tests/write_tools.rs) failed once in seven full runs of the agent's tests on Linux,
   under load, and not in 25 runs of its own file. The failure text was not kept. Look for a race between `send`

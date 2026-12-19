@@ -18,7 +18,7 @@ use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCar
 
 use crate::opencode_chat::panels::{
     Child, ChildState, DiffLoadState, FileDiffItem, FileDiffStatus, MAX_DIFF_FILES, MAX_PATCH_BYTES, McpLoadState,
-    Shell, TodoItem, TodoStatus,
+    McpServer, McpStatus, Shell, TodoItem, TodoStatus,
 };
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
@@ -51,6 +51,9 @@ pub struct Meter {
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
+    /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
+    /// Settings and starts the tab's session again once its turn is over.
+    pub allow_mcp: Mutex<Vec<String>>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -64,11 +67,17 @@ pub const PAGE_PROMPTS: usize = 40;
 /// The tab's own command: how many subagents run at once (E10: 4 unless set in the chat).
 pub const SUBAGENTS: &str = "subagents";
 
+/// The tab's own command: the MCP servers, and `/mcp allow NAME` for a project's (E5).
+pub const MCP: &str = "mcp";
+
 /// The built-in slash commands a native tab answers.
 pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
+
+/// The MCP panel's word for a `.mcp.json` server that waits for `/mcp allow`.
+pub const MCP_NOT_ALLOWED: &str = "not allowed yet";
 
 /// The window's end of one native chat.
 pub struct NativePort {
@@ -104,6 +113,8 @@ struct Inner {
     custom: Vec<CustomCommand>,
     /// Where `~/.claude` is; `None` reads only the project's commands.
     home: Option<PathBuf>,
+    /// The folder's `.mcp.json` servers that wait for `/mcp allow`, by name.
+    mcp_waiting: Vec<String>,
     /// The subagent whose conversation the pane shows instead of the tab's.
     viewing: Option<String>,
     /// The subagent and its conversation's version the items were built from.
@@ -152,6 +163,17 @@ impl NativePort {
         self
     }
 
+    /// The servers of the folder's `.mcp.json` that wait for `/mcp allow`: shown, not run.
+    pub fn with_mcp_waiting(self, names: Vec<String>) -> NativePort {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.mcp_waiting = names;
+            inner.mcp_panel();
+            inner.load_commands();
+        }
+        self
+    }
+
     /// Where the `/sessions` picker reads the folder's saved sessions; without it, it has none.
     pub fn with_sessions(self, lister: Option<Lister>) -> NativePort {
         self.inner.lock().unwrap().lister = lister;
@@ -182,7 +204,6 @@ impl NativePort {
         status.title = session.title();
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
         status.client_commands = Some(CLIENT_COMMANDS);
-        status.panels.mcp = McpLoadState::Ready(Vec::new());
         status.panels.context.limit = context_window;
         let mut inner = Inner {
             session,
@@ -201,6 +222,7 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            mcp_waiting: Vec::new(),
             viewing: None,
             child_built: None,
             custom: Vec::new(),
@@ -212,6 +234,7 @@ impl NativePort {
             wake: wake.clone(),
         };
         inner.turn_diff();
+        inner.mcp_panel();
         inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
     }
@@ -558,6 +581,10 @@ impl Inner {
                     }
                 }
             }
+            Command::Slash { operation, name, text, .. } if name.eq_ignore_ascii_case(MCP) => {
+                self.ack(operation);
+                self.mcp_command(text.trim());
+            }
             Command::Slash { operation, id, name, text, raw } => {
                 match self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
                     Some(command) => {
@@ -725,6 +752,7 @@ impl Inner {
                 }
             }
             Event::Shells => self.shells(),
+            Event::Mcp => self.mcp_panel(),
             Event::Title(title) => {
                 self.status.title = Some(title);
                 self.status_changed = true;
@@ -881,20 +909,97 @@ impl Inner {
         }
     }
 
+    /// The MCP panel: the tab's servers as they stand, then the folder's that wait for `/mcp allow`.
+    fn mcp_panel(&mut self) {
+        use claude_switch_agent::mcp::ServerState;
+        let mut rows: Vec<McpServer> = self
+            .session
+            .mcp()
+            .into_iter()
+            .map(|s| McpServer {
+                name: s.name,
+                title: None,
+                status: match s.state {
+                    ServerState::Pending => McpStatus::Pending,
+                    ServerState::Ready { .. } => McpStatus::Connected,
+                    ServerState::Failed(why) => McpStatus::Failed(why),
+                },
+            })
+            .collect();
+        rows.extend(self.mcp_waiting.iter().map(|name| McpServer {
+            name: name.clone(),
+            title: None,
+            status: McpStatus::Other(MCP_NOT_ALLOWED.into()),
+        }));
+        let state = McpLoadState::Ready(rows);
+        if self.status.panels.mcp != state {
+            self.status.panels.mcp = state;
+            self.status_changed = true;
+        }
+    }
+
+    /// `/mcp`: lists the servers; `/mcp allow NAME` lets one of the folder's `.mcp.json` run.
+    fn mcp_command(&mut self, text: &str) {
+        use claude_switch_agent::mcp::ServerState;
+        if let Some(name) = text.strip_prefix("allow").filter(|_| text.split_whitespace().next() == Some("allow")) {
+            let name = name.trim();
+            if let Some(name) = self.mcp_waiting.iter().find(|w| w.as_str() == name).cloned() {
+                self.mcp_waiting.retain(|w| *w != name);
+                self.meter.allow_mcp.lock().unwrap().push(name.clone());
+                self.mcp_panel();
+                self.notice(&format!(
+                    "{name} is allowed in this folder while its .mcp.json entry stays the same. It starts once this turn is over."
+                ));
+            } else {
+                self.notice(&format!("No server named \"{name}\" waits in this folder's .mcp.json."));
+            }
+            return;
+        }
+        let mut lines: Vec<String> = self
+            .session
+            .mcp()
+            .into_iter()
+            .map(|s| match s.state {
+                ServerState::Pending => format!("{}: starts with the next message.", s.name),
+                ServerState::Ready { tools } => format!("{}: running, {tools} tools.", s.name),
+                ServerState::Failed(why) => format!("{}: did not start. {why}", s.name),
+            })
+            .collect();
+        for name in &self.mcp_waiting {
+            lines.push(format!(
+                "{name}: in this folder's .mcp.json, not allowed yet. Type /{MCP} allow {name} to run it."
+            ));
+        }
+        if lines.is_empty() {
+            lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
+        }
+        self.notice(&lines.join("\n"));
+    }
+
     /// Reads the custom commands again; the slash menu offers them.
     fn load_commands(&mut self) {
         self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
-        let mut infos = vec![CommandInfo {
-            name: SUBAGENTS.into(),
-            description: format!(
-                "How many subagents run at once in this tab, now {}: /{SUBAGENTS} 2",
-                self.session.subagent_limit()
-            ),
-        }];
+        let mut infos = vec![
+            CommandInfo {
+                name: MCP.into(),
+                description: if self.mcp_waiting.is_empty() {
+                    "The MCP servers of this tab".into()
+                } else {
+                    format!("The MCP servers of this tab; allow this folder's with /{MCP} allow NAME")
+                },
+            },
+            CommandInfo {
+                name: SUBAGENTS.into(),
+                description: format!(
+                    "How many subagents run at once in this tab, now {}: /{SUBAGENTS} 2",
+                    self.session.subagent_limit()
+                ),
+            },
+        ];
         infos.extend(
             self.custom
                 .iter()
-                .filter(|c| c.name != SUBAGENTS)
+                .filter(|c| c.name != SUBAGENTS && c.name != MCP)
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
         if infos != self.status.commands {
