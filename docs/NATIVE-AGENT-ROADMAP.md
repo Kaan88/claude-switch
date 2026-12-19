@@ -150,6 +150,9 @@ and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is 
 | 8 | Fork from an earlier prompt | Undo only | [2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) |
 | 9 | Start a tab in a new worktree | Worktrees are recognised and cleaned up, not created | [docs](https://opencode.ai/docs/tools) |
 
+From Claude Code (2026-12-20), also only candidates: after an auto mode block, ask "once, this session, always" instead of
+only refusing; let one step of code run several tool calls (its Code Mode), which pays off for bulk MCP work only.
+
 Where OpenCode does better at something we have: it keeps the full text of cut command output in a file;
 turns off pagers, editors and git password prompts for commands; Read takes pictures and PDFs;
 compaction keeps about 15,000 recent tokens word for word (touches E2); a dropped MCP server reconnects.
