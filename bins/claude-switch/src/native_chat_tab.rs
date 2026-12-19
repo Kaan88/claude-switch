@@ -411,11 +411,20 @@ impl AppState {
         let (run, waiting) = self.config.native_agent.mcp_for(folder);
         config.mcp_servers = run
             .into_iter()
-            .map(|s| claude_switch_agent::mcp::ServerSpec {
-                name: s.name,
-                command: s.command,
-                args: s.args,
-                env: s.env,
+            .map(|s| {
+                // Browse's reading tools run without asking; acting ones ask (M4 A6).
+                let quiet = if claude_switch_core::config::is_browse(&s) {
+                    claude_switch_core::config::BROWSE_READING.iter().map(|t| (*t).to_owned()).collect()
+                } else {
+                    Vec::new()
+                };
+                claude_switch_agent::mcp::ServerSpec {
+                    name: s.name,
+                    command: s.command,
+                    args: s.args,
+                    env: s.env,
+                    quiet,
+                }
             })
             .collect();
         let rules = config.rules.clone();

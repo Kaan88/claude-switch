@@ -23,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 pub const PREFIX: &str = "mcp__";
 const START_LIMIT: Duration = Duration::from_secs(30);
 const CALL_LIMIT: Duration = Duration::from_secs(600);
+/// The most of a server's own instructions passed to the model.
+const MAX_INSTRUCTIONS: usize = 4000;
 
 /// A stdio server: its name and the command that starts it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -31,6 +33,8 @@ pub struct ServerSpec {
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Its tools that only read: they run without asking (Browse's reading tools).
+    pub quiet: Vec<String>,
 }
 
 /// Where a server stands, for the MCP panel.
@@ -55,6 +59,8 @@ struct Server {
     client: Option<Arc<McpClient>>,
     /// Its tools under their own names.
     tools: Vec<Tool>,
+    /// What the server says about using it (`initialize`), cut to `MAX_INSTRUCTIONS`.
+    instructions: Option<String>,
     state: ServerState,
 }
 
@@ -83,7 +89,13 @@ impl Mcp {
     pub(crate) fn new(session: &str, cwd: PathBuf, specs: Vec<ServerSpec>) -> Mcp {
         let servers = specs
             .iter()
-            .map(|s| Server { spec: s.clone(), client: None, tools: Vec::new(), state: ServerState::Pending })
+            .map(|s| Server {
+                spec: s.clone(),
+                client: None,
+                tools: Vec::new(),
+                instructions: None,
+                state: ServerState::Pending,
+            })
             .collect();
         Mcp {
             specs,
@@ -130,8 +142,9 @@ impl Mcp {
                     for (name, result) in results {
                         let Some(s) = servers.iter_mut().find(|s| s.spec.name == name) else { continue };
                         match result {
-                            Ok((client, tools)) => {
+                            Ok((client, tools, instructions)) => {
                                 s.state = ServerState::Ready { tools: tools.len() };
+                                s.instructions = instructions;
                                 s.client = Some(client);
                                 s.tools = tools;
                             }
@@ -147,18 +160,31 @@ impl Mcp {
             .await;
     }
 
-    /// The servers' tools under their session names.
+    /// The servers' tools under their session names. A server's own instructions go at the end
+    /// of its first tool's description, so the model reads them and the system prompt stays the
+    /// same.
     pub(crate) fn tools(&self) -> Vec<Tool> {
         let servers = self.servers.lock().unwrap();
         let mut out = Vec::new();
         for s in servers.iter() {
-            for t in &s.tools {
+            for (i, t) in s.tools.iter().enumerate() {
                 let mut t = t.clone();
                 t.name = format!("{PREFIX}{}__{}", clean(&s.spec.name), t.name).into();
+                if i == 0
+                    && let Some(text) = &s.instructions
+                {
+                    let own = t.description.as_deref().unwrap_or_default();
+                    t.description = Some(format!("{own}\n\nHow to use the {} tools:\n{text}", s.spec.name).into());
+                }
                 out.push(t);
             }
         }
         out
+    }
+
+    /// The session names of the tools that run without asking.
+    pub fn quiet_names(specs: &[ServerSpec]) -> Vec<String> {
+        specs.iter().flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name)))).collect()
     }
 
     /// Calls `name` (a session name) with `arguments`.
@@ -192,7 +218,7 @@ async fn connect(
     spec: &ServerSpec,
     cwd: &std::path::Path,
     session: &str,
-) -> Result<(Arc<McpClient>, Vec<Tool>), String> {
+) -> Result<(Arc<McpClient>, Vec<Tool>, Option<String>), String> {
     let mut command = tokio::process::Command::new(&spec.command);
     command.args(&spec.args);
     let env: HashMap<_, _> = spec.env.iter().cloned().collect();
@@ -222,5 +248,10 @@ async fn connect(
             _ => break,
         }
     }
-    Ok((Arc::new(client), tools))
+    let instructions = client
+        .get_info()
+        .and_then(|i| i.instructions.clone())
+        .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
+        .filter(|t| !t.is_empty());
+    Ok((Arc::new(client), tools, instructions))
 }

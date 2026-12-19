@@ -183,19 +183,64 @@ pub fn opencode_mcp(files: &[std::path::PathBuf]) -> Vec<McpServer> {
     for f in files {
         let Ok(text) = std::fs::read_to_string(f) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&crate::bridge::folders::strip_jsonc(&text)) else { continue };
-        for (name, e) in v["mcp"].as_object().into_iter().flatten().take(MAX_SERVERS) {
-            if e["type"] != "local" || out.iter().any(|x| x.name == *name) {
+        // Older files keep the servers right under `mcp`, newer ones under `mcp.servers`.
+        let entries = v["mcp"].as_object().into_iter().chain(v["mcp"]["servers"].as_object()).flatten();
+        for (name, e) in entries.take(MAX_SERVERS * 2) {
+            if e["type"] != "local" || out.iter().any(|x| x.name == *name) || out.len() >= MAX_SERVERS {
                 continue;
             }
             let Some(parts) = e["command"].as_array() else { continue };
             let Some(command) = parts.first().and_then(Value::as_str) else { continue };
             let args = Value::Array(parts[1..].to_vec());
-            if let Some(s) = read_server(name, command, &args, &e["environment"], e["enabled"] != false) {
+            if let Some(mut s) = read_server(name, command, &args, &e["environment"], e["enabled"] != false) {
+                browse_plain(&mut s);
                 out.push(s);
             }
         }
     }
     out
+}
+
+/// OpenCode Browse's tools that only read the page, the tabs or Browse's state: they run without
+/// asking (roadmap M4 A6). Navigating, clicking, typing, uploading and running scripts ask.
+pub const BROWSE_READING: &[&str] =
+    &["snapshot", "screenshot", "screenshot_diff", "tabs", "status", "wait_for", "console", "network"];
+
+/// Whether `s` runs OpenCode Browse's MCP server (`browse mcp`).
+pub fn is_browse(s: &McpServer) -> bool {
+    let stem = std::path::Path::new(&s.command).file_stem().and_then(|x| x.to_str()).unwrap_or_default();
+    stem.eq_ignore_ascii_case("browse") && s.args.first().is_some_and(|a| a == "mcp")
+}
+
+/// Browse gives a client it does not know one script tool; each action as its own tool lets each
+/// one ask on its own, so a Browse server without a choice of its own gets `--tools plain`.
+pub fn browse_plain(s: &mut McpServer) {
+    let chosen = s.args.iter().any(|a| a == "--tools" || a.starts_with("--tools="))
+        || s.env.iter().any(|(k, _)| k == "OPENCODE_BROWSER_TOOLS");
+    if is_browse(s) && !chosen {
+        s.args.extend(["--tools".to_owned(), "plain".to_owned()]);
+    }
+}
+
+/// Browse's command, on the path or where its installer puts it (`~/.local/bin`).
+pub fn find_browse(home: &std::path::Path, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let file = if cfg!(windows) { "browse.exe" } else { "browse" };
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(std::iter::once(home.join(".local").join("bin")))
+        .map(|dir| dir.join(file))
+        .find(|f| f.is_file())
+}
+
+/// The Settings entry that runs Browse at `command`.
+pub fn browse_server(command: &std::path::Path) -> McpServer {
+    McpServer {
+        name: "browse".into(),
+        command: command.display().to_string(),
+        args: vec!["mcp".into(), "--tools".into(), "plain".into()],
+        env: Vec::new(),
+        enabled: true,
+    }
 }
 
 /// Bounds on what is read back, so a damaged file cannot make a huge list.
@@ -561,10 +606,44 @@ mod mcp_tests {
         assert_eq!(got.len(), 2);
         assert_eq!(
             (got[0].name.as_str(), got[0].command.as_str(), got[0].args.clone()),
-            ("browse", "browse", vec!["mcp".to_owned()])
+            ("browse", "browse", vec!["mcp".to_owned(), "--tools".to_owned(), "plain".to_owned()])
         );
         assert_eq!(got[0].env, [("OPENCODE_BROWSER_RUNTIME".to_owned(), "auto".to_owned())]);
         assert!(got[0].enabled && !got[1].enabled);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn newer_opencode_files_keep_servers_under_mcp_servers_and_a_tools_choice_stays() {
+        let d = dir("opencode-servers");
+        let file = d.join("opencode.json");
+        std::fs::write(
+            &file,
+            r#"{"mcp": {"servers": {
+                "browse": {"type": "local", "command": ["/home/k/.local/bin/browse", "mcp", "--tools", "execute"]},
+                "files": {"type": "local", "command": ["files-mcp"]}
+            }}}"#,
+        )
+        .unwrap();
+        let got = opencode_mcp(&[file]);
+        assert_eq!(got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["browse", "files"]);
+        assert_eq!(got[0].args, ["mcp", "--tools", "execute"], "his own choice stays");
+        assert!(is_browse(&got[0]) && !is_browse(&got[1]));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn browse_is_found_in_local_bin_and_its_entry_asks_for_plain_tools() {
+        let home = dir("browse-home");
+        let file = if cfg!(windows) { "browse.exe" } else { "browse" };
+        assert_eq!(find_browse(&home, None), None);
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::write(home.join(".local/bin").join(file), "").unwrap();
+        let found = find_browse(&home, None).unwrap();
+        assert_eq!(found, home.join(".local").join("bin").join(file));
+        let s = browse_server(&found);
+        assert!(is_browse(&s) && s.enabled);
+        assert_eq!(s.args, ["mcp", "--tools", "plain"]);
+        let _ = std::fs::remove_dir_all(home);
     }
 }
