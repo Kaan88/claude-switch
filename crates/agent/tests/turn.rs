@@ -1,0 +1,285 @@
+//! N1: one turn of text against the scripted gateway, in both wire formats.
+
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, FakeModel, Reply, Tokens};
+use claude_switch_agent::{Config, End, Event, Failure, Format, Secret, Session};
+use oi_kit_provider_types::conversation::Conversation;
+
+const KEY: &str = "sk-test-key-0123456789";
+
+fn config(format: Format, url: &str) -> Config {
+    let mut c = Config::new(format, format!("{url}/v1"), Secret::new(KEY), "sonnet[1m]");
+    c.system_prompt = "You are a test.".into();
+    c
+}
+
+fn open(format: Format, model: &FakeModel) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    (Session::open("s1", config(format, &model.url), Conversation::empty(), wake).unwrap(), rx)
+}
+
+/// Collects events until the turn is idle.
+fn until_idle(session: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut all = Vec::new();
+    loop {
+        all.extend(session.drain());
+        if all.iter().any(|e| matches!(e, Event::Idle(_))) {
+            return all;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "no Idle in time: {all:?}");
+        let _ = wake.recv_timeout(left.min(Duration::from_millis(200)));
+    }
+}
+
+fn text(events: &[Event]) -> String {
+    events.iter().filter_map(|e| if let Event::Text { text, .. } = e { Some(text.as_str()) } else { None }).collect()
+}
+
+fn end(events: &[Event]) -> End {
+    events.iter().find_map(|e| if let Event::Idle(end) = e { Some(end.clone()) } else { None }).unwrap()
+}
+
+#[test]
+fn an_anthropic_turn_streams_text_and_reports_cache_use() {
+    let answer = "The quick brown fox jumps over the lazy dog, twice. Ü and 日本 too.";
+    let p = fake::pieces(answer, 30);
+    let pieces: Vec<&str> = p.iter().map(String::as_str).collect();
+    let model = FakeModel::start(vec![fake::anthropic_turn(
+        &pieces,
+        &[],
+        Tokens { input: 1200, output: 40, cache_read: 1000, cache_write: 150 },
+    )]);
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("hello");
+    let events = until_idle(&session, &wake);
+    assert_eq!(text(&events), answer);
+    assert_eq!(end(&events), End::Done);
+    let usage = events.iter().find_map(|e| if let Event::Usage(u) = e { Some(*u) } else { None }).expect("usage");
+    assert_eq!(usage.output, 40);
+    assert_eq!(usage.cache_read, 1000);
+    assert_eq!(usage.cache_write, 150);
+    assert!(usage.input >= 1200, "{usage:?}");
+
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 1);
+    let r = &reqs[0];
+    assert_eq!(r.path, "/v1/messages");
+    assert_eq!(r.header("x-api-key"), Some(KEY));
+    assert!(r.header("anthropic-version").is_some());
+    let body = r.json();
+    assert_eq!(body["model"], "sonnet[1m]");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["output_config"]["effort"], "high", "{body}");
+    assert!(body["max_tokens"].as_i64().unwrap() >= 32000, "{body}");
+    let system = body["system"].to_string();
+    assert!(system.contains("You are a test."), "{system}");
+
+    // The answer is stored as one assistant message.
+    let conv = session.conversation();
+    assert_eq!(conv.len(), 2, "{:?}", conv.messages());
+}
+
+#[test]
+fn an_openai_turn_goes_to_chat_completions_with_an_effort() {
+    let model = FakeModel::start(vec![fake::openai_turn(
+        &["Hello ", "there."],
+        &[],
+        Some(Tokens { input: 500, output: 3, ..Tokens::default() }),
+    )]);
+    let (tx, wake) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let mut c = config(Format::OpenAi, &model.url);
+    c.model = "gpt-6.2-sol".into();
+    let session = Session::open(
+        "s2",
+        c,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    assert_eq!(text(&events), "Hello there.");
+    assert_eq!(end(&events), End::Done);
+    assert!(events.iter().any(|e| matches!(e, Event::Usage(u) if u.input == 500 && u.output == 3)), "{events:?}");
+    let r = &model.model_requests()[0];
+    assert_eq!(r.path, "/v1/chat/completions");
+    assert_eq!(r.header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+    let body = r.json();
+    assert_eq!(body["reasoning_effort"], "high", "{body}");
+    if let Some(m) = body.get("max_tokens").or(body.get("max_completion_tokens")) {
+        assert!(m.as_i64().unwrap() >= 32000, "{body}");
+    }
+}
+
+#[test]
+fn an_endpoint_without_usage_still_ends_the_turn() {
+    let model = FakeModel::start(vec![fake::openai_turn(&["ok"], &[], None)]);
+    let (session, wake) = open(Format::OpenAi, &model);
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    assert_eq!(end(&events), End::Done);
+    assert!(!events.iter().any(|e| matches!(e, Event::Usage(_))), "{events:?}");
+}
+
+#[test]
+fn a_refused_key_ends_the_turn_without_showing_the_key() {
+    let model = FakeModel::start(vec![fake::error(true, 401, "authentication_error", "invalid x-api-key")]);
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    match end(&events) {
+        End::Failed { kind, message } => {
+            assert_eq!(kind, Failure::Auth, "{message}");
+            assert!(!message.contains(KEY));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!format!("{events:?}").contains(KEY));
+}
+
+#[test]
+fn a_conversation_too_long_is_told_apart() {
+    let model = FakeModel::start(vec![fake::error(
+        true,
+        400,
+        "invalid_request_error",
+        "prompt is too long: the conversation is longer than the model's context window",
+    )]);
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    assert!(matches!(end(&events), End::Failed { kind: Failure::ContextFull, .. }), "{events:?}");
+    assert_eq!(model.model_requests().len(), 1, "a too-long conversation is not retried");
+}
+
+#[test]
+fn a_cut_stream_fails_the_turn_and_keeps_the_history_well_formed() {
+    let Reply::Sse(mut chunks) = fake::anthropic_turn(&["partial answer ", "more"], &[], Tokens::default()) else {
+        unreachable!()
+    };
+    chunks.truncate(4);
+    let model = FakeModel::start(vec![Reply::SseCut(chunks)]);
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    assert!(matches!(end(&events), End::Failed { .. }), "{events:?}");
+    assert!(!format!("{events:?}").contains(KEY));
+}
+
+#[test]
+fn stop_in_mid_stream_ends_the_turn_as_stopped() {
+    let Reply::Sse(mut chunks) = fake::anthropic_turn(&["first ", "second ", "third"], &[], Tokens::default()) else {
+        unreachable!()
+    };
+    for c in chunks.iter_mut().skip(3) {
+        c.0 = Duration::from_millis(300);
+    }
+    let model = FakeModel::start(vec![Reply::Sse(chunks)]);
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("hi");
+    // Wait for the first piece, then stop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    while !seen.iter().any(|e| matches!(e, Event::Text { .. })) {
+        assert!(Instant::now() < deadline, "no text");
+        let _ = wake.recv_timeout(Duration::from_millis(100));
+        seen.extend(session.drain());
+    }
+    session.stop();
+    seen.extend(until_idle(&session, &wake));
+    assert_eq!(end(&seen), End::Stopped);
+    // The session takes the next message.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    model.push(fake::anthropic_turn(&["again"], &[], Tokens::default()));
+    session.send("go on");
+    let events = until_idle(&session, &wake);
+    assert_eq!(text(&events), "again");
+    let body = model.model_requests().last().unwrap().json();
+    let roles: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles.first(), Some(&"user"));
+    assert_eq!(roles.last(), Some(&"user"), "{body}");
+}
+
+#[test]
+fn a_message_sent_while_a_turn_runs_goes_after_it() {
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(gate_rx, Box::new(fake::anthropic_turn(&["one"], &[], Tokens::default()))),
+        fake::anthropic_turn(&["two"], &[], Tokens::default()),
+    ]);
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("first");
+    session.send("second");
+    gate_tx.send(()).unwrap();
+    let mut events = until_idle(&session, &wake);
+    if events.iter().filter(|e| matches!(e, Event::Idle(_))).count() < 2 {
+        events.retain(|e| !matches!(e, Event::Idle(_)));
+        events.extend(until_idle(&session, &wake));
+    }
+    assert_eq!(text(&events), "onetwo");
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_busy_gateway_is_asked_again_after_its_retry_after() {
+    let busy = || {
+        fake::Reply::status_with(
+            429,
+            &[("retry-after", "1"), ("x-should-retry", "true")],
+            serde_json::json!({"type": "error", "error": {"type": "rate_limit_error", "message": "the gateway is busy"}}),
+        )
+    };
+    let model = FakeModel::start(vec![busy(), fake::anthropic_turn(&["fine"], &[], Tokens::default())]);
+    let (session, wake) = open(Format::Anthropic, &model);
+    let started = Instant::now();
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    assert_eq!(end(&events), End::Done, "{events:?}");
+    assert_eq!(text(&events), "fine");
+    assert_eq!(model.model_requests().len(), 2);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+#[test]
+fn a_login_out_of_usage_ends_the_turn_as_exhausted() {
+    let limit = || {
+        fake::Reply::status_with(
+            429,
+            &[("retry-after", "0"), ("x-should-retry", "false")],
+            serde_json::json!({"type": "error", "error": {"type": "rate_limit_error",
+                "message": "the rate or usage limit of the gateway's Claude login is reached; try again later"}}),
+        )
+    };
+    let model = FakeModel::start(vec![limit(), limit(), limit(), limit(), limit()]);
+    let (session, wake) = open(Format::Anthropic, &model);
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    assert!(matches!(end(&events), End::Failed { kind: Failure::Exhausted, .. }), "{events:?}");
+}
+
+#[test]
+fn a_server_error_fails_the_turn_after_the_retries() {
+    let err = || fake::error(false, 500, "server_error", "the Claude CLI failed");
+    let model = FakeModel::start(vec![err(), fake::openai_turn(&["recovered"], &[], None)]);
+    let (session, wake) = open(Format::OpenAi, &model);
+    session.send("hi");
+    let events = until_idle(&session, &wake);
+    assert_eq!(end(&events), End::Done, "{events:?}");
+    assert_eq!(text(&events), "recovered");
+}

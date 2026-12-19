@@ -1,0 +1,114 @@
+//! What a session needs to reach a model: the wire format, the gateway's address, the key and the
+//! model. Built by the window from Settings (N6); tests build it directly.
+
+use std::fmt;
+use std::path::PathBuf;
+
+/// The two wire formats of the owner's gateway (docs/NATIVE-AGENT-PLAN.md, section 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// OpenAI Chat Completions (`/v1/chat/completions`), for GPT models.
+    OpenAi,
+    /// Anthropic Messages (`/v1/messages`), for Claude models: keeps the cache and thinking fields.
+    Anthropic,
+}
+
+/// How hard the model thinks. Always sent: the gateway runs Claude with thinking off when a
+/// request names no effort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl Effort {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::XHigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+}
+
+/// A key that never shows in `Debug` or `Display`, so it cannot reach a log or an error text.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(key: impl Into<String>) -> Self {
+        Secret(key.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_empty() { "Secret(<empty>)" } else { "Secret(<hidden>)" })
+    }
+}
+
+/// The smallest `max_tokens` sent: below 32000 the gateway cuts the visible answer at about four
+/// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
+pub const MIN_MAX_TOKENS: i32 = 32_000;
+
+/// The default number of model calls a turn may make before it stops and asks.
+pub const DEFAULT_MAX_TURNS: u32 = 200;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub format: Format,
+    /// The gateway's address, with or without `/v1` (both are accepted).
+    pub base_url: String,
+    pub api_key: Secret,
+    /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
+    pub model: String,
+    /// The model's context window in tokens, from the catalogue or Settings (D8).
+    pub context_window: Option<u64>,
+    pub effort: Effort,
+    /// Model calls a turn may make before it stops (`MaxTurnsOperation`).
+    pub max_turns: u32,
+    /// The tab's folder: where tools run and relative paths resolve.
+    pub cwd: PathBuf,
+    /// The system prompt (N5 assembles it; N1 takes it as given).
+    pub system_prompt: String,
+}
+
+impl Config {
+    pub fn new(format: Format, base_url: impl Into<String>, api_key: Secret, model: impl Into<String>) -> Self {
+        Config {
+            format,
+            base_url: base_url.into(),
+            api_key,
+            model: model.into(),
+            context_window: None,
+            effort: Effort::High,
+            max_turns: DEFAULT_MAX_TURNS,
+            cwd: std::env::current_dir().unwrap_or_default(),
+            system_prompt: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_never_shows_in_debug() {
+        let config = Config::new(Format::Anthropic, "http://x", Secret::new("sk-live-123"), "sonnet");
+        let text = format!("{config:?}");
+        assert!(!text.contains("sk-live-123"), "{text}");
+        assert!(text.contains("<hidden>"));
+    }
+}
