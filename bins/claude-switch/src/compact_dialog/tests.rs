@@ -583,6 +583,33 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
 }
 
 #[test]
+fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
+    use claude_switch_core::config::{Endpoint as NativeEndpoint, NativeFormat, NativeModel};
+    let mut st = app();
+    st.config.native_agent.endpoints.push(NativeEndpoint {
+        name: "Claude".into(),
+        format: NativeFormat::Anthropic,
+        base_url: "http://gw".into(),
+        key_env: None,
+        chatgpt: false,
+        models: vec![NativeModel { id: "sonnet[1m]".into(), context_window: None, efforts: Vec::new() }],
+    });
+    let source = st.selected_session().unwrap().clone();
+    let mut dialog = Compact::new(&st, source, None);
+    let entry = format!("{NATIVE_ENTRY}Claude\tsonnet[1m]");
+    let at = dialog.models.iter().position(|m| *m == entry).expect("listed");
+    assert_eq!(writer_label(&entry), "sonnet[1m] · Claude (native agent)");
+    assert_eq!(claude_switch_core::compact::provider(&entry), None, "never taken for an OpenCode model");
+    dialog.job = None;
+    dialog.model = at;
+    dialog.make(&mut st, false);
+    assert!(matches!(dialog.phase, Phase::Consent), "asks first");
+    dialog.make(&mut st, true);
+    assert!(dialog.is_review());
+    assert!(st.config.compact.consents.contains("native:Claude"));
+}
+
+#[test]
 fn without_opencode_claude_writes_and_the_dialog_says_so() {
     let mut st = app();
     st.config.helpers = Default::default();
