@@ -54,6 +54,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Native agent: end of turn told before the session settled** (found 2026-12-19 while building M5). A
+  session queued its Idle event before it marked itself not running, so a reader woken by Idle could still see it
+  running and wait for a wake that never came: a subagent's driver then hung, which is likely why
+  `subagents_show_in_the_agents_panel...` failed in full runs. Fixed on its own branch `native/fix-idle-order`
+  (Idle queued once the state is settled, the wake after the lock is let go); it merges after N9.
 - **Native agent tab, first milestone** (owner, 2026-12-19; `docs/NATIVE-AGENT-PLAN.md`, roadmap in
   `docs/NATIVE-AGENT-ROADMAP.md`). One branch per step N0 to N9, merged when CI is green on all three systems; N9 (the
   memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows), N1 (model
