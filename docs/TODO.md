@@ -111,8 +111,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   credential store; SearXNG answers only once its `settings.yml` lists `json` under `search.formats`; it asks before
   each search). L7 (docs: `docs/NATIVE-AGENT.md` and the README; OpenCode stays the default and is not
   removed until the owner says native tabs work as well or better, E7; the wiki is a separate repository and was not
-  updated). Still to do: L4 (no feature, E6: a one-off script that converts the owner's OpenCode history, run on his
-  PC with a dry run first) and L8 (his PC). Also done:
+  updated). L4 (no feature, E6: `crates/agent/examples/convert_opencode` converts the owner's OpenCode
+  history once, through OpenCode's server, dry run by default and `--write` to write; tested on sample rows only, not
+  yet on a real server). Still to do: L8 (his PC). Also done:
   L5 (WebFetch: one page as text, HTML as Markdown, cut at 100000 characters; it asks first like a command). L6 (skills from Claude Code's
   folders, `~/.claude/skills/<name>/SKILL.md` and the project's, as E4 chose: the Skill tool lists them and loads one
   without asking; a project's hides a user's of the same name). L2 (the handover preview's "Open in…" offers "In native agent" once an

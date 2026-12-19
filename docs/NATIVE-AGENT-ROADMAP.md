@@ -138,7 +138,7 @@ stands in. Order is the item id in section 4.
 | Handover out of a native tab | M1 (N8). | | |
 | Handover into a native tab | **Build.** "In native agent" beside "In OpenCode" in the handover preview, through `Command::Handover`. | 2 | L2 |
 | Summary writer and search-by-meaning model | **Build.** The native provider as a third choice beside Haiku and OpenCode, under the same consent and data rules. | 2 | L3 |
-| Existing OpenCode history | **No feature** (owner, E6): a one-off conversion for the owner instead, a script under `tools/` he runs once on his PC, with a dry run first. Written after the rest of M5. | 1 | L4 |
+| Existing OpenCode history | **No feature** (owner, E6): a one-off conversion for the owner instead, the example `crates/agent/examples/convert_opencode`, run once on his PC through OpenCode's server: a dry run by default, `--write` to write. | 1 | L4 |
 
 ## 4. Milestones
 
