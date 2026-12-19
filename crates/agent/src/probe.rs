@@ -23,7 +23,7 @@ struct One(Conversation);
 #[allow(dead_code)]
 enum Effect {
     Conversation(ConversationEffect),
-    Usage(ProviderUsage),
+    Usage(Box<ProviderUsage>),
 }
 
 impl From<Message> for Effect {
@@ -42,7 +42,7 @@ impl MachineEffect for Effect {
 
 impl InferenceEffect for Effect {
     fn record_usage(usage: ProviderUsage) -> Self {
-        Effect::Usage(usage)
+        Effect::Usage(Box::new(usage))
     }
 }
 
