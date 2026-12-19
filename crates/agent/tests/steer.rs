@@ -1,0 +1,102 @@
+//! M2 P4: a message sent while a turn runs goes in after the step's tool results.
+
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
+use claude_switch_agent::shown::ShownKind;
+use claude_switch_agent::{Config, End, Event, Format, Secret, Session, steer};
+use oi_kit_provider_types::conversation::Conversation;
+use serde_json::json;
+
+fn open(model: &FakeModel, format: Format) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let config = Config::new(format, &model.url, Secret::new("k"), "sonnet");
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
+}
+
+fn until_idle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut all = Vec::new();
+    loop {
+        all.extend(s.drain());
+        if all.iter().any(|e| matches!(e, Event::Idle(_))) && !s.is_running() {
+            all.extend(s.drain());
+            return all;
+        }
+        assert!(Instant::now() < deadline, "{all:?}");
+        let _ = wake.recv_timeout(Duration::from_millis(50));
+    }
+}
+
+fn todo() -> serde_json::Value {
+    json!({"todos": [{"content": "Look", "status": "in_progress", "activeForm": "Looking"}]})
+}
+
+fn prompts(s: &Session) -> Vec<String> {
+    s.shown()
+        .into_iter()
+        .filter_map(|x| match x.kind {
+            ShownKind::Prompt(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_message_sent_during_a_step_goes_in_after_its_results() {
+    for format in [Format::Anthropic, Format::OpenAi] {
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let call = [Call("c1", "TodoWrite", todo())];
+        let first = match format {
+            Format::Anthropic => fake::anthropic_turn(&[], &call, Tokens::default()),
+            Format::OpenAi => fake::openai_turn(&[], &call, None),
+        };
+        let last = match format {
+            Format::Anthropic => fake::anthropic_turn(&["Using tabs."], &[], Tokens::default()),
+            Format::OpenAi => fake::openai_turn(&["Using tabs."], &[], None),
+        };
+        let model = FakeModel::start(vec![Reply::Gate(gate_rx, Box::new(first)), last]);
+        let (s, wake) = open(&model, format);
+        s.send("Tidy the file");
+        s.send("use tabs");
+        gate_tx.send(()).unwrap();
+        let events = until_idle(&s, &wake);
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::Idle(_))).count(), 1, "one turn: {events:?}");
+        assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+        let requests = model.model_requests();
+        assert_eq!(requests.len(), 2, "{format:?}");
+        let second = requests[1].json()["messages"].to_string();
+        let wrapped = serde_json::to_string(&steer::wrap("use tabs")).unwrap();
+        let wrapped = &wrapped[1..wrapped.len() - 1];
+        assert!(second.contains(wrapped), "{format:?}: {second}");
+        assert!(second.find("Look").unwrap() < second.find(wrapped).unwrap(), "after the results: {second}");
+        assert_eq!(prompts(&s), vec!["Tidy the file", "use tabs"]);
+    }
+}
+
+#[test]
+fn a_message_taken_back_before_it_goes_in_is_not_sent() {
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        Reply::Gate(
+            gate_rx,
+            Box::new(fake::anthropic_turn(&[], &[Call("c1", "TodoWrite", todo())], Tokens::default())),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, Format::Anthropic);
+    s.send("Tidy the file");
+    s.send("use tabs");
+    assert!(s.take_back("use tabs"));
+    assert!(!s.take_back("use tabs"), "only once");
+    gate_tx.send(()).unwrap();
+    until_idle(&s, &wake);
+    assert_eq!(model.model_requests().len(), 2);
+    assert!(!model.model_requests()[1].json()["messages"].to_string().contains("use tabs"));
+    assert_eq!(prompts(&s), vec!["Tidy the file"]);
+}

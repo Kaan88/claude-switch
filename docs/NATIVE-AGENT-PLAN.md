@@ -578,9 +578,11 @@ Comes after the milestone, roughly in this order if the memory numbers hold:
 - **Subagents** (a Task tool, child sessions in the Agents panel) and per-agent models.
 - **MCP client and the workers bridge** (`rmcp` is already in the build through oi-kit).
 - **Compaction of our own**, if handover turns out not to be enough.
-- **More tools**: TodoWrite and the Tasks panel, web fetch and search, question forms
+- **More tools**: TodoWrite and the Tasks panel (done in M2 P6), web fetch and search, question forms
   (`AskUserQuestion`), background shells and the Shells panel, pictures in prompts.
 - **Steering** a running turn (oi-kit has `steer.rs`); the milestone queues until the turn ends.
+  Done in M2 P4: a queued message goes in after the step's tool results, wrapped in a
+  `<system-reminder>` block so the gateway keeps its run, and shows unwrapped.
 - **Responses API**, more than the two gateway endpoints, a model picker, reasoning effort.
 - **Sandboxing** of commands (Codex's `windows-sandbox-rs` is a candidate).
 - **A headless binary** so claude-workers can use the agent as an engine.

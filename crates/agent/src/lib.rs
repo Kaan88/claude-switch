@@ -15,6 +15,7 @@ pub mod provider;
 pub mod runtime;
 pub mod session;
 pub mod shown;
+pub mod steer;
 mod store;
 pub mod tools;
 
