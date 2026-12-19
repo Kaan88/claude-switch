@@ -1,10 +1,13 @@
-//! Where the sandbox may run at all. A build for development or tests (debug assertions, or the
-//! `fake` feature) touches accounts, network filters and sandboxed commands only on a machine
+//! Where the sandbox may run at all. Every build, including release builds, touches accounts,
+//! network filters and sandboxed commands only on a machine
 //! that can be thrown away: one GitHub lends for a job, or a virtual machine marked for it. On
 //! 2026-12-19 a first version froze the PC it was being developed on, where tests run as the user
 //! and may become administrator without a prompt (docs/NATIVE-WINDOWS-SANDBOX.md).
 
 use super::sys::registry_text;
+
+/// Keep off until the owner approves use on real machines.
+const ALLOW_REAL_MACHINES: bool = false;
 
 /// Set by `.github/workflows/ci.yml`, and by hand in the test machine; nowhere else.
 pub const VARIABLE: &str = "CLAUDE_SWITCH_SANDBOX_TESTS";
@@ -27,10 +30,13 @@ struct Machine {
 
 /// Asked first by everything that sets up, uses or removes the sandbox.
 pub fn allowed() -> Result<(), String> {
-    if !cfg!(any(debug_assertions, feature = "fake")) {
+    if ALLOW_REAL_MACHINES {
         return Ok(());
     }
     let var = |k: &str| std::env::var(k).unwrap_or_default();
+    if var(VARIABLE) != VALUE {
+        return Err(UNAVAILABLE.into());
+    }
     let machine = Machine {
         variable: var(VARIABLE),
         actions: var("GITHUB_ACTIONS"),
@@ -39,12 +45,10 @@ pub fn allowed() -> Result<(), String> {
         maker: registry_text(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer").unwrap_or_default(),
         marker: std::fs::read_to_string(MARKER).unwrap_or_default(),
     };
-    if decide(&machine) {
-        Ok(())
-    } else {
-        Err("this development build of Claude Switch runs the Windows sandbox on test machines only".into())
-    }
+    decide(&machine).then_some(()).ok_or_else(|| UNAVAILABLE.into())
 }
+
+const UNAVAILABLE: &str = "auto mode on Windows is not offered yet. The sandbox is limited to test machines";
 
 /// The variable never does on its own, and neither does the machine.
 fn decide(m: &Machine) -> bool {
@@ -60,6 +64,7 @@ mod tests {
     /// The decision only: nothing here starts, sets up or removes anything.
     #[test]
     fn only_a_machine_that_can_be_thrown_away_is_let_through() {
+        assert!(!std::hint::black_box(ALLOW_REAL_MACHINES));
         let hosted = Machine {
             variable: VALUE.into(),
             actions: "true".into(),
