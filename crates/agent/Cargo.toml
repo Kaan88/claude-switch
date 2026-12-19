@@ -32,6 +32,14 @@ grep-searcher = "0.1"
 # The tool and role types oi-kit's messages are made of (already in the build through oi-kit).
 rmcp = { version = "3.9", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Bash's process tree: one Job Object, ended together.
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+# Bash's process group, ended together.
+libc = "0.2"
+
 [features]
 # The scripted model server, for tests of the window's side too. Never packaged.
 fake = []

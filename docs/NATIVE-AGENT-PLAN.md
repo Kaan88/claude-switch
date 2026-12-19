@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 to N3 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N4 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -361,6 +361,16 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 - **Owner's PC:** PowerShell 5.1 versus 7 behaviour, an antivirus holding a just-written file, a
   long build's output. CI has only the runner's PowerShell.
 
+- **Outcome (2026-12-19).** `tools/write.rs`, `edit.rs`, `bash.rs` and `approval.rs`. Write and
+  Edit refuse a file not read in this session or changed since (size and time), write through a
+  temporary file and a rename, keep line ends and a BOM; Edit matches exactly, then line by line
+  ignoring trailing and then all edge spaces, written here rather than taken from Codex, so no
+  Codex notice is needed. Bash runs PowerShell 7 (else Windows PowerShell) with UTF-8 output on
+  Windows and `bash -c` (not `-lc`, so no login files run) else `sh` elsewhere, in its own Job
+  Object or process group, so Stop and the timeout (120 s by default, 600 s at most) end the whole
+  tree; output is cut in the middle past 30000 characters. Write, Edit and Bash ask first; an
+  ask is answered once or rejected (no Always yet: E3), and Stop or a new message while asking
+  leaves the call unrun. Eleven tests.
 ### N5. System prompt and project instructions (1 day, then tuning)
 
 - **Adds:** `prompt.rs`: a short system prompt of our own (how to use the six tools, read before

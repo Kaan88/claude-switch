@@ -1,0 +1,79 @@
+//! Asking first: Write, Edit and Bash wait for the user's answer; reads run unasked
+//! (docs/NATIVE-AGENT-PLAN.md, section 5). Every call asks: no answer is remembered.
+
+use std::collections::HashSet;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
+use oi_kit_provider_types::conversation::Conversation;
+use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent, ToolRequest};
+
+use crate::store::Loaded;
+use crate::tools::ASKING;
+
+pub struct Policy;
+
+#[async_trait]
+impl ToolApproval<Loaded> for Policy {
+    async fn check(
+        &self,
+        _session: &Loaded,
+        _conversation: &Conversation,
+        requests: &[&ToolRequest],
+    ) -> Result<Vec<ApprovalDecision>> {
+        Ok(requests
+            .iter()
+            .map(|r| match &r.tool_call {
+                Ok(call) if ASKING.contains(&call.name.as_ref()) => ApprovalDecision::Ask { prompt: None },
+                _ => ApprovalDecision::Allow,
+            })
+            .collect())
+    }
+}
+
+/// A question waiting for the user: a call that asked and has no answer yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+    pub id: String,
+    pub name: String,
+    pub input: serde_json::Value,
+}
+
+/// The calls waiting for an answer, in the order they were made.
+pub fn pending(conversation: &Conversation) -> Vec<Pending> {
+    let mut answered = HashSet::new();
+    let mut responded = HashSet::new();
+    for m in conversation.messages() {
+        for c in &m.content {
+            match c {
+                MessageContent::ActionRequired(a) => {
+                    if let ActionRequiredData::ToolConfirmationResponse { id, .. } = &a.data {
+                        answered.insert(id.clone());
+                    }
+                }
+                MessageContent::ToolResponse(r) => {
+                    responded.insert(r.id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for m in conversation.messages() {
+        for c in &m.content {
+            if let MessageContent::ActionRequired(a) = c
+                && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data
+                && !answered.contains(id)
+                && !responded.contains(id)
+            {
+                out.push(Pending {
+                    id: id.clone(),
+                    name: tool_name.clone(),
+                    input: serde_json::Value::Object(arguments.clone()),
+                });
+            }
+        }
+    }
+    out
+}
