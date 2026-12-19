@@ -9,6 +9,7 @@ pub mod event;
 pub mod fake;
 pub mod history;
 mod machine;
+pub mod probe;
 pub mod prompt;
 pub mod provider;
 pub mod runtime;

@@ -8,7 +8,7 @@
 //! setting and high contrast all make the switch instant.
 
 use super::{
-    AppState, Form, PAGES, SettingsEvent, appearance, page_form, peek, terminal_appearance, theme_editor::Editor, tiles,
+    AppState, Form, SettingsEvent, appearance, page_form, pages, peek, terminal_appearance, theme_editor::Editor, tiles,
 };
 use crate::windowlook::Cards;
 use mdshared_ui::anim::{Animator, PageEffect, PageTransition, fluent};
@@ -65,9 +65,9 @@ impl Layout {
         let height = window.h.min(MAX_PAGE_H + 2.0 * TOP);
         let y = window.y + ((window.h - height) / 2.0).round();
         // Rows close up a little in a short window rather than run off its bottom.
-        let room = (window.bottom() - (y + TOP) - NAV_TOP - 12.0 - 2.0) / PAGES.len() as f32;
+        let room = (window.bottom() - (y + TOP) - NAV_TOP - 12.0 - 2.0) / pages().len() as f32;
         let row = room.floor().clamp(NAV_ROW_MIN, NAV_ROW);
-        let rail = Rect::new(x, y + TOP, NAV_W, NAV_TOP + PAGES.len() as f32 * row + 12.0);
+        let rail = Rect::new(x, y + TOP, NAV_W, NAV_TOP + pages().len() as f32 * row + 12.0);
         let viewport = Rect::new(rail.right() + GAP - SIDE, y, width - NAV_W - GAP + 2.0 * SIDE, height);
         Self { rail, row, viewport }
     }
@@ -78,7 +78,7 @@ impl Layout {
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
         (self.rail.w > 0.0).then_some(())?;
-        (0..PAGES.len()).find(|&i| self.category(i).contains(x, y))
+        (0..pages().len()).find(|&i| self.category(i).contains(x, y))
     }
 }
 
@@ -150,7 +150,7 @@ impl Settings {
     }
 
     pub(in super::super) fn category(&self) -> &'static str {
-        PAGES[self.index].0
+        pages()[self.index].0
     }
 
     pub(super) fn show_page(&mut self, st: &AppState, index: usize) {
@@ -188,8 +188,8 @@ impl Settings {
         }
         let under = p.snapshot(region);
         let viewport = fit(&mut old, p, self.layout.viewport);
-        draw_form(&mut old, p, st, viewport, false, anim, PAGES[index].0);
-        if index == 0 || PAGES[index].0 == super::TERMINAL {
+        draw_form(&mut old, p, st, viewport, false, anim, pages()[index].0);
+        if index == 0 || pages()[index].0 == super::TERMINAL {
             appearance::draw(p, st, &old, None, false);
         }
         let snapshot = p.snapshot(region);
@@ -225,7 +225,7 @@ impl Settings {
         p.soft_shadow(rail, radius, &mdshared_ui::gfx::Shade::POPUP, rail_shadow);
         p.frame(rail, radius, pal.popup, pal.popup_line);
         p.text(Face::Semibold, 17.0, rail.x + 18.0, rail.y + 33.0, "Settings", pal.text, rail.w - 36.0);
-        for (i, &(label, _)) in PAGES.iter().enumerate() {
+        for (i, &(label, _)) in pages().iter().enumerate() {
             let rect = self.layout.category(i).inset(1.0);
             let selected = i == self.index;
             if selected {
@@ -368,9 +368,9 @@ impl Settings {
         if self.rail_focus {
             let next = match key {
                 KeyName::Up => self.index.saturating_sub(1),
-                KeyName::Down => (self.index + 1).min(PAGES.len() - 1),
+                KeyName::Down => (self.index + 1).min(pages().len() - 1),
                 KeyName::Home => 0,
-                KeyName::End => PAGES.len() - 1,
+                KeyName::End => pages().len() - 1,
                 KeyName::Tab | KeyName::Right | KeyName::Enter => {
                     self.enter_form(*key == KeyName::Tab && mods.shift);
                     return SettingsEvent::Form(Outcome::Redraw);
@@ -632,7 +632,7 @@ mod tests {
         for scale in [1.0, 1.5] {
             let mut bitmap = Bitmap::new((MIN_WINDOW.w * scale) as u32, (MIN_WINDOW.h * scale) as u32);
             let mut p = Painter::new(&mut bitmap, &mut gfx, scale);
-            for (index, (label, _)) in PAGES.iter().enumerate() {
+            for (index, (label, _)) in pages().iter().enumerate() {
                 let mut settings = Settings::new(&st, index);
                 let viewport = settings.place(&mut p, MIN_WINDOW);
                 let card = settings.form.layout(&mut p, viewport);
@@ -873,7 +873,7 @@ mod tests {
         let mut gfx = Gfx::new();
         let mut bitmap = Bitmap::new(900, 700);
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-        let index = PAGES.iter().position(|(name, _)| *name == super::super::HANDOVERS).unwrap();
+        let index = pages().iter().position(|(name, _)| *name == super::super::HANDOVERS).unwrap();
         let mut settings = Settings::new(&st, index);
         let window = Rect::new(0.0, 0.0, 900.0, 700.0);
         let viewport = settings.place(&mut p, window);
@@ -1250,7 +1250,7 @@ mod tests {
     fn every_page_has_peek_at_the_same_place_and_it_peeks_there() {
         let mut st = peek_state(true);
         let mut place = None;
-        for (index, (name, _)) in PAGES.iter().enumerate() {
+        for (index, (name, _)) in pages().iter().enumerate() {
             let mut s = Settings::new(&st, index);
             let mut anim = Animator::new();
             peek_frame(&mut st, &mut s, &mut anim, Instant::now(), 1.0);
@@ -1275,19 +1275,19 @@ mod tests {
     fn claude_code_sub_pages_fit_at_every_width_in_both_themes() {
         let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from);
         let mut gfx = Gfx::new();
-        let pages: Vec<usize> =
-            PAGES.iter().enumerate().filter(|(_, (n, _))| n.contains(" › ")).map(|(i, _)| i).collect();
-        assert!(!pages.is_empty());
+        let sub: Vec<usize> =
+            pages().iter().enumerate().filter(|(_, (n, _))| n.contains(" › ")).map(|(i, _)| i).collect();
+        assert!(!sub.is_empty());
         for dark in [true, false] {
             for (state, busy) in [("default", None), ("set", Some(false)), ("busy", Some(true))] {
                 let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
-                for &index in &pages {
+                for &index in &sub {
                     super::super::prepare_page(&mut st, index);
                 }
                 if let Some(busy) = busy {
                     super::super::cc_advanced::fill_for_pictures(&mut st, busy);
                 }
-                for &index in &pages {
+                for &index in &sub {
                     for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
                         let win = Rect::new(0.0, 0.0, w, h);
                         let mut bmp = Bitmap::new(w as u32, h as u32);
@@ -1296,7 +1296,7 @@ mod tests {
                         let mut anim = Animator::new();
                         anim.begin_frame(Instant::now());
                         page.draw(&mut p, &st, win, 1.0, &mut anim);
-                        let name = rail_label(PAGES[index].0).0.to_lowercase();
+                        let name = rail_label(pages()[index].0).0.to_lowercase();
                         for (row, item) in page.form.rows().iter().enumerate() {
                             let (label, help) = match item {
                                 Row::Toggle { label, help, .. }
@@ -1335,7 +1335,7 @@ mod tests {
     fn the_sessions_page_fits_at_every_width() {
         let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from);
         let mut gfx = Gfx::new();
-        let index = PAGES.iter().position(|(n, _)| *n == super::super::SESSIONS).unwrap();
+        let index = pages().iter().position(|(n, _)| *n == super::super::SESSIONS).unwrap();
         for dark in [true, false] {
             let st = AppState::new(Source::Demo, Some(dark), Default::default());
             for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
@@ -1361,6 +1361,69 @@ mod tests {
                 if let Some(dir) = &shots {
                     let theme = if dark { "dark" } else { "light" };
                     p.bmp.write_png(&dir.join(format!("sessions-{theme}-{w}.png"))).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Settings › Native agent with two endpoints and their models, at the narrowest and a wide
+    /// window: every label and help line fits beside its control, and the typed key is drawn as
+    /// dots. With `CS_SETTINGS_SHOTS` set, each scroll step is saved there.
+    #[test]
+    fn the_native_agent_page_fits_at_every_width() {
+        use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+        let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from);
+        let mut gfx = Gfx::new();
+        let index = pages().iter().position(|(n, _)| *n == super::super::native_page::NATIVE_AGENT).unwrap();
+        for dark in [true, false] {
+            let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+            let model = |id: &str, w: Option<u64>| NativeModel { id: id.into(), context_window: w };
+            st.config.native_agent.endpoints = vec![
+                Endpoint {
+                    name: "Claude".into(),
+                    format: NativeFormat::Anthropic,
+                    base_url: "http://gateway.lan:8080".into(),
+                    key_env: None,
+                    models: vec![model("sonnet[1m]", Some(1_000_000)), model("opus", None)],
+                },
+                Endpoint {
+                    name: "GPT".into(),
+                    format: NativeFormat::OpenAi,
+                    base_url: "http://gateway.lan:8080/v1".into(),
+                    key_env: Some("GATEWAY_KEY".into()),
+                    models: vec![model("gpt-6.2-sol", None)],
+                },
+            ];
+            super::super::native_page::type_key_for_pictures(&mut st, "Claude", "sk-never-drawn");
+            for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
+                let win = Rect::new(0.0, 0.0, w, h);
+                let mut bmp = Bitmap::new(w as u32, h as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let mut page = Settings::new(&st, index);
+                let mut anim = Animator::new();
+                anim.begin_frame(Instant::now());
+                page.draw(&mut p, &st, win, 1.0, &mut anim);
+                for (row, item) in page.form.rows().iter().enumerate() {
+                    let (label, help) = match item {
+                        Row::Toggle { label, help, .. }
+                        | Row::Choice { label, help, .. }
+                        | Row::Text { label, help, .. } => (label.as_str(), help.as_str()),
+                        Row::Action { label, .. } => (label.as_str(), ""),
+                        _ => continue,
+                    };
+                    let control = page.form.control_rect(row);
+                    let room = (control.x - page.form.rect_of_row(row).x - 28.0).max(40.0);
+                    assert!(p.measure(Face::Ui, 13.5, label) <= room, "{w}: {label}");
+                    assert!(p.measure(Face::Ui, 11.5, help) <= room, "{w}: {label}: {help} (room {room})");
+                }
+                let theme = if dark { "dark" } else { "light" };
+                for step in 0..5 {
+                    if let Some(dir) = &shots {
+                        page.draw(&mut p, &st, win, 1.0, &mut anim);
+                        p.bmp.write_png(&dir.join(format!("native-agent-{theme}-{w}-{step}.png"))).unwrap();
+                    }
+                    let card = page.form.rect();
+                    page.form.wheel(card.cx(), card.cy(), 400.0);
                 }
             }
         }

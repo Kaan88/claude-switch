@@ -55,6 +55,7 @@ mod list;
 mod list_bar;
 mod local_clock;
 mod meaning;
+mod native_flag;
 mod opencode_chat;
 mod opencode_chat_tab;
 mod opencode_status;
@@ -163,7 +164,9 @@ fn main() {
         demo_stream,
         list_tab,
         restarted,
+        native_agent,
     } = options;
+    native_flag::set(native_agent);
     let (handoff, handoff_ack) = handoff.map_or((None, None), |(request, ack)| (Some(request), Some(ack)));
     if let Some(account) = usage_shape {
         std::process::exit(usage_shape::run(demo, account.as_deref(), usage_labels));

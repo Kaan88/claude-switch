@@ -48,6 +48,7 @@ pub mod procfs;
 mod prompt_clean;
 pub mod rollover;
 pub mod running;
+pub mod secret;
 pub mod sessions;
 pub mod settings_sync;
 pub mod share;
@@ -370,6 +371,8 @@ pub struct Config {
     pub keep_background_shells: bool,
     /// What Switch does with the memory of Claude tabs that sit idle (`config::IdleTabs`).
     pub idle_tabs: config::IdleTabs,
+    /// Settings › Native agent: the gateway's endpoints (`nativeAgent`); keys are in [`secret`].
+    pub native_agent: config::NativeAgent,
     /// Show archived desktop sessions in the list.
     pub show_archived: bool,
     /// Show the sessions started by tools and subagents ([`Session::worker`]) in the list.

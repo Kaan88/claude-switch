@@ -119,6 +119,7 @@ pub fn config() -> Config {
         classic_terminal_view: true,
         keep_background_shells: true,
         idle_tabs: Default::default(),
+        native_agent: Default::default(),
         show_archived: false,
         show_workers: false,
         show_usage: true,

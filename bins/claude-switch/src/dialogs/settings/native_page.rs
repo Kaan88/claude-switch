@@ -1,0 +1,601 @@
+//! Settings › Native agent (docs/NATIVE-AGENT-PLAN.md, N6): the gateway's endpoints the native
+//! agent tab talks to, each with its wire format, address, models and their context windows, and
+//! its API key. Shown only with `--native-agent` until the tab is finished (D9).
+//!
+//! The key is typed into a secret field and kept in this page's state until Save puts it in the
+//! system's credential store (`claude_switch_core::secret`, D4); it is never in the settings file,
+//! a notice or a log. An endpoint can name an environment variable instead. Reading the models
+//! (`/v1/models`) and Test (one short request) run on a worker thread.
+use std::collections::HashMap;
+
+use super::{AppState, Dialog, Row};
+use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel, valid_env};
+use mdshared_app::job::Job;
+use mdshared_ui::settings::Value;
+
+pub(crate) const NATIVE_AGENT: &str = "Native agent";
+const FORMATS: [&str; 2] = ["OpenAI-compatible", "Anthropic"];
+
+/// The form for a new endpoint.
+pub(super) const NEW_NAME: u32 = 12000;
+pub(super) const NEW_FORMAT: u32 = 12001;
+pub(super) const NEW_URL: u32 = 12002;
+pub(super) const ADD: u32 = 12003;
+/// Each endpoint's rows: `FIRST + STRIDE * index + part`.
+const FIRST: u32 = 12100;
+const STRIDE: u32 = 100;
+const LAST: u32 = FIRST + STRIDE * 16;
+const FORMAT: u32 = 1;
+const URL: u32 = 2;
+const KEY: u32 = 3;
+const SAVE_KEY: u32 = 4;
+const REMOVE_KEY: u32 = 5;
+const READ_MODELS: u32 = 6;
+const TEST: u32 = 7;
+const REMOVE: u32 = 8;
+const KEY_ENV: u32 = 9;
+/// A model's context window: `MODEL + its place`, up to 64 models.
+const MODEL: u32 = 20;
+
+/// What a worker thread brings back for one endpoint.
+enum Done {
+    Models(Result<Vec<claude_switch_agent::probe::Listed>, String>),
+    Test(Result<String, String>),
+}
+
+/// The page's state that is not a setting.
+#[derive(Default)]
+pub(crate) struct Read {
+    /// Typed keys not saved yet, by endpoint name. Never shown back, never written anywhere else.
+    typed_keys: HashMap<String, String>,
+    /// Whether the credential store holds a key, by endpoint name (read when the page opens).
+    saved: HashMap<String, bool>,
+    /// The new endpoint's fields as typed.
+    new_name: String,
+    new_format: usize,
+    new_url: String,
+    /// What the last read of the models said, by endpoint name.
+    model_notes: HashMap<String, String>,
+    /// What the last test said, by endpoint name.
+    notes: HashMap<String, String>,
+    /// The running read or test: the endpoint's name and its job.
+    job: Option<(String, Job<Done>)>,
+}
+
+impl std::fmt::Debug for Read {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native_page::Read { .. }")
+    }
+}
+
+pub(super) fn owns(id: u32) -> bool {
+    (NEW_NAME..LAST).contains(&id)
+}
+
+/// The endpoint and the part of it an id stands for.
+fn part(id: u32) -> Option<(usize, u32)> {
+    (FIRST..LAST).contains(&id).then(|| (((id - FIRST) / STRIDE) as usize, (id - FIRST) % STRIDE))
+}
+
+fn id(index: usize, part: u32) -> u32 {
+    FIRST + STRIDE * index as u32 + part
+}
+
+fn format_index(format: NativeFormat) -> usize {
+    match format {
+        NativeFormat::OpenAi => 0,
+        NativeFormat::Anthropic => 1,
+    }
+}
+
+fn format_of(index: usize) -> NativeFormat {
+    if index == 1 { NativeFormat::Anthropic } else { NativeFormat::OpenAi }
+}
+
+fn store_name() -> &'static str {
+    if cfg!(windows) {
+        "Credential Manager"
+    } else if cfg!(target_os = "macos") {
+        "the Keychain"
+    } else {
+        "a private file"
+    }
+}
+
+pub(super) fn rows(st: &AppState) -> Vec<Row> {
+    let page = &st.native_page;
+    let mut rows = Vec::new();
+    for (i, e) in st.config.native_agent.endpoints.iter().enumerate() {
+        rows.push(Row::header(format!("{} · {}", e.name, FORMATS[format_index(e.format)])));
+        rows.push(Row::choice(id(i, FORMAT), "Format", &FORMATS, format_index(e.format)).help(
+            if e.format == NativeFormat::Anthropic {
+                "Claude models; keeps prompt caching."
+            } else {
+                "GPT models, Chat Completions."
+            },
+        ));
+        rows.push(
+            Row::text(id(i, URL), "Address", e.base_url.clone())
+                .placeholder("http://gateway:8080")
+                .help("The gateway's address; /v1 is added."),
+        );
+        let saved = page.saved.get(&e.name).copied().unwrap_or(false);
+        let typed = page.typed_keys.get(&e.name).cloned().unwrap_or_default();
+        rows.push(
+            Row::text(id(i, KEY), "API key", typed)
+                .secret()
+                .placeholder(if saved { "Saved" } else { "Not set" })
+                .help(format!("Kept in {}, not in settings.", store_name())),
+        );
+        let key_state = match (&e.key_env, saved) {
+            (Some(var), _) => format!("Key: from {var}"),
+            (None, true) => "Key: saved".to_owned(),
+            (None, false) => "Key: not set".to_owned(),
+        };
+        rows.push(Row::action(id(i, SAVE_KEY), key_state, "Save key"));
+        if saved {
+            rows.push(Row::action(id(i, REMOVE_KEY), "The saved key", "Remove"));
+        }
+        rows.push(
+            Row::text(id(i, KEY_ENV), "Key from a variable", e.key_env.clone().unwrap_or_default())
+                .placeholder("none")
+                .help("Used instead of the saved key."),
+        );
+        let busy = page.job.as_ref().is_some_and(|(name, _)| *name == e.name);
+        let models = if busy {
+            "Working…".to_owned()
+        } else if let Some(note) = page.model_notes.get(&e.name) {
+            note.clone()
+        } else if e.models.is_empty() {
+            "Models: none read".to_owned()
+        } else {
+            format!("Models: {}", e.models.len())
+        };
+        rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
+        for (k, m) in e.models.iter().enumerate().take(64) {
+            rows.push(
+                Row::text(
+                    id(i, MODEL + k as u32),
+                    m.id.clone(),
+                    m.context_window.map(|w| w.to_string()).unwrap_or_default(),
+                )
+                .placeholder("from the catalogue")
+                .help("Context window in tokens."),
+            );
+        }
+        let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
+            Some(m) => format!("Test with {}", m.id),
+            None => "Test: read the models first".to_owned(),
+        });
+        rows.push(Row::action(id(i, TEST), test, "Test"));
+        rows.push(Row::action(id(i, REMOVE), "This endpoint and its saved key", "Remove"));
+    }
+    rows.extend([
+        Row::header("Add an endpoint"),
+        Row::text(NEW_NAME, "Name", page.new_name.clone()).placeholder("Claude"),
+        Row::choice(NEW_FORMAT, "Format", &FORMATS, page.new_format),
+        Row::text(NEW_URL, "Address", page.new_url.clone()).placeholder("http://gateway:8080"),
+        Row::action(ADD, "The endpoint above", "Add"),
+    ]);
+    rows
+}
+
+/// Reads which endpoints have a saved key (the page is opening).
+pub(super) fn load(st: &mut AppState) {
+    st.native_page.saved.clear();
+    if let crate::source::Source::Real(roots) = &st.source {
+        for e in &st.config.native_agent.endpoints {
+            let saved = matches!(claude_switch_core::secret::read(roots, &e.name), Ok(Some(_)));
+            st.native_page.saved.insert(e.name.clone(), saved);
+        }
+    }
+}
+
+/// A change or a press on the page.
+pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
+    match (id, value) {
+        (NEW_NAME, Some(Value::Text(t))) => {
+            st.native_page.new_name = t;
+            return;
+        }
+        (NEW_FORMAT, Some(Value::Choice(c))) => st.native_page.new_format = c.min(1),
+        (NEW_URL, Some(Value::Text(t))) => {
+            st.native_page.new_url = t;
+            return;
+        }
+        (ADD, None) => add(st),
+        (id, value) => {
+            let Some((i, part)) = part(id) else { return };
+            if i >= st.config.native_agent.endpoints.len() {
+                return;
+            }
+            if !endpoint_change(st, i, part, value) {
+                return;
+            }
+        }
+    }
+    refresh(st);
+}
+
+/// One endpoint's change. False when the page needs no rebuild (typing).
+fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>) -> bool {
+    let name = st.config.native_agent.endpoints[i].name.clone();
+    match (part, value) {
+        (FORMAT, Some(Value::Choice(c))) => {
+            st.config.native_agent.endpoints[i].format = format_of(c);
+            save(st);
+        }
+        (URL, Some(Value::Text(t))) => {
+            // Saved as typed when it is not empty; the page is not rebuilt, so the caret stays.
+            let t = t.trim();
+            if !t.is_empty() {
+                st.config.native_agent.endpoints[i].base_url = t.to_owned();
+                save(st);
+            }
+            return false;
+        }
+        (KEY, Some(Value::Text(t))) => {
+            st.native_page.typed_keys.insert(name, t);
+            return false;
+        }
+        (KEY_ENV, Some(Value::Text(t))) => {
+            let t = t.trim();
+            let var = (!t.is_empty()).then(|| t.to_owned());
+            if var.as_deref().is_none_or(valid_env) {
+                st.config.native_agent.endpoints[i].key_env = var;
+                save(st);
+            }
+            return false;
+        }
+        (SAVE_KEY, None) => save_key(st, &name),
+        (REMOVE_KEY, None) => remove_key(st, &name),
+        (READ_MODELS, None) => start(st, i, true),
+        (TEST, None) => start(st, i, false),
+        (REMOVE, None) => {
+            remove_key(st, &name);
+            st.config.native_agent.endpoints.remove(i);
+            st.native_page.notes.remove(&name);
+            st.native_page.model_notes.remove(&name);
+            st.native_page.typed_keys.remove(&name);
+            save(st);
+        }
+        (p, Some(Value::Text(t))) if (MODEL..MODEL + 64).contains(&p) => {
+            let k = (p - MODEL) as usize;
+            if let Some(m) = st.config.native_agent.endpoints[i].models.get_mut(k) {
+                let t = t.trim().replace(['_', ',', '.', ' '], "");
+                match t.parse::<u64>() {
+                    Ok(w) if (1_000..=10_000_000).contains(&w) => m.context_window = Some(w),
+                    _ if t.is_empty() => m.context_window = None,
+                    _ => return false,
+                }
+                save(st);
+            }
+            return false;
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn save(st: &mut AppState) {
+    if !st.config_damaged {
+        st.save_config();
+    }
+}
+
+fn add(st: &mut AppState) {
+    let name = st.native_page.new_name.trim().to_owned();
+    let url = st.native_page.new_url.trim().to_owned();
+    let endpoints = &st.config.native_agent.endpoints;
+    let why = if name.is_empty() || url.is_empty() {
+        Some("Give it a name and an address.")
+    } else if endpoints.iter().any(|e| e.name == name) {
+        Some("An endpoint has that name already.")
+    } else if endpoints.len() >= 16 {
+        Some("Sixteen endpoints is the most.")
+    } else if name.chars().any(char::is_control) || name.len() > 64 {
+        Some("The name is too long or has a control character.")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        st.error("The endpoint was not added", why.to_owned());
+        return;
+    }
+    st.config.native_agent.endpoints.push(Endpoint {
+        name: name.clone(),
+        format: format_of(st.native_page.new_format),
+        base_url: url,
+        key_env: None,
+        models: Vec::new(),
+    });
+    st.native_page.new_name.clear();
+    st.native_page.new_url.clear();
+    st.native_page.saved.insert(name, false);
+    save(st);
+}
+
+fn save_key(st: &mut AppState, name: &str) {
+    let key = st.native_page.typed_keys.get(name).map(|k| k.trim().to_owned()).unwrap_or_default();
+    if key.is_empty() {
+        st.error("No key was saved", "Type the key into the API key field first.".to_owned());
+        return;
+    }
+    let crate::source::Source::Real(roots) = &st.source else {
+        st.toast("The demo saves no keys.".into(), std::time::Instant::now());
+        return;
+    };
+    match claude_switch_core::secret::save(roots, name, &key) {
+        Ok(()) => {
+            st.native_page.typed_keys.remove(name);
+            st.native_page.saved.insert(name.to_owned(), true);
+            st.toast(format!("The key for {name} is saved."), std::time::Instant::now());
+        }
+        // The error is the store's; it never holds the key.
+        Err(e) => st.error("The key was not saved", e.to_string()),
+    }
+}
+
+fn remove_key(st: &mut AppState, name: &str) {
+    let crate::source::Source::Real(roots) = &st.source else { return };
+    match claude_switch_core::secret::remove(roots, name) {
+        Ok(()) => {
+            st.native_page.saved.insert(name.to_owned(), false);
+        }
+        Err(e) => st.error("The key was not removed", e.to_string()),
+    }
+}
+
+/// The key an endpoint uses: its variable's value, else the saved one. Read off the window thread.
+fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<String, String> {
+    if let Some(var) = &e.key_env {
+        return std::env::var(var).map_err(|_| format!("{var} is not set."));
+    }
+    match source {
+        crate::source::Source::Real(roots) => match claude_switch_core::secret::read(roots, &e.name) {
+            Ok(key) => Ok(key.unwrap_or_default()),
+            Err(e) => Err(format!("The saved key could not be read: {e}")),
+        },
+        crate::source::Source::Demo => Ok(String::new()),
+    }
+}
+
+fn agent_config(e: &Endpoint, key: String, model: &str) -> claude_switch_agent::Config {
+    let format = match e.format {
+        NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
+        NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
+    };
+    let mut c =
+        claude_switch_agent::Config::new(format, e.base_url.clone(), claude_switch_agent::Secret::new(key), model);
+    c.effort = claude_switch_agent::Effort::Low;
+    c
+}
+
+/// Reads the models (`models`) or tests the endpoint on a worker thread.
+fn start(st: &mut AppState, i: usize, models: bool) {
+    if st.native_page.job.is_some() {
+        st.toast("Wait for the read or test that is running.".into(), std::time::Instant::now());
+        return;
+    }
+    let e = st.config.native_agent.endpoints[i].clone();
+    let model = match e.models.first() {
+        Some(m) => m.id.clone(),
+        None if models => String::new(),
+        None => {
+            st.native_page.notes.insert(e.name.clone(), "Test: read the models first".into());
+            return;
+        }
+    };
+    let source = st.source.clone();
+    let name = e.name.clone();
+    let job = Job::start(st.wake_fn(), move |_, _| {
+        let key = match key_of(&source, &e) {
+            Ok(key) => key,
+            Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
+        };
+        let config = agent_config(&e, key, &model);
+        if models {
+            Done::Models(claude_switch_agent::probe::models(&config))
+        } else {
+            Done::Test(claude_switch_agent::probe::test(&config))
+        }
+    });
+    match job {
+        Ok(job) => {
+            if models {
+                st.native_page.model_notes.remove(&name);
+            } else {
+                st.native_page.notes.remove(&name);
+            }
+            st.native_page.job = Some((name, job));
+        }
+        Err(e) => st.error("The endpoint was not asked", e.to_string()),
+    }
+}
+
+/// Shows what a read or test found. True when one ended.
+pub(crate) fn take_job(st: &mut AppState) -> bool {
+    if !st.native_page.job.as_ref().is_some_and(|(_, job)| !job.running()) {
+        return false;
+    }
+    let Some((name, job)) = st.native_page.job.take() else { return false };
+    let mut models = true;
+    let note = match job.take() {
+        Some(Done::Models(Ok(listed))) => {
+            if let Some(e) = st.config.native_agent.endpoints.iter_mut().find(|e| e.name == name) {
+                // Windows typed before are kept; the endpoint's or the catalogue's fill the rest.
+                let old: HashMap<String, Option<u64>> =
+                    e.models.iter().map(|m| (m.id.clone(), m.context_window)).collect();
+                e.models = listed
+                    .into_iter()
+                    .take(64)
+                    .map(|l| NativeModel { context_window: old.get(&l.id).copied().flatten().or(l.window), id: l.id })
+                    .collect();
+                let n = e.models.len();
+                save(st);
+                format!("Read {n} model{}", if n == 1 { "" } else { "s" })
+            } else {
+                return true;
+            }
+        }
+        Some(Done::Models(Err(why))) => {
+            st.warn(&format!("The models of {name} were not read"), why);
+            "Models not read".to_owned()
+        }
+        Some(Done::Test(Ok(_))) => {
+            models = false;
+            "Test: answered".to_owned()
+        }
+        Some(Done::Test(Err(why))) => {
+            models = false;
+            st.warn(&format!("{name} did not answer the test"), why);
+            "Test failed".to_owned()
+        }
+        None => "The read stopped before it ended.".to_owned(),
+    };
+    if models {
+        st.native_page.model_notes.insert(name, note);
+    } else {
+        st.native_page.notes.insert(name, note);
+    }
+    refresh(st);
+    true
+}
+
+/// A typed key, for the page's pictures.
+#[cfg(test)]
+pub(super) fn type_key_for_pictures(st: &mut AppState, endpoint: &str, key: &str) {
+    st.native_page.typed_keys.insert(endpoint.to_owned(), key.to_owned());
+}
+
+fn refresh(st: &mut AppState) {
+    if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
+        let rows = rows(st);
+        if let Some(Dialog::Settings(settings)) = &mut st.dialog {
+            settings.form.set_rows(rows);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Source;
+
+    fn demo() -> AppState {
+        AppState::new(Source::Demo, None, Default::default())
+    }
+
+    fn add_one(st: &mut AppState, name: &str, url: &str, format: usize) {
+        apply(st, NEW_NAME, Some(Value::Text(name.into())));
+        apply(st, NEW_FORMAT, Some(Value::Choice(format)));
+        apply(st, NEW_URL, Some(Value::Text(url.into())));
+        apply(st, ADD, None);
+    }
+
+    #[test]
+    fn an_endpoint_is_added_changed_and_removed() {
+        let mut st = demo();
+        add_one(&mut st, "", "http://gw", 0);
+        assert!(st.config.native_agent.endpoints.is_empty() && st.info.is_some(), "a name is needed");
+        st.info = None;
+        add_one(&mut st, "Claude", " http://gw:8080 ", 1);
+        let e = &st.config.native_agent.endpoints[0];
+        assert_eq!(
+            (e.name.as_str(), e.base_url.as_str(), e.format),
+            ("Claude", "http://gw:8080", NativeFormat::Anthropic)
+        );
+        add_one(&mut st, "Claude", "http://other", 0);
+        assert_eq!(st.config.native_agent.endpoints.len(), 1, "names are unique");
+        st.info = None;
+        apply(&mut st, id(0, URL), Some(Value::Text("http://gw:9090/v1".into())));
+        apply(&mut st, id(0, URL), Some(Value::Text("   ".into())));
+        assert_eq!(st.config.native_agent.endpoints[0].base_url, "http://gw:9090/v1", "an empty address is not saved");
+        apply(&mut st, id(0, KEY_ENV), Some(Value::Text("GATEWAY_KEY".into())));
+        apply(&mut st, id(0, KEY_ENV), Some(Value::Text("not a; name".into())));
+        assert_eq!(st.config.native_agent.endpoints[0].key_env.as_deref(), Some("GATEWAY_KEY"));
+        apply(&mut st, id(0, FORMAT), Some(Value::Choice(0)));
+        assert_eq!(st.config.native_agent.endpoints[0].format, NativeFormat::OpenAi);
+        apply(&mut st, id(0, REMOVE), None);
+        assert!(st.config.native_agent.endpoints.is_empty());
+    }
+
+    #[test]
+    fn a_typed_key_stays_out_of_the_settings_and_the_rows_show_dots() {
+        let mut st = demo();
+        add_one(&mut st, "GPT", "http://gw:8080", 0);
+        apply(&mut st, id(0, KEY), Some(Value::Text("sk-secret-typed-123".into())));
+        assert!(!format!("{:?}", st.config.native_agent).contains("sk-secret"));
+        let key_row = rows(&st).into_iter().find(|r| r.id() == Some(id(0, KEY))).unwrap();
+        assert!(matches!(key_row, Row::Text { secret: true, .. }));
+        // The demo keeps no key: Save says so and the typed text stays only in the page.
+        apply(&mut st, id(0, SAVE_KEY), None);
+        assert_eq!(st.native_page.saved.get("GPT"), Some(&false));
+        assert!(format!("{:?}", st.native_page).find("sk-secret").is_none());
+    }
+
+    /// On Linux the store is a file beside the settings, so the whole path runs here.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_saved_key_is_in_the_store_and_never_in_the_settings_file() {
+        let scratch = crate::testing::Scratch::created("cs-native-key");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut st = demo();
+        st.source = Source::Real(roots.clone());
+        add_one(&mut st, "GPT", "http://gw:8080", 0);
+        apply(&mut st, id(0, KEY), Some(Value::Text(" sk-secret-typed-456 ".into())));
+        apply(&mut st, id(0, SAVE_KEY), None);
+        assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap().as_deref(), Some("sk-secret-typed-456"));
+        assert_eq!(st.native_page.saved.get("GPT"), Some(&true));
+        assert!(st.native_page.typed_keys.is_empty(), "the typed key is dropped once saved");
+        let file = std::fs::read_to_string(roots.config_file()).unwrap();
+        assert!(file.contains("\"nativeAgent\"") && !file.contains("sk-secret"), "{file}");
+        apply(&mut st, id(0, REMOVE_KEY), None);
+        assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap(), None);
+    }
+
+    #[test]
+    fn context_windows_take_numbers_and_empty() {
+        let mut st = demo();
+        add_one(&mut st, "Claude", "http://gw", 1);
+        st.config.native_agent.endpoints[0].models =
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: None }];
+        apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
+        apply(&mut st, id(0, MODEL), Some(Value::Text("12".into())));
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000), "too small");
+        apply(&mut st, id(0, MODEL), Some(Value::Text(String::new())));
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, None);
+    }
+
+    #[test]
+    fn models_are_read_and_tested_against_the_endpoint() {
+        use claude_switch_agent::fake::{self, FakeModel, Tokens};
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["OK"], &[], Tokens::default())]);
+        model.set_models(200, serde_json::json!({"data": [{"id": "sonnet[1m]", "context_window": 1_000_000}]}));
+        let mut st = demo();
+        add_one(&mut st, "Claude", &model.url, 1);
+        st.config.native_agent.endpoints[0].models =
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000) }];
+        let wait = |st: &mut AppState| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !take_job(st) {
+                assert!(std::time::Instant::now() < deadline, "the job did not end");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        apply(&mut st, id(0, READ_MODELS), None);
+        wait(&mut st);
+        let e = &st.config.native_agent.endpoints[0];
+        assert_eq!(
+            e.models,
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000) }],
+            "typed wins"
+        );
+        assert_eq!(st.native_page.model_notes["Claude"], "Read 1 model");
+        apply(&mut st, id(0, TEST), None);
+        wait(&mut st);
+        assert_eq!(st.native_page.notes["Claude"], "Test: answered");
+    }
+}

@@ -60,6 +60,8 @@ pub struct FakeModel {
     pub url: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
     script: Arc<Mutex<VecDeque<Reply>>>,
+    /// The answer to `GET /v1/models` (status and body); none gives a 404.
+    models: Arc<Mutex<Option<(u16, String)>>>,
 }
 
 impl FakeModel {
@@ -68,18 +70,24 @@ impl FakeModel {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
-        let (reqs, scr) = (requests.clone(), script.clone());
+        let models = Arc::new(Mutex::new(None));
+        let (reqs, scr, list) = (requests.clone(), script.clone(), models.clone());
         thread::Builder::new()
             .name("fake-model".into())
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (reqs, scr) = (reqs.clone(), scr.clone());
-                    thread::spawn(move || serve(stream, &reqs, &scr));
+                    let (reqs, scr, list) = (reqs.clone(), scr.clone(), list.clone());
+                    thread::spawn(move || serve(stream, &reqs, &scr, &list));
                 }
             })
             .unwrap();
-        FakeModel { url, requests, script }
+        FakeModel { url, requests, script, models }
+    }
+
+    /// What `GET /v1/models` answers from now on.
+    pub fn set_models(&self, status: u16, body: Value) {
+        *self.models.lock().unwrap() = Some((status, body.to_string()));
     }
 
     /// Adds replies to the end of the script.
@@ -97,7 +105,12 @@ impl FakeModel {
     }
 }
 
-fn serve(stream: TcpStream, requests: &Mutex<Vec<Recorded>>, script: &Mutex<VecDeque<Reply>>) {
+fn serve(
+    stream: TcpStream,
+    requests: &Mutex<Vec<Recorded>>,
+    script: &Mutex<VecDeque<Reply>>,
+    models: &Mutex<Option<(u16, String)>>,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     loop {
@@ -127,8 +140,15 @@ fn serve(stream: TcpStream, requests: &Mutex<Vec<Recorded>>, script: &Mutex<VecD
         if reader.read_exact(&mut body).is_err() {
             return;
         }
+        let listing = method == "GET" && path.trim_end_matches('/').ends_with("/models");
         requests.lock().unwrap().push(Recorded { method: method.clone(), path, headers, body });
-        let reply = if method == "POST" { script.lock().unwrap().pop_front() } else { None };
+        let reply = if method == "POST" {
+            script.lock().unwrap().pop_front()
+        } else if listing {
+            models.lock().unwrap().clone().map(|(status, body)| Reply::Status { status, headers: Vec::new(), body })
+        } else {
+            None
+        };
         let reply = reply.unwrap_or_else(|| Reply::status(404, json!({"error": "no reply scripted"})));
         if !answer(&mut writer, reply) {
             return;

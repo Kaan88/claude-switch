@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 to N5 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N6 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -400,6 +400,16 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   allows (the Windows runner has Credential Manager).
 - **Owner's PC:** a real key saved, read back after a restart, removed.
 
+- **Outcome (2026-12-19).** `C/config/native_agent.rs` (endpoints under `nativeAgent`: name,
+  format, address, key variable, models with their windows) and `C/secret.rs` (Credential Manager
+  on Windows, the login Keychain through `/usr/bin/security` with the key on its standard input on
+  macOS, a file only the user can read beside the settings on Linux). Settings › Native agent
+  (`B/dialogs/settings/native_page.rs`) shows only with `--native-agent`: per endpoint its format,
+  address, a write-only key field with Save and Remove, a key variable instead, Read models
+  (`/v1/models`; a window the endpoint gives wins, then oi-kit's catalogue, then one typed here)
+  and Test (one short request), both off the window thread. Tests: the key never in the settings
+  file or the page's state once saved, the store round trip on Linux and Windows, the page's
+  labels fitting at 760 and 1280 px in both themes.
 ### N7. The native tab (3 days)
 
 - **Adds:** `B/native_chat` (the `Port`, the mapping) and `B/native_chat_tab.rs`: "New native agent

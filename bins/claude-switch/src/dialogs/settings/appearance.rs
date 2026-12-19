@@ -359,7 +359,7 @@ mod tests {
         dark: bool,
         scale: f32,
     ) {
-        let index = super::super::PAGES.iter().position(|(name, _)| *name == super::super::TERMINAL).unwrap();
+        let index = super::super::pages().iter().position(|(name, _)| *name == super::super::TERMINAL).unwrap();
         let mut page = super::super::Settings::new(st, index);
         let mut anim = Animator::new();
         anim.begin_frame(Instant::now());

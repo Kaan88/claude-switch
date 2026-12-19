@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn the_page_uses_one_control_per_kind_of_setting() {
         let st = AppState::new(Source::Demo, None, Default::default());
-        let index = super::super::PAGES.iter().position(|(name, _)| *name == CHAT).unwrap();
+        let index = super::super::pages().iter().position(|(name, _)| *name == CHAT).unwrap();
         let form = page_form(&st, index);
         for row in form.rows() {
             match row {
