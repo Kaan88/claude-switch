@@ -389,6 +389,25 @@ impl Session {
         self.inner.undo.commit(&prompts)
     }
 
+    /// Goes on from `summary` (roadmap M5 L1): the model reads it in place of the conversation so
+    /// far, which stays in the history and on screen. `basis` is [`Self::version`] when the
+    /// summary's writing started: a conversation that moved on since is not compacted, since the
+    /// summary would miss what came after.
+    pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
+        if self.is_running() || self.is_asking() {
+            return Err("The conversation was not compacted: a turn was running.".into());
+        }
+        if self.inner.store.version() != basis {
+            return Err("The conversation was not compacted: it moved on while the summary was written.".into());
+        }
+        if summary.trim().is_empty() {
+            return Err("The conversation was not compacted: the summary was empty.".into());
+        }
+        let conversation = self.inner.store.snapshot();
+        let compacted = crate::compaction::compacted(conversation.messages(), summary);
+        self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))
+    }
+
     /// The session's background shells, oldest first.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
         self.inner.tools.context().shells.list()

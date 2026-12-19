@@ -397,6 +397,9 @@ impl AppState {
                     cx.request_redraw_all();
                 }
                 time("release_held", || self.release_held_handovers(cx));
+                if self.native_cold_deadline().is_some_and(|at| at <= now) {
+                    time("native_points", || self.check_native_points(now));
+                }
                 if self.usage_hover_due(now) {
                     cx.request_redraw_all();
                 }

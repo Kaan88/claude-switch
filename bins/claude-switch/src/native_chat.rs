@@ -54,6 +54,16 @@ pub struct Meter {
     /// Servers of the folder's `.mcp.json` that `/mcp allow` let run; the window saves them in
     /// Settings and starts the tab's session again once its turn is over.
     pub allow_mcp: Mutex<Vec<String>>,
+    /// `/compact` was asked (M5 L1): the window writes the summary once the tab is idle.
+    pub compact: std::sync::atomic::AtomicBool,
+    /// The session's version (`Session::version`): a summary applies only to the conversation
+    /// it was written from.
+    pub version: std::sync::atomic::AtomicU64,
+    /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
+    pub idle_since: Mutex<Option<std::time::Instant>>,
+    /// A summary the window wrote and the version it was written from, or why none was. The
+    /// pane compacts the session with it at its next drain.
+    pub compacted: Mutex<Option<Result<(String, u64), String>>>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -75,6 +85,11 @@ pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
+/// Said when `/compact` is taken: the summary is written with the handover writer in Settings.
+pub const COMPACTING: &str = "Writing a summary to compact this conversation, with the handover writer in Settings…";
+/// Said once the conversation is compacted.
+pub const COMPACTED: &str =
+    "Compacted: the model goes on from the summary. The earlier conversation stays above and in its file.";
 
 /// The worker jobs that `run` calls of MCP servers started in `shown`, before message `undone`.
 fn worker_runs_of(
@@ -623,13 +638,11 @@ impl Inner {
                     None => self.refuse(operation, &id, raw.into()),
                 }
             }
-            Command::Compact { operation, id, raw } => match raw {
-                Some(raw) => self.refuse(operation, &id, raw.into()),
-                None => {
-                    self.ack(operation);
-                    self.notice(NOT_HERE);
-                }
-            },
+            Command::Compact { operation, .. } => {
+                self.ack(operation);
+                self.meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.notice(COMPACTING);
+            }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
                 if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
@@ -832,6 +845,22 @@ impl Inner {
         }
     }
 
+    /// Compacts the session with the summary the window wrote (M5 L1), or says why it did not.
+    fn compacted(&mut self, result: Result<(String, u64), String>) {
+        let applied = result.and_then(|(summary, basis)| self.session.compact(&summary, basis));
+        match applied {
+            Ok(()) => {
+                self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
+                self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
+                let context = &mut self.status.panels.context;
+                context.tokens = None;
+                context.percent = None;
+                self.notice(COMPACTED);
+            }
+            Err(why) => self.notice(&why),
+        }
+    }
+
     fn stream(&mut self, message: String, text: String, thought: bool) {
         match self.live.iter_mut().rev().find(|(m, _, t)| *m == message && *t == thought) {
             Some((_, buffer, _)) => buffer.push_str(&text),
@@ -860,9 +889,24 @@ impl Inner {
         if let Some(items) = items {
             out.push(items);
         }
+        let compacted = self.meter.compacted.lock().unwrap().take();
+        if let Some(result) = compacted {
+            self.compacted(result);
+            if let Some(items) = self.build() {
+                out.push(items);
+            }
+        }
         self.activity();
         let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
+        self.meter.version.store(self.session.version(), std::sync::atomic::Ordering::Relaxed);
+        let mut since = self.meter.idle_since.lock().unwrap();
+        if !idle {
+            *since = None;
+        } else if since.is_none() {
+            *since = Some(std::time::Instant::now());
+        }
+        drop(since);
         if self.status_changed {
             self.status_changed = false;
             out.push(Update::Status(Box::new(self.status.clone())));
@@ -1396,6 +1440,7 @@ fn item(s: &Shown, running: bool) -> Item {
         ShownKind::Answer(text) => ItemKind::Assistant { markdown: text.clone(), thought: false },
         ShownKind::Thought(text) => ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() },
         ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
+        ShownKind::Compacted(text) => ItemKind::Notice { kind: NoticeKind::Compaction, text: text.clone() },
         ShownKind::Tool { id, name, input, result } => {
             let summary = claude_switch_core::transcript::tool_summary(name, input);
             let lines =

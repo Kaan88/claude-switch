@@ -101,7 +101,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   OpenAI too; "Open" shows ChatGPT's usage page). Checked against a test sign-in server only: the first real sign-in
   needs his PC, and the loopback path `/auth/callback` is a guess OpenAI's docs did not name. Not done: the ID token's
   signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
-- **Native agent M5, long sessions, in and out, retirement** (roadmap M5). L1 (compaction) waits on decision E2. Done:
+- **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
+  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point when Settings › Handovers
+  continues in the same session; the summary is written by the handover writer in Settings, with the tab's own model only
+  when no other can, and the session goes on from it in the same file; an automatic one on the Claude format waits 30
+  idle minutes for the gateway's cache to go cold, unless full or past 160K). Still to do: L4, L7, L8 and L9 (web
+  search over providers in Settings, SearXNG first, E8). Also done:
   L5 (WebFetch: one page as text, HTML as Markdown, cut at 100000 characters; it asks first like a command). L6 (skills from Claude Code's
   folders, `~/.claude/skills/<name>/SKILL.md` and the project's, as E4 chose: the Skill tool lists them and loads one
   without asking; a project's hides a user's of the same name). L2 (the handover preview's "Open in…" offers "In native agent" once an

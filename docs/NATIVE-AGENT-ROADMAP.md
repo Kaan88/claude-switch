@@ -100,7 +100,7 @@ stands in. Order is the item id in section 4.
 
 | Feature today | Verdict | Days | Order |
 |---|---|---|---|
-| Compaction with a live preview, `/compact` | **Borrow** oi-kit `CompactionOperation` in standalone mode (Apache-2.0, already in the build). Map its stream to `CompactionState`. Decision E2. | 4 | L1 |
+| Compaction, `/compact` | **Build on Switch's handover writer** (owner, E2): the summary is written by the handover writer in Settings, with the "Errors and fixes" field borrowed from oi-kit's compaction. The session keeps its file, title and undo history. | 4 | L1 |
 | Context and cost panel | **Build.** Tokens from `usage`. Cost only when the catalogue has prices (E9). Children added in A1. | 1 | P9 |
 | Magic Context sidebar and plugin | **Skip. No sense:** it is an OpenCode plugin. The panel is hidden. **Instead:** compaction (L1), and the research's handover suggestions 3 and 4, which improve every handover and belong on `docs/TODO.md`, not here. | | |
 
@@ -119,6 +119,7 @@ stands in. Order is the item id in section 4.
 | MCP status panel, refresh | **Build** the mapping to `McpLoadState`. A one-time import of the servers in OpenCode's config. | 2 | A4 |
 | Workers bridge job cards | **Build.** `worker_runs.rs` already reads a direct `cliworkers_run` call; the script path goes away. A `Native` kind in `C/bridge/folders.rs`. The update gate (`WORKERS-CLI.md`, item 6) reads the native config too. | 3 | A5 |
 | Web fetch | **Build.** One URL to text, size-capped, asks first. | 1.5 | L5 |
+| Web search | **Build** (owner, E8): a `WebSearch` tool over a list of search providers in Settings (kind, base URL, an optional key in the credential store, one default). SearXNG first (its JSON API; `search.formats` in its `settings.yml` must include `json`), with room for Brave, Tavily or Exa. No extra process per tab. Search MCP servers still work beside it. | 2 | L9 |
 | Skills | **Borrow** oi-kit `skills/` (discovery, arguments). **Build** the tool that loads one. | 2 | L6 |
 | Code Mode (`execute`, inner calls, script jobs) | **Skip. No sense:** it needs a JavaScript runtime inside the agent, which is the memory this work removes. **Instead:** direct tools, several calls in one reply. | | |
 | OpenCode plugins | **Skip.** No plugin API. **Instead:** MCP servers, skills, custom commands, agent files. | | |
@@ -291,9 +292,15 @@ can use. Items inside a milestone are in order.
 | L6 | Skills | 2 |
 | L7 | Defaults flipped, Settings and docs | 2 |
 | L8 | Memory comparison run again, fixes from two weeks of use | 3 |
+| L9 | Web search: providers in Settings, SearXNG first (E8) | 2 |
 
 - **Ends at the retirement point** (section 5).
-- L1 can be cut if handover in place (N8) has been enough through M2 to M4 (decision E2).
+- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and the
+  automatic point when Settings › Handovers continues in the same session. The summary is the
+  handover writer's from Settings (OpenCode's model, then Claude), with the tab's own model only
+  when neither can write it. An automatic summary on the Claude format waits until the
+  conversation has been idle 30 minutes (the gateway's idle limit, so its cache is cold anyway),
+  unless the conversation is full or past 160K tokens. An offer is said at once.
 - L8 repeats N9 with subagents and MCP servers running, since those are what grow.
 
 ### M6. After retirement, optional (10 to 13 days, not in the total)
@@ -303,10 +310,14 @@ can use. Items inside a milestone are in order.
 - **Responses API**: moved to M4 as A8, for ChatGPT sign-in.
 - **Removing the OpenCode chat backend** (`B/opencode_chat`, about 34,000 lines) once two releases
   have passed with no need for it (3 days). The pane stays; it is the native tab's.
-- Parked, not estimated into M6: **sandboxing** of commands (Codex `windows-sandbox-rs` needs an
-  elevated setup program; 8 to 12 days and a decision of its own), and **summarising in the
-  background** (the Magic Context research's suggestion 1; about 5 days, and it serves Claude tabs
-  too).
+- **Sandboxing with an auto mode** (owner, E11; 8 to 12 days): commands run in a sandbox (Codex's
+  `windows-sandbox-rs` on Windows, which needs a one-time elevated setup; Landlock and seccomp
+  on Linux; Seatbelt on macOS). The tab's folder is writable, and the network is off unless
+  allowed. A per-tab **auto mode** on top runs commands without asking, but only inside the
+  sandbox, as other harnesses do. Outside auto mode, asking and the saved rules work as now, and
+  E3's "no allow-all for commands" still holds there.
+- Parked, not estimated into M6: **summarising in the background** (the Magic Context research's
+  suggestion 1; about 5 days, and it serves Claude tabs too).
 
 ## 5. The retirement point
 
@@ -346,8 +357,8 @@ decision, after M6's headless binary.
 | Two clients on one session | One process owns the file | A lock file and a notice |
 | Forms beyond the four kinds | Already cut for OpenCode | |
 | Language servers | Never shown in Switch; memory | Bash runs the project's own checks |
-| Web search | Needs a search provider's key | An MCP server, if wanted (E8) |
-| Sandboxing | Large, needs elevation on Windows | Asking first and command safety; parked |
+| Web search | | Built in, over the owner's SearXNG (L9, E8) |
+| Sandboxing | | In M6, with an auto mode (E11) |
 
 ## 7. Risks
 
@@ -379,16 +390,16 @@ decision, after M6's headless binary.
 |---|---|---|---|
 | E0 | Go on after M1 | (a) only if N9 meets D6; (b) regardless | **(a).** Memory is the reason for all of it. **Owner chose (b), 2026-12-19.** |
 | E1 | How undo restores files | (a) before-images of files Write and Edit touched; (b) a shadow git snapshot of the folder per turn, as OpenCode does | **(a).** No git needed, small, exact for the tools. Its gap (Bash changes) is said on the card. Look at (b) only if the gap bites. **Owner chose this, 2026-12-19.** |
-| E2 | Compaction of our own | (a) borrow oi-kit's in M5; (b) handover in place only | **Decide at the end of M4** from use. If asked now: **(a)**, since a compacted session keeps its file, title and undo history. |
+| E2 | Compaction of our own | (a) borrow oi-kit's in M5; (b) handover in place only | **Decide at the end of M4** from use. If asked now: **(a)**, since a compacted session keeps its file, title and undo history. **Owner chose compaction built fully on Switch's own handover writer, written by the handover writer in Settings, with oi-kit's strengths such as an "Errors and fixes" field (shared with Claude tabs), 2026-12-19.** |
 | E3 | How far Always goes | (a) command prefixes and path globs, never a dangerous or unparsed command; (b) also a per-tab "allow everything in this folder" | **(a)**, plus one switch per tab: allow Write and Edit inside the tab's folder. No allow-all for commands. **Owner chose this, 2026-12-19.** |
 | E4 | Where agents, commands and skills live | (a) Claude Code's folders (`.claude/agents`, `.claude/commands`, `.claude/skills`, user and project); (b) OpenCode's; (c) our own | **(a).** The owner's Claude tabs already use them, and the file shapes are close to what is needed. **Owner chose this, 2026-12-19.** |
 | E5 | MCP config | (a) a global list in Switch's own config, plus the project's `.mcp.json` with approval per server; (b) read OpenCode's config live | **(a)**, with a one-time import from OpenCode's. A project file must never start a server unasked. **Owner chose this, 2026-12-19.** |
 | E6 | Old OpenCode history | (a) one-off import through the running server; (b) leave it in OpenCode | **(a)**, read-only until continued, no syncing afterwards. Cut it if the owner has nothing there he wants. |
 | E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The OpenCode terminal tab stays in any case; it is small. |
-| E8 | Web search | (a) none built in; (b) a built-in tool with a search key | **(a).** An MCP server covers it. |
+| E8 | Web search | (a) none built in; (b) a built-in tool with a search key | **(a).** An MCP server covers it. **Owner will host SearXNG and asked for the best fit: (b), a built-in tool over a list of providers he can add to, SearXNG first (no extra process per tab), 2026-12-19.** |
 | E9 | Cost shown | (a) tokens always, cost when oi-kit's catalogue has a price; (b) tokens only | **(a)**, marked as an estimate.  **Owner chose this, 2026-12-19.** |
 | E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. **Owner chose: the tab's model by default, 4 at once changeable from the chat, and a call or agent file may name a higher or lower model, 2026-12-19.** |
-| E11 | Sandboxing | (a) parked; (b) in M6 | **(a).** Come back to it if rules and asking prove too noisy or too weak. |
+| E11 | Sandboxing | (a) parked; (b) in M6 | **(a).** Come back to it if rules and asking prove too noisy or too weak. **Owner chose (b), with an auto mode that runs commands without asking inside the sandbox, 2026-12-19.** |
 | E12 | Milestone order | as written, or M4 before M3 if workers and subagents matter more than undo | **As written.** M3 makes it a daily tab; M4 is larger and riskier. **Owner chose this, 2026-12-19.** |
 
 ## 9. Not checked

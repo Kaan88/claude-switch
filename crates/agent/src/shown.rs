@@ -32,6 +32,8 @@ pub enum ShownKind {
     Tool { id: String, name: String, input: serde_json::Value, result: Option<(String, bool)> },
     /// A failed model call, in words for the user.
     Error(String),
+    /// The conversation was compacted here (roadmap M5 L1): the summary the model goes on from.
+    Compacted(String),
 }
 
 /// The shown pieces of `conversation`, in order. Tool results are put on their calls.
@@ -58,6 +60,17 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
     }
     let mut out = Vec::new();
     for (i, message) in conversation.messages().iter().enumerate() {
+        if message.is_compaction_summary() {
+            out.push(Shown {
+                message: i,
+                block: 0,
+                message_id: message.id.clone(),
+                created: message.created,
+                kind: ShownKind::Compacted(message.as_concat_text()),
+                pictures: Vec::new(),
+            });
+            continue;
+        }
         if !message.is_user_visible() {
             continue;
         }
