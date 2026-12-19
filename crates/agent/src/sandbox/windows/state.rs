@@ -16,7 +16,7 @@ use super::sys::{Local, Res, account_sid, last, own_sid, random};
 
 /// What the setup makes and the installed helper does. Raised when either changes, so an older
 /// setup is refused until it is made again.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 /// Which sandbox this process uses: empty for the app, a name for tests, which then never touch
 /// the one the user set up.

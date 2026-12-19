@@ -9,10 +9,13 @@ use socket2::{Domain, Socket, Type};
 use super::sys::Res;
 
 const DESTINATIONS: std::ops::Range<u16> = 38100..38132;
-const SOURCES: std::ops::Range<u16> = 38132..38164;
 const LIMIT: Duration = Duration::from_secs(5);
 
-fn bounded<T: Send + 'static>(work: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
+pub fn source(port: u16) -> u16 {
+    port + 32
+}
+
+pub fn bounded<T: Send + 'static>(work: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || send.send(work()));
     receive.recv_timeout(LIMIT).map_err(|_| "the network check did not finish in time".to_owned())?
@@ -39,19 +42,18 @@ pub fn verify(port: u16) -> Res<()> {
     }
     bounded(move || {
         let at = local(port);
-        for source in SOURCES {
-            let tcp = Socket::new(Domain::IPV4, Type::STREAM, None).map_err(|e| e.to_string())?;
-            if tcp.bind(&local(source).into()).is_err() {
-                continue;
-            }
-            let Ok(udp) = UdpSocket::bind(local(source)) else { continue };
-            udp.set_write_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
-            refused(tcp.connect_timeout(&at.into(), Duration::from_secs(2)), "TCP")?;
-            // A connectionless send can return success even when WFP drops the
-            // datagram. Ask for a connected endpoint and require an explicit denial.
-            return refused(udp.connect(at).and_then(|()| udp.send(b"x")).map(drop), "UDP");
+        let from = local(source(port));
+        let tcp = Socket::new(Domain::IPV4, Type::STREAM, None).map_err(|e| e.to_string())?;
+        tcp.bind(&from.into()).map_err(|e| format!("TCP probe bind failed: {e}"))?;
+        let udp = UdpSocket::bind(from).map_err(|e| format!("UDP probe bind failed: {e}"))?;
+        udp.set_write_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
+        refused(tcp.connect_timeout(&at.into(), Duration::from_secs(2)), "TCP")?;
+        // Winsock may report success for a datagram that WFP dropped. Either
+        // way the launcher must confirm the drop before it sends the command.
+        match udp.send_to(b"x", at) {
+            Ok(1) => Ok(()),
+            other => refused(other.map(drop), "UDP"),
         }
-        Err("no local source port available for the network check".into())
     })
 }
 

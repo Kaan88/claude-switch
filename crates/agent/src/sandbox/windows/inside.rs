@@ -91,12 +91,20 @@ impl Request {
 }
 
 pub fn run() -> Res<i32> {
+    // The launcher withholds the command until it sees the filter drop this
+    // probe. A closed pipe, including on a timeout, is never permission.
+    let mut header = [0; 2];
+    std::io::stdin().read_exact(&mut header).map_err(|e| e.to_string())?;
+    let destination = u16::from_le_bytes(header);
+    if destination != 0 {
+        super::probe::verify(destination)?;
+    }
     let request = Request::read()?;
     if request.may.is_empty() {
         return Err("The request names no folder.".into());
     }
-    if let Some(port) = request.probe {
-        super::probe::verify(port)?;
+    if request.probe != (destination != 0).then_some(destination) {
+        return Err("The network check does not match the command.".into());
     }
     let base = own_token(
         TOKEN_DUPLICATE

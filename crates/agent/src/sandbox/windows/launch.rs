@@ -51,7 +51,7 @@ pub fn run(folder: &Path, network: bool, command: &[OsString], trial: bool) -> R
         disable: knob("CS_DISABLE", "user,S-1-5-4,S-1-2-1"),
     };
     let name = place.account(network);
-    let child = sign_in(&setup, &name, &password(&setup.root, network)?, &request)?;
+    let child = sign_in(&setup, &place, &name, &password(&setup.root, network)?, &request)?;
     // SAFETY: an open process handle.
     unsafe {
         if WaitForSingleObject(child.0.0, INFINITE) != WAIT_OBJECT_0 {
@@ -59,22 +59,13 @@ pub fn run(folder: &Path, network: bool, command: &[OsString], trial: bool) -> R
         }
         let mut code = 1;
         GetExitCodeProcess(child.0.0, &mut code);
-        if code == super::NOT_STARTED as u32
-            && let Some((_, _, socket)) = probe
-        {
-            socket.set_nonblocking(true).map_err(|e| e.to_string())?;
-            match socket.recv_from(&mut [0; 8]) {
-                Ok(_) => eprintln!("The launcher received a UDP datagram."),
-                Err(e) => eprintln!("Launcher UDP queue after refusal: {e}"),
-            }
-        }
         Ok(code as i32)
     }
 }
 
 /// Starts the sandbox's helper as the account, hands it the request, and lets it run. The job ends
 /// it, and with it the command, when this process ends.
-fn sign_in(setup: &Setup, account: &str, password: &str, request: &Request) -> Res<(Handle, Job)> {
+fn sign_in(setup: &Setup, place: &Place, account: &str, password: &str, request: &Request) -> Res<(Handle, Job)> {
     let helper = setup.helper();
     let mut start = wide(format!("\"{}\" {} inside", helper.display(), super::FLAG));
     let (reader, mut writer) = std::io::pipe().map_err(|e| format!("the sandbox cannot be started: {e}"))?;
@@ -134,7 +125,15 @@ fn sign_in(setup: &Setup, account: &str, password: &str, request: &Request) -> R
         }
     };
     // SAFETY: an open thread handle.
-    unsafe { ResumeThread(thread.0) };
+    if unsafe { ResumeThread(thread.0) } == u32::MAX {
+        return Err(last("The sandbox helper cannot start"));
+    }
+    let since = std::time::SystemTime::now();
+    writer.write_all(&request.probe.unwrap_or_default().to_le_bytes()).map_err(|e| e.to_string())?;
+    if let Some(port) = request.probe {
+        let id = place.id.clone();
+        super::probe::bounded(move || super::wfp::confirm_udp(&id, port, since))?;
+    }
     writer.write_all(&request.write()).map_err(|e| format!("the sandbox's helper did not start: {e}"))?;
     drop(writer);
     Ok((process, job))

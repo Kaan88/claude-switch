@@ -113,9 +113,7 @@ pub fn install(id: &str, sid: &str) -> Res<()> {
             serviceName: null_mut(),
         };
         // SAFETY: every pointer in the structures outlives the calls, here and below.
-        ok("The network filters' owner cannot be added", unsafe {
-            FwpmProviderAdd0(engine.0, &provider, null_mut())
-        })?;
+        ok("The network filters' owner cannot be added", unsafe { FwpmProviderAdd0(engine.0, &provider, null_mut()) })?;
         let sublayer = FWPM_SUBLAYER0 {
             subLayerKey: sublayer_key,
             displayData: shown(),
@@ -125,9 +123,7 @@ pub fn install(id: &str, sid: &str) -> Res<()> {
             weight: 0xFFFF,
         };
         // SAFETY: as above.
-        ok("The network filters' layer cannot be added", unsafe {
-            FwpmSubLayerAdd0(engine.0, &sublayer, null_mut())
-        })?;
+        ok("The network filters' layer cannot be added", unsafe { FwpmSubLayerAdd0(engine.0, &sublayer, null_mut()) })?;
         for (name, layer) in LAYERS {
             let mut condition = FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_USER_ID,
@@ -181,3 +177,77 @@ pub fn remove(id: &str) -> Res<()> {
     engine.transaction(|| delete_all(&engine, id))
 }
 
+/// A successful send is inconclusive for UDP. Require an actual drop recorded by our
+/// connect filter for this probe. Never switch on system-wide logging to get one.
+pub fn confirm_udp(id: &str, port: u16, since: std::time::SystemTime) -> Res<()> {
+    let engine = Engine::open()?;
+    let mut filter = null_mut();
+    // SAFETY: the engine owns the returned allocation until we free it below.
+    let filter_id = unsafe {
+        ok("Cannot identify the network block", FwpmFilterGetByKey0(engine.0, &key(id, "connect v4"), &mut filter))?;
+        let number = (*filter).filterId;
+        FwpmFreeMemory0(std::ptr::addr_of_mut!(filter).cast());
+        number
+    };
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if dropped(&engine, filter_id, port, since)? {
+            return Ok(());
+        }
+    }
+    Err("Windows did not record the sandbox filter blocking the UDP check".into())
+}
+
+fn filetime(time: std::time::SystemTime) -> Res<windows_sys::Win32::Foundation::FILETIME> {
+    let elapsed = time.duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?;
+    let ticks = elapsed.as_nanos() / 100 + 116_444_736_000_000_000;
+    Ok(windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 })
+}
+
+fn dropped(engine: &Engine, filter: u64, port: u16, since: std::time::SystemTime) -> Res<bool> {
+    let mut condition = FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_UINT16, Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port } },
+    };
+    let template = FWPM_NET_EVENT_ENUM_TEMPLATE0 {
+        startTime: filetime(since)?,
+        endTime: filetime(std::time::SystemTime::now())?,
+        numFilterConditions: 1,
+        filterCondition: &mut condition,
+    };
+    let mut handle = null_mut();
+    let mut entries = null_mut();
+    let mut count = 0;
+    // SAFETY: the template and its condition live through the call. Only read the
+    // union of a classify-drop event. The entries share one allocation.
+    unsafe {
+        ok(
+            "The UDP check cannot read network events",
+            FwpmNetEventCreateEnumHandle0(engine.0, &template, &mut handle),
+        )?;
+        let result = FwpmNetEventEnum1(engine.0, handle, 32, &mut entries, &mut count);
+        FwpmNetEventDestroyEnumHandle0(engine.0, handle);
+        ok("The UDP check cannot read network drops", result)?;
+        let found = (0..count as usize).any(|i| {
+            let event = &**entries.add(i);
+            let h = &event.header;
+            let need = FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET
+                | FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET
+                | FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET;
+            if event.r#type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP
+                || h.flags & need != need
+                || h.ipProtocol != 17
+                || h.remotePort != port
+                || h.localPort != super::probe::source(port)
+            {
+                return false;
+            }
+            event.Anonymous.classifyDrop.as_ref().is_some_and(|d| d.isLoopback != 0 && d.filterId == filter)
+        });
+        if !entries.is_null() {
+            FwpmFreeMemory0(std::ptr::addr_of_mut!(entries).cast());
+        }
+        Ok(found)
+    }
+}
