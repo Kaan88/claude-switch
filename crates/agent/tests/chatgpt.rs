@@ -82,7 +82,7 @@ fn a_first_sign_in_registers_checks_the_state_and_exchanges_the_code() {
 
 #[test]
 fn a_token_that_ends_soon_is_refreshed_once_and_a_responses_session_sends_it() {
-    let server = FakeModel::start(vec![tokens("at-2", None, "n", 3600)]);
+    let server = FakeModel::start(vec![tokens("at-2", None, &uuid::Uuid::new_v4().to_string(), 3600)]);
     let old = Grant {
         client_id: "app_1".into(),
         access: "at-1".into(),
