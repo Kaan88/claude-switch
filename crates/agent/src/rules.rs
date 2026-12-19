@@ -29,6 +29,9 @@ pub struct Rules {
     pub auto: bool,
     /// The network is on inside the sandbox.
     pub auto_network: bool,
+    /// Folders auto mode asks before a command names: Switch's settings folder, which holds the
+    /// keys on Linux (the sandbox does not stop reading).
+    pub private: Vec<String>,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -125,6 +128,8 @@ const LEAVE_SANDBOX: &[&str] = &[
     "pkill",
     "xdg-open",
     "gio",
+    "security",
+    "secret-tool",
 ];
 
 /// Whether a plain command's program is one of [`LEAVE_SANDBOX`], or a runner wrapping one.
@@ -196,7 +201,14 @@ impl Rules {
                         .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\')))
                         .any(|w| LEAVE_SANDBOX.contains(&program_name(w).as_str())),
                 };
-                if self.auto && !leaves && !bash::outside(input) && crate::sandbox::available().is_ok() {
+                let names_private = script.contains("native-agent-keys")
+                    || self.private.iter().any(|p| !p.is_empty() && script.contains(p.as_str()));
+                if self.auto
+                    && !leaves
+                    && !names_private
+                    && !bash::outside(input)
+                    && crate::sandbox::available().is_ok()
+                {
                     return true;
                 }
                 let Some(commands) = checked.commands else { return false };

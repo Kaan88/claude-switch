@@ -48,15 +48,36 @@ pub(crate) fn remove(roots: &claude_switch_core::Roots, endpoint: &str) -> Resul
         .map_err(|e| format!("The ChatGPT sign-in could not be removed: {e}"))
 }
 
+/// The sign-ins in use, one per endpoint for the whole app: every tab, summary and test of an
+/// endpoint shares it, so a refresh (which replaces the refresh token) is seen by all of them.
+static LIVE: std::sync::Mutex<Vec<(String, Arc<Signed>)>> = std::sync::Mutex::new(Vec::new());
+
 /// The signed-in account of `e` as a request's credentials; each refresh is kept again.
 pub(crate) fn signed(source: &crate::source::Source, e: &Endpoint) -> Result<Arc<Signed>, String> {
     let crate::source::Source::Real(roots) = source else {
         return Err("The demo has no ChatGPT sign-in.".into());
     };
+    let mut live = LIVE.lock().unwrap();
+    live.retain(|(_, s)| !s.is_ended());
+    if let Some((_, s)) = live.iter().find(|(n, _)| *n == e.name) {
+        return Ok(s.clone());
+    }
     let stored = read(roots, &e.name)?
         .ok_or_else(|| format!("Sign in to ChatGPT for {} in Settings › Native agent first.", e.name))?;
     let (roots, name, keep) = (roots.clone(), e.name.clone(), stored.clone());
-    Ok(Signed::new(stored.grant, stored.token_url, move |g| {
+    let s = Signed::new(stored.grant, stored.token_url, move |g| {
         let _ = write(&roots, &name, &Stored { grant: g.clone(), ..keep.clone() });
-    }))
+    });
+    live.push((e.name.clone(), s.clone()));
+    Ok(s)
+}
+
+/// Ends the sign-in of `endpoint` in every tab holding it (sign-out, or a new sign-in replacing
+/// it), so none keeps using or saving the old grant.
+pub(crate) fn end(endpoint: &str) {
+    let mut live = LIVE.lock().unwrap();
+    for (_, s) in live.iter().filter(|(n, _)| n == endpoint) {
+        s.end();
+    }
+    live.retain(|(n, _)| n != endpoint);
 }

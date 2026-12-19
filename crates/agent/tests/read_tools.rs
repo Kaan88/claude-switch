@@ -367,3 +367,22 @@ fn the_system_prompt_is_the_same_on_every_request_of_a_session() {
         systems[0]
     );
 }
+
+#[test]
+fn the_settings_folder_is_never_read() {
+    use claude_switch_agent::tools::{Context, Glob, Grep, Handler, Read};
+    let root = std::env::temp_dir().join(format!("cs-private-{}", std::process::id()));
+    let settings = root.join("settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("native-agent-keys.json"), r#"{"k":"sk-secret"}"#).unwrap();
+    std::fs::write(root.join("notes.txt"), "sk-public").unwrap();
+    let cx = Context::new(root.clone()).with_private(std::slice::from_ref(&settings));
+    let input = |v: serde_json::Value| v.as_object().unwrap().clone();
+    let err = Read.call(&cx, &input(serde_json::json!({"file_path": "settings/native-agent-keys.json"}))).unwrap_err();
+    assert!(err.contains("settings folder"), "{err}");
+    let found = Grep.call(&cx, &input(serde_json::json!({"pattern": "sk-", "output_mode": "content"}))).unwrap();
+    assert!(found.contains("sk-public") && !found.contains("sk-secret"), "{found}");
+    let listed = Glob.call(&cx, &input(serde_json::json!({"pattern": "**/*"}))).unwrap();
+    assert!(!listed.contains("native-agent-keys"), "{listed}");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -61,6 +61,12 @@ pub fn child_removals(launch: &Launch) -> impl Iterator<Item = OsString> + '_ {
         .chain(std::env::vars_os().map(|(name, _)| name).filter(|name| scrub_name(name)))
 }
 
+/// Switch's own variables that no child should see: Claude Code's and Anthropic's, and the
+/// AppImage's.
+pub fn scrubbed_names() -> Vec<String> {
+    std::env::vars_os().map(|(name, _)| name).filter(|n| scrub_name(n)).filter_map(|n| n.into_string().ok()).collect()
+}
+
 /// What the AppImage's runtime exports to Switch, and only to Switch. Passed on, they would
 /// change what the children do: zsh runs every command with an exported `ARGV0` as its name (so
 /// `unxz` compresses, multi-call coreutils refuse, Python takes the AppImage for itself), and a

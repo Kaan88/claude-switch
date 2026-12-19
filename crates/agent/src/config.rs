@@ -100,6 +100,9 @@ pub struct Config {
     /// Variables Bash's commands run without: Switch's sanitized shell environment (Claude
     /// Code's own variables), so no session variable and no key reaches a command.
     pub shell_env_remove: Vec<String>,
+    /// Folders Read, Grep and Glob never read, and auto mode asks before a command names: Switch's
+    /// settings folder, which holds the keys on Linux.
+    pub private_folders: Vec<PathBuf>,
     /// What runs without asking; the window adds to them while the session runs.
     pub rules: crate::rules::SharedRules,
     /// Other models of the same endpoint the Task tool may run a subagent on (E10).
@@ -135,6 +138,7 @@ impl Config {
             cwd: std::env::current_dir().unwrap_or_default(),
             system_prompt: String::new(),
             shell_env_remove: Vec::new(),
+            private_folders: Vec::new(),
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
             child: false,

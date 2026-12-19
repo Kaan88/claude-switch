@@ -39,6 +39,12 @@ impl Handler for Read {
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
         let path = cx.resolve(string(input, "file_path").ok_or("file_path is required.")?);
+        if cx.is_private(&path) {
+            return Err(format!(
+                "{} is in Claude Switch's settings folder, which holds its keys; it is not read.",
+                shown(&path)
+            ));
+        }
         let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => format!("File does not exist: {}", shown(&path)),
             _ => format!("Cannot read {}: {e}", shown(&path)),

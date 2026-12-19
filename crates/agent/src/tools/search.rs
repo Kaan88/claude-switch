@@ -132,8 +132,13 @@ fn search(provider: &SearchProvider, query: &str, count: usize) -> Result<Vec<Hi
     if base.is_empty() {
         return Err(format!("{} has no address: add it in Settings › Native agent.", provider.name));
     }
+    // A key travels only over https, to the address set, never on to where a redirect points.
+    if key.is_some() && !base.starts_with("https://") {
+        return Err(format!("{}'s address must start with https:// to send its key.", provider.name));
+    }
     let client = reqwest::Client::builder()
         .timeout(LIMIT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("claude-switch/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
@@ -154,9 +159,10 @@ fn search(provider: &SearchProvider, query: &str, count: usize) -> Result<Vec<Hi
         })),
     };
     let body: Value = crate::runtime::get().block_on(async {
-        let response = request.send().await.map_err(|e| format!("{} could not be reached: {e}", provider.name))?;
+        let response =
+            request.send().await.map_err(|e| format!("{} could not be reached: {}", provider.name, e.without_url()))?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| format!("{} broke off: {e}", provider.name))?;
+        let text = response.text().await.map_err(|e| format!("{} broke off: {}", provider.name, e.without_url()))?;
         if !status.is_success() {
             let hint = if provider.kind == SearchKind::SearXng && status.as_u16() == 403 {
                 " SearXNG answers JSON only when its settings.yml lists json under search.formats."

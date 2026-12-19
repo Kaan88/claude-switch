@@ -768,6 +768,7 @@ fn sign_in(st: &mut AppState, i: usize) {
 /// Forgets the sign-in on this computer and asks OpenAI to end it, off the window thread.
 fn sign_out(st: &mut AppState, name: &str) {
     let crate::source::Source::Real(roots) = &st.source else { return };
+    crate::chatgpt_login::end(name);
     if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, name)
         && let Some(url) = stored.revoke_url.clone()
     {
@@ -1111,6 +1112,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
             "Test failed".to_owned()
         }
         Some(Done::SignIn(Ok(stored))) => {
+            crate::chatgpt_login::end(&name);
             let kept = match &st.source {
                 crate::source::Source::Real(roots) => crate::chatgpt_login::write(roots, &name, &stored),
                 crate::source::Source::Demo => Ok(()),

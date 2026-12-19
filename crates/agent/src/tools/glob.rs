@@ -48,7 +48,7 @@ impl Handler for Glob {
             .map_err(|e| format!("Not a valid pattern: {e}"))?
             .compile_matcher();
         let mut found: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
-        for entry in walker(&root).build().flatten() {
+        for entry in walker_for(cx, &root).build().flatten() {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
@@ -77,5 +77,20 @@ impl Handler for Glob {
 pub fn walker(root: &std::path::Path) -> ignore::WalkBuilder {
     let mut w = ignore::WalkBuilder::new(root);
     w.hidden(false).follow_links(false).require_git(false).filter_entry(|e| e.file_name() != ".git");
+    w
+}
+
+/// [`walker`], leaving out Switch's own settings folder ([`Context::is_private`]).
+pub fn walker_for(cx: &Context, root: &std::path::Path) -> ignore::WalkBuilder {
+    let mut w = walker(root);
+    if !cx.private.is_empty() {
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let (root, private) = (root.to_path_buf(), cx.private.clone());
+        w.filter_entry(move |e| {
+            let real =
+                e.path().strip_prefix(&root).map(|rel| canon_root.join(rel)).unwrap_or_else(|_| e.path().to_path_buf());
+            e.file_name() != ".git" && !private.iter().any(|p| real.starts_with(p) || e.path().starts_with(p))
+        });
+    }
     w
 }
