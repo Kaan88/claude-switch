@@ -70,8 +70,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   the `--native-agent` flag is off (the tab is in the menu, marked experimental). M2 is built; it merges after the
   first milestone, in order.
 - **Native agent M3, sessions and undo** (owner chose M3 next, 2026-12-19, E12; roadmap M3). Each item on its own
-  branch, stacked on M2's. Done: S1 (native sessions in the Sessions list and Ctrl+K, titles). Next: S2 (`/sessions`
-  picker, slash menu, custom commands; E4 open), S3 (undo; E1 open), S4 to S6.
+  branch, stacked on M2's. Done: S1 (native sessions in the Sessions list and Ctrl+K, titles), S2's `/sessions` picker and
+  slash menu. Next: custom commands (E4 open), S3 (undo; E1 open), S4 to S6.
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails

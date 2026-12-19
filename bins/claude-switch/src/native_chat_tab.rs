@@ -264,6 +264,67 @@ impl AppState {
         Ok(id)
     }
 
+    /// A saved native session, in its tab: reopened on the endpoint that has `model` (else the
+    /// first with a model), with its conversation from the file.
+    pub(crate) fn open_native_session(
+        &mut self,
+        folder: &Path,
+        session: String,
+        model: Option<String>,
+    ) -> Result<u64, String> {
+        let endpoints = &self.config.native_agent.endpoints;
+        let (endpoint, model) = model
+            .as_ref()
+            .and_then(|m| endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e, m.clone())))
+            .or_else(|| endpoints.iter().find_map(|e| Some((e, e.models.first()?.id.clone()))))
+            .ok_or("No endpoint of Settings › Native agent has a model read.")?;
+        let native = NativeTab { session, endpoint: endpoint.name.clone(), model, edits: false, effort: None };
+        self.open_native_agent_tab(folder, Some(native), None)
+    }
+
+    /// The `/sessions` picker of native tab `tab_id` chose `target`, or a new session (`None`): a
+    /// new one starts on the tab's endpoint, model and switch; a saved one opens in its own tab.
+    pub(crate) fn open_from_native_picker(
+        &mut self,
+        tab_id: u64,
+        target: Option<crate::opencode_chat::types::SessionTarget>,
+    ) {
+        let Some(tab) = self.tabs.get(tab_id) else { return };
+        let (Some(folder), Some(native)) = (tab.folder.clone(), tab.native.clone()) else { return };
+        let opened = match target {
+            None => {
+                let fresh = NativeTab { session: crate::opencode_chat::new_session_id(), ..native };
+                self.open_native_agent_tab(&folder, Some(fresh), None)
+            }
+            Some(target) => {
+                let model = match &self.source {
+                    crate::source::Source::Real(roots) => crate::list::native::last_model(
+                        &claude_switch_core::config::native_history(roots, &folder, &target.id),
+                    ),
+                    crate::source::Source::Demo => None,
+                };
+                self.open_native_session(&folder, target.id, model)
+            }
+        };
+        match opened {
+            Err(why) => self.error("The session was not opened", why),
+            Ok(_) => {
+                if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
+                    pane.session_chosen();
+                }
+            }
+        }
+    }
+
+    /// Lists the saved native sessions of `folder` for a tab's `/sessions` picker, newest first.
+    fn native_lister(&self, folder: &Path) -> Option<crate::native_chat::Lister> {
+        let crate::source::Source::Real(roots) = &self.source else { return None };
+        let (roots, folder) = (roots.clone(), folder.to_path_buf());
+        Some(Arc::new(move || {
+            crate::list::native::index(&roots).into_iter().filter(|r| r.folder == folder).map(|r| r.summary).collect()
+        }))
+    }
+
     fn endpoint(&self, name: &str) -> Result<Endpoint, String> {
         self.config
             .native_agent
@@ -309,7 +370,8 @@ impl AppState {
         let meter = Arc::new(crate::native_chat::Meter::default());
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
-                .with_models(self.native_models());
+                .with_models(self.native_models())
+                .with_sessions(self.native_lister(folder));
         let attach =
             Attach { folder: folder.to_path_buf(), planned_session: Some(native.session.clone()), ..Attach::default() };
         let mut pane =

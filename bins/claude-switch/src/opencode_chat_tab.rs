@@ -1312,6 +1312,9 @@ impl AppState {
     ) {
         for action in actions {
             match action {
+                HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.native.is_some()) => {
+                    self.open_from_native_picker(tab_id, target);
+                }
                 HostAction::OpenSession(target) => {
                     let (session, project) = target.map_or((None, None), |t| (Some(t.id), t.project));
                     let Some(folder) = self.tabs.get(tab_id).and_then(|t| t.opencode.clone()) else { continue };

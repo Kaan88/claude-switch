@@ -150,6 +150,48 @@ fn a_saved_session_takes_its_title_after_the_first_turn_and_keeps_it() {
 }
 
 #[test]
+fn the_sessions_picker_lists_the_folders_saved_sessions_and_checks_a_choice() {
+    let dir = tempfile_dir("picker");
+    let model = FakeModel::start(vec![]);
+    let (port, woke) = open_port(&model, &dir);
+    let rows = vec![
+        SessionSummary { project: None, id: "native-1".into(), title: "This one".into(), updated: 2 },
+        SessionSummary { project: None, id: "native-0".into(), title: "Earlier work".into(), updated: 1 },
+    ];
+    let listed = rows.clone();
+    let port = port.with_sessions(Some(Arc::new(move || listed.clone())));
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    assert_eq!(pane.status.client_commands, Some(CLIENT_COMMANDS));
+    assert!(pane.port.send(Command::ListSessions { request: 7 }));
+    pane.until("listed", |p| p.status.sessions.is_some());
+    let list = pane.status.sessions.clone().unwrap();
+    assert_eq!((list.request, list.rows.unwrap().to_vec()), (7, rows));
+
+    assert!(pane.port.send(Command::CheckSession { request: 8, session: "native-0".into() }));
+    pane.drain();
+    let check = pane.status.session_check.clone().unwrap();
+    assert_eq!((check.request, check.target), (8, Ok(SessionTarget { id: "native-0".into(), project: None })));
+    assert!(pane.port.send(Command::CheckSession { request: 9, session: "native-1".into() }));
+    pane.drain();
+    assert!(pane.status.session_check.clone().unwrap().target.is_err(), "the tab's own session");
+    assert!(pane.port.send(Command::CheckSession { request: 10, session: "gone".into() }));
+    pane.drain();
+    assert!(pane.status.session_check.clone().unwrap().target.is_err());
+}
+
+#[test]
+fn without_saved_sessions_the_picker_says_so() {
+    let dir = tempfile_dir("nolist");
+    let model = FakeModel::start(vec![]);
+    let mut pane = open(&model, &dir);
+    assert!(pane.port.send(Command::ListSessions { request: 1 }));
+    pane.drain();
+    assert!(pane.status.sessions.clone().unwrap().rows.is_err());
+}
+
+#[test]
 fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     let dir = tempfile_dir("edit");
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();

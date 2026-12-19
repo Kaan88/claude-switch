@@ -56,7 +56,7 @@ pub fn index(roots: &Roots) -> Vec<NativeRow> {
 }
 
 /// The model of the newest assistant record in the file's last part.
-fn last_model(file: &Path) -> Option<String> {
+pub(crate) fn last_model(file: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(file).ok()?;
     let len = f.metadata().ok()?.len();

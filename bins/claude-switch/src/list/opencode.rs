@@ -430,26 +430,7 @@ impl AppState {
     /// A native session from the list: its tab, reopened on the endpoint that has its model (else
     /// the first with a model), with its conversation from the file.
     fn open_native_history(&mut self, choice: Choice, model: Option<String>) {
-        let endpoints = &self.config.native_agent.endpoints;
-        let pick = model
-            .as_ref()
-            .and_then(|m| endpoints.iter().find(|e| e.models.iter().any(|x| x.id == *m)).map(|e| (e, m.clone())))
-            .or_else(|| endpoints.iter().find_map(|e| Some((e, e.models.first()?.id.clone()))));
-        let Some((endpoint, model)) = pick else {
-            self.error(
-                "The session was not opened",
-                "No endpoint of Settings › Native agent has a model read.".to_owned(),
-            );
-            return;
-        };
-        let native = crate::native_chat_tab::NativeTab {
-            session: choice.target.id,
-            endpoint: endpoint.name.clone(),
-            model,
-            edits: false,
-            effort: None,
-        };
-        if let Err(why) = self.open_native_agent_tab(&choice.folder, Some(native), None) {
+        if let Err(why) = self.open_native_session(&choice.folder, choice.target.id, model) {
             self.error("The session was not opened", why);
         }
     }
