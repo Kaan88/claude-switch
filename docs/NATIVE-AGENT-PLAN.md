@@ -366,21 +366,21 @@ OpenCode, on the same work?
 
 ## 8. Decisions for the owner
 
-The owner took the suggested picks for D1, D3, D4, D5, D6 and D9 and named his gateway for D7
-(2026-12-19). D2, D8 and D10 are still open.
+All decisions are taken (owner, 2026-12-19): the suggested picks for D1 to D6, D8, D9 and D10,
+and his gateway for D7.
 
 | | Decision | Options | Pick |
 |---|---|---|---|
 | D1 | How oi-kit is pinned | (a) exact crates.io version; (b) git revision of Goose `main`; (c) vendor the three crates | Decided (owner, 2026-12-19): **(a)**, newest alpha at N0. (b) only for a fix not yet released. |
-| D2 | `oi-kit-providers` or our own providers | (a) depend on it (60 providers come along, both formats covered); (b) write the two we use on `oi-kit-provider-types` (about 1,200 lines, adapted from `openai.rs` and `anthropic.rs`, Apache-2.0 headers kept) | **(a) first.** Switch to (b) if N0 shows more than +8 MB or a TLS problem. With two formats, (b) costs about twice what it did. |
+| D2 | `oi-kit-providers` or our own providers | (a) depend on it (60 providers come along, both formats covered); (b) write the two we use on `oi-kit-provider-types` (about 1,200 lines, adapted from `openai.rs` and `anthropic.rs`, Apache-2.0 headers kept) | Decided (owner, 2026-12-19): **(a) first.** Switch to (b) if N0 shows more than +8 MB or a TLS problem. With two formats, (b) costs about twice what it did. |
 | D3 | History format | (a) Claude Code's record shape, in Switch's own folder; (b) oi-kit's `Message` JSON, with an adapter for handover and views | Decided (owner, 2026-12-19): **(a).** The handover, the decoder and later the Sessions list read it with no second parser. Cost: the shape is Claude Code's to change; we write a fixed subset and test it against `C/transcript`. |
 | D4 | Where the API key lives | (a) OS store: Credential Manager, macOS Keychain through `/usr/bin/security` (as `C/keychain.rs`), Secret Service or a `0600` file on Linux; (b) a `0600` / user-only file everywhere; (c) the name of an environment variable | Decided (owner, 2026-12-19): **(a)**, with (c) also accepted. Never in `config.json`. |
 | D5 | The shell tool's name on Windows | (a) `Bash` everywhere, description says PowerShell; (b) `PowerShell` on Windows (the card draws either) | Decided (owner, 2026-12-19): **(a).** One name keeps prompts and history the same on every system; models call `Bash` more reliably. |
 | D6 | Memory targets | as in section 7, or the owner's own numbers | Decided (owner, 2026-12-19): **As in section 7.** |
 | D7 | The provider to record and test against | — | Decided (owner, 2026-12-19): **his own gateway**, as an OpenAI-compatible endpoint for GPT and an Anthropic Messages endpoint for Claude. Fixtures recorded locally against it. |
-| D8 | Model's context window | (a) a required number in Settings; (b) oi-kit's catalogue when it knows the model, the number as override | **(b).** Handover cannot work without it, so "unknown" blocks the tab's start with a notice. |
+| D8 | Model's context window | (a) a required number in Settings; (b) oi-kit's catalogue when it knows the model, the number as override | Decided (owner, 2026-12-19): **(b).** Handover cannot work without it, so "unknown" blocks the tab's start with a notice. |
 | D9 | While the milestone is built | (a) hidden behind a flag until N8; (b) in the menu from N7, marked experimental | Decided (owner, 2026-12-19): **(a)**: `--native-agent` shows the menu entry and Settings page. Released builds carry the code but not the entry. |
-| D10 | GPT through Chat Completions or Responses | (a) Chat Completions on the gateway's OpenAI endpoint; (b) Responses, if the gateway serves `/v1/responses` (keeps reasoning across turns for OpenAI reasoning models) | **(a)** in this milestone; (b) is already in the roadmap (M6). Check in N1 whether the gateway serves Responses. |
+| D10 | GPT through Chat Completions or Responses | (a) Chat Completions on the gateway's OpenAI endpoint; (b) Responses, if the gateway serves `/v1/responses` (keeps reasoning across turns for OpenAI reasoning models) | Decided (owner, 2026-12-19): **(a)** in this milestone; (b) is already in the roadmap (M6). Check in N1 whether the gateway serves Responses. |
 
 ## 9. Left out, on purpose
 
