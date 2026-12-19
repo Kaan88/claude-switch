@@ -81,7 +81,14 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   "not allowed yet" until `/mcp allow NAME`, kept per folder while its entry stays the same; MCP tools always ask).
   Left out of A3: HTTP servers (stdio only), and stopping a stuck server from the panel. A4 (Settings › Native agent lists the MCP servers with a switch and
   Remove, adds one from a command line, copies OpenCode's again, and lists the allowed project servers with
-  Remove; a change reaches a tab with its next session). Next: A6 (browser), then A5 (workers).
+  Remove; a change reaches a tab with its next session). A6 (Chrome and Firefox through OpenCode Browse, MIT, used as
+  it is: Settings › Native agent has a switch once `browse` is on the path or in `~/.local/bin`; Switch never installs
+  it. The entry runs `browse mcp --tools plain`, so each browser action is its own tool; reading tools (snapshot,
+  screenshot, tabs, status, wait_for, console, network) run unasked, the rest ask. OpenCode's newer `mcp.servers`
+  shape is read too, and an imported Browse gets `--tools plain` unless it chose. A server's own instructions go at
+  the end of its first tool's description). Not checked here, needs his PC: Browse with Chrome and Firefox on
+  Windows, screenshots reaching the model, and `handoff` within the 10-minute call limit; Browse's relay belongs in
+  the N9 memory numbers. Next: A5 (workers), then A7 (ChatGPT sign-in: OpenAI's docs first).
 - **Flaky agent test** (found 2026-12-19 while building M4 A2). `a_message_sent_the_moment_the_asks_arrive_starts_
   the_next_turn` (crates/agent/tests/write_tools.rs) failed once in seven full runs of the agent's tests on Linux,
   under load, and not in 25 runs of its own file. The failure text was not kept. Look for a race between `send`

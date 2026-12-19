@@ -58,6 +58,8 @@ pub(super) const ADD_MCP: u32 = 15092;
 pub(super) const IMPORT_MCP: u32 = 15093;
 /// An allowed project server's Remove: `ALLOWED + its place`.
 const ALLOWED: u32 = 15100;
+/// The browser switch: Browse in Switch's MCP list, on or off.
+pub(super) const BROWSER: u32 = 15095;
 const SHOWN_ALLOWED: usize = 300;
 
 /// What a worker thread brings back for one endpoint.
@@ -99,7 +101,7 @@ impl std::fmt::Debug for Read {
 pub(super) fn owns(id: u32) -> bool {
     (NEW_NAME..LAST).contains(&id)
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
-        || (MCP_FIRST..=IMPORT_MCP).contains(&id)
+        || (MCP_FIRST..=BROWSER).contains(&id)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
 }
 
@@ -217,7 +219,9 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 fn mcp_rows(st: &AppState) -> Vec<Row> {
     let agent = &st.config.native_agent;
     let page = &st.native_page;
-    let mut rows = vec![Row::header("MCP servers")];
+    let mut rows = vec![Row::header("Browser")];
+    rows.push(browser_row(st));
+    rows.push(Row::header("MCP servers"));
     if agent.mcp.is_empty() {
         rows.push(Row::header("None yet: add one below, or copy OpenCode's"));
     }
@@ -243,6 +247,49 @@ fn mcp_rows(st: &AppState) -> Vec<Row> {
     }
     rows.push(Row::header("Native tabs start these with their next session"));
     rows
+}
+
+/// Chrome and Firefox through OpenCode Browse (roadmap M4 A6): a switch while Browse is installed,
+/// a line saying how to get it while it is not. Switch never installs it.
+fn browser_row(st: &AppState) -> Row {
+    let on = st.config.native_agent.mcp.iter().any(|s| s.enabled && claude_switch_core::config::is_browse(s));
+    let found =
+        browse_command(st).is_some() || st.config.native_agent.mcp.iter().any(claude_switch_core::config::is_browse);
+    if found {
+        Row::toggle(BROWSER, "Chrome and Firefox in native tabs", on)
+            .help("Through OpenCode Browse. Reading a page runs unasked; acting asks.")
+    } else {
+        Row::header("Install OpenCode Browse to use Chrome and Firefox")
+    }
+}
+
+/// Where Browse is on this computer, if it is.
+fn browse_command(st: &AppState) -> Option<std::path::PathBuf> {
+    let crate::source::Source::Real(roots) = &st.source else { return None };
+    claude_switch_core::config::find_browse(&roots.home, std::env::var_os("PATH").as_deref())
+}
+
+/// The browser switch: on enables Browse's entry, adding it when the list has none; off turns
+/// every Browse entry off and keeps it.
+fn set_browser(st: &mut AppState, on: bool) {
+    let found = browse_command(st);
+    let servers = &mut st.config.native_agent.mcp;
+    let mut any = false;
+    for s in servers.iter_mut().filter(|s| claude_switch_core::config::is_browse(s)) {
+        s.enabled = on;
+        claude_switch_core::config::browse_plain(s);
+        any = true;
+    }
+    if on && !any {
+        let Some(command) = found else { return };
+        let mut entry = claude_switch_core::config::browse_server(&command);
+        if servers.iter().any(|s| s.name == entry.name) {
+            entry.name = "browser".into();
+            servers.retain(|s| s.name != entry.name);
+        }
+        servers.push(entry);
+    }
+    save(st);
 }
 
 fn mcp_id(index: usize, part: u32) -> u32 {
@@ -347,6 +394,10 @@ fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
             import_mcp(st);
             true
         }
+        (BROWSER, Some(Value::Bool(on))) => {
+            set_browser(st, on);
+            true
+        }
         (id, None) if (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) => {
             let i = (id - ALLOWED) as usize;
             if i < st.config.native_agent.mcp_allowed.len() {
@@ -425,7 +476,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         }
         (ADD, None) => add(st),
         (id, value)
-            if (MCP_FIRST..=IMPORT_MCP).contains(&id) || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) =>
+            if (MCP_FIRST..=BROWSER).contains(&id) || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) =>
         {
             if !mcp_change(st, id, value) {
                 return;
@@ -768,6 +819,27 @@ mod tests {
         });
         apply(&mut st, ALLOWED, None);
         assert!(st.config.native_agent.mcp_allowed.is_empty());
+    }
+
+    #[test]
+    fn the_browser_switch_turns_an_imported_browse_on_and_off_with_one_tool_per_action() {
+        let mut st = demo();
+        assert!(!rows(&st).iter().any(|r| r.id() == Some(BROWSER)), "not installed: no switch");
+        st.config.native_agent.mcp.push(NativeMcpServer {
+            name: "browse".into(),
+            command: "/home/k/.local/bin/browse".into(),
+            args: vec!["mcp".into()],
+            env: Vec::new(),
+            enabled: false,
+        });
+        assert!(rows(&st).iter().any(|r| r.id() == Some(BROWSER)));
+        apply(&mut st, BROWSER, Some(Value::Bool(true)));
+        let s = &st.config.native_agent.mcp[0];
+        assert!(s.enabled);
+        assert_eq!(s.args, ["mcp", "--tools", "plain"]);
+        apply(&mut st, BROWSER, Some(Value::Bool(false)));
+        assert!(!st.config.native_agent.mcp[0].enabled);
+        assert_eq!(st.config.native_agent.mcp.len(), 1, "kept, off");
     }
 
     #[test]

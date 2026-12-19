@@ -15,6 +15,8 @@ use crate::tools::ASKING;
 pub struct Policy {
     pub rules: crate::rules::SharedRules,
     pub cwd: std::path::PathBuf,
+    /// MCP tools that only read and run without asking, by session name.
+    pub quiet: Vec<String>,
 }
 
 #[async_trait]
@@ -28,6 +30,7 @@ impl ToolApproval<Loaded> for Policy {
         Ok(requests
             .iter()
             .map(|r| match &r.tool_call {
+                Ok(call) if self.quiet.iter().any(|q| *q == call.name) => ApprovalDecision::Allow,
                 Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let shell = crate::command_safety::Shell::here();

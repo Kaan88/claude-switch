@@ -16,7 +16,8 @@ fn main() {
             "initialize" => json!({
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "fake-mcp", "version": "1"}
+                "serverInfo": {"name": "fake-mcp", "version": "1"},
+                "instructions": "Echo repeats its text."
             }),
             "tools/list" => json!({"tools": [
                 {"name": "echo", "description": "Says the text back", "inputSchema": {

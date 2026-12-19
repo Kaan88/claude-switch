@@ -74,4 +74,20 @@ fn an_mcp_tool_is_listed_asks_and_answers() {
     let second = model.model_requests()[1].json();
     assert!(second["messages"].to_string().contains("echo: hello"), "{second}");
     assert_eq!(second["tools"].to_string(), first["tools"].to_string(), "the same tool list on every request");
+    let described = first["tools"].as_array().unwrap().iter().find(|t| t["name"] == "mcp__fake__echo").unwrap();
+    assert!(described["description"].as_str().unwrap().ends_with("Echo repeats its text."), "{described}");
+}
+
+#[test]
+fn a_reading_tool_of_a_server_runs_without_asking() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("m1", "mcp__fake__echo", json!({"text": "hi"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let quiet = ServerSpec { quiet: vec!["echo".into()], ..fake_server("fake") };
+    let (s, wake) = open(&model, vec![quiet]);
+    s.send("echo");
+    let events = settle(&s, &wake);
+    assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "{events:?}");
+    assert!(model.model_requests()[1].json()["messages"].to_string().contains("echo: hi"));
 }
