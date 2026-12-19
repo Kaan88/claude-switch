@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
 use claude_switch_agent::tools::{Context, Edit, Handler, Read, Write, bash};
-use claude_switch_agent::{Answer, Config, End, Event, Format, Secret, Session};
+use claude_switch_agent::{Answer, Config, End, Event, Format, Secret, Session, declined_with};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::{Value, json};
 
@@ -203,6 +203,34 @@ fn an_edit_asks_and_runs_once_allowed() {
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "hello there\n");
     assert_eq!(model.model_requests().len(), 3);
+}
+
+#[test]
+fn a_reason_given_with_a_rejection_is_the_calls_result() {
+    let t = Tree::new("ask-reject-reason");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("t1", "Bash", json!({"command": "rm -rf build"}))], Tokens::default()),
+        fake::anthropic_turn(&["I'll use cargo clean."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.send("clean up");
+    let events = settle(&s, &wake);
+    assert_eq!(asks(&events).len(), 1);
+    s.answer("t1", Answer::RejectWith("use cargo clean instead".into()));
+    let events = settle(&s, &wake);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { is_error: true, output, .. } => Some(output.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, vec![declined_with("use cargo clean instead")], "{events:?}");
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains("use cargo clean instead"), "{second}");
+    assert!(!second.contains("The user declined to run this tool.\""), "one result only: {second}");
+    assert_eq!(model.model_requests().len(), 2);
 }
 
 #[test]
