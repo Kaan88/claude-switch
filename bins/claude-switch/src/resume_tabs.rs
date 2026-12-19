@@ -159,6 +159,9 @@ struct Entry {
     /// `opencode`, so nothing of a Claude row (account, rename, drafts) applies to it, and it is
     /// routed before every OpenCode branch.
     native: Option<crate::native_chat_tab::NativeTab>,
+    /// A native tab's questions and whether the user has seen each, so a restart does not call
+    /// them new.
+    native_requests: crate::attention::RequestMarks,
 }
 
 type RestoreTarget = (String, String);
@@ -526,11 +529,18 @@ impl Entry {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         }
     }
 
-    fn native(cwd: PathBuf, active: bool, native: crate::native_chat_tab::NativeTab, offered: u8) -> Self {
-        Self { native: Some(native), offered, ..Self::opencode(cwd, active) }
+    fn native(
+        cwd: PathBuf,
+        active: bool,
+        native: crate::native_chat_tab::NativeTab,
+        requests: crate::attention::RequestMarks,
+        offered: u8,
+    ) -> Self {
+        Self { native: Some(native), native_requests: requests, offered, ..Self::opencode(cwd, active) }
     }
 
     fn opencode_chat(cwd: PathBuf, active: bool, chat: OpenCodeChatRow, offered: u8) -> Self {
@@ -691,7 +701,13 @@ fn read_chat(row: &Value, files: &pictures::Files) -> OpenCodeChatRow {
         Some(DraftText { prompt, shown })
     });
     let unsent = decode_oc_unsent(&row["unsent"], files);
-    let requests = row["requests"]
+    let requests = read_requests(row);
+    OpenCodeChatRow { requests, session, planned_session, project, draft, unsent }
+}
+
+/// A row's questions and whether each was seen (`"requests"`).
+fn read_requests(row: &Value) -> crate::attention::RequestMarks {
+    row["requests"]
         .as_array()
         .into_iter()
         .flatten()
@@ -699,18 +715,22 @@ fn read_chat(row: &Value, files: &pictures::Files) -> OpenCodeChatRow {
             let id = |key: &str| r[key].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)).map(str::to_owned);
             Some(((id("sessionID")?, id("id")?, r["form"].as_bool()?), r["seen"].as_bool()?))
         })
-        .collect();
-    OpenCodeChatRow { requests, session, planned_session, project, draft, unsent }
+        .collect()
 }
-fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files) {
-    if !oc.requests.is_empty() {
+
+fn write_requests(obj: &mut Value, requests: &crate::attention::RequestMarks) {
+    if !requests.is_empty() {
         obj["requests"] = Value::Array(
-            oc.requests
+            requests
                 .iter()
                 .map(|((session, id, form), seen)| json!({"sessionID":session,"id":id,"form":form,"seen":seen}))
                 .collect(),
         );
     }
+}
+
+fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files) {
+    write_requests(obj, &oc.requests);
     if let Some(sid) = oc.session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
         obj["sessionID"] = json!(sid);
     } else if let Some(psid) = oc.planned_session.as_deref().filter(|s| crate::opencode_chat_tab::valid_id(s)) {
@@ -768,6 +788,16 @@ pub(crate) fn saved_text(tabs: &Tabs) -> String {
 #[cfg(test)]
 pub(crate) fn native_rows(text: &str) -> Vec<(PathBuf, bool, crate::native_chat_tab::NativeTab)> {
     decode(text).into_iter().filter_map(|e| Some((e.cwd.clone(), e.active, e.native?))).collect()
+}
+
+/// Reopens the native rows of a saved text as a restore does.
+#[cfg(test)]
+pub(crate) fn restore_native_rows(st: &mut AppState, text: &str) {
+    for entry in decode(text) {
+        if let Some(native) = entry.native.clone() {
+            st.restore_native(entry, native);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -882,6 +912,7 @@ fn decode_with(text: &str, files: &pictures::Files) -> VecDeque<Entry> {
                         .get("handoverContinueIn")
                         .and_then(claude_switch_core::compact::ContinueIn::from_json),
                     native: None,
+                    native_requests: Default::default(),
                 },
             )
         })();
@@ -904,7 +935,7 @@ fn native_of(row: &Value) -> Option<Entry> {
         endpoint: text("endpoint")?,
         model: text("model")?,
     };
-    cwd.is_absolute().then(|| Entry::native(cwd, active, native, offered_of(row)))
+    cwd.is_absolute().then(|| Entry::native(cwd, active, native, read_requests(row), offered_of(row)))
 }
 
 /// The saved tabs' text. Storage chooses inline or staged rows after encoding.
@@ -918,14 +949,16 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
             .filter_map(|row| {
                 let draft = row.draft.as_ref().and_then(bounded).map(|d| draft_json(&d));
                 let mut v = if let Some(native) = &row.native {
-                    json!({
+                    let mut obj = json!({
                         "kind": "native",
                         "folder": row.cwd.to_str()?,
                         "active": row.active,
                         "session": native.session,
                         "endpoint": native.endpoint,
                         "model": native.model,
-                    })
+                    });
+                    write_requests(&mut obj, &row.native_requests);
+                    obj
                 } else if let Some(oc) = &row.opencode_chat {
                     let mut obj = json!({
                         "kind": "opencode",
@@ -1072,6 +1105,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             handover_point: t.auto.point,
             handover_continue_in: t.auto.continue_in,
             native: None,
+            native_requests: Default::default(),
         })
     };
     // The exit's save keeps only verified sessions, with one exception: a tab whose session is
@@ -1151,7 +1185,8 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             }
             if let Some(native) = &t.native {
                 let folder = t.folder.clone()?;
-                return Some(Entry::native(folder, tabs.active == Some(t.id), native.clone(), 0));
+                let requests = t.attention.request_marks();
+                return Some(Entry::native(folder, tabs.active == Some(t.id), native.clone(), requests, 0));
             }
             if let Some(pane) = &t.opencode_chat
                 && t.flipping.is_none()
@@ -1736,6 +1771,7 @@ impl AppState {
                     handover_point: None,
                     handover_continue_in: None,
                     native: None,
+                    native_requests: Default::default(),
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -2575,6 +2611,7 @@ impl AppState {
     fn restore_native(&mut self, item: Entry, native: crate::native_chat_tab::NativeTab) {
         match self.open_native_agent_tab(&item.cwd, Some(native), None) {
             Ok(id) => {
+                self.tabs.get_mut(id).unwrap().attention.restore_requests(item.native_requests.clone());
                 if item.active {
                     self.restore.active = Some(id);
                 }
@@ -3146,6 +3183,7 @@ mod tests {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -3200,6 +3238,7 @@ mod tests {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         };
         app.restore.pending = [entry.clone()].into();
         assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
@@ -3266,6 +3305,7 @@ mod tests {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -3310,6 +3350,7 @@ mod tests {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -3352,6 +3393,7 @@ mod tests {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -3530,6 +3572,7 @@ mod tests {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -3592,6 +3635,7 @@ mod tests {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -3720,6 +3764,7 @@ mod tests {
             handover_point: None,
             handover_continue_in: None,
             native: None,
+            native_requests: Default::default(),
         }
     }
 

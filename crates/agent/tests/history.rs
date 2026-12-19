@@ -225,3 +225,31 @@ fn the_handover_reads_prompts_files_and_commands() {
     assert!(markdown.contains("/w/src/lib.rs"), "{markdown}");
     assert!(markdown.contains("cargo test"), "{markdown}");
 }
+
+#[test]
+fn a_session_closed_while_asking_asks_again_when_reopened() {
+    let dir = Dir::new("reopen-ask");
+    let file = dir.0.join("s.jsonl");
+    let call = fake::Call("w1", "Bash", serde_json::json!({"command": "echo hi"}));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[call], Tokens::default()),
+        fake::anthropic_turn(&["ran it"], &[], Tokens::default()),
+    ]);
+    {
+        let (s, wake) = session(&model, &file);
+        s.send("run it");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(s.is_asking() && !s.is_running()) {
+            assert!(Instant::now() < deadline);
+            let _ = wake.recv_timeout(Duration::from_millis(50));
+        }
+    }
+    let (s, wake) = session(&model, &file);
+    assert!(s.is_asking() && !s.is_running());
+    let asks: Vec<_> = s.drain().into_iter().filter(|e| matches!(e, Event::Ask { .. })).collect();
+    assert!(matches!(&asks[..], [Event::Ask { id, name, .. }] if id == "w1" && name == "Bash"), "{asks:?}");
+    s.answer("w1", claude_switch_agent::Answer::Once);
+    let events = idle(&s, &wake);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("hi"))), "{events:?}");
+    assert_eq!(model.model_requests().len(), 2);
+}
