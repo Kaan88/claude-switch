@@ -138,7 +138,7 @@ stands in. Order is the item id in section 4.
 | Handover out of a native tab | M1 (N8). | | |
 | Handover into a native tab | **Build.** "In native agent" beside "In OpenCode" in the handover preview, through `Command::Handover`. | 2 | L2 |
 | Summary writer and search-by-meaning model | **Build.** The native provider as a third choice beside Haiku and OpenCode, under the same consent and data rules. | 2 | L3 |
-| Existing OpenCode history | **Build** a one-off import (E6): read sessions through the running server's API, write them as native files, read-only until continued. | 3 | L4 |
+| Existing OpenCode history | **No feature** (owner, E6): a one-off conversion for the owner instead, a script under `tools/` he runs once on his PC, with a dry run first. Written after the rest of M5. | 1 | L4 |
 
 ## 4. Milestones
 
@@ -287,7 +287,7 @@ can use. Items inside a milestone are in order.
 | L1 | Compaction with preview | 4 |
 | L2 | Handover into a native tab | 2 |
 | L3 | Native provider as summary writer and search model | 2 |
-| L4 | OpenCode history import | 3 |
+| L4 | One-off conversion of the owner's OpenCode history (a script, not a feature) | 1 |
 | L5 | Web fetch | 1.5 |
 | L6 | Skills | 2 |
 | L7 | Defaults flipped, Settings and docs | 2 |
@@ -394,7 +394,7 @@ decision, after M6's headless binary.
 | E3 | How far Always goes | (a) command prefixes and path globs, never a dangerous or unparsed command; (b) also a per-tab "allow everything in this folder" | **(a)**, plus one switch per tab: allow Write and Edit inside the tab's folder. No allow-all for commands. **Owner chose this, 2026-12-19.** |
 | E4 | Where agents, commands and skills live | (a) Claude Code's folders (`.claude/agents`, `.claude/commands`, `.claude/skills`, user and project); (b) OpenCode's; (c) our own | **(a).** The owner's Claude tabs already use them, and the file shapes are close to what is needed. **Owner chose this, 2026-12-19.** |
 | E5 | MCP config | (a) a global list in Switch's own config, plus the project's `.mcp.json` with approval per server; (b) read OpenCode's config live | **(a)**, with a one-time import from OpenCode's. A project file must never start a server unasked. **Owner chose this, 2026-12-19.** |
-| E6 | Old OpenCode history | (a) one-off import through the running server; (b) leave it in OpenCode | **(a)**, read-only until continued, no syncing afterwards. Cut it if the owner has nothing there he wants. |
+| E6 | Old OpenCode history | (a) one-off import through the running server; (b) leave it in OpenCode | **(a)**, read-only until continued, no syncing afterwards. Cut it if the owner has nothing there he wants. **Owner chose no feature: convert his history once for him, after the rest, 2026-12-19.** |
 | E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The OpenCode terminal tab stays in any case; it is small. |
 | E8 | Web search | (a) none built in; (b) a built-in tool with a search key | **(a).** An MCP server covers it. **Owner will host SearXNG and asked for the best fit: (b), a built-in tool over a list of providers he can add to, SearXNG first (no extra process per tab), 2026-12-19.** |
 | E9 | Cost shown | (a) tokens always, cost when oi-kit's catalogue has a price; (b) tokens only | **(a)**, marked as an estimate.  **Owner chose this, 2026-12-19.** |

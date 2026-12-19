@@ -118,6 +118,8 @@ pub struct Config {
     /// A ChatGPT sign-in: requests carry its access token, refreshed as needed, in place of
     /// `api_key` (roadmap M4 A9).
     pub signed: Option<std::sync::Arc<crate::chatgpt::Signed>>,
+    /// The search provider WebSearch uses; none: no WebSearch (M5 L9).
+    pub search: Option<crate::tools::SearchProvider>,
 }
 
 impl Config {
@@ -141,6 +143,7 @@ impl Config {
             mcp_servers: Vec::new(),
             shared_mcp: None,
             signed: None,
+            search: None,
         }
     }
 }

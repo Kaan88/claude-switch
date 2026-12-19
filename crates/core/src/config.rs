@@ -42,8 +42,8 @@ pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
 pub use native_agent::{
     AllowedMcp, BROWSE_READING, EFFORTS as NATIVE_EFFORTS, Endpoint, Format as NativeFormat,
     McpServer as NativeMcpServer, Model as NativeModel, NativeAgent, Rule as NativeRule, RuleKind as NativeRuleKind,
-    browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history, opencode_mcp, project_mcp,
-    valid_env,
+    SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history,
+    opencode_mcp, project_mcp, search_secret, valid_env,
 };
 pub use notifications::{
     Attention, Notifications, WarningWindow, WarningWindows, claim_warning, load_warning_windows,

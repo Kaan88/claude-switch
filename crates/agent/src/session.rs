@@ -266,6 +266,7 @@ impl Session {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
         }
         tools = tools.with_skills(crate::skills::load(&config.cwd, config.claude_home.as_deref()));
+        tools = tools.with_search(config.search.clone());
         let tools = Arc::new(tools);
         {
             let events = events.clone();

@@ -1309,6 +1309,10 @@ mod tests {
                 native_page::NEW_MCP_COMMAND,
                 native_page::ADD_MCP,
                 native_page::IMPORT_MCP,
+                native_page::NEW_SEARCH_NAME,
+                native_page::NEW_SEARCH_KIND,
+                native_page::NEW_SEARCH_URL,
+                native_page::ADD_SEARCH,
             ],
             // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],

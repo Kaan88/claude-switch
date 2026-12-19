@@ -20,6 +20,10 @@
 //! OpenCode's config (`mcpImported` says it was), plus a project's `.mcp.json`, whose servers run
 //! only once the user allows each for that folder (`mcpAllowed`, with a fingerprint of the
 //! command, so a changed entry asks again). Stdio servers only for now.
+//!
+//! Search providers (roadmap M5 L9, decision E8): what the WebSearch tool searches with
+//! (`search`, the default one named by `searchDefault`, else the first). A key is in the credential
+//! store under [`search_secret`], or in an environment variable the user names.
 
 use serde_json::{Value, json};
 
@@ -68,6 +72,60 @@ pub struct Endpoint {
     /// [`chatgpt_secret`], in place of a key, and the format is Responses.
     pub chatgpt: bool,
     pub models: Vec<Model>,
+}
+
+/// The kind of a search provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SearchKind {
+    /// A SearXNG instance's JSON API, with no key (its `settings.yml` must list `json` under
+    /// `search.formats`).
+    #[default]
+    SearXng,
+    Brave,
+    Tavily,
+    Exa,
+}
+
+impl SearchKind {
+    pub const ALL: [SearchKind; 4] = [SearchKind::SearXng, SearchKind::Brave, SearchKind::Tavily, SearchKind::Exa];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SearchKind::SearXng => "searxng",
+            SearchKind::Brave => "brave",
+            SearchKind::Tavily => "tavily",
+            SearchKind::Exa => "exa",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchKind::SearXng => "SearXNG",
+            SearchKind::Brave => "Brave Search",
+            SearchKind::Tavily => "Tavily",
+            SearchKind::Exa => "Exa",
+        }
+    }
+
+    fn read(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SearchProvider {
+    /// Unique among the providers; also names its key in the credential store.
+    pub name: String,
+    pub kind: SearchKind,
+    /// A SearXNG instance's address; for the others their API's, or empty for its default.
+    pub base_url: String,
+    /// An environment variable that holds the key, instead of the credential store.
+    pub key_env: Option<String>,
+}
+
+/// The credential store's name for a search provider's key.
+pub fn search_secret(provider: &str) -> String {
+    format!("search/{provider}")
 }
 
 /// The credential store's name for an endpoint's ChatGPT sign-in.
@@ -153,9 +211,14 @@ pub struct NativeAgent {
     /// This computer's opaque id for ChatGPT sign-in (never an email or a user id); made at the
     /// first sign-in and kept, so OpenAI sees one installation.
     pub chatgpt_host_id: Option<String>,
+    /// The search providers WebSearch can use (M5 L9).
+    pub search: Vec<SearchProvider>,
+    /// The provider WebSearch uses, by name; `None` (or a name no longer listed): the first.
+    pub search_default: Option<String>,
 }
 
 const MAX_SERVERS: usize = 64;
+const MAX_SEARCH: usize = 16;
 
 fn read_server(name: &str, command: &str, args: &Value, env: &Value, enabled: bool) -> Option<McpServer> {
     let name = name.trim();
@@ -358,7 +421,38 @@ impl NativeAgent {
             .as_str()
             .filter(|h| h.starts_with("urn:uuid:") && h.len() <= 64 && h.is_ascii())
             .map(str::to_owned);
-        NativeAgent { endpoints, rules, mcp, mcp_imported: v["mcpImported"] == true, mcp_allowed, chatgpt_host_id }
+        let mut search: Vec<SearchProvider> = Vec::new();
+        for p in v["search"].as_array().into_iter().flatten().take(MAX_SEARCH) {
+            let name = p["name"].as_str().map(str::trim).unwrap_or_default();
+            let Some(kind) = p["kind"].as_str().and_then(SearchKind::read) else { continue };
+            let base_url = p["baseUrl"].as_str().map(str::trim).unwrap_or_default();
+            if name.is_empty()
+                || search.iter().any(|x| x.name == name)
+                || (kind == SearchKind::SearXng && base_url.is_empty())
+            {
+                continue;
+            }
+            let key_env = p["keyEnv"].as_str().map(str::trim).filter(|s| valid_env(s)).map(str::to_owned);
+            search.push(SearchProvider { name: name.to_owned(), kind, base_url: base_url.to_owned(), key_env });
+        }
+        let search_default =
+            v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
+        NativeAgent {
+            endpoints,
+            rules,
+            mcp,
+            mcp_imported: v["mcpImported"] == true,
+            mcp_allowed,
+            chatgpt_host_id,
+            search,
+            search_default,
+        }
+    }
+
+    /// The provider WebSearch uses: the default one, else the first; none when the list is empty.
+    pub fn search_provider(&self) -> Option<&SearchProvider> {
+        let named = self.search_default.as_deref().and_then(|d| self.search.iter().find(|p| p.name == d));
+        named.or(self.search.first())
     }
 
     /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
@@ -444,9 +538,15 @@ impl NativeAgent {
             .iter()
             .map(|a| json!({"folder": a.folder, "name": a.name, "fingerprint": a.fingerprint}))
             .collect();
+        let search: Vec<Value> = self
+            .search
+            .iter()
+            .map(|p| json!({"name": p.name, "kind": p.kind.name(), "baseUrl": p.base_url, "keyEnv": p.key_env}))
+            .collect();
         json!({
             "endpoints": endpoints, "rules": rules, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
+            "search": search, "searchDefault": self.search_default,
         })
     }
 }
@@ -563,6 +663,44 @@ mod tests {
             {"folder": null, "kind": "command", "pattern": "  "}
         ]});
         assert!(NativeAgent::read(&odd).rules.is_empty());
+    }
+
+    #[test]
+    fn search_providers_round_trip_and_the_default_is_the_named_one_or_the_first() {
+        let saved = NativeAgent {
+            search: vec![
+                SearchProvider {
+                    name: "Home".into(),
+                    kind: SearchKind::SearXng,
+                    base_url: "http://nas:8888".into(),
+                    key_env: None,
+                },
+                SearchProvider {
+                    name: "Brave".into(),
+                    kind: SearchKind::Brave,
+                    base_url: String::new(),
+                    key_env: Some("BRAVE_KEY".into()),
+                },
+            ],
+            search_default: Some("Brave".into()),
+            ..NativeAgent::default()
+        };
+        assert_eq!(NativeAgent::read(&saved.json()), saved);
+        assert_eq!(saved.search_provider().map(|p| p.name.as_str()), Some("Brave"));
+        let mut first = saved.clone();
+        first.search_default = None;
+        assert_eq!(first.search_provider().map(|p| p.name.as_str()), Some("Home"));
+        assert_eq!(NativeAgent::default().search_provider(), None);
+        let odd = json!({"search": [
+            {"name": "NoUrl", "kind": "searxng", "baseUrl": ""},
+            {"name": "Odd", "kind": "google", "baseUrl": "http://x"},
+            {"name": "Ok", "kind": "tavily", "keyEnv": "bad name!"},
+            {"name": "Ok", "kind": "exa"}
+        ], "searchDefault": "Gone"});
+        let read = NativeAgent::read(&odd);
+        assert_eq!(read.search.len(), 1);
+        assert_eq!(read.search[0].key_env, None);
+        assert_eq!(read.search_default, None, "a default no longer listed is dropped");
     }
 
     #[test]
