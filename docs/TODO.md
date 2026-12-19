@@ -54,6 +54,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Native agent tab, first milestone** (owner, 2026-12-19; `docs/NATIVE-AGENT-PLAN.md`, roadmap in
+  `docs/NATIVE-AGENT-ROADMAP.md`). One branch per step N0 to N8, merged when CI is green on all three systems;
+  N9 (the memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows).
+  Built on branches and waiting for their turn: N1 to N5 (`native/n1-loop` .. `native/n5-prompt`). Next: N6.
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
@@ -491,6 +495,11 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Native agent N0: dependencies build and are accounted for** (2026-12-19, `crates/agent`). oi-kit
+  `=0.1.0-alpha.16` with ring as the one TLS provider; the notices script knows the new licence texts; sizes,
+  build times and the telemetry grep are in `docs/NATIVE-AGENT-PLAN.md`, N0. Checked on CI with the agent linked
+  into the app (since taken out): tests, Clippy and the notices on Windows, Linux and macOS. Not linked into the
+  app yet; nothing runs it.
 - **Stop the OpenCode server when Switch closes** (owner, 2026-12-18; `opencode_chat/link/exit.rs`,
   `start_opencode_service`, `finish_exit`, `resume_tabs_side::others_running`). The server registered after **Start
   server** is noted by pid and instance (only when it differs from what was registered before the start); the last

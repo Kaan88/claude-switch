@@ -1,0 +1,22 @@
+[package]
+name = "claude-switch-agent"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The native agent: a model client over the owner's gateway, the tool loop and its tools, with a blocking front for the window"
+rust-version = "1.95"
+
+[lib]
+name = "claude_switch_agent"
+
+[dependencies]
+# oi-kit is an alpha: pinned exactly so that `cargo update` cannot move it (docs/NATIVE-AGENT-PLAN.md, D1).
+# No default features: its default turns on reqwest's rustls with aws-lc-rs, and Switch uses ring.
+oi-kit-agent = { version = "=0.1.0-alpha.16", default-features = false }
+oi-kit-providers = { version = "=0.1.0-alpha.16", default-features = false }
+oi-kit-provider-types = { version = "=0.1.0-alpha.16", default-features = false }
+# rustls without a built-in provider: ring is installed as the process provider (runtime.rs).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "http2", "charset"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-util = "0.7"

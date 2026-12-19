@@ -18,7 +18,7 @@ $flags = @('--locked')
 if ($Offline) { $flags += '--offline' }
 
 # Review all alternatives, not just the first acceptable choice. Slash is Cargo's legacy OR.
-$allowed = 'MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'Zlib', 'Unicode-3.0',
+$allowed = 'MIT', 'MIT-0', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'Zlib', 'Unicode-3.0',
     'MPL-2.0', '0BSD', 'BSL-1.0', 'Unlicense', 'CC0-1.0', 'Unicode-DFS-2016', 'LicenseRef-Sublime-Text-Packages'
 # Exceptions a licence may carry (`Apache-2.0 WITH LLVM-exception`): each only widens it.
 $allowedExceptions = @('LLVM-exception')
@@ -83,7 +83,30 @@ $reviewedGit = @(
 $objc2 = @('notice-assets/objc2-mit.txt', 'notice-assets/objc2-license.md')
 $reviewedTexts = @{
     'dispatch 0.2.0' = @('notice-assets/dispatch-mit.txt')
+    # The native agent (crates/agent): oi-kit and the crates it brings that ship no licence file.
+    # Texts copied from each repository's LICENSE (2026-12-19): Goose d7dcf76, ACP rust-sdk dd927ca,
+    # ACP schema 0514d64, include_dir d742c6f, jsonschema 2e47462, Nugine/simd dff9585. Goose has
+    # no NOTICE file.
+    'oi-kit-agent 0.1.0-alpha.16' = @('notice-assets/goose-apache-2.0.txt')
+    'oi-kit-context-management 0.1.0-alpha.16' = @('notice-assets/goose-apache-2.0.txt')
+    'oi-kit-provider-types 0.1.0-alpha.16' = @('notice-assets/goose-apache-2.0.txt')
+    'oi-kit-providers 0.1.0-alpha.16' = @('notice-assets/goose-apache-2.0.txt')
+    'goose-acp-types 0.1.0-alpha.16' = @('notice-assets/goose-apache-2.0.txt')
+    'agent-client-protocol 2.2.0' = @('notice-assets/acp-rust-sdk-apache-2.0.txt')
+    'agent-client-protocol-schema 1.9.1' = @('notice-assets/acp-schema-apache-2.0.txt')
+    'include_dir 0.7.4' = @('notice-assets/include_dir-mit.txt')
+    'jsonschema-regex 0.61.2' = @('notice-assets/jsonschema-mit.txt')
+    'jsonschema-value 0.61.2' = @('notice-assets/jsonschema-mit.txt')
+    'uuid-simd 0.8.0' = @('notice-assets/nugine-simd-mit.txt')
+    'vsimd 0.8.0' = @('notice-assets/nugine-simd-mit.txt')
 }
+# The licence each reviewed text is: MIT unless named here.
+$reviewedLicence = @{}
+foreach ($label in @(
+    'oi-kit-agent 0.1.0-alpha.16', 'oi-kit-context-management 0.1.0-alpha.16', 'oi-kit-provider-types 0.1.0-alpha.16',
+    'oi-kit-providers 0.1.0-alpha.16', 'goose-acp-types 0.1.0-alpha.16', 'agent-client-protocol 2.2.0',
+    'agent-client-protocol-schema 1.9.1'
+)) { $reviewedLicence[$label] = 'Apache-2.0' }
 foreach ($label in @(
     'block2 0.5.1', 'block2 0.6.2', 'dispatch2 0.3.1', 'objc-sys 0.3.5', 'objc2 0.5.3', 'objc2 0.6.5',
     'objc2-app-kit 0.2.2', 'objc2-app-kit 0.3.2', 'objc2-core-foundation 0.3.2',
@@ -171,7 +194,8 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
     if ($fallback) { $files += $fallback }
     $upstream = @()
     if (($p.source -clike 'registry+*' -or $p.source -clike 'sparse+*') -and $reviewedTexts.ContainsKey($label)) {
-        if (-not ($licence -split ' OR ' -ceq 'MIT')) { throw "$label is no longer MIT: review its text in tools/notice-assets" }
+        $expected = if ($reviewedLicence.ContainsKey($label)) { $reviewedLicence[$label] } else { 'MIT' }
+        if (-not ($licence -split ' OR ' -ceq $expected)) { throw "$label is no longer $expected`: review its text in tools/notice-assets" }
         $upstream = @($reviewedTexts[$label] | ForEach-Object { Join-Path $PSScriptRoot $_ })
         $files += $upstream
     }
@@ -208,13 +232,19 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
                 # The mascot pictures it covers (Linux only, through wl-clipboard-rs) are docs
                 # assets: no source file of petgraph 0.8.3 includes them.
                 'petgraph/assets/images/LICENSE.md' { $null }
+                # The native agent (crates/agent). minijinja vendors self_cell (Apache-2.0 OR
+                # GPL-2.0; the file is the Apache text). zstd is BSD OR GPL-2.0: its BSD LICENSE is
+                # the one taken, COPYING is the GPL alternative, not shipped.
+                'minijinja/src/vendor/self_cell/LICENSE' { 'Apache-2.0' }
+                'zstd-sys/zstd/LICENSE' { 'BSD-3-Clause' }
+                'zstd-sys/zstd/COPYING' { $null }
                 # Code, not notices: Foundation's NSCopying protocol and its tests (macOS only).
                 'objc2-foundation/src/copying.rs' { $null }
                 'objc2-foundation/src/tests/copying.rs' { $null }
                 default { throw "Unaudited nested licence/notice for $label`: $fileLabel" }
             }
             if (-not $nestedLicence) {
-                if ("$($p.name) $($p.version)" -cnotin @('petgraph 0.8.3', 'objc2-foundation 0.2.2', 'objc2-foundation 0.3.2')) { throw "Re-audit $label`: $fileLabel" }
+                if ("$($p.name) $($p.version)" -cnotin @('petgraph 0.8.3', 'objc2-foundation 0.2.2', 'objc2-foundation 0.3.2', 'zstd-sys 2.2.0+zstd.1.6.0')) { throw "Re-audit $label`: $fileLabel" }
                 continue
             }
             if ($nestedLicence -cne 'LGPL-2.1-or-later') { Assert-License $nestedLicence "$label $fileLabel" }
