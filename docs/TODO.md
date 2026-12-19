@@ -72,7 +72,7 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 - **Native agent M3, sessions and undo** (owner chose M3 next, 2026-12-19, E12; roadmap M3). Each item on its own
   branch, stacked on M2's. Done: S1 (native sessions in the Sessions list and Ctrl+K, titles), S2's `/sessions`
   picker and slash menu, S6 (earlier pages), S5 (background shells), S3 (undo and redo; E1: copies of edited files), S4 (the
-  turn's diff). Left: custom commands (E4 open).
+  turn's diff), S2's custom commands (E4: Claude Code's folders). M3 is built; it merges after M2, in order.
 - **Native agent: the gateway session header** (owner, 2026-12-19, from the Magic Context research). Done on its
   own branch, after M3's: every native session sends `model-gateway-session` with its id. Not measured yet: compare
   cache writes and reads on a second turn in the Context panel. A follow-up the research suggests and the owner has

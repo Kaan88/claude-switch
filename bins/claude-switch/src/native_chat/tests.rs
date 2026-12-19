@@ -407,6 +407,52 @@ fn the_files_panel_shows_what_the_newest_turn_changed() {
 }
 
 #[test]
+fn a_custom_command_from_the_projects_claude_folder_sends_its_prompt() {
+    let dir = tempfile_dir("custom");
+    std::fs::create_dir_all(dir.join(".claude/commands")).unwrap();
+    std::fs::write(
+        dir.join(".claude/commands/fix.md"),
+        "---\ndescription: Fix an issue\n---\nFix issue $ARGUMENTS and say what changed.\n",
+    )
+    .unwrap();
+    let model = FakeModel::start(vec![answer("Fixed.")]);
+    let (port, woke) = open_port(&model, &dir);
+    let mut pane = Pane {
+        port: port.with_home(None),
+        woke,
+        items: BTreeMap::new(),
+        status: Status::default(),
+        put_back: Vec::new(),
+        resets: 0,
+    };
+    pane.drain();
+    assert_eq!(
+        pane.status.commands,
+        [CommandInfo { name: "fix".into(), description: "Fix an issue (project)".into() }]
+    );
+    assert!(pane.port.send(Command::Slash {
+        operation: 1,
+        id: "msg-1".into(),
+        name: "fix".into(),
+        text: "#12".into(),
+        raw: "/fix #12".into(),
+    }));
+    pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    let sent = model.model_requests()[0].json()["messages"].to_string();
+    assert!(sent.contains("Fix issue #12 and say what changed."), "{sent}");
+    // An unknown one comes back to the box.
+    assert!(pane.port.send(Command::Slash {
+        operation: 2,
+        id: "msg-2".into(),
+        name: "nope".into(),
+        text: String::new(),
+        raw: "/nope".into(),
+    }));
+    pane.drain();
+    assert_eq!(pane.put_back, ["/nope"]);
+}
+
+#[test]
 fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     let dir = tempfile_dir("edit");
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();

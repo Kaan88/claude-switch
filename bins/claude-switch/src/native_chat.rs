@@ -21,10 +21,11 @@ use crate::opencode_chat::panels::{
     TodoItem, TodoStatus,
 };
 use crate::opencode_chat::types::{
-    Activity, Ask, AskKey, Choice, Command, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo, ModelRef,
-    Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState, SessionCheck,
-    SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Update,
+    Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
+    ModelRef, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState,
+    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Update,
 };
+use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::undo::{FileChange, Staged};
@@ -93,6 +94,11 @@ struct Inner {
     pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
+    /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
+    /// the tab opens and after each turn.
+    custom: Vec<CustomCommand>,
+    /// Where `~/.claude` is; `None` reads only the project's commands.
+    home: Option<PathBuf>,
     /// An undo asked for while a turn ran: staged once the turn is over.
     pending_undo: Option<(String, bool)>,
     /// How many pages of prompts are drawn, from the newest (Earlier adds one).
@@ -124,6 +130,16 @@ impl NativePort {
     #[cfg(test)]
     fn with_page(self, page: usize) -> NativePort {
         self.inner.lock().unwrap().page = page;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_home(self, home: Option<PathBuf>) -> NativePort {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.home = home;
+            inner.load_commands();
+        }
         self
     }
 
@@ -176,6 +192,8 @@ impl NativePort {
             meter,
             pages: 1,
             pending_undo: None,
+            custom: Vec::new(),
+            home: claude_switch_agent::commands::home(),
             page: PAGE_PROMPTS,
             lister: None,
             listed: Arc::new(Mutex::new(None)),
@@ -183,6 +201,7 @@ impl NativePort {
             wake: wake.clone(),
         };
         inner.turn_diff();
+        inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
     }
 }
@@ -388,7 +407,18 @@ impl Inner {
                 self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
             }
-            Command::Slash { operation, id, raw, .. } => self.refuse(operation, &id, raw.into()),
+            Command::Slash { operation, id, name, text, raw } => {
+                match self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    Some(command) => {
+                        let prompt = claude_switch_agent::commands::expand(command, &text);
+                        self.ack(operation);
+                        if !self.status.outgoing.iter().any(|o| o.id == id) {
+                            self.send_text(id, prompt.into());
+                        }
+                    }
+                    None => self.refuse(operation, &id, raw.into()),
+                }
+            }
             Command::Compact { operation, id, raw } => match raw {
                 Some(raw) => self.refuse(operation, &id, raw.into()),
                 None => {
@@ -574,6 +604,7 @@ impl Inner {
             }
             Event::Idle(end) => {
                 self.status.run = RunState::Idle;
+                self.load_commands();
                 self.turn_diff();
                 if let Some((message_id, files)) = self.pending_undo.take() {
                     self.stage_undo(message_id, files);
@@ -719,6 +750,20 @@ impl Inner {
                 }
             }
             Err(e) => self.notice(&e),
+        }
+    }
+
+    /// Reads the custom commands again; the slash menu offers them.
+    fn load_commands(&mut self) {
+        self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
+        let infos: Vec<CommandInfo> = self
+            .custom
+            .iter()
+            .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() })
+            .collect();
+        if infos != self.status.commands {
+            self.status.commands = infos;
+            self.status_changed = true;
         }
     }
 

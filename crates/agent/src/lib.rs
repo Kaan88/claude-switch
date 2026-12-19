@@ -4,6 +4,7 @@
 
 mod approval;
 pub mod command_safety;
+pub mod commands;
 pub mod config;
 pub mod diff;
 pub mod event;
