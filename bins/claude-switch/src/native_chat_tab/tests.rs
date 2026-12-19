@@ -372,3 +372,17 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
         claude_switch_agent::Effort::High
     );
 }
+
+#[test]
+fn the_palette_offers_no_opencode_terminal_for_a_native_tab() {
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let id = st.open_native_agent_tab(&folder("palette"), None, None).unwrap();
+    st.show_tab(id);
+    st.open_palette();
+    let palette = st.palette.take().unwrap();
+    assert_eq!(palette.label_of(crate::actions::PASTE), Some("Paste"), "the tab's own entries are listed");
+    assert_eq!(palette.label_of(crate::actions::OPEN_OPENCODE_TERMINAL), None);
+    assert_eq!(palette.label_of(crate::actions::FLIP_OPENCODE), None);
+}
