@@ -73,6 +73,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   branch, stacked on M2's. Done: S1 (native sessions in the Sessions list and Ctrl+K, titles), S2's `/sessions`
   picker and slash menu, S6 (earlier pages), S5 (background shells), S3 (undo and redo; E1: copies of edited files), S4 (the
   turn's diff). Left: custom commands (E4 open).
+- **Native agent: the gateway session header** (owner, 2026-12-19, from the Magic Context research). Done on its
+  own branch, after M3's: every native session sends `model-gateway-session` with its id. Not measured yet: compare
+  cache writes and reads on a second turn in the Context panel. A follow-up the research suggests and the owner has
+  not asked for: hand a Claude tab over only when its cache is cold or near 160K, about 1 to 2 days.
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
