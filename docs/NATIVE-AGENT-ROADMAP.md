@@ -209,6 +209,14 @@ can use. Items inside a milestone are in order.
 - **S4 done:** the Files panel shows what the newest prompt's turn changed, from the files kept for
   undo against the files now, as unified patches. It is read at each turn's end, on Refresh, and
   after an undo or redo. Changes made by commands are not in it.
+- **S2 done:** custom commands come from Claude Code's folders (E4, owner 2026-12-19:
+  `~/.claude/commands` and the project's `.claude/commands`, so the same files serve Claude tabs).
+  A command is its file name; the project's hides the user's; a subfolder shows in its
+  description. `description` and `argument-hint` are read from the front matter; `$ARGUMENTS` and
+  `$1` to `$9` take what follows; a body with neither gets the arguments added at its end.
+  Claude Code's `!` commands and `@` files stay text, since they would run or read without asking.
+  The files are read when the tab opens and after each turn. Agents and skills use the same
+  folders when M4 and M5 get to them.
 - S3 is the item most able to lose work. Its tests come first: a file changed by hand between the
   turn and the undo is never overwritten without saying so; Redo after a restart; a file the turn
   created is removed, one it deleted comes back.
@@ -334,7 +342,7 @@ decision, after M6's headless binary.
 | E1 | How undo restores files | (a) before-images of files Write and Edit touched; (b) a shadow git snapshot of the folder per turn, as OpenCode does | **(a).** No git needed, small, exact for the tools. Its gap (Bash changes) is said on the card. Look at (b) only if the gap bites. **Owner chose this, 2026-12-19.** |
 | E2 | Compaction of our own | (a) borrow oi-kit's in M5; (b) handover in place only | **Decide at the end of M4** from use. If asked now: **(a)**, since a compacted session keeps its file, title and undo history. |
 | E3 | How far Always goes | (a) command prefixes and path globs, never a dangerous or unparsed command; (b) also a per-tab "allow everything in this folder" | **(a)**, plus one switch per tab: allow Write and Edit inside the tab's folder. No allow-all for commands. **Owner chose this, 2026-12-19.** |
-| E4 | Where agents, commands and skills live | (a) Claude Code's folders (`.claude/agents`, `.claude/commands`, `.claude/skills`, user and project); (b) OpenCode's; (c) our own | **(a).** The owner's Claude tabs already use them, and the file shapes are close to what is needed. |
+| E4 | Where agents, commands and skills live | (a) Claude Code's folders (`.claude/agents`, `.claude/commands`, `.claude/skills`, user and project); (b) OpenCode's; (c) our own | **(a).** The owner's Claude tabs already use them, and the file shapes are close to what is needed. **Owner chose this, 2026-12-19.** |
 | E5 | MCP config | (a) a global list in Switch's own config, plus the project's `.mcp.json` with approval per server; (b) read OpenCode's config live | **(a)**, with a one-time import from OpenCode's. A project file must never start a server unasked. |
 | E6 | Old OpenCode history | (a) one-off import through the running server; (b) leave it in OpenCode | **(a)**, read-only until continued, no syncing afterwards. Cut it if the owner has nothing there he wants. |
 | E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The OpenCode terminal tab stays in any case; it is small. |
