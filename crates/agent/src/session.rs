@@ -237,7 +237,7 @@ impl Session {
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
-        let client = provider::build(&config)?;
+        let client = provider::build_for_session(&config, &id)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
@@ -374,8 +374,11 @@ impl Session {
         }
         let inner = self.inner.clone();
         crate::runtime::get().spawn(async move {
+            // Its own client, outside the conversation's: under the session's name, this one-off
+            // history would end the gateway's kept process and its cache.
+            let Ok(client) = provider::build(&inner.config) else { return };
             let ask = Message::user().with_text(prompt);
-            let Ok((reply, _)) = inner.client.provider.complete(&inner.client.model, TITLER, &[ask], &[]).await else {
+            let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
                 return;
             };
             let Some(title) = clean_title(&reply.as_concat_text()) else { return };

@@ -94,6 +94,13 @@ are on the table. Whether to go on and retire OpenCode is decided from those num
 - **R** Caching: `cache_control` is ignored; the CLI caches on its own, and the Messages route
   reports `cache_creation_input_tokens` and `cache_read_input_tokens`. So the reason to prefer the
   Anthropic format for Claude through this gateway is the usage and thinking fields, not caching.
+- **R** Kept conversations (claude-workers #53, 2026-12-19): a request with the
+  `model-gateway-session` header keeps one Claude process per conversation, so the history stays
+  cached from one user turn to the next. Claude models only; GPT through Codex still starts cold.
+  Any change to earlier history, the system prompt, the tool list or the options (model, effort,
+  `max_tokens`) restarts the process and rewrites the cache, and so does a steer; an idle process
+  ends after 30 minutes. Every native session sends its id in it; the title request does not,
+  since its one-message history would end the kept process.
 - **R** Thinking and effort: a request that names no effort, and no `thinking`, runs with thinking
   off (`MAX_THINKING_TOKENS=0`) unless the gateway has `--effort`. We always send an effort.
 - **R** `max_tokens` below 32000 cuts the visible answer at about four characters a token. We send

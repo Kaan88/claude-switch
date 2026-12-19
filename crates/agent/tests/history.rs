@@ -318,9 +318,12 @@ fn a_session_names_itself_once_from_the_first_prompt() {
     assert_eq!(title, "Fix the lexer's number parsing");
     assert_eq!(s.title().as_deref(), Some("Fix the lexer's number parsing"));
 
-    // One request with no tools, the first prompt in it.
+    // One request with no tools, the first prompt in it, and outside the conversation: the
+    // gateway keeps the conversation's process only for requests that name it.
     let requests = model.model_requests();
     assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].header("model-gateway-session"), Some("sess-1"));
+    assert_eq!(requests[1].header("model-gateway-session"), None);
     let body = requests[1].json();
     assert!(body["tools"].as_array().is_none_or(|t| t.is_empty()), "{body}");
     assert!(body["messages"].to_string().contains("reads 1e5 as two tokens"));
@@ -355,4 +358,33 @@ fn a_rename_wins_over_the_models_title() {
         .unwrap();
     let (s, _wake) = session(&model, &file);
     assert_eq!(s.title().as_deref(), Some("My name"));
+}
+
+#[test]
+fn every_turn_names_its_conversation_to_the_gateway_in_both_formats() {
+    let dir = Dir::new("session-header");
+    for format in [Format::Anthropic, Format::OpenAi] {
+        let turn = |t: &str| match format {
+            Format::Anthropic => fake::anthropic_turn(&[t], &[], Tokens::default()),
+            Format::OpenAi => fake::openai_turn(&[t], &[], None),
+        };
+        let model = FakeModel::start(vec![turn("one"), turn("two")]);
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let config = Config::new(format, &model.url, Secret::new("k"), "sonnet");
+        let file = dir.0.join(format!("{format:?}.jsonl"));
+        let s = Session::open_file("ses_01 odd/id", config, &file, wake).unwrap();
+        s.send("a");
+        idle(&s, &rx);
+        s.send("b");
+        idle(&s, &rx);
+        let requests = model.model_requests();
+        assert_eq!(requests.len(), 2);
+        for r in &requests {
+            assert_eq!(r.header("model-gateway-session"), Some("ses_01-odd-id"), "{format:?}");
+        }
+    }
 }
