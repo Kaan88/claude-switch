@@ -157,7 +157,7 @@ can use. Items inside a milestone are in order.
 | P6 | To-dos and Tasks (done: `TodoWrite`, the Tasks panel shows its newest list) | 1 |
 | P7 | Provider profiles, model picker, effort variants (done: every endpoint's models in the picker with the effort levels the gateway lists; a pick reopens the session on the new model once the turn is over) | 4 |
 | P8 | Pictures in prompts (done: Attach and paste in a native tab; kept in the history as Claude Code writes them) | 1.5 |
-| P9 | Context and cost panel | 1 |
+| P9 | Context and cost panel (done: the step's tokens, and the cost as an estimate from oi-kit's catalogue prices, or "unknown" when it has none, E9 as the owner chose) | 1 |
 | P10 | Notifications (done: questions and turn ends mark the tab; seen marks kept over a restart, and a closed tab's questions ask again) | 1 |
 
 - **Ends when** the owner gives a native tab a job, allows `cargo` once with Always, walks away, and
@@ -312,7 +312,7 @@ decision, after M6's headless binary.
 | E6 | Old OpenCode history | (a) one-off import through the running server; (b) leave it in OpenCode | **(a)**, read-only until continued, no syncing afterwards. Cut it if the owner has nothing there he wants. |
 | E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The OpenCode terminal tab stays in any case; it is small. |
 | E8 | Web search | (a) none built in; (b) a built-in tool with a search key | **(a).** An MCP server covers it. |
-| E9 | Cost shown | (a) tokens always, cost when oi-kit's catalogue has a price; (b) tokens only | **(a)**, marked as an estimate. |
+| E9 | Cost shown | (a) tokens always, cost when oi-kit's catalogue has a price; (b) tokens only | **(a)**, marked as an estimate.  **Owner chose this, 2026-12-19.** |
 | E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. |
 | E11 | Sandboxing | (a) parked; (b) in M6 | **(a).** Come back to it if rules and asking prove too noisy or too weak. |
 | E12 | Milestone order | as written, or M4 before M3 if workers and subagents matter more than undo | **As written.** M3 makes it a daily tab; M4 is larger and riskier. |

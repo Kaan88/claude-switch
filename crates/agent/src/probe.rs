@@ -138,3 +138,40 @@ mod picture_tests {
         assert_eq!(takes_pictures(Format::OpenAi, "no-such-model-xyz"), None);
     }
 }
+
+/// A call's cost in US dollars, estimated from oi-kit's catalogue prices for the model (long
+/// context rates included); `None` when the catalogue has no price for it (decision E9: shown
+/// as an estimate).
+pub fn estimate_cost(format: Format, model: &str, usage: &crate::Usage) -> Option<f64> {
+    use oi_kit_provider_types::canonical::{CanonicalModelRegistry, map_to_canonical_model};
+    use oi_kit_provider_types::conversation::token_usage::Usage;
+    let catalogue = match format {
+        Format::Anthropic => "anthropic",
+        Format::OpenAi => "openai",
+    };
+    let registry = CanonicalModelRegistry::bundled().ok()?;
+    let id = map_to_canonical_model(catalogue, model, &registry)?;
+    let (provider, name) = id.split_once('/')?;
+    let n = |v: u64| Some(i64::try_from(v).unwrap_or(i64::MAX));
+    let usage = Usage {
+        input_tokens: n(usage.input),
+        output_tokens: n(usage.output),
+        total_tokens: n(usage.input.saturating_add(usage.output)),
+        cache_read_input_tokens: n(usage.cache_read),
+        cache_write_input_tokens: n(usage.cache_write),
+    };
+    registry.get(provider, name)?.cost.estimate_cost(&usage).filter(|c| c.is_finite() && *c >= 0.0)
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    #[test]
+    fn a_known_model_has_a_cost_and_an_unknown_one_none() {
+        let usage = crate::Usage { input: 1_000_000, output: 100_000, cache_read: 0, cache_write: 0 };
+        let cost = estimate_cost(Format::Anthropic, "claude-sonnet-4-5", &usage).unwrap();
+        assert!(cost > 0.5 && cost < 50.0, "{cost}");
+        assert_eq!(estimate_cost(Format::OpenAi, "gateway-only-name", &usage), None);
+    }
+}

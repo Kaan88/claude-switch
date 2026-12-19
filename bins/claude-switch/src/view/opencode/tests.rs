@@ -2699,6 +2699,7 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
             root_cost_nanos: 120_000_000,
             descendant_cost_nanos: 0,
             descendant_count: 0,
+            estimated: None,
         },
         mcp: McpLoadState::Ready(vec![McpServer { name: "github".into(), title: None, status: McpStatus::Connected }]),
         todos: vec![TodoItem { content: "Check diff overlay".into(), status: TodoStatus::InProgress }],
