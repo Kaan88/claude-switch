@@ -110,6 +110,18 @@ This makes an **almost feature-complete test build**, which the owner wants firs
 stable version: the memory round, the comparison with OpenCode 2.6's Rust desktop app and the code to
 borrow are in `OPENCODE-BORROW.md`, with a Fable research pass before they start.
 
+**The test is real work** (owner, 2026-12-20): the development of Switch itself goes on in a native tab of the test
+build. What that needs, to be checked before the move:
+
+- a handover from the Claude tab into a native tab ("In native agent"), Claude and GPT through the gateway;
+- the claude-workers bridge, with jobs of up to 4 hours: started, messaged, cancelled, and the agent woken by their
+  answers (a call to an MCP server ends after 10 minutes today);
+- subagents on another model, skills, the global and project instructions;
+- the owner's standing rules for Switch: they are in Claude Code's memory folder, which native tabs do not read, so
+  they go into this repository's `AGENTS.md`;
+- the test build in a folder of its own, so that building Switch never replaces or ends the running one;
+- the way back: the session handed over to a Claude tab if the test build fails.
+
 ### After native tabs are stable on Windows
 
 | | Item | State |
