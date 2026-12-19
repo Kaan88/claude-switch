@@ -1,0 +1,144 @@
+//! Grep: a regular expression searched for in files, in process (no `rg` to install), honouring
+//! `.gitignore`.
+
+use grep_regex::RegexMatcherBuilder;
+use grep_searcher::sinks::UTF8;
+use grep_searcher::{BinaryDetection, SearcherBuilder};
+use serde_json::{Value, json};
+
+use super::glob::walker;
+use super::{Context, Handler, Output, cap, flag, number, shown, string};
+
+pub const MAX_OUTPUT: usize = 30_000;
+
+pub struct Grep;
+
+impl Handler for Grep {
+    fn name(&self) -> &'static str {
+        "Grep"
+    }
+
+    fn description(&self) -> &'static str {
+        "Searches file contents with a regular expression (Rust regex syntax, like ripgrep). path is a file \
+         or folder (default: the working folder); glob limits the files searched (e.g. *.rs). output_mode is \
+         files_with_matches (default: the paths), content (the matching lines) or count. -i ignores case; \
+         -n shows line numbers in content mode (on by default). head_limit keeps the first N entries. \
+         Files ignored by .gitignore are left out."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "The regular expression to search for"},
+                "path": {"type": "string", "description": "File or folder to search (default: the working folder)"},
+                "glob": {"type": "string", "description": "Only files whose name matches this glob"},
+                "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"]},
+                "-i": {"type": "boolean", "description": "Ignore case"},
+                "-n": {"type": "boolean", "description": "Show line numbers (content mode)"},
+                "head_limit": {"type": "integer", "description": "Keep only the first N entries"}
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        })
+    }
+
+    fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
+        let pattern = string(input, "pattern").ok_or("pattern is required.")?;
+        let root = cx.resolve(string(input, "path").unwrap_or("."));
+        if !root.exists() {
+            return Err(format!("{} does not exist.", shown(&root)));
+        }
+        let mode = string(input, "output_mode").unwrap_or("files_with_matches");
+        if !matches!(mode, "content" | "files_with_matches" | "count") {
+            return Err(format!("output_mode {mode} is not one of content, files_with_matches, count."));
+        }
+        let numbers = flag(input, "-n").unwrap_or(true);
+        let limit = number(input, "head_limit").map(|n| n as usize).filter(|n| *n > 0);
+        let matcher = RegexMatcherBuilder::new()
+            .case_insensitive(flag(input, "-i").unwrap_or(false))
+            .build(pattern)
+            .map_err(|e| format!("Not a valid regular expression: {e}"))?;
+        let only = match string(input, "glob") {
+            Some(g) => Some(
+                globset::GlobBuilder::new(&g.replace('\\', "/"))
+                    .case_insensitive(cfg!(windows))
+                    .build()
+                    .map_err(|e| format!("Not a valid glob: {e}"))?
+                    .compile_matcher(),
+            ),
+            None => None,
+        };
+        let mut searcher = SearcherBuilder::new().binary_detection(BinaryDetection::quit(0)).line_number(true).build();
+        let mut entries: Vec<String> = Vec::new();
+        let mut size = 0;
+        let full = |entries: &Vec<String>, size: usize| limit.is_some_and(|l| entries.len() >= l) || size > MAX_OUTPUT;
+        for entry in walker(&root).build().flatten() {
+            if full(&entries, size) {
+                break;
+            }
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(only) = &only {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+                if !only.is_match(&name) && !only.is_match(&rel) {
+                    continue;
+                }
+            }
+            let mut lines: Vec<String> = Vec::new();
+            let mut count = 0usize;
+            let result = searcher.search_path(
+                &matcher,
+                path,
+                UTF8(|line_no, line| {
+                    count += 1;
+                    if mode == "content" {
+                        let line = line.trim_end_matches(['\n', '\r']);
+                        lines.push(if numbers {
+                            format!("{}:{line_no}:{line}", shown(path))
+                        } else {
+                            format!("{}:{line}", shown(path))
+                        });
+                    }
+                    // For the list of files one match is enough.
+                    Ok(mode != "files_with_matches")
+                }),
+            );
+            if result.is_err() || count == 0 {
+                continue;
+            }
+            match mode {
+                "content" => {
+                    for l in lines {
+                        if full(&entries, size) {
+                            break;
+                        }
+                        size += l.len() + 1;
+                        entries.push(l);
+                    }
+                }
+                "count" => {
+                    let l = format!("{}:{count}", shown(path));
+                    size += l.len() + 1;
+                    entries.push(l);
+                }
+                _ => {
+                    let l = shown(path);
+                    size += l.len() + 1;
+                    entries.push(l);
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Ok("No matches found.".into());
+        }
+        let mut out = entries.join("\n");
+        if limit.is_some_and(|l| entries.len() >= l) {
+            out.push_str(&format!("\n[First {} entries shown (head_limit).]", entries.len()));
+        }
+        Ok(cap(out, MAX_OUTPUT))
+    }
+}

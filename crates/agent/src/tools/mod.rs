@@ -1,0 +1,175 @@
+//! The agent's tools, under Claude Code's names and input shapes (docs/NATIVE-AGENT-PLAN.md,
+//! section 5), so Switch's cards and its handover read their calls as they read Claude Code's.
+//! One fixed list for the whole session: the gateway starts a fresh run when the list changes.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use oi_kit_agent::operation::Emitter;
+use oi_kit_agent::tool::ToolProvider;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, JsonObject, Tool};
+use serde_json::Value;
+
+use crate::store::Loaded;
+
+mod glob;
+mod grep;
+mod read;
+
+pub use glob::Glob;
+pub use grep::Grep;
+pub use read::Read;
+
+/// Output of one call. `Err` is shown to the model as the call's error.
+pub type Output = std::result::Result<String, String>;
+
+/// What the tools of one session share: the folder, and what was read (for Write and Edit).
+pub struct Context {
+    pub cwd: PathBuf,
+    read: Mutex<HashMap<PathBuf, Stamp>>,
+}
+
+/// A file as it was when read: its size and modification time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    pub fn of(path: &Path) -> Option<Stamp> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(Stamp { len: m.len(), modified: m.modified().ok() })
+    }
+}
+
+impl Context {
+    pub fn new(cwd: PathBuf) -> Context {
+        Context { cwd, read: Mutex::default() }
+    }
+
+    /// An absolute path, or one taken from the tab's folder.
+    pub fn resolve(&self, path: &str) -> PathBuf {
+        let p = Path::new(path);
+        if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) }
+    }
+
+    pub fn note_read(&self, path: &Path) {
+        if let Some(stamp) = Stamp::of(path) {
+            self.read.lock().unwrap().insert(path.to_path_buf(), stamp);
+        }
+    }
+
+    /// The stamp recorded when the file was last read, if it was.
+    pub fn read_stamp(&self, path: &Path) -> Option<Stamp> {
+        self.read.lock().unwrap().get(path).copied()
+    }
+}
+
+/// One tool: its definition and what a call does. Calls that block run on the blocking pool.
+pub trait Handler: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str;
+    /// The JSON schema of the input. The same text on every request.
+    fn schema(&self) -> Value;
+    fn call(&self, cx: &Context, input: &JsonObject) -> Output;
+}
+
+/// The tools as an oi-kit tool provider.
+pub struct Tools {
+    cx: Arc<Context>,
+    handlers: Vec<Arc<dyn Handler>>,
+    definitions: Vec<Tool>,
+}
+
+impl Tools {
+    pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>) -> Tools {
+        let definitions = handlers
+            .iter()
+            .map(|h| {
+                let Value::Object(schema) = h.schema() else { panic!("{} schema is an object", h.name()) };
+                Tool::new(h.name(), h.description(), Arc::new(schema))
+            })
+            .collect();
+        Tools { cx, handlers, definitions }
+    }
+
+    /// The read-only tools (N3).
+    pub fn reading(cx: Arc<Context>) -> Tools {
+        Tools::new(cx, vec![Arc::new(read::Read), Arc::new(grep::Grep), Arc::new(glob::Glob)])
+    }
+}
+
+#[async_trait]
+impl ToolProvider<Loaded> for Tools {
+    async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
+        Ok(self.definitions.clone())
+    }
+
+    async fn call(
+        &self,
+        _session: &Loaded,
+        _request_id: &str,
+        call: CallToolRequestParams,
+        _emit: &Emitter,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        let Some(handler) = self.handlers.iter().find(|h| h.name() == call.name).cloned() else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!("No tool named {}.", call.name))]));
+        };
+        let cx = self.cx.clone();
+        let input = call.arguments.unwrap_or_default();
+        let output = tokio::task::spawn_blocking(move || handler.call(&cx, &input))
+            .await
+            .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));
+        Ok(match output {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+        })
+    }
+}
+
+/// A string field of the input.
+pub fn string<'a>(input: &'a JsonObject, key: &str) -> Option<&'a str> {
+    input.get(key).and_then(Value::as_str)
+}
+
+/// A whole-number field of the input; models send numbers as strings now and then.
+pub fn number(input: &JsonObject, key: &str) -> Option<u64> {
+    match input.get(key)? {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+pub fn flag(input: &JsonObject, key: &str) -> Option<bool> {
+    match input.get(key)? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Cuts text to `max` characters, saying how much was left out.
+pub fn cap(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let dropped = text.len() - end;
+    text.truncate(end);
+    text.push_str(&format!("\n\n[Output cut: {dropped} more bytes not shown]"));
+    text
+}
+
+/// A path as shown to the model: with the system's separators.
+pub fn shown(path: &Path) -> String {
+    path.display().to_string()
+}

@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 to N2 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N3 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -340,6 +340,13 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 - **CI:** unit tests on a temporary tree per tool: caps, `.gitignore`, binary files, a path with
   spaces and non-ASCII, Windows separators and drive letters, a symlink out of the tree. One loop
   test with the fake: the model calls Read, gets the result, answers.
+- **Outcome (2026-12-19).** `tools/read.rs`, `grep.rs`, `glob.rs` on ripgrep's own crates
+  (`ignore`, `globset`, `grep-regex`, `grep-searcher`), in Claude Code's names and inputs; Read
+  numbers lines as `cat -n` does and pages past 2000 lines or 256 KiB. Thirteen tests, including a
+  call to a tool the agent lacks, the turn limit, and the tool list the same text on every request
+  of a turn. A 409 from the gateway (a follow-up naming another run's calls) ends the turn with
+  its words, but only after oi-kit's three tries: oi-kit 0.1.0-alpha.16 tries every 4xx answer
+  but a refused key or a full context again and has no setting against it (about 7 s lost).
 
 ### N4. Write, Edit, Bash and asking first (3 to 4 days)
 

@@ -1,0 +1,81 @@
+//! Glob: files whose path matches a pattern, newest first, honouring `.gitignore`.
+
+use std::time::SystemTime;
+
+use globset::GlobBuilder;
+use serde_json::{Value, json};
+
+use super::{Context, Handler, Output, shown, string};
+
+pub const MAX_PATHS: usize = 200;
+
+pub struct Glob;
+
+impl Handler for Glob {
+    fn name(&self) -> &'static str {
+        "Glob"
+    }
+
+    fn description(&self) -> &'static str {
+        "Finds files by name pattern (glob syntax such as **/*.rs or src/**/test_*.py), searching path \
+         (default: the working folder). Files ignored by .gitignore are left out. Returns absolute paths, \
+         newest first, at most 200."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "The glob pattern to match"},
+                "path": {"type": "string", "description": "The folder to search in (default: the working folder)"}
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        })
+    }
+
+    fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
+        let pattern = string(input, "pattern").ok_or("pattern is required.")?;
+        let root = cx.resolve(string(input, "path").unwrap_or("."));
+        if !root.is_dir() {
+            return Err(format!("{} is not a folder.", shown(&root)));
+        }
+        let pattern = pattern.replace('\\', "/");
+        let matcher = GlobBuilder::new(&pattern)
+            .literal_separator(true)
+            .case_insensitive(cfg!(windows))
+            .build()
+            .map_err(|e| format!("Not a valid pattern: {e}"))?
+            .compile_matcher();
+        let mut found: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
+        for entry in walker(&root).build().flatten() {
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(&root) else { continue };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if matcher.is_match(&rel) {
+                let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+                found.push((modified, entry.into_path()));
+            }
+        }
+        if found.is_empty() {
+            return Ok("No files found.".into());
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let total = found.len();
+        let mut out: Vec<String> = found.into_iter().take(MAX_PATHS).map(|(_, p)| shown(&p)).collect();
+        if total > MAX_PATHS {
+            out.push(format!("[{} more files not shown: narrow the pattern or the path.]", total - MAX_PATHS));
+        }
+        Ok(out.join("\n"))
+    }
+}
+
+/// A walk of the tree as Grep and Glob see it: `.gitignore` and `.ignore` honoured, hidden files
+/// included (dotfiles are often what is asked for), `.git` left out, symlinks not followed.
+pub fn walker(root: &std::path::Path) -> ignore::WalkBuilder {
+    let mut w = ignore::WalkBuilder::new(root);
+    w.hidden(false).follow_links(false).require_git(false).filter_entry(|e| e.file_name() != ".git");
+    w
+}
