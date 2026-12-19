@@ -935,6 +935,10 @@ fn native_of(row: &Value) -> Option<Entry> {
         endpoint: text("endpoint")?,
         model: text("model")?,
         edits: row["edits"] == true,
+        effort: row["effort"]
+            .as_str()
+            .filter(|e| claude_switch_core::config::NATIVE_EFFORTS.contains(e))
+            .map(str::to_owned),
     };
     cwd.is_absolute().then(|| Entry::native(cwd, active, native, read_requests(row), offered_of(row)))
 }
@@ -960,6 +964,9 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                     });
                     if native.edits {
                         obj["edits"] = json!(true);
+                    }
+                    if let Some(effort) = &native.effort {
+                        obj["effort"] = json!(effort);
                     }
                     write_requests(&mut obj, &row.native_requests);
                     obj
