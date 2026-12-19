@@ -113,6 +113,7 @@ impl NativePort {
             }],
             ..Status::default()
         };
+        status.title = session.title();
         status.panels.mcp = McpLoadState::Ready(Vec::new());
         status.panels.context.limit = context_window;
         let inner = Inner {
@@ -444,6 +445,10 @@ impl Inner {
                     self.set_outgoing(&id, text, SendState::Held);
                 }
             }
+            Event::Title(title) => {
+                self.status.title = Some(title);
+                self.status_changed = true;
+            }
             Event::Idle(end) => {
                 self.status.run = RunState::Idle;
                 let full = matches!(end, End::Failed { kind: Failure::ContextFull, .. });
@@ -451,7 +456,8 @@ impl Inner {
                 self.status.asks.clear();
                 self.forms.clear();
                 match end {
-                    End::Done | End::Stopped => {}
+                    End::Done => self.session.name_itself(),
+                    End::Stopped => {}
                     End::TurnLimit => {
                         self.notice("The turn stopped at its limit of model calls. Send a message to go on.")
                     }

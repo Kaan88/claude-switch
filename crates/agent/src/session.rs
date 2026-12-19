@@ -2,6 +2,7 @@
 //! woken when there are events. The turn runs as one task on the agent runtime.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use oi_kit_agent::events::AgentEvent;
@@ -29,6 +30,42 @@ use crate::tools::{Context, Tools};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+const TITLER: &str = "You name chat sessions. Reply with a title for the conversation that starts with the \
+user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
+nothing else.";
+
+/// The first prompt's text, cut to a few thousand characters: all a title needs.
+fn first_prompt(conversation: &Conversation) -> Option<String> {
+    let first = conversation.messages().iter().find(|m| m.role == rmcp::model::Role::User)?;
+    let text: String = first
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            MessageContent::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(4000).collect())
+}
+
+/// The model's answer as one short line: no quotes, no "Title:", at most 80 characters.
+pub(crate) fn clean_title(answer: &str) -> Option<String> {
+    let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.strip_prefix("Title:").unwrap_or(line).trim();
+    let line = line.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '“' | '”' | '.') || c.is_whitespace());
+    if line.is_empty() {
+        return None;
+    }
+    let mut out: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        out = out.trim_end().to_owned();
+        out.push('…');
+    }
+    Some(out)
+}
+
 pub struct Session {
     inner: Arc<Inner>,
 }
@@ -41,6 +78,9 @@ struct Inner {
     tools: Arc<Tools>,
     events: Events,
     state: Arc<Mutex<State>>,
+    file: Option<Arc<History>>,
+    /// A title request is out or done: asked once per session.
+    titling: AtomicBool,
 }
 
 #[derive(Default)]
@@ -167,7 +207,7 @@ impl Session {
         }
         let client = provider::build(&config)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
-        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file);
+        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let tools = Arc::new(Tools::all(Arc::new(Context::new(config.cwd.clone())), config.shell_env_remove.clone()));
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
@@ -175,11 +215,39 @@ impl Session {
         let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), ..State::default() };
         events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
         let state = Arc::new(Mutex::new(state));
-        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state }) })
+        let titling = AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some()));
+        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state, file, titling }) })
     }
 
     pub fn id(&self) -> &str {
         &self.inner.id
+    }
+
+    /// The saved session's title, if it has one.
+    pub fn title(&self) -> Option<String> {
+        self.inner.file.as_ref().and_then(|f| f.title())
+    }
+
+    /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
+    /// it in the history (`Event::Title` when it comes). Nothing for a session kept in memory,
+    /// one that has a title, or one with no prompt yet. A failed request leaves it untitled.
+    pub fn name_itself(&self) {
+        let Some(file) = self.inner.file.clone() else { return };
+        let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
+        if self.inner.titling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.inner.clone();
+        crate::runtime::get().spawn(async move {
+            let ask = Message::user().with_text(prompt);
+            let Ok((reply, _)) = inner.client.provider.complete(&inner.client.model, TITLER, &[ask], &[]).await else {
+                return;
+            };
+            let Some(title) = clean_title(&reply.as_concat_text()) else { return };
+            if file.set_title(&title).is_ok() {
+                inner.events.push([Event::Title(title)]);
+            }
+        });
     }
 
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
