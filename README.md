@@ -97,6 +97,13 @@ The [guide](https://github.com/Kaan88/claude-switch/wiki) covers everything in d
 | [Keyboard shortcuts](https://github.com/Kaan88/claude-switch/wiki/Keyboard-shortcuts) | All shortcuts in one place |
 | [Troubleshooting](https://github.com/Kaan88/claude-switch/wiki/Troubleshooting) | Known limits and fixes |
 
+### The native agent tab (experimental)
+
+**New native agent tab…** in the ⋯ menu opens a coding agent built into Claude Switch, with no
+Node or Bun process behind it. It talks to a model endpoint you add in Settings › Native agent,
+such as a gateway, or your ChatGPT plan through OpenAI's sign-in. OpenCode tabs stay as they are.
+[docs/NATIVE-AGENT.md](docs/NATIVE-AGENT.md) covers its tools, settings and what it sends where.
+
 ### `/switch-compact` inside Claude Code
 
 The installer can add Claude Switch to `PATH` (on by default). Then register this repository's
@@ -126,6 +133,9 @@ Claude Switch has no telemetry. Some things run on their own, each with a settin
 - **Handovers, Suggest names and search by meaning** send conversation excerpts to a model: by
   default Claude (Haiku) on your own account, which already holds the conversation; to OpenCode or
   claude-workers only if you turned them on. The guide says exactly what each one sends.
+- **Native agent tabs** send each turn to the endpoint you added, and web searches to the search
+  provider you added, each search only after you allow it. Keys and the ChatGPT sign-in stay in
+  the system's credential store.
 
 Claude Code, Claude Desktop and OpenCode use their own network connections when you run them.
 
