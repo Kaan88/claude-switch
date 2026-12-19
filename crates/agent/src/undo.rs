@@ -230,7 +230,7 @@ impl Undo {
     /// time only.
     pub fn before_change(&self, anchor: &str, path: &Path) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        if state.entries.iter().any(|e| e.anchor == anchor && e.path == path) {
+        if state.entries.iter().any(|e| e.anchor == anchor && same_file(&e.path, path)) {
             return Ok(());
         }
         let before = match std::fs::read(path) {
@@ -249,57 +249,85 @@ impl Undo {
         let mut state = self.state.lock().unwrap();
         let after = Sum::of(path);
         let _ = self.log(&json!({"anchor": anchor, "path": path, "after": Sum::to_json(after)}));
-        if let Some(e) = state.entries.iter_mut().find(|e| e.anchor == anchor && e.path == path) {
+        if let Some(e) = state.entries.iter_mut().find(|e| e.anchor == anchor && same_file(&e.path, path)) {
             e.after = after;
         }
     }
 
     /// Undoes to `message_id`, the first of `anchors` (the prompts from it on, oldest first). With
     /// `files`, puts the files back; without, only the conversation is hidden.
+    ///
+    /// The plan, with a copy of every file it will replace, is saved before the first file is
+    /// touched, so a failure or a crash part way leaves a staged undo that Redo can take back. A
+    /// file that cannot be put back is left as it is and listed as kept.
     pub fn stage(&self, message_id: &str, anchors: &[String], files: bool) -> Result<Staged, String> {
         let mut state = self.state.lock().unwrap();
         if state.staged.is_some() {
             return Err("An undo is already staged: redo it or send a new prompt first.".into());
         }
-        let mut out = Vec::new();
+        let mut plan: Vec<(StagedFile, Option<Vec<u8>>)> = Vec::new();
         if files {
             // Each file once: back to before the earliest undone turn that touched it, if it is as
-            // the latest left it.
+            // the latest left it and nobody changed it between the undone turns either.
             let mut paths: Vec<PathBuf> = Vec::new();
             for a in anchors {
                 for e in state.entries.iter().filter(|e| &e.anchor == a) {
-                    if !paths.contains(&e.path) {
+                    if !paths.iter().any(|p| same_file(p, &e.path)) {
                         paths.push(e.path.clone());
                     }
                 }
             }
             for path in paths {
-                let touched: Vec<&Entry> = anchors
+                let touched: Vec<Entry> = anchors
                     .iter()
-                    .filter_map(|a| state.entries.iter().find(|e| &e.anchor == a && e.path == path))
+                    .filter_map(|a| state.entries.iter().find(|e| &e.anchor == a && same_file(&e.path, &path)))
+                    .cloned()
                     .collect();
-                let (first, last) = (touched[0].clone(), touched[touched.len() - 1].clone());
-                let now = std::fs::read(&path).ok();
+                let kept = |path: PathBuf| StagedFile {
+                    path,
+                    change: FileChange::Kept,
+                    additions: 0,
+                    deletions: 0,
+                    redo: None,
+                    left: None,
+                };
+                let (first, last) = (&touched[0], &touched[touched.len() - 1]);
+                let now = match std::fs::read(&path) {
+                    Ok(b) => Some(b),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    // Locked or unreadable: not "no file", so left alone.
+                    Err(_) => {
+                        plan.push((kept(path), None));
+                        continue;
+                    }
+                };
+                // Each later turn must have started from what the one before it left: otherwise
+                // the file was changed by hand in between, and that change would be lost.
+                let unbroken = touched.windows(2).all(|w| {
+                    let started = match &w[1].before {
+                        Some(name) => std::fs::read(self.blob_path(name)).ok().map(|b| Some(Sum::of_bytes(&b))),
+                        None => Some(None),
+                    };
+                    started == Some(w[0].after)
+                });
                 let target = match &first.before {
-                    Some(name) => Some(std::fs::read(self.blob_path(name)).map_err(io)?),
+                    Some(name) => match std::fs::read(self.blob_path(name)) {
+                        Ok(b) => Some(b),
+                        Err(_) => {
+                            plan.push((kept(path), None));
+                            continue;
+                        }
+                    },
                     None => None,
                 };
-                if now.as_deref().map(Sum::of_bytes) != last.after {
-                    out.push(StagedFile {
-                        path,
-                        change: FileChange::Kept,
-                        additions: 0,
-                        deletions: 0,
-                        redo: None,
-                        left: None,
-                    });
+                if now.as_deref().map(Sum::of_bytes) != last.after || !unbroken {
+                    plan.push((kept(path), None));
                     continue;
                 }
                 let redo = match &now {
                     Some(bytes) => Some(self.keep(&mut state, bytes)?),
                     None => None,
                 };
-                put(&path, target.as_deref())?;
                 let (additions, deletions) =
                     lines_changed(now.as_deref().unwrap_or_default(), target.as_deref().unwrap_or_default());
                 let change = match (&now, &target) {
@@ -307,20 +335,45 @@ impl Undo {
                     (None, Some(_)) => FileChange::Recreated,
                     _ => FileChange::Restored,
                 };
-                out.push(StagedFile {
-                    path,
-                    change,
-                    additions,
-                    deletions,
-                    redo,
-                    left: target.as_deref().map(Sum::of_bytes),
-                });
+                let left = target.as_deref().map(Sum::of_bytes);
+                plan.push((
+                    StagedFile { path, change, additions, deletions, redo, left },
+                    Some(target.unwrap_or_default()),
+                ));
             }
         }
-        let staged = Staged { message_id: message_id.to_owned(), files: out };
+        let mut staged =
+            Staged { message_id: message_id.to_owned(), files: plan.iter().map(|(f, _)| f.clone()).collect() };
         self.save_staged(Some(&staged))?;
+        let mut failed = false;
+        for (i, (f, target)) in plan.iter().enumerate() {
+            let Some(target) = target else { continue };
+            let bytes = (f.change != FileChange::Removed).then_some(target.as_slice());
+            if put(&f.path, bytes).is_err() {
+                // Not put back: the file still holds the turn's version, so Redo has nothing to do.
+                let file = &mut staged.files[i];
+                if let Some(name) = file.redo.take() {
+                    let _ = std::fs::remove_file(self.blob_path(&name));
+                }
+                file.change = FileChange::Kept;
+                file.left = None;
+                failed = true;
+            }
+        }
+        if failed {
+            self.save_staged(Some(&staged))?;
+        }
         state.staged = Some(staged.clone());
         Ok(staged)
+    }
+
+    /// A staged undo whose prompt is no longer in the conversation (it was made final, and the
+    /// app stopped before this folder knew): dropped, so Redo cannot put back turns that are gone.
+    pub fn forget_staged_unless(&self, present: impl Fn(&str) -> bool) {
+        let gone = self.state.lock().unwrap().staged.as_ref().is_some_and(|s| !present(&s.message_id));
+        if gone {
+            let _ = self.commit(&[]);
+        }
     }
 
     fn save_staged(&self, staged: Option<&Staged>) -> Result<(), String> {
@@ -408,6 +461,27 @@ impl Undo {
         std::fs::rename(&tmp, self.dir.join("log.jsonl")).map_err(io)?;
         self.save_staged(None)
     }
+}
+
+/// Whether two paths name one file: compared through their folders as the system resolves them,
+/// and without regard to case on Windows and macOS, whose file systems mostly ignore it.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let key = |p: &Path| -> PathBuf {
+        let parent = p
+            .parent()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .unwrap_or_else(|| p.parent().map(Path::to_path_buf).unwrap_or_default());
+        let joined = parent.join(p.file_name().unwrap_or_default());
+        if cfg!(any(windows, target_os = "macos")) {
+            PathBuf::from(joined.to_string_lossy().to_lowercase())
+        } else {
+            joined
+        }
+    };
+    key(a) == key(b)
 }
 
 /// Writes `bytes` to `path`, or removes it for `None`.

@@ -318,7 +318,7 @@ fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
         pane.items.len() < shown
             && pane.items.values().all(|i| !matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Make a file"))
     );
-    assert!(pane.status.notice.as_deref().unwrap_or_default().contains("commands are not undone"));
+    assert!(pane.status.notice.as_deref().unwrap_or_default().contains("are not undone"));
 
     assert!(pane.port.send(Command::RevertClear { expected: revert.clone(), restore_files: true }));
     pane.drain();

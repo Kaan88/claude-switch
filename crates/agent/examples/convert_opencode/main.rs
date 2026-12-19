@@ -85,12 +85,27 @@ fn main() {
         if !write {
             continue;
         }
-        let (history, _) = History::open(&file, id, folder, "opencode").unwrap_or_else(|e| fail(&e.to_string()));
-        for m in &messages {
-            history.message(m, None).unwrap_or_else(|e| fail(&e.to_string()));
-        }
-        if !title.trim().is_empty() {
-            let _ = history.set_title(title);
+        // Written beside the final name first, then put in place only if nothing is there: a
+        // run that stops part way leaves no half session that a second run would skip.
+        let part = file.with_extension("jsonl.part");
+        let _ = std::fs::remove_file(&part);
+        let written = (|| -> Result<(), String> {
+            let (history, _) = History::open(&part, id, folder, "opencode").map_err(|e| e.to_string())?;
+            for m in &messages {
+                history.message(m, None).map_err(|e| e.to_string())?;
+            }
+            if !title.trim().is_empty() {
+                let _ = history.set_title(title);
+            }
+            drop(history);
+            // A hard link fails when the name is taken, so nothing is ever replaced.
+            std::fs::hard_link(&part, &file).map_err(|e| format!("not put in place ({e})"))?;
+            let _ = std::fs::remove_file(&part);
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&part);
+            fail(&format!("{id} \"{title}\": {e}"));
         }
     }
     let verb = if write { "written" } else { "to write (run again with --write)" };
