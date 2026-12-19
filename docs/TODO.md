@@ -54,6 +54,88 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Opening a session in another account should just work, without the question about copying the chat** (owner,
+  2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
+  account is already the yes. Two questions exist; find out which one the owner sees, and end both:
+  - Switch's own "Open as …? Copy and continue" (`actions/account.rs`, `actions.rs` `ask_waiting_resume`), asked on purpose so
+    far. Where the user picked the account, start the `--fork-session` copy at once and say so in a small note with Undo.
+  - Claude Code's "This session belongs to another account. Send a message to see your options." (since 2.1.339), in a tab that
+    resumed the original instead of a copy (waiting tabs, restored tabs, the folder's default account, a login changed from a
+    shell). Start such a tab as a copy from the beginning.
+  Keep: the copy takes name and pin, and the original goes to the Recycle Bin only once the copy is verified
+  (`account_copy.rs`; the branch `fix/transcript-record-types` repairs that check). Still ask where the account was not the
+  user's choice, since the chat's text then goes to another account without their saying so. The copy starts with a cold cache.
+
+- **Claude Code 2.1.332 to 2.1.353 against Switch** (read 2026-12-20: changelog, docs, strings in the installed program, our
+  code; nothing was seen in the running app, though 2.1.353 passed the compatibility check). Most urgent first:
+  1. **Unknown transcript record types count as "the conversation changed"** (being fixed, branch
+     `fix/transcript-record-types`): `api-request-route`, `call-started`, `repl-mode`, `file-history-delta` are missing at
+     `auto_handover.rs:385`, `handed_over.rs:104`, `duplicates.rs:70`. Expected: finished summaries judged stale, originals not
+     cleaned up, duplicates skipped, account copies not verified.
+  2. **"Blocked by auto mode: Run anyway?" has no card in Chat** (since 2.1.347; since 2.1.353 only when auto mode gives a
+     reason). `question/screens.rs:80` and `screen_permission_prompt` in `attention.rs` know only "Do you want to…" and
+     "Would you like to…", so the "needs you" mark may be missing too. Record a block with a reason first. Offer once,
+     this session, always. Medium.
+  3. **Code Mode** ran in the owner's three newest sessions though it is documented as off by default: a `REPL` tool, the
+     real calls as rows marked `isVirtual`, and `Poll`. Check Chat for doubled cards, false "may be waiting" and missing
+     edits; show the real calls with the code folded away; add a compat script. Medium.
+     **Resume too:** a Code Mode session resumes only with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, else Claude Code refuses
+     (docs). Switch does not know the variable, so resume, account copies and same-session handovers of such a session fail.
+     Read the `repl-mode` record and set the variable for that launch, or say why it cannot be resumed. Never a default: our
+     own study (`research/plan-usage/study-2026-12-14.md`) found about 70% less on bulk MCP work and up to 36% more on small file
+     tasks. The owner's three sessions were started outside Switch, in `C:\Users\kaank` and `Desktop\temp_claude`.
+  4. "Claude Code's own point" assumes 95% of 1M (`auto_handover.rs:48`, `:1262`, text in `dialogs/settings.rs:193`); the default
+     window is becoming 400K (since 2.1.334, compacting near 367K). `alias_key` maps `sonnet` to 4.6 and `haiku` to 4.5; both
+     are 5.5 now. Small; the owner's own settings are not affected.
+  5. Further accounts no longer read `~/.claude` instructions by themselves (2.1.347). Switch links `CLAUDE.md`, so it works;
+     add `rules` to `share.rs:15` and warn when the link is broken. Small.
+  6. `/changelog` (2.1.345) is missing from Chat's command list (`commands.rs:72`, `builtins.txt:77`). Small.
+  7. Worth using, best first:
+     - `claude agents --json --all`: working, blocked or done, and what a session waits for; backs up the screen reading. Medium.
+     - The `Interrupt` hook (2.1.335): whether a person, another session or the system stopped the turn; for goals and tab
+       marks. Small.
+     - Hooks get the model and the context window size (2.1.345): better handover points. Small.
+     - Resume failed or stopped workflows with `p` in `/workflows` (2.1.345): offer it on the workflow card. Small to medium.
+     - `showNotificationPreviews` (2.1.348): sync and show it; no double notifications with Switch's own. Small.
+     - `earlier_results` in `claude -p` JSON output (2.1.353): check whether the workers' reader loses answers without it. Small.
+  Nothing of ours can be dropped: accounts, goals, usage, side questions, worktrees and handovers have no full replacement.
+
+- **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
+  sign in of claude from windows shell breaks main account login"). Seen on the owner's PC: after `/login` in a shell the
+  main account and a second one held the same login. Cause: the first account is `~/.claude` and `~/.claude.json`
+  (`accounts.rs` `claude_json`, `primary_cli_dir`), which is also what `claude` uses in any shell without
+  `CLAUDE_CONFIG_DIR`; the other accounts have folders of their own and are not affected. To decide with the owner:
+  - (a) give the main account a folder of its own like the others, so shells and Switch never share a login. The clean
+    fix; it needs a careful move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item,
+    sessions and settings that are shared with `~/.claude`).
+  - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one".
+    Small. Today only the note about two accounts on one login can show it, and only when the new login is already
+    another account in Switch.
+
+- **Side panel: running subagents, workers and shells belong at the top** (owner, 2026-12-20, seen in OpenCode chats:
+  "in a random order within the list, not visible unless I scroll down instead of being pinned to the top"). It affects
+  native tabs too, which use the same panel (`view/opencode/panel.rs` `build_cards`). Read in the code, not reproduced:
+  - Agents: all subagents come first, finished ones included, and worker jobs after them, so a running worker sits below
+    every finished subagent. Sort both as one list: active first, newest first, then the ended ones.
+  - Shells: the panel draws the list as it comes. OpenCode's is sorted with active ones first (`reducer.rs:383`); a native
+    tab's is not (`native_chat.rs` `shells`), oldest first, so a running shell is at the bottom. Sort in the panel, for both.
+  - To check: whether the panel keeps its scroll position when something new starts above it, and entries whose start
+    time is unknown (0 or none).
+
+- **Reminder: Fable research on OpenCode and our optimizations** (owner, 2026-12-20): what else to borrow from OpenCode
+  and where Switch can be made lighter and faster. Before the stable work on native tabs, not now: first comes an
+  almost feature-complete test build. Start from `docs/OPENCODE-BORROW.md`, which holds all of the first research.
+- **Native tabs: the memory round, for the stable version** (owner, 2026-12-20: "leave optimizations for stable"). The
+  seven places, the code to borrow and how to measure against OpenCode 2.6 are in `docs/OPENCODE-BORROW.md`. After the
+  Fable research.
+
+- **Reminder: go over Settings as a whole with the owner** (owner, 2026-12-20): "it probably needs
+  reorganization and redesign." Not to be started alone, and after the first usable version of native
+  tabs. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what
+  applies to Claude tabs, OpenCode tabs or native tabs is hard to tell (Handovers' "continue in" was
+  taken by native tabs by mistake), and Settings › Native agent grows long (endpoints and all
+  providers, search, rules, MCP servers, instructions, skills, waits).
+
 - **Native agent: what the Fable review left** (2026-12-19; `docs/NATIVE-AGENT-HANDOFF.md`, "Left, with
   the reason"): subagents' edits not undone; no lock between two writers of one session file; the Linux
   sandbox does not limit chmod or chown outside the folder; and the lows listed there.
