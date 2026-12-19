@@ -14,6 +14,7 @@ pub mod prompt;
 pub mod provider;
 pub mod runtime;
 pub mod session;
+pub mod shown;
 mod store;
 pub mod tools;
 

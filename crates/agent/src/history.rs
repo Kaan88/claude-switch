@@ -156,7 +156,8 @@ fn now() -> String {
 }
 
 /// Seconds since 1970 as Claude Code writes its timestamps (`2026-12-19T00:00:00.000Z`).
-pub(crate) fn timestamp(secs: i64) -> String {
+/// Unix seconds as Claude Code writes a record's time (`2026-12-19T08:33:20.000Z`).
+pub fn timestamp(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil(days);

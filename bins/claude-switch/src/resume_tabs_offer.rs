@@ -57,7 +57,9 @@ impl Restore {
 
 /// What makes two rows the same tab.
 pub(super) fn key(row: &Entry) -> String {
-    if row.opencode && row.has_saved_draft() {
+    if let Some(native) = &row.native {
+        format!("native\n{}", native.session)
+    } else if row.opencode && row.has_saved_draft() {
         // A session can have independent drafts in different windows.
         // Only an identical copy (apart from focus and offer age) can replace it.
         row.answer_key()

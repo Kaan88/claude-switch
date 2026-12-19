@@ -234,6 +234,17 @@ impl Session {
     pub fn conversation(&self) -> Conversation {
         self.inner.store.snapshot()
     }
+
+    /// The conversation as the window shows it.
+    pub fn shown(&self) -> Vec<crate::shown::Shown> {
+        crate::shown::shown(&self.inner.store.snapshot())
+    }
+
+    /// A number that changes whenever the conversation does, so the window rebuilds its view
+    /// only then.
+    pub fn version(&self) -> u64 {
+        self.inner.store.version()
+    }
 }
 
 impl Drop for Session {
@@ -259,10 +270,7 @@ impl Inner {
         loop {
             let end = self.turn(cancel.clone()).await;
             if end.is_none() {
-                // Calls wait for an answer: the turn is paused, not over.
-                let mut state = self.state.lock().unwrap();
-                state.running = false;
-                state.cancel = None;
+                // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
             }
             self.events.push([Event::Idle(end.unwrap())]);
@@ -347,7 +355,14 @@ impl Inner {
                 let conversation = loaded.conversation()?;
                 let asks = crate::approval::pending(conversation);
                 if !asks.is_empty() {
-                    self.state.lock().unwrap().asking = asks.iter().map(|a| a.id.clone()).collect();
+                    // Paused before the window hears of it, so an answer or a message sent the
+                    // moment the asks arrive finds the session waiting, not running.
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        state.asking = asks.iter().map(|a| a.id.clone()).collect();
+                        state.running = false;
+                        state.cancel = None;
+                    }
                     self.events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
                     return None;
                 }

@@ -104,6 +104,22 @@ impl NativeAgent {
     }
 }
 
+/// Where a native tab's conversation is kept: `<settings folder>/native/<folder>/<session>.jsonl`,
+/// outside every Claude account folder, so the session scan does not list it. `<folder>` is the
+/// folder's last name and a hash of its comparison key, so two folders never share one.
+pub fn native_history(roots: &crate::Roots, folder: &std::path::Path, session: &str) -> std::path::PathBuf {
+    let key = crate::sessions::folder_key(folder);
+    // FNV-1a: stable across runs and versions, unlike the standard library's hasher.
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let name: String = crate::sessions::folder_name(folder)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(40)
+        .collect();
+    let session: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    roots.config_file().with_file_name("native").join(format!("{name}-{hash:016x}")).join(format!("{session}.jsonl"))
+}
+
 /// A plain variable name: letters, digits and `_`, not starting with a digit.
 pub fn valid_env(name: &str) -> bool {
     !name.is_empty()
@@ -115,6 +131,17 @@ pub fn valid_env(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_path_is_per_folder_and_safe() {
+        let roots = crate::Roots { home: "/h".into(), appdata: "/a".into() };
+        let one = native_history(&roots, std::path::Path::new("/work/My App"), "ses_1");
+        let two = native_history(&roots, std::path::Path::new("/other/My App"), "ses_1");
+        assert_ne!(one.parent(), two.parent());
+        assert!(one.ends_with("ses_1.jsonl") && one.starts_with("/a/claude-switch/native"), "{}", one.display());
+        let odd = native_history(&roots, std::path::Path::new("/w"), "../../x");
+        assert!(odd.ends_with("x.jsonl"), "{}", odd.display());
+    }
 
     #[test]
     fn endpoints_round_trip_and_damaged_entries_are_dropped() {

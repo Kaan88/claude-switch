@@ -208,6 +208,8 @@ struct Submitted {
 
 pub struct OpenCodePane {
     port: Box<dyn Port>,
+    /// The pane of a native agent tab (`set_native`).
+    native: bool,
     folder: PathBuf,
     model: Model,
     ui: Ui,
@@ -318,6 +320,7 @@ impl OpenCodePane {
             ..Status::default()
         };
         let mut pane = Self {
+            native: false,
             port,
             folder: attach.folder,
             model: Model::in_memory(),
@@ -380,6 +383,16 @@ impl OpenCodePane {
         };
         pane.drain();
         pane
+    }
+
+    /// Makes this the pane of a native agent tab (`native_chat`): its welcome and box speak of
+    /// the agent, and the controls only OpenCode has (agents, slash commands, compaction,
+    /// pictures, the OpenCode terminal, undo) are not shown.
+    pub(crate) fn set_native(&mut self) {
+        self.native = true;
+        self.composer.native = true;
+        self.asks.native = true;
+        self.ui.set_memory_rewind(false);
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
@@ -1271,7 +1284,11 @@ impl OpenCodePane {
         let clip = p.clip(area);
         let folder_str = self.folder.display().to_string();
         let name = self.folder.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("this folder");
-        let heading = format!("What should OpenCode do in {name}?");
+        let heading = if self.native {
+            format!("What should the agent do in {name}?")
+        } else {
+            format!("What should OpenCode do in {name}?")
+        };
         let size = if p.measure(Face::Semibold, 24.0, &heading) <= area.w { 24.0 } else { 19.0 };
         let hw = p.measure(Face::Semibold, size, &heading).min(area.w);
         let mut y = area.y + 16.0;

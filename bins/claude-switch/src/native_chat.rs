@@ -1,0 +1,520 @@
+//! The native agent's side of a chat tab (docs/NATIVE-AGENT-PLAN.md, N7): a [`Port`] over one
+//! `claude_switch_agent::Session`, so the OpenCode chat pane draws it unchanged. Commands become
+//! session calls; the session's events and its conversation become [`Update`]s.
+//!
+//! The conversation is rebuilt into items only when the session's version moves, and the items
+//! are sent as a diff (a reset only the first time). Streamed text that is not in the stored
+//! conversation yet is shown from the events, under its message, until the stored one has it.
+//! Commands the agent does not have (models, agents, slash commands, compaction, undo, sessions)
+//! are answered with a notice and their text put back, never dropped.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use claude_switch_agent::shown::{Shown, ShownKind};
+use claude_switch_agent::{Answer, End, Event, Failure, Session};
+use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
+
+use crate::opencode_chat::panels::McpLoadState;
+use crate::opencode_chat::types::{
+    Activity, Ask, AskKey, Command, Decision, LinkState, ModelInfo, ModelRef, Outgoing, PermissionAsk, Port,
+    PromptText, RunState, SendState, SessionCheck, SessionList, Status, Step, StepKind, Update,
+};
+
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// What a native tab says when asked for something only OpenCode does.
+pub const NOT_HERE: &str = "The native agent does not do that yet.";
+
+/// The window's end of one native chat.
+pub struct NativePort {
+    inner: Mutex<Inner>,
+    wake: Wake,
+}
+
+struct Inner {
+    session: Session,
+    status: Status,
+    status_changed: bool,
+    items: BTreeMap<ItemId, Item>,
+    /// The conversation's version the items were built from; `None` before the first build.
+    built: Option<u64>,
+    /// Pieces streamed but not yet in the stored conversation: message id, text, reasoning.
+    live: Vec<(String, String, bool)>,
+    /// Sent messages not in the conversation yet, oldest first, with their text.
+    waiting: VecDeque<(String, PromptText)>,
+    /// How many prompts the conversation showed at the last build.
+    prompts: usize,
+    /// Updates that go out before the next items and status (text put back).
+    early: Vec<Update>,
+    /// Stop and send the held messages once the turn has stopped ("Stop and send now").
+    send_after_stop: bool,
+    context_window: Option<u64>,
+}
+
+impl NativePort {
+    /// A port over `session`. The first drain gives the whole conversation and the status.
+    pub fn new(session: Session, model: ModelRef, context_window: Option<u64>, wake: Wake) -> NativePort {
+        let mut status = Status {
+            link: LinkState::Ready { version: "native".into() },
+            loaded: true,
+            model: Some(model.clone()),
+            models: vec![ModelInfo {
+                provider: model.provider.clone(),
+                id: model.id.clone(),
+                name: model.id.clone(),
+                variants: Vec::new(),
+                images: Some(false),
+            }],
+            ..Status::default()
+        };
+        status.panels.mcp = McpLoadState::Ready(Vec::new());
+        status.panels.context.limit = context_window;
+        let inner = Inner {
+            session,
+            status,
+            status_changed: true,
+            items: BTreeMap::new(),
+            built: None,
+            live: Vec::new(),
+            waiting: VecDeque::new(),
+            prompts: 0,
+            early: Vec::new(),
+            send_after_stop: false,
+            context_window,
+        };
+        NativePort { inner: Mutex::new(inner), wake }
+    }
+}
+
+impl Port for NativePort {
+    fn send(&self, command: Command) -> bool {
+        self.inner.lock().unwrap().command(command);
+        (self.wake)();
+        true
+    }
+
+    fn drain(&self) -> Vec<Update> {
+        self.inner.lock().unwrap().drain()
+    }
+}
+
+impl Inner {
+    fn ack(&mut self, operation: u64) {
+        if operation > self.status.acknowledged_operation {
+            self.status.acknowledged_operation = operation;
+            self.status_changed = true;
+        }
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.status.notice = Some(text.to_owned());
+        self.status_changed = true;
+    }
+
+    fn refuse(&mut self, operation: u64, id: &str, text: PromptText) {
+        self.ack(operation);
+        self.notice(NOT_HERE);
+        self.early.push(Update::PutBack { id: id.to_owned(), text });
+    }
+
+    fn start_turn(&mut self) {
+        if self.status.run != RunState::Running {
+            self.status.run = RunState::Running;
+            self.status.turn_number += 1;
+            self.status_changed = true;
+        }
+    }
+
+    fn send_text(&mut self, id: String, text: PromptText) {
+        let idle = !self.session.is_running();
+        self.session.send(text.full.clone());
+        let state = if idle { SendState::Sending } else { SendState::Queued };
+        self.set_outgoing(&id, text.clone(), state);
+        self.waiting.push_back((id, text));
+        self.start_turn();
+    }
+
+    fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
+        match self.status.outgoing.iter_mut().find(|o| o.id == id) {
+            Some(o) => o.state = state,
+            None => self.status.outgoing.push(Outgoing { id: id.to_owned(), text, state }),
+        }
+        self.status_changed = true;
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
+                self.ack(operation);
+                if self.status.outgoing.iter().any(|o| o.id == id) {
+                    return;
+                }
+                self.send_text(id, text);
+            }
+            Command::Resend { operation, id } => {
+                self.ack(operation);
+                self.send_held(&id);
+            }
+            Command::SendNow { id } => {
+                if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held) {
+                    self.send_held(&id);
+                } else if self.session.is_running() {
+                    self.send_after_stop = true;
+                    self.stop();
+                }
+            }
+            Command::TakeBack { operation, id } => {
+                self.ack(operation);
+                let held = self.status.outgoing.iter().position(|o| o.id == id && o.state != SendState::Queued);
+                match held {
+                    Some(i) => {
+                        let o = self.status.outgoing.remove(i);
+                        self.early.push(Update::PutBack { id: o.id, text: o.text });
+                        self.status_changed = true;
+                    }
+                    None => self.notice("A queued message goes in after this step; press Stop to take it back."),
+                }
+            }
+            Command::Adopt { operation, unsent } => {
+                self.ack(operation);
+                for u in unsent {
+                    self.set_outgoing(&u.id, u.text, SendState::Held);
+                }
+            }
+            Command::Stop => self.stop(),
+            Command::Permission { key, decision, message } => {
+                self.status.answers.processed += 1;
+                match message.filter(|m| decision == Decision::Reject && !m.trim().is_empty()) {
+                    // "No, and tell the agent what to do instead": the call is left unrun and the
+                    // reason starts the next turn, as a message sent while it asks does.
+                    Some(reason) => {
+                        self.session.send(reason);
+                        self.status.asks.retain(|a| !matches!(a, Ask::Permission(_)));
+                    }
+                    None => {
+                        let answer = if decision == Decision::Reject { Answer::Reject } else { Answer::Once };
+                        self.session.answer(&key.id, answer);
+                    }
+                }
+                let n = self.status.answers.processed;
+                self.status.answers.succeeded.push_back(n);
+                while self.status.answers.succeeded.len() > 64 {
+                    self.status.answers.succeeded.pop_front();
+                }
+                self.status.asks.retain(|a| !matches!(a, Ask::Permission(p) if p.key.id == key.id));
+                if self.status.asks.is_empty() {
+                    self.start_turn();
+                }
+                self.status_changed = true;
+            }
+            Command::FormReply { .. } | Command::FormCancel { .. } => {
+                self.status.answers.processed += 1;
+                self.status_changed = true;
+            }
+            Command::ListSessions { request } => {
+                self.status.sessions =
+                    Some(SessionList { request, rows: Err("A native tab has no session list yet.") });
+                self.status_changed = true;
+            }
+            Command::CheckSession { request, .. } => {
+                self.status.session_check = Some(SessionCheck { request, target: Err("Not a native session.") });
+                self.status_changed = true;
+            }
+            Command::Slash { operation, id, raw, .. } => self.refuse(operation, &id, raw.into()),
+            Command::Compact { operation, id, raw } => match raw {
+                Some(raw) => self.refuse(operation, &id, raw.into()),
+                None => {
+                    self.ack(operation);
+                    self.notice(NOT_HERE);
+                }
+            },
+            Command::SendCommitRevert { operation, id, text, .. } => self.refuse(operation, &id, text),
+            Command::Model(_) | Command::Agent(_) | Command::RevertStage { .. } | Command::RevertClear { .. } => {
+                self.notice(NOT_HERE)
+            }
+            // Nothing to page, retry, start or refresh.
+            _ => {}
+        }
+    }
+
+    fn send_held(&mut self, id: &str) {
+        let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return };
+        if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
+            self.send_text(o.id, o.text);
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.session.is_running() || self.session.is_asking() {
+            self.session.stop();
+            self.status.run = RunState::Stopping;
+            self.status_changed = true;
+        }
+    }
+
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::Text { message, text } => self.stream(message, text, false),
+            Event::Reasoning { message, text } => self.stream(message, text, true),
+            Event::ToolCall { .. } | Event::ToolResult { .. } => {}
+            Event::Usage(u) => {
+                let context = &mut self.status.panels.context;
+                context.tokens = Some(u.input + u.output);
+                context.limit = self.context_window;
+                context.percent = self
+                    .context_window
+                    .filter(|w| *w > 0)
+                    .map(|w| ((100 * (u.input + u.output)) as f64 / w as f64).round() as u32);
+                self.status_changed = true;
+            }
+            Event::Ask { id, name, input } => {
+                let resources = ["command", "file_path", "path"]
+                    .iter()
+                    .find_map(|k| input[*k].as_str())
+                    .map(|s| vec![s.to_owned()])
+                    .unwrap_or_default();
+                self.status.asks.push(Ask::Permission(PermissionAsk {
+                    key: AskKey { session: self.session.id().to_owned(), id, revision: 0 },
+                    subagent: None,
+                    action: name.to_lowercase(),
+                    resources,
+                    save: Vec::new(),
+                    message: None,
+                    incomplete: false,
+                }));
+                self.status_changed = true;
+            }
+            Event::Unsent(texts) => {
+                // The queued messages the stopped turn did not take: held for the user.
+                let n = texts.len().min(self.waiting.len());
+                let held: Vec<_> = self.waiting.drain(self.waiting.len() - n..).collect();
+                for (id, text) in held {
+                    self.set_outgoing(&id, text, SendState::Held);
+                }
+            }
+            Event::Idle(end) => {
+                self.status.run = RunState::Idle;
+                self.status.asks.retain(|a| !matches!(a, Ask::Permission(_)));
+                match end {
+                    End::Done | End::Stopped => {}
+                    End::TurnLimit => {
+                        self.notice("The turn stopped at its limit of model calls. Send a message to go on.")
+                    }
+                    End::Failed { kind, message } => {
+                        let text = match kind {
+                            Failure::Auth => {
+                                "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
+                            }
+                            Failure::ContextFull => {
+                                "The conversation no longer fits the model. Hand it over to a new tab.".to_owned()
+                            }
+                            Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
+                            Failure::Other => message.chars().take(300).collect(),
+                        };
+                        self.notice(&text);
+                    }
+                }
+                self.live.clear();
+                self.status_changed = true;
+                if std::mem::take(&mut self.send_after_stop) {
+                    let held: Vec<String> = self
+                        .status
+                        .outgoing
+                        .iter()
+                        .filter(|o| o.state == SendState::Held)
+                        .map(|o| o.id.clone())
+                        .collect();
+                    for id in held {
+                        self.send_held(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn stream(&mut self, message: String, text: String, thought: bool) {
+        match self.live.iter_mut().rev().find(|(m, _, t)| *m == message && *t == thought) {
+            Some((_, buffer, _)) => buffer.push_str(&text),
+            None => self.live.push((message, text, thought)),
+        }
+        self.status.activity.writing = true;
+    }
+
+    fn drain(&mut self) -> Vec<Update> {
+        for e in self.session.drain() {
+            self.event(e);
+        }
+        let mut out = std::mem::take(&mut self.early);
+        if let Some(items) = self.build() {
+            out.push(items);
+        }
+        self.activity();
+        if self.status_changed {
+            self.status_changed = false;
+            out.push(Update::Status(Box::new(self.status.clone())));
+        }
+        out
+    }
+
+    fn activity(&mut self) {
+        let activity = if self.status.run == RunState::Running {
+            let steps = self
+                .items
+                .values()
+                .rev()
+                .filter_map(|item| match &item.kind {
+                    ItemKind::Tool { name, summary, state: ToolState::Running, .. } => {
+                        Some(Step { kind: StepKind::Tool(name.clone()), title: summary.clone(), started: None })
+                    }
+                    _ => None,
+                })
+                .take(4)
+                .collect::<Vec<_>>();
+            Activity { writing: steps.is_empty() && !self.live.is_empty(), steps }
+        } else {
+            Activity::default()
+        };
+        if activity != self.status.activity {
+            self.status.activity = activity;
+            self.status_changed = true;
+        }
+    }
+
+    /// The items again when the conversation or the streamed text changed.
+    fn build(&mut self) -> Option<Update> {
+        let version = self.session.version();
+        if self.built == Some(version) && self.live.is_empty() {
+            return None;
+        }
+        let first = self.built.is_none();
+        self.built = Some(version);
+        let shown = self.session.shown();
+        // A call that waits for the user's answer is still running, not failed.
+        let running = self.session.is_running() || self.session.is_asking();
+        let mut items = BTreeMap::new();
+        let mut message_ids = BTreeMap::new();
+        let mut known = std::collections::HashSet::new();
+        let mut prompts = 0;
+        let mut next = 0;
+        for s in &shown {
+            if let Some(id) = &s.message_id {
+                known.insert(id.clone());
+            }
+            if matches!(s.kind, ShownKind::Prompt(_)) {
+                prompts += 1;
+            }
+            next = next.max(s.message + 1);
+            let id = ItemId { offset: s.message as u64, block: s.block };
+            message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
+            items.insert(id, item(s, running));
+        }
+        // Streamed pieces of messages the stored conversation does not have yet.
+        self.live.retain(|(m, _, _)| !known.contains(m));
+        for (k, (message, text, thought)) in self.live.iter().enumerate() {
+            let id = ItemId { offset: next as u64, block: k };
+            message_ids.insert(id.offset, message.clone());
+            let kind = if *thought {
+                ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() }
+            } else {
+                ItemKind::Assistant { markdown: text.clone(), thought: false }
+            };
+            items.insert(id, Item { timestamp: None, kind });
+        }
+        // Messages that are in the conversation now leave the outbox.
+        for _ in self.prompts..prompts {
+            if let Some((id, _)) = self.waiting.pop_front() {
+                self.status.outgoing.retain(|o| o.id != id);
+                self.status_changed = true;
+            }
+        }
+        self.prompts = prompts;
+        let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
+        if session != self.status.session {
+            self.status.session = session;
+            self.status_changed = true;
+        }
+        let message_ids = Arc::new(message_ids);
+        if first {
+            self.items = items.clone();
+            return Some(Update::Items {
+                message_ids,
+                reset: true,
+                upsert: items.into_iter().collect(),
+                remove: Vec::new(),
+            });
+        }
+        let upsert: Vec<(ItemId, Item)> = items
+            .iter()
+            .filter(|(id, item)| self.items.get(id) != Some(item))
+            .map(|(id, i)| (*id, i.clone()))
+            .collect();
+        let remove: Vec<ItemId> = self.items.keys().filter(|id| !items.contains_key(id)).copied().collect();
+        self.items = items;
+        (!upsert.is_empty() || !remove.is_empty()).then_some(Update::Items {
+            message_ids,
+            reset: false,
+            upsert,
+            remove,
+        })
+    }
+}
+
+/// One shown piece as the pane's item. Tool names and inputs are Claude Code's, so the pane's
+/// cards draw them; Read, Grep and Glob show their output in a box, as OpenCode's do.
+fn item(s: &Shown, running: bool) -> Item {
+    let timestamp = (s.created > 0).then(|| claude_switch_agent::history::timestamp(s.created));
+    let kind = match &s.kind {
+        ShownKind::Prompt(text) => ItemKind::Prompt {
+            text: text.clone(),
+            uuid: None,
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: false,
+        },
+        ShownKind::Answer(text) => ItemKind::Assistant { markdown: text.clone(), thought: false },
+        ShownKind::Thought(text) => ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() },
+        ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
+        ShownKind::Tool { id, name, input, result } => {
+            let summary = claude_switch_core::transcript::tool_summary(name, input);
+            let lines =
+                |text: &str| -> Vec<String> { text.lines().take(10).map(|l| l.chars().take(180).collect()).collect() };
+            let card = match (ToolCard::from_input(name, input), result) {
+                (Some(ToolCard::Shell { command, .. }), Some((output, _))) => {
+                    Some(ToolCard::Shell { command, result: lines(output) })
+                }
+                (Some(card), _) => Some(card),
+                (None, Some((output, _))) if !output.is_empty() => {
+                    Some(ToolCard::Shell { command: summary.clone(), result: lines(output) })
+                }
+                (None, _) => None,
+            };
+            let state = match result {
+                Some((_, true)) => ToolState::Failed,
+                Some((_, false)) => ToolState::Ok,
+                // A call with no result once the turn is over was stopped or refused.
+                None if running => ToolState::Running,
+                None => ToolState::Failed,
+            };
+            ItemKind::Tool {
+                id: id.clone(),
+                name: name.clone(),
+                file_path: claude_switch_core::transcript::tool_path(name, input)
+                    .filter(|p| p.len() <= 4096)
+                    .map(str::to_owned),
+                summary,
+                state,
+                duration_ms: None,
+                pictures: Vec::new(),
+                subagent: None,
+                card,
+                denial: None,
+            }
+        }
+    };
+    Item { timestamp, kind }
+}
+
+#[cfg(test)]
+mod tests;

@@ -346,31 +346,6 @@ fn remove_key(st: &mut AppState, name: &str) {
     }
 }
 
-/// The key an endpoint uses: its variable's value, else the saved one. Read off the window thread.
-fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<String, String> {
-    if let Some(var) = &e.key_env {
-        return std::env::var(var).map_err(|_| format!("{var} is not set."));
-    }
-    match source {
-        crate::source::Source::Real(roots) => match claude_switch_core::secret::read(roots, &e.name) {
-            Ok(key) => Ok(key.unwrap_or_default()),
-            Err(e) => Err(format!("The saved key could not be read: {e}")),
-        },
-        crate::source::Source::Demo => Ok(String::new()),
-    }
-}
-
-fn agent_config(e: &Endpoint, key: String, model: &str) -> claude_switch_agent::Config {
-    let format = match e.format {
-        NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
-        NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
-    };
-    let mut c =
-        claude_switch_agent::Config::new(format, e.base_url.clone(), claude_switch_agent::Secret::new(key), model);
-    c.effort = claude_switch_agent::Effort::Low;
-    c
-}
-
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
 fn start(st: &mut AppState, i: usize, models: bool) {
     if st.native_page.job.is_some() {
@@ -389,11 +364,12 @@ fn start(st: &mut AppState, i: usize, models: bool) {
     let source = st.source.clone();
     let name = e.name.clone();
     let job = Job::start(st.wake_fn(), move |_, _| {
-        let key = match key_of(&source, &e) {
+        let key = match crate::native_chat_tab::key_of(&source, &e) {
             Ok(key) => key,
             Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
         };
-        let config = agent_config(&e, key, &model);
+        let mut config = crate::native_chat_tab::agent_config(&e, key, &model);
+        config.effort = claude_switch_agent::Effort::Low;
         if models {
             Done::Models(claude_switch_agent::probe::models(&config))
         } else {

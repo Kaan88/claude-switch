@@ -536,6 +536,8 @@ pub struct Asks {
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
     pub(super) reject_fields: HashMap<AskDraftKey, TextEntry>,
+    /// A native agent tab's asks: the reason field names the agent, not OpenCode.
+    pub(super) native: bool,
     card_gen: u64,
     painted_gen: Option<u64>,
     last_area: Option<Rect>,

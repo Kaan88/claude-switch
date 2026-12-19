@@ -42,6 +42,8 @@ const JSON: u8 = 4;
 pub(crate) enum FolderOnly {
     OpenCode,
     Codex,
+    /// The native agent (`native_chat_tab`, shown with `--native-agent`).
+    Native,
 }
 
 impl FolderOnly {
@@ -49,6 +51,7 @@ impl FolderOnly {
         match self {
             Self::OpenCode => "New OpenCode tab",
             Self::Codex => "New Codex tab",
+            Self::Native => "New native agent tab",
         }
     }
 
@@ -57,6 +60,7 @@ impl FolderOnly {
             Self::OpenCode if opencode_chat => "Switch's own chat for OpenCode. Not a Claude session.",
             Self::OpenCode => "Your own OpenCode setup, in a terminal tab. Not a Claude session.",
             Self::Codex => "Your own Codex CLI setup, in a terminal tab. Not a Claude session.",
+            Self::Native => "Switch's own agent, through your gateway. Not a Claude Code session.",
         }
     }
 }
@@ -618,6 +622,10 @@ impl NewSession {
             };
             if let Err(e) = res {
                 st.error("Could not open OpenCode", e);
+            }
+        } else if self.folder_only == Some(FolderOnly::Native) {
+            if let Err(e) = st.open_native_agent_tab(cwd, None, None) {
+                st.error("Could not open the native agent", e);
             }
         } else if self.folder_only == Some(FolderOnly::Codex) {
             if let Err(e) = st.open_codex_tab(cwd, None) {
