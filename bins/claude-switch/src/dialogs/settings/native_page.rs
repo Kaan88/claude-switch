@@ -1,6 +1,6 @@
 //! Settings › Native agent (docs/NATIVE-AGENT-PLAN.md, N6): the gateway's endpoints the native
 //! agent tab talks to, each with its wire format, address, models and their context windows, and
-//! its API key. Shown only with `--native-agent` until the tab is finished (D9).
+//! its API key.
 //!
 //! The key is typed into a secret field and kept in this page's state until Save puts it in the
 //! system's credential store (`claude_switch_core::secret`, D4); it is never in the settings file,

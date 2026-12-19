@@ -54,30 +54,13 @@ const PAGES: &[Page] = &[
     (USAGE, usage),
     (HANDOVERS, handovers),
     (OPENCODE, opencode),
-    (crate::workers_page::WORKERS, crate::workers_page::rows),
-    ("Notification area", notifications),
-];
-/// The same with Native agent after OpenCode, shown with `--native-agent` (D9).
-const PAGES_NATIVE: &[Page] = &[
-    ("Appearance", appearance::rows),
-    (TERMINAL, terminal),
-    (SESSIONS, sessions),
-    (CHAT, chat_page::rows),
-    (claude_code::CLAUDE_CODE, claude_code::rows),
-    (cc_advanced::ADVANCED, cc_advanced::rows),
-    (cc_status::STATUS, cc_status::rows),
-    (cc_updates::UPDATES, cc_updates::rows),
-    (USAGE, usage),
-    (HANDOVERS, handovers),
-    (OPENCODE, opencode),
     (native_page::NATIVE_AGENT, native_page::rows),
     (crate::workers_page::WORKERS, crate::workers_page::rows),
     ("Notification area", notifications),
 ];
 
-/// The pages shown in this run. Tests see every page, so the rail is checked with the longest list.
 fn pages() -> &'static [Page] {
-    if cfg!(test) || crate::native_flag::on() { PAGES_NATIVE } else { PAGES }
+    PAGES
 }
 
 const SET_WORKERS: u32 = 1;

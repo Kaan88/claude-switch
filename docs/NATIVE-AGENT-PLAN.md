@@ -520,7 +520,7 @@ task). Not yet run on Windows: written in a cloud session without PowerShell.
 
 1. Build the release once: `cargo build --release --locked -p claude-switch`. Clone this
    repository at a fixed commit into a scratch folder for the task (the same commit every run).
-2. Settings › Native agent (start Switch with `--native-agent`): add the gateway's Claude endpoint
+2. Settings › Native agent (before M2's end, start Switch with `--native-agent`): add the gateway's Claude endpoint
    (Anthropic format), Read models, Test. Point OpenCode at the same gateway and model.
 3. **Baseline:** start Switch with no agent tab and run
    `./tools/agent-mem.ps1 -Name claude-switch -Label baseline -Seconds 120`. Note the private

@@ -147,7 +147,7 @@ pub const FLIP_OPENCODE: u32 = 257;
 pub const OPEN_OPENCODE_CHAT: u32 = 256;
 pub const OPEN_CHAT_LABEL: &str = "Open in Switch's chat";
 pub const NEW_CODEX: u32 = 252;
-/// "New native agent tab…", in the main menu with `--native-agent` (`native_chat_tab`).
+/// "New native agent tab…", in the main menu and the palette, marked experimental (`native_chat_tab`).
 pub const NEW_NATIVE: u32 = 258;
 pub const FIND_TERMINAL: u32 = 243;
 pub const SPLIT_RIGHT: u32 = 244;
@@ -1908,10 +1908,8 @@ impl AppState {
         let mut items = vec![
             Item::new(SWITCHER, "Quick switcher").hint(if self.terminal_shown() { "Ctrl+Shift+P" } else { "Ctrl+P" }),
             Item::new(NEW_OPENCODE, "New OpenCode tab…"),
+            Item::new(NEW_NATIVE, "New native agent tab…").text_hint("experimental"),
         ];
-        if crate::native_flag::on() {
-            items.push(Item::new(NEW_NATIVE, "New native agent tab…"));
-        }
         items.extend([
             Item::new(ACCOUNTS, "Accounts…"),
             Item::new(SETTINGS, "Settings…"),
@@ -1935,9 +1933,7 @@ impl AppState {
             .map(|e| if missing && e.id == NEW_DESKTOP { e.enabled(false).text_hint("not installed") } else { e })
             .map(|e| e.group(0))
             .collect();
-        if crate::native_flag::on() {
-            entries.push(Entry::new(NEW_NATIVE, "New native agent tab…").group(0));
-        }
+        entries.push(Entry::new(NEW_NATIVE, "New native agent tab (experimental)…").group(0));
         if self.archive_count != 0 {
             entries.push(Entry::new(REPORT, "Archive summary report…").group(0));
         }
