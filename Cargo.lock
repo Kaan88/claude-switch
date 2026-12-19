@@ -685,6 +685,7 @@ dependencies = [
  "globset",
  "grep-regex",
  "grep-searcher",
+ "htmd",
  "ignore",
  "libc",
  "oi-kit-agent",

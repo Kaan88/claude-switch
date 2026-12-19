@@ -22,6 +22,7 @@ pub mod rules;
 pub mod runtime;
 pub mod session;
 pub mod shown;
+pub mod skills;
 pub mod steer;
 mod store;
 pub mod subagents;

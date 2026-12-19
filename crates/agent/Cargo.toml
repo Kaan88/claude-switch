@@ -51,6 +51,8 @@ rmcp = { version = "3.9", default-features = false }
 # ChatGPT sign-in (M4 A9): PKCE's SHA-256 and random values, and base64url (both already in the build).
 ring = "0.17"
 base64 = "0.23"
+# WebFetch (M5 L5): a page's HTML as Markdown (already in the build through the app).
+htmd = "0.7.0"
 
 [target.'cfg(windows)'.dependencies]
 # Bash's process tree: one Job Object, ended together.

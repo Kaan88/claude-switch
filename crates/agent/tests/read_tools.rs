@@ -234,6 +234,7 @@ fn the_model_reads_a_file_and_answers() {
             "Task",
             "Grep",
             "Glob",
+            "WebFetch",
             "TodoWrite",
             "AskUserQuestion",
             "BashOutput",
@@ -248,11 +249,7 @@ fn the_model_reads_a_file_and_answers() {
 fn a_call_to_a_tool_it_does_not_have_is_answered_and_the_turn_goes_on() {
     let t = Tree::new("unknown");
     let model = FakeModel::start(vec![
-        fake::anthropic_turn(
-            &[],
-            &[Call("toolu_9", "WebFetch", json!({"url": "https://example.com"}))],
-            Tokens::default(),
-        ),
+        fake::anthropic_turn(&[], &[Call("toolu_9", "NoSuchTool", json!({"x": 1}))], Tokens::default()),
         fake::anthropic_turn(&["Fine."], &[], Tokens::default()),
     ]);
     let (s, wake) = open(&model, &t.0, 50);
