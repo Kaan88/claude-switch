@@ -210,6 +210,32 @@ fn a_reject_with_a_reason_leaves_the_call_unrun_and_sends_the_reason() {
 }
 
 #[test]
+fn the_task_list_is_the_newest_todo_writes() {
+    use crate::opencode_chat::panels::{TodoItem, TodoStatus};
+    let dir = tempfile_dir("todos");
+    let list = |second: &str| {
+        json!({"todos": [
+            {"content": "Read the parser", "status": "completed", "activeForm": "Reading the parser"},
+            {"content": "Fix the bug", "status": second, "activeForm": "Fixing the bug"}
+        ]})
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("d1", "TodoWrite", list("in_progress"))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("d2", "TodoWrite", list("completed"))], Tokens::default()),
+        answer("All done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Fix the parser");
+    pane.until("done", |p| p.status.run == RunState::Idle && p.items.len() >= 4);
+    let item = |content: &str, status| TodoItem { content: content.into(), status };
+    assert_eq!(
+        pane.status.panels.todos,
+        vec![item("Read the parser", TodoStatus::Completed), item("Fix the bug", TodoStatus::Completed)]
+    );
+    assert!(pane.status.asks.is_empty(), "TodoWrite does not ask");
+}
+
+#[test]
 fn stop_ends_the_turn_and_a_queued_message_is_held() {
     let dir = tempfile_dir("stop");
     let (gate, open_gate) = mpsc::channel::<()>();

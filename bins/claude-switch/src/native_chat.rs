@@ -15,7 +15,7 @@ use claude_switch_agent::shown::{Shown, ShownKind};
 use claude_switch_agent::{Answer, End, Event, Failure, Session};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
 
-use crate::opencode_chat::panels::McpLoadState;
+use crate::opencode_chat::panels::{McpLoadState, TodoItem, TodoStatus};
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Command, Decision, LinkState, ModelInfo, ModelRef, Outgoing, PermissionAsk, Port,
     PromptText, RunState, SendState, SessionCheck, SessionList, Status, Step, StepKind, Update,
@@ -434,6 +434,17 @@ impl Inner {
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
             items.insert(id, item(s, running));
         }
+        // The task list is the newest TodoWrite call's (its input, as Claude Code's).
+        let todos = shown.iter().rev().find_map(|s| match &s.kind {
+            ShownKind::Tool { name, input, .. } if name == "TodoWrite" => Some(todo_items(input)),
+            _ => None,
+        });
+        if let Some(todos) = todos
+            && todos != self.status.panels.todos
+        {
+            self.status.panels.todos = todos;
+            self.status_changed = true;
+        }
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));
         for (k, (message, text, thought)) in self.live.iter().enumerate() {
@@ -483,6 +494,26 @@ impl Inner {
             remove,
         })
     }
+}
+
+/// A TodoWrite call's list as the Tasks panel's items.
+fn todo_items(input: &serde_json::Value) -> Vec<TodoItem> {
+    input["todos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(100)
+        .filter_map(|t| {
+            let content = t["content"].as_str().filter(|c| !c.trim().is_empty())?.to_owned();
+            let status = match t["status"].as_str()? {
+                "pending" => TodoStatus::Pending,
+                "in_progress" => TodoStatus::InProgress,
+                "completed" => TodoStatus::Completed,
+                _ => return None,
+            };
+            Some(TodoItem { content, status })
+        })
+        .collect()
 }
 
 /// One shown piece as the pane's item. Tool names and inputs are Claude Code's, so the pane's

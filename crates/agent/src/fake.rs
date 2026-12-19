@@ -62,6 +62,8 @@ pub struct FakeModel {
     script: Arc<Mutex<VecDeque<Reply>>>,
     /// The answer to `GET /v1/models` (status and body); none gives a 404.
     models: Arc<Mutex<Option<(u16, String)>>>,
+    /// Off: requests are answered but not kept (a long run's bodies would be most of the memory).
+    recording: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeModel {
@@ -71,18 +73,24 @@ impl FakeModel {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
         let models = Arc::new(Mutex::new(None));
-        let (reqs, scr, list) = (requests.clone(), script.clone(), models.clone());
+        let recording = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (reqs, scr, list, rec) = (requests.clone(), script.clone(), models.clone(), recording.clone());
         thread::Builder::new()
             .name("fake-model".into())
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
-                    let (reqs, scr, list) = (reqs.clone(), scr.clone(), list.clone());
-                    thread::spawn(move || serve(stream, &reqs, &scr, &list));
+                    let (reqs, scr, list, rec) = (reqs.clone(), scr.clone(), list.clone(), rec.clone());
+                    thread::spawn(move || serve(stream, &reqs, &scr, &list, &rec));
                 }
             })
             .unwrap();
-        FakeModel { url, requests, script, models }
+        FakeModel { url, requests, script, models, recording }
+    }
+
+    /// Whether requests are kept for [`Self::requests`] (on at the start).
+    pub fn set_recording(&self, on: bool) {
+        self.recording.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// What `GET /v1/models` answers from now on.
@@ -110,6 +118,7 @@ fn serve(
     requests: &Mutex<Vec<Recorded>>,
     script: &Mutex<VecDeque<Reply>>,
     models: &Mutex<Option<(u16, String)>>,
+    recording: &std::sync::atomic::AtomicBool,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
@@ -141,7 +150,9 @@ fn serve(
             return;
         }
         let listing = method == "GET" && path.trim_end_matches('/').ends_with("/models");
-        requests.lock().unwrap().push(Recorded { method: method.clone(), path, headers, body });
+        if recording.load(std::sync::atomic::Ordering::Relaxed) {
+            requests.lock().unwrap().push(Recorded { method: method.clone(), path, headers, body });
+        }
         let reply = if method == "POST" {
             script.lock().unwrap().pop_front()
         } else if listing {

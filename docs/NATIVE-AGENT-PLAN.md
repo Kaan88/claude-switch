@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 to N8 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N8 done and N9's tools built (its numbers are the owner's), see the outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -471,6 +471,10 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   point override, the divider and `marks.json` mark, and `docs/DESIGN.md`.
 ### N9. The memory comparison (2 days, section 7)
 
+- **Outcome (2026-12-19).** `tools/agent-mem.ps1` and `tools/agent-mem/task.md`, and the steps
+  below in section 7. The comparison itself is the owner's to run. The CI guard is
+  `crates/agent/tests/memory.rs` (Linux): three sessions of a 150-call turn each must add less
+  than 60 MB of resident memory; a debug build added about 30 MB in a cloud session.
 ## 7. The memory comparison (item N9)
 
 **Question:** on the owner's PC, how much memory does one more agent tab cost, native against
@@ -507,6 +511,42 @@ OpenCode, on the same work?
 - **Result:** a table in this file, the CSVs attached to the pull request. If it fails, the first
   suspects are the embedded catalogue, per-pass copies of the conversation in the loader, and
   unbounded tool results kept in memory; each has a known cut.
+
+### Steps on the owner's PC
+
+Built: `tools/agent-mem.ps1` (samples a process and everything under it every 2 s into a CSV and
+prints peak and median of private bytes and working set) and `tools/agent-mem/task.md` (the
+task). Not yet run on Windows: written in a cloud session without PowerShell.
+
+1. Build the release once: `cargo build --release --locked -p claude-switch`. Clone this
+   repository at a fixed commit into a scratch folder for the task (the same commit every run).
+2. Settings › Native agent (start Switch with `--native-agent`): add the gateway's Claude endpoint
+   (Anthropic format), Read models, Test. Point OpenCode at the same gateway and model.
+3. **Baseline:** start Switch with no agent tab and run
+   `./tools/agent-mem.ps1 -Name claude-switch -Label baseline -Seconds 120`. Note the private
+   bytes median: it is subtracted from every native figure.
+4. **Native, three runs:** each from a fresh start of Switch. Start
+   `./tools/agent-mem.ps1 -Name claude-switch -Label native-N -Seconds 900`, open one native tab
+   on the scratch clone, wait 30 s (point 2), paste `task.md`, allow the edits and the
+   `cargo check` when asked, then leave it idle 5 minutes (point 4). For point 5, open a second and
+   a third native tab and give each the same task.
+5. **OpenCode, three runs:** the same with `-Name opencode` (the server and everything under it)
+   and an OpenCode chat tab, on the same clone and model.
+6. **Long session (point 6):** in one native tab and one OpenCode tab, keep giving follow-up tasks
+   until about 150 tool calls or the handover point, sampling the whole time.
+7. Attach the CSVs to the N9 pull request and fill the table below from the printed summaries:
+   native figures minus the baseline, OpenCode's as they are.
+
+| Point | Native private MB (peak / median) | OpenCode private MB (peak / median) |
+|---|---|---|
+| 2 one tab idle | | |
+| 3 during the task | | |
+| 4 idle after 5 min | | |
+| 5 each extra tab | | |
+| 6 after a long session | | |
+
+The gate (D6): first tab at most 60 MB, each further tab at most 25 MB, at most a third of
+OpenCode's at points 3 and 6, and point 4 within 10 MB of point 2 plus the history's size.
 
 ## 8. Decisions for the owner
 

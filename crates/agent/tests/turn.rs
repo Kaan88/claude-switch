@@ -306,3 +306,24 @@ fn recorded_gateway_streams_end_their_turn_with_text() {
         }
     }
 }
+
+#[test]
+fn a_session_is_no_longer_running_once_its_end_of_turn_is_out() {
+    // Whoever wakes on Idle and finds nothing queued must see the session idle: a subagent's
+    // driver waits for the next wake otherwise, and none comes.
+    let model = FakeModel::start((0..30).map(|_| fake::anthropic_turn(&["ok"], &[], Tokens::default())).collect());
+    let (session, wake) = open(Format::Anthropic, &model);
+    for _ in 0..30 {
+        session.send("go");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let events = session.drain();
+            if events.iter().any(|e| matches!(e, Event::Idle(_))) {
+                assert!(!session.is_running(), "running after its Idle");
+                break;
+            }
+            assert!(Instant::now() < deadline, "no Idle");
+            let _ = wake.recv_timeout(Duration::from_millis(1));
+        }
+    }
+}

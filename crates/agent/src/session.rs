@@ -66,6 +66,16 @@ struct Events {
 }
 
 impl Events {
+    /// Queues `event` without waking the window: for a caller that holds the session's state and
+    /// wakes once it has let go ([`Self::wake`]).
+    fn queue(&self, event: Event) {
+        self.queue.lock().unwrap().push(event);
+    }
+
+    fn wake(&self) {
+        (self.wake)();
+    }
+
     fn push(&self, events: impl IntoIterator<Item = Event>) {
         let mut any = false;
         {
@@ -273,10 +283,9 @@ impl Inner {
                 // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
             }
-            self.events.push([Event::Idle(end.unwrap())]);
             let next = {
                 let mut state = self.state.lock().unwrap();
-                match state.queue.pop_front() {
+                let next = match state.queue.pop_front() {
                     Some(text) if !cancel.is_cancelled() => {
                         cancel = CancellationToken::new();
                         state.cancel = Some(cancel.clone());
@@ -287,8 +296,14 @@ impl Inner {
                         state.cancel = None;
                         None
                     }
-                }
+                };
+                // Queued with the state already settled and still held: whoever wakes on Idle sees
+                // the session no longer running (when nothing was queued), and a message sent now
+                // starts its turn after this Idle, not before it. The wake comes once it is let go.
+                self.events.queue(Event::Idle(end.unwrap()));
+                next
             };
+            self.events.wake();
             match next {
                 Some(text) => {
                     if let Err(e) = self.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
