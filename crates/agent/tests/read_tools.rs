@@ -234,6 +234,7 @@ fn the_model_reads_a_file_and_answers() {
             "Task",
             "Grep",
             "Glob",
+            "WebFetch",
             "TodoWrite",
             "AskUserQuestion",
             "BashOutput",
@@ -250,7 +251,7 @@ fn a_call_to_a_tool_it_does_not_have_is_answered_and_the_turn_goes_on() {
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
             &[],
-            &[Call("toolu_9", "WebFetch", json!({"url": "https://example.com"}))],
+            &[Call("toolu_9", "NoSuchTool", json!({"x": 1}))],
             Tokens::default(),
         ),
         fake::anthropic_turn(&["Fine."], &[], Tokens::default()),

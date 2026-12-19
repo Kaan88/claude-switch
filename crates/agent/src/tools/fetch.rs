@@ -1,0 +1,100 @@
+//! WebFetch (roadmap M5 L5): one web page as text. HTML comes back as Markdown, other text as it
+//! is; nothing else is read. It asks first, like a command, since the address leaves the computer.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::{Context, Handler, Output, string};
+
+pub const NAME: &str = "WebFetch";
+/// The most read of a page, and the most of its text given to the model.
+const MAX_BYTES: usize = 5 * 1024 * 1024;
+const MAX_CHARS: usize = 100_000;
+const LIMIT: Duration = Duration::from_secs(30);
+
+pub struct WebFetch;
+
+impl Handler for WebFetch {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn description(&self) -> &'static str {
+        "Fetches one web page (http or https) and returns its text: HTML as Markdown, plain text, JSON or \
+         XML as it is. Long pages are cut at 100000 characters. Use it for documentation, issues and \
+         references the user points to; it cannot sign in or run the page's scripts."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "The page's address, http or https"}
+            },
+            "required": ["url"],
+            "additionalProperties": false
+        })
+    }
+
+    fn call(&self, _cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
+        let raw = string(input, "url").ok_or("url is required.")?.trim().to_owned();
+        let url = url::Url::parse(&raw).map_err(|_| format!("Not a web address: {raw}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("Only http and https pages are fetched.".into());
+        }
+        // The calls run on the runtime's blocking threads, where blocking on it again is refused.
+        std::thread::spawn(move || fetch(url)).join().map_err(|_| "The fetch failed.".to_owned())?
+    }
+}
+
+fn fetch(url: url::Url) -> Output {
+    crate::runtime::install_crypto();
+    let client = reqwest::Client::builder()
+        .timeout(LIMIT)
+        .user_agent(concat!("claude-switch/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    crate::runtime::get().block_on(async {
+        let mut response =
+            client.get(url.clone()).send().await.map_err(|e| format!("{url} could not be fetched: {e}"))?;
+        let status = response.status();
+        let kind = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let textual = kind.is_empty()
+            || kind.starts_with("text/")
+            || ["json", "xml", "javascript", "yaml", "toml"].iter().any(|t| kind.contains(t));
+        if !textual {
+            return Err(format!("{url} is not text ({kind}); it was not read."));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| format!("{url} broke off: {e}"))? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_BYTES {
+                body.truncate(MAX_BYTES);
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let html = kind.contains("html") || (kind.is_empty() && text.trim_start().starts_with('<'));
+        let mut text = if html { htmd::convert(&text).unwrap_or(text) } else { text };
+        let full = text.chars().count();
+        if full > MAX_CHARS {
+            text = text.chars().take(MAX_CHARS).collect();
+            text.push_str(&format!("\n\n[Cut: {MAX_CHARS} of {full} characters shown.]"));
+        }
+        let final_url = response.url().clone();
+        let mut head = format!("{final_url}");
+        if final_url != url {
+            head.push_str(&format!(" (from {url})"));
+        }
+        if !status.is_success() {
+            head.push_str(&format!(" answered {status}"));
+        }
+        Ok(format!("{head}\n\n{text}"))
+    })
+}

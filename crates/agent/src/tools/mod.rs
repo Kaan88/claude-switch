@@ -18,6 +18,7 @@ use crate::store::Loaded;
 
 pub mod bash;
 mod edit;
+pub mod fetch;
 mod glob;
 mod grep;
 pub mod question;
@@ -27,6 +28,7 @@ mod todo;
 mod write;
 
 pub use edit::Edit;
+pub use fetch::WebFetch;
 pub use glob::Glob;
 pub use grep::Grep;
 pub use read::Read;
@@ -135,7 +137,7 @@ pub struct Tools {
 }
 
 /// The tools that change something, and so ask first (docs/NATIVE-AGENT-PLAN.md, section 5).
-pub const ASKING: [&str; 4] = ["Write", "Edit", bash::NAME, question::NAME];
+pub const ASKING: [&str; 5] = ["Write", "Edit", bash::NAME, question::NAME, fetch::NAME];
 
 impl Tools {
     pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>, shell: Option<Vec<String>>) -> Tools {
@@ -169,6 +171,7 @@ impl Tools {
                 Arc::new(edit::Edit),
                 Arc::new(grep::Grep),
                 Arc::new(glob::Glob),
+                Arc::new(fetch::WebFetch),
                 Arc::new(todo::TodoWrite),
                 Arc::new(question::AskUserQuestion),
                 Arc::new(shells::BashOutput),
