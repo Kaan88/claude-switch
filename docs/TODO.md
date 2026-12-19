@@ -54,6 +54,18 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Opening a session in another account should just work, without the question about copying the chat** (owner,
+  2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
+  account is already the yes. Two questions exist; find out which one the owner sees, and end both:
+  - Switch's own "Open as …? Copy and continue" (`actions/account.rs`, `actions.rs` `ask_waiting_resume`), asked on purpose so
+    far. Where the user picked the account, start the `--fork-session` copy at once and say so in a small note with Undo.
+  - Claude Code's "This session belongs to another account. Send a message to see your options." (since 2.1.339), in a tab that
+    resumed the original instead of a copy (waiting tabs, restored tabs, the folder's default account, a login changed from a
+    shell). Start such a tab as a copy from the beginning.
+  Keep: the copy takes name and pin, and the original goes to the Recycle Bin only once the copy is verified
+  (`account_copy.rs`; the branch `fix/transcript-record-types` repairs that check). Still ask where the account was not the
+  user's choice, since the chat's text then goes to another account without their saying so. The copy starts with a cold cache.
+
 - **Claude Code 2.1.332 to 2.1.353 against Switch** (read 2026-12-20: changelog, docs, strings in the installed program, our
   code; nothing was seen in the running app, though 2.1.353 passed the compatibility check). Most urgent first:
   1. **Unknown transcript record types count as "the conversation changed"** (being fixed, branch
