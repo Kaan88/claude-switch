@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_agent::shown::{Shown, ShownKind};
 use claude_switch_agent::{Answer, End, Event, Failure, Session};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
@@ -68,6 +69,8 @@ struct Inner {
     send_after_stop: bool,
     context_window: Option<u64>,
     meter: Arc<Meter>,
+    /// Prompts' pictures as the pane shows them, decoded once, by message and block.
+    pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
 }
@@ -81,6 +84,7 @@ impl NativePort {
         meter: Arc<Meter>,
         wake: Wake,
     ) -> NativePort {
+        let images = claude_switch_agent::probe::takes_pictures(session.format(), &model.id);
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -90,7 +94,7 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
-                images: Some(false),
+                images,
             }],
             ..Status::default()
         };
@@ -105,6 +109,7 @@ impl NativePort {
             live: Vec::new(),
             waiting: VecDeque::new(),
             forms: BTreeMap::new(),
+            pictures: BTreeMap::new(),
             prompts: 0,
             early: Vec::new(),
             send_after_stop: false,
@@ -156,7 +161,9 @@ impl Inner {
 
     fn send_text(&mut self, id: String, text: PromptText) {
         let idle = !self.session.is_running();
-        self.session.send(text.full.clone());
+        let pictures =
+            text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
+        self.session.send(claude_switch_agent::Prompt { text: text.full.clone(), pictures });
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text.clone(), state);
         self.waiting.push_back((id, text));
@@ -512,7 +519,27 @@ impl Inner {
             next = next.max(s.message + 1);
             let id = ItemId { offset: s.message as u64, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
-            items.insert(id, item(s, running));
+            let mut item = item(s, running);
+            if !s.pictures.is_empty()
+                && let ItemKind::Prompt { pictures, .. } = &mut item.kind
+            {
+                *pictures = self
+                    .pictures
+                    .entry((s.message, s.block))
+                    .or_insert_with(|| {
+                        s.pictures
+                            .iter()
+                            .filter_map(|(media, data)| {
+                                Some(claude_switch_core::transcript::Picture::inline(
+                                    media,
+                                    STANDARD.decode(data).ok()?,
+                                ))
+                            })
+                            .collect()
+                    })
+                    .clone();
+            }
+            items.insert(id, item);
         }
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {

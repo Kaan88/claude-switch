@@ -47,9 +47,42 @@ struct Inner {
 struct State {
     running: bool,
     cancel: Option<CancellationToken>,
-    queue: VecDeque<String>,
+    queue: VecDeque<Prompt>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
+}
+
+/// What the user sends: text and the pictures with it, each its media type and base64 data.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Prompt {
+    pub text: String,
+    pub pictures: Vec<(String, String)>,
+}
+
+impl From<String> for Prompt {
+    fn from(text: String) -> Prompt {
+        Prompt { text, pictures: Vec::new() }
+    }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Prompt {
+        Prompt { text: text.to_owned(), pictures: Vec::new() }
+    }
+}
+
+impl Prompt {
+    /// The user message: the text first, then the pictures.
+    pub(crate) fn message(&self, text: String) -> Message {
+        let mut m = Message::user();
+        if !text.is_empty() || self.pictures.is_empty() {
+            m = m.with_text(text);
+        }
+        for (media, data) in &self.pictures {
+            m = m.with_image(data.clone(), media.clone());
+        }
+        m.with_generated_id_if_missing()
+    }
 }
 
 /// The user's answer to a call that asked.
@@ -151,8 +184,8 @@ impl Session {
 
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
     /// for an answer, they are left unrun and the message starts the next turn.
-    pub fn send(&self, text: impl Into<String>) {
-        let text = text.into();
+    pub fn send(&self, prompt: impl Into<Prompt>) {
+        let text: Prompt = prompt.into();
         let mut state = self.inner.state.lock().unwrap();
         if state.running {
             state.queue.push_back(text);
@@ -168,7 +201,7 @@ impl Session {
             if unanswered {
                 inner.close_asks().await;
             }
-            if let Err(e) = inner.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
+            if let Err(e) = inner.store.append(text.message(text.text.clone())) {
                 inner.finish(End::Failed {
                     kind: event::Failure::Other,
                     message: format!("Could not save the message: {e}"),
@@ -250,7 +283,7 @@ impl Session {
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
-        let unsent: Vec<String> = state.queue.drain(..).collect();
+        let unsent: Vec<String> = state.queue.drain(..).map(|p| p.text).collect();
         let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
         if asking {
             state.running = true;
@@ -268,6 +301,11 @@ impl Session {
         }
     }
 
+    /// The wire format it talks.
+    pub fn format(&self) -> crate::Format {
+        self.inner.config.format
+    }
+
     /// The folder its tools run in.
     pub fn cwd(&self) -> &std::path::Path {
         &self.inner.config.cwd
@@ -281,7 +319,7 @@ impl Session {
     /// Takes a message back from those waiting behind the turn. False when it already went in.
     pub fn take_back(&self, text: &str) -> bool {
         let mut state = self.inner.state.lock().unwrap();
-        match state.queue.iter().position(|t| t == text) {
+        match state.queue.iter().position(|p| p.text == text) {
             Some(at) => {
                 state.queue.remove(at);
                 true
@@ -365,7 +403,7 @@ impl Inner {
             };
             match next {
                 Some(text) => {
-                    if let Err(e) = self.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
+                    if let Err(e) = self.store.append(text.message(text.text.clone())) {
                         self.finish(End::Failed {
                             kind: event::Failure::Other,
                             message: format!("Could not save the message: {e}"),

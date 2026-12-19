@@ -16,6 +16,8 @@ pub struct Shown {
     /// Unix seconds.
     pub created: i64,
     pub kind: ShownKind,
+    /// A prompt's pictures: media type and base64 data, in the order sent.
+    pub pictures: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,11 +61,35 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
         if !message.is_user_visible() {
             continue;
         }
+        // A user's message is one prompt: its text and its pictures together.
+        if message.role == Role::User {
+            let mut first = None;
+            let mut text = Vec::new();
+            let mut pictures = Vec::new();
+            for (j, content) in message.content.iter().enumerate() {
+                match content {
+                    MessageContent::Text(t) if !t.text.is_empty() => {
+                        text.push(crate::steer::unwrap(&t.text).to_owned())
+                    }
+                    MessageContent::Image(p) => pictures.push((p.mime_type.clone(), p.data.clone())),
+                    _ => continue,
+                }
+                first.get_or_insert(j);
+            }
+            if let Some(j) = first {
+                let kind = ShownKind::Prompt(text.join("\n"));
+                out.push(Shown {
+                    message: i,
+                    block: j,
+                    message_id: message.id.clone(),
+                    created: message.created,
+                    kind,
+                    pictures,
+                });
+            }
+        }
         for (j, content) in message.content.iter().enumerate() {
             let kind = match content {
-                MessageContent::Text(t) if message.role == Role::User && !t.text.is_empty() => {
-                    ShownKind::Prompt(crate::steer::unwrap(&t.text).to_owned())
-                }
                 MessageContent::Text(t) if message.role == Role::Assistant && !t.text.is_empty() => {
                     ShownKind::Answer(t.text.clone())
                 }
@@ -81,7 +107,14 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 MessageContent::Error(e) => ShownKind::Error(e.message.clone()),
                 _ => continue,
             };
-            out.push(Shown { message: i, block: j, message_id: message.id.clone(), created: message.created, kind });
+            out.push(Shown {
+                message: i,
+                block: j,
+                message_id: message.id.clone(),
+                created: message.created,
+                kind,
+                pictures: Vec::new(),
+            });
         }
     }
     out

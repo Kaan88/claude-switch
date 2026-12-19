@@ -187,8 +187,8 @@ pub(super) struct Composer {
     pub(super) wake: Option<crate::view::Wake>,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
-    /// A native agent tab (`native_chat`): no agents, slash commands, compaction, pictures or
-    /// OpenCode terminal, so their chips are not drawn and cannot be pressed.
+    /// A native agent tab (`native_chat`): no agents, slash commands, compaction or OpenCode
+    /// terminal, so their chips are not drawn and cannot be pressed. Pictures it takes (M2 P8).
     pub(super) native: bool,
     hover: Option<ToolbarHit>,
     /// A Send press carries the draft the user saw at that moment.
@@ -650,8 +650,8 @@ impl Composer {
             x += m_w + 4.0;
         }
         if self.native {
-            // Model only: the rest is OpenCode's.
-            return self.draw_send_row(p, pal, status, r, 0.0, 0.0);
+            // The model and Attach only: the rest is OpenCode's.
+            return self.draw_send_row(p, pal, status, r, attach_w, 0.0);
         }
         let a_w = agent_w.min((left_limit - x).max(0.0));
         if a_w >= 40.0 {

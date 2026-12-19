@@ -403,6 +403,34 @@ fn a_dangerous_command_offers_no_always() {
 }
 
 #[test]
+fn a_picture_goes_with_the_prompt_and_shows_on_it() {
+    let dir = tempfile_dir("picture");
+    let model = FakeModel::start(vec![answer("A red dot.")]);
+    let mut pane = open(&model, &dir);
+    let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+    let text = PromptText {
+        full: "What is this?".into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", png.clone())]),
+        ..PromptText::default()
+    };
+    assert!(pane.port.send(Command::Send { operation: 1, id: "msg-1".into(), text }));
+    pane.until("answered", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "A red dot."))
+    });
+    let body = model.model_requests()[0].json();
+    assert_eq!(body["messages"][0]["content"][1]["source"]["data"], STANDARD.encode(&png), "{body}");
+    let pictures = pane.kinds().into_iter().find_map(|k| match k {
+        ItemKind::Prompt { pictures, .. } => Some(pictures.clone()),
+        _ => None,
+    });
+    let pictures = pictures.unwrap();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0].bytes(), Some(&png[..]));
+    assert!(pane.status.outgoing.is_empty());
+}
+
+#[test]
 fn commands_only_opencode_has_are_refused_with_their_text_put_back() {
     let dir = tempfile_dir("refuse");
     let model = FakeModel::start(Vec::new());

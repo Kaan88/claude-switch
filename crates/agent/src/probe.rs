@@ -69,6 +69,20 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     Ok(out)
 }
 
+/// Whether the model takes pictures, by oi-kit's catalogue; `None` when it does not know the
+/// model (the gateway's own names often are not in it), so the window lets the user try.
+pub fn takes_pictures(format: Format, model: &str) -> Option<bool> {
+    use oi_kit_provider_types::canonical::{CanonicalModelRegistry, Modality, map_to_canonical_model};
+    let catalogue = match format {
+        Format::Anthropic => "anthropic",
+        Format::OpenAi => "openai",
+    };
+    let registry = CanonicalModelRegistry::bundled().ok()?;
+    let id = map_to_canonical_model(catalogue, model, &registry)?;
+    let (provider, name) = id.split_once('/')?;
+    Some(registry.get(provider, name)?.modalities.input.contains(&Modality::Image))
+}
+
 /// One short request to `config.model`; its answer's first words on success.
 pub fn test(config: &Config) -> Result<String, String> {
     let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
@@ -104,4 +118,15 @@ fn clean(config: &Config, text: &str) -> String {
     let key = config.api_key.expose();
     let text = if key.len() >= 4 { text.replace(key, "<key>") } else { text.to_owned() };
     text.chars().take(300).collect()
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn the_catalogue_says_which_models_take_pictures() {
+        assert_eq!(takes_pictures(Format::Anthropic, "claude-sonnet-4-5"), Some(true));
+        assert_eq!(takes_pictures(Format::OpenAi, "no-such-model-xyz"), None);
+    }
 }
