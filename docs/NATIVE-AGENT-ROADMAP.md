@@ -109,6 +109,27 @@ It needs MXC proven on Windows first, without telemetry. To settle then: on Linu
 to be installed, and some distributions restrict the user namespaces it needs; where it cannot run,
 auto mode is not offered and commands ask. The current sandbox stays until then.
 
+### Candidates from OpenCode, for later
+
+None is agreed; the owner picks once native tabs are stable. Read on 2026-12-20 from the docs, releases
+and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is from reading our code.
+
+| | Candidate | Today in native tabs | Source |
+|---|---|---|---|
+| 1 | Wake the agent when a background command, subagent or worker job ends; a timed-out command moves to the background | The panel updates, the agent is not told; a timed-out command is killed | [#63699](https://github.com/anomalyco/opencode/pull/63699) |
+| 2 | Goals, with a separate reviewer that says when the goal is met | Only in Claude tabs | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
+| 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Task blocks and is one-shot | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
+| 4 | `/btw`: a side question that is not added to the conversation | Only in Claude tabs. Check that it does not restart the gateway's kept process | [docs](https://opencode.ai/docs/cli/tui) |
+| 5 | Continue after a usage limit | The tab says the account is out of usage. Needs the reset time from the gateway | [#43126](https://github.com/anomalyco/opencode/issues/43126) |
+| 6 | Comment on lines of a diff | The turn's diff is shown, without comments | [#64410](https://github.com/anomalyco/opencode/pull/64410) |
+| 7 | `@` file picker in the message box | Only in Claude tabs | [docs](https://opencode.ai/docs/cli/tui) |
+| 8 | Fork from an earlier prompt | Undo only | [2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) |
+| 9 | Start a tab in a new worktree | Worktrees are recognised and cleaned up, not created | [docs](https://opencode.ai/docs/tools) |
+
+Where OpenCode does better at something we have: it keeps the full text of cut command output in a file;
+turns off pagers, editors and git password prompts for commands; Read takes pictures and PDFs;
+compaction keeps about 15,000 recent tokens word for word (touches E2); a dropped MCP server reconnects.
+
 ### What changed from the first roadmap
 
 - **Added:** the browser (A6), ChatGPT sign-in (A7 to A9, with Responses pulled forward from M6),
