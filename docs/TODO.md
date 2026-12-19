@@ -54,6 +54,18 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Opening a session in another account should just work, without the question about copying the chat** (owner,
+  2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
+  account is already the yes. Two questions exist; find out which one the owner sees, and end both:
+  - Switch's own "Open as …? Copy and continue" (`actions/account.rs`, `actions.rs` `ask_waiting_resume`), asked on purpose so
+    far. Where the user picked the account, start the `--fork-session` copy at once and say so in a small note with Undo.
+  - Claude Code's "This session belongs to another account. Send a message to see your options." (since 2.1.339), in a tab that
+    resumed the original instead of a copy (waiting tabs, restored tabs, the folder's default account, a login changed from a
+    shell). Start such a tab as a copy from the beginning.
+  Keep: the copy takes name and pin, and the original goes to the Recycle Bin only once the copy is verified
+  (`account_copy.rs`; the branch `fix/transcript-record-types` repairs that check). Still ask where the account was not the
+  user's choice, since the chat's text then goes to another account without their saying so. The copy starts with a cold cache.
+
 - **Claude Code 2.1.332 to 2.1.353 against Switch** (read 2026-12-20: changelog, docs, strings in the installed program, our
   code; nothing was seen in the running app, though 2.1.353 passed the compatibility check). Most urgent first:
   1. Done (2026-12-20, see "Completed follow-ups"): transcript record types Switch did not know counted as "the
@@ -65,15 +77,25 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   3. **Code Mode** ran in the owner's three newest sessions though it is documented as off by default: a `REPL` tool, the
      real calls as rows marked `isVirtual`, and `Poll`. Check Chat for doubled cards, false "may be waiting" and missing
      edits; show the real calls with the code folded away; add a compat script. Medium.
+     **Resume too:** a Code Mode session resumes only with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, else Claude Code refuses
+     (docs). Switch does not know the variable, so resume, account copies and same-session handovers of such a session fail.
+     Read the `repl-mode` record and set the variable for that launch, or say why it cannot be resumed. Never a default: our
+     own study (`research/plan-usage/study-2026-12-14.md`) found about 70% less on bulk MCP work and up to 36% more on small file
+     tasks. The owner's three sessions were started outside Switch, in `C:\Users\kaank` and `Desktop\temp_claude`.
   4. "Claude Code's own point" assumes 95% of 1M (`auto_handover.rs:48`, `:1262`, text in `dialogs/settings.rs:193`); the default
      window is becoming 400K (since 2.1.334, compacting near 367K). `alias_key` maps `sonnet` to 4.6 and `haiku` to 4.5; both
      are 5.5 now. Small; the owner's own settings are not affected.
   5. Further accounts no longer read `~/.claude` instructions by themselves (2.1.347). Switch links `CLAUDE.md`, so it works;
      add `rules` to `share.rs:15` and warn when the link is broken. Small.
   6. `/changelog` (2.1.345) is missing from Chat's command list (`commands.rs:72`, `builtins.txt:77`). Small.
-  7. Worth using: `claude agents --json --all` to back up the screen reading; the `Interrupt` hook (2.1.335) for goals and tab
-     marks; the model and context window in hooks (2.1.345) for handover points; `p` in `/workflows` to resume; sync
-     `showNotificationPreviews` (2.1.348); `earlier_results` in `claude -p` output (2.1.353) for the workers' reader.
+  7. Worth using, best first:
+     - `claude agents --json --all`: working, blocked or done, and what a session waits for; backs up the screen reading. Medium.
+     - The `Interrupt` hook (2.1.335): whether a person, another session or the system stopped the turn; for goals and tab
+       marks. Small.
+     - Hooks get the model and the context window size (2.1.345): better handover points. Small.
+     - Resume failed or stopped workflows with `p` in `/workflows` (2.1.345): offer it on the workflow card. Small to medium.
+     - `showNotificationPreviews` (2.1.348): sync and show it; no double notifications with Switch's own. Small.
+     - `earlier_results` in `claude -p` JSON output (2.1.353): check whether the workers' reader loses answers without it. Small.
   Nothing of ours can be dropped: accounts, goals, usage, side questions, worktrees and handovers have no full replacement.
 
 - **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
