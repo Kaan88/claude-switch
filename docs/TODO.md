@@ -56,8 +56,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 - **Native agent tab, first milestone** (owner, 2026-12-19; `docs/NATIVE-AGENT-PLAN.md`, roadmap in
   `docs/NATIVE-AGENT-ROADMAP.md`). One branch per step N0 to N8, merged when CI is green on all three systems;
-  N9 (the memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows).
-  Built on branches and waiting for their turn: N1 to N5 (`native/n1-loop` .. `native/n5-prompt`). Next: N6.
+  N9 (the memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows),
+  N1 (model client and loop; the owner still records the two fixtures with `examples/record.rs`).
+  Built on branches and waiting for their turn: N2 to N6 core (`native/n2-history` .. `native/n6-settings`).
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
@@ -495,6 +496,9 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Native agent N1: model client and loop** (2026-12-19, `crates/agent`). One `Session` per tab over oi-kit's
+  step machine, both wire formats against the gateway's address, a scripted gateway for tests (`fake.rs`), and
+  `examples/record.rs` for the owner to record real streams. Not linked into the app yet.
 - **Native agent N0: dependencies build and are accounted for** (2026-12-19, `crates/agent`). oi-kit
   `=0.1.0-alpha.16` with ring as the one TLS provider; the notices script knows the new licence texts; sizes,
   build times and the telemetry grep are in `docs/NATIVE-AGENT-PLAN.md`, N0. Checked on CI with the agent linked

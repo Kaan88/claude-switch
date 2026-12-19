@@ -283,3 +283,26 @@ fn a_server_error_fails_the_turn_after_the_retries() {
     assert_eq!(end(&events), End::Done, "{events:?}");
     assert_eq!(text(&events), "recovered");
 }
+
+/// Streams recorded from the owner's gateway (`examples/record.rs`), played back whole: each must
+/// end its turn with text. None are in the repository until the owner records them.
+#[test]
+fn recorded_gateway_streams_end_their_turn_with_text() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    for (dir, format) in [("anthropic", Format::Anthropic), ("openai", Format::OpenAi)] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sse") {
+                continue;
+            }
+            let body = std::fs::read_to_string(&path).unwrap();
+            let model = FakeModel::start(vec![Reply::Sse(vec![(Duration::ZERO, body)])]);
+            let (session, wake) = open(format, &model);
+            session.send("Hello");
+            let events = until_idle(&session, &wake);
+            assert_eq!(end(&events), End::Done, "{}: {events:?}", path.display());
+            assert!(!text(&events).is_empty(), "{}: no text", path.display());
+        }
+    }
+}
