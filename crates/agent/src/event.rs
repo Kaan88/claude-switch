@@ -23,6 +23,8 @@ pub enum Event {
     /// A call waits for the user's answer (`Session::answer`). Several come in the order made;
     /// the turn goes on once all are answered.
     Ask { id: String, name: String, input: serde_json::Value },
+    /// The MCP servers started, or failed to (`Session::mcp`).
+    Mcp,
     /// A subagent started, asked, was answered or ended (`Session::children`).
     Children,
     /// A background shell started or ended (`Session::shells`).

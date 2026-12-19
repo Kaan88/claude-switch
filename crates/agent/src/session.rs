@@ -245,7 +245,16 @@ impl Session {
         };
         let undo = Arc::new(crate::undo::Undo::open(undo_dir));
         let cx = Context::new(config.cwd.clone()).with_undo(undo.clone());
+        // MCP servers: a subagent shares its parent's; a session with none has none.
+        let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
+        let mcp = config.shared_mcp.clone().or_else(|| {
+            own_mcp.then(|| Arc::new(crate::mcp::Mcp::new(&id, config.cwd.clone(), config.mcp_servers.clone())))
+        });
+        config.shared_mcp = mcp.clone();
         let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone());
+        if let Some(m) = &mcp {
+            tools = tools.with_mcp(m.clone());
+        }
         if let Some(names) = &config.tools_only {
             tools = tools.only(names);
         }
@@ -264,6 +273,10 @@ impl Session {
         if let Some(s) = &subagents {
             let events = events.clone();
             s.set_notify(Arc::new(move || events.push([Event::Children])));
+        }
+        if let Some(m) = mcp.as_ref().filter(|_| own_mcp) {
+            let events = events.clone();
+            m.set_notify(Arc::new(move || events.push([Event::Mcp])));
         }
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
@@ -383,6 +396,11 @@ impl Session {
     /// Another handle on this session.
     pub(crate) fn handle(&self) -> Session {
         Session { inner: self.inner.clone() }
+    }
+
+    /// The session's MCP servers and where each stands.
+    pub fn mcp(&self) -> Vec<crate::mcp::ServerInfo> {
+        self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
     }
 
     /// The session's subagents, oldest first.

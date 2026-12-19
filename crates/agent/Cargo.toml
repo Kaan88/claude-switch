@@ -9,6 +9,12 @@ rust-version = "1.95"
 [lib]
 name = "claude_switch_agent"
 
+# A stdio MCP server for the tests of A3. Never packaged.
+[[bin]]
+name = "fake-mcp"
+path = "src/bin/fake_mcp.rs"
+required-features = ["fake"]
+
 [dependencies]
 # oi-kit is an alpha: pinned exactly so that `cargo update` cannot move it (docs/NATIVE-AGENT-PLAN.md, D1).
 # No default features: its default turns on reqwest's rustls with aws-lc-rs, and Switch uses ring.
@@ -20,6 +26,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tokio-util = "0.7"
+# Starting the MCP servers together (already in the build through oi-kit).
+futures = "0.3"
 anyhow = "1"
 async-trait = "0.1"
 serde_json = "1"
