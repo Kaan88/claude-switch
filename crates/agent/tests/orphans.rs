@@ -37,7 +37,7 @@ fn the_list_holds_what_runs_and_nothing_else() {
 
     // A command that ended, and one that runs on.
     run(&cx, json!({"command": "echo done"})).unwrap();
-    assert_eq!(left(), []);
+    assert!(left().is_empty());
     run(&cx, json!({"command": "echo $$ > pid; exec sleep 60", "run_in_background": true})).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let pid: i32 = loop {
@@ -49,7 +49,7 @@ fn the_list_holds_what_runs_and_nothing_else() {
     };
     assert_eq!(left(), [pid]);
     cx.shells.end_all();
-    assert_eq!(left(), []);
+    assert!(left().is_empty());
 
     // Servers that cannot be started, end at once, or die after they have answered.
     let mcp = |name: &str, command: &str, script: Option<&str>| ServerSpec {

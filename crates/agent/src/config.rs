@@ -75,7 +75,8 @@ impl fmt::Debug for Secret {
 
 /// Gives the reason the model reads for a call that would have asked: its name and input in.
 #[derive(Clone)]
-pub struct Unattended(pub std::sync::Arc<dyn Fn(&str, &serde_json::Value) -> String + Send + Sync>);
+pub struct Unattended(pub std::sync::Arc<Why>);
+type Why = dyn Fn(&str, &serde_json::Value) -> String + Send + Sync;
 
 impl fmt::Debug for Unattended {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

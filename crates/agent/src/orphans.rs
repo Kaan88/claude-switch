@@ -142,8 +142,8 @@ mod imp {
     #[cfg(any(test, feature = "fake"))]
     pub fn left(bytes: &[u8]) -> Vec<i32> {
         let mut list = List::default();
-        for r in bytes.chunks_exact(RECORD) {
-            list.read(r.try_into().unwrap());
+        for r in bytes.as_chunks::<RECORD>().0 {
+            list.read(r);
         }
         list.0.into_values().collect()
     }
