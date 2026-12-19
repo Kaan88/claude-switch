@@ -16,6 +16,9 @@ use crate::config::{Config, Format};
 pub struct Listed {
     pub id: String,
     pub window: Option<u64>,
+    /// The effort levels it lists as supported (the Models API's `capabilities.effort`), in the
+    /// order low to max.
+    pub efforts: Vec<String>,
 }
 
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
@@ -64,7 +67,12 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
             .find_map(|k| m[*k].as_u64())
             .filter(|w| *w >= 1_000);
         let window = given.or_else(|| model_info_for_provider_model(catalogue, id).context_limit.map(|w| w as u64));
-        out.push(Listed { id: id.to_owned(), window });
+        let efforts = ["low", "medium", "high", "xhigh", "max"]
+            .iter()
+            .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
+            .map(|level| (*level).to_owned())
+            .collect();
+        out.push(Listed { id: id.to_owned(), window, efforts });
     }
     Ok(out)
 }

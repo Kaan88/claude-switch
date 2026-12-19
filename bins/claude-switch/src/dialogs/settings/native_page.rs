@@ -446,7 +446,11 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
                 e.models = listed
                     .into_iter()
                     .take(64)
-                    .map(|l| NativeModel { context_window: old.get(&l.id).copied().flatten().or(l.window), id: l.id })
+                    .map(|l| NativeModel {
+                        context_window: old.get(&l.id).copied().flatten().or(l.window),
+                        id: l.id,
+                        efforts: l.efforts,
+                    })
                     .collect();
                 let n = e.models.len();
                 save(st);
@@ -577,7 +581,7 @@ mod tests {
         let mut st = demo();
         add_one(&mut st, "Claude", "http://gw", 1);
         st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: None }];
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: None, efforts: Vec::new() }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
         apply(&mut st, id(0, MODEL), Some(Value::Text("12".into())));
@@ -594,7 +598,7 @@ mod tests {
         let mut st = demo();
         add_one(&mut st, "Claude", &model.url, 1);
         st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000) }];
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000), efforts: Vec::new() }];
         let wait = |st: &mut AppState| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while !take_job(st) {
@@ -607,7 +611,7 @@ mod tests {
         let e = &st.config.native_agent.endpoints[0];
         assert_eq!(
             e.models,
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000) }],
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000), efforts: Vec::new() }],
             "typed wins"
         );
         assert_eq!(st.native_page.model_notes["Claude"], "Read 1 model");

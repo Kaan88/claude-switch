@@ -25,6 +25,18 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// The level a gateway name stands for (`low` ... `max`).
+    pub fn from_wire(name: &str) -> Option<Effort> {
+        Some(match name {
+            "low" => Effort::Low,
+            "medium" => Effort::Medium,
+            "high" => Effort::High,
+            "xhigh" => Effort::XHigh,
+            "max" => Effort::Max,
+            _ => return None,
+        })
+    }
+
     pub fn wire(self) -> &'static str {
         match self {
             Effort::Low => "low",

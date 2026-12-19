@@ -431,6 +431,19 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
 }
 
 #[test]
+fn a_model_picked_is_shown_and_handed_to_the_window() {
+    let dir = tempfile_dir("pick");
+    let model = FakeModel::start(Vec::new());
+    let mut pane = open(&model, &dir);
+    let pick = ModelRef { provider: "GPT".into(), id: "gpt-6".into(), variant: Some("low".into()) };
+    assert!(pane.port.send(Command::Model(pick.clone())));
+    pane.drain();
+    assert_eq!(pane.status.model.as_ref(), Some(&pick));
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
+}
+
+#[test]
 fn commands_only_opencode_has_are_refused_with_their_text_put_back() {
     let dir = tempfile_dir("refuse");
     let model = FakeModel::start(Vec::new());

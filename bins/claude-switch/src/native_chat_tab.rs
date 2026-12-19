@@ -49,6 +49,8 @@ pub struct NativeTab {
     pub model: String,
     /// Write and Edit run without asking anywhere inside the tab's folder (decision E3).
     pub edits: bool,
+    /// The effort level picked in the model picker (`low` ... `max`); `None`: high.
+    pub effort: Option<String>,
 }
 
 /// The key an endpoint uses: its variable's value, else the saved one; empty when there is none.
@@ -67,6 +69,16 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
 
 /// The agent's settings for `e` and `model`.
 pub(crate) fn agent_config(e: &Endpoint, key: String, model: &str) -> claude_switch_agent::Config {
+    agent_config_at(e, key, model, None)
+}
+
+/// [`agent_config`] at an effort level picked in the model picker.
+pub(crate) fn agent_config_at(
+    e: &Endpoint,
+    key: String,
+    model: &str,
+    effort: Option<&str>,
+) -> claude_switch_agent::Config {
     let format = match e.format {
         NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
         NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
@@ -74,6 +86,9 @@ pub(crate) fn agent_config(e: &Endpoint, key: String, model: &str) -> claude_swi
     let mut c =
         claude_switch_agent::Config::new(format, e.base_url.clone(), claude_switch_agent::Secret::new(key), model);
     c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
+    if let Some(effort) = effort.and_then(claude_switch_agent::Effort::from_wire) {
+        c.effort = effort;
+    }
     c
 }
 
@@ -125,6 +140,69 @@ impl AppState {
         }
     }
 
+    /// Every model of every endpoint, as the model picker lists them: the endpoint is the
+    /// provider, effort levels are the variants.
+    pub(crate) fn native_models(&self) -> Vec<crate::opencode_chat::types::ModelInfo> {
+        let mut out = Vec::new();
+        for e in &self.config.native_agent.endpoints {
+            for m in &e.models {
+                let format = match e.format {
+                    NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
+                    NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
+                };
+                out.push(crate::opencode_chat::types::ModelInfo {
+                    provider: e.name.clone(),
+                    id: m.id.clone(),
+                    name: m.id.clone(),
+                    variants: m.efforts.clone(),
+                    images: claude_switch_agent::probe::takes_pictures(format, &m.id),
+                });
+            }
+        }
+        out
+    }
+
+    /// Moves the native tabs whose picker chose another model or effort to it, once their turn
+    /// is over: the conversation reopens from its file on the new model, the draft kept.
+    fn switch_native_models(&mut self) {
+        let mut due = Vec::new();
+        for (id, live) in &self.native_lives {
+            if !live.meter.idle.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some(m) = live.meter.switch.lock().unwrap().take() {
+                due.push((*id, m));
+            }
+        }
+        for (id, m) in due {
+            if let Err(why) = self.switch_native_model(id, m) {
+                self.error("The model was not changed", why);
+            }
+        }
+    }
+
+    fn switch_native_model(&mut self, id: u64, m: ModelRef) -> Result<(), String> {
+        if self.source.is_demo() {
+            return Err("The demo keeps one model.".into());
+        }
+        let endpoint = self.endpoint(&m.provider)?;
+        if !endpoint.models.iter().any(|x| x.id == m.id) {
+            return Err(format!("{} has no model {} now.", endpoint.name, m.id));
+        }
+        let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
+        let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
+        let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
+        let native =
+            NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
+        let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
+        let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
+        tab.opencode_chat = Some(pane);
+        tab.native = Some(native);
+        self.native_lives.insert(id, Live { meter, rules, ..Live::default() });
+        self.autosave_soon(Instant::now());
+        Ok(())
+    }
+
     /// The tab's switch for edits inside its folder.
     pub(crate) fn toggle_native_edits(&mut self, id: u64) {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
@@ -171,7 +249,13 @@ impl AppState {
             None => {
                 let (endpoint, model) =
                     default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?;
-                NativeTab { session: crate::opencode_chat::new_session_id(), endpoint, model, edits: false }
+                NativeTab {
+                    session: crate::opencode_chat::new_session_id(),
+                    endpoint,
+                    model,
+                    edits: false,
+                    effort: None,
+                }
             }
         };
         let (pane, meter, rules) = self.native_pane(folder, &native, draft, false)?;
@@ -201,7 +285,7 @@ impl AppState {
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let key = key_of(&self.source, &endpoint)?;
-        let mut config = agent_config(&endpoint, key, &native.model);
+        let mut config = agent_config_at(&endpoint, key, &native.model, native.effort.as_deref());
         config.cwd = folder.to_path_buf();
         config.rules = self.native_rules(folder, native.edits).shared();
         let rules = config.rules.clone();
@@ -220,10 +304,12 @@ impl AppState {
             ),
         }
         .map_err(|e| e.to_string())?;
-        let model = ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: None };
+        let model =
+            ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
         let port =
-            crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone());
+            crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
+                .with_models(self.native_models());
         let attach =
             Attach { folder: folder.to_path_buf(), planned_session: Some(native.session.clone()), ..Attach::default() };
         let mut pane =
@@ -341,6 +427,7 @@ impl AppState {
     pub(crate) fn check_native_points(&mut self, now: Instant) {
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.keep_native_always();
+        self.switch_native_models();
         let prefs = &self.config.compact;
         let mut start = Vec::new();
         let mut offer = Vec::new();

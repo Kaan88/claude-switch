@@ -43,6 +43,9 @@ pub struct Model {
     pub id: String,
     /// Set by the user; empty means the catalogue's number, when it knows the model (D8).
     pub context_window: Option<u64>,
+    /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
+    /// model picker offers none.
+    pub efforts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -92,6 +95,8 @@ pub struct NativeAgent {
 const MAX_ENDPOINTS: usize = 16;
 const MAX_MODELS: usize = 64;
 const MAX_RULES: usize = 1024;
+/// The effort levels the agent knows, as the gateway names them.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const MAX_PATTERN: usize = 1024;
 /// The largest context window taken: ten million tokens.
 const MAX_WINDOW: u64 = 10_000_000;
@@ -114,7 +119,13 @@ impl NativeAgent {
                     continue;
                 }
                 let context_window = m["contextWindow"].as_u64().filter(|w| (1_000..=MAX_WINDOW).contains(w));
-                models.push(Model { id: id.to_owned(), context_window });
+                let efforts = m["efforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned))
+                    .collect();
+                models.push(Model { id: id.to_owned(), context_window, efforts });
             }
             endpoints.push(Endpoint { name: name.to_owned(), format, base_url: base_url.to_owned(), key_env, models });
         }
@@ -165,7 +176,7 @@ impl NativeAgent {
                     "format": e.format.name(),
                     "baseUrl": e.base_url,
                     "keyEnv": e.key_env,
-                    "models": e.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window})).collect::<Vec<_>>(),
+                    "models": e.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "efforts": m.efforts})).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -232,14 +243,18 @@ mod tests {
                     format: Format::Anthropic,
                     base_url: "http://gw:8080".into(),
                     key_env: None,
-                    models: vec![Model { id: "sonnet[1m]".into(), context_window: Some(1_000_000) }],
+                    models: vec![Model {
+                        id: "sonnet[1m]".into(),
+                        context_window: Some(1_000_000),
+                        efforts: vec!["low".into(), "max".into()],
+                    }],
                 },
                 Endpoint {
                     name: "GPT".into(),
                     format: Format::OpenAi,
                     base_url: "http://gw:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
-                    models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None }],
+                    models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None, efforts: Vec::new() }],
                 },
             ],
             rules: Vec::new(),
@@ -254,7 +269,7 @@ mod tests {
         let read = NativeAgent::read(&odd);
         assert_eq!(read.endpoints.len(), 1);
         assert_eq!(read.endpoints[0].key_env, None);
-        assert_eq!(read.endpoints[0].models, vec![Model { id: "m".into(), context_window: None }]);
+        assert_eq!(read.endpoints[0].models, vec![Model { id: "m".into(), context_window: None, efforts: Vec::new() }]);
     }
 
     #[test]

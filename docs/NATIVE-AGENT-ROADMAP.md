@@ -155,7 +155,7 @@ can use. Items inside a milestone are in order.
 | P4 | Steer, queue, Take back, Stop and send now (done: steered after a step's results; Take back until it goes in) | 3 |
 | P5 | Question forms (done: `AskUserQuestion` as a form; answers are its result) | 2 |
 | P6 | To-dos and Tasks (done: `TodoWrite`, the Tasks panel shows its newest list) | 1 |
-| P7 | Provider profiles, model picker, effort variants | 4 |
+| P7 | Provider profiles, model picker, effort variants (done: every endpoint's models in the picker with the effort levels the gateway lists; a pick reopens the session on the new model once the turn is over) | 4 |
 | P8 | Pictures in prompts (done: Attach and paste in a native tab; kept in the history as Claude Code writes them) | 1.5 |
 | P9 | Context and cost panel | 1 |
 | P10 | Notifications (done: questions and turn ends mark the tab; seen marks kept over a restart, and a closed tab's questions ask again) | 1 |

@@ -1377,7 +1377,8 @@ mod tests {
         let index = pages().iter().position(|(n, _)| *n == super::super::native_page::NATIVE_AGENT).unwrap();
         for dark in [true, false] {
             let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
-            let model = |id: &str, w: Option<u64>| NativeModel { id: id.into(), context_window: w };
+            let model =
+                |id: &str, w: Option<u64>| NativeModel { id: id.into(), context_window: w, efforts: Vec::new() };
             st.config.native_agent.endpoints = vec![
                 Endpoint {
                     name: "Claude".into(),

@@ -13,7 +13,7 @@ fn endpoint(url: &str) -> Endpoint {
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
-        models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000) }],
+        models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
     }
 }
 
@@ -95,6 +95,7 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
         endpoint: "Claude".into(),
         model: "sonnet".into(),
         edits: false,
+        effort: None,
     };
     let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref(), Some(&saved));
@@ -115,7 +116,13 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
 fn a_row_whose_endpoint_is_gone_says_so() {
     let mut st = AppState::new(Source::Demo, None, Default::default());
     let dir = folder("gone");
-    let saved = NativeTab { session: "ses_x".into(), endpoint: "Removed".into(), model: "m".into(), edits: false };
+    let saved = NativeTab {
+        session: "ses_x".into(),
+        endpoint: "Removed".into(),
+        model: "m".into(),
+        edits: false,
+        effort: None,
+    };
     let why = st.open_native_agent_tab(&dir, Some(saved), None).unwrap_err();
     assert!(why.contains("Removed"), "{why}");
 }
@@ -330,4 +337,38 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     st.sync_native_rules();
     assert!(!allows(&st, b, "Bash", &build));
     assert!(allows(&st, a, "Write", &edit), "the switch stays");
+}
+
+#[test]
+fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
+    use crate::opencode_chat::types::ModelRef;
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, file) = tab_with_history("switch", &model);
+    st.config.native_agent.endpoints[0].models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        efforts: vec!["high".into(), "max".into()],
+    });
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    // The picker lists every endpoint's models with their effort levels.
+    let models = st.native_models();
+    assert!(models.iter().any(|m| m.id == "opus" && m.variants == ["high", "max"]), "{models:?}");
+    // What the port does on a pick: the window moves the tab once its turn is over.
+    let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
+    *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
+    wait(&mut st, "switched", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    assert_eq!((native.effort.as_deref(), native.session.as_str()), (Some("max"), session.as_str()), "same session");
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.drain(Instant::now());
+    assert_eq!(pane.attention_status().unwrap().model.as_ref(), Some(&pick));
+    let text = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(text.contains(r#""effort":"max""#) && text.contains(r#""model":"opus""#), "{text}");
+    assert!(!file.exists() || file.is_file());
+    let config = agent_config_at(&st.config.native_agent.endpoints[0], String::new(), "opus", Some("max"));
+    assert_eq!((config.model.as_str(), config.effort), ("opus", claude_switch_agent::Effort::Max));
+    assert_eq!(
+        agent_config_at(&endpoint(&model.url), String::new(), "sonnet", Some("bogus")).effort,
+        claude_switch_agent::Effort::High
+    );
 }

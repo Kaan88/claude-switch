@@ -39,6 +39,9 @@ pub struct Meter {
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
+    /// The model and effort the picker chose; the window moves the tab to it once its turn is
+    /// over.
+    pub switch: Mutex<Option<ModelRef>>,
 }
 
 /// What a native tab says when asked for something only OpenCode does.
@@ -77,6 +80,18 @@ struct Inner {
 
 impl NativePort {
     /// A port over `session`. The first drain gives the whole conversation and the status.
+    /// The models the picker offers; without it, only the tab's own.
+    pub fn with_models(self, models: Vec<ModelInfo>) -> NativePort {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if !models.is_empty() {
+                inner.status.models = models;
+                inner.status_changed = true;
+            }
+        }
+        self
+    }
+
     pub fn new(
         session: Session,
         model: ModelRef,
@@ -313,9 +328,17 @@ impl Inner {
                 }
             },
             Command::SendCommitRevert { operation, id, text, .. } => self.refuse(operation, &id, text),
-            Command::Model(_) | Command::Agent(_) | Command::RevertStage { .. } | Command::RevertClear { .. } => {
-                self.notice(NOT_HERE)
+            Command::Model(m) => {
+                if self.status.model.as_ref() != Some(&m) {
+                    if self.session.is_running() || self.session.is_asking() {
+                        self.notice("The model changes once this turn is over.");
+                    }
+                    self.status.model = Some(m.clone());
+                    self.status_changed = true;
+                    *self.meter.switch.lock().unwrap() = Some(m);
+                }
             }
+            Command::Agent(_) | Command::RevertStage { .. } | Command::RevertClear { .. } => self.notice(NOT_HERE),
             // Nothing to page, retry, start or refresh.
             _ => {}
         }
