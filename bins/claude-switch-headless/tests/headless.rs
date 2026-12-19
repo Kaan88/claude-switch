@@ -447,30 +447,33 @@ fn ctrl_break_cancels_in_order() {
     gone(pid);
 }
 
+/// `direct` started by a shell that waits for it.
+#[cfg(windows)]
+fn through_a_shell(direct: &std::process::Command) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    let words = std::iter::once(direct.get_program()).chain(direct.get_args());
+    let line: Vec<String> = words.map(|w| format!("\"{}\"", w.to_str().unwrap())).collect();
+    // cmd reads the line itself, so it is given as written.
+    let mut c = std::process::Command::new("cmd");
+    c.raw_arg(format!("/s /c \"{}\"", line.join(" ")));
+    c
+}
+
+#[cfg(unix)]
+fn through_a_shell(direct: &std::process::Command) -> std::process::Command {
+    // A command after it, so that the shell does not turn into the program.
+    let mut c = std::process::Command::new("sh");
+    c.args(["-c", "\"$0\" \"$@\"; exit 7"]).arg(direct.get_program()).args(direct.get_args());
+    c
+}
+
 /// The program that started the job is killed; its pipes stay open, held by this test.
 #[test]
 fn a_killed_parent_ends_the_job() {
     let place = Place::new("parent");
     let model = FakeModel::start(Vec::new());
     let (mut job, pid) = busy(&place, &model, |a| {
-        let direct = place.command(&model, a);
-        let mut c = if cfg!(windows) {
-            // cmd reads the line itself, so it is given as written.
-            let mut c = std::process::Command::new("cmd");
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt as _;
-                let words = std::iter::once(direct.get_program()).chain(direct.get_args());
-                let line: Vec<String> = words.map(|w| format!("\"{}\"", w.to_str().unwrap())).collect();
-                c.raw_arg(format!("/s /c \"{}\"", line.join(" ")));
-            }
-            c
-        } else {
-            // A command after it, so that the shell does not turn into the program.
-            let mut c = std::process::Command::new("sh");
-            c.args(["-c", "\"$0\" \"$@\"; exit 7"]).arg(direct.get_program()).args(direct.get_args());
-            c
-        };
+        let mut c = through_a_shell(&place.command(&model, a));
         place.around(&mut c);
         c
     });
