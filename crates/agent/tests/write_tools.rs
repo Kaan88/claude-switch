@@ -303,6 +303,33 @@ fn a_message_sent_while_asking_leaves_the_call_unrun_and_starts_a_turn() {
     assert!(body.contains("something else") && body.contains("tool_result"), "{body}");
 }
 
+/// The window answers the moment the asks arrive: the session already waits, so the message
+/// starts the next turn and is not left queued behind a turn that no longer runs.
+#[test]
+fn a_message_sent_the_moment_the_asks_arrive_starts_the_next_turn() {
+    let t = Tree::new("ask-race");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("t1", "Bash", json!({"command": "echo nope"}))], Tokens::default()),
+        fake::anthropic_turn(&["Changed plans."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.send("first");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    'asked: loop {
+        for e in s.drain() {
+            if matches!(e, Event::Ask { .. }) {
+                s.send("actually, do something else");
+                break 'asked;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "no ask");
+        let _ = wake.recv_timeout(std::time::Duration::from_millis(50));
+    }
+    let events = settle(&s, &wake);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    assert!(!s.is_running() && !s.is_asking());
+}
+
 #[test]
 fn stop_during_a_command_ends_it() {
     let t = Tree::new("stop-cmd");

@@ -128,6 +128,7 @@ impl AppState {
         let mut pane =
             crate::view::opencode::OpenCodePane::with_attach(Box::new(port), attach, draft.unwrap_or_default());
         pane.set_picture_wake(wake);
+        pane.set_native();
         let mut pane: Box<dyn ChatPane> = Box::new(pane);
         if self.window_focused {
             pane.focus(Instant::now(), true);

@@ -187,6 +187,9 @@ pub(super) struct Composer {
     pub(super) wake: Option<crate::view::Wake>,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
+    /// A native agent tab (`native_chat`): no agents, slash commands, compaction, pictures or
+    /// OpenCode terminal, so their chips are not drawn and cannot be pressed.
+    pub(super) native: bool,
     hover: Option<ToolbarHit>,
     /// A Send press carries the draft the user saw at that moment.
     pressed: Option<(ToolbarHit, Option<PromptText>)>,
@@ -235,6 +238,7 @@ impl Composer {
             wake: None,
             layout: BoxLayout::default(),
             hits: Vec::new(),
+            native: false,
             hover: None,
             pressed: None,
             notice_bar: None,
@@ -564,7 +568,7 @@ impl Composer {
             (layout.editor.w - 10.0).max(0.0),
             (layout.editor.h - EDITOR_PAD).max(0.0),
         );
-        self.editor.set_placeholder(placeholder_for(status));
+        self.editor.set_placeholder(if self.native { native_placeholder(status) } else { placeholder_for(status) });
         let area = Area::new(text_rect, Face::Ui, TEXT_SIZE, p.scale);
         self.area = Some(area);
         let mut colors = AreaColors::from_palette(pal);
@@ -645,6 +649,10 @@ impl Composer {
             self.draw_state_chip(p, pal, chip, &model_label, ToolbarHit::Model, picked);
             x += m_w + 4.0;
         }
+        if self.native {
+            // Model only: the rest is OpenCode's.
+            return self.draw_send_row(p, pal, status, r, 0.0, 0.0);
+        }
         let a_w = agent_w.min((left_limit - x).max(0.0));
         if a_w >= 40.0 {
             let chip = Rect::new(x, top, a_w, CHIP_H);
@@ -664,7 +672,12 @@ impl Composer {
             let chip = Rect::new(x, top, compact_w, CHIP_H);
             self.draw_state_chip(p, pal, chip, "/compact", ToolbarHit::Compact, status.compaction.is_active());
         }
+        self.draw_send_row(p, pal, status, r, attach_w, term_w);
+    }
 
+    /// Send or Stop at the right, and the Attach and terminal pills before them when they have
+    /// a width (none in a native tab).
+    fn draw_send_row(&mut self, p: &mut Painter, pal: &Palette, status: &Status, r: Rect, attach_w: f32, term_w: f32) {
         let row_y = r.y + if self.layout.stacked { SEND - 2.0 } else { 0.0 };
         let rsend = Rect::new(r.right() - SEND - 1.0, row_y, SEND, SEND);
         let pill_y = row_y + (SEND - CHIP_H) / 2.0;
@@ -687,6 +700,9 @@ impl Composer {
             }
         }
 
+        if attach_w <= 0.0 {
+            return;
+        }
         let term_x = rsend.x - STOP_SLOT - 4.0 - term_w;
         let attach_x = if term_x >= r.x + attach_w + 4. { term_x - attach_w - 4. } else { r.x };
         if attach_x + attach_w <= rsend.x - STOP_SLOT {
@@ -1502,7 +1518,9 @@ impl Composer {
             Outcome::AppMenu(MENU_PASTE_PLAIN) => self.paste_clipboard(true),
             Outcome::Edited => {
                 self.limit_notice = None;
-                self.slash.sync_from_draft(self.editor.text());
+                if !self.native {
+                    self.slash.sync_from_draft(self.editor.text());
+                }
                 ComposerAction::Redraw
             }
             Outcome::Redraw | Outcome::Focus | Outcome::Find | Outcome::AppMenu(_) => ComposerAction::Redraw,
@@ -1543,7 +1561,9 @@ impl Composer {
 
     fn inserted(&mut self) -> ComposerAction {
         self.limit_notice = None;
-        self.slash.sync_from_draft(self.editor.text());
+        if !self.native {
+            self.slash.sync_from_draft(self.editor.text());
+        }
         ComposerAction::Inserted
     }
 
@@ -1646,7 +1666,8 @@ impl Composer {
         if !self.saved_draft().has_content() {
             return ComposerAction::Taken;
         }
-        if let Some(dispatch) = super::slash::resolve_line(&text, status) {
+        // A native tab sends `/text` as it is: it has no slash commands.
+        if let Some(dispatch) = super::slash::resolve_line(&text, status).filter(|_| !self.native) {
             if matches!(
                 dispatch,
                 SlashDispatch::OpenModelPicker
@@ -1744,6 +1765,13 @@ fn chip_width(p: &mut Painter, label: &str, max_w: f32) -> f32 {
 
 fn pill_width(p: &mut Painter, label: &str) -> f32 {
     (p.measure(Face::Semibold, PILL_FONT, label) + 20.0).ceil()
+}
+
+fn native_placeholder(status: &Status) -> &'static str {
+    match status.run {
+        RunState::Running | RunState::Stopping => "Message the agent while it works…",
+        RunState::Idle | RunState::Broken => "Message the agent…",
+    }
 }
 
 fn placeholder_for(status: &Status) -> &'static str {

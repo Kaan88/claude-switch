@@ -22,6 +22,15 @@ struct Pane {
 }
 
 fn open(model: &FakeModel, cwd: &std::path::Path) -> Pane {
+    let (port, woke) = open_port(model, cwd);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane
+}
+
+/// A port that has not been drained yet, as a new tab's pane gets it.
+fn open_port(model: &FakeModel, cwd: &std::path::Path) -> (NativePort, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let wake: Wake = Arc::new(move || {
@@ -32,16 +41,7 @@ fn open(model: &FakeModel, cwd: &std::path::Path) -> Pane {
     config.system_prompt = "Test.".into();
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
-    let mut pane = Pane {
-        port: NativePort::new(session, model_ref, Some(200_000), wake),
-        woke: rx,
-        items: BTreeMap::new(),
-        status: Status::default(),
-        put_back: Vec::new(),
-        resets: 0,
-    };
-    pane.drain();
-    pane
+    (NativePort::new(session, model_ref, Some(200_000), wake), rx)
 }
 
 impl Pane {
@@ -181,6 +181,35 @@ fn a_rejected_edit_leaves_the_file_and_the_turn_ends() {
 }
 
 #[test]
+fn a_reject_with_a_reason_leaves_the_call_unrun_and_sends_the_reason() {
+    let dir = tempfile_dir("reason");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "rm -rf build"}))], Tokens::default()),
+        answer("Understood, I'll leave the build folder."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Clean up");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!((ask.action.as_str(), ask.resources.clone()), ("bash", vec!["rm -rf build".to_owned()]));
+    let reason = Some("Keep the build folder".to_owned());
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Reject, message: reason }));
+    pane.until("answered", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds()
+                .iter()
+                .any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.starts_with("Understood")))
+    });
+    assert!(pane.kinds().iter().any(|k| matches!(k, ItemKind::Prompt { text, .. } if text == "Keep the build folder")));
+    let bash = pane.kinds().into_iter().find_map(|k| match k {
+        ItemKind::Tool { name, state, .. } if name == "Bash" => Some(*state),
+        _ => None,
+    });
+    assert_eq!(bash, Some(ToolState::Failed), "never ran");
+    assert_eq!(pane.status.answers.processed, 1);
+}
+
+#[test]
 fn stop_ends_the_turn_and_a_queued_message_is_held() {
     let dir = tempfile_dir("stop");
     let (gate, open_gate) = mpsc::channel::<()>();
@@ -194,7 +223,8 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     assert_eq!(pane.status.outgoing.iter().find(|o| o.id == "msg-2").map(|o| o.state.clone()), Some(SendState::Queued));
     assert!(pane.port.send(Command::Stop));
     pane.drain();
-    assert_eq!(pane.status.run, RunState::Stopping);
+    // Stopping until the session says the turn ended, which can be at once.
+    assert!(matches!(pane.status.run, RunState::Stopping | RunState::Idle), "{:?}", pane.status.run);
     pane.until("stopped", |p| p.status.run == RunState::Idle);
     let held = pane.status.outgoing.iter().find(|o| o.id == "msg-2").map(|o| o.state.clone());
     assert_eq!(held, Some(SendState::Held), "{:?}", pane.status.outgoing);
@@ -233,4 +263,63 @@ fn tempfile_dir(name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::mem::forget(scratch);
     dir
+}
+
+/// The pane of a native tab drawn offscreen in both themes: empty, then with an edit that asks.
+/// With `NATIVE_SHOTS` set to a folder, the pictures are saved there.
+#[test]
+fn a_native_pane_draws_empty_and_with_an_ask() {
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::{Gfx, Painter, Rect};
+    use mdshared_ui::theme::{DARK, LIGHT, Palette};
+
+    use crate::opencode_chat_tab::ChatPane;
+    use crate::view::opencode::OpenCodePane;
+
+    let shots = std::env::var_os("NATIVE_SHOTS").map(std::path::PathBuf::from);
+    let draw = |pane: &mut OpenCodePane, pal: &Palette, name: &str| {
+        let (w, h) = (880.0, 640.0);
+        let mut bmp = Bitmap::new(w as u32, h as u32);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, w, h), Instant::now(), false, true);
+        if let Some(dir) = &shots {
+            bmp.write_png(&dir.join(format!("native-{name}.png"))).unwrap();
+        }
+    };
+    for (theme, pal) in [("dark", &DARK), ("light", &LIGHT)] {
+        let dir = tempfile_dir(&format!("shots-{theme}"));
+        std::fs::write(dir.join("notes.md"), "# Notes\nold line\n").unwrap();
+        let path = dir.join("notes.md").to_string_lossy().into_owned();
+        let model = FakeModel::start(vec![fake::anthropic_turn(
+            &["I'll update the note."],
+            &[Call("e1", "Edit", json!({"file_path": path, "old_string": "old line", "new_string": "new line"}))],
+            Tokens { input: 1200, output: 40, ..Tokens::default() },
+        )]);
+        let attach = crate::opencode_chat::types::Attach {
+            folder: dir.clone(),
+            planned_session: Some("native-1".into()),
+            ..Default::default()
+        };
+        let (port, _woke) = open_port(&model, &dir);
+        let mut pane = OpenCodePane::with_attach(Box::new(port), attach.clone(), Default::default());
+        pane.set_native();
+        draw(&mut pane, pal, &format!("empty-{theme}"));
+        assert!(ChatPane::attached(&pane));
+
+        let (port, woke) = open_port(&model, &dir);
+        let _ = port.send(Command::Send { operation: 1, id: "msg-1".into(), text: "Change the old line".into() });
+        let mut pane = OpenCodePane::with_attach(Box::new(port), attach, Default::default());
+        pane.set_native();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            ChatPane::drain(&mut pane, Instant::now());
+            if pane.answers().is_some_and(|a| !a.is_empty()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no ask");
+            let _ = woke.recv_timeout(Duration::from_millis(100));
+        }
+        draw(&mut pane, pal, &format!("ask-{theme}"));
+    }
 }

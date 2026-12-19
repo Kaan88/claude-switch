@@ -183,10 +183,20 @@ impl Inner {
                 }
             }
             Command::Stop => self.stop(),
-            Command::Permission { key, decision, message: _ } => {
+            Command::Permission { key, decision, message } => {
                 self.status.answers.processed += 1;
-                let answer = if decision == Decision::Reject { Answer::Reject } else { Answer::Once };
-                self.session.answer(&key.id, answer);
+                match message.filter(|m| decision == Decision::Reject && !m.trim().is_empty()) {
+                    // "No, and tell the agent what to do instead": the call is left unrun and the
+                    // reason starts the next turn, as a message sent while it asks does.
+                    Some(reason) => {
+                        self.session.send(reason);
+                        self.status.asks.retain(|a| !matches!(a, Ask::Permission(_)));
+                    }
+                    None => {
+                        let answer = if decision == Decision::Reject { Answer::Reject } else { Answer::Once };
+                        self.session.answer(&key.id, answer);
+                    }
+                }
                 let n = self.status.answers.processed;
                 self.status.answers.succeeded.push_back(n);
                 while self.status.answers.succeeded.len() > 64 {
@@ -380,7 +390,8 @@ impl Inner {
         let first = self.built.is_none();
         self.built = Some(version);
         let shown = self.session.shown();
-        let running = self.session.is_running();
+        // A call that waits for the user's answer is still running, not failed.
+        let running = self.session.is_running() || self.session.is_asking();
         let mut items = BTreeMap::new();
         let mut message_ids = BTreeMap::new();
         let mut known = std::collections::HashSet::new();

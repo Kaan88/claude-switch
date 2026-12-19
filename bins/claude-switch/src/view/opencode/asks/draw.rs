@@ -997,7 +997,11 @@ impl Asks {
                 rect,
                 field_frame,
                 text_rect,
-                "No, and tell OpenCode what to do instead…",
+                if self.native {
+                    "No, and tell the agent what to do instead…"
+                } else {
+                    "No, and tell OpenCode what to do instead…"
+                },
                 enabled,
                 focused,
                 body_clip,
