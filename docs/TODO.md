@@ -104,8 +104,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 - **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
   `/compact` and "Compact this conversation" in the tab's menu, and the automatic point when Settings › Handovers
   continues in the same session; the summary is written by the handover writer in Settings, with the tab's own model only
-  when no other can, and the session goes on from it in the same file; an automatic one on the Claude format waits 30
-  idle minutes for the gateway's cache to go cold, unless full or past 160K). L9 (WebSearch, as E8 chose: a list of
+  when no other can, and the session goes on from it in the same file; at the Settings point it lands at once, and on a
+  tab whose cache lasts between turns an automatic one may land from half the point once the tab has been idle for the
+  wait in Settings › Native agent, 30 minutes by default). L9 (WebSearch, as E8 chose: a list of
   search providers in Settings › Native agent, SearXNG, Brave Search, Tavily or Exa, one used at a time, keys in the
   credential store; SearXNG answers only once its `settings.yml` lists `json` under `search.formats`; it asks before
   each search). Still to do: L4 (no feature, E6: a one-off script that converts the owner's OpenCode history, run on

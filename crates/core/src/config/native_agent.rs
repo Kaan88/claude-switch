@@ -215,7 +215,16 @@ pub struct NativeAgent {
     pub search: Vec<SearchProvider>,
     /// The provider WebSearch uses, by name; `None` (or a name no longer listed): the first.
     pub search_default: Option<String>,
+    /// How long a native tab waits after its last turn before an early compaction may land, in
+    /// minutes (roadmap M5 L1): the gateway's idle limit, after which the cache is cold anyway.
+    /// `None`: [`COLD_MINUTES`].
+    pub cold_minutes: Option<u32>,
 }
+
+/// The gateway's idle limit by default (claude-workers' `--followup-timeout 1800`).
+pub const COLD_MINUTES: u32 = 30;
+/// The choices Settings offer for [`NativeAgent::cold_minutes`].
+pub const COLD_CHOICES: [u32; 6] = [5, 15, 30, 45, 55, 60];
 
 const MAX_SERVERS: usize = 64;
 const MAX_SEARCH: usize = 16;
@@ -437,6 +446,7 @@ impl NativeAgent {
         }
         let search_default =
             v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
+        let cold_minutes = v["coldMinutes"].as_u64().filter(|m| (1..=240).contains(m)).map(|m| m as u32);
         NativeAgent {
             endpoints,
             rules,
@@ -446,6 +456,7 @@ impl NativeAgent {
             chatgpt_host_id,
             search,
             search_default,
+            cold_minutes,
         }
     }
 
@@ -453,6 +464,11 @@ impl NativeAgent {
     pub fn search_provider(&self) -> Option<&SearchProvider> {
         let named = self.search_default.as_deref().and_then(|d| self.search.iter().find(|p| p.name == d));
         named.or(self.search.first())
+    }
+
+    /// How long a tab waits for its cache to go cold.
+    pub fn cold_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.cold_minutes.unwrap_or(COLD_MINUTES)) * 60)
     }
 
     /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
@@ -546,7 +562,7 @@ impl NativeAgent {
         json!({
             "endpoints": endpoints, "rules": rules, "mcp": mcp,
             "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
-            "search": search, "searchDefault": self.search_default,
+            "search": search, "searchDefault": self.search_default, "coldMinutes": self.cold_minutes,
         })
     }
 }
@@ -625,8 +641,11 @@ mod tests {
             ],
             rules: Vec::new(),
             chatgpt_host_id: Some("urn:uuid:11111111-2222-3333-4444-555555555555".into()),
+            cold_minutes: Some(55),
             ..NativeAgent::default()
         };
+        assert_eq!(saved.cold_wait(), std::time::Duration::from_secs(55 * 60));
+        assert_eq!(NativeAgent::default().cold_wait(), std::time::Duration::from_secs(30 * 60));
         assert_eq!(NativeAgent::read(&saved.json()), saved);
         assert!(!saved.json().to_string().contains("access"), "no token in the settings");
         assert_eq!(NativeAgent::read(&Value::Null), NativeAgent::default());

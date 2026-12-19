@@ -1313,6 +1313,7 @@ mod tests {
                 native_page::NEW_SEARCH_KIND,
                 native_page::NEW_SEARCH_URL,
                 native_page::ADD_SEARCH,
+                native_page::COLD_WAIT,
             ],
             // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],
