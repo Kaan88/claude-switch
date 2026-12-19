@@ -469,6 +469,8 @@ fn what_is_known_of_a_model() {
 /// The body of the one request a prompt with a picture makes.
 fn with_picture(mut config: Config, server: &FakeModel) -> String {
     config.reroute = config.provider.is_some().then(|| server.url.clone());
+    config.system_prompt = "You are a test.".into();
+    config.claude_home = None;
     let (s, wake) = open(config);
     s.send(Prompt { text: "What is this?".into(), pictures: vec![("image/png".into(), PNG.into())] });
     until_idle(&s, &wake);
@@ -502,7 +504,7 @@ fn a_picture_goes_out_in_every_format() {
 #[test]
 fn a_model_that_takes_none_is_told_so() {
     let server = FakeModel::start(vec![fake::openai_turn(&["?"], &[], None)]);
-    let body = with_picture(Config::new(Format::OpenAi, &server.url, Secret::new(KEY), "gpt-3.5-turbo"), &server);
+    let body = with_picture(config(&server, "groq", &[], "llama-3.3-70b-versatile"), &server);
     assert!(!body.contains(PNG) && body.contains("image omitted"), "{body}");
     let server = FakeModel::start(vec![sse(vec![json!({"choices": [{"delta": {"content": "?"}}]})])]);
     let body = with_picture(config(&server, "snowflake", &[("HOST", "a")], "claude-sonnet-4-5"), &server);
