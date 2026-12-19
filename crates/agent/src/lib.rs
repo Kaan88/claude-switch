@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod probe;
 pub mod prompt;
 pub mod provider;
+pub mod providers;
 pub mod rules;
 pub mod runtime;
 pub mod sandbox;

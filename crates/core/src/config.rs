@@ -30,6 +30,7 @@ mod chat;
 mod coordination;
 mod idle_tabs;
 mod native_agent;
+mod native_providers;
 mod notifications;
 mod terminal;
 pub mod theme;
@@ -45,6 +46,7 @@ pub use native_agent::{
     SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history,
     opencode_mcp, project_mcp, search_secret, valid_env,
 };
+pub use native_providers::Provider;
 pub use notifications::{
     Attention, Notifications, WarningWindow, WarningWindows, claim_warning, load_warning_windows,
     prune_warning_windows, same_warning_window, warning_threshold,
@@ -338,7 +340,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         classic_terminal_view,
         keep_background_shells,
         idle_tabs: IdleTabs::read(&file["idleTabs"]),
-        native_agent: NativeAgent::read(&file["nativeAgent"]),
+        native_agent: NativeAgent::read(&file["nativeAgent"]).with_providers(&file["nativeProviders"]),
         show_archived,
         show_workers,
         show_usage: !damaged && flag("showUsage", true),
@@ -559,6 +561,7 @@ fn config_value(config: &Config) -> Value {
         "keepBackgroundShells": config.keep_background_shells,
         "idleTabs": config.idle_tabs.json(),
         "nativeAgent": config.native_agent.json(),
+        "nativeProviders": config.native_agent.providers_json(),
         "showArchived": config.show_archived,
         "showWorkers": config.show_workers,
         "showUsage": config.show_usage,

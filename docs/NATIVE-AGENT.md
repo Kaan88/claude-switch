@@ -26,6 +26,48 @@ OpenAI's own sign-in in your browser, with no key (see `NATIVE-CHATGPT-SIGNIN.md
 are kept in the credential store and renewed on their own. **Sign out** also ends the sign-in at
 OpenAI.
 
+## Providers
+
+**Add a provider** in Settings › Native agent is one list to search: **Custom endpoint** (an address
+of your own, as above), **ChatGPT plan**, then every model provider that oi-kit, the library under
+the native agent, brings: about 60. Picking one asks only for what it needs:
+
+| Provider | What it asks for |
+|---|---|
+| Most (DeepSeek, Groq, Mistral, Moonshot, Z.AI, Fireworks, Together, NVIDIA, OpenCode Zen, OpenRouter, Google Gemini, OpenAI, Anthropic, …) | An API key, with a link to the page that gives one |
+| Servers of your own (Ollama, LM Studio, llama-swap, Lemonade, …) | Their address, filled in for this computer. No key; one can be saved if your server asks for it |
+| Azure AI Foundry | The endpoint (a project, a resource or one serverless deployment), the deployments' names and a key |
+| Databricks, Databricks AI Gateway | The workspace URL and a token |
+| Snowflake Cortex | The account and a token |
+| amazee.ai, VMware Tanzu | Your endpoint's address and a key |
+
+The address, the format and the headers come from oi-kit and are shown, so you see where your key
+goes before you type it. Some entries carry headers oi-kit's makers agreed with the provider (such as
+`x-title: goose`); they are shown too.
+
+- **Keys** are API keys and tokens only. A key is kept in the credential store and sent only to the
+  address shown: a redirect to another host is refused, and if a later version of Switch has another
+  host for a provider, its endpoint stops and says so until you add it again. Switch does not read
+  other programs' variables, files or keyrings for it.
+- **Models** are the provider's own list where it has one (its text models that can use tools, 64 at
+  most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
+  The context window is filled in where the provider or oi-kit's catalogue gives one; where neither
+  does, it is empty and you can type it.
+- **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
+  for the model, and Switch asks Ollama for that.
+- **Effort** levels are offered for the models that take them. oi-kit has one level above high, so
+  **max** and **xhigh** are the same there.
+- **Snowflake** gives its answer whole rather than in pieces, takes no pictures and reports no token
+  counts, so the context panel stays empty.
+
+**Not tried yet:** every provider in this list was tested against a scripted server in Switch's own
+tests, never against the real service. That includes OpenAI's and Anthropic's own APIs with a key.
+Addresses, formats and model names are oi-kit's; if one fails, **Test** shows what the provider
+answered.
+
+Left out of oi-kit's list: live voice, which is not a chat, and models run inside Switch itself
+(`local_inference`), which would add a large native build. Use Ollama or LM Studio for local models.
+
 ## Tools
 
 Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput and
@@ -85,8 +127,8 @@ or the tab's own model when neither can), and the model goes on from it. The ear
 stays on screen and in its file. **Hand over** goes on in a new session in the same tab.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
-(Claude through a gateway that keeps the session, or ChatGPT signed in), an automatic summary may
-land earlier, from half the point, but only after the tab has been idle for its endpoint's **Wait
+(Claude through a gateway that keeps the session, ChatGPT signed in, or a provider in Anthropic's
+format), an automatic summary may land earlier, from half the point, but only after the tab has been idle for its endpoint's **Wait
 for a cold cache** (Settings › Native agent, under each endpoint beside its key). By then the
 cache has gone cold anyway, so the summary costs nothing extra. The wait is each endpoint's own:
 a tab uses the wait of the endpoint it is on now, so one moved to another endpoint by the model
@@ -105,7 +147,8 @@ it starts that process again.
 
 ## What is sent where
 
-- Each turn goes to the tab's endpoint.
+- Each turn goes to the tab's endpoint. The header for claude-workers' gateway goes only to your own
+  endpoints, never to a provider of the list.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
 - Summaries for compaction and handovers go to the handover writer in Settings.

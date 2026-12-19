@@ -1,4 +1,5 @@
-//! The model client for a [`Config`]: one of oi-kit's two providers against the gateway's address.
+//! The model client for a [`Config`]: one of oi-kit's two providers against the gateway's address,
+//! or a provider of oi-kit's list ([`crate::providers`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ pub fn session_value(id: &str) -> String {
 }
 
 /// A model call may take long: the gateway holds a Claude Code run behind it.
-const READ_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The address without a trailing `/` or `/v1`: the paths below add their own.
 pub(crate) fn root(base_url: &str) -> String {
@@ -62,12 +63,19 @@ pub fn build_for_session(config: &Config, session: &str) -> anyhow::Result<Clien
 
 fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> {
     crate::runtime::install_crypto();
+    if let Some(choice) = &config.provider {
+        return crate::providers::build(config, choice, session);
+    }
     let root = root(&config.base_url);
     let key = config.api_key.expose().to_string();
     let effort = config.effort.wire();
+    // Without it oi-kit puts a line of text in a picture's place. A model the catalogue does not
+    // know gets the picture: the gateway's names often are not there, and its refusal says more
+    // than an answer about a picture the model never saw.
+    let pictures = crate::probe::takes_pictures(config.catalogue(), &config.model).unwrap_or(true);
     let mut model = ModelConfig::new(&config.model)
         .with_context_limit(config.context_window.map(|w| w as usize))
-        .with_vision_support(false);
+        .with_vision_support(pictures);
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };

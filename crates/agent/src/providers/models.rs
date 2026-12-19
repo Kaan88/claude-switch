@@ -1,0 +1,146 @@
+//! A provider's models, and what is known of one: its window, its prices, its effort levels and
+//! whether it takes pictures. The definition's own data goes before oi-kit's catalogue.
+
+use oi_kit_provider_types::base::ModelInfo;
+use oi_kit_provider_types::canonical::{CanonicalModel, Modality, maybe_get_canonical_model};
+use oi_kit_provider_types::errors::ProviderError;
+use oi_kit_provider_types::formats::openai::supports_xai_reasoning_effort;
+use oi_kit_provider_types::model::{DEFAULT_CONTEXT_LIMIT, ModelConfig};
+use oi_kit_providers::openrouter::OPENROUTER_KNOWN_MODELS;
+
+use super::{Family, Key, Preset, find};
+use crate::probe::Listed;
+use crate::provider::Client;
+
+/// The models asked for their window one by one, at most.
+const ASKED: usize = 64;
+
+/// The catalogue's entry for a model of provider `id`. The user's own endpoints go by
+/// `anthropic` or `openai`, the names of those two providers here.
+fn known(id: &str, model: &str) -> Option<CanonicalModel> {
+    match find(id) {
+        Some(p) => p.catalogues().find_map(|name| maybe_get_canonical_model(name, model)),
+        None => maybe_get_canonical_model(id, model),
+    }
+}
+
+fn declared<'a>(preset: &'a Preset, model: &str) -> Option<&'a ModelInfo> {
+    preset.definition.as_ref()?.models.iter().find(|m| m.name == model)
+}
+
+/// Whether the model takes pictures; `None` when nobody says.
+pub(crate) fn takes_pictures(id: &str, model: &str) -> Option<bool> {
+    let preset = find(id);
+    if preset.is_some_and(|p| p.family == Family::Snowflake) {
+        return Some(false);
+    }
+    preset
+        .and_then(|p| declared(p, model)?.supports_vision)
+        .or_else(|| Some(known(id, model)?.modalities.input.contains(&Modality::Image)))
+}
+
+/// What a call cost in US dollars, by the catalogue's prices or the definition's. None for a
+/// server of one's own, which the catalogue would price by the model's name.
+pub(crate) fn price(id: &str, model: &str, usage: &crate::Usage) -> Option<f64> {
+    use oi_kit_provider_types::conversation::token_usage::Usage;
+    let preset = find(id);
+    if preset.is_some_and(|p| p.key != Key::Needed) {
+        return None;
+    }
+    let n = |v: u64| Some(i64::try_from(v).unwrap_or(i64::MAX));
+    let counted = Usage {
+        input_tokens: n(usage.input),
+        output_tokens: n(usage.output),
+        total_tokens: n(usage.input.saturating_add(usage.output)),
+        cache_read_input_tokens: n(usage.cache_read),
+        cache_write_input_tokens: n(usage.cache_write),
+    };
+    known(id, model)
+        .and_then(|m| m.cost.estimate_cost(&counted))
+        .or_else(|| {
+            let m = declared(preset?, model)?;
+            Some(m.input_token_cost? * usage.input as f64 + m.output_token_cost? * usage.output as f64)
+        })
+        .filter(|c| c.is_finite() && *c >= 0.0)
+}
+
+/// The effort levels worth offering: the catalogue's, for the models oi-kit sends a level to.
+/// It has one level above high, so of `xhigh` and `max` only one is offered.
+fn efforts(preset: &Preset, model: &str) -> Vec<String> {
+    let Some(found) = known(&preset.id, model) else { return Vec::new() };
+    let mut config = ModelConfig::new(model);
+    config.reasoning = found.reasoning;
+    let sent = match preset.family {
+        Family::OpenAi => {
+            config.openai_reasoning_for_model(model) || supports_xai_reasoning_effort(model) || preset.id == "meta"
+        }
+        Family::Ollama | Family::Snowflake => false,
+        _ => found.reasoning == Some(true),
+    };
+    let listed = found.reasoning_efforts.filter(|_| sent).unwrap_or_default();
+    let has = |level: &str| listed.iter().any(|l| l == level);
+    ["low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|level| has(level) && !(*level == "xhigh" && has("max")))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn window(preset: &Preset, model: &str) -> Option<u64> {
+    let declared = declared(preset, model).and_then(|m| m.context_limit).filter(|w| *w > 0);
+    declared.or_else(|| Some(known(&preset.id, model)?.limit.context)).map(|w| w as u64)
+}
+
+/// What Settings keeps of a model named `id`.
+pub(crate) fn listed(preset: &Preset, id: String) -> Listed {
+    // Ollama runs a model with a window of its own choosing, not the model's largest: left for
+    // the user to set (it is then asked for).
+    let window = if preset.family == Family::Ollama { None } else { window(preset, &id) };
+    Listed { window, efforts: efforts(preset, &id), id }
+}
+
+/// The provider's models, newest first where dates are known: its own list (text models that can
+/// call tools, as oi-kit picks them), else the definition's.
+pub(crate) async fn list(client: &Client, preset: &Preset) -> Result<Vec<Listed>, ProviderError> {
+    let names = match client.provider.fetch_recommended_models(false).await {
+        // oi-kit falls back to the definition's list on a 404 only; some servers answer an
+        // unknown path with another refusal.
+        Err(ProviderError::RequestFailed(why)) => match &preset.definition {
+            Some(d) if !d.models.is_empty() => d.models.iter().map(|m| m.name.clone()).collect(),
+            _ => return Err(ProviderError::RequestFailed(why)),
+        },
+        other => other?,
+    };
+    let mut out: Vec<Listed> = Vec::new();
+    for id in names {
+        if !id.is_empty() && !out.iter().any(|l| l.id == id) {
+            out.push(listed(preset, id));
+        }
+    }
+    if preset.family == Family::OpenRouter {
+        // Hundreds, by name: oi-kit's own picks first, then the newest.
+        let place = |id: &str| OPENROUTER_KNOWN_MODELS.iter().position(|k| *k == id).unwrap_or(usize::MAX);
+        let date = |id: &str| known(&preset.id, id).and_then(|m| m.release_date).unwrap_or_default();
+        out.sort_by_cached_key(|l| (place(&l.id), std::cmp::Reverse(date(&l.id)), l.id.clone()));
+    }
+    // A server of one's own says what window it runs a model with, which goes before the model's
+    // largest; OpenRouter knows the window of models too new for the catalogue.
+    let own_server = preset.family == Family::OpenAi && preset.key != Key::Needed;
+    if preset.family == Family::OpenRouter || own_server {
+        let asked: Vec<(usize, String)> = out
+            .iter()
+            .take(ASKED)
+            .enumerate()
+            .filter(|(_, l)| own_server || l.window.is_none())
+            .map(|(i, l)| (i, l.id.clone()))
+            .collect();
+        let limits = asked.iter().map(|(_, id)| client.provider.get_context_limit(id, None));
+        let limits = futures::future::join_all(limits).await;
+        for ((i, _), limit) in asked.iter().zip(limits) {
+            // oi-kit's number for "nobody knows" is left out, so that Settings does not show it
+            // as the model's own.
+            out[*i].window = (limit != DEFAULT_CONTEXT_LIMIT).then_some(limit as u64);
+        }
+    }
+    Ok(out)
+}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Settings › Native agent: **Add a provider** is a list to search, with every model provider that oi-kit brings: about 60 presets such as DeepSeek, Groq, Mistral, Moonshot, Z.AI, Fireworks, Together, OpenCode Zen, LM Studio and llama-swap, plus OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, Azure AI Foundry, Databricks and Snowflake. Each asks only for its key (with a link to the page that gives one) or its address, and shows the host the key goes to. **Custom endpoint** and the ChatGPT sign-in work as before. The endpoints are kept apart in the settings file, so an older Switch leaves them alone. None of these providers has been run against the real service yet.
+- Native agent: a picture pasted into a chat on an OpenAI-compatible or Responses endpoint reaches the model. It was replaced by a line saying the image was omitted, on every model. Models known to take no pictures still get that line.
 - Settings › Native agent: **Wait for a cold cache** is each endpoint's own (under the endpoint, beside its key) instead of one value for all of them. On "Default" it follows the endpoint's format: 55 minutes for Anthropic, 28 for OpenAI-compatible and 30 for OpenAI Responses, under claude-workers 0.8.1's idle limits (59 and 30 minutes). A native tab uses the wait of the endpoint it is on, also after its model is switched to another endpoint. A single `coldMinutes` saved by an earlier Switch is taken over by every endpoint without a value of its own and is not written again; a saved value that is not among the choices is shown as it is, not as another choice.
 
 ## 0.1.29 (2026-12-18)

@@ -641,9 +641,9 @@ impl Session {
         }
     }
 
-    /// The wire format it talks.
-    pub fn format(&self) -> crate::Format {
-        self.inner.config.format
+    /// Where its model's data is looked up ([`Config::catalogue`]).
+    pub fn catalogue(&self) -> &str {
+        self.inner.config.catalogue()
     }
 
     /// The folder its tools run in.
@@ -814,7 +814,7 @@ impl Inner {
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
-            Step::Operation(Arc::new(crate::steer::Steer { take })),
+            Step::Operation(Arc::new(crate::steer::Steer { take, wrapped: self.config.provider.is_none() })),
             Step::Inference(Arc::new(runner)),
         ];
         let machine = StateMachine::new(steps, cancel.clone());

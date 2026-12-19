@@ -16,6 +16,7 @@ fn endpoint(url: &str) -> Endpoint {
         chatgpt: false,
         models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
         cold_minutes: None,
+        provider: None,
     }
 }
 

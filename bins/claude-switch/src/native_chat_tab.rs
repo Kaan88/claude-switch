@@ -78,7 +78,7 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
         return std::env::var(var).map_err(|_| format!("{var} is not set."));
     }
     match source {
-        crate::source::Source::Real(roots) => match claude_switch_core::secret::read(roots, &e.name) {
+        crate::source::Source::Real(roots) => match claude_switch_core::secret::read(roots, &e.secret()) {
             Ok(key) => Ok(key.unwrap_or_default()),
             Err(e) => Err(format!("The saved key could not be read: {e}")),
         },
@@ -125,6 +125,19 @@ pub(crate) fn config_for(
     model: &str,
     effort: Option<&str>,
 ) -> Result<claude_switch_agent::Config, String> {
+    if let Some(p) = &e.provider {
+        let address = address_of(p)?;
+        // The key was entered for the address shown then: when the provider's entry in oi-kit has
+        // moved to another host since, it does not follow by itself.
+        let origin = claude_switch_agent::providers::origin;
+        if origin(&address) != origin(&e.base_url) {
+            return Err(format!(
+                "{} was added for {}, and its address is now {address}. Remove it in Settings › Native agent and add \
+                 it again.",
+                e.name, e.base_url
+            ));
+        }
+    }
     let key = key_of(source, e)?;
     let mut config = agent_config_at(e, key, model, effort);
     if e.chatgpt {
@@ -132,6 +145,18 @@ pub(crate) fn config_for(
         config.base_url = claude_switch_agent::chatgpt::API.to_owned();
     }
     Ok(config)
+}
+
+/// The provider as the agent crate takes it.
+pub(crate) fn choice_of(p: &claude_switch_core::config::Provider) -> claude_switch_agent::providers::Choice {
+    claude_switch_agent::providers::Choice { id: p.id.clone(), values: p.values.clone() }
+}
+
+/// The address a provider's requests go to, with the user's values in it.
+pub(crate) fn address_of(p: &claude_switch_core::config::Provider) -> Result<String, String> {
+    claude_switch_agent::providers::find(&p.id)
+        .ok_or_else(|| format!("This version of Claude Switch does not know the provider {}.", p.id))?
+        .address(&p.values)
 }
 
 /// The agent's settings for `e` and `model`.
@@ -147,13 +172,16 @@ pub(crate) fn agent_config_at(
     model: &str,
     effort: Option<&str>,
 ) -> claude_switch_agent::Config {
-    let format = match e.format {
-        NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
-        NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
-        NativeFormat::Responses => claude_switch_agent::Format::Responses,
+    use claude_switch_agent::{Config, Format, Secret};
+    let key = Secret::new(key);
+    let mut c = match (&e.provider, e.format) {
+        (Some(p), _) => Config::for_provider(choice_of(p), key, model),
+        (None, NativeFormat::OpenAi | NativeFormat::Provider) => {
+            Config::new(Format::OpenAi, e.base_url.clone(), key, model)
+        }
+        (None, NativeFormat::Anthropic) => Config::new(Format::Anthropic, e.base_url.clone(), key, model),
+        (None, NativeFormat::Responses) => Config::new(Format::Responses, e.base_url.clone(), key, model),
     };
-    let mut c =
-        claude_switch_agent::Config::new(format, e.base_url.clone(), claude_switch_agent::Secret::new(key), model);
     c.context_window = e.models.iter().find(|m| m.id == model).and_then(|m| m.context_window);
     // A subagent may run on another model of the same endpoint (E10).
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).filter(|m| m != model).collect();
@@ -161,6 +189,15 @@ pub(crate) fn agent_config_at(
         c.effort = effort;
     }
     c
+}
+
+/// Whether an endpoint keeps a conversation's cache between turns for long enough that an early
+/// summary is worth waiting for the cache to go cold.
+pub(crate) fn keeps_cache(e: &Endpoint) -> bool {
+    let marks = |p: &claude_switch_core::config::Provider| {
+        claude_switch_agent::providers::find(&p.id).is_some_and(|p| p.family.marks_cache())
+    };
+    e.chatgpt || e.provider.as_ref().map_or(e.format == NativeFormat::Anthropic, marks)
 }
 
 /// The endpoint and model a new tab uses: the first endpoint that has a model read.
@@ -220,18 +257,14 @@ impl AppState {
     pub(crate) fn native_models(&self) -> Vec<crate::opencode_chat::types::ModelInfo> {
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
+            let plain = agent_config_at(e, String::new(), "", None);
             for m in &e.models {
-                let format = match e.format {
-                    NativeFormat::OpenAi => claude_switch_agent::Format::OpenAi,
-                    NativeFormat::Anthropic => claude_switch_agent::Format::Anthropic,
-                    NativeFormat::Responses => claude_switch_agent::Format::Responses,
-                };
                 out.push(crate::opencode_chat::types::ModelInfo {
                     provider: e.name.clone(),
                     id: m.id.clone(),
                     name: m.id.clone(),
                     variants: m.efforts.clone(),
-                    images: claude_switch_agent::probe::takes_pictures(format, &m.id),
+                    images: claude_switch_agent::probe::takes_pictures(plain.catalogue(), &m.id),
                 });
             }
         }
@@ -353,6 +386,8 @@ impl AppState {
         for known in ["OPENAI_API_KEY", "OPENCODE_SERVER_PASSWORD", "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY"] {
             names.push(known.to_owned());
         }
+        let providers = claude_switch_agent::providers::all().iter().map(|p| p.key_env.clone());
+        names.extend(providers.filter(|name| !name.is_empty()));
         names.sort();
         names.dedup();
         names
@@ -910,10 +945,11 @@ impl AppState {
             let point = threshold(prefs.auto_point, window);
             let at_point = full || point.is_some_and(|p| tokens >= p);
             // The cold-cache rule (the Magic Context research): on a tab whose history is cached
-            // between turns (Claude through the gateway, ChatGPT signed in), an automatic summary
+            // between turns (Claude through the gateway, a provider whose cache goes by marks in
+            // the request as Anthropic's does, ChatGPT signed in), an automatic summary
             // may land early, from half the point, but only once the cache has gone cold anyway.
             // At the point itself it lands at once.
-            let caches = endpoint.as_ref().is_some_and(|e| e.format == NativeFormat::Anthropic || e.chatgpt);
+            let caches = endpoint.as_ref().is_some_and(keeps_cache);
             // Early only when it stays in the same session: a handover to a new one is left to
             // the point.
             let early = !at_point

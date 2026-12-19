@@ -18,6 +18,7 @@ mod claude_code;
 mod mcp;
 mod meaning;
 mod native_page;
+mod native_providers;
 mod pages;
 pub(crate) mod peek;
 mod theme_editor;
@@ -356,6 +357,9 @@ fn page_form(st: &AppState, index: usize) -> Form {
         form.show_as_colour_with_confirmation(id);
     }
     crate::workers_page::mark(&mut form);
+    if name == native_page::NATIVE_AGENT {
+        native_providers::mark(&mut form);
+    }
     form
 }
 
@@ -1300,6 +1304,7 @@ mod tests {
             ],
             // Settings › Native agent with no endpoint yet: the form that adds one.
             &[
+                native_providers::PICK,
                 native_page::NEW_NAME,
                 native_page::NEW_FORMAT,
                 native_page::NEW_URL,

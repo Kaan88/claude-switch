@@ -230,7 +230,7 @@ impl NativePort {
         meter: Arc<Meter>,
         wake: Wake,
     ) -> NativePort {
-        let images = claude_switch_agent::probe::takes_pictures(session.format(), &model.id);
+        let images = claude_switch_agent::probe::takes_pictures(session.catalogue(), &model.id);
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -767,7 +767,7 @@ impl Inner {
                 context.step_model = self.status.model.clone();
                 // An estimate from the catalogue's prices; once one call is priced, the sum is.
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
-                match claude_switch_agent::probe::estimate_cost(self.session.format(), model, &u) {
+                match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
                     Some(usd) => {
                         let nanos = (usd * 1e9).round() as u64;
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);

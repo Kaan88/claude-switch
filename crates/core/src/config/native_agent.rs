@@ -26,6 +26,8 @@
 //! only once the user allows each for that folder (`mcpAllowed`, with a fingerprint of the
 //! command, so a changed entry asks again). Stdio servers only for now.
 //!
+//! An endpoint on a provider of oi-kit's list is kept apart ([`super::native_providers`]).
+//!
 //! Search providers (roadmap M5 L9, decision E8): what the WebSearch tool searches with
 //! (`search`, the default one named by `searchDefault`, else the first). A key is in the credential
 //! store under [`search_secret`], or in an environment variable the user names.
@@ -42,6 +44,9 @@ pub enum Format {
     Anthropic,
     /// OpenAI Responses, as ChatGPT sign-in takes it (roadmap M4 A8).
     Responses,
+    /// What the endpoint's [`Endpoint::provider`] speaks: not a gateway, so nothing meant for one
+    /// is sent to it.
+    Provider,
 }
 
 impl Format {
@@ -50,18 +55,20 @@ impl Format {
             Format::OpenAi => "openai",
             Format::Anthropic => "anthropic",
             Format::Responses => "responses",
+            Format::Provider => "provider",
         }
     }
 
     /// How long a tab on this format waits for its cache to go cold by default (roadmap M5 L1), in
     /// minutes: under the gateway's idle limit, after which the cache is cold anyway.
     /// claude-workers 0.8.1 keeps idle Claude conversations 59 minutes and Codex ones 30; the
-    /// Responses format does not go through the gateway and keeps the wait it always had.
+    /// Responses format does not go through the gateway and keeps the wait it always had. A
+    /// provider keeps a cache for minutes (Anthropic 5), so 30 finds it cold.
     pub fn cold_minutes(self) -> u32 {
         match self {
             Format::Anthropic => 55,
             Format::OpenAi => 28,
-            Format::Responses => 30,
+            Format::Responses | Format::Provider => 30,
         }
     }
 }
@@ -93,6 +100,9 @@ pub struct Endpoint {
     /// land, in minutes (roadmap M5 L1): the gateway's idle limit, after which its cache is cold
     /// anyway. `None`: the format's default ([`Format::cold_minutes`]).
     pub cold_minutes: Option<u32>,
+    /// On a provider of oi-kit's list instead of an address of the user's own; the format is then
+    /// [`Format::Provider`] and `base_url` the address the user was shown.
+    pub provider: Option<super::Provider>,
 }
 
 impl Endpoint {
@@ -277,7 +287,7 @@ pub const COLD_CHOICES: [u32; 7] = [5, 15, 28, 30, 45, 55, 60];
 const COLD_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
 
 /// A saved cold wait: whole minutes from 1 to 240, else none.
-fn read_cold_minutes(v: &Value) -> Option<u32> {
+pub(super) fn read_cold_minutes(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|m| u32::try_from(m).ok()).filter(|m| COLD_RANGE.contains(m))
 }
 
@@ -385,7 +395,7 @@ pub fn browse_server(command: &std::path::Path) -> McpServer {
 }
 
 /// Bounds on what is read back, so a damaged file cannot make a huge list.
-const MAX_ENDPOINTS: usize = 16;
+pub(super) const MAX_ENDPOINTS: usize = 16;
 const MAX_MODELS: usize = 64;
 const MAX_RULES: usize = 1024;
 /// The effort levels the agent knows, as the gateway names them.
@@ -393,6 +403,29 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const MAX_PATTERN: usize = 1024;
 /// The largest context window taken: ten million tokens.
 const MAX_WINDOW: u64 = 10_000_000;
+
+pub(super) fn read_models(v: &Value) -> Vec<Model> {
+    let mut models: Vec<Model> = Vec::new();
+    for m in v.as_array().into_iter().flatten().take(MAX_MODELS) {
+        let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if models.iter().any(|x| x.id == id) {
+            continue;
+        }
+        let context_window = m["contextWindow"].as_u64().filter(|w| (1_000..=MAX_WINDOW).contains(w));
+        let efforts = m["efforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned))
+            .collect();
+        models.push(Model { id: id.to_owned(), context_window, efforts });
+    }
+    models
+}
+
+pub(super) fn models_json(models: &[Model]) -> Value {
+    models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "efforts": m.efforts})).collect()
+}
 
 impl NativeAgent {
     pub(super) fn read(v: &Value) -> Self {
@@ -412,21 +445,6 @@ impl NativeAgent {
                 _ => Format::OpenAi,
             };
             let key_env = e["keyEnv"].as_str().map(str::trim).filter(|s| valid_env(s)).map(str::to_owned);
-            let mut models: Vec<Model> = Vec::new();
-            for m in e["models"].as_array().into_iter().flatten().take(MAX_MODELS) {
-                let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
-                if models.iter().any(|x| x.id == id) {
-                    continue;
-                }
-                let context_window = m["contextWindow"].as_u64().filter(|w| (1_000..=MAX_WINDOW).contains(w));
-                let efforts = m["efforts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned))
-                    .collect();
-                models.push(Model { id: id.to_owned(), context_window, efforts });
-            }
             let chatgpt = e["chatgpt"] == true;
             let format = if chatgpt { Format::Responses } else { format };
             let cold_minutes = read_cold_minutes(&e["coldMinutes"]).or(old_cold);
@@ -436,8 +454,9 @@ impl NativeAgent {
                 base_url: base_url.to_owned(),
                 key_env,
                 chatgpt,
-                models,
+                models: read_models(&e["models"]),
                 cold_minutes,
+                provider: None,
             });
         }
         let mut rules: Vec<Rule> = Vec::new();
@@ -575,6 +594,7 @@ impl NativeAgent {
         let endpoints: Vec<Value> = self
             .endpoints
             .iter()
+            .filter(|e| e.provider.is_none())
             .map(|e| {
                 json!({
                     "name": e.name,
@@ -583,7 +603,7 @@ impl NativeAgent {
                     "keyEnv": e.key_env,
                     "chatgpt": e.chatgpt,
                     "coldMinutes": e.cold_minutes,
-                    "models": e.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "efforts": m.efforts})).collect::<Vec<_>>(),
+                    "models": models_json(&e.models),
                 })
             })
             .collect();
@@ -680,6 +700,7 @@ mod tests {
                         efforts: vec!["low".into(), "max".into()],
                     }],
                     cold_minutes: Some(55),
+                    provider: None,
                 },
                 Endpoint {
                     name: "GPT".into(),
@@ -689,6 +710,7 @@ mod tests {
                     chatgpt: false,
                     models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None, efforts: Vec::new() }],
                     cold_minutes: None,
+                    provider: None,
                 },
                 Endpoint {
                     name: "ChatGPT".into(),
@@ -698,6 +720,7 @@ mod tests {
                     chatgpt: true,
                     models: Vec::new(),
                     cold_minutes: Some(12),
+                    provider: None,
                 },
             ],
             rules: Vec::new(),

@@ -1,0 +1,578 @@
+//! Settings › Native agent: the providers oi-kit brings (`claude_switch_agent::providers`). "Add a
+//! provider" is one searchable list: an endpoint of one's own first, then the ChatGPT plan, then
+//! every provider by name. What is picked decides what is asked for: its key with a link to the
+//! page that gives one, a host where it needs one, nothing for a server on this computer. The
+//! address, the format and the headers come from the provider and are shown, so the user sees
+//! where the key goes before typing it.
+
+use std::collections::HashMap;
+
+use super::native_page::{
+    ADD, ADD_CHATGPT, FORMATS, NEW_FORMAT, NEW_NAME, NEW_URL, end_rows, id, key_rows, model_rows, name_problem,
+    open_page, remove_key, save, save_key, start, store_name,
+};
+use super::{AppState, Row};
+use crate::native_chat_tab::address_of;
+use claude_switch_agent::probe::Listed;
+use claude_switch_agent::providers::{self, Family, Field, Key, Preset};
+use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel, Provider};
+use mdshared_ui::settings::{Form, Value};
+
+/// The form for a new one.
+pub(super) const PICK: u32 = 12005;
+const NEW_KEY: u32 = 12006;
+const NEW_PAGE: u32 = 12007;
+const NEW_DEPLOYMENTS: u32 = 12008;
+const NEW_ADDRESS: u32 = 12009;
+const NEW_SPEAKS: u32 = 12010;
+const NEW_FIELD: u32 = 12020;
+const NEW_HEADER: u32 = 12030;
+/// Parts of an endpoint's rows, beside `native_page`'s own.
+const PAGE: u32 = 14;
+const SPEAKS: u32 = 15;
+const ADDRESS: u32 = 16;
+const USE_TYPED: u32 = 17;
+const TYPED: u32 = 18;
+const FIELD: u32 = 84;
+const HEADER: u32 = 90;
+/// The most fields, and the most headers, one provider has rows for (a test of the agent crate
+/// holds the list to it).
+const MOST: u32 = 5;
+
+const OWN: &str = "Custom endpoint";
+const CHATGPT: &str = "ChatGPT plan";
+/// The most models an endpoint keeps.
+pub(super) const MODELS: usize = 64;
+
+/// What the list is on.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Pick {
+    #[default]
+    Own,
+    ChatGpt,
+    Preset(&'static str),
+}
+
+/// The add form's state; the key is dropped once saved, and never shown back.
+pub(crate) struct New {
+    /// The list's text, as typed or picked.
+    text: String,
+    pick: Pick,
+    values: HashMap<String, String>,
+    key: String,
+    deployments: String,
+}
+
+impl Default for New {
+    fn default() -> Self {
+        New {
+            text: OWN.into(),
+            pick: Pick::Own,
+            values: HashMap::new(),
+            key: String::new(),
+            deployments: String::new(),
+        }
+    }
+}
+
+/// Marks this page's list and read-only rows on the settings form (kept by id).
+pub(super) fn mark(form: &mut Form) {
+    let names = [OWN, CHATGPT].into_iter().chain(providers::all().iter().map(|p| p.name.as_str()));
+    form.show_as_combo(PICK, names.map(|n| (n, "")));
+    let new = [NEW_ADDRESS, NEW_SPEAKS].into_iter().chain((0..MOST).map(|h| NEW_HEADER + h));
+    let saved = (0..16)
+        .flat_map(|i| [SPEAKS, ADDRESS].into_iter().chain((0..MOST).map(|h| HEADER + h)).map(move |part| id(i, part)));
+    for row in new.chain(saved) {
+        form.show_as_value(row);
+    }
+}
+
+fn header_rows(preset: &Preset, at: impl Fn(u32) -> u32) -> Vec<Row> {
+    let own = preset.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    let session = preset.session_header.iter().map(|k| (k.as_str(), "the conversation's id"));
+    own.chain(session)
+        .take(MOST as usize)
+        .enumerate()
+        .map(|(h, (k, v))| Row::text(at(h as u32), format!("Header {k}"), v))
+        .collect()
+}
+
+fn field_row(preset: &Preset, f: &Field, values: &[(String, String)], at: u32) -> Row {
+    if f.switch {
+        return Row::toggle(at, f.label.clone(), preset.value(values, f) == "true");
+    }
+    let typed = values.iter().find(|(k, _)| *k == f.id).map(|(_, v)| v.clone()).unwrap_or_default();
+    Row::text(at, f.label.clone(), typed).placeholder(f.placeholder.clone())
+}
+
+fn page_row(preset: &Preset, at: u32) -> Option<Row> {
+    let label = if preset.key == Key::Needed { "Where its key comes from" } else { "About this server" };
+    preset.page.as_ref().map(|_| Row::action(at, label, "Open page"))
+}
+
+// ---- adding --------------------------------------------------------------------------------
+
+fn new_values(new: &New) -> Vec<(String, String)> {
+    let mut values: Vec<(String, String)> =
+        new.values.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    values.sort();
+    values
+}
+
+/// The new provider's address as far as it is known.
+fn new_address(preset: &Preset, new: &New) -> String {
+    preset.address(&new_values(new)).unwrap_or_else(|_| "not known yet".to_owned())
+}
+
+pub(super) fn add_rows(st: &AppState) -> Vec<Row> {
+    let page = &st.native_page;
+    let new = &page.new;
+    let mut rows = vec![
+        Row::header("Add a provider"),
+        Row::text(PICK, "Provider", new.text.clone())
+            .placeholder("Groq, Mistral, Ollama…")
+            .help("Type to search, or open the list."),
+    ];
+    let plan = Row::action(ADD_CHATGPT, "GPT models on ChatGPT Plus or Pro", "Sign in with ChatGPT");
+    let name = |hint: &str| Row::text(NEW_NAME, "Name", page.new_name.clone()).placeholder(hint);
+    match new.pick {
+        Pick::ChatGpt => return rows.into_iter().chain([plan]).collect(),
+        Pick::Own => rows.extend([
+            name("Claude"),
+            Row::choice(NEW_FORMAT, "Format", &FORMATS, page.new_format),
+            Row::text(NEW_URL, "Address", page.new_url.clone()).placeholder("http://gateway:8080"),
+            Row::action(ADD, "The endpoint above", "Add"),
+        ]),
+        Pick::Preset(id) => {
+            let Some(preset) = providers::find(id) else { return rows };
+            rows.push(Row::text(NEW_ADDRESS, "Address", new_address(preset, new)));
+            rows.push(Row::text(NEW_SPEAKS, "Format", preset.family.label()));
+            rows.extend(header_rows(preset, |h| NEW_HEADER + h));
+            rows.push(name(&preset.name));
+            let values = new_values(new);
+            let fields = preset.fields.iter().zip(NEW_FIELD..);
+            rows.extend(fields.map(|(f, at)| field_row(preset, f, &values, at)));
+            if preset.family == Family::Azure {
+                rows.push(
+                    Row::text(NEW_DEPLOYMENTS, "Deployments", new.deployments.clone())
+                        .placeholder("by name, with commas"),
+                );
+            }
+            if preset.key == Key::Needed {
+                rows.push(
+                    Row::text(NEW_KEY, "API key", new.key.clone())
+                        .secret()
+                        .help(format!("Kept in {}, not in settings.", store_name())),
+                );
+            }
+            rows.extend(page_row(preset, NEW_PAGE));
+            rows.push(Row::action(ADD, "The provider above", "Add"));
+        }
+    }
+    rows.extend([Row::header("Your ChatGPT plan"), plan]);
+    rows
+}
+
+/// A name no endpoint has: the provider's, else with a number.
+fn free_name(st: &AppState, name: &str) -> String {
+    let taken = |n: &str| st.config.native_agent.endpoints.iter().any(|e| e.name == n);
+    std::iter::once(name.to_owned()).chain((2..).map(|n| format!("{name} {n}"))).find(|n| !taken(n)).unwrap_or_default()
+}
+
+/// The list's text changed: true when it now names something else than before, so the rows under
+/// it are drawn again. While it names nothing the rows stay (drawing them closes the open list).
+fn pick(st: &mut AppState, text: String) -> bool {
+    let wanted = text.trim();
+    let is = |name: &str| name.eq_ignore_ascii_case(wanted);
+    let found = if is(OWN) {
+        Some(Pick::Own)
+    } else if is(CHATGPT) {
+        Some(Pick::ChatGpt)
+    } else {
+        providers::all().iter().find(|p| is(&p.name) || is(&p.id)).map(|p| Pick::Preset(&p.id))
+    };
+    st.native_page.new.text = text;
+    let Some(found) = found.filter(|f| *f != st.native_page.new.pick) else { return false };
+    let text = std::mem::take(&mut st.native_page.new.text);
+    st.native_page.new = New { text, pick: found, ..New::default() };
+    st.native_page.new_name = match found {
+        Pick::Preset(id) => providers::find(id).map(|p| free_name(st, &p.name)).unwrap_or_default(),
+        _ => String::new(),
+    };
+    true
+}
+
+/// Whether the Add button is the provider's, not the custom endpoint's.
+pub(super) fn adding(st: &AppState) -> bool {
+    st.native_page.new.pick != Pick::Own || !st.native_page.new.text.trim().eq_ignore_ascii_case(OWN)
+}
+
+/// A change or a press in the add form. False when the page needs no rebuild (typing).
+pub(super) fn new_change(st: &mut AppState, row: u32, value: Option<Value>) -> bool {
+    let preset = match st.native_page.new.pick {
+        Pick::Preset(id) => providers::find(id),
+        _ => None,
+    };
+    match (row, value) {
+        (PICK, Some(Value::Text(t))) => return pick(st, t),
+        (NEW_KEY, Some(Value::Text(t))) => st.native_page.new.key = t,
+        (NEW_DEPLOYMENTS, Some(Value::Text(t))) => st.native_page.new.deployments = t,
+        (NEW_PAGE, None) => {
+            if let Some(url) = preset.and_then(|p| p.page.as_deref()) {
+                open_page(st, url);
+            }
+        }
+        (row, Some(value)) if (NEW_FIELD..NEW_FIELD + MOST).contains(&row) => {
+            let Some(preset) = preset else { return false };
+            let Some(f) = preset.fields.get((row - NEW_FIELD) as usize) else { return false };
+            st.native_page.new.values.insert(f.id.clone(), typed(value));
+            let address = new_address(preset, &st.native_page.new);
+            show(st, NEW_ADDRESS, address);
+        }
+        _ => {}
+    }
+    false
+}
+
+fn typed(value: Value) -> String {
+    match value {
+        Value::Text(t) => t.trim().to_owned(),
+        Value::Bool(on) => on.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Puts a new text in a read-only row without drawing the page again, so the caret stays where
+/// the user types.
+fn show(st: &mut AppState, row: u32, text: String) {
+    if let Some(super::Dialog::Settings(settings)) = &mut st.dialog {
+        settings.form.set_value(row, Value::Text(text));
+    }
+}
+
+/// Adds the provider the form describes, keeps its key and reads its models.
+pub(super) fn add(st: &mut AppState) {
+    let name = st.native_page.new_name.trim().to_owned();
+    let values = new_values(&st.native_page.new);
+    let named = match st.native_page.new.pick {
+        // The text was changed since and names nothing.
+        Pick::Preset(id) => providers::find(id).filter(|p| {
+            let text = st.native_page.new.text.trim();
+            p.name.eq_ignore_ascii_case(text) || p.id.eq_ignore_ascii_case(text)
+        }),
+        _ => None,
+    };
+    let Some(preset) = named else {
+        return st.error("The provider was not added", "Pick a provider from the list.".into());
+    };
+    let address = match (name_problem(st, &name), preset.address(&values)) {
+        (Some(why), _) => return st.error("The provider was not added", why.to_owned()),
+        (_, Err(why)) => return st.error("The provider was not added", why),
+        (None, Ok(address)) => address,
+    };
+    let new = std::mem::take(&mut st.native_page.new);
+    st.native_page.new_name.clear();
+    let mut endpoint = Endpoint {
+        name,
+        format: NativeFormat::Provider,
+        base_url: address,
+        provider: Some(Provider { id: preset.id.clone(), values, typed: Vec::new() }),
+        ..Endpoint::default()
+    };
+    use_typed(&mut endpoint, &new.deployments);
+    let secret = endpoint.secret();
+    let i = st.config.native_agent.add_endpoint(endpoint);
+    save(st);
+    let has_key = !new.key.trim().is_empty();
+    if has_key {
+        st.native_page.typed_keys.insert(secret.clone(), new.key);
+        save_key(st, &secret);
+    } else if preset.key != Key::None {
+        // A key left under this name by an endpoint that is gone was for another address.
+        remove_key(st, &secret);
+    }
+    if (has_key || preset.key != Key::Needed) && matches!(st.source, crate::source::Source::Real(_)) {
+        start(st, i, true);
+    }
+}
+
+// ---- an endpoint on a provider --------------------------------------------------------------
+
+pub(super) fn rows(st: &AppState, i: usize, e: &Endpoint, p: &Provider) -> Vec<Row> {
+    let Some(preset) = providers::find(&p.id) else {
+        return vec![
+            Row::header(format!("{} · {}", e.name, p.id)),
+            Row::text(id(i, ADDRESS), "Provider", "not known to this version"),
+            end_rows(i),
+        ];
+    };
+    let mut rows = vec![
+        Row::header(if e.name == preset.name { e.name.clone() } else { format!("{} · {}", e.name, preset.name) }),
+        Row::text(id(i, ADDRESS), "Address", e.base_url.clone()),
+        Row::text(id(i, SPEAKS), "Format", preset.family.label()),
+    ];
+    rows.extend(header_rows(preset, |h| id(i, HEADER + h)));
+    rows.extend(preset.fields.iter().zip(FIELD..).map(|(f, part)| field_row(preset, f, &p.values, id(i, part))));
+    if preset.key != Key::None {
+        rows.extend(key_rows(st, i, e));
+    }
+    rows.extend(page_row(preset, id(i, PAGE)));
+    if crate::native_chat_tab::keeps_cache(e) {
+        rows.push(super::native_page::cold_row(i, e).help("Longer than the provider keeps it."));
+    }
+    rows.extend(model_rows(st, i, e));
+    let named = st.native_page.typed_models.get(&e.name).cloned().unwrap_or_else(|| p.typed.join(", "));
+    rows.push(Row::text(id(i, TYPED), "Models by name", named).placeholder("none").help("With commas; kept first."));
+    rows.push(Row::action(id(i, USE_TYPED), "The models named above", "Use"));
+    rows.push(end_rows(i));
+    rows
+}
+
+/// A change of a provider's own rows; `None` when `part` is not one. False when the page needs no
+/// rebuild (typing).
+pub(super) fn change(st: &mut AppState, i: usize, part: u32, value: &Option<Value>) -> Option<bool> {
+    let e = &mut st.config.native_agent.endpoints[i];
+    let p = e.provider.as_mut()?;
+    let preset = providers::find(&p.id)?;
+    match (part, value) {
+        (PAGE, None) => {
+            if let Some(url) = &preset.page {
+                open_page(st, url);
+            }
+            Some(false)
+        }
+        (TYPED, Some(Value::Text(t))) => {
+            let name = e.name.clone();
+            st.native_page.typed_models.insert(name, t.clone());
+            Some(false)
+        }
+        (USE_TYPED, None) => {
+            if let Some(text) = st.native_page.typed_models.remove(&e.name) {
+                use_typed(e, &text);
+                save(st);
+            }
+            Some(true)
+        }
+        (part, Some(value)) if (FIELD..FIELD + MOST).contains(&part) => {
+            let f = preset.fields.get((part - FIELD) as usize)?;
+            let mut changed = p.clone();
+            changed.values.retain(|(k, _)| *k != f.id);
+            let text = typed(value.clone());
+            if !text.is_empty() {
+                changed.values.push((f.id.clone(), text));
+                changed.values.sort();
+            }
+            // What gives no address is not saved: the one before stays.
+            if let Ok(address) = address_of(&changed) {
+                *p = changed;
+                e.base_url.clone_from(&address);
+                save(st);
+                show(st, id(i, ADDRESS), address);
+            }
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+fn model(l: Listed, old: &[NativeModel]) -> NativeModel {
+    let set = old.iter().find(|m| m.id == l.id).and_then(|m| m.context_window);
+    NativeModel { context_window: set.or(l.window), id: l.id, efforts: l.efforts }
+}
+
+/// An endpoint's models after a read: the ones the user named first, then the provider's. Windows
+/// typed before are kept; the provider's or the catalogue's fill the rest.
+pub(super) fn merged(e: &Endpoint, listed: Vec<Listed>) -> Vec<NativeModel> {
+    let named = e.provider.iter().flat_map(|p| p.typed.iter().map(|m| providers::listed(&p.id, m)));
+    let mut out: Vec<NativeModel> = Vec::new();
+    for l in named.chain(listed) {
+        if out.len() < MODELS && !out.iter().any(|m| m.id == l.id) {
+            out.push(model(l, &e.models));
+        }
+    }
+    out
+}
+
+/// Takes the models the user named: these come first, and the ones named before and no longer
+/// are gone.
+fn use_typed(e: &mut Endpoint, text: &str) {
+    let Some(p) = &mut e.provider else { return };
+    let mut named: Vec<String> = Vec::new();
+    for m in text.split(',').map(str::trim).filter(|m| !m.is_empty() && m.len() <= 256) {
+        if named.len() < MODELS && !named.iter().any(|n| n == m) {
+            named.push(m.to_owned());
+        }
+    }
+    let before = std::mem::replace(&mut p.typed, named);
+    let rest = e.models.iter().filter(|m| !before.contains(&m.id));
+    let rest = rest.map(|m| Listed { id: m.id.clone(), window: m.context_window, efforts: m.efforts.clone() });
+    e.models = merged(e, rest.collect());
+}
+
+/// Picks `name` in the list, for the page's pictures.
+#[cfg(test)]
+pub(super) fn pick_for_pictures(st: &mut AppState, name: &str) {
+    assert!(pick(st, name.to_owned()), "{name}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::native_page::{self, apply, owns};
+    use super::*;
+    use crate::source::Source;
+
+    fn demo() -> AppState {
+        AppState::new(Source::Demo, None, Default::default())
+    }
+
+    fn text(st: &mut AppState, row: u32, t: &str) {
+        assert!(owns(row));
+        apply(st, row, Some(Value::Text(t.into())));
+    }
+
+    fn ids(st: &AppState) -> Vec<u32> {
+        native_page::rows(st).iter().filter_map(Row::id).collect()
+    }
+
+    fn shown(st: &AppState, row: u32) -> String {
+        match native_page::rows(st).into_iter().find(|r| r.id() == Some(row)) {
+            Some(Row::Text { value, .. }) => value,
+            _ => panic!("no text row {row}"),
+        }
+    }
+
+    #[test]
+    fn a_provider_is_found_by_name_and_asks_only_for_what_it_needs() {
+        let mut st = demo();
+        assert!(ids(&st).contains(&NEW_URL) && ids(&st).contains(&ADD_CHATGPT), "one's own endpoint, and the plan");
+        text(&mut st, PICK, "gro");
+        assert!(ids(&st).contains(&NEW_URL), "half a name changes nothing yet");
+        apply(&mut st, ADD, None);
+        assert!(st.info.take().is_some() && st.config.native_agent.endpoints.is_empty(), "nor does it add one");
+        text(&mut st, PICK, "groq");
+        let now = ids(&st);
+        assert!(
+            now.contains(&NEW_KEY) && now.contains(&NEW_PAGE) && !now.contains(&NEW_URL) && !now.contains(&NEW_FIELD)
+        );
+        assert_eq!(shown(&st, NEW_ADDRESS), "https://api.groq.com/openai/v1/chat/completions");
+        assert_eq!(shown(&st, NEW_NAME), "Groq");
+        text(&mut st, PICK, "LM Studio");
+        assert!(!ids(&st).contains(&NEW_KEY) && ids(&st).contains(&NEW_FIELD), "a host and no key");
+        text(&mut st, PICK, "Azure AI Foundry");
+        assert!(ids(&st).contains(&NEW_DEPLOYMENTS) && ids(&st).contains(&(NEW_FIELD + 1)));
+        text(&mut st, PICK, "OrcaRouter");
+        assert!(ids(&st).contains(&NEW_HEADER), "the headers it adds are shown");
+        text(&mut st, PICK, CHATGPT);
+        let now = ids(&st);
+        assert_eq!(now.iter().filter(|i| **i == ADD_CHATGPT).count(), 1);
+        assert!(!now.contains(&ADD));
+        text(&mut st, PICK, OWN);
+        assert!(ids(&st).contains(&NEW_URL) && shown(&st, NEW_NAME).is_empty());
+    }
+
+    #[test]
+    fn a_provider_is_added_with_its_address_and_the_key_stays_out_of_the_settings() {
+        let mut st = demo();
+        text(&mut st, PICK, "Groq");
+        text(&mut st, NEW_KEY, "sk-typed-secret");
+        apply(&mut st, ADD, None);
+        let e = st.config.native_agent.endpoints[0].clone();
+        assert_eq!((e.name.as_str(), e.format), ("Groq", NativeFormat::Provider));
+        assert_eq!(e.base_url, "https://api.groq.com/openai/v1/chat/completions");
+        assert!(!format!("{:?}", st.config.native_agent).contains("sk-typed"));
+        assert!(st.native_page.new.key.is_empty() && st.native_page.job.is_none(), "the demo asks nobody");
+        // A second one of the same gets a name of its own, and an endpoint of one's own goes before.
+        text(&mut st, PICK, "Groq");
+        assert_eq!(shown(&st, NEW_NAME), "Groq 2");
+        text(&mut st, PICK, OWN);
+        text(&mut st, NEW_NAME, "Mine");
+        text(&mut st, NEW_URL, "http://gw");
+        apply(&mut st, ADD, None);
+        let names: Vec<_> = st.config.native_agent.endpoints.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Mine", "Groq"]);
+        let row = native_page::rows(&st).into_iter().find(|r| r.id() == Some(id(1, ADDRESS))).unwrap();
+        assert!(matches!(row, Row::Text { value, .. } if value == e.base_url), "the host stays in sight");
+    }
+
+    #[test]
+    fn a_host_is_needed_where_there_is_none_and_can_be_changed_later() {
+        let mut st = demo();
+        text(&mut st, PICK, "Databricks");
+        apply(&mut st, ADD, None);
+        assert!(st.info.take().is_some() && st.config.native_agent.endpoints.is_empty(), "no workspace yet");
+        text(&mut st, NEW_FIELD, "dbc.cloud.databricks.com");
+        apply(&mut st, ADD, None);
+        assert_eq!(st.config.native_agent.endpoints[0].base_url, "https://dbc.cloud.databricks.com");
+        text(&mut st, id(0, FIELD), "http://not.secure");
+        assert_eq!(st.config.native_agent.endpoints[0].base_url, "https://dbc.cloud.databricks.com", "kept");
+        text(&mut st, id(0, FIELD), "https://other.example");
+        let e = &st.config.native_agent.endpoints[0];
+        assert_eq!(e.base_url, "https://other.example");
+        assert_eq!(address_of(e.provider.as_ref().unwrap()).unwrap(), e.base_url);
+    }
+
+    #[test]
+    fn models_the_user_names_stay_when_the_list_is_read_again() {
+        let mut st = demo();
+        text(&mut st, PICK, "Azure AI Foundry");
+        text(&mut st, NEW_FIELD, "https://r.services.ai.azure.com");
+        text(&mut st, NEW_DEPLOYMENTS, "mine, gpt-5,mine");
+        apply(&mut st, ADD, None);
+        let e = &st.config.native_agent.endpoints[0];
+        let names = |m: &[NativeModel]| m.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&e.models), ["mine", "gpt-5"]);
+        assert!(e.models[1].context_window.is_some(), "the catalogue knows it");
+        let live = |id: &str| Listed { id: id.into(), window: None, efforts: Vec::new() };
+        assert_eq!(names(&merged(e, vec![live("Phi-4"), live("mine")])), ["mine", "gpt-5", "Phi-4"]);
+        st.config.native_agent.endpoints[0].models = merged(e, vec![live("Phi-4")]);
+        text(&mut st, id(0, TYPED), "other");
+        apply(&mut st, id(0, USE_TYPED), None);
+        let e = &st.config.native_agent.endpoints[0];
+        assert_eq!(names(&e.models), ["other", "Phi-4"]);
+        let many = (0..100).map(|n| live(&format!("m{n}"))).collect();
+        assert_eq!(merged(e, many).len(), MODELS);
+    }
+
+    #[test]
+    fn a_provider_of_a_newer_version_is_shown_and_can_only_be_removed() {
+        let mut st = demo();
+        st.config.native_agent.add_endpoint(Endpoint {
+            name: "New".into(),
+            format: NativeFormat::Provider,
+            provider: Some(Provider { id: "from-the-future".into(), ..Provider::default() }),
+            ..Endpoint::default()
+        });
+        assert!(ids(&st).starts_with(&[id(0, ADDRESS), id(0, native_page::REMOVE)]));
+        let e = st.config.native_agent.endpoints[0].clone();
+        assert!(crate::native_chat_tab::config_for(&st.source, &e, "m", None).unwrap_err().contains("does not know"));
+        apply(&mut st, id(0, native_page::REMOVE), None);
+        assert!(st.config.native_agent.endpoints.is_empty());
+    }
+
+    #[test]
+    fn a_key_does_not_follow_a_provider_that_moved() {
+        let mut st = demo();
+        text(&mut st, PICK, "Groq");
+        apply(&mut st, ADD, None);
+        let mut e = st.config.native_agent.endpoints[0].clone();
+        assert!(crate::native_chat_tab::config_for(&st.source, &e, "m", None).is_ok());
+        e.base_url = "https://api.groq.example/v1".into();
+        let why = crate::native_chat_tab::config_for(&st.source, &e, "m", None).unwrap_err();
+        assert!(why.contains("https://api.groq.com") && why.contains("add it again"), "{why}");
+    }
+
+    #[test]
+    fn commands_run_without_the_providers_keys_and_only_a_marked_cache_is_waited_for() {
+        let mut st = demo();
+        let removed = st.native_env_remove();
+        for name in ["GROQ_API_KEY", "GOOGLE_API_KEY", "DATABRICKS_TOKEN"] {
+            assert!(removed.iter().any(|n| n == name), "{name}");
+        }
+        for name in ["Groq", "MiniMax"] {
+            text(&mut st, PICK, name);
+            apply(&mut st, ADD, None);
+        }
+        let waits = |i: usize| crate::native_chat_tab::keeps_cache(&st.config.native_agent.endpoints[i]);
+        assert!(!waits(0) && waits(1), "MiniMax speaks Anthropic's format");
+    }
+}
