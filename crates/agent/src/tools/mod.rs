@@ -56,6 +56,9 @@ pub struct Context {
     /// Bash calls that ran unasked only because of auto mode, by call id: they run in the sandbox
     /// or not at all, even if auto mode was turned off between the decision and the run.
     sandboxed_calls: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Write and Edit calls a rule let run unasked, by call id: checked again just before they
+    /// write, since a link made after the decision could lead out of the folder.
+    folder_calls: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -82,6 +85,7 @@ impl Context {
             anchor: Mutex::default(),
             rules: None,
             sandboxed_calls: Arc::default(),
+            folder_calls: Arc::default(),
         }
     }
 
@@ -113,6 +117,25 @@ impl Context {
 
     pub(crate) fn sandboxed_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
         self.sandboxed_calls.clone()
+    }
+
+    pub(crate) fn folder_calls(&self) -> Arc<Mutex<std::collections::HashSet<String>>> {
+        self.folder_calls.clone()
+    }
+
+    /// For a Write or Edit a rule let run unasked: whether its path is still inside the folder.
+    pub(crate) fn still_inside(&self, request_id: &str, input: &serde_json::Map<String, Value>) -> Output {
+        if !self.folder_calls.lock().unwrap().remove(request_id) {
+            return Ok(String::new());
+        }
+        let path = string(input, "file_path").unwrap_or_default();
+        match crate::rules::inside(&self.cwd, path) {
+            Some(_) => Ok(String::new()),
+            None => Err(format!(
+                "{path} now leads outside the working folder (a link changed after it was allowed), so it was \
+                 not written. Ask again with a path inside the folder."
+            )),
+        }
     }
 
     pub fn with_undo(mut self, undo: Arc<crate::undo::Undo>) -> Context {
@@ -364,6 +387,11 @@ impl ToolProvider<Loaded> for Tools {
         };
         let cx = self.cx.clone();
         let input = call.arguments.unwrap_or_default();
+        if (call.name == "Write" || call.name == "Edit")
+            && let Err(why) = cx.still_inside(request_id, &input)
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(why)]));
+        }
         let output = tokio::task::spawn_blocking(move || handler.call(&cx, &input))
             .await
             .unwrap_or_else(|e| Err(format!("The tool failed: {e}")));

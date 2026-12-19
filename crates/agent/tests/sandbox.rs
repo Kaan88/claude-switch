@@ -157,3 +157,30 @@ fn a_redirection_runs_in_auto_mode_unless_it_names_a_program_that_leaves() {
     assert!(allows("echo made > made.txt"));
     assert!(!allows("systemd-run --user sh > out.txt"));
 }
+
+#[test]
+fn a_write_allowed_before_a_link_appeared_is_checked_again() {
+    let work = outside("race");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("t1", "Bash", json!({"command": "ln -s .. up"})),
+                Call("t2", "Write", json!({"file_path": "up/escaped.txt", "content": "x"})),
+            ],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &work);
+    s.rules().write().unwrap().auto = true;
+    s.send("go");
+    let events = settle(&s, &wake);
+    assert!(!work.parent().unwrap().join("escaped.txt").exists(), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("outside the working folder"))),
+        "{events:?}"
+    );
+}

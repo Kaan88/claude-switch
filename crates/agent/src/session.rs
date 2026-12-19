@@ -754,6 +754,7 @@ impl Inner {
             cwd: self.config.cwd.clone(),
             quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
             sandboxed_calls: self.tools.cx.sandboxed_calls(),
+            folder_calls: self.tools.cx.folder_calls(),
         }));
         let state = self.state.clone();
         let take: crate::steer::Take = Arc::new(move || state.lock().unwrap().queue.drain(..).collect());

@@ -19,6 +19,8 @@ pub struct Policy {
     pub quiet: Vec<String>,
     /// Where a Bash call allowed only by auto mode is noted, so it runs sandboxed or not at all.
     pub sandboxed_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
+    pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 #[async_trait]
@@ -40,6 +42,9 @@ impl ToolApproval<Loaded> for Policy {
                     if rules.allows(&self.cwd, shell, &call.name, &input) {
                         if rules.allows_only_sandboxed(&self.cwd, shell, &call.name, &input) {
                             self.sandboxed_calls.lock().unwrap().insert(r.id.clone());
+                        }
+                        if call.name == "Write" || call.name == "Edit" {
+                            self.folder_calls.lock().unwrap().insert(r.id.clone());
                         }
                         ApprovalDecision::Allow
                     } else {

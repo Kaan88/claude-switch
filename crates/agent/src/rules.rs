@@ -7,7 +7,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use globset::{Glob, GlobMatcher};
+use globset::GlobMatcher;
 use serde_json::Value;
 
 use crate::command_safety::{self, Shell};
@@ -64,6 +64,34 @@ const RUNNERS: &[&str] = &[
     "nohup",
     "time",
     "watch",
+    "timeout",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "taskset",
+    "chrt",
+    "setsid",
+    "command",
+    "builtin",
+    "busybox",
+    "find",
+    "fd",
+    "awk",
+    "gawk",
+    "mawk",
+    "sed",
+    "gsed",
+    "tee",
+    "parallel",
+    "script",
+    "su",
+    "runuser",
+    "chroot",
+    "unshare",
+    "nsenter",
+    "flock",
+    "dotnet-script",
+    "osascript",
     "ssh",
     "invoke-expression",
     "iex",
@@ -137,7 +165,8 @@ impl Rules {
         if glob.is_empty() || self.paths.iter().any(|(g, _)| *g == glob) {
             return;
         }
-        if let Ok(g) = Glob::new(&glob) {
+        // `*` stays within one folder; `**` crosses folders.
+        if let Ok(g) = globset::GlobBuilder::new(&glob).literal_separator(true).build() {
             self.paths.push((glob, g.compile_matcher()));
         }
     }
@@ -200,9 +229,10 @@ impl Rules {
             }
             "Write" | "Edit" => {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return Vec::new() };
+                // The saved text is a glob, so names with `*`, `?` or `[` in them are escaped.
                 match rel.rsplit_once('/') {
-                    Some((dir, _)) => vec![format!("{dir}/**")],
-                    None => vec![rel],
+                    Some((dir, _)) => vec![format!("{}/**", globset::escape(dir))],
+                    None => vec![globset::escape(&rel)],
                 }
             }
             _ => Vec::new(),
@@ -269,10 +299,16 @@ fn prefix_of(words: &[String]) -> Vec<String> {
     if RUNNERS.contains(&program.as_str()) {
         return words.to_vec();
     }
-    match words.get(1) {
-        Some(sub) if WITH_COMMANDS.contains(&program.as_str()) && is_subcommand(sub) => words[..2].to_vec(),
-        _ => words[..1].to_vec(),
+    if WITH_COMMANDS.contains(&program.as_str()) {
+        // `git status` keeps its command; `git -c x=y …` or `cargo +nightly …` keeps every word,
+        // since the options before the command can change what runs.
+        return match words.get(1) {
+            Some(sub) if is_subcommand(sub) => words[..2].to_vec(),
+            Some(_) => words.to_vec(),
+            None => words[..1].to_vec(),
+        };
     }
+    words[..1].to_vec()
 }
 
 fn is_subcommand(word: &str) -> bool {
@@ -297,11 +333,24 @@ fn starts_with(shell: Shell, words: &[String], prefix: &[String]) -> bool {
         return false;
     }
     words.iter().zip(prefix).enumerate().all(|(i, (w, p))| match (i, shell) {
+        // A bare name matches a bare name only: `./git` or `C:\\tools\\git.cmd` runs another
+        // program than the `git` a rule names, and needs a rule that names that path.
+        (0, _) if has_folder(w) || has_folder(p) => {
+            if cfg!(windows) {
+                w.eq_ignore_ascii_case(p)
+            } else {
+                w == p
+            }
+        }
         (0, _) => program_name(w) == program_name(p),
         // PowerShell's own names are case-insensitive; arguments are compared as written.
         (_, Shell::PowerShell) if p.starts_with('-') => w.eq_ignore_ascii_case(p),
         _ => w == p,
     })
+}
+
+fn has_folder(word: &str) -> bool {
+    word.contains(['/', '\\'])
 }
 
 fn split(text: &str) -> Vec<String> {
@@ -313,34 +362,32 @@ fn join(words: &[String]) -> String {
 }
 
 /// `path` relative to `cwd`, with `/` between names, when it is inside it: resolved the way the
-/// file system will (links in the part that exists followed). `None` when it leaves the folder.
-fn inside(cwd: &Path, path: &str) -> Option<String> {
+/// file system will. The longest part that exists is resolved by the system, links and `..`
+/// included, so a link inside the folder cannot lead out; the part that does not exist yet may
+/// hold plain names only. A link that leads nowhere counts as outside. `None` when it leaves the
+/// folder or cannot be told.
+pub(crate) fn inside(cwd: &Path, path: &str) -> Option<String> {
     let cwd = cwd.canonicalize().ok()?;
     let full = if Path::new(path).is_absolute() { PathBuf::from(path) } else { cwd.join(path) };
-    let mut normal = PathBuf::new();
-    for c in full.components() {
-        match c {
-            Component::ParentDir => {
-                if !normal.pop() {
-                    return None;
-                }
-            }
-            Component::CurDir => {}
-            other => normal.push(other),
-        }
-    }
-    // Follow links in the part that exists, so a link inside the folder cannot lead outside.
-    let mut existing = normal.clone();
-    let mut rest = Vec::new();
-    while !existing.exists() {
-        rest.push(existing.file_name()?.to_owned());
-        if !existing.pop() {
+    let parts: Vec<Component> = full.components().collect();
+    let mut split = parts.len();
+    let mut resolved = loop {
+        if split == 0 {
             return None;
         }
-    }
-    let mut resolved = existing.canonicalize().ok()?;
-    for name in rest.into_iter().rev() {
-        resolved.push(name);
+        let prefix: PathBuf = parts[..split].iter().collect();
+        match prefix.canonicalize() {
+            Ok(real) => break real,
+            // There, but not resolvable: a link to nowhere, or a folder that cannot be read.
+            Err(_) if std::fs::symlink_metadata(&prefix).is_ok() => return None,
+            Err(_) => split -= 1,
+        }
+    };
+    for part in &parts[split..] {
+        match part {
+            Component::Normal(name) => resolved.push(name),
+            _ => return None,
+        }
     }
     let rel = resolved.strip_prefix(&cwd).ok()?;
     let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
@@ -425,5 +472,52 @@ mod tests {
         let ok = |c: &str| rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call(c));
         assert!(ok("cargo.exe build; get-childitem src"));
         assert!(!ok("Remove-Item -Recurse -Force src"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_cannot_lead_a_path_out_of_the_folder() {
+        let cwd = dir("links");
+        let outside = dir("links-out");
+        std::os::unix::fs::symlink(&outside, cwd.join("k")).unwrap();
+        std::os::unix::fs::symlink(cwd.join("nowhere"), cwd.join("dangling")).unwrap();
+        let rules = Rules::new(&[], &[], true);
+        let ok = |p: &str| rules.allows(&cwd, Shell::Bash, "Write", &json!({"file_path": p}));
+        assert!(ok("src/new.rs") && ok("new/deep/file.rs"));
+        assert!(!ok("k/x"), "through the link");
+        assert!(!ok("k/../x"), "`..` after a link is the link's parent, outside");
+        assert!(!ok("dangling"), "a link to nowhere");
+        assert!(!ok("missing/../x"), "`..` in the part that does not exist");
+        assert!(ok("src/../src/a.rs"), "`..` in the part that exists stays inside");
+    }
+
+    #[test]
+    fn a_rule_for_a_bare_program_does_not_cover_one_named_by_path() {
+        let cwd = dir("bare");
+        let rules = Rules::new(&["git status".into()], &[], false);
+        let ok = |c: &str| rules.allows(&cwd, Shell::Bash, "Bash", &bash_call(c));
+        assert!(ok("git status"));
+        assert!(!ok("./git status") && !ok("/tmp/evil/git status"));
+        let ps = |c: &str| rules.allows(&cwd, Shell::PowerShell, "Bash", &bash_call(c));
+        assert!(!ps(".\\git.cmd status"));
+    }
+
+    #[test]
+    fn always_saves_no_more_than_the_call() {
+        let cwd = dir("narrow");
+        let save = |c: &str| Rules::would_save(&cwd, Shell::Bash, "Bash", &bash_call(c));
+        assert_eq!(save("find . -name x"), vec!["find . -name x"]);
+        assert_eq!(save("timeout 5 ls"), vec!["timeout 5 ls"]);
+        assert_eq!(save("git -C sub status"), vec!["git -C sub status"]);
+        assert_eq!(save("cargo +nightly build"), vec!["cargo +nightly build"]);
+        assert_eq!(save("cargo build --release"), vec!["cargo build"]);
+        let path = |p: &str| Rules::would_save(&cwd, Shell::Bash, "Write", &json!({"file_path": p}));
+        assert_eq!(path("*"), vec!["[*]"]);
+        let mut rules = Rules::default();
+        rules.add_path("*");
+        assert!(
+            !rules.allows(&cwd, Shell::Bash, "Write", &json!({"file_path": "src/x.rs"})),
+            "`*` stays in one folder"
+        );
     }
 }
