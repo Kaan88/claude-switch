@@ -426,10 +426,9 @@ fn a_custom_command_from_the_projects_claude_folder_sends_its_prompt() {
         resets: 0,
     };
     pane.drain();
-    assert_eq!(
-        pane.status.commands,
-        [CommandInfo { name: "fix".into(), description: "Fix an issue (project)".into() }]
-    );
+    let names: Vec<_> = pane.status.commands.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect();
+    assert_eq!(names[1], ("fix", "Fix an issue (project)"));
+    assert_eq!(names[0].0, SUBAGENTS);
     assert!(pane.port.send(Command::Slash {
         operation: 1,
         id: "msg-1".into(),
@@ -450,6 +449,65 @@ fn a_custom_command_from_the_projects_claude_folder_sends_its_prompt() {
     }));
     pane.drain();
     assert_eq!(pane.put_back, ["/nope"]);
+}
+
+#[test]
+fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own() {
+    let dir = tempfile_dir("subagents");
+    let command = if cfg!(windows) { "Write-Output hi" } else { "echo hi" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Say hi", "prompt": "run the greeting", "model": "haiku"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": command}))], Tokens::default()),
+        answer("It said hi."),
+        answer("All done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    assert!(pane.port.send(Command::Slash {
+        operation: 1,
+        id: "msg-0".into(),
+        name: SUBAGENTS.into(),
+        text: "2".into(),
+        raw: "/subagents 2".into(),
+    }));
+    pane.drain();
+    assert_eq!(pane.status.notice.as_deref(), Some("Up to 2 subagents run at once in this tab."));
+    assert!(pane.status.commands[0].description.contains("now 2"));
+
+    pane.send(2, "msg-1", "Greet");
+    pane.until("the subagent asks", |p| !p.status.asks.is_empty());
+    let child = pane.status.panels.children[0].clone();
+    assert_eq!((child.name.as_str(), child.title.as_str()), ("general-purpose", "Say hi"));
+    assert_eq!(child.model.as_ref().map(|m| m.id.as_str()), Some("haiku"));
+    assert_eq!(child.state, ChildState::Running);
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!("a permission ask") };
+    assert_eq!((ask.key.session.as_str(), ask.subagent.as_deref()), (child.id.as_str(), Some("Say hi")));
+    assert!(ask.save.is_empty(), "no Always on a subagent's card");
+
+    // Its own conversation, then back to the tab's.
+    assert!(pane.port.send(Command::ViewChild(Some(child.id.clone()))));
+    pane.drain();
+    assert_eq!(pane.status.panels.viewing.as_deref(), Some(child.id.as_str()));
+    assert!(
+        pane.items.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "run the greeting"))
+    );
+    assert!(pane.port.send(Command::ViewChild(None)));
+    pane.drain();
+    assert!(pane.items.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Greet")));
+
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Once, message: None }));
+    pane.until("done", |p| {
+        p.status.run == RunState::Idle
+            && p.items
+                .values()
+                .any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown == "All done."))
+    });
+    assert!(pane.status.asks.is_empty());
+    assert_eq!(pane.status.panels.children[0].state, ChildState::Finished);
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("It said hi."));
 }
 
 #[test]

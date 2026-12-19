@@ -32,6 +32,9 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if let Some(s) = &self.subagents {
+            s.stop_all();
+        }
         if self.temp_undo {
             let _ = std::fs::remove_dir_all(crate::undo::Undo::dir(&self.undo));
         }
@@ -88,6 +91,7 @@ struct Inner {
     state: Arc<Mutex<State>>,
     file: Option<Arc<History>>,
     undo: Arc<crate::undo::Undo>,
+    subagents: Option<Arc<crate::subagents::Subagents>>,
     /// The undo folder is a temporary one (a session kept in memory): removed with the session.
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
@@ -241,10 +245,22 @@ impl Session {
         };
         let undo = Arc::new(crate::undo::Undo::open(undo_dir));
         let cx = Context::new(config.cwd.clone()).with_undo(undo.clone());
-        let tools = Arc::new(Tools::all(Arc::new(cx), config.shell_env_remove.clone()));
+        let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone());
+        let subagents = (!config.child).then(|| {
+            let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
+            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir))
+        });
+        if let Some(s) = &subagents {
+            tools = tools.with_subagents(s.clone(), &config.subagent_models);
+        }
+        let tools = Arc::new(tools);
         {
             let events = events.clone();
             tools.context().shells.set_notify(Arc::new(move || events.push([Event::Shells])));
+        }
+        if let Some(s) = &subagents {
+            let events = events.clone();
+            s.set_notify(Arc::new(move || events.push([Event::Children])));
         }
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
@@ -254,7 +270,20 @@ impl Session {
         let state = Arc::new(Mutex::new(state));
         let titling = AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some()));
         Ok(Session {
-            inner: Arc::new(Inner { id, config, client, store, tools, events, state, file, undo, temp_undo, titling }),
+            inner: Arc::new(Inner {
+                id,
+                config,
+                client,
+                store,
+                tools,
+                events,
+                state,
+                file,
+                undo,
+                temp_undo,
+                titling,
+                subagents,
+            }),
         })
     }
 
@@ -346,6 +375,38 @@ impl Session {
     /// The session's background shells, oldest first.
     pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
         self.inner.tools.context().shells.list()
+    }
+
+    /// Another handle on this session.
+    pub(crate) fn handle(&self) -> Session {
+        Session { inner: self.inner.clone() }
+    }
+
+    /// The session's subagents, oldest first.
+    pub fn children(&self) -> Vec<crate::subagents::ChildInfo> {
+        self.inner.subagents.as_ref().map(|s| s.list()).unwrap_or_default()
+    }
+
+    /// A subagent's session, to show its conversation.
+    pub fn child(&self, id: &str) -> Option<Session> {
+        self.inner.subagents.as_ref()?.session(id)
+    }
+
+    /// The user's answer to a subagent's call.
+    pub fn answer_child(&self, child: &str, call: &str, answer: Answer) {
+        if let Some(s) = &self.inner.subagents {
+            s.answer(child, call, answer);
+        }
+    }
+
+    /// How many subagents may run at once.
+    pub fn subagent_limit(&self) -> usize {
+        self.inner.subagents.as_ref().map_or(0, |s| s.limit())
+    }
+
+    /// Sets how many subagents may run at once (1 to 16); gives what was set.
+    pub fn set_subagent_limit(&self, n: usize) -> usize {
+        self.inner.subagents.as_ref().map_or(0, |s| s.set_limit(n))
     }
 
     /// The saved session's title, if it has one.
@@ -475,6 +536,9 @@ impl Session {
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
     /// behind the turn come back as [`Event::Unsent`].
     pub fn stop(&self) {
+        if let Some(s) = &self.inner.subagents {
+            s.stop_all();
+        }
         let mut state = self.inner.state.lock().unwrap();
         if let Some(cancel) = &state.cancel {
             cancel.cancel();

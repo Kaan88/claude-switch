@@ -99,6 +99,10 @@ pub struct Config {
     pub shell_env_remove: Vec<String>,
     /// What runs without asking; the window adds to them while the session runs.
     pub rules: crate::rules::SharedRules,
+    /// Other models of the same endpoint the Task tool may run a subagent on (E10).
+    pub subagent_models: Vec<String>,
+    /// A subagent's session: it has no Task tool of its own.
+    pub child: bool,
 }
 
 impl Config {
@@ -115,6 +119,8 @@ impl Config {
             system_prompt: String::new(),
             shell_env_remove: Vec::new(),
             rules: crate::rules::Rules::default().shared(),
+            subagent_models: Vec::new(),
+            child: false,
         }
     }
 }

@@ -1,0 +1,436 @@
+//! Subagents (roadmap M4 A1, decision E10): the Task tool starts a child session for one piece of
+//! work and answers with the child's last message. A child runs on the tab's model unless the
+//! call names another (a higher or lower one on the same endpoint), with the tab's folder, rules
+//! and tools but no Task of its own. At most `limit` children run at once (4 unless the tab sets
+//! another); the rest wait for a place. A child's questions and permission asks go to the user
+//! through the parent's session. Calls run one at a time in a step, so the first Task call of a
+//! step starts every Task call of that step, and each waits for its own child.
+//!
+//! A child's history is a file of its own beside the parent's (`<session>.agents/<child>.jsonl`),
+//! so the sessions list, which reads only the top of each folder, does not show it.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use oi_kit_provider_types::conversation::Conversation;
+use oi_kit_provider_types::conversation::message::MessageContent;
+use serde_json::{Value, json};
+
+use crate::config::Config;
+use crate::event::{End, Event};
+use crate::session::{Answer, Session};
+
+pub const NAME: &str = "Task";
+pub const DEFAULT_LIMIT: usize = 4;
+pub const MAX_LIMIT: usize = 16;
+
+const CHILD_PROMPT: &str = "\n\nYou are a subagent: another agent started you for the one task \
+below. Do it with your tools, then end with a reply that holds everything that agent needs, \
+since it sees only your last message. You cannot ask that agent anything; ask the user only \
+when the task cannot go on without them.";
+
+pub fn description(models: &[String]) -> String {
+    let mut text = "Starts a subagent for one self-contained task: searching or reading widely, or \
+         work that can go on beside other work. It has the same tools except Task, works in the same \
+         folder, and answers with one final message, which is this call's result. Several Task calls \
+         in one reply run at the same time. Give it everything it needs in prompt: it sees nothing \
+         of this conversation. description is a few words for the user."
+        .to_owned();
+    if !models.is_empty() {
+        text.push_str(&format!(
+            " model runs it on another model than yours, for a harder task or a cheaper one: one of {}.",
+            models.join(", ")
+        ));
+    }
+    text
+}
+
+pub fn schema(models: &[String]) -> Value {
+    let mut model = json!({"type": "string", "description": "The model to run it on; yours if left out"});
+    if !models.is_empty() {
+        model["enum"] = json!(models);
+    }
+    json!({
+        "type": "object",
+        "properties": {
+            "description": {"type": "string", "description": "The task in a few words"},
+            "prompt": {"type": "string", "description": "The whole task, with what the subagent needs to know"},
+            "subagent_type": {"type": "string", "description": "The kind of agent; general-purpose if left out"},
+            "model": model
+        },
+        "required": ["description", "prompt"],
+        "additionalProperties": false
+    })
+}
+
+/// Where a child stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildState {
+    /// Waiting for a place: as many run as the limit allows.
+    Waiting,
+    Running,
+    /// Waiting for the user's answer to one of its calls.
+    Asking,
+    Done,
+    Failed,
+    Stopped,
+}
+
+/// A child's call that waits for the user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildAsk {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+/// One child as the Agents tab shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildInfo {
+    pub id: String,
+    /// The Task call that started it.
+    pub call: String,
+    pub kind: String,
+    pub title: String,
+    pub model: String,
+    pub state: ChildState,
+    pub started_ms: i64,
+    pub ended_ms: Option<i64>,
+    pub asks: Vec<ChildAsk>,
+}
+
+struct Child {
+    id: String,
+    call: String,
+    kind: String,
+    title: String,
+    model: String,
+    prompt: String,
+    started_ms: i64,
+    session: OnceLock<Session>,
+    run: Mutex<Run>,
+    stop: AtomicBool,
+    finished: tokio::sync::Notify,
+}
+
+struct Run {
+    state: ChildState,
+    ended_ms: Option<i64>,
+    asks: Vec<ChildAsk>,
+    result: Option<Result<String, String>>,
+}
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// A session's children.
+pub struct Subagents {
+    parent: String,
+    config: Config,
+    dir: Option<PathBuf>,
+    limit: Mutex<usize>,
+    running: Mutex<usize>,
+    place: tokio::sync::Notify,
+    children: Mutex<Vec<Arc<Child>>>,
+    notify: Mutex<Option<Notify>>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+impl Subagents {
+    /// `config` is the parent's, its system prompt assembled; children's files go in `dir`.
+    pub(crate) fn new(parent: &str, config: Config, dir: Option<PathBuf>) -> Subagents {
+        Subagents {
+            parent: parent.to_owned(),
+            config,
+            dir,
+            limit: Mutex::new(DEFAULT_LIMIT),
+            running: Mutex::new(0),
+            place: tokio::sync::Notify::new(),
+            children: Mutex::default(),
+            notify: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn set_notify(&self, notify: Notify) {
+        *self.notify.lock().unwrap() = Some(notify);
+    }
+
+    fn changed(&self) {
+        let n = self.notify.lock().unwrap().clone();
+        if let Some(n) = n {
+            n();
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        *self.limit.lock().unwrap()
+    }
+
+    /// How many children may run at once, from 1 to `MAX_LIMIT`.
+    pub fn set_limit(&self, n: usize) -> usize {
+        let n = n.clamp(1, MAX_LIMIT);
+        *self.limit.lock().unwrap() = n;
+        self.place.notify_waiters();
+        n
+    }
+
+    pub fn list(&self) -> Vec<ChildInfo> {
+        self.children
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let run = c.run.lock().unwrap();
+                ChildInfo {
+                    id: c.id.clone(),
+                    call: c.call.clone(),
+                    kind: c.kind.clone(),
+                    title: c.title.clone(),
+                    model: c.model.clone(),
+                    state: run.state,
+                    started_ms: c.started_ms,
+                    ended_ms: run.ended_ms,
+                    asks: run.asks.clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn find(&self, id: &str) -> Option<Arc<Child>> {
+        self.children.lock().unwrap().iter().find(|c| c.id == id).cloned()
+    }
+
+    /// A child's session, to read or answer.
+    pub fn session(&self, id: &str) -> Option<Session> {
+        self.find(id).and_then(|c| c.session.get().map(Session::handle))
+    }
+
+    /// The user's answer to child `child`'s call `call`.
+    pub fn answer(&self, child: &str, call: &str, answer: Answer) {
+        let Some(c) = self.find(child) else { return };
+        let Some(session) = c.session.get() else { return };
+        {
+            let mut run = c.run.lock().unwrap();
+            run.asks.retain(|a| a.id != call);
+            if run.asks.is_empty() && run.state == ChildState::Asking {
+                run.state = ChildState::Running;
+            }
+        }
+        session.answer(call, answer);
+        self.changed();
+    }
+
+    /// Stops every child that has not ended, and those still waiting for a place.
+    pub fn stop_all(&self) {
+        for c in self.children.lock().unwrap().iter() {
+            c.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = c.session.get() {
+                s.stop();
+            }
+        }
+        self.place.notify_waiters();
+    }
+
+    /// The Task call `call_id` of the newest step: starts every Task call of that step that has
+    /// not started, then waits for this one's child and gives its last message.
+    pub(crate) async fn run(
+        self: &Arc<Self>,
+        conversation: Option<&Conversation>,
+        call_id: &str,
+    ) -> Result<String, String> {
+        if let Some(c) = conversation {
+            for (id, input) in task_calls(c) {
+                self.start(&id, &input);
+            }
+        }
+        let child = self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.call == call_id)
+            .cloned()
+            .ok_or("The subagent could not be started.")?;
+        loop {
+            let finished = child.finished.notified();
+            if let Some(result) = child.run.lock().unwrap().result.clone() {
+                return result;
+            }
+            finished.await;
+        }
+    }
+
+    fn start(self: &Arc<Self>, call: &str, input: &serde_json::Map<String, Value>) {
+        let mut children = self.children.lock().unwrap();
+        if children.iter().any(|c| c.call == call) {
+            return;
+        }
+        let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
+        let kind = Some(text("subagent_type")).filter(|k| !k.is_empty()).unwrap_or_else(|| "general-purpose".into());
+        let model = Some(text("model")).filter(|m| !m.is_empty()).unwrap_or_else(|| self.config.model.clone());
+        let child = Arc::new(Child {
+            id: format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple()),
+            call: call.to_owned(),
+            kind,
+            title: text("description"),
+            model,
+            prompt: text("prompt"),
+            started_ms: now_ms(),
+            session: OnceLock::new(),
+            run: Mutex::new(Run { state: ChildState::Waiting, ended_ms: None, asks: Vec::new(), result: None }),
+            stop: AtomicBool::new(false),
+            finished: tokio::sync::Notify::new(),
+        });
+        children.push(child.clone());
+        drop(children);
+        let this = self.clone();
+        crate::runtime::get().spawn(async move {
+            let result = this.drive(&child).await;
+            let mut run = child.run.lock().unwrap();
+            run.state = match &result {
+                Ok(_) => ChildState::Done,
+                Err(_) if child.stop.load(Ordering::SeqCst) => ChildState::Stopped,
+                Err(_) => ChildState::Failed,
+            };
+            run.ended_ms = Some(now_ms());
+            run.asks.clear();
+            run.result = Some(result);
+            drop(run);
+            child.finished.notify_waiters();
+            this.changed();
+        });
+        self.changed();
+    }
+
+    /// Waits for a place, runs the child to its end and gives its last message.
+    async fn drive(&self, child: &Child) -> Result<String, String> {
+        if child.prompt.is_empty() {
+            return Err("prompt is required.".into());
+        }
+        loop {
+            let place = self.place.notified();
+            if child.stop.load(Ordering::SeqCst) {
+                return Err("The subagent was stopped before it started.".into());
+            }
+            {
+                let mut running = self.running.lock().unwrap();
+                if *running < self.limit() {
+                    *running += 1;
+                    break;
+                }
+            }
+            place.await;
+        }
+        let result = self.run_child(child).await;
+        *self.running.lock().unwrap() -= 1;
+        self.place.notify_waiters();
+        result
+    }
+
+    async fn run_child(&self, child: &Child) -> Result<String, String> {
+        let mut config = self.config.clone();
+        config.model = child.model.clone();
+        config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
+        config.subagent_models = Vec::new();
+        config.child = true;
+        let woke = Arc::new(tokio::sync::Notify::new());
+        let wake: crate::session::Wake = {
+            let woke = woke.clone();
+            Arc::new(move || woke.notify_one())
+        };
+        let session = match &self.dir {
+            Some(dir) => Session::open_file(child.id.clone(), config, &dir.join(format!("{}.jsonl", child.id)), wake),
+            None => Session::open(child.id.clone(), config, Conversation::empty(), wake),
+        }
+        .map_err(|e| format!("The subagent could not be started: {e}"))?;
+        let _ = child.session.set(session);
+        let session = child.session.get().unwrap();
+        child.run.lock().unwrap().state = ChildState::Running;
+        self.changed();
+        if child.stop.load(Ordering::SeqCst) {
+            return Err("The subagent was stopped.".into());
+        }
+        session.send(child.prompt.as_str());
+        loop {
+            let notified = woke.notified();
+            let mut end = None;
+            let events = session.drain();
+            // Anything new: the parent's window may be showing this child.
+            let mut changed = !events.is_empty();
+            for e in events {
+                match e {
+                    Event::Ask { id, name, input } => {
+                        let mut run = child.run.lock().unwrap();
+                        run.asks.push(ChildAsk { id, name, input });
+                        run.state = ChildState::Asking;
+                        changed = true;
+                    }
+                    Event::Idle(e) => end = Some(e),
+                    _ => {}
+                }
+            }
+            if changed {
+                self.changed();
+            }
+            if let Some(end) = end
+                && !session.is_running()
+            {
+                return match end {
+                    End::Done => Ok(last_answer(session)),
+                    End::Stopped => Err("The subagent was stopped.".into()),
+                    End::TurnLimit => Err(format!(
+                        "The subagent stopped at its limit of model calls. What it had: {}",
+                        last_answer(session)
+                    )),
+                    End::Failed { message, .. } => Err(format!("The subagent failed: {message}")),
+                };
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for Subagents {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+/// The child's final message: its last answer text, after its last tool call.
+fn last_answer(session: &Session) -> String {
+    let shown = session.shown();
+    let last_tool = shown.iter().rposition(|s| matches!(s.kind, crate::shown::ShownKind::Tool { .. }));
+    let text: Vec<String> = shown
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| last_tool.is_none_or(|t| *i > t))
+        .filter_map(|(_, s)| match &s.kind {
+            crate::shown::ShownKind::Answer(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    let text = text.join("\n\n");
+    if text.trim().is_empty() { "(The subagent ended without a reply.)".into() } else { text }
+}
+
+/// The Task calls of the newest assistant message: their ids and inputs.
+fn task_calls(conversation: &Conversation) -> Vec<(String, serde_json::Map<String, Value>)> {
+    let Some(last) = conversation.messages().iter().rev().find(|m| m.role == rmcp::model::Role::Assistant) else {
+        return Vec::new();
+    };
+    last.content
+        .iter()
+        .filter_map(|c| match c {
+            MessageContent::ToolRequest(r) => match &r.tool_call {
+                Ok(call) if call.name == NAME => Some((r.id.clone(), call.arguments.clone().unwrap_or_default())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
