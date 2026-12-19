@@ -1,4 +1,4 @@
-> **Plan, nothing built (2026-12-19).** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 done, see its outcome in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -250,6 +250,38 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   commit that links the crate into the app to read the size difference, then reverted.
 - **Outcome written into this file:** size per system, clean-build time, the TLS answer, the
   nested-licence list, the telemetry grep. **This item is the gate for D1 and D2.**
+- **Outcome (2026-12-19, branch `native/n0-deps`).** D1 and D2 stand: (a) and (a).
+  - **Pin:** `=0.1.0-alpha.16` for all three crates, the newest on crates.io (the repository is at
+    alpha.17, not published).
+  - **Size** of the release executable with the agent linked and reached (both providers, the
+    catalogue, the machine with inference), measured on CI by a throwaway workflow:
+
+    | System | Without | With | Difference |
+    |---|---|---|---|
+    | Windows | 34,787,840 | 41,252,864 | **+6.47 MB** |
+    | Linux | 40,751,432 | 47,485,768 | +6.73 MB |
+    | macOS (arm64) | 28,181,216 | 33,372,192 | +5.19 MB |
+
+    Under the +8 MB limit on Windows, so `oi-kit-providers` stays (D2 (a)).
+  - **Clean release build** of the agent crate and its dependencies: Windows 419 s, macOS 252 s,
+    Linux 178 s (CI runners, no cache). The app's relink with it: 659, 464 and 315 s.
+  - **TLS:** answered yes on both counts. oi-kit with `default-features = false` builds its client
+    with no TLS feature of its own; `crates/agent` gives `reqwest` 0.13 `rustls-no-provider` and
+    installs `ring` as the process provider (`runtime::install_crypto`). No `aws-lc` in the tree;
+    an https request through the agent's stack was checked from a cloud session.
+  - **Nested licences** the notices script now knows: `minijinja/src/vendor/self_cell/LICENSE`
+    (Apache-2.0), `zstd-sys/zstd/LICENSE` (BSD-3-Clause) and `zstd-sys/zstd/COPYING` (GPL-2.0, the
+    alternative not taken). Crates that ship no licence text get their repository's (Goose
+    `d7dcf76` for the oi-kit crates and `goose-acp-types`, the two ACP crates, `include_dir`,
+    `jsonschema-*`, `uuid-simd`, `vsimd`), and `MIT-0` (`borrow-or-share`) is allowed. Goose has
+    no NOTICE file. The model catalogue in `oi-kit-provider-types` is built by Goose from
+    OpenRouter's model list and carries no notice of its own. CI ran the script with the agent
+    linked on Windows and in the macOS bundle: it passed.
+  - **Telemetry grep:** the three oi-kit crates, `oi-kit-context-management` and
+    `goose-acp-types` make no request but the provider's own. The one other address,
+    `api.osv.dev`, is a malware check that runs only when an MCP extension is started; the agent
+    starts none. Files are written only in their tests.
+  - **rmcp** resolves to 3.16; `zstd-sys` (C) builds on all three runners.
 
 ### N1. Fake providers, model clients, the loop (4 days)
 
@@ -444,11 +476,11 @@ Comes after the milestone, roughly in this order if the memory numbers hold:
 
 ## 10. Not checked
 
-- Nothing was compiled. Binary size, build time and the TLS setup are assumptions until N0.
+- ~~Nothing was compiled.~~ N0 measured size, build time and TLS (section 6, N0).
 - oi-kit's code was read at its README, manifests and public signatures, not line by line. How its
   loader copies the conversation per pass, and what `openai_compatible.rs` does with a provider's
   odd tool-call pieces, are for N1's tests to show.
 - Which pane controls show with a mostly empty `Status` was not traced; N7 does it.
-- Whether crates.io has `alpha.17` yet (the index showed `alpha.16`).
+- ~~Whether crates.io has `alpha.17` yet.~~ It did not on 2026-12-19; alpha.16 is pinned.
 - No model was called. How well a non-Claude model drives Claude Code-shaped tools is unknown
   until N7 on the owner's PC.

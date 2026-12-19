@@ -124,12 +124,6 @@ fn main() {
         unsafe { std::env::set_var("PATH", path) };
     }
     let mut args = std::env::args().skip(1).peekable();
-    // N0 size probe, reverted after the measurement.
-    if let Some(base) = std::env::var_os("CLAUDE_SWITCH_N0_PROBE") {
-        println!("{}", claude_switch_agent::probe::probe(&base.to_string_lossy(), true, "claude-sonnet-4-5"));
-        println!("{}", claude_switch_agent::probe::probe(&base.to_string_lossy(), false, "gpt-5"));
-        return;
-    }
     if args.next_if(|a| a == "compact").is_some() {
         std::process::exit(compact_cli::entry(args));
     }

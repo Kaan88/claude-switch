@@ -9,7 +9,6 @@ claude-cli-compat = { path = "../../crates/claude-cli" }
 claude-switch-core = { path = "../../crates/core" }
 opencode-cli = { path = "../../crates/opencode" }
 claude-switch-stream = { path = "../../crates/stream" }
-claude-switch-agent = { path = "../../crates/agent" }
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6", features = ["host-shadow", "client-margin", "term"] }
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6", features = ["exchange-required"] }
 # HTTPS downloads for the app and Claude Code updaters.
