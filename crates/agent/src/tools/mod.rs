@@ -23,6 +23,7 @@ mod glob;
 mod grep;
 pub mod question;
 mod read;
+pub mod search;
 pub mod shells;
 mod todo;
 mod write;
@@ -32,6 +33,7 @@ pub use fetch::WebFetch;
 pub use glob::Glob;
 pub use grep::Grep;
 pub use read::Read;
+pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
 pub use write::Write;
 pub(crate) use write::write_atomic;
@@ -139,7 +141,7 @@ pub struct Tools {
 }
 
 /// The tools that change something, and so ask first (docs/NATIVE-AGENT-PLAN.md, section 5).
-pub const ASKING: [&str; 5] = ["Write", "Edit", bash::NAME, question::NAME, fetch::NAME];
+pub const ASKING: [&str; 6] = ["Write", "Edit", bash::NAME, question::NAME, fetch::NAME, search::NAME];
 
 impl Tools {
     pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>, shell: Option<Vec<String>>) -> Tools {
@@ -220,6 +222,20 @@ impl Tools {
         let Value::Object(schema) = crate::skills::schema(&skills) else { unreachable!() };
         self.definitions.push(Tool::new(crate::skills::NAME, crate::skills::description(&skills), Arc::new(schema)));
         self.skills = skills;
+        self
+    }
+
+    /// Adds WebSearch, after WebFetch, when Settings choose a search provider (M5 L9).
+    pub(crate) fn with_search(mut self, provider: Option<search::SearchProvider>) -> Tools {
+        let Some(provider) = provider else { return self };
+        if self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == search::NAME)) {
+            return self;
+        }
+        let handler = search::WebSearch(provider);
+        let Value::Object(schema) = handler.schema() else { unreachable!() };
+        let at = self.definitions.iter().position(|t| t.name == fetch::NAME).map_or(self.definitions.len(), |i| i + 1);
+        self.definitions.insert(at, Tool::new(search::NAME, handler.description(), Arc::new(schema)));
+        self.handlers.push(Arc::new(handler));
         self
     }
 

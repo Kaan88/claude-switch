@@ -111,8 +111,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   continues in the same session; the summary is written by the handover writer in Settings, with the tab's own model only
   when no other can, and the session goes on from it in the same file; at the Settings point it lands at once, and on a
   tab whose cache lasts between turns an automatic one may land from half the point once the tab has been idle for the
-  wait in Settings › Native agent, 30 minutes by default). Still to do: L4, L7, L8 and L9 (web
-  search over providers in Settings, SearXNG first, E8). Also done:
+  wait in Settings › Native agent, 30 minutes by default). L9 (WebSearch, as E8 chose: a list of
+  search providers in Settings › Native agent, SearXNG, Brave Search, Tavily or Exa, one used at a time, keys in the
+  credential store; SearXNG answers only once its `settings.yml` lists `json` under `search.formats`; it asks before
+  each search). Still to do: L4 (no feature, E6: a one-off script that converts the owner's OpenCode history, run on
+  his PC with a dry run first), L7 (Settings and docs only: OpenCode stays the default and is not removed until the
+  owner says native tabs work as well or better, E7) and L8. Also done:
   L5 (WebFetch: one page as text, HTML as Markdown, cut at 100000 characters; it asks first like a command). L6 (skills from Claude Code's
   folders, `~/.claude/skills/<name>/SKILL.md` and the project's, as E4 chose: the Skill tool lists them and loads one
   without asking; a project's hides a user's of the same name). L2 (the handover preview's "Open in…" offers "In native agent" once an

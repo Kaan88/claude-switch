@@ -1,0 +1,160 @@
+//! M5 L9: WebSearch over the provider chosen in Settings, SearXNG first.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+use claude_switch_agent::Secret;
+use claude_switch_agent::tools::search::{Hit, hits, render};
+use claude_switch_agent::tools::{Context, Handler, SearchKind, SearchProvider, WebSearch};
+use serde_json::{Value, json};
+
+/// A server that answers each request with `status` and `body`, and keeps the request lines.
+fn server(status: u16, body: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            kept.lock().unwrap().push(line.trim().to_owned());
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut skip = vec![0; length];
+            reader.read_exact(&mut skip).unwrap();
+            let text = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    (url, seen)
+}
+
+fn input(v: Value) -> serde_json::Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+fn searxng(url: &str) -> WebSearch {
+    WebSearch(SearchProvider {
+        name: "Home SearXNG".into(),
+        kind: SearchKind::SearXng,
+        base_url: url.into(),
+        key: None,
+    })
+}
+
+#[test]
+fn searxng_answers_through_its_json_api() {
+    let (url, seen) = server(
+        200,
+        json!({"results": [
+            {"title": "Rust  book", "url": "https://doc.rust-lang.org/book/", "content": "The Rust\nProgramming Language"},
+            {"title": "No address"},
+            {"title": "Cargo", "url": "https://doc.rust-lang.org/cargo/", "content": ""}
+        ]}),
+    );
+    let cx = Context::new(std::env::temp_dir());
+    let out = searxng(&url).call(&cx, &input(json!({"query": "rust book"}))).unwrap();
+    assert_eq!(
+        out,
+        "1. Rust book\n   https://doc.rust-lang.org/book/\n   The Rust Programming Language\n\
+         2. Cargo\n   https://doc.rust-lang.org/cargo/\n"
+    );
+    let line = seen.lock().unwrap()[0].clone();
+    assert!(line.starts_with("GET /search?q=rust+book&format=json "), "{line}");
+}
+
+#[test]
+fn a_searxng_without_json_says_how_to_turn_it_on() {
+    let (url, _) = server(403, json!({}));
+    let cx = Context::new(std::env::temp_dir());
+    let err = searxng(&url).call(&cx, &input(json!({"query": "x"}))).unwrap_err();
+    assert!(err.contains("Home SearXNG answered 403") && err.contains("search.formats"), "{err}");
+}
+
+#[test]
+fn a_provider_that_needs_a_key_says_so_before_any_request() {
+    let cx = Context::new(std::env::temp_dir());
+    let brave =
+        WebSearch(SearchProvider { name: "Brave".into(), kind: SearchKind::Brave, base_url: String::new(), key: None });
+    let err = brave.call(&cx, &input(json!({"query": "x"}))).unwrap_err();
+    assert_eq!(err, "Brave has no key: add it in Settings › Native agent.");
+    let empty = WebSearch(SearchProvider {
+        name: "Tavily".into(),
+        kind: SearchKind::Tavily,
+        base_url: String::new(),
+        key: Some(Secret::new("")),
+    });
+    assert!(empty.call(&cx, &input(json!({"query": "x"}))).unwrap_err().contains("has no key"));
+}
+
+#[test]
+fn each_kind_of_answer_is_read() {
+    let hit = |t: &str, u: &str, s: &str| Hit { title: t.into(), url: u.into(), snippet: s.into() };
+    let brave = json!({"web": {"results": [{"title": "B", "url": "https://b", "description": "bd"}]}});
+    assert_eq!(hits(SearchKind::Brave, &brave, 5), vec![hit("B", "https://b", "bd")]);
+    let tavily =
+        json!({"results": [{"title": "T", "url": "https://t", "content": "tc"}, {"title": "U", "url": "https://u"}]});
+    assert_eq!(hits(SearchKind::Tavily, &tavily, 1), vec![hit("T", "https://t", "tc")], "the count is kept");
+    let exa = json!({"results": [{"title": "E", "url": "https://e", "text": "et"}]});
+    assert_eq!(hits(SearchKind::Exa, &exa, 5), vec![hit("E", "https://e", "et")]);
+    assert_eq!(render(&[]), "No results.");
+}
+
+#[test]
+fn a_session_with_a_provider_offers_websearch_after_webfetch_and_asks_before_it() {
+    assert!(claude_switch_agent::tools::ASKING.contains(&"WebSearch"));
+    let model = claude_switch_agent::fake::FakeModel::start(vec![claude_switch_agent::fake::anthropic_turn(
+        &["ok"],
+        &[],
+        claude_switch_agent::fake::Tokens::default(),
+    )]);
+    let mut config = claude_switch_agent::Config::new(
+        claude_switch_agent::Format::Anthropic,
+        &model.url,
+        Secret::new("k"),
+        "sonnet",
+    );
+    config.search = Some(searxng("http://127.0.0.1:9").0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let s = claude_switch_agent::Session::open(
+        "s",
+        config,
+        Default::default(),
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+    s.send("hi");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while model.model_requests().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+    }
+    let tools: Vec<String> = model.model_requests()[0].json()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    let fetch = tools.iter().position(|t| t == "WebFetch").unwrap();
+    assert_eq!(tools.get(fetch + 1).map(String::as_str), Some("WebSearch"), "{tools:?}");
+}

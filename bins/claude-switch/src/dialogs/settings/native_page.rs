@@ -16,7 +16,9 @@
 use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row};
-use claude_switch_core::config::{Endpoint, NativeFormat, NativeMcpServer, NativeModel, NativeRuleKind, valid_env};
+use claude_switch_core::config::{
+    Endpoint, NativeFormat, NativeMcpServer, NativeModel, NativeRuleKind, SearchKind, SearchProvider, valid_env,
+};
 use mdshared_app::job::Job;
 use mdshared_ui::settings::Value;
 
@@ -70,6 +72,23 @@ pub(super) const BROWSER: u32 = 15095;
 pub(super) const COLD_WAIT: u32 = 15096;
 const SHOWN_ALLOWED: usize = 300;
 
+/// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
+const SEARCH_FIRST: u32 = 15500;
+const SEARCH_STRIDE: u32 = 10;
+const SHOWN_SEARCH: usize = 16;
+const S_URL: u32 = 0;
+const S_KEY: u32 = 1;
+const S_SAVE_KEY: u32 = 2;
+const S_REMOVE_KEY: u32 = 3;
+const S_KEY_ENV: u32 = 4;
+const S_DEFAULT: u32 = 5;
+const S_REMOVE: u32 = 6;
+pub(super) const NEW_SEARCH_NAME: u32 = 15700;
+pub(super) const NEW_SEARCH_KIND: u32 = 15701;
+pub(super) const NEW_SEARCH_URL: u32 = 15702;
+pub(super) const ADD_SEARCH: u32 = 15703;
+const SEARCH_KINDS: [&str; 4] = ["SearXNG", "Brave Search", "Tavily", "Exa"];
+
 /// What a worker thread brings back for one endpoint.
 enum Done {
     Models(Result<Vec<claude_switch_agent::probe::Listed>, String>),
@@ -103,6 +122,10 @@ pub(crate) struct Read {
     /// The ChatGPT endpoints signed in, with the account's email when known (read when the page
     /// opens and after a sign-in or sign-out).
     signed_in: HashMap<String, Option<String>>,
+    /// The new search provider's fields as typed.
+    new_search_name: String,
+    new_search_kind: usize,
+    new_search_url: String,
     /// The running read or test: the endpoint's name and its job.
     job: Option<(String, Job<Done>)>,
 }
@@ -119,6 +142,7 @@ pub(super) fn owns(id: u32) -> bool {
         || (MCP_FIRST..=BROWSER).contains(&id)
         || id == COLD_WAIT
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
+        || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
 }
 
 /// The endpoint and the part of it an id stands for.
@@ -238,6 +262,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     ]);
     rows.extend(rule_rows(st));
     rows.extend(mcp_rows(st));
+    rows.extend(search_rows(st));
     rows.push(Row::header("Compaction"));
     rows.push(cold_row(st));
     rows
@@ -252,6 +277,167 @@ fn cold_row(st: &AppState) -> Row {
     let minutes = st.config.native_agent.cold_minutes.unwrap_or(COLD_MINUTES);
     let at = COLD_CHOICES.iter().position(|m| *m == minutes).unwrap_or(2);
     Row::choice(COLD_WAIT, "Wait for a cold cache", &labels, at).help("Match the gateway's idle time.")
+}
+
+/// The search providers WebSearch can use (M5 L9, E8), and the form for a new one.
+fn search_rows(st: &AppState) -> Vec<Row> {
+    let agent = &st.config.native_agent;
+    let page = &st.native_page;
+    let mut rows = vec![Row::header("Web search")];
+    if agent.search.is_empty() {
+        rows.push(Row::header("None yet: native tabs have no WebSearch until you add one"));
+    }
+    let default = agent.search_provider().map(|p| p.name.clone());
+    for (i, p) in agent.search.iter().enumerate().take(SHOWN_SEARCH) {
+        let sid = |part| SEARCH_FIRST + i as u32 * SEARCH_STRIDE + part;
+        rows.push(Row::header(format!("{} · {}", p.name, p.kind.label())));
+        let help = match p.kind {
+            SearchKind::SearXng => "settings.yml: json in search.formats.",
+            _ => "Empty: the provider's own address.",
+        };
+        rows.push(
+            Row::text(sid(S_URL), "Address", p.base_url.clone())
+                .placeholder(if p.kind == SearchKind::SearXng { "http://searxng:8888" } else { "default" })
+                .help(help),
+        );
+        if p.kind != SearchKind::SearXng {
+            let secret = claude_switch_core::config::search_secret(&p.name);
+            let saved = page.saved.get(&secret).copied().unwrap_or(false);
+            let typed = page.typed_keys.get(&secret).cloned().unwrap_or_default();
+            rows.push(
+                Row::text(sid(S_KEY), "API key", typed)
+                    .secret()
+                    .placeholder(if saved { "Saved" } else { "Not set" })
+                    .help(format!("Kept in {}, not in settings.", store_name())),
+            );
+            let key_state = match (&p.key_env, saved) {
+                (Some(var), _) => format!("Key: from {var}"),
+                (None, true) => "Key: saved".to_owned(),
+                (None, false) => "Key: not set".to_owned(),
+            };
+            rows.push(Row::action(sid(S_SAVE_KEY), key_state, "Save key"));
+            if saved {
+                rows.push(Row::action(sid(S_REMOVE_KEY), "The saved key", "Remove"));
+            }
+            rows.push(
+                Row::text(sid(S_KEY_ENV), "Key from a variable", p.key_env.clone().unwrap_or_default())
+                    .placeholder("none")
+                    .help("Used instead of the saved key."),
+            );
+        }
+        rows.push(
+            Row::toggle(sid(S_DEFAULT), "Used for WebSearch", default.as_deref() == Some(p.name.as_str()))
+                .help("One at a time; else the first."),
+        );
+        rows.push(Row::action(sid(S_REMOVE), format!("The provider {}", p.name), "Remove"));
+    }
+    rows.extend([
+        Row::text(NEW_SEARCH_NAME, "Name", page.new_search_name.clone()).placeholder("Home SearXNG"),
+        Row::choice(NEW_SEARCH_KIND, "Kind", &SEARCH_KINDS, page.new_search_kind),
+        Row::text(NEW_SEARCH_URL, "Address", page.new_search_url.clone())
+            .placeholder("http://searxng:8888")
+            .help("Needed for SearXNG; optional for others."),
+        Row::action(ADD_SEARCH, "The search provider above", "Add"),
+        Row::header("WebSearch asks before each search; native tabs use it from their next session"),
+    ]);
+    rows
+}
+
+/// One search provider's change, or the new provider's form. False when the page needs no
+/// rebuild (typing).
+fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
+    match (id, value) {
+        (NEW_SEARCH_NAME, Some(Value::Text(t))) => {
+            st.native_page.new_search_name = t;
+            return false;
+        }
+        (NEW_SEARCH_KIND, Some(Value::Choice(c))) => st.native_page.new_search_kind = c.min(SEARCH_KINDS.len() - 1),
+        (NEW_SEARCH_URL, Some(Value::Text(t))) => {
+            st.native_page.new_search_url = t;
+            return false;
+        }
+        (ADD_SEARCH, None) => add_search(st),
+        (id, value) => {
+            let i = ((id - SEARCH_FIRST) / SEARCH_STRIDE) as usize;
+            let part = (id - SEARCH_FIRST) % SEARCH_STRIDE;
+            let Some(p) = st.config.native_agent.search.get(i).cloned() else { return false };
+            let secret = claude_switch_core::config::search_secret(&p.name);
+            match (part, value) {
+                (S_URL, Some(Value::Text(t))) => {
+                    let t = t.trim();
+                    if p.kind != SearchKind::SearXng || !t.is_empty() {
+                        st.config.native_agent.search[i].base_url = t.to_owned();
+                        save(st);
+                    }
+                    return false;
+                }
+                (S_KEY, Some(Value::Text(t))) => {
+                    st.native_page.typed_keys.insert(secret, t);
+                    return false;
+                }
+                (S_SAVE_KEY, None) => save_key(st, &secret),
+                (S_REMOVE_KEY, None) => remove_key(st, &secret),
+                (S_KEY_ENV, Some(Value::Text(t))) => {
+                    let t = t.trim();
+                    let var = (!t.is_empty()).then(|| t.to_owned());
+                    if var.as_deref().is_none_or(claude_switch_core::config::valid_env) {
+                        st.config.native_agent.search[i].key_env = var;
+                        save(st);
+                    }
+                    return false;
+                }
+                (S_DEFAULT, Some(Value::Bool(on))) => {
+                    let agent = &mut st.config.native_agent;
+                    agent.search_default = if on {
+                        Some(p.name.clone())
+                    } else {
+                        // Off on the one in use: the next one takes over.
+                        agent.search.iter().find(|x| x.name != p.name).map(|x| x.name.clone())
+                    };
+                    save(st);
+                }
+                (S_REMOVE, None) => {
+                    remove_key(st, &secret);
+                    let agent = &mut st.config.native_agent;
+                    agent.search.remove(i);
+                    if agent.search_default.as_deref() == Some(p.name.as_str()) {
+                        agent.search_default = None;
+                    }
+                    save(st);
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn add_search(st: &mut AppState) {
+    let name = st.native_page.new_search_name.trim().to_owned();
+    let url = st.native_page.new_search_url.trim().to_owned();
+    let kind = SearchKind::ALL[st.native_page.new_search_kind.min(SearchKind::ALL.len() - 1)];
+    let list = &st.config.native_agent.search;
+    let why = if name.is_empty() {
+        Some("Give it a name.")
+    } else if kind == SearchKind::SearXng && url.is_empty() {
+        Some("A SearXNG provider needs its address.")
+    } else if list.iter().any(|p| p.name == name) {
+        Some("A search provider has that name already.")
+    } else if list.len() >= SHOWN_SEARCH {
+        Some("Sixteen search providers is the most.")
+    } else if name.chars().any(char::is_control) || name.len() > 64 {
+        Some("The name is too long or has a control character.")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        st.error("The search provider was not added", why.to_owned());
+        return;
+    }
+    st.config.native_agent.search.push(SearchProvider { name, kind, base_url: url, key_env: None });
+    st.native_page.new_search_name.clear();
+    st.native_page.new_search_url.clear();
+    save(st);
 }
 
 /// Switch's MCP servers, the form for a new one, and the projects' servers allowed to run.
@@ -635,6 +821,11 @@ pub(super) fn load(st: &mut AppState) {
             let saved = matches!(claude_switch_core::secret::read(roots, &e.name), Ok(Some(_)));
             st.native_page.saved.insert(e.name.clone(), saved);
         }
+        for p in st.config.native_agent.search.iter().filter(|p| p.kind != SearchKind::SearXng) {
+            let secret = claude_switch_core::config::search_secret(&p.name);
+            let saved = matches!(claude_switch_core::secret::read(roots, &secret), Ok(Some(_)));
+            st.native_page.saved.insert(secret, saved);
+        }
     }
 }
 
@@ -656,6 +847,11 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             let choices = claude_switch_core::config::COLD_CHOICES;
             st.config.native_agent.cold_minutes = Some(choices[c.min(choices.len() - 1)]);
             save(st);
+        }
+        (id, value) if (SEARCH_FIRST..=ADD_SEARCH).contains(&id) => {
+            if !search_change(st, id, value) {
+                return;
+            }
         }
         (id, value)
             if (MCP_FIRST..=BROWSER).contains(&id) || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) =>
@@ -812,7 +1008,8 @@ fn save_key(st: &mut AppState, name: &str) {
         Ok(()) => {
             st.native_page.typed_keys.remove(name);
             st.native_page.saved.insert(name.to_owned(), true);
-            st.toast(format!("The key for {name} is saved."), std::time::Instant::now());
+            let shown = name.strip_prefix("search/").unwrap_or(name);
+            st.toast(format!("The key for {shown} is saved."), std::time::Instant::now());
         }
         // The error is the store's; it never holds the key.
         Err(e) => st.error("The key was not saved", e.to_string()),
@@ -1039,6 +1236,38 @@ mod tests {
         });
         apply(&mut st, ALLOWED, None);
         assert!(st.config.native_agent.mcp_allowed.is_empty());
+    }
+
+    #[test]
+    fn search_providers_are_added_chosen_and_removed() {
+        let mut st = demo();
+        let add = |st: &mut AppState, name: &str, kind: usize, url: &str| {
+            apply(st, NEW_SEARCH_NAME, Some(Value::Text(name.into())));
+            apply(st, NEW_SEARCH_KIND, Some(Value::Choice(kind)));
+            apply(st, NEW_SEARCH_URL, Some(Value::Text(url.into())));
+            apply(st, ADD_SEARCH, None);
+        };
+        add(&mut st, "Home", 0, "");
+        assert!(st.config.native_agent.search.is_empty(), "SearXNG needs its address");
+        add(&mut st, "Home", 0, "http://nas:8888");
+        add(&mut st, "Brave", 1, "");
+        add(&mut st, "Brave", 2, "");
+        let agent = &st.config.native_agent;
+        assert_eq!(agent.search.len(), 2, "names are unique");
+        assert_eq!(agent.search[1].kind, SearchKind::Brave);
+        assert_eq!(agent.search_provider().unwrap().name, "Home", "the first until one is chosen");
+        let rows = rows(&st);
+        assert!(!rows.iter().any(|r| r.id() == Some(SEARCH_FIRST + S_KEY)), "SearXNG has no key row");
+        assert!(rows.iter().any(|r| r.id() == Some(SEARCH_FIRST + SEARCH_STRIDE + S_KEY)), "Brave has one");
+        apply(&mut st, SEARCH_FIRST + SEARCH_STRIDE + S_DEFAULT, Some(Value::Bool(true)));
+        assert_eq!(st.config.native_agent.search_provider().unwrap().name, "Brave");
+        apply(&mut st, SEARCH_FIRST + SEARCH_STRIDE + S_DEFAULT, Some(Value::Bool(false)));
+        assert_eq!(st.config.native_agent.search_provider().unwrap().name, "Home");
+        apply(&mut st, SEARCH_FIRST + S_REMOVE, None);
+        assert_eq!(st.config.native_agent.search.len(), 1);
+        assert_eq!(st.config.native_agent.search_provider().unwrap().name, "Brave");
+        assert!(owns(ADD_SEARCH) && owns(SEARCH_FIRST) && ALLOWED + SHOWN_ALLOWED as u32 <= SEARCH_FIRST);
+        assert!(SEARCH_FIRST + SEARCH_STRIDE * SHOWN_SEARCH as u32 <= NEW_SEARCH_NAME);
     }
 
     #[test]

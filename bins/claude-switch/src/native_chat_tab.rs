@@ -81,6 +81,37 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
     }
 }
 
+/// The search provider WebSearch uses (M5 L9), with its key from the credential store or its
+/// variable. A key that cannot be read leaves the provider without one: the tool says so when
+/// called, and the tab still opens.
+pub(crate) fn search_provider(
+    source: &crate::source::Source,
+    agent: &claude_switch_core::config::NativeAgent,
+) -> Option<claude_switch_agent::tools::SearchProvider> {
+    use claude_switch_agent::tools::SearchKind as Kind;
+    use claude_switch_core::config::SearchKind;
+    let p = agent.search_provider()?;
+    let key = match (&p.key_env, source) {
+        (Some(var), _) => std::env::var(var).ok(),
+        (None, crate::source::Source::Real(roots)) => {
+            claude_switch_core::secret::read(roots, &claude_switch_core::config::search_secret(&p.name)).ok().flatten()
+        }
+        (None, crate::source::Source::Demo) => None,
+    };
+    let kind = match p.kind {
+        SearchKind::SearXng => Kind::SearXng,
+        SearchKind::Brave => Kind::Brave,
+        SearchKind::Tavily => Kind::Tavily,
+        SearchKind::Exa => Kind::Exa,
+    };
+    Some(claude_switch_agent::tools::SearchProvider {
+        name: p.name.clone(),
+        kind,
+        base_url: p.base_url.clone(),
+        key: key.map(claude_switch_agent::Secret::new),
+    })
+}
+
 /// The agent's settings for `e` and `model` with its credentials: the key, or the ChatGPT
 /// sign-in's token, refreshed as it ends.
 pub(crate) fn config_for(
@@ -478,6 +509,7 @@ impl AppState {
                 }
             })
             .collect();
+        config.search = search_provider(&self.source, &self.config.native_agent);
         let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();

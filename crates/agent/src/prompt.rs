@@ -22,8 +22,8 @@ with BashOutput and end it with KillShell when it is no longer needed.
 - When a choice is the user's to make and you cannot go on well without it, ask with \
 AskUserQuestion; do not ask what you can find out yourself.
 - Fetch a web page with WebFetch when the user points to one or the work needs its text.
-- The user is asked before every Write, Edit, Bash and WebFetch call and may decline one; when that \
-happens, take it as their answer and go on without it.
+- The user is asked before every Write, Edit, Bash, WebFetch and WebSearch call and may decline one; when \
+that happens, take it as their answer and go on without it.
 - Keep answers short and plain. Say what you changed and what you could not check.";
 
 /// What the environment block says. Read from the system by [`Environment::here`].
