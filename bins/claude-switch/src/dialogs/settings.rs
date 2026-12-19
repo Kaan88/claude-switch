@@ -1299,7 +1299,16 @@ mod tests {
                 SYNC_WORKERS,
             ],
             // Settings › Native agent with no endpoint yet: the form that adds one.
-            &[native_page::NEW_NAME, native_page::NEW_FORMAT, native_page::NEW_URL, native_page::ADD],
+            &[
+                native_page::NEW_NAME,
+                native_page::NEW_FORMAT,
+                native_page::NEW_URL,
+                native_page::ADD,
+                native_page::NEW_MCP_NAME,
+                native_page::NEW_MCP_COMMAND,
+                native_page::ADD_MCP,
+                native_page::IMPORT_MCP,
+            ],
             // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],
             &[SET_TRAY, SET_CLOSE_TO_TRAY],
