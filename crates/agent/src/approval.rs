@@ -28,7 +28,7 @@ impl ToolApproval<Loaded> for Policy {
         Ok(requests
             .iter()
             .map(|r| match &r.tool_call {
-                Ok(call) if ASKING.contains(&call.name.as_ref()) => {
+                Ok(call) if ASKING.contains(&call.name.as_ref()) || call.name.starts_with(crate::mcp::PREFIX) => {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let shell = crate::command_safety::Shell::here();
                     if self.rules.read().unwrap().allows(&self.cwd, shell, &call.name, &input) {

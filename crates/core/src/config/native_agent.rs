@@ -15,6 +15,11 @@
 //!
 //! Rules (roadmap M2 P1) say what runs without asking: a command prefix or a path glob, for one
 //! folder or (`folder: null`) for every folder.
+//!
+//! MCP servers (roadmap M4 A3, decision E5): Switch's own list (`mcp`), filled once from
+//! OpenCode's config (`mcpImported` says it was), plus a project's `.mcp.json`, whose servers run
+//! only once the user allows each for that folder (`mcpAllowed`, with a fingerprint of the
+//! command, so a changed entry asks again). Stdio servers only for now.
 
 use serde_json::{Value, json};
 
@@ -85,10 +90,112 @@ impl Rule {
     }
 }
 
+/// A stdio MCP server: what it is called and how it starts.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct McpServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub enabled: bool,
+}
+
+impl McpServer {
+    /// A short stable mark of what it runs: a project's entry allowed under one mark asks again
+    /// when its command, arguments or environment change.
+    pub fn fingerprint(&self) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |s: &str| {
+            for b in s.bytes().chain(std::iter::once(0)) {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        eat(&self.command);
+        for a in &self.args {
+            eat(a);
+        }
+        for (k, v) in &self.env {
+            eat(k);
+            eat(v);
+        }
+        format!("{hash:016x}")
+    }
+}
+
+/// A project server the user allowed in one folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedMcp {
+    pub folder: String,
+    pub name: String,
+    pub fingerprint: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct NativeAgent {
     pub endpoints: Vec<Endpoint>,
     pub rules: Vec<Rule>,
+    pub mcp: Vec<McpServer>,
+    /// OpenCode's servers were read into `mcp` once; they are not read again.
+    pub mcp_imported: bool,
+    pub mcp_allowed: Vec<AllowedMcp>,
+}
+
+const MAX_SERVERS: usize = 64;
+
+fn read_server(name: &str, command: &str, args: &Value, env: &Value, enabled: bool) -> Option<McpServer> {
+    let name = name.trim();
+    let command = command.trim();
+    if name.is_empty() || command.is_empty() {
+        return None;
+    }
+    let args = args.as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect();
+    let env = env
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| valid_env(k))
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .collect();
+    Some(McpServer { name: name.to_owned(), command: command.to_owned(), args, env, enabled })
+}
+
+/// The stdio servers of a project's `.mcp.json` (Claude Code's file: `{"mcpServers": {...}}`).
+pub fn project_mcp(folder: &std::path::Path) -> Vec<McpServer> {
+    let Ok(text) = std::fs::read_to_string(folder.join(".mcp.json")) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
+    let mut out: Vec<McpServer> = Vec::new();
+    for (name, e) in v["mcpServers"].as_object().into_iter().flatten().take(MAX_SERVERS) {
+        let stdio = e["type"].as_str().is_none_or(|t| t == "stdio");
+        let Some(command) = e["command"].as_str().filter(|_| stdio) else { continue };
+        if let Some(s) = read_server(name, command, &e["args"], &e["env"], true)
+            && !out.iter().any(|x| x.name == s.name)
+        {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The stdio (`local`) servers of OpenCode's config files, the first file's first.
+pub fn opencode_mcp(files: &[std::path::PathBuf]) -> Vec<McpServer> {
+    let mut out: Vec<McpServer> = Vec::new();
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(f) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&crate::bridge::folders::strip_jsonc(&text)) else { continue };
+        for (name, e) in v["mcp"].as_object().into_iter().flatten().take(MAX_SERVERS) {
+            if e["type"] != "local" || out.iter().any(|x| x.name == *name) {
+                continue;
+            }
+            let Some(parts) = e["command"].as_array() else { continue };
+            let Some(command) = parts.first().and_then(Value::as_str) else { continue };
+            let args = Value::Array(parts[1..].to_vec());
+            if let Some(s) = read_server(name, command, &args, &e["environment"], e["enabled"] != false) {
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 /// Bounds on what is read back, so a damaged file cannot make a huge list.
@@ -150,7 +257,62 @@ impl NativeAgent {
                 rules.push(rule);
             }
         }
-        NativeAgent { endpoints, rules }
+        let mut mcp: Vec<McpServer> = Vec::new();
+        for m in v["mcp"].as_array().into_iter().flatten().take(MAX_SERVERS) {
+            let (Some(name), Some(command)) = (m["name"].as_str(), m["command"].as_str()) else { continue };
+            if let Some(s) = read_server(name, command, &m["args"], &m["env"], m["enabled"] != false)
+                && !mcp.iter().any(|x| x.name == s.name)
+            {
+                mcp.push(s);
+            }
+        }
+        let mut mcp_allowed: Vec<AllowedMcp> = Vec::new();
+        for a in v["mcpAllowed"].as_array().into_iter().flatten().take(MAX_RULES) {
+            let (Some(folder), Some(name), Some(fingerprint)) =
+                (a["folder"].as_str(), a["name"].as_str(), a["fingerprint"].as_str())
+            else {
+                continue;
+            };
+            if !std::path::Path::new(folder).is_absolute() {
+                continue;
+            }
+            let a =
+                AllowedMcp { folder: folder.to_owned(), name: name.to_owned(), fingerprint: fingerprint.to_owned() };
+            if !mcp_allowed.contains(&a) {
+                mcp_allowed.push(a);
+            }
+        }
+        NativeAgent { endpoints, rules, mcp, mcp_imported: v["mcpImported"] == true, mcp_allowed }
+    }
+
+    /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
+    /// that were allowed there as they are now. The project's not allowed come back apart.
+    pub fn mcp_for(&self, folder: &std::path::Path) -> (Vec<McpServer>, Vec<McpServer>) {
+        let mut run: Vec<McpServer> = self.mcp.iter().filter(|s| s.enabled).cloned().collect();
+        let mut waiting = Vec::new();
+        let key = crate::sessions::folder_key(folder);
+        for s in project_mcp(folder) {
+            if run.iter().any(|x| x.name == s.name) {
+                continue;
+            }
+            let fp = s.fingerprint();
+            let allowed = self.mcp_allowed.iter().any(|a| {
+                a.name == s.name
+                    && a.fingerprint == fp
+                    && crate::sessions::folder_key(std::path::Path::new(&a.folder)) == key
+            });
+            if allowed { run.push(s) } else { waiting.push(s) }
+        }
+        (run, waiting)
+    }
+
+    /// Allows the project server `name` of `folder` as its `.mcp.json` has it now.
+    pub fn allow_mcp(&mut self, folder: &std::path::Path, name: &str) -> bool {
+        let Some(s) = project_mcp(folder).into_iter().find(|s| s.name == name) else { return false };
+        let a = AllowedMcp { folder: folder.display().to_string(), name: s.name.clone(), fingerprint: s.fingerprint() };
+        self.mcp_allowed.retain(|x| !(x.name == a.name && x.folder == a.folder));
+        self.mcp_allowed.push(a);
+        true
     }
 
     /// The rules that hold in `folder`, as command prefixes and path globs.
@@ -191,7 +353,24 @@ impl NativeAgent {
                 json!({"folder": r.folder, "kind": kind, "pattern": r.pattern})
             })
             .collect();
-        json!({ "endpoints": endpoints, "rules": rules })
+        let mcp: Vec<Value> = self
+            .mcp
+            .iter()
+            .map(|m| {
+                let env: serde_json::Map<String, Value> =
+                    m.env.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+                json!({"name": m.name, "command": m.command, "args": m.args, "env": env, "enabled": m.enabled})
+            })
+            .collect();
+        let allowed: Vec<Value> = self
+            .mcp_allowed
+            .iter()
+            .map(|a| json!({"folder": a.folder, "name": a.name, "fingerprint": a.fingerprint}))
+            .collect();
+        json!({
+            "endpoints": endpoints, "rules": rules, "mcp": mcp,
+            "mcpImported": self.mcp_imported, "mcpAllowed": allowed,
+        })
     }
 }
 
@@ -258,6 +437,7 @@ mod tests {
                 },
             ],
             rules: Vec::new(),
+            ..NativeAgent::default()
         };
         assert_eq!(NativeAgent::read(&saved.json()), saved);
         assert_eq!(NativeAgent::read(&Value::Null), NativeAgent::default());
@@ -281,6 +461,7 @@ mod tests {
                 Rule { folder: Some(folder.into()), kind: RuleKind::Command, pattern: "cargo build".into() },
                 Rule { folder: None, kind: RuleKind::Path, pattern: "docs/**".into() },
             ],
+            ..NativeAgent::default()
         };
         assert_eq!(NativeAgent::read(&saved.json()), saved);
         let here = saved.rules_for(std::path::Path::new(folder));
@@ -302,5 +483,88 @@ mod tests {
                 .json()
                 .to_string();
         assert!(!text.contains("sk-secret"));
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("cs-core-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_server_list_reads_back_as_it_was_written() {
+        let mut n = NativeAgent::default();
+        n.mcp.push(McpServer {
+            name: "browse".into(),
+            command: "browse".into(),
+            args: vec!["mcp".into(), "--tools".into(), "plain".into()],
+            env: vec![("BROWSE_MODE".into(), "auto".into())],
+            enabled: true,
+        });
+        n.mcp_imported = true;
+        let folder = if cfg!(windows) { r"C:\w\app" } else { "/w/app" };
+        n.mcp_allowed.push(AllowedMcp { folder: folder.into(), name: "db".into(), fingerprint: "00ff".into() });
+        assert_eq!(NativeAgent::read(&n.json()), n);
+    }
+
+    #[test]
+    fn a_projects_server_runs_once_allowed_and_asks_again_when_it_changes() {
+        let folder = dir("project");
+        let write = |cmd: &str| {
+            std::fs::write(
+                folder.join(".mcp.json"),
+                format!(
+                    r#"{{"mcpServers": {{"db": {{"command": "{cmd}", "args": ["--ro"]}}, "web": {{"type": "http", "url": "http://x"}}}}}}"#
+                ),
+            )
+            .unwrap()
+        };
+        write("db-mcp");
+        let mut n = NativeAgent::default();
+        let (run, waiting) = n.mcp_for(&folder);
+        assert!(run.is_empty());
+        assert_eq!(waiting.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["db"], "http is not read yet");
+        assert!(n.allow_mcp(&folder, "db"));
+        assert!(!n.allow_mcp(&folder, "nope"));
+        let (run, waiting) = n.mcp_for(&folder);
+        assert_eq!((run.len(), waiting.len()), (1, 0));
+        assert_eq!(run[0].args, ["--ro"]);
+        write("other-mcp");
+        let (run, waiting) = n.mcp_for(&folder);
+        assert_eq!((run.len(), waiting.len()), (0, 1), "a changed entry asks again");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn opencodes_local_servers_are_imported() {
+        let d = dir("opencode");
+        let file = d.join("opencode.jsonc");
+        std::fs::write(
+            &file,
+            r#"{
+              // the browser
+              "mcp": {
+                "browse": {"type": "local", "command": ["browse", "mcp"], "environment": {"OPENCODE_BROWSER_RUNTIME": "auto"}},
+                "off": {"type": "local", "command": ["x"], "enabled": false},
+                "remote": {"type": "remote", "url": "https://x"},
+              },
+            }"#,
+        )
+        .unwrap();
+        let got = opencode_mcp(&[file]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (got[0].name.as_str(), got[0].command.as_str(), got[0].args.clone()),
+            ("browse", "browse", vec!["mcp".to_owned()])
+        );
+        assert_eq!(got[0].env, [("OPENCODE_BROWSER_RUNTIME".to_owned(), "auto".to_owned())]);
+        assert!(got[0].enabled && !got[1].enabled);
+        let _ = std::fs::remove_dir_all(d);
     }
 }

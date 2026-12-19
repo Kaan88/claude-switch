@@ -205,6 +205,62 @@ impl AppState {
         Ok(())
     }
 
+    /// Settings' MCP list starts as a copy of OpenCode's local servers, once (E5); after that
+    /// it is Switch's own.
+    fn import_native_mcp(&mut self) {
+        if self.config.native_agent.mcp_imported {
+            return;
+        }
+        let crate::source::Source::Real(roots) = &self.source else { return };
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+        let custom = std::env::var_os("OPENCODE_CONFIG").map(std::path::PathBuf::from);
+        let files = claude_switch_core::bridge::folders::opencode_files(&roots.home, xdg.as_deref(), custom.as_deref());
+        let found = claude_switch_core::config::opencode_mcp(&files);
+        let agent = &mut self.config.native_agent;
+        for s in found {
+            if !agent.mcp.iter().any(|x| x.name == s.name) {
+                agent.mcp.push(s);
+            }
+        }
+        agent.mcp_imported = true;
+        self.save_config();
+    }
+
+    /// Keeps what `/mcp allow` allowed in the native tabs, and starts each such tab's session
+    /// again once its turn is over, so the server runs.
+    fn allow_native_mcp(&mut self) {
+        let mut due = Vec::new();
+        for (id, live) in &self.native_lives {
+            if !live.meter.idle.load(Ordering::Relaxed) {
+                continue;
+            }
+            let names = std::mem::take(&mut *live.meter.allow_mcp.lock().unwrap());
+            if !names.is_empty() {
+                due.push((*id, names));
+            }
+        }
+        for (id, names) in due {
+            let Some(tab) = self.tabs.get(id) else { continue };
+            let (Some(native), Some(folder)) = (tab.native.clone(), tab.folder.clone()) else { continue };
+            let mut allowed = false;
+            for name in &names {
+                allowed |= self.config.native_agent.allow_mcp(&folder, name);
+            }
+            if !allowed {
+                continue;
+            }
+            self.save_config();
+            let m = ModelRef {
+                provider: native.endpoint.clone(),
+                id: native.model.clone(),
+                variant: native.effort.clone(),
+            };
+            if let Err(why) = self.switch_native_model(id, m) {
+                self.error("The MCP server was not started", why);
+            }
+        }
+    }
+
     /// The tab's switch for edits inside its folder.
     pub(crate) fn toggle_native_edits(&mut self, id: u64) {
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
@@ -351,6 +407,17 @@ impl AppState {
         let mut config = agent_config_at(&endpoint, key, &native.model, native.effort.as_deref());
         config.cwd = folder.to_path_buf();
         config.rules = self.native_rules(folder, native.edits).shared();
+        self.import_native_mcp();
+        let (run, waiting) = self.config.native_agent.mcp_for(folder);
+        config.mcp_servers = run
+            .into_iter()
+            .map(|s| claude_switch_agent::mcp::ServerSpec {
+                name: s.name,
+                command: s.command,
+                args: s.args,
+                env: s.env,
+            })
+            .collect();
         let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
@@ -373,7 +440,8 @@ impl AppState {
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
                 .with_models(self.native_models())
-                .with_sessions(self.native_lister(folder));
+                .with_sessions(self.native_lister(folder))
+                .with_mcp_waiting(waiting.into_iter().map(|s| s.name).collect());
         let attach =
             Attach { folder: folder.to_path_buf(), planned_session: Some(native.session.clone()), ..Attach::default() };
         let mut pane =
@@ -492,6 +560,7 @@ impl AppState {
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.keep_native_always();
         self.switch_native_models();
+        self.allow_native_mcp();
         let prefs = &self.config.compact;
         let mut start = Vec::new();
         let mut offer = Vec::new();

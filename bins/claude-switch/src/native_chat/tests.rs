@@ -427,8 +427,8 @@ fn a_custom_command_from_the_projects_claude_folder_sends_its_prompt() {
     };
     pane.drain();
     let names: Vec<_> = pane.status.commands.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect();
-    assert_eq!(names[1], ("fix", "Fix an issue (project)"));
-    assert_eq!(names[0].0, SUBAGENTS);
+    assert_eq!(names[2], ("fix", "Fix an issue (project)"));
+    assert_eq!((names[0].0, names[1].0), (MCP, SUBAGENTS));
     assert!(pane.port.send(Command::Slash {
         operation: 1,
         id: "msg-1".into(),
@@ -449,6 +449,47 @@ fn a_custom_command_from_the_projects_claude_folder_sends_its_prompt() {
     }));
     pane.drain();
     assert_eq!(pane.put_back, ["/nope"]);
+}
+
+#[test]
+fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
+    let dir = tempfile_dir("mcp-allow");
+    let model = FakeModel::start(Vec::new());
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let meter = Arc::new(Meter::default());
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, None, meter.clone(), wake).with_mcp_waiting(vec!["files".into()]);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    let McpLoadState::Ready(rows) = &pane.status.panels.mcp else { panic!("{:?}", pane.status.panels.mcp) };
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].name.as_str(), rows[0].status.label()), ("files", MCP_NOT_ALLOWED));
+
+    let slash = |operation, text: &str| Command::Slash {
+        operation,
+        id: format!("msg-{operation}"),
+        name: MCP.into(),
+        text: text.into(),
+        raw: format!("/mcp {text}"),
+    };
+    assert!(pane.port.send(slash(1, "")));
+    pane.drain();
+    assert!(pane.status.notice.as_deref().is_some_and(|n| n.contains("/mcp allow files")), "{:?}", pane.status.notice);
+    assert!(pane.port.send(slash(2, "allow other")));
+    pane.drain();
+    assert!(meter.allow_mcp.lock().unwrap().is_empty());
+    assert!(pane.port.send(slash(3, "allow files")));
+    pane.drain();
+    assert_eq!(*meter.allow_mcp.lock().unwrap(), ["files"]);
+    assert_eq!(pane.status.panels.mcp, McpLoadState::Ready(Vec::new()));
 }
 
 #[test]
@@ -475,7 +516,7 @@ fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own(
     }));
     pane.drain();
     assert_eq!(pane.status.notice.as_deref(), Some("Up to 2 subagents run at once in this tab."));
-    assert!(pane.status.commands[0].description.contains("now 2"));
+    assert!(pane.status.commands[1].description.contains("now 2"));
 
     pane.send(2, "msg-1", "Greet");
     pane.until("the subagent asks", |p| !p.status.asks.is_empty());

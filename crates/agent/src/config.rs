@@ -108,6 +108,10 @@ pub struct Config {
     /// The home folder whose `.claude/agents` holds the user's agent files; `None` reads only the
     /// project's.
     pub claude_home: Option<PathBuf>,
+    /// The MCP servers the session starts (A3).
+    pub mcp_servers: Vec<crate::mcp::ServerSpec>,
+    /// A subagent's: its parent's servers, shared.
+    pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
 }
 
 impl Config {
@@ -128,6 +132,8 @@ impl Config {
             child: false,
             tools_only: None,
             claude_home: crate::commands::home(),
+            mcp_servers: Vec::new(),
+            shared_mcp: None,
         }
     }
 }

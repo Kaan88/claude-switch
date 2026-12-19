@@ -124,6 +124,9 @@ pub trait Handler: Send + Sync {
 /// The tools as an oi-kit tool provider.
 pub struct Tools {
     cx: Arc<Context>,
+    mcp: Option<Arc<crate::mcp::Mcp>>,
+    /// An agent file's tool list, which MCP tools are held to as well.
+    only: Option<Vec<String>>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
@@ -147,7 +150,7 @@ impl Tools {
             let Value::Object(schema) = bash::schema() else { unreachable!() };
             definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(), Arc::new(schema)));
         }
-        Tools { cx, handlers, shell, definitions, subagents: None }
+        Tools { cx, handlers, shell, definitions, subagents: None, mcp: None, only: None }
     }
 
     /// The read-only tools (N3).
@@ -183,6 +186,7 @@ impl Tools {
         if !keep(bash::NAME) {
             self.shell = None;
         }
+        self.only = Some(names.to_vec());
         self
     }
 
@@ -203,6 +207,12 @@ impl Tools {
         self
     }
 
+    /// Adds the MCP servers' tools, which come after the session's own.
+    pub(crate) fn with_mcp(mut self, mcp: Arc<crate::mcp::Mcp>) -> Tools {
+        self.mcp = Some(mcp);
+        self
+    }
+
     pub fn context(&self) -> &Arc<Context> {
         &self.cx
     }
@@ -215,7 +225,15 @@ impl Tools {
 #[async_trait]
 impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
-        Ok(self.definitions.clone())
+        let mut all = self.definitions.clone();
+        if let Some(mcp) = &self.mcp {
+            // The first call starts the servers; the list is the same from then on.
+            mcp.start().await;
+            all.extend(
+                mcp.tools().into_iter().filter(|t| self.only.as_ref().is_none_or(|o| o.iter().any(|n| *n == t.name))),
+            );
+        }
+        Ok(all)
     }
 
     async fn call(
@@ -233,6 +251,11 @@ impl ToolProvider<Loaded> for Tools {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
+        }
+        if call.name.starts_with(crate::mcp::PREFIX)
+            && let Some(mcp) = &self.mcp
+        {
+            return Ok(mcp.call(&call.name, call.arguments, request_id).await);
         }
         if call.name == crate::subagents::NAME
             && let Some(subagents) = &self.subagents

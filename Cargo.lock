@@ -680,6 +680,7 @@ dependencies = [
  "async-trait",
  "claude-switch-agent",
  "claude-switch-core",
+ "futures",
  "globset",
  "grep-regex",
  "grep-searcher",

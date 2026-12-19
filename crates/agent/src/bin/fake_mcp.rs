@@ -1,0 +1,42 @@
+//! A stdio MCP server for tests (feature `fake`, never packaged): one tool, `echo`, which answers
+//! with its `text`, and `fail`, which answers with an error. Lines of JSON-RPC in, lines out.
+
+use std::io::{BufRead, Write};
+
+use serde_json::{Value, json};
+
+fn main() {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(id) = msg.get("id").cloned() else { continue }; // a notification
+        let result = match msg["method"].as_str().unwrap_or_default() {
+            "initialize" => json!({
+                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-mcp", "version": "1"}
+            }),
+            "tools/list" => json!({"tools": [
+                {"name": "echo", "description": "Says the text back", "inputSchema": {
+                    "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+                {"name": "fail", "description": "Always fails", "inputSchema": {"type": "object", "properties": {}}}
+            ]}),
+            "tools/call" => match msg["params"]["name"].as_str() {
+                Some("echo") => json!({"content": [{"type": "text",
+                    "text": format!("echo: {}", msg["params"]["arguments"]["text"].as_str().unwrap_or_default())}]}),
+                _ => json!({"content": [{"type": "text", "text": "it failed"}], "isError": true}),
+            },
+            "ping" => json!({}),
+            other => {
+                let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("no method {other}")}});
+                let _ = writeln!(out, "{reply}");
+                let _ = out.flush();
+                continue;
+            }
+        };
+        let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        let _ = out.flush();
+    }
+}
