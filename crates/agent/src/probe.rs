@@ -84,6 +84,21 @@ pub fn test(config: &Config) -> Result<String, String> {
     })
 }
 
+/// One request with no tools: `system` and `prompt` in, the answer's text out. For the
+/// handover's summary (N8), which the tab's own endpoint and model write.
+pub fn complete(config: &Config, system: &str, prompt: &str) -> Result<String, String> {
+    let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
+    crate::runtime::get().block_on(async {
+        let ask = Message::user().with_text(prompt);
+        let (reply, _) = client
+            .provider
+            .complete(&client.model, system, &[ask], &[])
+            .await
+            .map_err(|e| clean(config, &e.to_string()))?;
+        Ok(reply.as_concat_text())
+    })
+}
+
 /// An error's text without the key, in case a server echoed it.
 fn clean(config: &Config, text: &str) -> String {
     let key = config.api_key.expose();

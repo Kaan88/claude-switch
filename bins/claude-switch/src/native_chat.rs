@@ -23,6 +23,18 @@ use crate::opencode_chat::types::{
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// What the tab reads of its chat without the pane: the context in use and how the last turn
+/// ended, for the handover point (N8).
+#[derive(Default, Debug)]
+pub struct Meter {
+    /// Tokens in the context at the newest model call.
+    pub tokens: std::sync::atomic::AtomicU64,
+    /// The last turn ended because the conversation no longer fits the model.
+    pub full: std::sync::atomic::AtomicBool,
+    /// No turn runs and nothing waits for an answer.
+    pub idle: std::sync::atomic::AtomicBool,
+}
+
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 
@@ -50,11 +62,18 @@ struct Inner {
     /// Stop and send the held messages once the turn has stopped ("Stop and send now").
     send_after_stop: bool,
     context_window: Option<u64>,
+    meter: Arc<Meter>,
 }
 
 impl NativePort {
     /// A port over `session`. The first drain gives the whole conversation and the status.
-    pub fn new(session: Session, model: ModelRef, context_window: Option<u64>, wake: Wake) -> NativePort {
+    pub fn new(
+        session: Session,
+        model: ModelRef,
+        context_window: Option<u64>,
+        meter: Arc<Meter>,
+        wake: Wake,
+    ) -> NativePort {
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -82,6 +101,7 @@ impl NativePort {
             early: Vec::new(),
             send_after_stop: false,
             context_window,
+            meter,
         };
         NativePort { inner: Mutex::new(inner), wake }
     }
@@ -259,6 +279,7 @@ impl Inner {
             Event::Reasoning { message, text } => self.stream(message, text, true),
             Event::ToolCall { .. } | Event::ToolResult { .. } => {}
             Event::Usage(u) => {
+                self.meter.tokens.store(u.input + u.output, std::sync::atomic::Ordering::Relaxed);
                 let context = &mut self.status.panels.context;
                 context.tokens = Some(u.input + u.output);
                 context.limit = self.context_window;
@@ -295,6 +316,8 @@ impl Inner {
             }
             Event::Idle(end) => {
                 self.status.run = RunState::Idle;
+                let full = matches!(end, End::Failed { kind: Failure::ContextFull, .. });
+                self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
                 self.status.asks.retain(|a| !matches!(a, Ask::Permission(_)));
                 match end {
                     End::Done | End::Stopped => {}
@@ -350,6 +373,8 @@ impl Inner {
             out.push(items);
         }
         self.activity();
+        let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
+        self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         if self.status_changed {
             self.status_changed = false;
             out.push(Update::Status(Box::new(self.status.clone())));

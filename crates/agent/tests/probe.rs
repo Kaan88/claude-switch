@@ -78,3 +78,13 @@ fn a_refused_key_is_reported_without_the_key() {
         assert!(!why.contains(KEY), "{why}");
     }
 }
+
+#[test]
+fn complete_sends_the_system_text_and_no_tools() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["{\"goal\":\"x\"}"], &[], Tokens::default())]);
+    let out = probe::complete(&config(Format::Anthropic, &model.url), "Summarize only.", "the evidence").unwrap();
+    assert_eq!(out, "{\"goal\":\"x\"}");
+    let body = model.model_requests()[0].json();
+    assert!(body.to_string().contains("Summarize only.") && body.to_string().contains("the evidence"), "{body}");
+    assert!(body.get("tools").is_none_or(|t| t.as_array().is_none_or(|a| a.is_empty())), "{body}");
+}

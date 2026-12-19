@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 to N7 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N8 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -461,6 +461,14 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   error path. The divider and `marks.json` completion mark for a native source.
 - **Owner's PC:** a real long session handed over in place and into a Claude tab.
 
+- **Outcome (2026-12-19).** "Hand over to a new session" in a native tab's menu: `Handover::read`
+  reads the tab's file, the summary is written by the tab's own endpoint and model in tool-less
+  requests (`probe::complete`, the same untrusted-data system text as OpenCode's summarizer), and
+  the tab goes on in a new session with the handover sent as its first message; the old file
+  stays. The point is Settings › Handovers' own: past it, Ask first says so once and Automatic
+  starts it when the turn is idle; a conversation the model refuses as too long is said even with
+  the setting off. Not done: "In a Claude tab" and "In OpenCode" from a native tab, the per-tab
+  point override, the divider and `marks.json` mark, and `docs/DESIGN.md`.
 ### N9. The memory comparison (2 days, section 7)
 
 ## 7. The memory comparison (item N9)
