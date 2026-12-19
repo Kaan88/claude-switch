@@ -167,7 +167,8 @@ can use. Items inside a milestone are in order.
 - P7 needs recorded streams for each provider added (plan, N1). Count one day per provider past
   the first two; they are in the range.
 - The `--native-agent` flag (plan, D9) comes off at the end of M2: the tab is in the menu, marked
-  experimental.
+  experimental. Done: the menu and the palette show it, Settings shows its page, and the flag is
+  still accepted and does nothing.
 
 ### M3. Sessions and undo (16 to 19 days)
 

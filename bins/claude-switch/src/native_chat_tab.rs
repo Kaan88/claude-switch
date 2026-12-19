@@ -1,5 +1,5 @@
-//! Native agent tabs (docs/NATIVE-AGENT-PLAN.md, N7): "New native agent tab…" (with
-//! `--native-agent`), opening one in a folder on an endpoint of Settings › Native agent, and the
+//! Native agent tabs (docs/NATIVE-AGENT-PLAN.md, N7): "New native agent tab…" (marked
+//! experimental), opening one in a folder on an endpoint of Settings › Native agent, and the
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
 use std::collections::HashMap;

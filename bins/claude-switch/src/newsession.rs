@@ -42,7 +42,7 @@ const JSON: u8 = 4;
 pub(crate) enum FolderOnly {
     OpenCode,
     Codex,
-    /// The native agent (`native_chat_tab`, shown with `--native-agent`).
+    /// The native agent (`native_chat_tab`).
     Native,
 }
 
