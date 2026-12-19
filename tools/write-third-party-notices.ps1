@@ -99,6 +99,9 @@ $reviewedTexts = @{
     'jsonschema-value 0.61.2' = @('notice-assets/jsonschema-mit.txt')
     'uuid-simd 0.8.0' = @('notice-assets/nugine-simd-mit.txt')
     'vsimd 0.8.0' = @('notice-assets/nugine-simd-mit.txt')
+    # tree-sitter's crate ships no licence file at its root; text from its repository's LICENSE at
+    # v0.25.10 (da6fe9b, 2026-12-19).
+    'tree-sitter 0.25.10' = @('notice-assets/tree-sitter-mit.txt')
 }
 # The licence each reviewed text is: MIT unless named here.
 $reviewedLicence = @{}
