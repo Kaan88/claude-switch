@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 to N6 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N7 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -429,6 +429,20 @@ about 19 to 22; two wire formats add about 2 to 3 days).
   reading a file with a `native` row (it must skip it, not lose the others).
 - **Owner's PC:** first real use. Attention and notifications for a native tab waiting on an ask.
 
+- **Outcome (2026-12-19).** `B/native_chat.rs` (the `Port`: the session's events and conversation
+  to `Update`s, rebuilt only when the conversation's version moves and sent as a diff; streamed
+  text shown from the events until the stored message has it) and `B/native_chat_tab.rs` ("New
+  native agent tab…" in the main menu with `--native-agent`, the folder picker, the first endpoint
+  with a model, the history at `<settings folder>/native/<folder>-<hash>/<session>.jsonl`). Saved
+  as `{"kind": "native", "folder", "active", "session", "endpoint", "model"}`, which has no `id`,
+  so an older Switch skips it and keeps the rest. The pane (`set_native`) hides the agent chip,
+  slash commands, /compact, Attach, Open in terminal and the undo button, and a reject with a
+  reason leaves the call unrun and sends the reason. Found on the way and fixed in the agent: an
+  answer given the moment an ask arrived could leave the session queued behind a turn that no
+  longer ran. Not done: the palette entry; the side panel's MCP and Agents sections still show,
+  empty. Tests: a whole turn, an edit that asks and is allowed, a reject with and without a
+  reason, Stop with a queued message held, refusals putting their text back, the saved row and
+  reopening from the file, pictures of the empty pane and an ask in both themes.
 ### N8. Handover out of a native tab (3 days)
 
 - **Adds:** the tab's context size from the last record's `usage` and the window from Settings.
