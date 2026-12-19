@@ -12,6 +12,7 @@ pub mod provider;
 pub mod runtime;
 pub mod session;
 mod store;
+pub mod tools;
 
 pub use config::{Config, Effort, Format, Secret};
 pub use event::{End, Event, Failure, Usage};

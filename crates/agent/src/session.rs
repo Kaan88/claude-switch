@@ -10,6 +10,8 @@ use oi_kit_agent::inference::InferenceRunner;
 use oi_kit_agent::machine::{StateMachine, Step};
 use oi_kit_agent::max_turns::MaxTurnsOperation;
 use oi_kit_agent::operation::Emitter;
+use oi_kit_agent::tool::ToolOperation;
+use oi_kit_agent::unhandled_tool_calls::UnhandledToolCallsOperation;
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
@@ -20,6 +22,7 @@ use crate::event::{self, End, Event, Usage};
 use crate::history::History;
 use crate::provider::{self, Client};
 use crate::store::{Loaded, Observer, Store};
+use crate::tools::{Context, Tools};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -32,6 +35,7 @@ struct Inner {
     config: Config,
     client: Client,
     store: Store,
+    tools: Arc<Tools>,
     events: Events,
     state: Mutex<State>,
 }
@@ -104,7 +108,8 @@ impl Session {
         let client = provider::build(&config)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file);
-        Ok(Session { inner: Arc::new(Inner { id, config, client, store, events, state: Mutex::default() }) })
+        let tools = Arc::new(Tools::reading(Arc::new(Context::new(config.cwd.clone()))));
+        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state: Mutex::default() }) })
     }
 
     pub fn id(&self) -> &str {
@@ -221,8 +226,11 @@ impl Inner {
             InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
                 Arc::new(crate::machine::Preparer { system: self.config.system_prompt.clone() }),
             );
+        let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
+            Step::Operation(Arc::new(tools)),
+            Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
             Step::Inference(Arc::new(runner)),
         ];
