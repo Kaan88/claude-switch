@@ -15,6 +15,13 @@ name = "fake-mcp"
 path = "src/bin/fake_mcp.rs"
 required-features = ["fake"]
 
+# The sandbox's helper on its own, for the tests of the Windows sandbox. Never packaged: Claude
+# Switch's own program answers the same arguments.
+[[bin]]
+name = "sandbox-helper"
+path = "src/bin/sandbox_helper.rs"
+required-features = ["fake"]
+
 [dependencies]
 # oi-kit is an alpha: pinned exactly so that `cargo update` cannot move it (docs/NATIVE-AGENT-PLAN.md, D1).
 # No default features: its default turns on reqwest's rustls with aws-lc-rs, and Switch uses ring.
@@ -55,8 +62,8 @@ base64 = "0.23"
 htmd = "0.7.0"
 
 [target.'cfg(windows)'.dependencies]
-# Bash's process tree: one Job Object, ended together.
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# Bash's process tree (one Job Object, ended together) and auto mode's sandbox (src/sandbox/windows).
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_NetManagement", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Rpc", "Win32_System_StationsAndDesktops", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 # Bash's process group, ended together.

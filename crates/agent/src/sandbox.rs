@@ -29,7 +29,12 @@ pub struct Sandbox {
 impl Sandbox {
     /// The tab's folder and the temporary folders writable.
     pub fn for_folder(cwd: &Path, network: bool) -> Sandbox {
-        let mut writable = vec![cwd.to_path_buf(), std::env::temp_dir()];
+        let mut writable = vec![cwd.to_path_buf()];
+        // On Windows the user's own temporary folder stays closed: the sandbox has one of its own.
+        #[cfg(windows)]
+        writable.extend(windows::temp());
+        #[cfg(not(windows))]
+        writable.push(std::env::temp_dir());
         if cfg!(unix) {
             writable.push(PathBuf::from("/tmp"));
             writable.push(PathBuf::from("/var/tmp"));
@@ -314,17 +319,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-mod imp {
-    use std::process::Command;
-
-    use super::Sandbox;
-
-    pub fn available() -> Result<(), String> {
-        Err("The sandbox is not built for Windows yet, so auto mode is not offered.".into())
-    }
-
-    pub fn command(_sandbox: &Sandbox, _cmd: Command) -> Result<Command, String> {
-        Err(available().unwrap_err())
-    }
-}
+#[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
+use windows as imp;
