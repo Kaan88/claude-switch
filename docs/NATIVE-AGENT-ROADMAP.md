@@ -298,9 +298,12 @@ can use. Items inside a milestone are in order.
 - L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and the
   automatic point when Settings › Handovers continues in the same session. The summary is the
   handover writer's from Settings (OpenCode's model, then Claude), with the tab's own model only
-  when neither can write it. An automatic summary on the Claude format waits until the
-  conversation has been idle 30 minutes (the gateway's idle limit, so its cache is cold anyway),
-  unless the conversation is full or past 160K tokens. An offer is said at once.
+  when neither can write it. At the point in Settings it lands at once. On a tab whose history is
+  cached between turns (Claude through the gateway, ChatGPT signed in), an automatic one may land
+  earlier, from half the point, but only once the tab has been idle for the wait in Settings ›
+  Native agent (30 minutes by default, to match the gateway's idle limit; the cache is cold
+  anyway by then). An offer is said at once. claude-workers #55 asks the gateway to keep session
+  conversations for the agent's own cache life.
 - L8 repeats N9 with subagents and MCP servers running, since those are what grow.
 
 ### M6. After retirement, optional (10 to 13 days, not in the total)

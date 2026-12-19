@@ -1309,6 +1309,7 @@ mod tests {
                 native_page::NEW_MCP_COMMAND,
                 native_page::ADD_MCP,
                 native_page::IMPORT_MCP,
+                native_page::COLD_WAIT,
             ],
             // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],

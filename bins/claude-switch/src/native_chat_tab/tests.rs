@@ -524,31 +524,43 @@ fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
 }
 
 #[test]
-fn an_automatic_compaction_on_claude_waits_for_the_cache_to_go_cold() {
+fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_point_at_once() {
     let model = FakeModel::start(Vec::new());
-    let (mut st, id, _) = tab_with_history("cold", &model);
-    st.config.compact.auto_point = HardPoint::Percent(50);
-    st.config.compact.auto = AutoHandover::Automatic;
-    st.config.compact.set_continue_in(ContinueIn::SameSession);
+    let set = |st: &mut AppState, id: u64, tokens: u64, since: Instant| {
+        st.config.compact.auto_point = HardPoint::Tokens(160_000);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.set_continue_in(ContinueIn::SameSession);
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(since);
+        live.meter.tokens.store(tokens, Ordering::Relaxed);
+    };
     let now = Instant::now();
-    let live = st.native_lives.get(&id).unwrap();
-    live.meter.idle.store(true, Ordering::Relaxed);
-    *live.meter.idle_since.lock().unwrap() = Some(now);
-    live.meter.tokens.store(120_000, Ordering::Relaxed);
+    // Past half the point: early, once the cache has gone cold (the wait from Settings).
+    let (mut st, id, _) = tab_with_history("cold", &model);
+    st.config.native_agent.cold_minutes = Some(55);
+    let cold = std::time::Duration::from_secs(55 * 60);
+    set(&mut st, id, 90_000, now);
     st.check_native_points(now);
     assert!(!st.native_lives[&id].writing(), "warm: not yet");
-    assert_eq!(st.native_cold_deadline(), Some(now + COLD_AFTER), "the window wakes when it is cold");
-    st.check_native_points(now + COLD_AFTER);
+    assert_eq!(st.native_cold_deadline(), Some(now + cold), "the window wakes when it is cold");
+    st.check_native_points(now + cold);
     assert!(st.native_lives[&id].compaction.is_some(), "cold: compacted");
     assert_eq!(st.native_cold_deadline(), None);
-    // At the cap it lands at once, warm or not.
-    let (mut st, id, _) = tab_with_history("cap", &model);
-    st.config.compact.auto_point = HardPoint::Percent(50);
-    st.config.compact.auto = AutoHandover::Automatic;
-    let live = st.native_lives.get(&id).unwrap();
-    live.meter.idle.store(true, Ordering::Relaxed);
-    *live.meter.idle_since.lock().unwrap() = Some(now);
-    live.meter.tokens.store(170_000, Ordering::Relaxed);
+    // Below half the point: nothing, cold or not.
+    let (mut st, id, _) = tab_with_history("below", &model);
+    set(&mut st, id, 70_000, now);
+    st.check_native_points(now + cold);
+    assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
+    // At the point it lands at once, warm or not.
+    let (mut st, id, _) = tab_with_history("point", &model);
+    set(&mut st, id, 170_000, now);
     st.check_native_points(now);
-    assert!(st.native_lives[&id].handover.is_some(), "fresh session by the setting, at the cap");
+    assert!(st.native_lives[&id].compaction.is_some(), "at the point");
+    // An endpoint that caches nothing between turns (GPT through the gateway) never lands early.
+    let (mut st, id, _) = tab_with_history("gpt", &model);
+    st.config.native_agent.endpoints[0].format = NativeFormat::OpenAi;
+    set(&mut st, id, 90_000, now);
+    st.check_native_points(now + cold);
+    assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
 }
