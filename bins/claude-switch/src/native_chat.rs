@@ -17,9 +17,11 @@ use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCar
 
 use crate::opencode_chat::panels::{McpLoadState, TodoItem, TodoStatus};
 use crate::opencode_chat::types::{
-    Activity, Ask, AskKey, Command, Decision, LinkState, ModelInfo, ModelRef, Outgoing, PermissionAsk, Port,
-    PromptText, RunState, SendState, SessionCheck, SessionList, Status, Step, StepKind, Update,
+    Activity, Ask, AskKey, Choice, Command, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo, ModelRef,
+    Outgoing, PermissionAsk, Port, PromptText, RunState, SendState, SessionCheck, SessionList, Status, Step, StepKind,
+    Update,
 };
+use claude_switch_agent::tools::question::{self, Question};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -63,6 +65,8 @@ struct Inner {
     send_after_stop: bool,
     context_window: Option<u64>,
     meter: Arc<Meter>,
+    /// The questions of each call shown as a form, by call id.
+    forms: BTreeMap<String, Vec<Question>>,
 }
 
 impl NativePort {
@@ -97,6 +101,7 @@ impl NativePort {
             built: None,
             live: Vec::new(),
             waiting: VecDeque::new(),
+            forms: BTreeMap::new(),
             prompts: 0,
             early: Vec::new(),
             send_after_stop: false,
@@ -163,6 +168,24 @@ impl Inner {
         self.status_changed = true;
     }
 
+    /// Gives the session the user's answer to call `id` and takes its card away.
+    fn answered(&mut self, id: &str, answer: Answer) {
+        self.session.answer(id, answer);
+        let n = self.status.answers.processed;
+        self.status.answers.succeeded.push_back(n);
+        while self.status.answers.succeeded.len() > 64 {
+            self.status.answers.succeeded.pop_front();
+        }
+        self.status.asks.retain(|a| match a {
+            Ask::Permission(p) => p.key.id != id,
+            Ask::Form(f) => f.key.id != id,
+        });
+        if self.status.asks.is_empty() {
+            self.start_turn();
+        }
+        self.status_changed = true;
+    }
+
     fn command(&mut self, command: Command) {
         match command {
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
@@ -219,21 +242,26 @@ impl Inner {
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,
                 };
-                self.session.answer(&key.id, answer);
-                let n = self.status.answers.processed;
-                self.status.answers.succeeded.push_back(n);
-                while self.status.answers.succeeded.len() > 64 {
-                    self.status.answers.succeeded.pop_front();
-                }
-                self.status.asks.retain(|a| !matches!(a, Ask::Permission(p) if p.key.id == key.id));
-                if self.status.asks.is_empty() {
-                    self.start_turn();
-                }
-                self.status_changed = true;
+                self.answered(&key.id, answer);
             }
-            Command::FormReply { .. } | Command::FormCancel { .. } => {
+            Command::FormReply { key, answer } => {
                 self.status.answers.processed += 1;
-                self.status_changed = true;
+                let questions = self.forms.remove(&key.id).unwrap_or_default();
+                let answers: Vec<Vec<String>> = (0..questions.len())
+                    .map(|i| match answer.get(&format!("q{i}")) {
+                        Some(serde_json::Value::String(s)) => vec![s.clone()],
+                        Some(serde_json::Value::Array(list)) => {
+                            list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+                        }
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                self.answered(&key.id, Answer::Reply(question::reply(&questions, &answers)));
+            }
+            Command::FormCancel { key } => {
+                self.status.answers.processed += 1;
+                self.forms.remove(&key.id);
+                self.answered(&key.id, Answer::Error("The user closed the questions without answering.".into()));
             }
             Command::ListSessions { request } => {
                 self.status.sessions =
@@ -292,6 +320,23 @@ impl Inner {
                     .map(|w| ((100 * (u.input + u.output)) as f64 / w as f64).round() as u32);
                 self.status_changed = true;
             }
+            Event::Ask { id, name, input } if name == question::NAME => {
+                let key = AskKey { session: self.session.id().to_owned(), id: id.clone(), revision: 0 };
+                match question::questions(&input) {
+                    Ok(questions) => {
+                        self.status.asks.push(Ask::Form(form_ask(key, &questions)));
+                        self.forms.insert(id, questions);
+                        self.status_changed = true;
+                    }
+                    // Questions the form cannot show go back to the model as an error.
+                    Err(e) => {
+                        self.session.answer(&id, Answer::Error(format!("The questions could not be shown: {e}")));
+                        if self.status.asks.is_empty() {
+                            self.start_turn();
+                        }
+                    }
+                }
+            }
             Event::Ask { id, name, input } => {
                 let resources = ["command", "file_path", "path"]
                     .iter()
@@ -321,7 +366,8 @@ impl Inner {
                 self.status.run = RunState::Idle;
                 let full = matches!(end, End::Failed { kind: Failure::ContextFull, .. });
                 self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
-                self.status.asks.retain(|a| !matches!(a, Ask::Permission(_)));
+                self.status.asks.clear();
+                self.forms.clear();
                 match end {
                     End::Done | End::Stopped => {}
                     End::TurnLimit => {
@@ -496,6 +542,45 @@ impl Inner {
             upsert,
             remove,
         })
+    }
+}
+
+/// The model's questions as the pane's form: one field per question, keyed `q0`, `q1`, ..., each
+/// with its choices and room for the user's own answer.
+fn form_ask(key: AskKey, questions: &[Question]) -> FormAsk {
+    let fields = questions
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let options = q
+                .options
+                .iter()
+                .map(|(label, description)| Choice {
+                    value: label.clone(),
+                    label: label.clone(),
+                    description: description.clone(),
+                })
+                .collect();
+            Field {
+                key: format!("q{i}"),
+                title: if q.header.is_empty() { q.question.clone() } else { q.header.clone() },
+                description: if q.header.is_empty() { String::new() } else { q.question.clone() },
+                required: true,
+                kind: if q.multi {
+                    FieldKind::Many { options, custom: true }
+                } else {
+                    FieldKind::One { options, custom: true }
+                },
+            }
+        })
+        .collect();
+    let n = questions.len();
+    FormAsk {
+        key,
+        subagent: None,
+        title: if n == 1 { "A question for you".into() } else { format!("{n} questions for you") },
+        description: String::new(),
+        fields: Some(fields),
     }
 }
 

@@ -20,6 +20,7 @@ pub mod bash;
 mod edit;
 mod glob;
 mod grep;
+pub mod question;
 mod read;
 mod todo;
 mod write;
@@ -96,7 +97,7 @@ pub struct Tools {
 }
 
 /// The tools that change something, and so ask first (docs/NATIVE-AGENT-PLAN.md, section 5).
-pub const ASKING: [&str; 3] = ["Write", "Edit", bash::NAME];
+pub const ASKING: [&str; 4] = ["Write", "Edit", bash::NAME, question::NAME];
 
 impl Tools {
     pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>, shell: Option<Vec<String>>) -> Tools {
@@ -131,6 +132,7 @@ impl Tools {
                 Arc::new(grep::Grep),
                 Arc::new(glob::Glob),
                 Arc::new(todo::TodoWrite),
+                Arc::new(question::AskUserQuestion),
             ],
             Some(env_remove),
         )

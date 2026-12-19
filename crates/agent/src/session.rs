@@ -59,6 +59,10 @@ pub enum Answer {
     Reject,
     /// Rejected, with the user's words for the model: they become the call's result.
     RejectWith(String),
+    /// Answered by the user in place of running: the text is the call's result (questions).
+    Reply(String),
+    /// Not run, with this text as the call's error result (questions closed unanswered).
+    Error(String),
 }
 
 /// What the model reads for a call the user turned down with words of their own.
@@ -177,12 +181,20 @@ impl Session {
         state.asking.remove(at);
         let permission = match answer {
             Answer::Once => Permission::AllowOnce,
-            Answer::Reject | Answer::RejectWith(_) => Permission::DenyOnce,
+            Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) => Permission::DenyOnce,
+            Answer::Reply(_) => Permission::AllowOnce,
         };
         let mut saved = self.inner.store.append(confirmation_response_message(id, permission));
-        // The reason is the call's result, so the approval step has nothing left to answer for it.
-        if let (Ok(()), Answer::RejectWith(reason)) = (&saved, &answer)
-            && let Some(result) = self.declined_result(id, reason)
+        // The reason or reply is the call's result, so the approval step and the tool step have
+        // nothing left to do for it.
+        let result = match &answer {
+            Answer::RejectWith(reason) => Some(CallToolResult::error(vec![ContentBlock::text(declined_with(reason))])),
+            Answer::Reply(text) => Some(CallToolResult::success(vec![ContentBlock::text(text.clone())])),
+            Answer::Error(text) => Some(CallToolResult::error(vec![ContentBlock::text(text.clone())])),
+            _ => None,
+        };
+        if let (Ok(()), Some(result)) = (&saved, result)
+            && let Some(result) = self.result_message(id, result)
         {
             let mut out = Vec::new();
             event::from_message(&result, &mut out);
@@ -211,8 +223,8 @@ impl Session {
         crate::runtime::get().spawn(async move { inner.run(cancel).await });
     }
 
-    /// The error result that carries the user's reason, for the waiting call `id`.
-    fn declined_result(&self, id: &str, reason: &str) -> Option<Message> {
+    /// The message that carries `result` for the waiting call `id`.
+    fn result_message(&self, id: &str, result: CallToolResult) -> Option<Message> {
         let conversation = self.inner.store.snapshot();
         let request = conversation.messages().iter().rev().find_map(|m| {
             m.content.iter().find_map(|c| match c {
@@ -220,13 +232,9 @@ impl Session {
                 _ => None,
             })
         })?;
-        let mut result = Message::user().with_generated_id_if_missing();
-        result.add_tool_response_with_metadata(
-            request.id.clone(),
-            Ok(CallToolResult::error(vec![ContentBlock::text(declined_with(reason))])),
-            request.metadata.as_ref(),
-        );
-        Some(result)
+        let mut message = Message::user().with_generated_id_if_missing();
+        message.add_tool_response_with_metadata(request.id.clone(), Ok(result), request.metadata.as_ref());
+        Some(message)
     }
 
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
