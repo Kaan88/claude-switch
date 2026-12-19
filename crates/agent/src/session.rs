@@ -254,6 +254,10 @@ impl Session {
             )),
         };
         let undo = Arc::new(crate::undo::Undo::open(undo_dir));
+        {
+            let conversation = store.snapshot();
+            undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
+        }
         let cx = Context::new(config.cwd.clone())
             .with_undo(undo.clone())
             .with_rules(config.rules.clone())
@@ -387,6 +391,18 @@ impl Session {
             return Err("Stop the turn before undoing.".into());
         }
         let prompts = self.prompts_from(message_id).ok_or("That message is not in the conversation.")?;
+        // The model reads a compacted conversation from its summary on: undoing to before it would
+        // take the summary away and leave the model nothing before the cut.
+        let conversation = self.inner.store.snapshot();
+        let messages = conversation.messages();
+        let at = messages.iter().position(|m| m.id.as_deref() == Some(message_id));
+        if let Some(at) = at
+            && messages[at..].iter().any(|m| m.is_compaction_summary())
+        {
+            return Err("The conversation was compacted after that message, so it cannot be undone to there. \
+                        Undo to a message after the summary."
+                .into());
+        }
         self.inner.undo.stage(message_id, &prompts, files)
     }
 
@@ -397,17 +413,10 @@ impl Session {
 
     /// Makes the staged undo final before a new prompt: the undone messages leave the conversation.
     pub fn commit_undo(&self) -> Result<(), String> {
-        let Some(staged) = self.inner.undo.staged() else { return Ok(()) };
         if self.is_running() || self.is_asking() {
             return Err("Stop the turn before undoing.".into());
         }
-        let prompts = self.prompts_from(&staged.message_id).unwrap_or_default();
-        let conversation = self.inner.store.snapshot();
-        if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
-            let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
-            self.inner.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
-        }
-        self.inner.undo.commit(&prompts)
+        self.inner.commit_staged()
     }
 
     /// Goes on from `summary` (roadmap M5 L1): the model reads it in place of the conversation so
@@ -420,6 +429,9 @@ impl Session {
         }
         if self.inner.store.version() != basis {
             return Err("The conversation was not compacted: it moved on while the summary was written.".into());
+        }
+        if self.inner.undo.staged().is_some() {
+            return Err("The conversation was not compacted: an undo waits for Redo or the next message.".into());
         }
         if summary.trim().is_empty() {
             return Err("The conversation was not compacted: the summary was empty.".into());
@@ -519,6 +531,12 @@ impl Session {
         crate::runtime::get().spawn(async move {
             if unanswered {
                 inner.close_asks().await;
+            }
+            // A staged undo is made final before the next message, whichever way it is sent, so
+            // the model never reads undone turns over files that were put back.
+            if let Err(e) = inner.commit_staged() {
+                inner.finish(End::Failed { kind: event::Failure::Other, message: e });
+                return;
             }
             if let Err(e) = inner.store.append(text.message(text.text.clone())) {
                 inner.finish(End::Failed {
@@ -690,6 +708,28 @@ impl Drop for Session {
 }
 
 impl Inner {
+    /// Makes the staged undo, if any, final: the undone messages leave the conversation.
+    fn commit_staged(&self) -> Result<(), String> {
+        let Some(staged) = self.undo.staged() else { return Ok(()) };
+        let conversation = self.store.snapshot();
+        let prompts: Vec<String> = crate::shown::shown(&conversation)
+            .into_iter()
+            .filter_map(|s| match s.kind {
+                crate::shown::ShownKind::Prompt(_) => s.message_id,
+                _ => None,
+            })
+            .collect();
+        let prompts = match prompts.iter().position(|p| *p == staged.message_id) {
+            Some(at) => prompts[at..].to_vec(),
+            None => Vec::new(),
+        };
+        if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
+            let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
+            self.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+        }
+        self.undo.commit(&prompts)
+    }
+
     /// Ends the turn without running it.
     fn finish(&self, end: End) {
         let mut state = self.state.lock().unwrap();

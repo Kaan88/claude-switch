@@ -188,3 +188,58 @@ fn the_next_prompt_makes_the_undo_final() {
     let (s, _wake) = session(&model, &dir);
     assert_eq!(prompt_ids(&s).len(), 2);
 }
+
+#[test]
+fn a_hand_edit_between_two_undone_turns_is_kept() {
+    let dir = Dir::new("between");
+    let undo = claude_switch_agent::undo::Undo::open(dir.0.join("u"));
+    let f = dir.work().join("f.txt");
+    std::fs::write(&f, "a\n").unwrap();
+    undo.before_change("A", &f).unwrap();
+    std::fs::write(&f, "b\n").unwrap();
+    undo.after_change("A", &f);
+    std::fs::write(&f, "by hand\n").unwrap();
+    undo.before_change("B", &f).unwrap();
+    std::fs::write(&f, "d\n").unwrap();
+    undo.after_change("B", &f);
+    let staged = undo.stage("A", &["A".into(), "B".into()], true).unwrap();
+    assert_eq!(staged.files[0].change, FileChange::Kept);
+    assert_eq!(read(&f).as_deref(), Some("d\n"), "the hand edit is not lost under the undo");
+}
+
+#[test]
+fn sending_makes_a_staged_undo_final_without_asking_first() {
+    let dir = Dir::new("send-commits");
+    let model = two_turns(&dir);
+    let (s, wake) = session(&model, &dir);
+    s.send("first");
+    idle(&s, &wake);
+    s.send("second");
+    idle(&s, &wake);
+    let prompts = prompt_ids(&s);
+    s.stage_undo(&prompts[1], true).unwrap();
+    s.send("third");
+    idle(&s, &wake);
+    assert!(s.staged().is_none());
+    let last = model.model_requests().last().unwrap().json()["messages"].to_string();
+    assert!(!last.contains("second") && last.contains("third"), "{last}");
+}
+
+#[test]
+fn undo_and_compaction_do_not_cross() {
+    let dir = Dir::new("compacted");
+    let model = two_turns(&dir);
+    let (s, wake) = session(&model, &dir);
+    s.send("first");
+    idle(&s, &wake);
+    s.send("second");
+    idle(&s, &wake);
+    let prompts = prompt_ids(&s);
+    // While an undo waits, no compaction.
+    s.stage_undo(&prompts[1], false).unwrap();
+    assert!(s.compact("A summary.", s.version()).unwrap_err().contains("undo"));
+    s.redo(false).unwrap();
+    // After a compaction, no undo to before it.
+    s.compact("A summary.", s.version()).unwrap();
+    assert!(s.stage_undo(&prompts[0], false).unwrap_err().contains("compacted"));
+}

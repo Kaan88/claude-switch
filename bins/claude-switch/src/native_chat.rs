@@ -964,14 +964,14 @@ impl Inner {
                 let mut notice = Vec::new();
                 if !kept.is_empty() {
                     notice.push(format!(
-                        "{} changed after the turn and {} left as {}.",
+                        "{} changed after the turn, or could not be put back, and {} left as {}.",
                         files_named(&kept, &cwd),
                         if kept.len() == 1 { "was" } else { "were" },
                         if kept.len() == 1 { "it is" } else { "they are" },
                     ));
                 }
                 if files {
-                    notice.push("Changes made by commands are not undone.".into());
+                    notice.push("Changes made by commands or by subagents are not undone.".into());
                 }
                 if !notice.is_empty() {
                     self.notice(&notice.join(" "));
