@@ -1935,6 +1935,9 @@ impl AppState {
             .map(|e| if missing && e.id == NEW_DESKTOP { e.enabled(false).text_hint("not installed") } else { e })
             .map(|e| e.group(0))
             .collect();
+        if crate::native_flag::on() {
+            entries.push(Entry::new(NEW_NATIVE, "New native agent tab…").group(0));
+        }
         if self.archive_count != 0 {
             entries.push(Entry::new(REPORT, "Archive summary report…").group(0));
         }
@@ -1949,7 +1952,8 @@ impl AppState {
             if let Some(label) = self.tabs.shown().and_then(crate::tabs::Tab::opencode_chat_action) {
                 entries.push(Entry::new(OPEN_OPENCODE_CHAT, label).group(0));
             }
-            if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat()) {
+            // A native tab's session is not OpenCode's: it has no terminal to open.
+            if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat() && t.native.is_none()) {
                 entries.push(
                     Entry::new(OPEN_OPENCODE_TERMINAL, "Open in terminal")
                         .enabled(tab.opencode_chat_session().is_some())
