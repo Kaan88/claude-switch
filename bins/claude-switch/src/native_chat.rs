@@ -373,6 +373,15 @@ impl Inner {
                     .context_window
                     .filter(|w| *w > 0)
                     .map(|w| ((100 * (u.input + u.output)) as f64 / w as f64).round() as u32);
+                // As OpenCode counts a step: input without the cached part, which is apart.
+                context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
+                    input: u.input.saturating_sub(u.cache_read + u.cache_write),
+                    output: u.output,
+                    reasoning: 0,
+                    cache_read: u.cache_read,
+                    cache_write: u.cache_write,
+                });
+                context.step_model = self.status.model.clone();
                 self.status_changed = true;
             }
             Event::Ask { id, name, input } if name == question::NAME => {

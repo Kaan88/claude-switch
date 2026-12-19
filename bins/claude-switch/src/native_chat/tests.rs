@@ -109,6 +109,9 @@ fn a_new_tab_is_ready_and_empty_and_a_turn_shows_prompt_and_answer() {
     assert!(pane.status.outgoing.is_empty(), "the sent message left the outbox");
     assert_eq!(pane.status.session.as_deref(), Some("native-1"));
     assert_eq!(pane.status.panels.context.tokens, Some(105));
+    let b = pane.status.panels.context.step_breakdown.unwrap();
+    assert_eq!((b.input, b.output, b.cache_read + b.cache_write), (100, 5, 0));
+    assert_eq!(pane.status.panels.context.step_model.as_ref().map(|m| m.id.as_str()), Some("sonnet"));
     assert_eq!(pane.resets, 1, "only the first build is a reset");
 }
 
