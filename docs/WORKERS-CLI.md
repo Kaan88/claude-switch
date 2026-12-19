@@ -51,7 +51,10 @@
    is not checked; a config that cannot be read whole holds the update like
    the Workers file. OpenCode's copy alone stands for the Claude side only
    when the primary account's `.claude.json` was read and names no bridge;
-   a missing one holds the update. Choose Print JSON explicitly to stop using this gate.
+   a missing one holds the update. The native agent's MCP list (Settings ›
+   Native agent) is checked the same way: a server named `cliworkers`, or
+   whose program is the bridge, switched on; the notice names the bridge
+   "registered for Switch's native agent". Choose Print JSON explicitly to stop using this gate.
    Not checked: the gateway, which also links the reader; standalone CLI
    updates, OpenCode project configs, `OPENCODE_CONFIG_DIR`,
    `OPENCODE_CONFIG_CONTENT` and other custom configuration paths,

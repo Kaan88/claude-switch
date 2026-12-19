@@ -93,7 +93,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   shape is read too, and an imported Browse gets `--tools plain` unless it chose. A server's own instructions go at
   the end of its first tool's description). Not checked here, needs his PC: Browse with Chrome and Firefox on
   Windows, screenshots reaching the model, and `handoff` within the 10-minute call limit; Browse's relay belongs in
-  the N9 memory numbers. Next: A5 (workers), then A7 (ChatGPT sign-in: OpenAI's docs first).
+  the N9 memory numbers. A5 (workers: a `run` call of an MCP server whose answer says "started job_…" shows as a job
+  card in the Agents panel, gone with an undone turn; the bridge's state folders include the native MCP list's
+  `WORKERS_STATE_DIR`; the update check reads the native list's bridge like OpenCode's). Left out of A5: state folders
+  set by a project's `.mcp.json` server allowed with `/mcp allow`. Next: A7 (ChatGPT sign-in: OpenAI's docs first).
 - **Flaky agent test** (found 2026-12-19 while building M4 A2). `a_message_sent_the_moment_the_asks_arrive_starts_
   the_next_turn` (crates/agent/tests/write_tools.rs) failed once in seven full runs of the agent's tests on Linux,
   under load, and not in 25 runs of its own file. The failure text was not kept. Look for a race between `send`

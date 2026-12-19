@@ -76,6 +76,32 @@ pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 
+/// The worker jobs that `run` calls of MCP servers started in `shown`, before message `undone`.
+fn worker_runs_of(
+    shown: &[claude_switch_agent::shown::Shown],
+    undone: Option<usize>,
+) -> Vec<crate::opencode_chat::panels::WorkerRun> {
+    use crate::opencode_chat::panels::WorkerRun;
+    use crate::opencode_chat::session::worker_runs::started_jobs;
+    let mut runs: Vec<WorkerRun> = Vec::new();
+    for s in shown.iter().filter(|s| undone.is_none_or(|at| s.message < at)) {
+        let ShownKind::Tool { id, name, input, result: Some((text, false)) } = &s.kind else { continue };
+        if !(name.starts_with(claude_switch_agent::mcp::PREFIX) && name.ends_with("__run")) {
+            continue;
+        }
+        let Some((job, worker)) = started_jobs(text).into_iter().next() else { continue };
+        if runs.iter().any(|r| r.job == job) {
+            continue;
+        }
+        let mut call = claude_switch_core::bridge::WorkerCall::from_input(input);
+        if call.worker.is_none() {
+            call.worker = worker;
+        }
+        runs.push(WorkerRun { job, call: id.clone(), input: call, started: Some(s.created * 1000), state: None });
+    }
+    runs
+}
+
 /// The MCP panel's word for a `.mcp.json` server that waits for `/mcp allow`.
 pub const MCP_NOT_ALLOWED: &str = "not allowed yet";
 
@@ -909,6 +935,19 @@ impl Inner {
         }
     }
 
+    /// The Agents panel's worker jobs: each workers bridge job a `run` call of an MCP server
+    /// started ("started job_… on worker …" in its answer), before a staged undo. The pane reads
+    /// each job's state file (roadmap M4 A5).
+    fn worker_runs(&mut self, shown: &[claude_switch_agent::shown::Shown], undone: Option<usize>) {
+        let runs = worker_runs_of(shown, undone);
+        let same = runs.len() == self.status.panels.workers.len()
+            && runs.iter().zip(&self.status.panels.workers).all(|(a, b)| a.job == b.job && a.call == b.call);
+        if !same {
+            self.status.panels.workers = runs;
+            self.status_changed = true;
+        }
+    }
+
     /// The MCP panel: the tab's servers as they stand, then the folder's that wait for `/mcp allow`.
     fn mcp_panel(&mut self) {
         use claude_switch_agent::mcp::ServerState;
@@ -1142,6 +1181,7 @@ impl Inner {
             self.status_changed = true;
         }
         let has_earlier = cutoff > 0;
+        self.worker_runs(&shown, undone);
         if has_earlier != self.status.has_earlier {
             self.status.has_earlier = has_earlier;
             self.status_changed = true;
