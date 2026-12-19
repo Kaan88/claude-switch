@@ -226,3 +226,58 @@ fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     st.check_native_points(Instant::now());
     assert!(st.native_lives[&id].handover.is_some(), "automatic: started");
 }
+
+#[test]
+fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
+    use claude_switch_agent::fake::Call;
+    let model = FakeModel::start(vec![fake::anthropic_turn(
+        &[],
+        &[Call("b1", "Bash", serde_json::json!({"command": "cargo build"}))],
+        Tokens::default(),
+    )]);
+    let (mut st, id, file) = tab_with_history("asks", &model);
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    // A turn that stops at a question, written to the tab's history file.
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = file.parent().unwrap().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(session.clone(), config, &file, wake).unwrap();
+        s.send("Build it");
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !(s.is_asking() && !s.is_running()) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    // Reopened, the question is shown and, unseen, marks the tab.
+    let id = st.open_native_agent_tab(&dir, Some(saved), None).unwrap();
+    wait(&mut st, "the question", |st| !st.tabs.get(id).unwrap().attention.request_marks().is_empty());
+    let tab = st.tabs.get(id).unwrap();
+    let marks = tab.attention.request_marks();
+    assert_eq!(marks.keys().next().map(|k| k.1.as_str()), Some("b1"));
+    assert!(tab.attention.pending_signal(), "a new question calls for the user");
+    // Seen in front, the mark is saved with the row and a restart does not call it new.
+    let status = tab.opencode_chat.as_ref().unwrap().attention_status().unwrap().clone();
+    st.tabs.get_mut(id).unwrap().attention.chat_status(&status, true);
+    let text = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(text.contains(r#""seen":true"#), "{text}");
+    st.close_tab_now(id);
+    crate::resume_tabs::restore_native_rows(&mut st, &text);
+    let id = st.tabs.list.iter().find(|t| t.native.is_some()).unwrap().id;
+    let asked = |st: &mut AppState| {
+        let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+        pane.attention_status().is_some_and(|s| !s.asks.is_empty())
+    };
+    wait(&mut st, "the question again", asked);
+    let tab = st.tabs.get(id).unwrap();
+    assert!(!tab.attention.pending_signal() && !tab.attention.marked, "the seen question is not new after a restart");
+    assert_eq!(tab.attention.request_marks().values().copied().collect::<Vec<_>>(), vec![true]);
+}

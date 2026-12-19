@@ -146,7 +146,13 @@ impl Session {
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file);
         let tools = Arc::new(Tools::all(Arc::new(Context::new(config.cwd.clone())), config.shell_env_remove.clone()));
-        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state: Arc::default() }) })
+        // Calls that asked before the session was closed ask again: the conversation reopens
+        // paused at them.
+        let asks = crate::approval::pending(&store.snapshot());
+        let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), ..State::default() };
+        events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
+        let state = Arc::new(Mutex::new(state));
+        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state }) })
     }
 
     pub fn id(&self) -> &str {

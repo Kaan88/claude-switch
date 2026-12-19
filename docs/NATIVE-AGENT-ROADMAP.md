@@ -158,7 +158,7 @@ can use. Items inside a milestone are in order.
 | P7 | Provider profiles, model picker, effort variants | 4 |
 | P8 | Pictures in prompts | 1.5 |
 | P9 | Context and cost panel | 1 |
-| P10 | Notifications | 1 |
+| P10 | Notifications (done: questions and turn ends mark the tab; seen marks kept over a restart, and a closed tab's questions ask again) | 1 |
 
 - **Ends when** the owner gives a native tab a job, allows `cargo` once with Always, walks away, and
   is called back only for a real question.
