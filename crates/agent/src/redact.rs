@@ -119,6 +119,7 @@ const WORDS: &[&str] = &[
     "structuredContent",
     "subagent_type",
     "systemNotification",
+    "task-notification",
     "task_type",
     "thinking",
     "thinkingMessage",
