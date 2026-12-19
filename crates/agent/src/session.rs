@@ -254,7 +254,7 @@ impl Session {
             )),
         };
         let undo = Arc::new(crate::undo::Undo::open(undo_dir));
-        let cx = Context::new(config.cwd.clone()).with_undo(undo.clone());
+        let cx = Context::new(config.cwd.clone()).with_undo(undo.clone()).with_rules(config.rules.clone());
         // MCP servers: a subagent shares its parent's; a session with none has none.
         let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
         let mcp = config.shared_mcp.clone().or_else(|| {

@@ -1,0 +1,126 @@
+//! M6: the sandbox for auto mode (decision E11). Linux and macOS; Windows has none yet.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+use claude_switch_agent::sandbox::{self, Sandbox};
+use claude_switch_agent::{Config, Event, Format, Secret, Session};
+use oi_kit_provider_types::conversation::Conversation;
+use serde_json::json;
+
+/// A folder outside the temporary folders, which the sandbox leaves writable.
+fn outside(name: &str) -> PathBuf {
+    let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sandbox-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::canonicalize(p).unwrap()
+}
+
+fn run(sb: &Sandbox, cwd: &Path, script: &str) -> (bool, String) {
+    let mut c = Command::new("bash");
+    c.args(["-c", script]).current_dir(cwd);
+    let out = sandbox::command(sb, c).unwrap().output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+#[test]
+fn the_folder_is_writable_and_the_rest_is_not() {
+    sandbox::available().expect("CI's Linux and macOS have a sandbox");
+    let work = outside("work");
+    let other = outside("other");
+    let sb = Sandbox::for_folder(&work, true);
+    let (ok, text) = run(&sb, &work, "echo in > inside.txt && mkdir -p deep && echo d > deep/x && cat inside.txt");
+    assert!(ok && text.contains("in"), "{text}");
+    let target = other.join("escaped.txt");
+    let (ok, text) = run(&sb, &work, &format!("echo out > '{}'", target.display()));
+    assert!(!ok && !target.exists(), "{text}");
+    // Reading anywhere is fine, and so is the temporary folder.
+    std::fs::write(other.join("readme"), "readable").unwrap();
+    let (ok, text) = run(&sb, &work, &format!("cat '{}' && echo t > \"$(mktemp)\"", other.join("readme").display()));
+    assert!(ok && text.contains("readable"), "{text}");
+    // Removing a file outside is refused too.
+    let (ok, _) = run(&sb, &work, &format!("rm -f '{}'", other.join("readme").display()));
+    assert!(!ok || other.join("readme").exists());
+    assert!(other.join("readme").exists());
+}
+
+#[test]
+fn the_network_is_off_unless_allowed() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+    let work = outside("net");
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port} && echo connected");
+    let (ok, text) = run(&Sandbox::for_folder(&work, false), &work, &script);
+    assert!(!ok && !text.contains("connected"), "{text}");
+    let (ok, text) = run(&Sandbox::for_folder(&work, true), &work, &script);
+    assert!(ok && text.contains("connected"), "{text}");
+}
+
+fn open(model: &FakeModel, cwd: &Path) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = cwd.to_path_buf();
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
+}
+
+fn settle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut all = Vec::new();
+    loop {
+        all.extend(s.drain());
+        if all.iter().any(|e| matches!(e, Event::Idle(_))) || (s.is_asking() && !s.is_running()) {
+            all.extend(s.drain());
+            return all;
+        }
+        assert!(Instant::now() < deadline, "{all:?}");
+        let _ = wake.recv_timeout(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn auto_mode_runs_commands_unasked_in_the_sandbox_and_asks_to_leave_it() {
+    let work = outside("auto");
+    let other = outside("auto-other");
+    let escaped = other.join("escaped.txt");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("t1", "Bash", json!({"command": "echo made > made.txt"}))], Tokens::default()),
+        fake::anthropic_turn(
+            &[],
+            &[Call("t2", "Bash", json!({"command": format!("echo x > '{}'", escaped.display())}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call(
+                "t3",
+                "Bash",
+                json!({"command": format!("echo x > '{}'", escaped.display()), "outside_sandbox": true}),
+            )],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &work);
+    s.rules().write().unwrap().auto = true;
+    s.send("go");
+    let events = settle(&s, &wake);
+    let asks: Vec<_> =
+        events.iter().filter_map(|e| if let Event::Ask { id, .. } = e { Some(id.clone()) } else { None }).collect();
+    assert_eq!(asks, vec!["t3".to_owned()], "{events:?}");
+    assert!(work.join("made.txt").exists(), "the first ran unasked in the folder");
+    assert!(!escaped.exists(), "the second was kept in by the sandbox");
+}

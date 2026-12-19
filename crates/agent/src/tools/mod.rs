@@ -51,6 +51,8 @@ pub struct Context {
     undo: Option<Arc<crate::undo::Undo>>,
     /// The prompt whose turn the tools run in (its message id).
     anchor: Mutex<Option<String>>,
+    /// The session's rules: whether the tab is in auto mode, so Bash runs sandboxed.
+    rules: Option<crate::rules::SharedRules>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -69,7 +71,29 @@ impl Stamp {
 
 impl Context {
     pub fn new(cwd: PathBuf) -> Context {
-        Context { cwd, read: Mutex::default(), shells: Arc::default(), undo: None, anchor: Mutex::default() }
+        Context {
+            cwd,
+            read: Mutex::default(),
+            shells: Arc::default(),
+            undo: None,
+            anchor: Mutex::default(),
+            rules: None,
+        }
+    }
+
+    pub fn with_rules(mut self, rules: crate::rules::SharedRules) -> Context {
+        self.rules = Some(rules);
+        self
+    }
+
+    /// The sandbox a Bash call runs in: the tab's in auto mode, unless the call asked to run
+    /// outside it (and so was asked about). None outside auto mode, or where there is no sandbox.
+    pub fn sandbox_for(&self, input: &serde_json::Map<String, Value>) -> Option<crate::sandbox::Sandbox> {
+        let rules = self.rules.as_ref()?.read().unwrap();
+        if !rules.auto || flag(input, bash::OUTSIDE) == Some(true) || crate::sandbox::available().is_err() {
+            return None;
+        }
+        Some(crate::sandbox::Sandbox::for_folder(&self.cwd, rules.auto_network))
     }
 
     pub fn with_undo(mut self, undo: Arc<crate::undo::Undo>) -> Context {

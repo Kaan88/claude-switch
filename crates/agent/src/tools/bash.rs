@@ -16,18 +16,32 @@ pub const MAX_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_OUTPUT: usize = 30_000;
 
 pub const NAME: &str = "Bash";
+/// The input field that asks to run a command outside auto mode's sandbox.
+pub const OUTSIDE: &str = "outside_sandbox";
+
+const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and the temporary folders can be written, and the network is off unless the user \
+     allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
+     say why in description; the user is asked first.";
 
 pub fn description() -> &'static str {
-    if cfg!(windows) {
-        "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
-         Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
-         Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not commands, to \
-         read and search files."
-    } else {
-        "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
-         600000). Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not \
-         commands, to read and search files."
-    }
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let base = if cfg!(windows) {
+            "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
+             Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
+             Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not commands, to \
+             read and search files."
+        } else {
+            "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
+             600000). Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not \
+             commands, to read and search files."
+        };
+        // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
+        // the same when the user flips it.
+        if crate::sandbox::available().is_ok() { format!("{base}{SANDBOX_NOTE}") } else { base.to_owned() }
+    })
+    .as_str()
 }
 
 pub fn schema() -> Value {
@@ -40,6 +54,10 @@ pub fn schema() -> Value {
             "run_in_background": {
                 "type": "boolean",
                 "description": "Start it and answer at once with an ID; read its output with BashOutput, end it with KillShell"
+            },
+            "outside_sandbox": {
+                "type": "boolean",
+                "description": "In auto mode only: run outside the sandbox; the user is asked first"
             }
         },
         "required": ["command"],
@@ -50,16 +68,13 @@ pub fn schema() -> Value {
 /// Runs the command. Dropping the future ends the process tree.
 pub async fn run(cx: &Context, input: &serde_json::Map<String, Value>, env_remove: &[String]) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
+    let sandbox = cx.sandbox_for(input);
     if super::flag(input, "run_in_background") == Some(true) {
-        return cx.shells.start(cx, &command, string(input, "description"), env_remove);
+        return cx.shells.start(cx, &command, string(input, "description"), env_remove, sandbox.as_ref());
     }
     let timeout =
         Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
-    let mut cmd = shell(&command);
-    cmd.current_dir(&cx.cwd).stdin(Stdio::null());
-    for key in env_remove {
-        cmd.env_remove(key);
-    }
+    let mut cmd = prepared(cx, &command, env_remove, sandbox.as_ref())?;
     let (reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
@@ -109,6 +124,25 @@ struct EndOnDrop(Arc<tree::Tree>);
 impl Drop for EndOnDrop {
     fn drop(&mut self) {
         self.0.end();
+    }
+}
+
+/// The shell for `command` in the tab's folder, with no input, the session's variables taken out,
+/// and inside `sandbox` when there is one.
+pub(crate) fn prepared(
+    cx: &Context,
+    command: &str,
+    env_remove: &[String],
+    sandbox: Option<&crate::sandbox::Sandbox>,
+) -> Result<Command, String> {
+    let mut cmd = shell(command);
+    cmd.current_dir(&cx.cwd).stdin(Stdio::null());
+    for key in env_remove {
+        cmd.env_remove(key);
+    }
+    match sandbox {
+        Some(s) => crate::sandbox::command(s, cmd),
+        None => Ok(cmd),
     }
 }
 

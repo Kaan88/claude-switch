@@ -23,6 +23,12 @@ pub struct Rules {
     paths: Vec<(String, GlobMatcher)>,
     /// Write and Edit run unasked anywhere inside the tab's folder (the tab's own switch).
     pub folder_edits: bool,
+    /// Auto mode (decision E11): commands run unasked inside the sandbox, and Write and Edit
+    /// unasked inside the folder. A dangerous command, and one asked to run outside the sandbox,
+    /// still ask.
+    pub auto: bool,
+    /// The network is on inside the sandbox.
+    pub auto_network: bool,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -110,12 +116,15 @@ impl Rules {
                 if checked.dangerous {
                     return false;
                 }
+                if self.auto && input[bash::OUTSIDE].as_bool() != Some(true) && crate::sandbox::available().is_ok() {
+                    return true;
+                }
                 let Some(commands) = checked.commands else { return false };
                 commands.iter().all(|words| self.commands.iter().any(|prefix| starts_with(shell, words, prefix)))
             }
             "Write" | "Edit" => {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
-                self.folder_edits || self.paths.iter().any(|(_, m)| m.is_match(&rel))
+                self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
             _ => false,
         }

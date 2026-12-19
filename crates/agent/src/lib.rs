@@ -21,6 +21,7 @@ pub mod prompt;
 pub mod provider;
 pub mod rules;
 pub mod runtime;
+pub mod sandbox;
 pub mod session;
 pub mod shown;
 pub mod skills;

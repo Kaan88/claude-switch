@@ -107,12 +107,9 @@ impl Shells {
         command: &str,
         description: Option<&str>,
         env_remove: &[String],
+        sandbox: Option<&crate::sandbox::Sandbox>,
     ) -> Output {
-        let mut cmd = bash::shell(command);
-        cmd.current_dir(&cx.cwd).stdin(std::process::Stdio::null());
-        for key in env_remove {
-            cmd.env_remove(key);
-        }
+        let mut cmd = bash::prepared(cx, command, env_remove, sandbox)?;
         let (reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
         let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
         cmd.stdout(writer).stderr(writer2);
