@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 and N1 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 to N2 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -325,6 +325,14 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 - **CI:** round trip (write, load, same conversation); a torn last line is dropped, not fatal; the
   file read by `C/transcript` decodes to the expected `Item`s and by `Handover::read` to the
   expected prompts, files and commands; append only (a test fails on any rewrite).
+- **Outcome (2026-12-19).** `history.rs`: one append-only JSONL file per session in Claude Code's
+  record shape, with a `native` sidecar on each record that holds what that shape cannot (the
+  model's own block order and ids), so a reload gives back the same conversation. Hidden messages
+  and changes (approval answers, replaced messages) are records of type `native-agent`, which
+  Switch's reader skips. `usage` is written as Claude Code does (input without cache reads and
+  writes), so the token counts read the same as a Claude session's. Six tests; `Reader` and
+  `Handover::read` read the file unchanged. The file's place under the settings folder comes with
+  the tab (N7).
 
 ### N3. Read, Grep, Glob (2 days)
 
