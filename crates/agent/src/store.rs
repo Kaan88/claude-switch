@@ -109,6 +109,17 @@ impl Store {
         Ok(())
     }
 
+    /// Puts `conversation` in place of the stored one (an undo made final), saved as a change.
+    pub fn replace(&self, conversation: Conversation) -> Result<()> {
+        let effect = ConversationEffect::ReplaceConversation(conversation);
+        if let Some(h) = &self.history {
+            h.change(&effect)?;
+        }
+        apply(&mut self.conversation.lock().unwrap(), &effect);
+        self.changed();
+        Ok(())
+    }
+
     /// Writes the messages of one step, each whole, the usage on the assistant message it is for.
     fn write(&self, batch: &mut Vec<(Message, Option<ProviderUsage>)>) -> Result<()> {
         if let Some(h) = &self.history {

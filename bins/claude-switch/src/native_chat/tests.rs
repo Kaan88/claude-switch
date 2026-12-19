@@ -265,6 +265,95 @@ fn a_background_shell_shows_in_the_shells_panel_until_it_is_ended() {
 }
 
 #[test]
+fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
+    let dir = tempfile_dir("undo");
+    let made = dir.join("made.txt");
+    let model = FakeModel::start(vec![
+        answer("Hello."),
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": made.to_string_lossy(), "content": "x\n"}))],
+            Tokens::default(),
+        ),
+        answer("Made it."),
+        answer("Fresh start."),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    config.rules = claude_switch_agent::rules::Rules::new(&[], &[], true).shared();
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane.send(1, "msg-1", "Say hello");
+    pane.until("first", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty() && p.items.len() >= 2);
+    pane.send(2, "msg-2", "Make a file");
+    pane.until("second", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty() && made.exists());
+    let second = pane
+        .items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Prompt { text, uuid: Some(id), .. } if text == "Make a file" => Some(id.clone()),
+            _ => None,
+        })
+        .expect("prompts carry their message id");
+    let shown = pane.items.len();
+
+    assert!(pane.port.send(Command::RevertStage { message_id: second.clone(), files: true }));
+    pane.until("staged", |p| p.status.revert.is_some());
+    let revert = pane.status.revert.clone().unwrap();
+    assert_eq!((revert.message_id.as_str(), revert.hidden_messages), (second.as_str(), 1));
+    assert_eq!(revert.files.len(), 1);
+    assert_eq!((revert.files[0].file.as_str(), revert.files[0].status.as_str()), ("made.txt", "deleted"));
+    assert!(!made.exists());
+    assert!(
+        pane.items.len() < shown
+            && pane.items.values().all(|i| !matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Make a file"))
+    );
+    assert!(pane.status.notice.as_deref().unwrap_or_default().contains("commands are not undone"));
+
+    assert!(pane.port.send(Command::RevertClear { expected: revert.clone(), restore_files: true }));
+    pane.drain();
+    assert!(pane.status.revert.is_none() && made.exists());
+    assert_eq!(pane.items.len(), shown);
+
+    assert!(pane.port.send(Command::RevertStage { message_id: second, files: true }));
+    pane.until("staged again", |p| p.status.revert.is_some());
+    let expected = pane.status.revert.clone().unwrap();
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 3,
+        id: "msg-3".into(),
+        text: "Start over".into(),
+        expected,
+    }));
+    pane.until("third", |p| {
+        p.status.run == RunState::Idle
+            && p.status.outgoing.is_empty()
+            && p.items
+                .values()
+                .any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown == "Fresh start."))
+    });
+    assert!(pane.status.revert.is_none() && !made.exists());
+    let prompts: Vec<_> = pane
+        .items
+        .values()
+        .filter_map(|i| match &i.kind {
+            ItemKind::Prompt { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, ["Say hello", "Start over"]);
+}
+
+#[test]
 fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     let dir = tempfile_dir("edit");
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();

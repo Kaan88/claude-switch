@@ -19,11 +19,13 @@ use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCar
 use crate::opencode_chat::panels::{ChildState, McpLoadState, Shell, TodoItem, TodoStatus};
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo, ModelRef,
-    Outgoing, PermissionAsk, Port, PromptText, RunState, SendState, SessionCheck, SessionList, SessionSummary,
-    SessionTarget, Status, Step, StepKind, Update,
+    Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState, SessionCheck,
+    SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Update,
 };
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
+use claude_switch_agent::undo::{FileChange, Staged};
+use std::path::{Path, PathBuf};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -54,7 +56,7 @@ type Listed = Arc<Mutex<Option<(u64, Vec<SessionSummary>)>>>;
 pub const PAGE_PROMPTS: usize = 40;
 
 /// The built-in slash commands a native tab answers.
-pub const CLIENT_COMMANDS: &[&str] = &["model", "sessions"];
+pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
@@ -88,6 +90,8 @@ struct Inner {
     pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
+    /// An undo asked for while a turn ran: staged once the turn is over.
+    pending_undo: Option<(String, bool)>,
     /// How many pages of prompts are drawn, from the newest (Earlier adds one).
     pages: usize,
     /// Prompts in a page: `PAGE_PROMPTS`, fewer in tests.
@@ -148,6 +152,7 @@ impl NativePort {
             ..Status::default()
         };
         status.title = session.title();
+        status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.mcp = McpLoadState::Ready(Vec::new());
         status.panels.context.limit = context_window;
@@ -167,6 +172,7 @@ impl NativePort {
             context_window,
             meter,
             pages: 1,
+            pending_undo: None,
             page: PAGE_PROMPTS,
             lister: None,
             listed: Arc::new(Mutex::new(None)),
@@ -386,7 +392,51 @@ impl Inner {
                     self.notice(NOT_HERE);
                 }
             },
-            Command::SendCommitRevert { operation, id, text, .. } => self.refuse(operation, &id, text),
+            Command::SendCommitRevert { operation, id, text, expected } => {
+                self.ack(operation);
+                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
+                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
+                    self.early.push(Update::PutBack { id, text });
+                    return;
+                }
+                match self.session.commit_undo() {
+                    Ok(()) => {
+                        self.status.revert = None;
+                        self.status_changed = true;
+                        // The undone prompts left the conversation: the outbox counts from here.
+                        self.prompts =
+                            self.session.shown().iter().filter(|s| matches!(s.kind, ShownKind::Prompt(_))).count();
+                        self.send_text(id, text);
+                    }
+                    Err(e) => {
+                        self.notice(&e);
+                        self.early.push(Update::PutBack { id, text });
+                    }
+                }
+            }
+            Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
+            Command::RevertClear { expected, restore_files } => {
+                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
+                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
+                    return;
+                }
+                match self.session.redo(restore_files) {
+                    Ok(left) => {
+                        self.status.revert = None;
+                        self.built = self.built.map(|_| u64::MAX);
+                        self.status_changed = true;
+                        if !left.is_empty() {
+                            self.notice(&format!(
+                                "{} changed after the undo and {} left as {}.",
+                                files_named(&left, self.session.cwd()),
+                                if left.len() == 1 { "was" } else { "were" },
+                                if left.len() == 1 { "it is" } else { "they are" },
+                            ));
+                        }
+                    }
+                    Err(e) => self.notice(&e),
+                }
+            }
             Command::Model(m) => {
                 if self.status.model.as_ref() != Some(&m) {
                     if self.session.is_running() || self.session.is_asking() {
@@ -405,7 +455,7 @@ impl Inner {
                 self.status.earlier_result += 1;
                 self.status_changed = true;
             }
-            Command::Agent(_) | Command::RevertStage { .. } | Command::RevertClear { .. } => self.notice(NOT_HERE),
+            Command::Agent(_) => self.notice(NOT_HERE),
             // Nothing to retry, start or refresh.
             _ => {}
         }
@@ -518,6 +568,9 @@ impl Inner {
             }
             Event::Idle(end) => {
                 self.status.run = RunState::Idle;
+                if let Some((message_id, files)) = self.pending_undo.take() {
+                    self.stage_undo(message_id, files);
+                }
                 let full = matches!(end, End::Failed { kind: Failure::ContextFull, .. });
                 self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
                 self.status.asks.clear();
@@ -572,6 +625,11 @@ impl Inner {
         for e in self.session.drain() {
             self.event(e);
         }
+        // An undo waits for the turn's end, which may come with no event left to say so.
+        if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {
+            let (message_id, files) = self.pending_undo.take().unwrap();
+            self.stage_undo(message_id, files);
+        }
         let listed = self.listed.lock().unwrap().take();
         if let Some((request, rows)) = listed {
             self.known = rows.clone();
@@ -617,6 +675,45 @@ impl Inner {
     }
 
     /// The items again when the conversation or the streamed text changed.
+    /// Undo to prompt `message_id`: a turn that runs is stopped first, and the undo is staged
+    /// once it is over.
+    fn stage_undo(&mut self, message_id: String, files: bool) {
+        if self.session.is_running() || self.session.is_asking() {
+            self.pending_undo = Some((message_id.clone(), files));
+            self.status.revert_busy = Some(RevertBusy::Interrupting { message_id });
+            self.status_changed = true;
+            self.stop();
+            return;
+        }
+        self.status.revert_busy = None;
+        self.status_changed = true;
+        match self.session.stage_undo(&message_id, files) {
+            Ok(staged) => {
+                let cwd = self.session.cwd().to_path_buf();
+                self.status.revert = Some(revert_info(&staged, &cwd, 0));
+                self.built = self.built.map(|_| u64::MAX);
+                let kept: Vec<PathBuf> =
+                    staged.files.iter().filter(|f| f.change == FileChange::Kept).map(|f| f.path.clone()).collect();
+                let mut notice = Vec::new();
+                if !kept.is_empty() {
+                    notice.push(format!(
+                        "{} changed after the turn and {} left as {}.",
+                        files_named(&kept, &cwd),
+                        if kept.len() == 1 { "was" } else { "were" },
+                        if kept.len() == 1 { "it is" } else { "they are" },
+                    ));
+                }
+                if files {
+                    notice.push("Changes made by commands are not undone.".into());
+                }
+                if !notice.is_empty() {
+                    self.notice(&notice.join(" "));
+                }
+            }
+            Err(e) => self.notice(&e),
+        }
+    }
+
     /// The Shells panel: the session's background shells, as they stand.
     fn shells(&mut self) {
         let shells: Vec<Shell> = self
@@ -654,6 +751,18 @@ impl Inner {
             .rev()
             .nth(self.pages * self.page - 1)
             .map_or(0, |s| s.message);
+        // A staged undo hides its prompt and all that follows.
+        let undone = self.status.revert.as_ref().and_then(|r| {
+            shown.iter().find(|s| s.message_id.as_deref() == Some(r.message_id.as_str())).map(|s| s.message)
+        });
+        let hidden = undone
+            .map_or(0, |at| shown.iter().filter(|s| s.message >= at && matches!(s.kind, ShownKind::Prompt(_))).count());
+        if let Some(r) = &mut self.status.revert
+            && r.hidden_messages != hidden
+        {
+            r.hidden_messages = hidden;
+            self.status_changed = true;
+        }
         let has_earlier = cutoff > 0;
         if has_earlier != self.status.has_earlier {
             self.status.has_earlier = has_earlier;
@@ -674,7 +783,7 @@ impl Inner {
                 prompts += 1;
             }
             next = next.max(s.message + 1);
-            if s.message < cutoff {
+            if s.message < cutoff || undone.is_some_and(|at| s.message >= at) {
                 continue;
             }
             let id = ItemId { offset: s.message as u64, block: s.block };
@@ -763,6 +872,36 @@ impl Inner {
     }
 }
 
+/// The pane's view of a staged undo: its prompt and what it did to each file.
+fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
+    RevertInfo {
+        message_id: staged.message_id.clone(),
+        part_id: None,
+        snapshot: None,
+        files: staged
+            .files
+            .iter()
+            .map(|f| RevertFile {
+                file: f.path.strip_prefix(cwd).unwrap_or(&f.path).display().to_string(),
+                additions: f.additions,
+                deletions: f.deletions,
+                status: f.change.word().to_owned(),
+            })
+            .collect(),
+        hidden_messages: hidden,
+    }
+}
+
+/// "a.rs", "a.rs and b.rs" or "3 files", as a sentence names them.
+fn files_named(paths: &[PathBuf], cwd: &Path) -> String {
+    let name = |p: &PathBuf| p.strip_prefix(cwd).unwrap_or(p).display().to_string();
+    match paths {
+        [one] => name(one),
+        [a, b] => format!("{} and {}", name(a), name(b)),
+        more => format!("{} files", more.len()),
+    }
+}
+
 /// The model's questions as the pane's form: one field per question, keyed `q0`, `q1`, ..., each
 /// with its choices and room for the user's own answer.
 fn form_ask(key: AskKey, questions: &[Question]) -> FormAsk {
@@ -829,7 +968,8 @@ fn item(s: &Shown, running: bool) -> Item {
     let kind = match &s.kind {
         ShownKind::Prompt(text) => ItemKind::Prompt {
             text: text.clone(),
-            uuid: None,
+            // Undo goes to a prompt by its message id.
+            uuid: s.message_id.clone(),
             pastes: Vec::new(),
             pictures: Vec::new(),
             synthetic: false,

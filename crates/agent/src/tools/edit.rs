@@ -60,7 +60,9 @@ impl Handler for Edit {
             out.extend_from_slice(b"\xEF\xBB\xBF");
         }
         out.extend_from_slice(changed.as_bytes());
+        cx.before_change(&path)?;
         write_atomic(&path, &out)?;
+        cx.after_change(&path);
         cx.note_read(&path);
         Ok(if count == 1 {
             format!("Edited {}.", shown(&path))

@@ -198,6 +198,14 @@ can use. Items inside a milestone are in order.
   the Shells panel while it runs and after, and ends with its session. Stop leaves it running, as
   Claude Code does. A shell has no Stop button in the panel yet.
 - **E1 chosen:** copies of edited files (owner, 2026-12-19).
+- **S3 done:** before Write or Edit first changes a file in a prompt's turn, the file as it was is
+  kept in `<session>.undo/` beside the history. `/undo` and Undo on a prompt hide it and what
+  follows and put the files back as they were before the earliest undone turn; a file the turn made
+  is removed. A file changed since (by hand or a command) is left as it is and named. Redo puts back
+  what the undo replaced, unless changed since, and works after a restart. The next prompt makes it
+  final: the undone messages leave the conversation through a `replace` record. Changes made by
+  commands are not undone, and the notice says so. Switch's own transcript reader does not read the
+  `replace` record, so a list row's first prompt can still be an undone one.
 - S3 is the item most able to lose work. Its tests come first: a file changed by hand between the
   turn and the undo is never overwritten without saying so; Redo after a restart; a file the turn
   created is removed, one it deleted comes back.
