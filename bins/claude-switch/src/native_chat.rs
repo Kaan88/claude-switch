@@ -16,7 +16,10 @@ use claude_switch_agent::shown::{Shown, ShownKind};
 use claude_switch_agent::{Answer, End, Event, Failure, Session};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
 
-use crate::opencode_chat::panels::{ChildState, McpLoadState, Shell, TodoItem, TodoStatus};
+use crate::opencode_chat::panels::{
+    ChildState, DiffLoadState, FileDiffItem, FileDiffStatus, MAX_DIFF_FILES, MAX_PATCH_BYTES, McpLoadState, Shell,
+    TodoItem, TodoStatus,
+};
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo, ModelRef,
     Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState, SessionCheck,
@@ -156,7 +159,7 @@ impl NativePort {
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.mcp = McpLoadState::Ready(Vec::new());
         status.panels.context.limit = context_window;
-        let inner = Inner {
+        let mut inner = Inner {
             session,
             status,
             status_changed: true,
@@ -179,6 +182,7 @@ impl NativePort {
             known: Vec::new(),
             wake: wake.clone(),
         };
+        inner.turn_diff();
         NativePort { inner: Mutex::new(inner), wake }
     }
 }
@@ -424,6 +428,7 @@ impl Inner {
                     Ok(left) => {
                         self.status.revert = None;
                         self.built = self.built.map(|_| u64::MAX);
+                        self.turn_diff();
                         self.status_changed = true;
                         if !left.is_empty() {
                             self.notice(&format!(
@@ -456,6 +461,7 @@ impl Inner {
                 self.status_changed = true;
             }
             Command::Agent(_) => self.notice(NOT_HERE),
+            Command::RefreshDiff => self.turn_diff(),
             // Nothing to retry, start or refresh.
             _ => {}
         }
@@ -568,6 +574,7 @@ impl Inner {
             }
             Event::Idle(end) => {
                 self.status.run = RunState::Idle;
+                self.turn_diff();
                 if let Some((message_id, files)) = self.pending_undo.take() {
                     self.stage_undo(message_id, files);
                 }
@@ -692,6 +699,7 @@ impl Inner {
                 let cwd = self.session.cwd().to_path_buf();
                 self.status.revert = Some(revert_info(&staged, &cwd, 0));
                 self.built = self.built.map(|_| u64::MAX);
+                self.turn_diff();
                 let kept: Vec<PathBuf> =
                     staged.files.iter().filter(|f| f.change == FileChange::Kept).map(|f| f.path.clone()).collect();
                 let mut notice = Vec::new();
@@ -711,6 +719,45 @@ impl Inner {
                 }
             }
             Err(e) => self.notice(&e),
+        }
+    }
+
+    /// The Files panel: what the newest prompt's turn changed, from the files kept for undo.
+    fn turn_diff(&mut self) {
+        let cwd = self.session.cwd().to_path_buf();
+        let items: Vec<FileDiffItem> = self
+            .session
+            .turn_diff()
+            .into_iter()
+            .take(MAX_DIFF_FILES)
+            .map(|f| {
+                let more = f.patch.len() > MAX_PATCH_BYTES;
+                let mut patch = f.patch;
+                if more {
+                    let mut end = MAX_PATCH_BYTES;
+                    while !patch.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    patch.truncate(end);
+                }
+                FileDiffItem {
+                    file: f.path.strip_prefix(&cwd).unwrap_or(&f.path).display().to_string(),
+                    patch,
+                    additions: f.additions,
+                    deletions: f.deletions,
+                    status: match f.change {
+                        FileChange::Recreated => FileDiffStatus::Added,
+                        FileChange::Removed => FileDiffStatus::Deleted,
+                        _ => FileDiffStatus::Modified,
+                    },
+                    more,
+                }
+            })
+            .collect();
+        let diff = DiffLoadState::Ready(items);
+        if diff != self.status.panels.diff {
+            self.status.panels.diff = diff;
+            self.status_changed = true;
         }
     }
 

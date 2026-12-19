@@ -206,6 +206,9 @@ can use. Items inside a milestone are in order.
   final: the undone messages leave the conversation through a `replace` record. Changes made by
   commands are not undone, and the notice says so. Switch's own transcript reader does not read the
   `replace` record, so a list row's first prompt can still be an undone one.
+- **S4 done:** the Files panel shows what the newest prompt's turn changed, from the files kept for
+  undo against the files now, as unified patches. It is read at each turn's end, on Refresh, and
+  after an undo or redo. Changes made by commands are not in it.
 - S3 is the item most able to lose work. Its tests come first: a file changed by hand between the
   turn and the undo is never overwritten without saying so; Redo after a restart; a file the turn
   created is removed, one it deleted comes back.

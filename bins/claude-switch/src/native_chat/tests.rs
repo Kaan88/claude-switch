@@ -354,6 +354,59 @@ fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
 }
 
 #[test]
+fn the_files_panel_shows_what_the_newest_turn_changed() {
+    let dir = tempfile_dir("turndiff");
+    let file = dir.join("notes.txt");
+    let path = file.to_string_lossy().into_owned();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": path, "content": "one\ntwo\n"}))],
+            Tokens::default(),
+        ),
+        answer("Made."),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e1", "Edit", json!({"file_path": path, "old_string": "two", "new_string": "three"}))],
+            Tokens::default(),
+        ),
+        answer("Changed."),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    config.rules = claude_switch_agent::rules::Rules::new(&[], &[], true).shared();
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    assert_eq!(pane.status.panels.diff, DiffLoadState::Ready(Vec::new()));
+    let files = |p: &Pane| match &p.status.panels.diff {
+        DiffLoadState::Ready(items) => items.clone(),
+        other => panic!("{other:?}"),
+    };
+    pane.send(1, "msg-1", "Make notes");
+    pane.until("made", |p| p.status.run == RunState::Idle && !files(p).is_empty());
+    let made = files(&pane);
+    assert_eq!((made[0].file.as_str(), made[0].status, made[0].additions), ("notes.txt", FileDiffStatus::Added, 2));
+    assert_eq!(made[0].patch, "@@ -0,0 +1,2 @@\n+one\n+two\n");
+    pane.send(2, "msg-2", "Change them");
+    pane.until("changed", |p| {
+        p.status.run == RunState::Idle && files(p).first().is_some_and(|f| f.status == FileDiffStatus::Modified)
+    });
+    let changed = files(&pane);
+    assert_eq!((changed[0].additions, changed[0].deletions), (1, 1));
+    assert!(changed[0].patch.contains("-two\n+three\n"), "{}", changed[0].patch);
+}
+
+#[test]
 fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     let dir = tempfile_dir("edit");
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();

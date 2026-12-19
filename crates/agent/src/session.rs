@@ -136,6 +136,17 @@ impl Prompt {
     }
 }
 
+/// One file in the turn diff. `change` reads as what the turn did: `Recreated` is added,
+/// `Removed` deleted, `Restored` modified (see [`crate::undo::FileChange::word`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFile {
+    pub path: std::path::PathBuf,
+    pub change: crate::undo::FileChange,
+    pub patch: String,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
 /// The user's answer to a call that asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
@@ -259,6 +270,39 @@ impl Session {
 
     pub fn id(&self) -> &str {
         &self.inner.id
+    }
+
+    /// What the newest prompt's turn did to files: each file Write or Edit changed, with its
+    /// patch from before the turn to now (the Files panel's turn diff).
+    pub fn turn_diff(&self) -> Vec<TurnFile> {
+        let Some(anchor) =
+            crate::shown::shown(&self.inner.store.snapshot()).into_iter().rev().find_map(|s| match s.kind {
+                crate::shown::ShownKind::Prompt(_) => s.message_id,
+                _ => None,
+            })
+        else {
+            return Vec::new();
+        };
+        self.inner
+            .undo
+            .turn_files(&anchor)
+            .into_iter()
+            .filter_map(|(path, before)| {
+                let now = std::fs::read(&path).ok();
+                if now == before {
+                    return None;
+                }
+                let text =
+                    |b: &Option<Vec<u8>>| b.as_deref().map(String::from_utf8_lossy).unwrap_or_default().into_owned();
+                let (patch, additions, deletions) = crate::diff::unified(&text(&before), &text(&now));
+                let change = match (&before, &now) {
+                    (None, _) => crate::undo::FileChange::Recreated,
+                    (_, None) => crate::undo::FileChange::Removed,
+                    _ => crate::undo::FileChange::Restored,
+                };
+                Some(TurnFile { path, change, patch, additions, deletions })
+            })
+            .collect()
     }
 
     /// The staged undo, if any: the prompt it undid to and what it did to the files.

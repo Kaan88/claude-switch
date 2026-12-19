@@ -5,6 +5,7 @@
 mod approval;
 pub mod command_safety;
 pub mod config;
+pub mod diff;
 pub mod event;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
