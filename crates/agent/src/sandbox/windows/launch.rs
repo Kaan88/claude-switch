@@ -59,6 +59,15 @@ pub fn run(folder: &Path, network: bool, command: &[OsString], trial: bool) -> R
         }
         let mut code = 1;
         GetExitCodeProcess(child.0.0, &mut code);
+        if code == super::NOT_STARTED as u32
+            && let Some((_, _, socket)) = probe
+        {
+            socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+            match socket.recv_from(&mut [0; 8]) {
+                Ok(_) => eprintln!("The launcher received a UDP datagram."),
+                Err(e) => eprintln!("Launcher UDP queue after refusal: {e}"),
+            }
+        }
         Ok(code as i32)
     }
 }

@@ -47,7 +47,9 @@ pub fn verify(port: u16) -> Res<()> {
             let Ok(udp) = UdpSocket::bind(local(source)) else { continue };
             udp.set_write_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
             refused(tcp.connect_timeout(&at.into(), Duration::from_secs(2)), "TCP")?;
-            return refused(udp.send_to(b"x", at).map(drop), "UDP");
+            // A connectionless send can return success even when WFP drops the
+            // datagram. Ask for a connected endpoint and require an explicit denial.
+            return refused(udp.connect(at).and_then(|()| udp.send(b"x")).map(drop), "UDP");
         }
         Err("no local source port available for the network check".into())
     })
@@ -58,7 +60,7 @@ fn refused(result: std::io::Result<()>, what: &str) -> Res<()> {
     match result {
         Err(e) if e.raw_os_error() == Some(WSAEACCES) => Ok(()),
         Err(e) => Err(format!("the network block cannot be checked ({what}: {e})")),
-        Ok(()) => Err(format!("the network block is not in force ({what} worked)")),
+        Ok(()) => Err(format!("Windows did not confirm blocking {what}")),
     }
 }
 
