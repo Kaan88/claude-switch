@@ -508,6 +508,42 @@ OpenCode, on the same work?
   suspects are the embedded catalogue, per-pass copies of the conversation in the loader, and
   unbounded tool results kept in memory; each has a known cut.
 
+### Steps on the owner's PC
+
+Built: `tools/agent-mem.ps1` (samples a process and everything under it every 2 s into a CSV and
+prints peak and median of private bytes and working set) and `tools/agent-mem/task.md` (the
+task). Not yet run on Windows: written in a cloud session without PowerShell.
+
+1. Build the release once: `cargo build --release --locked -p claude-switch`. Clone this
+   repository at a fixed commit into a scratch folder for the task (the same commit every run).
+2. Settings › Native agent (start Switch with `--native-agent`): add the gateway's Claude endpoint
+   (Anthropic format), Read models, Test. Point OpenCode at the same gateway and model.
+3. **Baseline:** start Switch with no agent tab and run
+   `./tools/agent-mem.ps1 -Name claude-switch -Label baseline -Seconds 120`. Note the private
+   bytes median: it is subtracted from every native figure.
+4. **Native, three runs:** each from a fresh start of Switch. Start
+   `./tools/agent-mem.ps1 -Name claude-switch -Label native-N -Seconds 900`, open one native tab
+   on the scratch clone, wait 30 s (point 2), paste `task.md`, allow the edits and the
+   `cargo check` when asked, then leave it idle 5 minutes (point 4). For point 5, open a second and
+   a third native tab and give each the same task.
+5. **OpenCode, three runs:** the same with `-Name opencode` (the server and everything under it)
+   and an OpenCode chat tab, on the same clone and model.
+6. **Long session (point 6):** in one native tab and one OpenCode tab, keep giving follow-up tasks
+   until about 150 tool calls or the handover point, sampling the whole time.
+7. Attach the CSVs to the N9 pull request and fill the table below from the printed summaries:
+   native figures minus the baseline, OpenCode's as they are.
+
+| Point | Native private MB (peak / median) | OpenCode private MB (peak / median) |
+|---|---|---|
+| 2 one tab idle | | |
+| 3 during the task | | |
+| 4 idle after 5 min | | |
+| 5 each extra tab | | |
+| 6 after a long session | | |
+
+The gate (D6): first tab at most 60 MB, each further tab at most 25 MB, at most a third of
+OpenCode's at points 3 and 6, and point 4 within 10 MB of point 2 plus the history's size.
+
 ## 8. Decisions for the owner
 
 All decisions are taken (owner, 2026-12-19): the suggested picks for D1 to D6, D8, D9 and D10,
