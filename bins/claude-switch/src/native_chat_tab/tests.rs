@@ -386,3 +386,45 @@ fn the_palette_offers_no_opencode_terminal_for_a_native_tab() {
     assert_eq!(palette.label_of(crate::actions::OPEN_OPENCODE_TERMINAL), None);
     assert_eq!(palette.label_of(crate::actions::FLIP_OPENCODE), None);
 }
+
+#[test]
+fn native_sessions_are_listed_searched_and_opened_from_the_list() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let (mut st, id, file) = tab_with_history("listed", &model);
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = folder.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(session.clone(), config, &file, wake).unwrap();
+        s.send("Fix the parser in the lexer module");
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    st.close_tab_now(id);
+    st.load_native_history();
+    wait(&mut st, "the index", |st| {
+        st.collect_opencode_history();
+        st.oc_history.is_native(&session)
+    });
+    let row = st.oc_history.rows.iter().find(|(s, _)| s.id == session).cloned().unwrap();
+    assert_eq!(row.0.title, "Fix the parser in the lexer module");
+    assert_eq!(row.1, folder);
+    // The palette lists it as native.
+    let entries = st.oc_history.merge_palette(Vec::new(), Vec::new());
+    let hint = format!("Native · {}", claude_switch_core::sessions::folder_name(&folder));
+    assert!(entries.iter().any(|e| e.hint == hint), "{:?}", entries.iter().map(|e| &e.hint).collect::<Vec<_>>());
+    // Opened from the list, it is a native tab on that session again.
+    let choice = st.oc_history.choice(&row);
+    st.open_history(choice);
+    let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).expect("reopened");
+    assert_eq!(tab.native.as_ref().unwrap().model, "sonnet");
+}

@@ -292,3 +292,67 @@ fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
     });
     assert_eq!(pictures, Some(1));
 }
+
+#[test]
+fn a_session_names_itself_once_from_the_first_prompt() {
+    let dir = Dir::new("title");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title: \"Fix the lexer's number parsing\"."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = session(&model, &file);
+    assert_eq!(s.title(), None);
+    s.send("the lexer reads 1e5 as two tokens, fix it");
+    idle(&s, &wake);
+    s.name_itself();
+    s.name_itself(); // asked once
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let title = loop {
+        if let Some(Event::Title(t)) = s.drain().into_iter().find(|e| matches!(e, Event::Title(_))) {
+            break t;
+        }
+        assert!(Instant::now() < deadline);
+        let _ = wake.recv_timeout(Duration::from_millis(100));
+    };
+    assert_eq!(title, "Fix the lexer's number parsing");
+    assert_eq!(s.title().as_deref(), Some("Fix the lexer's number parsing"));
+
+    // One request with no tools, the first prompt in it.
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests[1].json();
+    assert!(body["tools"].as_array().is_none_or(|t| t.is_empty()), "{body}");
+    assert!(body["messages"].to_string().contains("reads 1e5 as two tokens"));
+
+    // Saved as Claude Code's ai-title: Switch's reader shows it, and a reopened session keeps it.
+    let read = claude_switch_core::sessions::read_transcript(&file).unwrap();
+    assert_eq!(read.title, "Fix the lexer's number parsing");
+    drop(s);
+    let (s, _wake) = session(&model, &file);
+    assert_eq!(s.title().as_deref(), Some("Fix the lexer's number parsing"));
+    s.name_itself();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(model.model_requests().len(), 2, "a titled session asks no more");
+}
+
+#[test]
+fn a_rename_wins_over_the_models_title() {
+    let dir = Dir::new("rename");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![]);
+    {
+        let (h, _) = History::open(&file, "sess-1", Path::new("/tmp"), "sonnet").unwrap();
+        h.set_title("From the model").unwrap();
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| {
+            use std::io::Write;
+            writeln!(f, r#"{{"type":"custom-title","customTitle":"My name","sessionId":"sess-1"}}"#)
+        })
+        .unwrap();
+    let (s, _wake) = session(&model, &file);
+    assert_eq!(s.title().as_deref(), Some("My name"));
+}

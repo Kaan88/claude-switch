@@ -4,6 +4,7 @@
 pub mod field_chips;
 pub mod grouping;
 pub mod model;
+pub mod native;
 pub mod opencode;
 pub mod search;
 
@@ -413,7 +414,8 @@ fn row(
         let x = area.x + 12.;
         let badge = Rect::new(x, area.cy() + 1., 67., 18.);
         p.frame(badge, 5., pal.on, pal.line);
-        p.text_center(Face::Semibold, 11., badge, "OpenCode", pal.text);
+        let kind = if st.oc_history.is_native(&s.id) { "Native" } else { "OpenCode" };
+        p.text_center(Face::Semibold, 11., badge, kind, pal.text);
         let age = ago_at(clock.0, s.updated, clock.1);
         let ax = area.right() - 10. - p.measure(Face::Ui, 11.5, &age);
         p.text(Face::Ui, 11.5, ax, area.cy() - 10., &age, pal.muted, area.right() - ax);
@@ -627,7 +629,7 @@ pub(crate) fn press_entry(st: &mut AppState, entry: usize, clicks: u32, shift: b
     let row = st
         .session_at(entry)
         .map(|i| RowPress::Claude(st.sessions[i].id.clone()))
-        .or_else(|| st.history_at(entry).map(|r| RowPress::OpenCode(opencode::Choice::new(r))));
+        .or_else(|| st.history_at(entry).map(|r| RowPress::OpenCode(st.oc_history.choice(r))));
     if clicks == 2 && st.list_press.take() != row {
         return None;
     }

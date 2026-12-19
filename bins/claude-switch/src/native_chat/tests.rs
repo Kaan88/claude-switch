@@ -117,6 +117,39 @@ fn a_new_tab_is_ready_and_empty_and_a_turn_shows_prompt_and_answer() {
 }
 
 #[test]
+fn a_saved_session_takes_its_title_after_the_first_turn_and_keeps_it() {
+    let dir = tempfile_dir("title");
+    let file = dir.join("native-1.jsonl");
+    let model = FakeModel::start(vec![answer("Hello there."), answer("Greeting test")]);
+    let port = |model: &FakeModel| {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.system_prompt = "Test.".into();
+        let session = Session::open_file("native-1", config, &file, wake.clone()).unwrap();
+        let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+        let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+        let mut pane =
+            Pane { port, woke: rx, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+        pane.drain();
+        pane
+    };
+    let mut pane = port(&model);
+    assert_eq!(pane.status.title, None);
+    pane.send(1, "msg-1", "Say hello");
+    pane.until("titled", |p| p.status.title.is_some());
+    assert_eq!(pane.status.title.as_deref(), Some("Greeting test"));
+    drop(pane);
+    let pane = port(&model);
+    assert_eq!(pane.status.title.as_deref(), Some("Greeting test"), "a reopened tab has its title at once");
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
 fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     let dir = tempfile_dir("edit");
     std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();

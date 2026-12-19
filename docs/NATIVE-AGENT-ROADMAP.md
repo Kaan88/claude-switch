@@ -183,6 +183,10 @@ can use. Items inside a milestone are in order.
 
 - **Ends when** the owner finds last week's native session from Ctrl+K, reopens it, and undoes a
   turn he did not like, with its files.
+- **S1 done:** native sessions are rows of the Sessions list with a "Native" badge, found by
+  `title:` and `in:` and in Ctrl+K, and open into a native tab on the endpoint that has their model.
+  After the first finished turn the model names the session in one request with no tools; the title
+  is saved as Claude Code's `ai-title` record, so a rename still comes first.
 - S3 is the item most able to lose work. Its tests come first: a file changed by hand between the
   turn and the undo is never overwritten without saying so; Redo after a restart; a file the turn
   created is removed, one it deleted comes back.
@@ -316,7 +320,7 @@ decision, after M6's headless binary.
 | E9 | Cost shown | (a) tokens always, cost when oi-kit's catalogue has a price; (b) tokens only | **(a)**, marked as an estimate.  **Owner chose this, 2026-12-19.** |
 | E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. |
 | E11 | Sandboxing | (a) parked; (b) in M6 | **(a).** Come back to it if rules and asking prove too noisy or too weak. |
-| E12 | Milestone order | as written, or M4 before M3 if workers and subagents matter more than undo | **As written.** M3 makes it a daily tab; M4 is larger and riskier. |
+| E12 | Milestone order | as written, or M4 before M3 if workers and subagents matter more than undo | **As written.** M3 makes it a daily tab; M4 is larger and riskier. **Owner chose this, 2026-12-19.** |
 
 ## 9. Not checked
 
