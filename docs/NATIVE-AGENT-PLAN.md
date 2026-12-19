@@ -74,8 +74,40 @@ are on the table. Whether to go on and retire OpenCode is decided from those num
   thinking and is "not considered a long-term or production-ready solution"
   (platform.claude.com, OpenAI SDK compatibility). For an agent that resends a long history every
   step, caching is most of the cost.
-- **A** What the gateway passes through (caching headers, `usage` in streams, auth header names) is
-  checked against it in N1 and N6.
+- **R** What the gateway passes through is in the next section.
+
+### The owner's gateway (read 2026-12-19, Kaan88/claude-workers `9d99ea7`, `gateway/docs/gateway.md`)
+
+- **R** It serves `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, streamed or whole,
+  with tools, images and `usage`, plus `/v1/models` (ids, display names, effort levels; no context
+  window). Either `Authorization: Bearer` or `x-api-key` works on every route.
+- **R** Each request runs a CLI on the gateway's machine: `claude -p` for Claude models,
+  `codex exec` for the GPT models it lists. The client's system prompt replaces the CLI's own;
+  the CLI still appends an Environment section about the *gateway's* machine, so our prompt must
+  name the client's system, shell and folder (N5).
+- **R** Tool calls: the run waits, held open, while the client runs the tools; a follow-up with the
+  results continues the same process. A follow-up that changes the tool list, or carries user text
+  beside the results, ends that run and starts a fresh one with the whole conversation fenced into
+  one prompt. Text that is nothing but `<system-reminder>` blocks beside the results goes in
+  without ending the run (the route for steering, roadmap M2). `tool_choice` naming a tool or
+  `required` is asked for in words, not enforced. A follow-up naming calls of another run is a 409.
+- **R** Caching: `cache_control` is ignored; the CLI caches on its own, and the Messages route
+  reports `cache_creation_input_tokens` and `cache_read_input_tokens`. So the reason to prefer the
+  Anthropic format for Claude through this gateway is the usage and thinking fields, not caching.
+- **R** Thinking and effort: a request that names no effort, and no `thinking`, runs with thinking
+  off (`MAX_THINKING_TOKENS=0`) unless the gateway has `--effort`. We always send an effort.
+- **R** `max_tokens` below 32000 cuts the visible answer at about four characters a token. We send
+  none, or 32000 or more.
+- **R** Streaming is coarser than the services': Claude text in pieces of about 30 characters, a
+  tool call's arguments whole at the end of the turn. Codex models send one delta per whole
+  message, and their `usage` is zero on tool-call responses and comes for the whole turn at its end.
+- **R** `/v1/responses` keeps no state (no `previous_response_id`) and skips `reasoning` items, so
+  through this gateway it gains nothing over Chat Completions (D10 stands).
+- **R** Memory: every model call is a Claude Code or Codex process on the gateway's machine, alive
+  for the whole turn while tool calls wait (8 runs at a time by default). The memory saving on the
+  owner's PC holds when the gateway runs on another machine, as its Linux install and Claude
+  Workers' "connect a gateway server" expect; on the same PC those processes come back (N9 counts
+  them then).
 
 ### Codex (Apache-2.0, has a `NOTICE` file)
 
@@ -223,12 +255,17 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 
 - **Adds:** `fake.rs`: a scripted server on `std::net::TcpListener` that speaks both Chat
   Completions and Anthropic Messages streams, shaped like
-  `B/opencode_chat/fake_server.rs` (scripts, gates, cuts, delays, recorded requests). `Config`
+  `B/opencode_chat/fake_server.rs` (scripts, gates, cuts, delays, recorded requests). It also plays the gateway's own habits:
+  text in ~30-character pieces, tool arguments whole at the end of a turn, one delta per message
+  and `usage` only at the end of a turn for Codex models, a 409 for a follow-up naming another
+  run's calls. `Config`
   (base URL, key, model, context window). `Agent`, `Session`, `Event`. Both formats behind one `Provider` choice. A turn of text with Stop,
   usage, cache hits read from `usage` in the Anthropic format, step limit (`MaxTurnsOperation`), error stop.
 - **CI:** unit tests against the fake: streamed text in odd chunks, a cut connection, 401, 429 with
   and without `Retry-After`, 500, an endpoint that sends no `usage`, Stop in mid-stream leaving a
-  well-formed history, the key never in an error text or log. Recorded streams as fixtures
+  well-formed history, the key never in an error text or log; the tool list kept byte-identical
+  across a turn's rounds (a changed list makes the gateway start a fresh run); `max_tokens` sent
+  as none or at least 32000. Recorded streams as fixtures
   (`crates/agent/fixtures/<provider>/<case>.sse`), played by the fake.
 - **Owner's PC:** recording the fixtures needs real keys. A small `examples/record.rs` writes one
   with the key and any account id scrubbed; the owner runs it against his gateway, once per
@@ -271,7 +308,8 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 
 - **Adds:** `prompt.rs`: a short system prompt of our own (how to use the six tools, read before
   edit, ask nothing it can look up), an environment block (system, shell, folder, date, git
-  branch), and the folder's `AGENTS.md` or `CLAUDE.md` (nearest first, 32 KiB cap, said when cut).
+  branch; required, since the gateway's CLI describes its own machine otherwise), always an
+  explicit effort (the gateway runs thinking off without one), and the folder's `AGENTS.md` or `CLAUDE.md` (nearest first, 32 KiB cap, said when cut).
 - **CI:** snapshot tests of the assembled prompt; the prefix stays byte-identical across turns of a
   session (providers cache a stable prefix).
 - **Owner's PC:** judging answers. This is where most later tuning goes.
@@ -279,8 +317,9 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 ### N6. Provider settings and the keys (2 to 3 days)
 
 - **Adds:** Settings › Native agent: one row per endpoint of the gateway, each with its format
-  (OpenAI-compatible or Anthropic), base URL, auth header (`Authorization: Bearer` or
-  `x-api-key`), models, context window, API key (write-only field,
+  (OpenAI-compatible or Anthropic), base URL, models (read from `/v1/models`), context window
+  per model (the gateway's ids, such as `sonnet[1m]`, may be unknown to oi-kit's catalogue, so
+  the override of D8 is the usual case here), API key (write-only field,
   "Saved" / "Not set", Remove), and **Test** (one tiny request off the window thread). Key storage
   per decision D4. The toolkit's settings form and `FieldInput` are used whole (`AGENTS.md`, rule 2).
 - **Touches:** `B/dialogs/` settings pages, `C/config`, a new `C/secret.rs` or `B/` module.
@@ -338,7 +377,8 @@ OpenCode, on the same work?
 - **What is counted.** OpenCode side: the OpenCode server process and every process under it
   (shells, language servers, MCP servers it starts), attributed to the tab. Native side: Switch's
   own process, as the **difference** to a baseline taken with the same window and no agent tab,
-  plus the tab's shell children. Counted both ways so neither side hides memory in a child or in
+  plus the tab's shell children. If the gateway runs on the same PC, its CLI processes for the
+  tab's requests count on the native side too. Counted both ways so neither side hides memory in a child or in
   the host.
 - **Measure:** private bytes (commit) and working set, sampled every 2 seconds, peak and median.
   Private bytes is the headline: working set drops when Windows trims, and Switch itself trims

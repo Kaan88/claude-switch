@@ -69,7 +69,7 @@ stands in. Order is the item id in section 4.
 
 | Feature today | Verdict | Days | Order |
 |---|---|---|---|
-| Send while a turn runs (steer) | **Borrow** oi-kit `SteerOperation` (Apache-2.0): the message goes in between a tool result and the next model call. | 3 for the four rows | P4 |
+| Send while a turn runs (steer) | **Borrow** oi-kit `SteerOperation` (Apache-2.0): the message goes in between a tool result and the next model call. Through the owner's gateway it must go as `<system-reminder>` text beside the tool results; plain user text there ends the gateway's run and starts a fresh one. | 3 for the four rows | P4 |
 | Queue, "Queued" until delivered | **Build** on the pane's `outgoing` states. Delivery is a record in the file. | | P4 |
 | Take back | **Build.** Remove from the in-process queue, `PutBack` the text. No lost-reply cases. | | P4 |
 | Stop and send now, held after Stop | **Build.** Cancel the step, start the next turn with what waits. After a plain Stop the queue is held and shows "Not sent", as decision 7 says. | | P4 |
@@ -225,7 +225,8 @@ can use. Items inside a milestone are in order.
 - **A headless binary** on `crates/agent`, so claude-workers can use it as an engine (5 days here;
   the bridge's side is claude-workers' work).
 - **Responses API** as a second wire format, for OpenAI's reasoning models (2 to 3 days; oi-kit
-  holds a Responses path).
+  holds a Responses path). No gain through the owner's gateway, whose Responses route keeps no
+  state and skips reasoning items; only worth it for a direct OpenAI endpoint.
 - **Removing the OpenCode chat backend** (`B/opencode_chat`, about 34,000 lines) once two releases
   have passed with no need for it (3 days). The pane stays; it is the native tab's.
 - Parked, not estimated into M6: **sandboxing** of commands (Codex `windows-sandbox-rs` needs an
