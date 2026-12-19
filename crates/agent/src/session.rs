@@ -30,6 +30,14 @@ use crate::tools::{Context, Tools};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if self.temp_undo {
+            let _ = std::fs::remove_dir_all(crate::undo::Undo::dir(&self.undo));
+        }
+    }
+}
+
 const TITLER: &str = "You name chat sessions. Reply with a title for the conversation that starts with the \
 user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
 nothing else.";
@@ -79,6 +87,9 @@ struct Inner {
     events: Events,
     state: Arc<Mutex<State>>,
     file: Option<Arc<History>>,
+    undo: Arc<crate::undo::Undo>,
+    /// The undo folder is a temporary one (a session kept in memory): removed with the session.
+    temp_undo: bool,
     /// A title request is out or done: asked once per session.
     titling: AtomicBool,
 }
@@ -208,7 +219,18 @@ impl Session {
         let client = provider::build(&config)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
-        let tools = Arc::new(Tools::all(Arc::new(Context::new(config.cwd.clone())), config.shell_env_remove.clone()));
+        let temp_undo = file.is_none();
+        let undo_dir = match &file {
+            Some(f) => crate::undo::Undo::dir_for(f.path()),
+            None => std::env::temp_dir().join(format!(
+                "cs-native-undo-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            )),
+        };
+        let undo = Arc::new(crate::undo::Undo::open(undo_dir));
+        let cx = Context::new(config.cwd.clone()).with_undo(undo.clone());
+        let tools = Arc::new(Tools::all(Arc::new(cx), config.shell_env_remove.clone()));
         {
             let events = events.clone();
             tools.context().shells.set_notify(Arc::new(move || events.push([Event::Shells])));
@@ -220,11 +242,61 @@ impl Session {
         events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
         let state = Arc::new(Mutex::new(state));
         let titling = AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some()));
-        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state, file, titling }) })
+        Ok(Session {
+            inner: Arc::new(Inner { id, config, client, store, tools, events, state, file, undo, temp_undo, titling }),
+        })
     }
 
     pub fn id(&self) -> &str {
         &self.inner.id
+    }
+
+    /// The staged undo, if any: the prompt it undid to and what it did to the files.
+    pub fn staged(&self) -> Option<crate::undo::Staged> {
+        self.inner.undo.staged()
+    }
+
+    /// The prompts from `message_id` on, oldest first: what an undo to it takes back.
+    fn prompts_from(&self, message_id: &str) -> Option<Vec<String>> {
+        let prompts: Vec<String> = crate::shown::shown(&self.inner.store.snapshot())
+            .into_iter()
+            .filter_map(|s| match s.kind {
+                crate::shown::ShownKind::Prompt(_) => s.message_id,
+                _ => None,
+            })
+            .collect();
+        let at = prompts.iter().position(|p| p == message_id)?;
+        Some(prompts[at..].to_vec())
+    }
+
+    /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
+    /// files Write and Edit changed since go back. Not while a turn runs.
+    pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
+        if self.is_running() || self.is_asking() {
+            return Err("Stop the turn before undoing.".into());
+        }
+        let prompts = self.prompts_from(message_id).ok_or("That message is not in the conversation.")?;
+        self.inner.undo.stage(message_id, &prompts, files)
+    }
+
+    /// Redo: the staged undo is taken back. The files changed since it are listed, left as they are.
+    pub fn redo(&self, restore_files: bool) -> Result<Vec<std::path::PathBuf>, String> {
+        self.inner.undo.redo(restore_files)
+    }
+
+    /// Makes the staged undo final before a new prompt: the undone messages leave the conversation.
+    pub fn commit_undo(&self) -> Result<(), String> {
+        let Some(staged) = self.inner.undo.staged() else { return Ok(()) };
+        if self.is_running() || self.is_asking() {
+            return Err("Stop the turn before undoing.".into());
+        }
+        let prompts = self.prompts_from(&staged.message_id).unwrap_or_default();
+        let conversation = self.inner.store.snapshot();
+        if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
+            let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
+            self.inner.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+        }
+        self.inner.undo.commit(&prompts)
     }
 
     /// The session's background shells, oldest first.

@@ -32,6 +32,7 @@ pub use grep::Grep;
 pub use read::Read;
 pub use todo::TodoWrite;
 pub use write::Write;
+pub(crate) use write::write_atomic;
 
 /// Output of one call. `Err` is shown to the model as the call's error.
 pub type Output = std::result::Result<String, String>;
@@ -42,6 +43,10 @@ pub struct Context {
     read: Mutex<HashMap<PathBuf, Stamp>>,
     /// Background shells: they end with the session.
     pub shells: Arc<shells::Shells>,
+    /// Where Write and Edit keep files as they were, for undo; none in a bare context.
+    undo: Option<Arc<crate::undo::Undo>>,
+    /// The prompt whose turn the tools run in (its message id).
+    anchor: Mutex<Option<String>>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -60,7 +65,33 @@ impl Stamp {
 
 impl Context {
     pub fn new(cwd: PathBuf) -> Context {
-        Context { cwd, read: Mutex::default(), shells: Arc::default() }
+        Context { cwd, read: Mutex::default(), shells: Arc::default(), undo: None, anchor: Mutex::default() }
+    }
+
+    pub fn with_undo(mut self, undo: Arc<crate::undo::Undo>) -> Context {
+        self.undo = Some(undo);
+        self
+    }
+
+    pub fn set_anchor(&self, anchor: Option<String>) {
+        *self.anchor.lock().unwrap() = anchor;
+    }
+
+    /// Before Write or Edit changes `path`: undo keeps the file as it is.
+    pub fn before_change(&self, path: &Path) -> std::result::Result<(), String> {
+        let anchor = self.anchor.lock().unwrap().clone();
+        match (&self.undo, anchor) {
+            (Some(undo), Some(anchor)) => undo.before_change(&anchor, path),
+            _ => Ok(()),
+        }
+    }
+
+    /// After Write or Edit changed `path`.
+    pub fn after_change(&self, path: &Path) {
+        let anchor = self.anchor.lock().unwrap().clone();
+        if let (Some(undo), Some(anchor)) = (&self.undo, anchor) {
+            undo.after_change(&anchor, path);
+        }
     }
 
     /// An absolute path, or one taken from the tab's folder.
@@ -160,7 +191,7 @@ impl ToolProvider<Loaded> for Tools {
 
     async fn call(
         &self,
-        _session: &Loaded,
+        session: &Loaded,
         _request_id: &str,
         call: CallToolRequestParams,
         _emit: &Emitter,
@@ -173,6 +204,17 @@ impl ToolProvider<Loaded> for Tools {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
+        }
+        if call.name == "Write" || call.name == "Edit" {
+            // The prompt whose turn this is: undo files the change under it.
+            use oi_kit_agent::machine::MachineSession as _;
+            let anchor = session.conversation().and_then(|c| {
+                crate::shown::shown(c).into_iter().rev().find_map(|s| match s.kind {
+                    crate::shown::ShownKind::Prompt(_) => s.message_id,
+                    _ => None,
+                })
+            });
+            self.cx.set_anchor(anchor);
         }
         let Some(handler) = self.handlers.iter().find(|h| h.name() == call.name).cloned() else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!("No tool named {}.", call.name))]));

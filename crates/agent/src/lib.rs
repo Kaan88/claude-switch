@@ -20,6 +20,7 @@ pub mod shown;
 pub mod steer;
 mod store;
 pub mod tools;
+pub mod undo;
 
 pub use config::{Config, Effort, Format, Secret};
 pub use event::{End, Event, Failure, Usage};

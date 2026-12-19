@@ -39,7 +39,9 @@ impl Handler for Write {
         if existed {
             check_read(cx, &path)?;
         }
+        cx.before_change(&path)?;
         write_atomic(&path, content.as_bytes())?;
+        cx.after_change(&path);
         cx.note_read(&path);
         Ok(if existed {
             format!("Wrote {} ({} lines).", shown(&path), content.lines().count())
