@@ -133,8 +133,15 @@ pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
             None => wrapper.env_remove(key),
         };
     }
-    wrapper.env(REQUEST, request).current_dir(cwd).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    // The parent sends one byte only after installing the outer job. EOF
+    // before that byte means the parent died or job setup failed.
+    wrapper.env(REQUEST, request).current_dir(cwd).stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
     Ok(wrapper)
+}
+
+pub(crate) fn release_launcher(child: &mut std::process::Child) -> std::io::Result<()> {
+    use std::io::Write as _;
+    child.stdin.take().ok_or_else(|| std::io::Error::other("Missing launcher pipe"))?.write_all(b"1")
 }
 
 /// Invoked before parsing UI arguments. Even direct invocation must respect the rollout.
@@ -150,6 +157,11 @@ fn finish(result: Result<i32>) -> i32 {
 }
 
 fn run() -> Result<i32> {
+    use std::io::Read as _;
+    let mut ready = [0];
+    if std::io::stdin().read_exact(&mut ready).is_err() || ready != *b"1" {
+        return Err("The launcher job was not confirmed.".into());
+    }
     let encoded = std::env::var(REQUEST).map_err(|_| "Missing MXC request.")?;
     let (expected, network, argv): (String, bool, Vec<String>) =
         serde_json::from_str(&encoded).map_err(|_| "Invalid MXC request.")?;
@@ -173,9 +185,15 @@ fn run() -> Result<i32> {
     let mut options = v1::SpawnExtendedOptions::default();
     options.stdio = v1::SpawnStdio::Inherit;
     // MXC assigns the suspended child to a kill-on-close job before resuming.
-    // SDK diagnostics may contain arguments and secrets. Return only the error class.
-    let mut child = v1::spawn_with_extended_options(request, options)
-        .map_err(|e| format!("ProcessContainer could not start ({:?}).", e.code))?;
+    // Keep raw SDK messages and context out of the app. The SDK documents
+    // operation and native_code as the parameter-free API name and status.
+    let mut child = v1::spawn_with_extended_options(request, options).map_err(|e| {
+        #[cfg(test)]
+        eprintln!("MXC fixture failed: {e}");
+        let operation = e.operation.as_deref().unwrap_or("launch");
+        let status = e.native_code.as_deref().unwrap_or("no platform status");
+        format!("ProcessContainer could not start ({:?}, {operation}, {status}).", e.code)
+    })?;
     match child.wait().map_err(|_| "Cannot wait for ProcessContainer.")? {
         v1::WaitResult::Exited(code) => Ok(code),
         v1::WaitResult::TimedOut => Err("ProcessContainer timed out.".into()),

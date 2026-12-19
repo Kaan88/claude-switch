@@ -301,12 +301,11 @@ pub(crate) mod tree {
     unsafe impl Sync for Tree {}
 
     impl Tree {
-        pub fn new(child: Child, sandboxed: bool) -> Result<Tree, String> {
+        pub fn new(mut child: Child, sandboxed: bool) -> Result<Tree, String> {
             // SAFETY: plain Win32 calls on a handle this function owns; checked for failure.
             unsafe {
                 let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if job.is_null() {
-                    let mut child = child;
                     let _ = child.kill();
                     return Err("Cannot start the shell: no Job Object".into());
                 }
@@ -321,8 +320,9 @@ pub(crate) mod tree {
                 // MXC owns a second, inner job, assigned before its workload resumes.
                 // Require the outer job as well so closing Switch also ends the launcher.
                 let assigned = AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
-                if sandboxed && (limited == 0 || assigned == 0) {
-                    let mut child = child;
+                if sandboxed
+                    && (limited == 0 || assigned == 0 || crate::sandbox::windows::release_launcher(&mut child).is_err())
+                {
                     let _ = child.kill();
                     let _ = child.wait();
                     CloseHandle(job);

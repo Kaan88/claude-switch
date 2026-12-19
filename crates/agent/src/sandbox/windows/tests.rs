@@ -77,7 +77,13 @@ fn execute(cwd: &Path, sandbox: Option<bool>, program: &str, args: &[&str]) -> S
     if let Some(network) = sandbox {
         cmd = command(&Sandbox::for_folder(cwd, network), cmd).unwrap();
     }
-    let out = cmd.output().unwrap();
+    let out = if sandbox.is_some() {
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        release_launcher(&mut child).unwrap();
+        child.wait_with_output().unwrap()
+    } else {
+        cmd.output().unwrap()
+    };
     let output = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "{program} {}: {output} {}", out.status, String::from_utf8_lossy(&out.stderr));
     output
