@@ -95,6 +95,20 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
+**No new features until native tabs are stable on Windows** (owner, 2026-12-20). What is already
+under way is finished: the Windows sandbox (on Microsoft's MXC), the headless binary, the cold wait
+per endpoint, and all of oi-kit's model providers.
+
+### After native tabs are stable on Windows
+
+| | Item | State |
+|---|---|---|
+| | Linux and macOS: auto mode's sandbox moves from our own Landlock, seccomp and `sandbox-exec` rules to MXC (bubblewrap, Seatbelt), so all three systems use one borrowed sandbox | not started |
+
+It needs MXC proven on Windows first, without telemetry. To settle then: on Linux bubblewrap may have
+to be installed, and some distributions restrict the user namespaces it needs; where it cannot run,
+auto mode is not offered and commands ask. The current sandbox stays until then.
+
 ### What changed from the first roadmap
 
 - **Added:** the browser (A6), ChatGPT sign-in (A7 to A9, with Responses pulled forward from M6),
