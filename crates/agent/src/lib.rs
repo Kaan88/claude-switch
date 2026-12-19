@@ -3,6 +3,7 @@
 //! rmcp type crosses this crate's public face except through `Session::conversation`.
 
 mod approval;
+pub mod command_safety;
 pub mod config;
 pub mod event;
 #[cfg(any(test, feature = "fake"))]

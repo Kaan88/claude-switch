@@ -250,6 +250,9 @@ fn a_session_closed_while_asking_asks_again_when_reopened() {
     assert!(matches!(&asks[..], [Event::Ask { id, name, .. }] if id == "w1" && name == "Bash"), "{asks:?}");
     s.answer("w1", claude_switch_agent::Answer::Once);
     let events = idle(&s, &wake);
-    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("hi"))), "{events:?}");
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("hi"))),
+        "{events:?}"
+    );
     assert_eq!(model.model_requests().len(), 2);
 }

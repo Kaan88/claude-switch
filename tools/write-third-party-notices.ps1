@@ -238,6 +238,10 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
                 'minijinja/src/vendor/self_cell/LICENSE' { 'Apache-2.0' }
                 'zstd-sys/zstd/LICENSE' { 'BSD-3-Clause' }
                 'zstd-sys/zstd/COPYING' { $null }
+                # tree-sitter (the native agent's command checks, M2 P2) vendors three ICU headers
+                # (utf8.h, utf16.h, umachine.h) under ICU 58's Unicode licence, the file's first
+                # section; its later sections cover ICU parts tree-sitter does not carry.
+                'tree-sitter/src/unicode/LICENSE' { 'Unicode-DFS-2016' }
                 # Code, not notices: Foundation's NSCopying protocol and its tests (macOS only).
                 'objc2-foundation/src/copying.rs' { $null }
                 'objc2-foundation/src/tests/copying.rs' { $null }
@@ -278,6 +282,15 @@ foreach ($asset in $assetList.notices) {
     $lines.Add("$($asset.name) [$($asset.license)]")
     Add-Notice $asset.source (Join-Path $PSScriptRoot "notice-assets/$($asset.file)")
 }
+
+# Source copied from OpenAI Codex into crates/agent/src/command_safety/codex (each file names its
+# source and commit). Copied source is no crate the inventory can see, so its licence and Codex's
+# NOTICE are listed here. Texts copied from Codex 8aedba0c (2026-12-19).
+$codex = 'https://github.com/openai/codex/blob/8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e'
+$lines.Add('')
+$lines.Add('OpenAI Codex command checks, copied into the native agent [Apache-2.0]')
+Add-Notice "$codex/LICENSE" (Join-Path $PSScriptRoot 'notice-assets/codex-apache-2.0.txt')
+Add-Notice "$codex/NOTICE" (Join-Path $PSScriptRoot 'notice-assets/codex-notice.txt')
 
 $lines.AddRange([string[]]@('', 'Licence and notice texts', '========================'))
 for ($i = 0; $i -lt $texts.Count; $i++) {
