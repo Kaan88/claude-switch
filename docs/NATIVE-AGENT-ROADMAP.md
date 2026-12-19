@@ -290,7 +290,7 @@ can use. Items inside a milestone are in order.
 | L4 | One-off conversion of the owner's OpenCode history (a script, not a feature) | 1 |
 | L5 | Web fetch | 1.5 |
 | L6 | Skills | 2 |
-| L7 | Defaults flipped, Settings and docs | 2 |
+| L7 | Settings and docs; the default flip below is built only on the owner's word (E7) | 2 |
 | L8 | Memory comparison run again, fixes from two weeks of use | 3 |
 | L9 | Web search: providers in Settings, SearXNG first (E8) | 2 |
 
@@ -311,8 +311,9 @@ can use. Items inside a milestone are in order.
 - **A headless binary** on `crates/agent`, so claude-workers can use it as an engine (5 days here;
   the bridge's side is claude-workers' work).
 - **Responses API**: moved to M4 as A8, for ChatGPT sign-in.
-- **Removing the OpenCode chat backend** (`B/opencode_chat`, about 34,000 lines) once two releases
-  have passed with no need for it (3 days). The pane stays; it is the native tab's.
+- **Removing the OpenCode chat backend** (`B/opencode_chat`, about 34,000 lines), only on the
+  owner's word once native tabs work as well as OpenCode or better (E7; 3 days). The pane stays;
+  it is the native tab's.
 - **Sandboxing with an auto mode** (owner, E11; 8 to 12 days): commands run in a sandbox (Codex's
   `windows-sandbox-rs` on Windows, which needs a one-time elevated setup; Landlock and seccomp
   on Linux; Seatbelt on macOS). The tab's folder is writable, and the network is off unless
@@ -324,13 +325,14 @@ can use. Items inside a milestone are in order.
 
 ## 5. The retirement point
 
-OpenCode leaves Switch's **defaults** at the end of M5, when all of this holds:
+**OpenCode stays as it is until the owner says native tabs work as well or better** (E7,
+2026-12-19). Nothing below is built before his word. What he will weigh:
 
-1. M2 to M4 are released and the owner has used native tabs daily for two weeks.
+1. M2 to M5 are released and the owner has used native tabs daily.
 2. The memory targets (D6) hold in L8's run.
-3. Old OpenCode sessions the owner cares about are imported (L4).
+3. His old OpenCode history is converted (L4, a one-off script).
 
-What L7 changes:
+What flipping the defaults would change, once he says so:
 
 - The handover preview's main alternative button is **In native agent**. **In OpenCode** moves into
   the menu beside Codex.
@@ -398,7 +400,7 @@ decision, after M6's headless binary.
 | E4 | Where agents, commands and skills live | (a) Claude Code's folders (`.claude/agents`, `.claude/commands`, `.claude/skills`, user and project); (b) OpenCode's; (c) our own | **(a).** The owner's Claude tabs already use them, and the file shapes are close to what is needed. **Owner chose this, 2026-12-19.** |
 | E5 | MCP config | (a) a global list in Switch's own config, plus the project's `.mcp.json` with approval per server; (b) read OpenCode's config live | **(a)**, with a one-time import from OpenCode's. A project file must never start a server unasked. **Owner chose this, 2026-12-19.** |
 | E6 | Old OpenCode history | (a) one-off import through the running server; (b) leave it in OpenCode | **(a)**, read-only until continued, no syncing afterwards. Cut it if the owner has nothing there he wants. **Owner chose no feature: convert his history once for him, after the rest, 2026-12-19.** |
-| E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The OpenCode terminal tab stays in any case; it is small. |
+| E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The OpenCode terminal tab stays in any case; it is small. **Owner chose: leave OpenCode as it is until he is satisfied native tabs work as well or better; no default flip and no removal before his word, 2026-12-19.** |
 | E8 | Web search | (a) none built in; (b) a built-in tool with a search key | **(a).** An MCP server covers it. **Owner will host SearXNG and asked for the best fit: (b), a built-in tool over a list of providers he can add to, SearXNG first (no extra process per tab), 2026-12-19.** |
 | E9 | Cost shown | (a) tokens always, cost when oi-kit's catalogue has a price; (b) tokens only | **(a)**, marked as an estimate.  **Owner chose this, 2026-12-19.** |
 | E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. **Owner chose: the tab's model by default, 4 at once changeable from the chat, and a call or agent file may name a higher or lower model, 2026-12-19.** |
