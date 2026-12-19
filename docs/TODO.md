@@ -54,24 +54,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Native tabs: memory round, for the first usable version** (owner, 2026-12-20: compare with OpenCode 2.6's
-  Rust desktop app and borrow code where it fits). Start once #165, #166 and the wake-up branch are merged, since
-  they change the same files. From reading both sources; sizes are estimates, so measure before and after. OpenCode
-  is read at commit `c3a0e3dea` (MIT: keep its notice with copied code).
-  1. Command output has no limit in memory (`crates/agent/src/tools/bash.rs:113`): a command printing 1 GB takes
-     1 GB. Write it to a file and give the model the start, the end and the path, as OpenCode's
-     `packages/core/src/tool-output.ts` and `shell/capture.ts` do. Not in Switch's settings folder, which Read refuses.
-  2. The whole conversation is copied on every update while text streams (`native_chat.rs:1204`, `session.rs:691`,
-     `store.rs:99`, `:139`), pictures included: share messages with `Arc`, rebuild only the streamed part.
-  3. Hidden tabs release nothing (`view/opencode/mod.rs:3449`; up to 48 MB of pictures each, `view/model.rs:1032`);
-     finished subagents keep their session (`subagents.rs:323`), ended shells up to 1 MB each (`shells.rs:16`).
-  4. The model catalogue stays loaded (about 10 MB; `probe.rs:87`, `native_chat.rs:770`).
-  5. Give freed memory back on Windows after a tab closes or a long turn ends (`HeapOptimizeResources`, `HeapCompact`;
-     `packages/desktop/apps/desktop/src/lib.rs` lines 100 to 230, without its scheduler).
-  Measuring: `tools/agent-mem.ps1 -Name opencode` misses today's processes (`opencode-desktop`, `opencode-cli`; the
-  server is detached), so use `-Id`. Count OpenCode's window, server tree, `opencode-pty`, MCP servers and shells
-  against Switch's process, MCP servers and shells; private bytes first, then private working set and GPU memory;
-  subtract both baselines or neither; the plan's section 7 task, plus a command with about 200 MB of output.
+- **Reminder: Fable research on OpenCode and our optimizations** (owner, 2026-12-20): what else to borrow from OpenCode
+  and where Switch can be made lighter and faster. Before the stable work on native tabs, not now: first comes an
+  almost feature-complete test build. Start from `docs/OPENCODE-BORROW.md`, which holds all of the first research.
+- **Native tabs: the memory round, for the stable version** (owner, 2026-12-20: "leave optimizations for stable"). The
+  seven places, the code to borrow and how to measure against OpenCode 2.6 are in `docs/OPENCODE-BORROW.md`. After the
+  Fable research.
 
 - **Reminder: go over Settings as a whole with the owner** (owner, 2026-12-20): "it probably needs
   reorganization and redesign." Not to be started alone, and after the first usable version of native

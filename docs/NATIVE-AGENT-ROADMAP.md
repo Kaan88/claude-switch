@@ -105,8 +105,10 @@ per endpoint, and all of oi-kit's model providers. Agreed on the same day for th
   project instructions, with a notice when a file is cut or grows long.
 - **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
   `instructions` ([#64542](https://github.com/anomalyco/opencode/pull/64542)). Measured first, fixed if so.
-- **Memory is compared with OpenCode 2.6's Rust desktop app**, its server included; its code is
-  borrowed where it fits.
+
+This makes an **almost feature-complete test build**, which the owner wants first. Optimizations wait for the
+stable version: the memory round, the comparison with OpenCode 2.6's Rust desktop app and the code to
+borrow are in `OPENCODE-BORROW.md`, with a Fable research pass before they start.
 
 ### After native tabs are stable on Windows
 
