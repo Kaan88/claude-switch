@@ -29,7 +29,7 @@ pub(crate) use opencode_rows::update_opencode_rows;
 pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
-    CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NATIVE_AGENT, NativeRead, OPENCODE, TERMINAL,
+    CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NATIVE_AGENT, NativeRead, OPENCODE, TERMINAL, native_global,
     refresh_helper_rows, refresh_sessions_page, settings, settings_event, settings_page, take_claude_code_jobs,
 };
 

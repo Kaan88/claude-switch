@@ -1,0 +1,343 @@
+//! The user's instruction files a session starts with (owner, 2026-12-20): one global file for every
+//! project, and the project's AGENTS.md or CLAUDE.md files. The global one is Switch's own
+//! (`AGENTS.md` in its settings folder) or, while that does not exist, Claude Code's
+//! `~/.claude/CLAUDE.md`, so nothing depends on Claude being installed. Each part has its own
+//! allowance: a long project file never pushes the global one out. Read once, when the session
+//! opens; what was cut, left out or is long is kept as [`Note`]s for the tab to show.
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+/// The most project instructions sent, in bytes, all files together.
+pub const PROJECT_LIMIT: usize = 64 * 1024;
+/// The most of the global file sent, in bytes.
+pub const GLOBAL_LIMIT: usize = 32 * 1024;
+/// A file over this many bytes is long: the agent and the user are told.
+pub const LONG: u64 = 16 * 1024;
+
+/// The global file's name in Switch's settings folder.
+pub const OWN_FILE: &str = "AGENTS.md";
+/// The skills folder's name in Switch's settings folder.
+pub const OWN_SKILLS: &str = "skills";
+
+/// Which global file a session reads.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Global {
+    #[default]
+    None,
+    /// Switch's own file, else Claude Code's.
+    Own,
+    /// A file the user named.
+    File(PathBuf),
+}
+
+impl Global {
+    /// The file it stands for now. `own` is Switch's settings folder, `home` the user's home folder.
+    /// One the user named is given even when it is missing, so that the tab can say so.
+    pub fn file(&self, own: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+        match self {
+            Global::None => None,
+            Global::File(path) => Some(path.clone()),
+            Global::Own => {
+                let own = own.map(|d| d.join(OWN_FILE)).filter(|p| p.is_file());
+                own.or_else(|| home.map(claude_file).filter(|p| p.is_file()))
+            }
+        }
+    }
+}
+
+/// Claude Code's global file under `home`.
+pub fn claude_file(home: &Path) -> PathBuf {
+    home.join(".claude").join("CLAUDE.md")
+}
+
+/// Something the user should know about an instruction file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub path: PathBuf,
+    /// The whole file's size in bytes.
+    pub size: u64,
+    pub kind: NoteKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteKind {
+    /// Only its first part is sent; the allowance it went over.
+    Cut(usize),
+    /// Nothing of it is sent; the allowance that was used up.
+    LeftOut(usize),
+    /// Sent whole, but long ([`LONG`]).
+    Long,
+    Unreadable,
+}
+
+impl Note {
+    /// The tab's line: what happened first, the place last, since a narrow tab cuts its end.
+    pub fn text(&self) -> String {
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let (size, place) = (kib(self.size), self.path.display());
+        match self.kind {
+            NoteKind::Cut(limit) => {
+                format!("{name} is {size}: only its start is sent, the limit is {}. {place}", kib(limit as u64))
+            }
+            NoteKind::LeftOut(limit) => {
+                format!("{name} ({size}) is not sent: project files are over {}. {place}", kib(limit as u64))
+            }
+            NoteKind::Long => format!("{name} is {size} and goes with every request; consider shortening it. {place}"),
+            NoteKind::Unreadable => format!("{name} could not be read, so its instructions are not sent. {place}"),
+        }
+    }
+
+    /// Names the notice in the session's file, so it is shown once.
+    pub fn key(&self) -> String {
+        let kind = match self.kind {
+            NoteKind::Cut(_) => "cut",
+            NoteKind::LeftOut(_) => "left-out",
+            NoteKind::Long => "long",
+            NoteKind::Unreadable => "unreadable",
+        };
+        format!("{kind} {}", self.path.display())
+    }
+}
+
+/// A size in KiB, rounded up: a file just over a limit never shows as the limit.
+pub fn kib(bytes: u64) -> String {
+    format!("{} KiB", bytes.div_ceil(1024))
+}
+
+/// The instructions as the system prompt holds them, each file under its path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Loaded {
+    pub global: String,
+    pub project: String,
+    pub notes: Vec<Note>,
+    /// Every file over [`LONG`] and its size, for the prompt.
+    pub long: Vec<(PathBuf, u64)>,
+}
+
+/// Reads `global` and the AGENTS.md (or, where a folder has none, CLAUDE.md) of `folder` and each
+/// folder above it, nearest first. A file the walk reaches that is the global one, or a copy of
+/// it, is not read twice.
+pub fn load(folder: &Path, global: Option<&Path>) -> Loaded {
+    let mut out = Loaded::default();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut global_file = None;
+    if let Some(path) = global {
+        seen.push(real(path));
+        let mut left = GLOBAL_LIMIT;
+        if let Some(file) = out.read(path, GLOBAL_LIMIT) {
+            out.global = out.add(path, &file, &mut left, GLOBAL_LIMIT);
+            global_file = Some(file);
+        }
+    }
+    let mut left = PROJECT_LIMIT;
+    let mut dir = Some(folder);
+    while let Some(d) = dir {
+        dir = d.parent();
+        let Some(path) = ["AGENTS.md", "CLAUDE.md"].iter().map(|n| d.join(n)).find(|p| p.is_file()) else { continue };
+        let real = real(&path);
+        if seen.contains(&real) {
+            continue;
+        }
+        seen.push(real);
+        let Some(file) = out.read(&path, PROJECT_LIMIT) else { continue };
+        let copy = global_file
+            .as_ref()
+            .is_some_and(|g| g.size == file.size && file.text.starts_with(start(&g.text, GLOBAL_LIMIT)));
+        if !copy {
+            let text = out.add(&path, &file, &mut left, PROJECT_LIMIT);
+            out.project.push_str(&text);
+        }
+    }
+    out
+}
+
+/// A file's text, up to a little over the limit it was read for, and its whole size.
+struct File {
+    text: String,
+    size: u64,
+    /// The file goes on after `text`.
+    more: bool,
+}
+
+impl Loaded {
+    fn read(&mut self, path: &Path, limit: usize) -> Option<File> {
+        let read = || -> std::io::Result<File> {
+            if !path.is_file() {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            let file = std::fs::File::open(path)?;
+            let size = file.metadata()?.len();
+            let mut bytes = Vec::new();
+            // Enough past the limit that a character cut here is never sent.
+            let most = limit as u64 + 8;
+            file.take(most).read_to_end(&mut bytes)?;
+            let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).into_owned();
+            Ok(File { text, size, more: size > most })
+        };
+        let file = read().ok();
+        if file.is_none() {
+            self.notes.push(Note { path: path.to_path_buf(), size: 0, kind: NoteKind::Unreadable });
+        }
+        file
+    }
+
+    /// The file under its path, within `left`; notes when it was cut, left out or is long.
+    fn add(&mut self, path: &Path, file: &File, left: &mut usize, limit: usize) -> String {
+        let text = file.text.trim();
+        if text.is_empty() {
+            return String::new();
+        }
+        let long = file.size > LONG;
+        if long {
+            self.long.push((path.to_path_buf(), file.size));
+        }
+        let mut note = |kind| self.notes.push(Note { path: path.to_path_buf(), size: file.size, kind });
+        let (place, size, most) = (path.display(), kib(file.size), kib(limit as u64));
+        let head = format!("\n## {place}\n\n");
+        if *left <= head.len() {
+            *left = 0;
+            note(NoteKind::LeftOut(limit));
+            return format!("\n[{place} ({size}) was left out: over the limit of {most}. Read it if needed.]\n");
+        }
+        *left -= head.len();
+        let sent = start(text, *left);
+        if sent.len() < text.len() || file.more {
+            *left = 0;
+            note(NoteKind::Cut(limit));
+            return format!(
+                "{head}{sent}\n\n[{place} is {size} and was cut here: the limit is {most}. Read the rest if needed.]\n"
+            );
+        }
+        *left = left.saturating_sub(text.len() + 1);
+        if long {
+            note(NoteKind::Long);
+        }
+        format!("{head}{text}\n")
+    }
+}
+
+/// The start of `text`, at most `max` bytes, ending at a character's end.
+fn start(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(name: &str) -> Tree {
+            let p = std::env::temp_dir().join(format!("cs-instructions-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Tree(p)
+        }
+        fn file(&self, rel: &str, text: &str) -> PathBuf {
+            let p = rel.split('/').fold(self.0.clone(), |p, part| p.join(part));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            p
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_global_file_is_switchs_own_then_claudes_then_none() {
+        let t = Tree::new("choice");
+        let (own, home) = (t.0.join("settings"), t.0.join("home"));
+        let file = |g: Global| g.file(Some(&own), Some(&home));
+        assert_eq!(file(Global::Own), None, "no ~/.claude at all");
+        assert_eq!(Global::Own.file(None, None), None);
+        let claude = t.file("home/.claude/CLAUDE.md", "Claude's.");
+        assert_eq!(file(Global::Own), Some(claude));
+        // Even an empty one of its own counts: the user made it.
+        let mine = t.file("settings/AGENTS.md", "");
+        assert_eq!(file(Global::Own), Some(mine));
+        assert_eq!(file(Global::None), None);
+        let other = t.0.join("other.md");
+        assert_eq!(file(Global::File(other.clone())), Some(other.clone()), "named, though missing");
+        let loaded = load(&t.0.join("home"), Some(&other));
+        assert_eq!(loaded.notes, [Note { path: other, size: 0, kind: NoteKind::Unreadable }]);
+        assert_eq!(loaded.global, "");
+    }
+
+    #[test]
+    fn a_long_project_file_never_pushes_the_global_one_out() {
+        let t = Tree::new("allowances");
+        let global = t.file("g/AGENTS.md", "Global rules.");
+        let top = t.file("AGENTS.md", "Top rules.");
+        let big = t.file("work/AGENTS.md", &"é".repeat(PROJECT_LIMIT));
+        let loaded = load(&t.0.join("work"), Some(&global));
+        assert!(loaded.global.contains("Global rules."));
+        assert!(loaded.project.len() < PROJECT_LIMIT + 1024, "{}", loaded.project.len());
+        assert!(loaded.project.contains("is 128 KiB and was cut here: the limit is 64 KiB"));
+        assert!(!loaded.project.contains("Top rules.") && !loaded.project.contains('\u{fffd}'));
+        assert_eq!(
+            loaded.notes,
+            [
+                Note { path: big.clone(), size: 2 * PROJECT_LIMIT as u64, kind: NoteKind::Cut(PROJECT_LIMIT) },
+                Note { path: top.clone(), size: 10, kind: NoteKind::LeftOut(PROJECT_LIMIT) },
+            ]
+        );
+        let texts: Vec<String> = loaded.notes.iter().map(Note::text).collect();
+        assert_eq!(
+            texts,
+            [
+                format!("AGENTS.md is 128 KiB: only its start is sent, the limit is 64 KiB. {}", big.display()),
+                format!("AGENTS.md (1 KiB) is not sent: project files are over 64 KiB. {}", top.display()),
+            ]
+        );
+        assert_eq!(loaded.long, [(big, 2 * PROJECT_LIMIT as u64)]);
+        // The global file has its own limit.
+        let global = t.file("g/AGENTS.md", &"x".repeat(GLOBAL_LIMIT + 1));
+        let loaded = load(&t.0.join("work"), Some(&global));
+        assert!(loaded.global.contains("is 33 KiB and was cut here: the limit is 32 KiB"));
+        assert_eq!(loaded.notes[0].kind, NoteKind::Cut(GLOBAL_LIMIT));
+    }
+
+    #[test]
+    fn a_file_within_the_limit_is_whole_and_a_long_one_is_noted() {
+        let t = Tree::new("long");
+        let path = t.file("AGENTS.md", &"x".repeat(LONG as usize));
+        assert_eq!(load(&t.0, None).notes, []);
+        t.file("AGENTS.md", &"x".repeat(LONG as usize + 1));
+        let loaded = load(&t.0, None);
+        assert_eq!(loaded.notes, [Note { path, size: LONG + 1, kind: NoteKind::Long }]);
+        assert!(loaded.project.contains(&"x".repeat(LONG as usize + 1)));
+        assert!(loaded.notes[0].text().starts_with("AGENTS.md is 17 KiB and goes with every request"));
+    }
+
+    #[test]
+    fn the_global_file_is_not_read_again_by_the_folder_walk() {
+        let t = Tree::new("twice");
+        let global = t.file("home/.claude/CLAUDE.md", "Only once.");
+        let work = t.0.join("home/.claude/work");
+        std::fs::create_dir_all(&work).unwrap();
+        // Reached by the walk, and named another way.
+        let odd = t.0.join("home/.claude/work/../CLAUDE.md");
+        for named in [&global, &odd] {
+            let loaded = load(&work, Some(named));
+            assert!(loaded.global.contains("Only once.") && !loaded.project.contains("Only once."));
+        }
+        assert!(load(&work, None).project.contains("Only once."), "with no global file it is the project's");
+        // A copy of it (or a hard link to it) is not sent twice either.
+        let own = t.file("settings/AGENTS.md", "Only once.");
+        assert_eq!(load(&work, Some(&own)).project, "");
+    }
+}

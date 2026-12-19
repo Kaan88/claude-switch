@@ -52,8 +52,38 @@ skills, and the tools of the tab's MCP servers.
   `.mcp.json` servers run.
 - `/compact` writes a summary and goes on from it in the same session (below).
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
-  `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
+  `.claude/commands`; agents from `.claude/agents`. `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands and `@` files stay plain text.
+
+## Instructions
+
+A native tab reads your instructions when it opens, and sends them with every request:
+
+- **Global instructions**, your rules for every project. Settings › Native agent says which file is
+  in use. Switch's own is `AGENTS.md` in its settings folder (`%APPDATA%\claude-switch` on Windows,
+  `~/.config/claude-switch` on Linux, `~/Library/Application Support/claude-switch` on macOS). While
+  it does not exist, `~/.claude/CLAUDE.md` is used. **Copy** makes it from Claude's file, **Create**
+  makes an empty one; from then on Claude's is no longer read. You can also choose another file, or
+  none. At most 32 KiB of it is sent, whatever the project's files take.
+- **Project instructions:** the `AGENTS.md` (or, where there is none, `CLAUDE.md`) of the tab's
+  folder and of each folder above it, nearest first, 64 KiB in all. They win over the global ones.
+
+A file that is both is sent once. Subagents get the same instructions. The tab says when a file was
+cut or left out. It also says when one is over 16 KiB, once per file and session, and the agent is
+told to suggest shortening it, never to cut it unasked.
+
+## Skills
+
+A skill is a folder with a `SKILL.md`. Native tabs read them from four places; on equal names the
+first wins:
+
+1. the project's `.agents/skills`, the folder Codex and OpenCode read too
+2. the project's `.claude/skills`
+3. `skills` in Switch's settings folder (Settings › Native agent, **Open**)
+4. `~/.claude/skills`
+
+None of them has to exist. A command that names Switch's settings folder always asks, so running a
+script that comes with a skill kept there asks each time.
 
 ## MCP servers and the browser
 
@@ -109,4 +139,5 @@ it starts that process again.
 - Conversations: `<settings folder>/native/<folder>/<session>.jsonl`, in Claude Code's record
   shape, so Switch's own session tools read them.
 - Undo copies: beside the conversation, per turn.
+- Your global instructions and skills: `AGENTS.md` and `skills` in the settings folder.
 - Keys and sign-ins: the system's credential store.

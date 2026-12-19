@@ -7,7 +7,9 @@
 //! a notice or a log. An endpoint can name an environment variable instead. Reading the models
 //! (`/v1/models`) and Test (one short request) run on a worker thread.
 //!
-//! Saved rules (roadmap M2 P1) are listed under the endpoints, each with Remove: what "Always"
+//! Global instructions and skills follow the endpoints (`native_instructions`).
+//!
+//! Saved rules (roadmap M2 P1) are listed under those, each with Remove: what "Always"
 //! saved, for one folder or every folder.
 //!
 //! MCP servers (roadmap M4 A4, E5) follow: Switch's own list, copied once from OpenCode's local
@@ -15,7 +17,7 @@
 //! that `/mcp allow` let run, each with Remove.
 use std::collections::HashMap;
 
-use super::{AppState, Dialog, Row};
+use super::{AppState, Dialog, Row, native_instructions};
 use claude_switch_core::config::{
     Endpoint, NativeFormat, NativeMcpServer, NativeModel, NativeRuleKind, SearchKind, SearchProvider, valid_env,
 };
@@ -126,6 +128,8 @@ pub(crate) struct Read {
     new_search_name: String,
     new_search_kind: usize,
     new_search_url: String,
+    /// The other global instructions file as typed, until it is used.
+    pub(super) instructions_file: Option<String>,
     /// The running read or test: the endpoint's name and its job.
     job: Option<(String, Job<Done>)>,
 }
@@ -143,6 +147,7 @@ pub(super) fn owns(id: u32) -> bool {
         || id == COLD_WAIT
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
+        || native_instructions::owns(id)
 }
 
 /// The endpoint and the part of it an id stands for.
@@ -260,6 +265,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::action(ADD_CHATGPT, "GPT models on ChatGPT Plus or Pro", "Sign in with ChatGPT")
             .help("Through OpenAI's own sign-in in your browser; no key needed."),
     ]);
+    rows.extend(native_instructions::rows(st));
     rows.extend(rule_rows(st));
     rows.extend(mcp_rows(st));
     rows.extend(search_rows(st));
@@ -811,6 +817,7 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
 pub(super) fn load(st: &mut AppState) {
     st.native_page.saved.clear();
     st.native_page.signed_in.clear();
+    st.native_page.instructions_file = None;
     if let crate::source::Source::Real(roots) = &st.source {
         for e in &st.config.native_agent.endpoints {
             if e.chatgpt {
@@ -848,6 +855,11 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             let choices = claude_switch_core::config::COLD_CHOICES;
             st.config.native_agent.cold_minutes = Some(choices[c.min(choices.len() - 1)]);
             save(st);
+        }
+        (id, value) if native_instructions::owns(id) => {
+            if !native_instructions::apply(st, id, value) {
+                return;
+            }
         }
         (id, value) if (SEARCH_FIRST..=ADD_SEARCH).contains(&id) => {
             if !search_change(st, id, value) {
@@ -956,7 +968,7 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
     true
 }
 
-fn save(st: &mut AppState) {
+pub(super) fn save(st: &mut AppState) {
     if !st.config_damaged {
         st.save_config();
     }

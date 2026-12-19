@@ -114,6 +114,11 @@ pub struct Config {
     /// The home folder whose `.claude/agents` holds the user's agent files; `None` reads only the
     /// project's.
     pub claude_home: Option<PathBuf>,
+    /// The global instructions file the session reads when it opens ([`crate::instructions`]).
+    pub global: crate::instructions::Global,
+    /// Switch's settings folder, for its own global instructions and skills in it: the two things
+    /// there the tools may read although it is one of the `private_folders`.
+    pub own_folder: Option<PathBuf>,
     /// The MCP servers the session starts (A3).
     pub mcp_servers: Vec<crate::mcp::ServerSpec>,
     /// A subagent's: its parent's servers, shared.
@@ -144,6 +149,8 @@ impl Config {
             child: false,
             tools_only: None,
             claude_home: crate::commands::home(),
+            global: crate::instructions::Global::None,
+            own_folder: None,
             mcp_servers: Vec::new(),
             shared_mcp: None,
             signed: None,

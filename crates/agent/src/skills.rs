@@ -1,8 +1,9 @@
-//! Skills (roadmap M5 L6, decision E4): Claude Code's skill folders, `~/.claude/skills/<name>/SKILL.md`
-//! and the project's `.claude/skills/<name>/SKILL.md`, so the same skills serve Claude tabs and
-//! native ones. The Skill tool lists them by name and description; loading one gives the model its
-//! instructions and the folder its other files are in. A project's skill hides a user's of the same
-//! name. Loading only reads files, so it does not ask.
+//! Skills (roadmap M5 L6, decision E4): folders of `<name>/SKILL.md`. A project's are in
+//! `.agents/skills`, the folder Codex and OpenCode share, and in Claude Code's `.claude/skills`; the
+//! user's are in `skills` in Switch's settings folder and in `~/.claude/skills`. So the same skills
+//! serve Claude tabs and native ones, and nothing needs Claude. On equal names the first of those
+//! four wins. The Skill tool lists them by name and description; loading one gives the model its
+//! instructions and the folder its other files are in. Loading only reads files, so it does not ask.
 
 use std::path::{Path, PathBuf};
 
@@ -21,23 +22,25 @@ pub struct SkillFile {
     pub dir: PathBuf,
 }
 
-/// The skills for a tab in `cwd`, by name. `home` is the user's home folder.
-pub fn load(cwd: &Path, home: Option<&Path>) -> Vec<SkillFile> {
+/// The skills for a tab in `cwd`, by name. `home` is the user's home folder, `own` Switch's
+/// settings folder.
+pub fn load(cwd: &Path, home: Option<&Path>, own: Option<&Path>) -> Vec<SkillFile> {
     let mut out: Vec<SkillFile> = Vec::new();
-    if let Some(home) = home {
-        read_dir(&home.join(".claude").join("skills"), &mut out);
+    let folders = [
+        Some(cwd.join(".agents").join("skills")),
+        Some(cwd.join(".claude").join("skills")),
+        own.map(|d| d.join(crate::instructions::OWN_SKILLS)),
+        home.map(|h| h.join(".claude").join("skills")),
+    ];
+    for folder in folders.iter().flatten() {
+        read_dir(folder, &mut out);
     }
-    let mut project = Vec::new();
-    read_dir(&cwd.join(".claude").join("skills"), &mut project);
-    for p in project {
-        out.retain(|s| s.name != p.name);
-        out.push(p);
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
     out.truncate(MAX_SKILLS);
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
+/// Adds the folder's skills whose names are not in `out` yet.
 fn read_dir(dir: &Path, out: &mut Vec<SkillFile>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = entries.flatten().collect();
@@ -123,7 +126,7 @@ mod tests {
         write(&home.join(".claude/skills/odd/SKILL.md"), "---\nname: two words\n---\nx");
         write(&cwd.join(".claude/skills/pdf/SKILL.md"), "---\ndescription: The project's PDFs\n---\nProject way.");
         write(&cwd.join(".claude/skills/review/SKILL.md"), "---\ndescription: Review code\n---\nLook closely.");
-        let skills = load(&cwd, Some(&home));
+        let skills = load(&cwd, Some(&home), None);
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["pdf", "review"]);
         assert_eq!(skills[0].description, "The project's PDFs");
@@ -133,6 +136,29 @@ mod tests {
         assert!(text.starts_with("Base directory for this skill: ") && text.contains("Project way."));
         assert!(text.ends_with("ARGUMENTS: report.md"));
         assert!(run(&skills, json!({"skill": "nope"}).as_object().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn on_equal_names_the_project_comes_first_and_switchs_own_before_claudes() {
+        let root = std::env::temp_dir().join(format!("cs-skills-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, own, cwd) = (root.join("home"), root.join("settings"), root.join("work"));
+        assert!(load(&cwd, Some(&home), Some(&own)).is_empty(), "no folder at all");
+        let folders =
+            [home.join(".claude/skills"), own.join("skills"), cwd.join(".claude/skills"), cwd.join(".agents/skills")];
+        // From the last in order to the first: each new one takes the name over.
+        for (i, folder) in folders.iter().enumerate() {
+            write(&folder.join("same/SKILL.md"), &format!("---\ndescription: from {i}\n---\nx"));
+            write(&folder.join(format!("only{i}/SKILL.md")), "x");
+            let skills = load(&cwd, Some(&home), Some(&own));
+            assert_eq!(skills.len(), i + 2, "{skills:?}");
+            let same = skills.iter().find(|s| s.name == "same").unwrap();
+            assert_eq!(same.description, format!("from {i}"));
+        }
+        // Without `~/.claude`, and without a home folder at all.
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(load(&cwd, Some(&home), Some(&own)), load(&cwd, None, Some(&own)));
+        assert_eq!(load(&cwd, None, Some(&own)).len(), 4);
         let _ = std::fs::remove_dir_all(root);
     }
 }

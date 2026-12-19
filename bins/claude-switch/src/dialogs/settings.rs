@@ -17,6 +17,7 @@ mod chat_page;
 mod claude_code;
 mod mcp;
 mod meaning;
+mod native_instructions;
 mod native_page;
 mod pages;
 pub(crate) mod peek;
@@ -29,6 +30,7 @@ pub(crate) use claude_code::CLAUDE_CODE;
 pub(crate) use mcp::MCP_SERVERS;
 pub(crate) use mcp::Read as McpRead;
 pub(crate) use mcp::{Plan as McpPlan, run_plan as mcp_run};
+pub(crate) use native_instructions::global as native_global;
 pub(crate) use native_page::NATIVE_AGENT;
 pub(crate) use native_page::Read as NativeRead;
 pub(crate) use pages::Settings;
@@ -1305,6 +1307,9 @@ mod tests {
                 native_page::NEW_URL,
                 native_page::ADD,
                 native_page::ADD_CHATGPT,
+                native_instructions::SOURCE,
+                native_instructions::CREATE,
+                native_instructions::SKILLS,
                 native_page::NEW_MCP_NAME,
                 native_page::NEW_MCP_COMMAND,
                 native_page::ADD_MCP,

@@ -96,6 +96,8 @@ struct Inner {
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
     titling: AtomicBool,
+    /// What the tab should say about the instruction files, until it takes them.
+    notes: Mutex<Vec<crate::instructions::Note>>,
 }
 
 #[derive(Default)]
@@ -238,8 +240,13 @@ impl Session {
         wake: Wake,
     ) -> anyhow::Result<Session> {
         // Assembled once: the same text on every request of the session, for the provider's cache.
+        let mut notes = Vec::new();
         if config.system_prompt.is_empty() {
-            config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
+            let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
+            let loaded = crate::instructions::load(&config.cwd, global.as_deref());
+            let env = crate::prompt::Environment::here(&config.cwd);
+            config.system_prompt = crate::prompt::with_instructions(&env, &loaded);
+            notes = loaded.notes;
         }
         let client = provider::build_for_session(&config, &id)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
@@ -261,7 +268,8 @@ impl Session {
         let cx = Context::new(config.cwd.clone())
             .with_undo(undo.clone())
             .with_rules(config.rules.clone())
-            .with_private(&config.private_folders);
+            .with_private(&config.private_folders)
+            .with_own(config.own_folder.as_deref());
         // MCP servers: a subagent shares its parent's; a session with none has none.
         let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
         let mcp = config.shared_mcp.clone().or_else(|| {
@@ -289,7 +297,11 @@ impl Session {
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
         }
-        tools = tools.with_skills(crate::skills::load(&config.cwd, config.claude_home.as_deref()));
+        tools = tools.with_skills(crate::skills::load(
+            &config.cwd,
+            config.claude_home.as_deref(),
+            config.own_folder.as_deref(),
+        ));
         tools = tools.with_search(config.search.clone());
         let tools = Arc::new(tools);
         {
@@ -325,8 +337,21 @@ impl Session {
                 temp_undo,
                 titling,
                 subagents,
+                notes: Mutex::new(notes),
             }),
         })
+    }
+
+    /// What to tell the user about the session's instruction files (cut, left out, long), each
+    /// once: those told before in this session, also before it was reopened, are not given again.
+    pub fn take_instruction_notes(&self) -> Vec<crate::instructions::Note> {
+        let mut notes = std::mem::take(&mut *self.inner.notes.lock().unwrap());
+        if let Some(file) = &self.inner.file {
+            notes.retain(|n| !file.told(&n.key()));
+            // Not saved: at worst it is told again at the next opening.
+            let _ = file.set_told(notes.iter().map(|n| n.key()).collect());
+        }
+        notes
     }
 
     pub fn id(&self) -> &str {

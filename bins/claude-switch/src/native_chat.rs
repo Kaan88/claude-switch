@@ -276,6 +276,10 @@ impl NativePort {
             known: Vec::new(),
             wake: wake.clone(),
         };
+        let notes: Vec<String> = inner.session.take_instruction_notes().iter().map(|n| n.text()).collect();
+        if !notes.is_empty() {
+            inner.notice(&notes.join("\n"));
+        }
         inner.turn_diff();
         inner.mcp_panel();
         inner.load_commands();

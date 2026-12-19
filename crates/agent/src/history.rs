@@ -27,6 +27,8 @@ pub struct History {
     model: String,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
+    /// The notices about instruction files already shown in this session, by their keys.
+    told: Mutex<Vec<String>>,
 }
 
 struct State {
@@ -42,7 +44,7 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
-        let (conversation, parent, torn, title) = read(&mut file)?;
+        let (conversation, parent, torn, title, told) = read(&mut file)?;
         if torn {
             file.write_all(b"\n")?;
         }
@@ -53,6 +55,7 @@ impl History {
             model: model.into(),
             state: Mutex::new(State { file, parent }),
             title: Mutex::new(title),
+            told: Mutex::new(told),
         };
         Ok((history, conversation))
     }
@@ -68,6 +71,23 @@ impl History {
         let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
         write_line(&mut self.state.lock().unwrap().file, &record)?;
         self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
+        Ok(())
+    }
+
+    /// Whether the notice `key` was shown in this session before.
+    pub fn told(&self, key: &str) -> bool {
+        self.told.lock().unwrap().iter().any(|k| k == key)
+    }
+
+    /// Remembers that the notices `keys` were shown.
+    pub fn set_told(&self, keys: Vec<String>) -> io::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let record = json!({"type": OWN_TYPE, "op": "told", "timestamp": now(), "sessionId": self.session_id,
+                            "keys": keys});
+        write_line(&mut self.state.lock().unwrap().file, &record)?;
+        self.told.lock().unwrap().extend(keys);
         Ok(())
     }
 
@@ -334,15 +354,19 @@ fn parse(record: &Value) -> Option<Line> {
     serde_json::from_value(Value::Object(native)).ok().map(Line::Message)
 }
 
-/// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
-/// file ends in a line cut short.
-fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
+/// What a session's file holds: the conversation, the last record's uuid, whether the file ends in
+/// a line cut short, the title, and the notices shown before.
+type Contents = (Conversation, Option<String>, bool, Option<String>, Vec<String>);
+
+/// Reads every whole record.
+fn read(file: &mut File) -> io::Result<Contents> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
     let mut torn = false;
     let (mut custom, mut ai) = (None, None);
+    let mut told = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -368,6 +392,9 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
             (Some("ai-title"), _, Some(t)) => ai = Some(t.to_owned()),
             _ => {}
         }
+        if record["type"] == OWN_TYPE && record["op"] == "told" {
+            told.extend(record["keys"].as_array().into_iter().flatten().filter_map(|k| Some(k.as_str()?.to_owned())));
+        }
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
@@ -376,5 +403,5 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
-    Ok((conversation, parent, torn, custom.or(ai)))
+    Ok((conversation, parent, torn, custom.or(ai), told))
 }

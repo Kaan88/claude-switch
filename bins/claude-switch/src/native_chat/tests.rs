@@ -1042,3 +1042,24 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
     assert_eq!(runs[0].started, Some(1_700_000_000_000));
     assert_eq!(worker_runs_of(&shown, Some(5)).len(), 1, "an undone turn's jobs leave the panel");
 }
+
+#[test]
+fn a_new_tab_says_which_instruction_file_is_cut() {
+    let model = FakeModel::start(Vec::new());
+    let dir = crate::testing::Scratch::created("cs-native-chat-instructions");
+    let file = dir.join("AGENTS.md");
+    std::fs::write(&file, "x".repeat(70 * 1024)).unwrap();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    let wake: Wake = Arc::new(|| {});
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, None, Default::default(), wake);
+    let notice = port.drain().into_iter().find_map(|u| match u {
+        Update::Status(s) => s.notice,
+        _ => None,
+    });
+    let want = format!("AGENTS.md is 70 KiB: only its start is sent, the limit is 64 KiB. {}", file.display());
+    assert_eq!(notice, Some(want));
+}

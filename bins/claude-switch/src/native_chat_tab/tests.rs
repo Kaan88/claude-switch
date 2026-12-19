@@ -583,3 +583,41 @@ fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_po
     st.check_native_points(now + cold);
     assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
 }
+
+#[test]
+fn a_tab_reads_the_global_file_chosen_in_settings_and_tells_of_a_long_one_once() {
+    let model = FakeModel::start(Vec::new());
+    let scratch = crate::testing::Scratch::created("cs-native-tab-global");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let claude = roots.home.join(".claude").join("CLAUDE.md");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    std::fs::write(&claude, "x".repeat(17 * 1024)).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.source = Source::Real(roots.clone());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let native = |session: &str| NativeTab {
+        session: session.into(),
+        endpoint: "Claude".into(),
+        model: "sonnet".into(),
+        edits: false,
+        effort: None,
+        auto: false,
+        network: false,
+    };
+    // How often the session's file says the notice about Claude's file was shown.
+    let told = |session: &str| {
+        let file = claude_switch_core::config::native_history(&roots, &dir, session);
+        std::fs::read_to_string(file).unwrap().matches("long ").count()
+    };
+    st.native_pane(&dir, &native("ses_one"), None, false).unwrap();
+    assert_eq!(told("ses_one"), 1);
+    st.native_pane(&dir, &native("ses_one"), None, false).unwrap();
+    assert_eq!(told("ses_one"), 1, "not again when the session is opened again");
+    assert!(crate::list::native::index(&roots).is_empty(), "a session with no message yet is not listed");
+    st.config.native_instructions.source = claude_switch_core::config::UseInstructions::None;
+    st.native_pane(&dir, &native("ses_two"), None, false).unwrap();
+    assert_eq!(told("ses_two"), 0, "no global file");
+}

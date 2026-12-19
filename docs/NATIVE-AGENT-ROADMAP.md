@@ -92,12 +92,14 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Sandbox for commands with a per-tab auto mode (E11, owner said start 2026-12-19): Linux (Landlock and seccomp) and macOS (sandbox-exec) | merged |
 | | The sandbox on Windows; auto mode is not offered there yet | not started |
 | | Headless binary on `crates/agent`, for claude-workers as an engine | not started |
+| | Global instructions and skills of Switch's own, with notices about long files (E13) | built, in review |
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
 **No new features until native tabs are stable on Windows** (owner, 2026-12-20). What is already
 under way is finished: the Windows sandbox (on Microsoft's MXC), the headless binary, the cold wait
-per endpoint, and all of oi-kit's model providers.
+per endpoint, and all of oi-kit's model providers. One exception, agreed the same day: global
+instructions and skills of Switch's own (E13).
 
 ### After native tabs are stable on Windows
 
@@ -519,6 +521,7 @@ decision, after M6's headless binary.
 | E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. **Owner chose: the tab's model by default, 4 at once changeable from the chat, and a call or agent file may name a higher or lower model, 2026-12-19.** |
 | E11 | Sandboxing | (a) parked; (b) in M6 | **(a).** Come back to it if rules and asking prove too noisy or too weak. **Owner chose (b), with an auto mode that runs commands without asking inside the sandbox, 2026-12-19.** |
 | E12 | Milestone order | as written, or M4 before M3 if workers and subagents matter more than undo | **As written.** M3 makes it a daily tab; M4 is larger and riskier. **Owner chose this, 2026-12-19.** |
+| E13 | Instructions and skills without Claude | (a) only Claude Code's files; (b) Switch's own, with Claude's as the fallback | **Owner chose (b), 2026-12-20, as an exception to the freeze on new features.** A global `AGENTS.md` and a `skills` folder in Switch's settings folder, and a project's `.agents/skills`. Project instructions go up to 64 KiB, the global file has 32 KiB of its own. The tab says what was cut, and files over 16 KiB are pointed out to the user and the agent, since they grow unnoticed. |
 
 ## 9. Not checked
 

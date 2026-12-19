@@ -563,6 +563,13 @@ impl AppState {
         config.rules = self.native_rules(folder, native).shared();
         config.shell_env_remove = self.native_env_remove();
         config.private_folders = self.native_private_folders();
+        // The user's global instructions and skills; the demo reads nobody's files.
+        config.claude_home = None;
+        if let crate::source::Source::Real(roots) = &self.source {
+            config.claude_home = Some(roots.home.clone());
+            config.own_folder = Some(claude_switch_core::config::native_folder(roots));
+            config.global = crate::dialogs::native_global(&self.config.native_instructions);
+        }
         self.import_native_mcp();
         let (run, waiting) = self.config.native_agent.mcp_for(folder);
         let settings_list = self.config.native_agent.mcp.clone();

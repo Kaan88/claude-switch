@@ -14,6 +14,7 @@ pub mod event;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod history;
+pub mod instructions;
 mod machine;
 pub mod mcp;
 pub mod probe;

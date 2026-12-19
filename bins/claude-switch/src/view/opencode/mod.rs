@@ -921,7 +921,8 @@ impl OpenCodePane {
     fn notice_lines(&self) -> Vec<(String, bool)> {
         let mut lines = Vec::new();
         if let Some(message) = self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            lines.push((message.to_owned(), false));
+            // One line each, such as several instruction files; a long list is cut, not the chat.
+            lines.extend(message.lines().take(4).map(|l| (l.to_owned(), false)));
         }
         if self.model.agent.is_none()
             && let Some(message) = self.composer.limit_notice()
