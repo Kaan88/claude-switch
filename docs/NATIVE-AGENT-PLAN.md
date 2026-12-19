@@ -335,7 +335,7 @@ OpenCode, on the same work?
 - **CI part:** on `ubuntu-latest`, the fake provider plays a recorded 150-call session into three
   native sessions and the test asserts the process's resident memory grew by less than a set
   bound. It guards against regressions; it is not the comparison.
-- **Success, suggested (decision D6):** the first native tab adds at most **60 MB** private bytes
+- **Success (decision D6, decided by the owner 2026-12-19):** the first native tab adds at most **60 MB** private bytes
   at peak and each further tab at most **25 MB**, shells aside; and one native tab costs at most
   **a third** of one OpenCode tab at points 3 and 6. Memory at point 4 is back within 10 MB of
   point 2 plus the history's size.
@@ -345,17 +345,20 @@ OpenCode, on the same work?
 
 ## 8. Decisions for the owner
 
-| | Decision | Options | Suggested |
+The owner took the suggested picks for D1, D3, D4, D5, D6 and D9 (2026-12-19). D2, D7 and D8
+are still open.
+
+| | Decision | Options | Pick |
 |---|---|---|---|
-| D1 | How oi-kit is pinned | (a) exact crates.io version; (b) git revision of Goose `main`; (c) vendor the three crates | **(a)**, newest alpha at N0. (b) only for a fix not yet released. |
+| D1 | How oi-kit is pinned | (a) exact crates.io version; (b) git revision of Goose `main`; (c) vendor the three crates | Decided (owner, 2026-12-19): **(a)**, newest alpha at N0. (b) only for a fix not yet released. |
 | D2 | `oi-kit-providers` or our own provider | (a) depend on it (60 providers come along); (b) write one provider on `oi-kit-provider-types` (about 600 lines, adapted from `openai_compatible.rs`, Apache-2.0 header kept) | **(a) first.** Switch to (b) if N0 shows more than +8 MB or a TLS problem. |
-| D3 | History format | (a) Claude Code's record shape, in Switch's own folder; (b) oi-kit's `Message` JSON, with an adapter for handover and views | **(a).** The handover, the decoder and later the Sessions list read it with no second parser. Cost: the shape is Claude Code's to change; we write a fixed subset and test it against `C/transcript`. |
-| D4 | Where the API key lives | (a) OS store: Credential Manager, macOS Keychain through `/usr/bin/security` (as `C/keychain.rs`), Secret Service or a `0600` file on Linux; (b) a `0600` / user-only file everywhere; (c) the name of an environment variable | **(a)**, with (c) also accepted. Never in `config.json`. |
-| D5 | The shell tool's name on Windows | (a) `Bash` everywhere, description says PowerShell; (b) `PowerShell` on Windows (the card draws either) | **(a).** One name keeps prompts and history the same on every system; models call `Bash` more reliably. |
-| D6 | Memory targets | as in section 7, or the owner's own numbers | **As in section 7.** |
+| D3 | History format | (a) Claude Code's record shape, in Switch's own folder; (b) oi-kit's `Message` JSON, with an adapter for handover and views | Decided (owner, 2026-12-19): **(a).** The handover, the decoder and later the Sessions list read it with no second parser. Cost: the shape is Claude Code's to change; we write a fixed subset and test it against `C/transcript`. |
+| D4 | Where the API key lives | (a) OS store: Credential Manager, macOS Keychain through `/usr/bin/security` (as `C/keychain.rs`), Secret Service or a `0600` file on Linux; (b) a `0600` / user-only file everywhere; (c) the name of an environment variable | Decided (owner, 2026-12-19): **(a)**, with (c) also accepted. Never in `config.json`. |
+| D5 | The shell tool's name on Windows | (a) `Bash` everywhere, description says PowerShell; (b) `PowerShell` on Windows (the card draws either) | Decided (owner, 2026-12-19): **(a).** One name keeps prompts and history the same on every system; models call `Bash` more reliably. |
+| D6 | Memory targets | as in section 7, or the owner's own numbers | Decided (owner, 2026-12-19): **As in section 7.** |
 | D7 | The provider to record and test against | any one OpenAI-compatible endpoint the owner uses; a repository secret for CI recording, or local recording only | **The owner's daily one, recorded locally.** `DEEPSEEK_API_KEY` is already a secret, unused, if a CI recording is wanted. |
 | D8 | Model's context window | (a) a required number in Settings; (b) oi-kit's catalogue when it knows the model, the number as override | **(b).** Handover cannot work without it, so "unknown" blocks the tab's start with a notice. |
-| D9 | While the milestone is built | (a) hidden behind a flag until N8; (b) in the menu from N7, marked experimental | **(a)**: `--native-agent` shows the menu entry and Settings page. Released builds carry the code but not the entry. |
+| D9 | While the milestone is built | (a) hidden behind a flag until N8; (b) in the menu from N7, marked experimental | Decided (owner, 2026-12-19): **(a)**: `--native-agent` shows the menu entry and Settings page. Released builds carry the code but not the entry. |
 
 ## 9. Left out, on purpose
 
