@@ -54,6 +54,16 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Side panel: running subagents, workers and shells belong at the top** (owner, 2026-12-20, seen in OpenCode chats:
+  "in a random order within the list, not visible unless I scroll down instead of being pinned to the top"). It affects
+  native tabs too, which use the same panel (`view/opencode/panel.rs` `build_cards`). Read in the code, not reproduced:
+  - Agents: all subagents come first, finished ones included, and worker jobs after them, so a running worker sits below
+    every finished subagent. Sort both as one list: active first, newest first, then the ended ones.
+  - Shells: the panel draws the list as it comes. OpenCode's is sorted with active ones first (`reducer.rs:383`); a native
+    tab's is not (`native_chat.rs` `shells`), oldest first, so a running shell is at the bottom. Sort in the panel, for both.
+  - To check: whether the panel keeps its scroll position when something new starts above it, and entries whose start
+    time is unknown (0 or none).
+
 - **Reminder: Fable research on OpenCode and our optimizations** (owner, 2026-12-20): what else to borrow from OpenCode
   and where Switch can be made lighter and faster. Before the stable work on native tabs, not now: first comes an
   almost feature-complete test build. Start from `docs/OPENCODE-BORROW.md`, which holds all of the first research.
