@@ -667,6 +667,8 @@ pub struct Status {
     pub agents: Vec<AgentInfo>,
     pub models: Vec<ModelInfo>,
     pub commands: Vec<CommandInfo>,
+    /// The built-in slash commands this chat answers, by name; `None` is all of them (OpenCode).
+    pub client_commands: Option<&'static [&'static str]>,
     pub sessions: Option<SessionList>,
     pub session_check: Option<SessionCheck>,
     pub wrong_location: bool,

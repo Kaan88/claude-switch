@@ -43,7 +43,7 @@ impl Compact {
     /// ChatGPT app where either is installed (its menu is `elsewhere_actions`).
     pub(super) fn left_actions(&self) -> Vec<(&'static str, bool, u32)> {
         let mut items = vec![("Copy", false, COPY), ("Save as…", false, SAVE)];
-        if self.offers.codex || self.offers.chatgpt {
+        if self.offers.codex || self.offers.chatgpt || self.native {
             items.push((OPEN_IN_LABEL, false, OPEN_IN));
         }
         items
@@ -58,13 +58,16 @@ impl Compact {
         if self.offers.chatgpt {
             items.push(("In ChatGPT app", CHATGPT));
         }
+        if self.native {
+            items.push(("In native agent", NATIVE));
+        }
         items
     }
 
     pub fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
         // The review is wider when the window has room, so its footer actions fit in a row.
         // "Open in… ▾" (Codex CLI or the ChatGPT app installed) needs a wider card to stay unfolded.
-        let review_w = if self.offers.codex || self.offers.chatgpt { 880.0_f32 } else { 760.0 };
+        let review_w = if self.offers.codex || self.offers.chatgpt || self.native { 880.0_f32 } else { 760.0 };
         let (width, height) = if self.phase == Phase::Preview { (review_w, 480.0_f32) } else { (660.0, 410.0) };
         let card = dialog_card(width.min(w - 28.0), height.min(h - 24.0), w, h);
         let footer = d.card(p, card);
@@ -185,8 +188,16 @@ impl Compact {
     }
 
     fn draw_consent(&self, d: &mut Draw<'_>, p: &mut Painter, body: Rect, footer: Rect) {
-        let provider = self.models.get(self.model).and_then(|m| compact::provider(m)).unwrap_or("the provider");
-        let prompt = format!("Assistant text and optional focus are sent to {provider} through OpenCode.");
+        let entry = self.models.get(self.model).map(String::as_str).unwrap_or_default();
+        let prompt = match super::native_writer(entry) {
+            Some((endpoint, _)) => {
+                format!("Assistant text and optional focus are sent to {endpoint}, the native agent's endpoint.")
+            }
+            None => {
+                let provider = compact::provider(entry).unwrap_or("the provider");
+                format!("Assistant text and optional focus are sent to {provider} through OpenCode.")
+            }
+        };
         let next = p.paragraph_wrapped(Face::Ui, 15.0, body.x, body.y + 43.0, body.w, &prompt, d.pal.text, Wrap::Words);
         p.paragraph_wrapped(
             Face::Ui,

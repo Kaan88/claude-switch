@@ -12,7 +12,28 @@ use oi_kit_providers::base::Provider;
 use oi_kit_providers::openai::OpenAiProviderBuilder;
 use serde_json::json;
 
+use async_trait::async_trait;
+use oi_kit_provider_types::base::MessageStream;
+use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::errors::ProviderError;
+use rmcp::model::Tool;
+
 use crate::config::{Config, Format, MIN_MAX_TOKENS};
+
+/// The gateway keeps one Claude process per conversation that sends this, so the history stays
+/// cached from one user turn to the next (claude-workers #53). Claude models only; the gateway
+/// ignores it for others.
+pub const SESSION_HEADER: &str = "model-gateway-session";
+
+/// A session id as the gateway takes it: 1 to 128 of letters, digits, `.`, `_` and `-`.
+pub fn session_value(id: &str) -> String {
+    let v: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
+        .take(128)
+        .collect();
+    if v.is_empty() { "native".into() } else { v }
+}
 
 /// A model call may take long: the gateway holds a Claude Code run behind it.
 const READ_TIMEOUT: Duration = Duration::from_secs(600);
@@ -30,6 +51,16 @@ pub struct Client {
 }
 
 pub fn build(config: &Config) -> anyhow::Result<Client> {
+    build_with(config, None)
+}
+
+/// The client of conversation `session`: every request names it to the gateway, which keeps the
+/// conversation's process (and its cache) while the history it is sent stays the same.
+pub fn build_for_session(config: &Config, session: &str) -> anyhow::Result<Client> {
+    build_with(config, Some(&session_value(session)))
+}
+
+fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> {
     crate::runtime::install_crypto();
     let root = root(&config.base_url);
     let key = config.api_key.expose().to_string();
@@ -40,11 +71,28 @@ pub fn build(config: &Config) -> anyhow::Result<Client> {
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
-            let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            if let Some(s) = session {
+                client = client.with_header(SESSION_HEADER, s)?;
+            }
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).
             model = model.with_merged_request_params(HashMap::from([("reasoning_effort".to_string(), json!(effort))]));
             Arc::new(OpenAiProviderBuilder::new(client).base_path("chat/completions").name("gateway-openai").build())
+        }
+        Format::Responses => {
+            let auth = match &config.signed {
+                Some(signed) => AuthMethod::Custom(Box::new(crate::chatgpt::Auth(signed.clone()))),
+                None if key.is_empty() => AuthMethod::NoAuth,
+                None => AuthMethod::BearerToken(key),
+            };
+            let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
+            model = model.with_merged_request_params(HashMap::from([
+                ("reasoning_effort".to_string(), json!(effort)),
+                ("store".to_string(), json!(false)),
+            ]));
+            let inner = OpenAiProviderBuilder::new(client).base_path("responses").name("chatgpt-responses").build();
+            Arc::new(Instructions { inner: Arc::new(inner) })
         }
         Format::Anthropic => {
             let auth = if key.is_empty() {
@@ -52,8 +100,11 @@ pub fn build(config: &Config) -> anyhow::Result<Client> {
             } else {
                 AuthMethod::ApiKey { header_name: "x-api-key".into(), key }
             };
-            let client = ApiClient::with_timeout_and_tls(root, auth, READ_TIMEOUT, None)?
+            let mut client = ApiClient::with_timeout_and_tls(root, auth, READ_TIMEOUT, None)?
                 .with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
+            if let Some(s) = session {
+                client = client.with_header(SESSION_HEADER, s)?;
+            }
             // The effort goes as a declared request parameter: oi-kit sends its own only for models
             // its catalogue knows to reason, and the gateway's ids (`sonnet[1m]`) are often not there.
             let mut info = ModelInfo::new(&config.model);
@@ -68,9 +119,59 @@ pub fn build(config: &Config) -> anyhow::Result<Client> {
     Ok(Client { provider, model })
 }
 
+/// The Responses API through oi-kit with the system prompt as `instructions`: ChatGPT sign-in
+/// refuses a `system` message, which oi-kit's Responses request would otherwise start with.
+struct Instructions {
+    inner: Arc<dyn Provider>,
+}
+
+#[async_trait]
+impl Provider for Instructions {
+    fn get_name(&self) -> &str {
+        self.inner.get_name()
+    }
+
+    async fn stream(
+        &self,
+        model_config: &ModelConfig,
+        system: &str,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream, ProviderError> {
+        let config = if system.is_empty() {
+            model_config.clone()
+        } else {
+            model_config
+                .clone()
+                .with_merged_request_params(HashMap::from([("instructions".to_string(), json!(system))]))
+        };
+        self.inner.stream(&config, "", messages, tools).await
+    }
+
+    async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {
+        self.inner.get_context_limit(model, override_limit).await
+    }
+
+    fn retry_config(&self) -> oi_kit_provider_types::retry::RetryConfig {
+        self.inner.retry_config()
+    }
+
+    async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
+        self.inner.fetch_supported_models().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::root;
+    use super::{root, session_value};
+
+    #[test]
+    fn a_session_id_is_made_what_the_gateway_takes() {
+        assert_eq!(session_value("ses_01HDG.v-1"), "ses_01HDG.v-1");
+        assert_eq!(session_value("a b/c"), "a-b-c");
+        assert_eq!(session_value(&"x".repeat(200)).len(), 128);
+        assert_eq!(session_value(""), "native");
+    }
 
     #[test]
     fn the_root_drops_a_trailing_slash_and_v1() {

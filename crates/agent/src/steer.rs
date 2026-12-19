@@ -1,0 +1,74 @@
+//! Messages sent while a turn runs go in between a step's tool results and the next model call,
+//! so the model reads them before it goes on (after oi-kit's `steer.rs`, Apache-2.0).
+//!
+//! Through the owner's gateway, user text beside tool results ends the run that waits for them
+//! and starts a fresh one; text that is nothing but `<system-reminder>` blocks goes into the run.
+//! So the message is wrapped in one, and the window shows it unwrapped.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use oi_kit_agent::operation::{
+    Emitter, Operation, OperationResult, applied, last_effective_role, messages_since_kickoff, not_applicable,
+};
+use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::conversation::{Conversation, EffectiveRole};
+
+const OPEN: &str = "<system-reminder>\nThe user sent this while you were working. Read it before you go on:\n\n";
+const CLOSE: &str = "\n</system-reminder>";
+
+/// The text the model reads for a message sent while it worked.
+pub fn wrap(text: &str) -> String {
+    format!("{OPEN}{text}{CLOSE}")
+}
+
+/// The user's own words of a stored message: a steered one unwrapped, any other as it is.
+pub fn unwrap(text: &str) -> &str {
+    text.strip_prefix(OPEN).and_then(|t| t.strip_suffix(CLOSE)).unwrap_or(text)
+}
+
+/// Takes the messages waiting behind the turn.
+pub(crate) type Take = Arc<dyn Fn() -> Vec<crate::session::Prompt> + Send + Sync>;
+
+pub(crate) struct Steer {
+    pub take: Take,
+}
+
+#[async_trait]
+impl<S, E> Operation<S, E> for Steer
+where
+    S: Send + Sync + 'static,
+    E: From<Message> + Send + 'static,
+{
+    fn name(&self) -> &'static str {
+        "steer"
+    }
+
+    async fn run(&self, _session: &S, conversation: &Conversation, emit: &Emitter) -> Result<OperationResult<E>> {
+        // Only between a step's results and the next call; at the turn's end the session starts
+        // the next turn with what waits.
+        let messages = messages_since_kickoff(conversation)?;
+        if messages.is_empty() || last_effective_role(messages)? != EffectiveRole::Tool {
+            return not_applicable();
+        }
+        let texts = (self.take)();
+        if texts.is_empty() {
+            return not_applicable();
+        }
+        let messages = texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.text)).with_steer())));
+        applied(messages.collect::<Vec<_>>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_steered_message_unwraps_to_the_users_words() {
+        assert_eq!(unwrap(&wrap("stop and use cargo")), "stop and use cargo");
+        assert_eq!(unwrap("plain"), "plain");
+        assert!(wrap("x").starts_with("<system-reminder>") && wrap("x").ends_with("</system-reminder>"));
+    }
+}

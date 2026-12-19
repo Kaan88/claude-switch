@@ -2,22 +2,34 @@
 //! wire formats, oi-kit's step machine, and a blocking front for the window. No tokio, oi-kit or
 //! rmcp type crosses this crate's public face except through `Session::conversation`.
 
+pub mod agents;
 mod approval;
+pub mod chatgpt;
+pub mod command_safety;
+pub mod commands;
+pub mod compaction;
 pub mod config;
+pub mod diff;
 pub mod event;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod history;
 mod machine;
+pub mod mcp;
 pub mod probe;
 pub mod prompt;
 pub mod provider;
+pub mod rules;
 pub mod runtime;
 pub mod session;
 pub mod shown;
+pub mod skills;
+pub mod steer;
 mod store;
+pub mod subagents;
 pub mod tools;
+pub mod undo;
 
 pub use config::{Config, Effort, Format, Secret};
 pub use event::{End, Event, Failure, Usage};
-pub use session::{Answer, Session, Wake};
+pub use session::{Answer, Prompt, Session, Wake, declined_with};

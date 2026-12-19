@@ -13,7 +13,8 @@ fn endpoint(url: &str) -> Endpoint {
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
-        models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000) }],
+        chatgpt: false,
+        models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
     }
 }
 
@@ -90,7 +91,13 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
     let mut st = AppState::new(Source::Demo, None, Default::default());
     st.source = Source::Real(roots);
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
-    let saved = NativeTab { session: "ses_native_saved".into(), endpoint: "Claude".into(), model: "sonnet".into() };
+    let saved = NativeTab {
+        session: "ses_native_saved".into(),
+        endpoint: "Claude".into(),
+        model: "sonnet".into(),
+        edits: false,
+        effort: None,
+    };
     let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref(), Some(&saved));
     // What the tab's pane was given: the stored conversation, whole.
@@ -110,7 +117,13 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
 fn a_row_whose_endpoint_is_gone_says_so() {
     let mut st = AppState::new(Source::Demo, None, Default::default());
     let dir = folder("gone");
-    let saved = NativeTab { session: "ses_x".into(), endpoint: "Removed".into(), model: "m".into() };
+    let saved = NativeTab {
+        session: "ses_x".into(),
+        endpoint: "Removed".into(),
+        model: "m".into(),
+        edits: false,
+        effort: None,
+    };
     let why = st.open_native_agent_tab(&dir, Some(saved), None).unwrap_err();
     assert!(why.contains("Removed"), "{why}");
 }
@@ -224,5 +237,330 @@ fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     st.native_lives.get_mut(&id).unwrap().offered = false;
     st.config.compact.auto = AutoHandover::Automatic;
     st.check_native_points(Instant::now());
-    assert!(st.native_lives[&id].handover.is_some(), "automatic: started");
+    assert!(st.native_lives[&id].handover.is_some(), "automatic: started (a full conversation does not wait)");
+}
+
+#[test]
+fn a_question_marks_the_tab_and_its_seen_mark_is_kept_over_a_restart() {
+    use claude_switch_agent::fake::Call;
+    let model = FakeModel::start(vec![fake::anthropic_turn(
+        &[],
+        &[Call("b1", "Bash", serde_json::json!({"command": "cargo build"}))],
+        Tokens::default(),
+    )]);
+    let (mut st, id, file) = tab_with_history("asks", &model);
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    // A turn that stops at a question, written to the tab's history file.
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = file.parent().unwrap().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(session.clone(), config, &file, wake).unwrap();
+        s.send("Build it");
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !(s.is_asking() && !s.is_running()) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    // Reopened, the question is shown and, unseen, marks the tab.
+    let id = st.open_native_agent_tab(&dir, Some(saved), None).unwrap();
+    wait(&mut st, "the question", |st| !st.tabs.get(id).unwrap().attention.request_marks().is_empty());
+    let tab = st.tabs.get(id).unwrap();
+    let marks = tab.attention.request_marks();
+    assert_eq!(marks.keys().next().map(|k| k.1.as_str()), Some("b1"));
+    assert!(tab.attention.pending_signal(), "a new question calls for the user");
+    // Seen in front, the mark is saved with the row and a restart does not call it new.
+    let status = tab.opencode_chat.as_ref().unwrap().attention_status().unwrap().clone();
+    st.tabs.get_mut(id).unwrap().attention.chat_status(&status, true);
+    let text = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(text.contains(r#""seen":true"#), "{text}");
+    st.close_tab_now(id);
+    crate::resume_tabs::restore_native_rows(&mut st, &text);
+    let id = st.tabs.list.iter().find(|t| t.native.is_some()).unwrap().id;
+    let asked = |st: &mut AppState| {
+        let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+        pane.attention_status().is_some_and(|s| !s.asks.is_empty())
+    };
+    wait(&mut st, "the question again", asked);
+    let tab = st.tabs.get(id).unwrap();
+    assert!(!tab.attention.pending_signal() && !tab.attention.marked, "the seen question is not new after a restart");
+    assert_eq!(tab.attention.request_marks().values().copied().collect::<Vec<_>>(), vec![true]);
+}
+
+#[test]
+fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
+    use claude_switch_agent::command_safety::Shell;
+    use claude_switch_core::config::{NativeRule, NativeRuleKind};
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("always");
+    let a = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let b = st.open_native_agent_tab(&dir, None, None).unwrap();
+    assert_ne!(a, b);
+    let build = serde_json::json!({"command": "cargo build --release"});
+    let allows = |st: &AppState, id: u64, name: &str, input: &serde_json::Value| {
+        st.native_lives[&id].rules.read().unwrap().allows(&dir, Shell::here(), name, input)
+    };
+    assert!(!allows(&st, b, "Bash", &build));
+    // What the port does on Always: the rule is in its own session and waits for the window.
+    st.native_lives[&a].meter.always.lock().unwrap().push((true, vec!["cargo build".into()]));
+    st.check_native_points(Instant::now());
+    let rule = NativeRule {
+        folder: Some(dir.to_str().unwrap().into()),
+        kind: NativeRuleKind::Command,
+        pattern: "cargo build".into(),
+    };
+    assert_eq!(st.config.native_agent.rules, vec![rule]);
+    assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");
+    let elsewhere = folder("always-elsewhere");
+    let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
+    assert!(!st.native_lives[&c].rules.read().unwrap().allows(&elsewhere, Shell::here(), "Bash", &build));
+
+    // The tab's switch: edits inside the folder, this tab only, kept with its row.
+    let edit = serde_json::json!({"file_path": "notes.md"});
+    st.toggle_native_edits(a);
+    assert!(allows(&st, a, "Write", &edit) && !allows(&st, b, "Write", &edit));
+    let text = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(text.contains(r#""edits":true"#), "{text}");
+    assert!(crate::resume_tabs::native_rows(&text).iter().any(|(_, _, n)| n.edits));
+
+    // A rule removed in Settings leaves the open tabs at once.
+    st.config.native_agent.rules.clear();
+    st.sync_native_rules();
+    assert!(!allows(&st, b, "Bash", &build));
+    assert!(allows(&st, a, "Write", &edit), "the switch stays");
+}
+
+#[test]
+fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
+    use crate::opencode_chat::types::ModelRef;
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, file) = tab_with_history("switch", &model);
+    st.config.native_agent.endpoints[0].models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        efforts: vec!["high".into(), "max".into()],
+    });
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    // The picker lists every endpoint's models with their effort levels.
+    let models = st.native_models();
+    assert!(models.iter().any(|m| m.id == "opus" && m.variants == ["high", "max"]), "{models:?}");
+    // What the port does on a pick: the window moves the tab once its turn is over.
+    let pick = ModelRef { provider: "Claude".into(), id: "opus".into(), variant: Some("max".into()) };
+    *st.native_lives[&id].meter.switch.lock().unwrap() = Some(pick.clone());
+    wait(&mut st, "switched", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().model == "opus");
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    assert_eq!((native.effort.as_deref(), native.session.as_str()), (Some("max"), session.as_str()), "same session");
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.drain(Instant::now());
+    assert_eq!(pane.attention_status().unwrap().model.as_ref(), Some(&pick));
+    let text = crate::resume_tabs::saved_text(&st.tabs);
+    assert!(text.contains(r#""effort":"max""#) && text.contains(r#""model":"opus""#), "{text}");
+    assert!(!file.exists() || file.is_file());
+    let config = agent_config_at(&st.config.native_agent.endpoints[0], String::new(), "opus", Some("max"));
+    assert_eq!((config.model.as_str(), config.effort), ("opus", claude_switch_agent::Effort::Max));
+    assert_eq!(
+        agent_config_at(&endpoint(&model.url), String::new(), "sonnet", Some("bogus")).effort,
+        claude_switch_agent::Effort::High
+    );
+}
+
+#[test]
+fn the_palette_offers_no_opencode_terminal_for_a_native_tab() {
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let id = st.open_native_agent_tab(&folder("palette"), None, None).unwrap();
+    st.show_tab(id);
+    st.open_palette();
+    let palette = st.palette.take().unwrap();
+    assert_eq!(palette.label_of(crate::actions::PASTE), Some("Paste"), "the tab's own entries are listed");
+    assert_eq!(palette.label_of(crate::actions::OPEN_OPENCODE_TERMINAL), None);
+    assert_eq!(palette.label_of(crate::actions::FLIP_OPENCODE), None);
+}
+
+#[test]
+fn native_sessions_are_listed_searched_and_opened_from_the_list() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+    let (mut st, id, file) = tab_with_history("listed", &model);
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = folder.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(session.clone(), config, &file, wake).unwrap();
+        s.send("Fix the parser in the lexer module");
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    st.close_tab_now(id);
+    st.load_native_history();
+    wait(&mut st, "the index", |st| {
+        st.collect_opencode_history();
+        st.oc_history.is_native(&session)
+    });
+    let row = st.oc_history.rows.iter().find(|(s, _)| s.id == session).cloned().unwrap();
+    assert_eq!(row.0.title, "Fix the parser in the lexer module");
+    assert_eq!(row.1, folder);
+    // The palette lists it as native.
+    let entries = st.oc_history.merge_palette(Vec::new(), Vec::new());
+    let hint = format!("Native · {}", claude_switch_core::sessions::folder_name(&folder));
+    assert!(entries.iter().any(|e| e.hint == hint), "{:?}", entries.iter().map(|e| &e.hint).collect::<Vec<_>>());
+    // Opened from the list, it is a native tab on that session again.
+    let choice = st.oc_history.choice(&row);
+    st.open_history(choice);
+    let tab = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == session)).expect("reopened");
+    assert_eq!(tab.native.as_ref().unwrap().model, "sonnet");
+}
+
+#[test]
+fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() {
+    let model = FakeModel::start(vec![]);
+    let (mut st, id, _file) = tab_with_history("picker", &model);
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.toggle_native_edits(id);
+    let edits = st.tabs.get(id).unwrap().native.as_ref().unwrap().edits;
+    assert!(edits);
+
+    // New session: same endpoint, model and switch, its own id and tab.
+    let before = st.tabs.list.len();
+    st.apply_opencode_actions(id, Instant::now(), vec![crate::opencode_chat_tab::HostAction::OpenSession(None)]);
+    assert_eq!(st.tabs.list.len(), before + 1);
+    let fresh = st.tabs.list.last().unwrap().native.clone().unwrap();
+    assert_ne!(fresh.session, native.session);
+    assert_eq!((fresh.endpoint.as_str(), fresh.model.as_str(), fresh.edits), ("Claude", "sonnet", true));
+
+    // A saved one: a session written in the folder earlier opens in its tab.
+    let roots = match &st.source {
+        Source::Real(roots) => roots.clone(),
+        Source::Demo => unreachable!(),
+    };
+    let other = crate::opencode_chat::new_session_id();
+    let file = claude_switch_core::config::native_history(&roots, &folder, &other);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    {
+        let (h, _) = claude_switch_agent::history::History::open(&file, &other, &folder, "sonnet").unwrap();
+        h.set_title("Earlier work").unwrap();
+    }
+    let target = crate::opencode_chat::types::SessionTarget { id: other.clone(), project: None };
+    st.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![crate::opencode_chat_tab::HostAction::OpenSession(Some(target.clone()))],
+    );
+    let opened = st.tabs.list.iter().find(|t| t.native.as_ref().is_some_and(|n| n.session == other)).expect("opened");
+    assert_eq!(opened.folder.as_deref(), Some(folder.as_path()));
+    // Again: the tab that has it shows, no second one.
+    let n = st.tabs.list.len();
+    st.apply_opencode_actions(
+        id,
+        Instant::now(),
+        vec![crate::opencode_chat_tab::HostAction::OpenSession(Some(target))],
+    );
+    assert_eq!(st.tabs.list.len(), n);
+}
+
+#[test]
+fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Done: the parser is fixed."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"goal":"finish the parser","errors":"none"}"#], &[], Tokens::default()),
+    ]);
+    let (mut st, id, file) = tab_with_history("compact", &model);
+    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        config.cwd = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let s = claude_switch_agent::Session::open_file(saved.session.clone(), config, &file, wake).unwrap();
+        s.send("Fix the parser please");
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
+            assert!(Instant::now() < deadline);
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
+    }
+    let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
+    wait(&mut st, "the tab idle", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
+    st.native_lives[&id].meter.tokens.store(150_000, Ordering::Relaxed);
+    st.ask_native_compaction(id);
+    assert!(st.native_lives[&id].compaction.is_some(), "the summary is being written");
+    wait(&mut st, "compacted", |st| st.native_lives[&id].meter.tokens.load(Ordering::Relaxed) == 0);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().session, saved.session, "the same session");
+    let summary = model.model_requests()[1].json().to_string();
+    assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
+    // Reopened from its file, the session goes on from the summary.
+    let config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+    let s = claude_switch_agent::Session::open_file(saved.session, config, &file, std::sync::Arc::new(|| {})).unwrap();
+    let shown = s.shown();
+    assert!(
+        shown.iter().any(|x| matches!(&x.kind, claude_switch_agent::shown::ShownKind::Compacted(t) if t.contains("finish the parser"))),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_point_at_once() {
+    let model = FakeModel::start(Vec::new());
+    let set = |st: &mut AppState, id: u64, tokens: u64, since: Instant| {
+        st.config.compact.auto_point = HardPoint::Tokens(160_000);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.set_continue_in(ContinueIn::SameSession);
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(since);
+        live.meter.tokens.store(tokens, Ordering::Relaxed);
+    };
+    let now = Instant::now();
+    // Past half the point: early, once the cache has gone cold (the wait from Settings).
+    let (mut st, id, _) = tab_with_history("cold", &model);
+    st.config.native_agent.cold_minutes = Some(55);
+    let cold = std::time::Duration::from_secs(55 * 60);
+    set(&mut st, id, 90_000, now);
+    st.check_native_points(now);
+    assert!(!st.native_lives[&id].writing(), "warm: not yet");
+    assert_eq!(st.native_cold_deadline(), Some(now + cold), "the window wakes when it is cold");
+    st.check_native_points(now + cold);
+    assert!(st.native_lives[&id].compaction.is_some(), "cold: compacted");
+    assert_eq!(st.native_cold_deadline(), None);
+    // Below half the point: nothing, cold or not.
+    let (mut st, id, _) = tab_with_history("below", &model);
+    set(&mut st, id, 70_000, now);
+    st.check_native_points(now + cold);
+    assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
+    // At the point it lands at once, warm or not.
+    let (mut st, id, _) = tab_with_history("point", &model);
+    set(&mut st, id, 170_000, now);
+    st.check_native_points(now);
+    assert!(st.native_lives[&id].compaction.is_some(), "at the point");
+    // An endpoint that caches nothing between turns (GPT through the gateway) never lands early.
+    let (mut st, id, _) = tab_with_history("gpt", &model);
+    st.config.native_agent.endpoints[0].format = NativeFormat::OpenAi;
+    set(&mut st, id, 90_000, now);
+    st.check_native_points(now + cold);
+    assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
 }

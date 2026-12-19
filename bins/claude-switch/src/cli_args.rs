@@ -32,8 +32,6 @@ pub struct Options {
     pub demo_stream: Option<String>,
     pub list_tab: bool,
     pub restarted: bool,
-    /// `--native-agent`: the native agent's Settings page and menu entry (being built, D9).
-    pub native_agent: bool,
 }
 
 impl std::fmt::Debug for Options {
@@ -89,7 +87,6 @@ Hidden, for testing (meant to be combined with --demo):
   --shell PROGRAM            Open a terminal tab running PROGRAM (debug builds only)
   --type TEXT                Type TEXT into that tab, one per two seconds (debug builds only)
   --sessions-tab             Show the Sessions list after that tab or a demo tab opens
-  --native-agent             Show the native agent's Settings page (being built)
 
 Hidden, diagnostic:
   --usage-shape [--labels] [ACCOUNT]
@@ -128,7 +125,8 @@ pub fn parse(args: impl IntoIterator<Item = String>, debug_build: bool) -> Resul
             "--shell" => o.shell = debug_build.then_some(value("a program")?),
             "--type" => o.typed.extend(debug_build.then_some(value("some text")?)),
             "--sessions-tab" => o.list_tab = true,
-            "--native-agent" => o.native_agent = true,
+            // Showed the native agent while it was being built; it is always shown now.
+            "--native-agent" => {}
             mdshared_app::relaunch::FLAG => o.restarted = true,
             "--demo-search" => o.demo_search = Some(value("a search")?),
             "--demo-compact" => o.demo_compact = Some(false),
@@ -235,9 +233,9 @@ mod tests {
     #[test]
     fn known_flags_keep_working() {
         let o = run(&["--demo", "--theme", "dark", "--sessions-tab", "--demo-search", "width splitter"]).unwrap();
-        assert!(o.demo && o.list_tab && !o.native_agent);
+        assert!(o.demo && o.list_tab);
         assert_eq!(o.forced_dark, Some(true));
-        assert!(run(&["--native-agent"]).unwrap().native_agent);
+        assert!(run(&["--native-agent"]).is_ok(), "still accepted");
         assert_eq!(o.demo_search.as_deref(), Some("width splitter"));
         let o = run(&["--demo", "--demo-compact-long", "--demo-workers", "--demo-offscreen"]).unwrap();
         assert!(o.demo_compact == Some(true) && o.demo_compact_long && o.demo_workers && o.demo_offscreen);

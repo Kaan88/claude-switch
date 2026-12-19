@@ -47,6 +47,11 @@ fn preferences_are_off_by_default_and_round_trip() {
     assert_eq!(bad.engine, Engine::Claude);
     assert_eq!(Engine::parse("claude"), Some(Engine::Claude));
     assert_eq!(Engine::parse("other"), None);
+    let native = Engine::Native { endpoint: "Claude".into(), model: "sonnet[1m]".into() };
+    assert_eq!(Engine::parse(&native.key()), Some(native.clone()));
+    assert_eq!(native.label("w"), "sonnet[1m] on Claude (native agent)");
+    assert_eq!(Engine::parse("native:no-tab"), None);
+    assert_eq!(Engine::parse("native:\tm"), None);
 }
 
 #[test]

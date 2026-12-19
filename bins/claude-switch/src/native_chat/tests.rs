@@ -109,7 +109,446 @@ fn a_new_tab_is_ready_and_empty_and_a_turn_shows_prompt_and_answer() {
     assert!(pane.status.outgoing.is_empty(), "the sent message left the outbox");
     assert_eq!(pane.status.session.as_deref(), Some("native-1"));
     assert_eq!(pane.status.panels.context.tokens, Some(105));
+    let b = pane.status.panels.context.step_breakdown.unwrap();
+    assert_eq!((b.input, b.output, b.cache_read + b.cache_write), (100, 5, 0));
+    assert_eq!(pane.status.panels.context.step_model.as_ref().map(|m| m.id.as_str()), Some("sonnet"));
+    assert_eq!(pane.status.panels.context.estimated, Some(false), "no price known for the gateway's name");
     assert_eq!(pane.resets, 1, "only the first build is a reset");
+}
+
+#[test]
+fn a_saved_session_takes_its_title_after_the_first_turn_and_keeps_it() {
+    let dir = tempfile_dir("title");
+    let file = dir.join("native-1.jsonl");
+    let model = FakeModel::start(vec![answer("Hello there."), answer("Greeting test")]);
+    let port = |model: &FakeModel| {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+        config.cwd = dir.clone();
+        config.system_prompt = "Test.".into();
+        let session = Session::open_file("native-1", config, &file, wake.clone()).unwrap();
+        let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+        let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+        let mut pane =
+            Pane { port, woke: rx, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+        pane.drain();
+        pane
+    };
+    let mut pane = port(&model);
+    assert_eq!(pane.status.title, None);
+    pane.send(1, "msg-1", "Say hello");
+    pane.until("titled", |p| p.status.title.is_some());
+    assert_eq!(pane.status.title.as_deref(), Some("Greeting test"));
+    drop(pane);
+    let pane = port(&model);
+    assert_eq!(pane.status.title.as_deref(), Some("Greeting test"), "a reopened tab has its title at once");
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn the_sessions_picker_lists_the_folders_saved_sessions_and_checks_a_choice() {
+    let dir = tempfile_dir("picker");
+    let model = FakeModel::start(vec![]);
+    let (port, woke) = open_port(&model, &dir);
+    let rows = vec![
+        SessionSummary { project: None, id: "native-1".into(), title: "This one".into(), updated: 2 },
+        SessionSummary { project: None, id: "native-0".into(), title: "Earlier work".into(), updated: 1 },
+    ];
+    let listed = rows.clone();
+    let port = port.with_sessions(Some(Arc::new(move || listed.clone())));
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    assert_eq!(pane.status.client_commands, Some(CLIENT_COMMANDS));
+    assert!(pane.port.send(Command::ListSessions { request: 7 }));
+    pane.until("listed", |p| p.status.sessions.is_some());
+    let list = pane.status.sessions.clone().unwrap();
+    assert_eq!((list.request, list.rows.unwrap().to_vec()), (7, rows));
+
+    assert!(pane.port.send(Command::CheckSession { request: 8, session: "native-0".into() }));
+    pane.drain();
+    let check = pane.status.session_check.clone().unwrap();
+    assert_eq!((check.request, check.target), (8, Ok(SessionTarget { id: "native-0".into(), project: None })));
+    assert!(pane.port.send(Command::CheckSession { request: 9, session: "native-1".into() }));
+    pane.drain();
+    assert!(pane.status.session_check.clone().unwrap().target.is_err(), "the tab's own session");
+    assert!(pane.port.send(Command::CheckSession { request: 10, session: "gone".into() }));
+    pane.drain();
+    assert!(pane.status.session_check.clone().unwrap().target.is_err());
+}
+
+#[test]
+fn without_saved_sessions_the_picker_says_so() {
+    let dir = tempfile_dir("nolist");
+    let model = FakeModel::start(vec![]);
+    let mut pane = open(&model, &dir);
+    assert!(pane.port.send(Command::ListSessions { request: 1 }));
+    pane.drain();
+    assert!(pane.status.sessions.clone().unwrap().rows.is_err());
+}
+
+#[test]
+fn a_long_conversation_draws_its_last_page_and_earlier_adds_one() {
+    let dir = tempfile_dir("pages");
+    let model = FakeModel::start((0..5).map(|i| answer(&format!("answer {i}"))).collect());
+    let (port, woke) = open_port(&model, &dir);
+    let mut pane = Pane {
+        port: port.with_page(2),
+        woke,
+        items: BTreeMap::new(),
+        status: Status::default(),
+        put_back: Vec::new(),
+        resets: 0,
+    };
+    for i in 0..5u64 {
+        pane.send(i + 1, &format!("msg-{i}"), &format!("prompt {i}"));
+        pane.until("answered", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    }
+    let prompts = |p: &Pane| -> Vec<String> {
+        p.items
+            .values()
+            .filter_map(|i| match &i.kind {
+                ItemKind::Prompt { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(prompts(&pane), ["prompt 3", "prompt 4"]);
+    assert!(pane.status.has_earlier);
+    let before = pane.status.earlier_result;
+    assert!(pane.port.send(Command::Earlier));
+    pane.drain();
+    assert_eq!(prompts(&pane), ["prompt 1", "prompt 2", "prompt 3", "prompt 4"]);
+    assert!(pane.status.earlier_result > before && pane.status.has_earlier);
+    assert!(pane.port.send(Command::Earlier));
+    pane.drain();
+    assert_eq!(prompts(&pane).len(), 5);
+    assert!(!pane.status.has_earlier);
+    assert_eq!(pane.resets, 1, "pages are added, not redrawn");
+}
+
+#[test]
+fn a_background_shell_shows_in_the_shells_panel_until_it_is_ended() {
+    let dir = tempfile_dir("shells");
+    let command = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call(
+                "b1",
+                "Bash",
+                json!({"command": command, "run_in_background": true, "description": "Wait a minute"}),
+            )],
+            Tokens::default(),
+        ),
+        answer("Started."),
+        fake::anthropic_turn(&[], &[Call("k1", "KillShell", json!({"shell_id": "bash_1"}))], Tokens::default()),
+        answer("Ended."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Start the wait");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!("a permission ask") };
+    let key = ask.key.clone();
+    assert!(pane.port.send(Command::Permission { key, decision: Decision::Once, message: None }));
+    pane.until("started", |p| p.status.run == RunState::Idle && !p.status.panels.shells.is_empty());
+    let shell = &pane.status.panels.shells[0];
+    assert_eq!((shell.title.as_str(), shell.state, shell.ended), ("Wait a minute", ChildState::Running, None));
+    assert!(shell.started.is_some());
+    pane.send(2, "msg-2", "End it");
+    pane.until("ended", |p| p.status.panels.shells.first().is_some_and(|s| s.state == ChildState::Stopped));
+    assert!(pane.status.panels.shells[0].ended.is_some());
+}
+
+#[test]
+fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
+    let dir = tempfile_dir("undo");
+    let made = dir.join("made.txt");
+    let model = FakeModel::start(vec![
+        answer("Hello."),
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": made.to_string_lossy(), "content": "x\n"}))],
+            Tokens::default(),
+        ),
+        answer("Made it."),
+        answer("Fresh start."),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    config.rules = claude_switch_agent::rules::Rules::new(&[], &[], true).shared();
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane.send(1, "msg-1", "Say hello");
+    pane.until("first", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty() && p.items.len() >= 2);
+    pane.send(2, "msg-2", "Make a file");
+    pane.until("second", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty() && made.exists());
+    let second = pane
+        .items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Prompt { text, uuid: Some(id), .. } if text == "Make a file" => Some(id.clone()),
+            _ => None,
+        })
+        .expect("prompts carry their message id");
+    let shown = pane.items.len();
+
+    assert!(pane.port.send(Command::RevertStage { message_id: second.clone(), files: true }));
+    pane.until("staged", |p| p.status.revert.is_some());
+    let revert = pane.status.revert.clone().unwrap();
+    assert_eq!((revert.message_id.as_str(), revert.hidden_messages), (second.as_str(), 1));
+    assert_eq!(revert.files.len(), 1);
+    assert_eq!((revert.files[0].file.as_str(), revert.files[0].status.as_str()), ("made.txt", "deleted"));
+    assert!(!made.exists());
+    assert!(
+        pane.items.len() < shown
+            && pane.items.values().all(|i| !matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Make a file"))
+    );
+    assert!(pane.status.notice.as_deref().unwrap_or_default().contains("commands are not undone"));
+
+    assert!(pane.port.send(Command::RevertClear { expected: revert.clone(), restore_files: true }));
+    pane.drain();
+    assert!(pane.status.revert.is_none() && made.exists());
+    assert_eq!(pane.items.len(), shown);
+
+    assert!(pane.port.send(Command::RevertStage { message_id: second, files: true }));
+    pane.until("staged again", |p| p.status.revert.is_some());
+    let expected = pane.status.revert.clone().unwrap();
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 3,
+        id: "msg-3".into(),
+        text: "Start over".into(),
+        expected,
+    }));
+    pane.until("third", |p| {
+        p.status.run == RunState::Idle
+            && p.status.outgoing.is_empty()
+            && p.items
+                .values()
+                .any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown == "Fresh start."))
+    });
+    assert!(pane.status.revert.is_none() && !made.exists());
+    let prompts: Vec<_> = pane
+        .items
+        .values()
+        .filter_map(|i| match &i.kind {
+            ItemKind::Prompt { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, ["Say hello", "Start over"]);
+}
+
+#[test]
+fn the_files_panel_shows_what_the_newest_turn_changed() {
+    let dir = tempfile_dir("turndiff");
+    let file = dir.join("notes.txt");
+    let path = file.to_string_lossy().into_owned();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path": path, "content": "one\ntwo\n"}))],
+            Tokens::default(),
+        ),
+        answer("Made."),
+        fake::anthropic_turn(
+            &[],
+            &[Call("e1", "Edit", json!({"file_path": path, "old_string": "two", "new_string": "three"}))],
+            Tokens::default(),
+        ),
+        answer("Changed."),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    config.rules = claude_switch_agent::rules::Rules::new(&[], &[], true).shared();
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    assert_eq!(pane.status.panels.diff, DiffLoadState::Ready(Vec::new()));
+    let files = |p: &Pane| match &p.status.panels.diff {
+        DiffLoadState::Ready(items) => items.clone(),
+        other => panic!("{other:?}"),
+    };
+    pane.send(1, "msg-1", "Make notes");
+    pane.until("made", |p| p.status.run == RunState::Idle && !files(p).is_empty());
+    let made = files(&pane);
+    assert_eq!((made[0].file.as_str(), made[0].status, made[0].additions), ("notes.txt", FileDiffStatus::Added, 2));
+    assert_eq!(made[0].patch, "@@ -0,0 +1,2 @@\n+one\n+two\n");
+    pane.send(2, "msg-2", "Change them");
+    pane.until("changed", |p| {
+        p.status.run == RunState::Idle && files(p).first().is_some_and(|f| f.status == FileDiffStatus::Modified)
+    });
+    let changed = files(&pane);
+    assert_eq!((changed[0].additions, changed[0].deletions), (1, 1));
+    assert!(changed[0].patch.contains("-two\n+three\n"), "{}", changed[0].patch);
+}
+
+#[test]
+fn a_custom_command_from_the_projects_claude_folder_sends_its_prompt() {
+    let dir = tempfile_dir("custom");
+    std::fs::create_dir_all(dir.join(".claude/commands")).unwrap();
+    std::fs::write(
+        dir.join(".claude/commands/fix.md"),
+        "---\ndescription: Fix an issue\n---\nFix issue $ARGUMENTS and say what changed.\n",
+    )
+    .unwrap();
+    let model = FakeModel::start(vec![answer("Fixed.")]);
+    let (port, woke) = open_port(&model, &dir);
+    let mut pane = Pane {
+        port: port.with_home(None),
+        woke,
+        items: BTreeMap::new(),
+        status: Status::default(),
+        put_back: Vec::new(),
+        resets: 0,
+    };
+    pane.drain();
+    let names: Vec<_> = pane.status.commands.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect();
+    assert_eq!(names[2], ("fix", "Fix an issue (project)"));
+    assert_eq!((names[0].0, names[1].0), (MCP, SUBAGENTS));
+    assert!(pane.port.send(Command::Slash {
+        operation: 1,
+        id: "msg-1".into(),
+        name: "fix".into(),
+        text: "#12".into(),
+        raw: "/fix #12".into(),
+    }));
+    pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    let sent = model.model_requests()[0].json()["messages"].to_string();
+    assert!(sent.contains("Fix issue #12 and say what changed."), "{sent}");
+    // An unknown one comes back to the box.
+    assert!(pane.port.send(Command::Slash {
+        operation: 2,
+        id: "msg-2".into(),
+        name: "nope".into(),
+        text: String::new(),
+        raw: "/nope".into(),
+    }));
+    pane.drain();
+    assert_eq!(pane.put_back, ["/nope"]);
+}
+
+#[test]
+fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
+    let dir = tempfile_dir("mcp-allow");
+    let model = FakeModel::start(Vec::new());
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.clone();
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let meter = Arc::new(Meter::default());
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, None, meter.clone(), wake).with_mcp_waiting(vec!["files".into()]);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    let McpLoadState::Ready(rows) = &pane.status.panels.mcp else { panic!("{:?}", pane.status.panels.mcp) };
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].name.as_str(), rows[0].status.label()), ("files", MCP_NOT_ALLOWED));
+
+    let slash = |operation, text: &str| Command::Slash {
+        operation,
+        id: format!("msg-{operation}"),
+        name: MCP.into(),
+        text: text.into(),
+        raw: format!("/mcp {text}"),
+    };
+    assert!(pane.port.send(slash(1, "")));
+    pane.drain();
+    assert!(pane.status.notice.as_deref().is_some_and(|n| n.contains("/mcp allow files")), "{:?}", pane.status.notice);
+    assert!(pane.port.send(slash(2, "allow other")));
+    pane.drain();
+    assert!(meter.allow_mcp.lock().unwrap().is_empty());
+    assert!(pane.port.send(slash(3, "allow files")));
+    pane.drain();
+    assert_eq!(*meter.allow_mcp.lock().unwrap(), ["files"]);
+    assert_eq!(pane.status.panels.mcp, McpLoadState::Ready(Vec::new()));
+}
+
+#[test]
+fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own() {
+    let dir = tempfile_dir("subagents");
+    let command = if cfg!(windows) { "Write-Output hi" } else { "echo hi" };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Say hi", "prompt": "run the greeting", "model": "haiku"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": command}))], Tokens::default()),
+        answer("It said hi."),
+        answer("All done."),
+    ]);
+    let mut pane = open(&model, &dir);
+    assert!(pane.port.send(Command::Slash {
+        operation: 1,
+        id: "msg-0".into(),
+        name: SUBAGENTS.into(),
+        text: "2".into(),
+        raw: "/subagents 2".into(),
+    }));
+    pane.drain();
+    assert_eq!(pane.status.notice.as_deref(), Some("Up to 2 subagents run at once in this tab."));
+    assert!(pane.status.commands[1].description.contains("now 2"));
+
+    pane.send(2, "msg-1", "Greet");
+    pane.until("the subagent asks", |p| !p.status.asks.is_empty());
+    let child = pane.status.panels.children[0].clone();
+    assert_eq!((child.name.as_str(), child.title.as_str()), ("general-purpose", "Say hi"));
+    assert_eq!(child.model.as_ref().map(|m| m.id.as_str()), Some("haiku"));
+    assert_eq!(child.state, ChildState::Running);
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!("a permission ask") };
+    assert_eq!((ask.key.session.as_str(), ask.subagent.as_deref()), (child.id.as_str(), Some("Say hi")));
+    assert!(ask.save.is_empty(), "no Always on a subagent's card");
+
+    // Its own conversation, then back to the tab's.
+    assert!(pane.port.send(Command::ViewChild(Some(child.id.clone()))));
+    pane.drain();
+    assert_eq!(pane.status.panels.viewing.as_deref(), Some(child.id.as_str()));
+    assert!(
+        pane.items.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "run the greeting"))
+    );
+    assert!(pane.port.send(Command::ViewChild(None)));
+    pane.drain();
+    assert!(pane.items.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Greet")));
+
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Once, message: None }));
+    pane.until("done", |p| {
+        p.status.run == RunState::Idle
+            && p.items
+                .values()
+                .any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown == "All done."))
+    });
+    assert!(pane.status.asks.is_empty());
+    assert_eq!(pane.status.panels.children[0].state, ChildState::Finished);
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("It said hi."));
 }
 
 #[test]
@@ -181,7 +620,7 @@ fn a_rejected_edit_leaves_the_file_and_the_turn_ends() {
 }
 
 #[test]
-fn a_reject_with_a_reason_leaves_the_call_unrun_and_sends_the_reason() {
+fn a_reject_with_a_reason_leaves_the_call_unrun_and_gives_the_reason_as_its_result() {
     let dir = tempfile_dir("reason");
     let model = FakeModel::start(vec![
         fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "rm -rf build"}))], Tokens::default()),
@@ -200,7 +639,11 @@ fn a_reject_with_a_reason_leaves_the_call_unrun_and_sends_the_reason() {
                 .iter()
                 .any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.starts_with("Understood")))
     });
-    assert!(pane.kinds().iter().any(|k| matches!(k, ItemKind::Prompt { text, .. } if text == "Keep the build folder")));
+    assert!(
+        !pane.kinds().iter().any(|k| matches!(k, ItemKind::Prompt { text, .. } if text == "Keep the build folder"))
+    );
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains(&claude_switch_agent::declined_with("Keep the build folder")), "{second}");
     let bash = pane.kinds().into_iter().find_map(|k| match k {
         ItemKind::Tool { name, state, .. } if name == "Bash" => Some(*state),
         _ => None,
@@ -259,6 +702,213 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     assert_eq!(pane.put_back, vec!["And then this".to_owned()]);
     assert!(pane.status.outgoing.is_empty());
     drop(gate);
+}
+
+#[test]
+fn a_queued_message_goes_in_after_the_steps_results_or_comes_back() {
+    let dir = tempfile_dir("steer");
+    let todo = json!({"todos": [{"content": "Look", "status": "in_progress", "activeForm": "Looking"}]});
+    let (gate, open_gate) = mpsc::channel::<()>();
+    let model = FakeModel::start(vec![
+        Reply::Gate(
+            open_gate,
+            Box::new(fake::anthropic_turn(&[], &[Call("t1", "TodoWrite", todo.clone())], Tokens::default())),
+        ),
+        fake::anthropic_turn(&[], &[Call("t2", "TodoWrite", todo)], Tokens::default()),
+        answer("Tabs it is."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Tidy the file");
+    pane.send(2, "msg-2", "use tabs");
+    pane.send(3, "msg-3", "never mind");
+    pane.drain();
+    assert!(pane.port.send(Command::TakeBack { operation: 4, id: "msg-3".into() }));
+    pane.drain();
+    assert_eq!(pane.put_back, vec!["never mind".to_owned()]);
+    gate.send(()).unwrap();
+    pane.until("done", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "Tabs it is."))
+    });
+    assert!(pane.status.outgoing.is_empty(), "{:?}", pane.status.outgoing);
+    let prompts: Vec<_> = pane
+        .kinds()
+        .into_iter()
+        .filter_map(|k| match k {
+            ItemKind::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, vec!["Tidy the file", "use tabs"]);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 3, "one turn, three calls");
+    assert!(requests[1].json()["messages"].to_string().contains("use tabs"));
+    assert!(!requests[2].json()["messages"].to_string().contains("never mind"));
+    // Once in, it stays in.
+    assert!(pane.port.send(Command::TakeBack { operation: 5, id: "msg-2".into() }));
+    pane.drain();
+    assert_eq!(pane.put_back.len(), 1);
+}
+
+#[test]
+fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
+    use crate::opencode_chat::types::FieldKind;
+    let dir = tempfile_dir("form");
+    let input = json!({"questions": [
+        {"question": "Which database?", "header": "Database", "multiSelect": false,
+         "options": [{"label": "SQLite", "description": "a file"}, {"label": "Postgres", "description": "a server"}]},
+        {"question": "Which parts?", "header": "Parts", "multiSelect": true,
+         "options": [{"label": "API", "description": ""}, {"label": "UI", "description": ""}]}
+    ]});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("q1", "AskUserQuestion", input.clone())], Tokens::default()),
+        answer("SQLite, API and docs."),
+        fake::anthropic_turn(&[], &[Call("q2", "AskUserQuestion", input)], Tokens::default()),
+        answer("Fine, I'll choose."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Set it up");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Form(form) = pane.status.asks[0].clone() else { panic!("{:?}", pane.status.asks) };
+    let fields = form.fields.clone().unwrap();
+    assert_eq!(fields.len(), 2);
+    assert_eq!((fields[0].title.as_str(), fields[0].description.as_str()), ("Database", "Which database?"));
+    assert!(matches!(&fields[0].kind, FieldKind::One { options, custom: true } if options[1].value == "Postgres"));
+    assert!(matches!(&fields[1].kind, FieldKind::Many { custom: true, .. }));
+    let mut reply = serde_json::Map::new();
+    reply.insert("q0".into(), json!("SQLite"));
+    reply.insert("q1".into(), json!(["API", "docs"]));
+    assert!(pane.port.send(Command::FormReply { key: form.key, answer: reply }));
+    pane.until("answered", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds()
+                .iter()
+                .any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.starts_with("SQLite")))
+    });
+    let second = model.model_requests()[1].json()["messages"].to_string();
+    assert!(second.contains(r#"\"Which database?\"=\"SQLite\""#), "{second}");
+    assert!(second.contains(r#"\"Which parts?\"=\"API, docs\""#), "{second}");
+
+    pane.send(2, "msg-2", "Again");
+    pane.until("asked again", |p| !p.status.asks.is_empty());
+    let Ask::Form(form) = pane.status.asks[0].clone() else { panic!() };
+    assert!(pane.port.send(Command::FormCancel { key: form.key }));
+    pane.until("closed", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds()
+                .iter()
+                .any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown.starts_with("Fine")))
+    });
+    let fourth = model.model_requests()[3].json()["messages"].to_string();
+    assert!(fourth.contains("closed the questions without answering"), "{fourth}");
+}
+
+#[test]
+fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
+    let dir = tempfile_dir("always");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "echo one && echo two"}))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("b2", "Bash", json!({"command": "echo three"}))], Tokens::default()),
+        answer("Echoed."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Echo");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask.save, vec!["echo".to_owned()], "Always offers the command's start");
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Always, message: None }));
+    pane.until("done", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "Echoed."))
+    });
+    assert_eq!(pane.status.answers.processed, 1, "the second echo did not ask");
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    assert_eq!(*meter.always.lock().unwrap(), vec![(true, vec!["echo".to_owned()])]);
+}
+
+#[test]
+fn a_dangerous_command_offers_no_always() {
+    let dir = tempfile_dir("no-always");
+    let model = FakeModel::start(vec![fake::anthropic_turn(
+        &[],
+        &[Call("b1", "Bash", json!({"command": "rm -rf build"}))],
+        Tokens::default(),
+    )]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Clean");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+    assert!(ask.save.is_empty());
+}
+
+#[test]
+fn a_picture_goes_with_the_prompt_and_shows_on_it() {
+    let dir = tempfile_dir("picture");
+    let model = FakeModel::start(vec![answer("A red dot.")]);
+    let mut pane = open(&model, &dir);
+    let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+    let text = PromptText {
+        full: "What is this?".into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", png.clone())]),
+        ..PromptText::default()
+    };
+    assert!(pane.port.send(Command::Send { operation: 1, id: "msg-1".into(), text }));
+    pane.until("answered", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "A red dot."))
+    });
+    let body = model.model_requests()[0].json();
+    assert_eq!(body["messages"][0]["content"][1]["source"]["data"], STANDARD.encode(&png), "{body}");
+    let pictures = pane.kinds().into_iter().find_map(|k| match k {
+        ItemKind::Prompt { pictures, .. } => Some(pictures.clone()),
+        _ => None,
+    });
+    let pictures = pictures.unwrap();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0].bytes(), Some(&png[..]));
+    assert!(pane.status.outgoing.is_empty());
+}
+
+#[test]
+fn a_model_picked_is_shown_and_handed_to_the_window() {
+    let dir = tempfile_dir("pick");
+    let model = FakeModel::start(Vec::new());
+    let mut pane = open(&model, &dir);
+    let pick = ModelRef { provider: "GPT".into(), id: "gpt-6".into(), variant: Some("low".into()) };
+    assert!(pane.port.send(Command::Model(pick.clone())));
+    pane.drain();
+    assert_eq!(pane.status.model.as_ref(), Some(&pick));
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
+}
+
+#[test]
+fn a_priced_model_adds_up_its_estimated_cost() {
+    let dir = tempfile_dir("cost");
+    let big = Tokens { input: 1_000_000, output: 100_000, ..Tokens::default() };
+    let model =
+        FakeModel::start(vec![fake::anthropic_turn(&["one"], &[], big), fake::anthropic_turn(&["two"], &[], big)]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "claude-sonnet-4-5");
+    config.cwd = dir.clone();
+    config.system_prompt = "Test.".into();
+    let session = Session::open("native-cost", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "claude-sonnet-4-5".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane.send(1, "msg-1", "One");
+    pane.until("first", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    let first = pane.status.panels.context.total_cost_nanos;
+    assert!(first > 0 && pane.status.panels.context.estimated == Some(true), "{:?}", pane.status.panels.context);
+    pane.send(2, "msg-2", "Two");
+    pane.until("second", |p| p.status.run == RunState::Idle && p.items.len() >= 4);
+    assert_eq!(pane.status.panels.context.total_cost_nanos, 2 * first, "the session's sum");
 }
 
 #[test]
@@ -348,4 +998,36 @@ fn a_native_pane_draws_empty_and_with_an_ask() {
         }
         draw(&mut pane, pal, &format!("ask-{theme}"));
     }
+}
+
+#[test]
+fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
+    use claude_switch_agent::shown::Shown;
+    let tool = |message, id: &str, name: &str, result: Option<(&str, bool)>| Shown {
+        message,
+        block: 0,
+        message_id: None,
+        created: 1_700_000_000,
+        kind: ShownKind::Tool {
+            id: id.into(),
+            name: name.into(),
+            input: json!({"label": "Lint all", "effort": "high"}),
+            result: result.map(|(t, e)| (t.to_owned(), e)),
+        },
+        pictures: Vec::new(),
+    };
+    let shown = vec![
+        tool(1, "c1", "mcp__cliworkers__run", Some(("started job_gew_1-lint-all on worker codex (gpt).", false))),
+        tool(2, "c2", "mcp__cliworkers__run", Some(("started job_gew_2-lint-all", true))),
+        tool(3, "c3", "mcp__cliworkers__status", Some(("started job_gew_3-x", false))),
+        tool(4, "c4", "mcp__cliworkers__run", None),
+        tool(5, "c5", "mcp__cliworkers__run", Some(("started job_gew_5-later", false))),
+    ];
+    let runs = worker_runs_of(&shown, None);
+    assert_eq!(runs.iter().map(|r| r.job.as_str()).collect::<Vec<_>>(), ["job_gew_1-lint-all", "job_gew_5-later"]);
+    assert_eq!(runs[0].call, "c1");
+    assert_eq!(runs[0].input.label.as_deref(), Some("Lint all"));
+    assert_eq!(runs[0].input.worker.as_deref(), Some("codex"));
+    assert_eq!(runs[0].started, Some(1_700_000_000_000));
+    assert_eq!(worker_runs_of(&shown, Some(5)).len(), 1, "an undone turn's jobs leave the panel");
 }

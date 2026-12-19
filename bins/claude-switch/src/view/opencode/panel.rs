@@ -1172,10 +1172,11 @@ impl SidePanel {
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Tokens"), value: tok_val, tone: StatTone::Normal });
 
-            let cost_val = if ctx.descendant_cost_nanos > 0 {
-                format!("{} (+sub)", format_usd(ctx.total_cost_usd()))
-            } else {
-                format_usd(ctx.total_cost_usd())
+            let cost_val = match ctx.estimated {
+                Some(false) => "unknown".to_owned(),
+                Some(true) => format!("~{} (estimate)", format_usd(ctx.total_cost_usd())),
+                None if ctx.descendant_cost_nanos > 0 => format!("{} (+sub)", format_usd(ctx.total_cost_usd())),
+                None => format_usd(ctx.total_cost_usd()),
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Cost"), value: cost_val, tone: StatTone::Normal });
 

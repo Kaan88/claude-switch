@@ -11,6 +11,9 @@ pub enum Format {
     OpenAi,
     /// Anthropic Messages (`/v1/messages`), for Claude models: keeps the cache and thinking fields.
     Anthropic,
+    /// OpenAI Responses (`/v1/responses`): what ChatGPT sign-in takes (roadmap M4 A8). The system
+    /// prompt goes as `instructions`, `store` is off, and the whole history goes every time.
+    Responses,
 }
 
 /// How hard the model thinks. Always sent: the gateway runs Claude with thinking off when a
@@ -25,6 +28,18 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// The level a gateway name stands for (`low` ... `max`).
+    pub fn from_wire(name: &str) -> Option<Effort> {
+        Some(match name {
+            "low" => Effort::Low,
+            "medium" => Effort::Medium,
+            "high" => Effort::High,
+            "xhigh" => Effort::XHigh,
+            "max" => Effort::Max,
+            _ => return None,
+        })
+    }
+
     pub fn wire(self) -> &'static str {
         match self {
             Effort::Low => "low",
@@ -85,6 +100,26 @@ pub struct Config {
     /// Variables Bash's commands run without: Switch's sanitized shell environment (Claude
     /// Code's own variables), so no session variable and no key reaches a command.
     pub shell_env_remove: Vec<String>,
+    /// What runs without asking; the window adds to them while the session runs.
+    pub rules: crate::rules::SharedRules,
+    /// Other models of the same endpoint the Task tool may run a subagent on (E10).
+    pub subagent_models: Vec<String>,
+    /// A subagent's session: it has no Task tool of its own.
+    pub child: bool,
+    /// Only these tools, by name (an agent file's `tools`); `None` is all.
+    pub tools_only: Option<Vec<String>>,
+    /// The home folder whose `.claude/agents` holds the user's agent files; `None` reads only the
+    /// project's.
+    pub claude_home: Option<PathBuf>,
+    /// The MCP servers the session starts (A3).
+    pub mcp_servers: Vec<crate::mcp::ServerSpec>,
+    /// A subagent's: its parent's servers, shared.
+    pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
+    /// A ChatGPT sign-in: requests carry its access token, refreshed as needed, in place of
+    /// `api_key` (roadmap M4 A9).
+    pub signed: Option<std::sync::Arc<crate::chatgpt::Signed>>,
+    /// The search provider WebSearch uses; none: no WebSearch (M5 L9).
+    pub search: Option<crate::tools::SearchProvider>,
 }
 
 impl Config {
@@ -100,6 +135,15 @@ impl Config {
             cwd: std::env::current_dir().unwrap_or_default(),
             system_prompt: String::new(),
             shell_env_remove: Vec::new(),
+            rules: crate::rules::Rules::default().shared(),
+            subagent_models: Vec::new(),
+            child: false,
+            tools_only: None,
+            claude_home: crate::commands::home(),
+            mcp_servers: Vec::new(),
+            shared_mcp: None,
+            signed: None,
+            search: None,
         }
     }
 }

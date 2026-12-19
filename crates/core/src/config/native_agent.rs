@@ -7,8 +7,23 @@
 //! "nativeAgent": {"endpoints": [
 //!   {"name": "Claude", "format": "anthropic", "baseUrl": "http://gw:8080",
 //!    "keyEnv": null, "models": [{"id": "sonnet[1m]", "contextWindow": 1000000}]}
+//! ], "rules": [
+//!   {"folder": "C:\\work\\app", "kind": "command", "pattern": "cargo build"},
+//!   {"folder": null, "kind": "path", "pattern": "docs/**"}
 //! ]}
 //! ```
+//!
+//! Rules (roadmap M2 P1) say what runs without asking: a command prefix or a path glob, for one
+//! folder or (`folder: null`) for every folder.
+//!
+//! MCP servers (roadmap M4 A3, decision E5): Switch's own list (`mcp`), filled once from
+//! OpenCode's config (`mcpImported` says it was), plus a project's `.mcp.json`, whose servers run
+//! only once the user allows each for that folder (`mcpAllowed`, with a fingerprint of the
+//! command, so a changed entry asks again). Stdio servers only for now.
+//!
+//! Search providers (roadmap M5 L9, decision E8): what the WebSearch tool searches with
+//! (`search`, the default one named by `searchDefault`, else the first). A key is in the credential
+//! store under [`search_secret`], or in an environment variable the user names.
 
 use serde_json::{Value, json};
 
@@ -20,6 +35,8 @@ pub enum Format {
     OpenAi,
     /// Anthropic Messages, for Claude models.
     Anthropic,
+    /// OpenAI Responses, as ChatGPT sign-in takes it (roadmap M4 A8).
+    Responses,
 }
 
 impl Format {
@@ -27,6 +44,7 @@ impl Format {
         match self {
             Format::OpenAi => "openai",
             Format::Anthropic => "anthropic",
+            Format::Responses => "responses",
         }
     }
 }
@@ -37,6 +55,9 @@ pub struct Model {
     pub id: String,
     /// Set by the user; empty means the catalogue's number, when it knows the model (D8).
     pub context_window: Option<u64>,
+    /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
+    /// model picker offers none.
+    pub efforts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -47,17 +68,274 @@ pub struct Endpoint {
     pub base_url: String,
     /// An environment variable that holds the key, instead of the credential store.
     pub key_env: Option<String>,
+    /// Signed in with ChatGPT (roadmap M4 A9): the tokens are in the credential store under
+    /// [`chatgpt_secret`], in place of a key, and the format is Responses.
+    pub chatgpt: bool,
     pub models: Vec<Model>,
+}
+
+/// The kind of a search provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SearchKind {
+    /// A SearXNG instance's JSON API, with no key (its `settings.yml` must list `json` under
+    /// `search.formats`).
+    #[default]
+    SearXng,
+    Brave,
+    Tavily,
+    Exa,
+}
+
+impl SearchKind {
+    pub const ALL: [SearchKind; 4] = [SearchKind::SearXng, SearchKind::Brave, SearchKind::Tavily, SearchKind::Exa];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SearchKind::SearXng => "searxng",
+            SearchKind::Brave => "brave",
+            SearchKind::Tavily => "tavily",
+            SearchKind::Exa => "exa",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchKind::SearXng => "SearXNG",
+            SearchKind::Brave => "Brave Search",
+            SearchKind::Tavily => "Tavily",
+            SearchKind::Exa => "Exa",
+        }
+    }
+
+    fn read(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SearchProvider {
+    /// Unique among the providers; also names its key in the credential store.
+    pub name: String,
+    pub kind: SearchKind,
+    /// A SearXNG instance's address; for the others their API's, or empty for its default.
+    pub base_url: String,
+    /// An environment variable that holds the key, instead of the credential store.
+    pub key_env: Option<String>,
+}
+
+/// The credential store's name for a search provider's key.
+pub fn search_secret(provider: &str) -> String {
+    format!("search/{provider}")
+}
+
+/// The credential store's name for an endpoint's ChatGPT sign-in.
+pub fn chatgpt_secret(endpoint: &str) -> String {
+    format!("chatgpt/{endpoint}")
+}
+
+/// What a saved rule covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleKind {
+    /// A Bash command that starts with these words.
+    Command,
+    /// A Write or Edit of a path that matches this glob, relative to the folder.
+    Path,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    /// The folder it holds in; `None`: every folder.
+    pub folder: Option<String>,
+    pub kind: RuleKind,
+    pub pattern: String,
+}
+
+impl Rule {
+    /// Whether it holds in `folder`.
+    pub fn holds_in(&self, folder: &std::path::Path) -> bool {
+        self.folder
+            .as_ref()
+            .is_none_or(|f| crate::sessions::folder_key(std::path::Path::new(f)) == crate::sessions::folder_key(folder))
+    }
+}
+
+/// A stdio MCP server: what it is called and how it starts.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct McpServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub enabled: bool,
+}
+
+impl McpServer {
+    /// A short stable mark of what it runs: a project's entry allowed under one mark asks again
+    /// when its command, arguments or environment change.
+    pub fn fingerprint(&self) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |s: &str| {
+            for b in s.bytes().chain(std::iter::once(0)) {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        eat(&self.command);
+        for a in &self.args {
+            eat(a);
+        }
+        for (k, v) in &self.env {
+            eat(k);
+            eat(v);
+        }
+        format!("{hash:016x}")
+    }
+}
+
+/// A project server the user allowed in one folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedMcp {
+    pub folder: String,
+    pub name: String,
+    pub fingerprint: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct NativeAgent {
     pub endpoints: Vec<Endpoint>,
+    pub rules: Vec<Rule>,
+    pub mcp: Vec<McpServer>,
+    /// OpenCode's servers were read into `mcp` once; they are not read again.
+    pub mcp_imported: bool,
+    pub mcp_allowed: Vec<AllowedMcp>,
+    /// This computer's opaque id for ChatGPT sign-in (never an email or a user id); made at the
+    /// first sign-in and kept, so OpenAI sees one installation.
+    pub chatgpt_host_id: Option<String>,
+    /// The search providers WebSearch can use (M5 L9).
+    pub search: Vec<SearchProvider>,
+    /// The provider WebSearch uses, by name; `None` (or a name no longer listed): the first.
+    pub search_default: Option<String>,
+    /// How long a native tab waits after its last turn before an early compaction may land, in
+    /// minutes (roadmap M5 L1): the gateway's idle limit, after which the cache is cold anyway.
+    /// `None`: [`COLD_MINUTES`].
+    pub cold_minutes: Option<u32>,
+}
+
+/// The gateway's idle limit by default (claude-workers' `--followup-timeout 1800`).
+pub const COLD_MINUTES: u32 = 30;
+/// The choices Settings offer for [`NativeAgent::cold_minutes`].
+pub const COLD_CHOICES: [u32; 6] = [5, 15, 30, 45, 55, 60];
+
+const MAX_SERVERS: usize = 64;
+const MAX_SEARCH: usize = 16;
+
+fn read_server(name: &str, command: &str, args: &Value, env: &Value, enabled: bool) -> Option<McpServer> {
+    let name = name.trim();
+    let command = command.trim();
+    if name.is_empty() || command.is_empty() {
+        return None;
+    }
+    let args = args.as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect();
+    let env = env
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| valid_env(k))
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .collect();
+    Some(McpServer { name: name.to_owned(), command: command.to_owned(), args, env, enabled })
+}
+
+/// The stdio servers of a project's `.mcp.json` (Claude Code's file: `{"mcpServers": {...}}`).
+pub fn project_mcp(folder: &std::path::Path) -> Vec<McpServer> {
+    let Ok(text) = std::fs::read_to_string(folder.join(".mcp.json")) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
+    let mut out: Vec<McpServer> = Vec::new();
+    for (name, e) in v["mcpServers"].as_object().into_iter().flatten().take(MAX_SERVERS) {
+        let stdio = e["type"].as_str().is_none_or(|t| t == "stdio");
+        let Some(command) = e["command"].as_str().filter(|_| stdio) else { continue };
+        if let Some(s) = read_server(name, command, &e["args"], &e["env"], true)
+            && !out.iter().any(|x| x.name == s.name)
+        {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The stdio (`local`) servers of OpenCode's config files, the first file's first.
+pub fn opencode_mcp(files: &[std::path::PathBuf]) -> Vec<McpServer> {
+    let mut out: Vec<McpServer> = Vec::new();
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(f) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&crate::bridge::folders::strip_jsonc(&text)) else { continue };
+        // Older files keep the servers right under `mcp`, newer ones under `mcp.servers`.
+        let entries = v["mcp"].as_object().into_iter().chain(v["mcp"]["servers"].as_object()).flatten();
+        for (name, e) in entries.take(MAX_SERVERS * 2) {
+            if e["type"] != "local" || out.iter().any(|x| x.name == *name) || out.len() >= MAX_SERVERS {
+                continue;
+            }
+            let Some(parts) = e["command"].as_array() else { continue };
+            let Some(command) = parts.first().and_then(Value::as_str) else { continue };
+            let args = Value::Array(parts[1..].to_vec());
+            if let Some(mut s) = read_server(name, command, &args, &e["environment"], e["enabled"] != false) {
+                browse_plain(&mut s);
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// OpenCode Browse's tools that only read the page, the tabs or Browse's state: they run without
+/// asking (roadmap M4 A6). Navigating, clicking, typing, uploading and running scripts ask.
+pub const BROWSE_READING: &[&str] =
+    &["snapshot", "screenshot", "screenshot_diff", "tabs", "status", "wait_for", "console", "network"];
+
+/// Whether `s` runs OpenCode Browse's MCP server (`browse mcp`).
+pub fn is_browse(s: &McpServer) -> bool {
+    let stem = std::path::Path::new(&s.command).file_stem().and_then(|x| x.to_str()).unwrap_or_default();
+    stem.eq_ignore_ascii_case("browse") && s.args.first().is_some_and(|a| a == "mcp")
+}
+
+/// Browse gives a client it does not know one script tool; each action as its own tool lets each
+/// one ask on its own, so a Browse server without a choice of its own gets `--tools plain`.
+pub fn browse_plain(s: &mut McpServer) {
+    let chosen = s.args.iter().any(|a| a == "--tools" || a.starts_with("--tools="))
+        || s.env.iter().any(|(k, _)| k == "OPENCODE_BROWSER_TOOLS");
+    if is_browse(s) && !chosen {
+        s.args.extend(["--tools".to_owned(), "plain".to_owned()]);
+    }
+}
+
+/// Browse's command, on the path or where its installer puts it (`~/.local/bin`).
+pub fn find_browse(home: &std::path::Path, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let file = if cfg!(windows) { "browse.exe" } else { "browse" };
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(std::iter::once(home.join(".local").join("bin")))
+        .map(|dir| dir.join(file))
+        .find(|f| f.is_file())
+}
+
+/// The Settings entry that runs Browse at `command`.
+pub fn browse_server(command: &std::path::Path) -> McpServer {
+    McpServer {
+        name: "browse".into(),
+        command: command.display().to_string(),
+        args: vec!["mcp".into(), "--tools".into(), "plain".into()],
+        env: Vec::new(),
+        enabled: true,
+    }
 }
 
 /// Bounds on what is read back, so a damaged file cannot make a huge list.
 const MAX_ENDPOINTS: usize = 16;
 const MAX_MODELS: usize = 64;
+const MAX_RULES: usize = 1024;
+/// The effort levels the agent knows, as the gateway names them.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const MAX_PATTERN: usize = 1024;
 /// The largest context window taken: ten million tokens.
 const MAX_WINDOW: u64 = 10_000_000;
 
@@ -70,7 +348,11 @@ impl NativeAgent {
             if name.is_empty() || base_url.is_empty() || endpoints.iter().any(|x| x.name == name) {
                 continue;
             }
-            let format = if e["format"] == "anthropic" { Format::Anthropic } else { Format::OpenAi };
+            let format = match e["format"].as_str() {
+                Some("anthropic") => Format::Anthropic,
+                Some("responses") => Format::Responses,
+                _ => Format::OpenAi,
+            };
             let key_env = e["keyEnv"].as_str().map(str::trim).filter(|s| valid_env(s)).map(str::to_owned);
             let mut models: Vec<Model> = Vec::new();
             for m in e["models"].as_array().into_iter().flatten().take(MAX_MODELS) {
@@ -79,11 +361,157 @@ impl NativeAgent {
                     continue;
                 }
                 let context_window = m["contextWindow"].as_u64().filter(|w| (1_000..=MAX_WINDOW).contains(w));
-                models.push(Model { id: id.to_owned(), context_window });
+                let efforts = m["efforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned))
+                    .collect();
+                models.push(Model { id: id.to_owned(), context_window, efforts });
             }
-            endpoints.push(Endpoint { name: name.to_owned(), format, base_url: base_url.to_owned(), key_env, models });
+            let chatgpt = e["chatgpt"] == true;
+            let format = if chatgpt { Format::Responses } else { format };
+            endpoints.push(Endpoint {
+                name: name.to_owned(),
+                format,
+                base_url: base_url.to_owned(),
+                key_env,
+                chatgpt,
+                models,
+            });
         }
-        NativeAgent { endpoints }
+        let mut rules: Vec<Rule> = Vec::new();
+        for r in v["rules"].as_array().into_iter().flatten().take(MAX_RULES) {
+            let kind = match r["kind"].as_str() {
+                Some("command") => RuleKind::Command,
+                Some("path") => RuleKind::Path,
+                _ => continue,
+            };
+            let Some(pattern) =
+                r["pattern"].as_str().map(str::trim).filter(|p| !p.is_empty() && p.len() <= MAX_PATTERN)
+            else {
+                continue;
+            };
+            let folder = r["folder"].as_str().filter(|f| std::path::Path::new(f).is_absolute()).map(str::to_owned);
+            if r["folder"].is_string() && folder.is_none() {
+                continue;
+            }
+            let rule = Rule { folder, kind, pattern: pattern.to_owned() };
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        let mut mcp: Vec<McpServer> = Vec::new();
+        for m in v["mcp"].as_array().into_iter().flatten().take(MAX_SERVERS) {
+            let (Some(name), Some(command)) = (m["name"].as_str(), m["command"].as_str()) else { continue };
+            if let Some(s) = read_server(name, command, &m["args"], &m["env"], m["enabled"] != false)
+                && !mcp.iter().any(|x| x.name == s.name)
+            {
+                mcp.push(s);
+            }
+        }
+        let mut mcp_allowed: Vec<AllowedMcp> = Vec::new();
+        for a in v["mcpAllowed"].as_array().into_iter().flatten().take(MAX_RULES) {
+            let (Some(folder), Some(name), Some(fingerprint)) =
+                (a["folder"].as_str(), a["name"].as_str(), a["fingerprint"].as_str())
+            else {
+                continue;
+            };
+            if !std::path::Path::new(folder).is_absolute() {
+                continue;
+            }
+            let a =
+                AllowedMcp { folder: folder.to_owned(), name: name.to_owned(), fingerprint: fingerprint.to_owned() };
+            if !mcp_allowed.contains(&a) {
+                mcp_allowed.push(a);
+            }
+        }
+        let chatgpt_host_id = v["chatgptHostId"]
+            .as_str()
+            .filter(|h| h.starts_with("urn:uuid:") && h.len() <= 64 && h.is_ascii())
+            .map(str::to_owned);
+        let mut search: Vec<SearchProvider> = Vec::new();
+        for p in v["search"].as_array().into_iter().flatten().take(MAX_SEARCH) {
+            let name = p["name"].as_str().map(str::trim).unwrap_or_default();
+            let Some(kind) = p["kind"].as_str().and_then(SearchKind::read) else { continue };
+            let base_url = p["baseUrl"].as_str().map(str::trim).unwrap_or_default();
+            if name.is_empty()
+                || search.iter().any(|x| x.name == name)
+                || (kind == SearchKind::SearXng && base_url.is_empty())
+            {
+                continue;
+            }
+            let key_env = p["keyEnv"].as_str().map(str::trim).filter(|s| valid_env(s)).map(str::to_owned);
+            search.push(SearchProvider { name: name.to_owned(), kind, base_url: base_url.to_owned(), key_env });
+        }
+        let search_default =
+            v["searchDefault"].as_str().map(str::to_owned).filter(|d| search.iter().any(|p| &p.name == d));
+        let cold_minutes = v["coldMinutes"].as_u64().filter(|m| (1..=240).contains(m)).map(|m| m as u32);
+        NativeAgent {
+            endpoints,
+            rules,
+            mcp,
+            mcp_imported: v["mcpImported"] == true,
+            mcp_allowed,
+            chatgpt_host_id,
+            search,
+            search_default,
+            cold_minutes,
+        }
+    }
+
+    /// The provider WebSearch uses: the default one, else the first; none when the list is empty.
+    pub fn search_provider(&self) -> Option<&SearchProvider> {
+        let named = self.search_default.as_deref().and_then(|d| self.search.iter().find(|p| p.name == d));
+        named.or(self.search.first())
+    }
+
+    /// How long a tab waits for its cache to go cold.
+    pub fn cold_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.cold_minutes.unwrap_or(COLD_MINUTES)) * 60)
+    }
+
+    /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
+    /// that were allowed there as they are now. The project's not allowed come back apart.
+    pub fn mcp_for(&self, folder: &std::path::Path) -> (Vec<McpServer>, Vec<McpServer>) {
+        let mut run: Vec<McpServer> = self.mcp.iter().filter(|s| s.enabled).cloned().collect();
+        let mut waiting = Vec::new();
+        let key = crate::sessions::folder_key(folder);
+        for s in project_mcp(folder) {
+            if run.iter().any(|x| x.name == s.name) {
+                continue;
+            }
+            let fp = s.fingerprint();
+            let allowed = self.mcp_allowed.iter().any(|a| {
+                a.name == s.name
+                    && a.fingerprint == fp
+                    && crate::sessions::folder_key(std::path::Path::new(&a.folder)) == key
+            });
+            if allowed { run.push(s) } else { waiting.push(s) }
+        }
+        (run, waiting)
+    }
+
+    /// Allows the project server `name` of `folder` as its `.mcp.json` has it now.
+    pub fn allow_mcp(&mut self, folder: &std::path::Path, name: &str) -> bool {
+        let Some(s) = project_mcp(folder).into_iter().find(|s| s.name == name) else { return false };
+        let a = AllowedMcp { folder: folder.display().to_string(), name: s.name.clone(), fingerprint: s.fingerprint() };
+        self.mcp_allowed.retain(|x| !(x.name == a.name && x.folder == a.folder));
+        self.mcp_allowed.push(a);
+        true
+    }
+
+    /// The rules that hold in `folder`, as command prefixes and path globs.
+    pub fn rules_for(&self, folder: &std::path::Path) -> (Vec<String>, Vec<String>) {
+        let mut commands = Vec::new();
+        let mut paths = Vec::new();
+        for r in self.rules.iter().filter(|r| r.holds_in(folder)) {
+            match r.kind {
+                RuleKind::Command => commands.push(r.pattern.clone()),
+                RuleKind::Path => paths.push(r.pattern.clone()),
+            }
+        }
+        (commands, paths)
     }
 
     pub(super) fn json(&self) -> Value {
@@ -96,11 +524,46 @@ impl NativeAgent {
                     "format": e.format.name(),
                     "baseUrl": e.base_url,
                     "keyEnv": e.key_env,
-                    "models": e.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window})).collect::<Vec<_>>(),
+                    "chatgpt": e.chatgpt,
+                    "models": e.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "efforts": m.efforts})).collect::<Vec<_>>(),
                 })
             })
             .collect();
-        json!({ "endpoints": endpoints })
+        let rules: Vec<Value> = self
+            .rules
+            .iter()
+            .map(|r| {
+                let kind = match r.kind {
+                    RuleKind::Command => "command",
+                    RuleKind::Path => "path",
+                };
+                json!({"folder": r.folder, "kind": kind, "pattern": r.pattern})
+            })
+            .collect();
+        let mcp: Vec<Value> = self
+            .mcp
+            .iter()
+            .map(|m| {
+                let env: serde_json::Map<String, Value> =
+                    m.env.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+                json!({"name": m.name, "command": m.command, "args": m.args, "env": env, "enabled": m.enabled})
+            })
+            .collect();
+        let allowed: Vec<Value> = self
+            .mcp_allowed
+            .iter()
+            .map(|a| json!({"folder": a.folder, "name": a.name, "fingerprint": a.fingerprint}))
+            .collect();
+        let search: Vec<Value> = self
+            .search
+            .iter()
+            .map(|p| json!({"name": p.name, "kind": p.kind.name(), "baseUrl": p.base_url, "keyEnv": p.key_env}))
+            .collect();
+        json!({
+            "endpoints": endpoints, "rules": rules, "mcp": mcp,
+            "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
+            "search": search, "searchDefault": self.search_default, "coldMinutes": self.cold_minutes,
+        })
     }
 }
 
@@ -152,18 +615,39 @@ mod tests {
                     format: Format::Anthropic,
                     base_url: "http://gw:8080".into(),
                     key_env: None,
-                    models: vec![Model { id: "sonnet[1m]".into(), context_window: Some(1_000_000) }],
+                    chatgpt: false,
+                    models: vec![Model {
+                        id: "sonnet[1m]".into(),
+                        context_window: Some(1_000_000),
+                        efforts: vec!["low".into(), "max".into()],
+                    }],
                 },
                 Endpoint {
                     name: "GPT".into(),
                     format: Format::OpenAi,
                     base_url: "http://gw:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
-                    models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None }],
+                    chatgpt: false,
+                    models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None, efforts: Vec::new() }],
+                },
+                Endpoint {
+                    name: "ChatGPT".into(),
+                    format: Format::Responses,
+                    base_url: "https://api.openai.com/v1".into(),
+                    key_env: None,
+                    chatgpt: true,
+                    models: Vec::new(),
                 },
             ],
+            rules: Vec::new(),
+            chatgpt_host_id: Some("urn:uuid:11111111-2222-3333-4444-555555555555".into()),
+            cold_minutes: Some(55),
+            ..NativeAgent::default()
         };
+        assert_eq!(saved.cold_wait(), std::time::Duration::from_secs(55 * 60));
+        assert_eq!(NativeAgent::default().cold_wait(), std::time::Duration::from_secs(30 * 60));
         assert_eq!(NativeAgent::read(&saved.json()), saved);
+        assert!(!saved.json().to_string().contains("access"), "no token in the settings");
         assert_eq!(NativeAgent::read(&Value::Null), NativeAgent::default());
         let odd = json!({"endpoints": [
             {"name": "", "baseUrl": "x"},
@@ -173,7 +657,69 @@ mod tests {
         let read = NativeAgent::read(&odd);
         assert_eq!(read.endpoints.len(), 1);
         assert_eq!(read.endpoints[0].key_env, None);
-        assert_eq!(read.endpoints[0].models, vec![Model { id: "m".into(), context_window: None }]);
+        assert_eq!(read.endpoints[0].models, vec![Model { id: "m".into(), context_window: None, efforts: Vec::new() }]);
+    }
+
+    #[test]
+    fn rules_round_trip_and_hold_in_their_folder() {
+        let folder = if cfg!(windows) { r"C:\work\app" } else { "/work/app" };
+        let saved = NativeAgent {
+            endpoints: Vec::new(),
+            rules: vec![
+                Rule { folder: Some(folder.into()), kind: RuleKind::Command, pattern: "cargo build".into() },
+                Rule { folder: None, kind: RuleKind::Path, pattern: "docs/**".into() },
+            ],
+            ..NativeAgent::default()
+        };
+        assert_eq!(NativeAgent::read(&saved.json()), saved);
+        let here = saved.rules_for(std::path::Path::new(folder));
+        assert_eq!(here, (vec!["cargo build".to_owned()], vec!["docs/**".to_owned()]));
+        let other = saved.rules_for(std::path::Path::new(if cfg!(windows) { r"C:\other" } else { "/other" }));
+        assert_eq!(other, (Vec::new(), vec!["docs/**".to_owned()]));
+        let odd = json!({"rules": [
+            {"folder": null, "kind": "shell", "pattern": "x"},
+            {"folder": "relative/path", "kind": "command", "pattern": "ls"},
+            {"folder": null, "kind": "command", "pattern": "  "}
+        ]});
+        assert!(NativeAgent::read(&odd).rules.is_empty());
+    }
+
+    #[test]
+    fn search_providers_round_trip_and_the_default_is_the_named_one_or_the_first() {
+        let saved = NativeAgent {
+            search: vec![
+                SearchProvider {
+                    name: "Home".into(),
+                    kind: SearchKind::SearXng,
+                    base_url: "http://nas:8888".into(),
+                    key_env: None,
+                },
+                SearchProvider {
+                    name: "Brave".into(),
+                    kind: SearchKind::Brave,
+                    base_url: String::new(),
+                    key_env: Some("BRAVE_KEY".into()),
+                },
+            ],
+            search_default: Some("Brave".into()),
+            ..NativeAgent::default()
+        };
+        assert_eq!(NativeAgent::read(&saved.json()), saved);
+        assert_eq!(saved.search_provider().map(|p| p.name.as_str()), Some("Brave"));
+        let mut first = saved.clone();
+        first.search_default = None;
+        assert_eq!(first.search_provider().map(|p| p.name.as_str()), Some("Home"));
+        assert_eq!(NativeAgent::default().search_provider(), None);
+        let odd = json!({"search": [
+            {"name": "NoUrl", "kind": "searxng", "baseUrl": ""},
+            {"name": "Odd", "kind": "google", "baseUrl": "http://x"},
+            {"name": "Ok", "kind": "tavily", "keyEnv": "bad name!"},
+            {"name": "Ok", "kind": "exa"}
+        ], "searchDefault": "Gone"});
+        let read = NativeAgent::read(&odd);
+        assert_eq!(read.search.len(), 1);
+        assert_eq!(read.search[0].key_env, None);
+        assert_eq!(read.search_default, None, "a default no longer listed is dropped");
     }
 
     #[test]
@@ -183,5 +729,122 @@ mod tests {
                 .json()
                 .to_string();
         assert!(!text.contains("sk-secret"));
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("cs-core-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_server_list_reads_back_as_it_was_written() {
+        let mut n = NativeAgent::default();
+        n.mcp.push(McpServer {
+            name: "browse".into(),
+            command: "browse".into(),
+            args: vec!["mcp".into(), "--tools".into(), "plain".into()],
+            env: vec![("BROWSE_MODE".into(), "auto".into())],
+            enabled: true,
+        });
+        n.mcp_imported = true;
+        let folder = if cfg!(windows) { r"C:\w\app" } else { "/w/app" };
+        n.mcp_allowed.push(AllowedMcp { folder: folder.into(), name: "db".into(), fingerprint: "00ff".into() });
+        assert_eq!(NativeAgent::read(&n.json()), n);
+    }
+
+    #[test]
+    fn a_projects_server_runs_once_allowed_and_asks_again_when_it_changes() {
+        let folder = dir("project");
+        let write = |cmd: &str| {
+            std::fs::write(
+                folder.join(".mcp.json"),
+                format!(
+                    r#"{{"mcpServers": {{"db": {{"command": "{cmd}", "args": ["--ro"]}}, "web": {{"type": "http", "url": "http://x"}}}}}}"#
+                ),
+            )
+            .unwrap()
+        };
+        write("db-mcp");
+        let mut n = NativeAgent::default();
+        let (run, waiting) = n.mcp_for(&folder);
+        assert!(run.is_empty());
+        assert_eq!(waiting.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["db"], "http is not read yet");
+        assert!(n.allow_mcp(&folder, "db"));
+        assert!(!n.allow_mcp(&folder, "nope"));
+        let (run, waiting) = n.mcp_for(&folder);
+        assert_eq!((run.len(), waiting.len()), (1, 0));
+        assert_eq!(run[0].args, ["--ro"]);
+        write("other-mcp");
+        let (run, waiting) = n.mcp_for(&folder);
+        assert_eq!((run.len(), waiting.len()), (0, 1), "a changed entry asks again");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn opencodes_local_servers_are_imported() {
+        let d = dir("opencode");
+        let file = d.join("opencode.jsonc");
+        std::fs::write(
+            &file,
+            r#"{
+              // the browser
+              "mcp": {
+                "browse": {"type": "local", "command": ["browse", "mcp"], "environment": {"OPENCODE_BROWSER_RUNTIME": "auto"}},
+                "off": {"type": "local", "command": ["x"], "enabled": false},
+                "remote": {"type": "remote", "url": "https://x"},
+              },
+            }"#,
+        )
+        .unwrap();
+        let got = opencode_mcp(&[file]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (got[0].name.as_str(), got[0].command.as_str(), got[0].args.clone()),
+            ("browse", "browse", vec!["mcp".to_owned(), "--tools".to_owned(), "plain".to_owned()])
+        );
+        assert_eq!(got[0].env, [("OPENCODE_BROWSER_RUNTIME".to_owned(), "auto".to_owned())]);
+        assert!(got[0].enabled && !got[1].enabled);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn newer_opencode_files_keep_servers_under_mcp_servers_and_a_tools_choice_stays() {
+        let d = dir("opencode-servers");
+        let file = d.join("opencode.json");
+        std::fs::write(
+            &file,
+            r#"{"mcp": {"servers": {
+                "browse": {"type": "local", "command": ["/home/k/.local/bin/browse", "mcp", "--tools", "execute"]},
+                "files": {"type": "local", "command": ["files-mcp"]}
+            }}}"#,
+        )
+        .unwrap();
+        let got = opencode_mcp(&[file]);
+        assert_eq!(got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["browse", "files"]);
+        assert_eq!(got[0].args, ["mcp", "--tools", "execute"], "his own choice stays");
+        assert!(is_browse(&got[0]) && !is_browse(&got[1]));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn browse_is_found_in_local_bin_and_its_entry_asks_for_plain_tools() {
+        let home = dir("browse-home");
+        let file = if cfg!(windows) { "browse.exe" } else { "browse" };
+        assert_eq!(find_browse(&home, None), None);
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::write(home.join(".local/bin").join(file), "").unwrap();
+        let found = find_browse(&home, None).unwrap();
+        assert_eq!(found, home.join(".local").join("bin").join(file));
+        let s = browse_server(&found);
+        assert!(is_browse(&s) && s.enabled);
+        assert_eq!(s.args, ["mcp", "--tools", "plain"]);
+        let _ = std::fs::remove_dir_all(home);
     }
 }

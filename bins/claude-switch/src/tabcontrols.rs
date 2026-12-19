@@ -239,6 +239,8 @@ impl AppState {
         let Some(tab) = self.tabs.get(id) else { return };
         match item {
             crate::native_chat_tab::NATIVE_HANDOVER => self.start_native_handover(id),
+            crate::native_chat_tab::NATIVE_COMPACT => self.ask_native_compaction(id),
+            crate::native_chat_tab::NATIVE_EDITS => self.toggle_native_edits(id),
             RENAME => {
                 let title = tab
                     .rename

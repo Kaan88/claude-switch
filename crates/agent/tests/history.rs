@@ -225,3 +225,167 @@ fn the_handover_reads_prompts_files_and_commands() {
     assert!(markdown.contains("/w/src/lib.rs"), "{markdown}");
     assert!(markdown.contains("cargo test"), "{markdown}");
 }
+
+#[test]
+fn a_session_closed_while_asking_asks_again_when_reopened() {
+    let dir = Dir::new("reopen-ask");
+    let file = dir.0.join("s.jsonl");
+    let call = fake::Call("w1", "Bash", serde_json::json!({"command": "echo hi"}));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[call], Tokens::default()),
+        fake::anthropic_turn(&["ran it"], &[], Tokens::default()),
+    ]);
+    {
+        let (s, wake) = session(&model, &file);
+        s.send("run it");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(s.is_asking() && !s.is_running()) {
+            assert!(Instant::now() < deadline);
+            let _ = wake.recv_timeout(Duration::from_millis(50));
+        }
+    }
+    let (s, wake) = session(&model, &file);
+    assert!(s.is_asking() && !s.is_running());
+    let asks: Vec<_> = s.drain().into_iter().filter(|e| matches!(e, Event::Ask { .. })).collect();
+    assert!(matches!(&asks[..], [Event::Ask { id, name, .. }] if id == "w1" && name == "Bash"), "{asks:?}");
+    s.answer("w1", claude_switch_agent::Answer::Once);
+    let events = idle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("hi"))),
+        "{events:?}"
+    );
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
+    let dir = Dir::new("picture");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["a red dot"], &[], Tokens::default())]);
+    let prompt = claude_switch_agent::Prompt {
+        text: "What is this?".into(),
+        pictures: vec![("image/png".into(), "iVBORw0KGgo=".into())],
+    };
+    let before = {
+        let (s, wake) = session(&model, &file);
+        s.send(prompt);
+        idle(&s, &wake);
+        s.conversation()
+    };
+    let body = model.model_requests()[0].json();
+    let content = &body["messages"][0]["content"];
+    assert_eq!(content[0]["text"], "What is this?", "{body}");
+    assert_eq!(content[1]["type"], "image", "{body}");
+    assert_eq!(content[1]["source"]["data"], "iVBORw0KGgo=", "{body}");
+    let first: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&file).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(first["message"]["content"][1]["source"]["media_type"], "image/png", "{first}");
+    let (s, _) = session(&model, &file);
+    assert_eq!(json(&s.conversation()), json(&before));
+    let shown = s.shown();
+    assert_eq!(shown[0].pictures, vec![("image/png".to_owned(), "iVBORw0KGgo=".to_owned())]);
+    // Switch's own reader sees the picture on the prompt.
+    let reader = Reader::open(&file, 1 << 20).unwrap();
+    let pictures = reader.items().find_map(|(_, i)| match &i.kind {
+        ItemKind::Prompt { pictures, .. } => Some(pictures.len()),
+        _ => None,
+    });
+    assert_eq!(pictures, Some(1));
+}
+
+#[test]
+fn a_session_names_itself_once_from_the_first_prompt() {
+    let dir = Dir::new("title");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        fake::anthropic_turn(&["Title: \"Fix the lexer's number parsing\"."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = session(&model, &file);
+    assert_eq!(s.title(), None);
+    s.send("the lexer reads 1e5 as two tokens, fix it");
+    idle(&s, &wake);
+    s.name_itself();
+    s.name_itself(); // asked once
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let title = loop {
+        if let Some(Event::Title(t)) = s.drain().into_iter().find(|e| matches!(e, Event::Title(_))) {
+            break t;
+        }
+        assert!(Instant::now() < deadline);
+        let _ = wake.recv_timeout(Duration::from_millis(100));
+    };
+    assert_eq!(title, "Fix the lexer's number parsing");
+    assert_eq!(s.title().as_deref(), Some("Fix the lexer's number parsing"));
+
+    // One request with no tools, the first prompt in it, and outside the conversation: the
+    // gateway keeps the conversation's process only for requests that name it.
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].header("model-gateway-session"), Some("sess-1"));
+    assert_eq!(requests[1].header("model-gateway-session"), None);
+    let body = requests[1].json();
+    assert!(body["tools"].as_array().is_none_or(|t| t.is_empty()), "{body}");
+    assert!(body["messages"].to_string().contains("reads 1e5 as two tokens"));
+
+    // Saved as Claude Code's ai-title: Switch's reader shows it, and a reopened session keeps it.
+    let read = claude_switch_core::sessions::read_transcript(&file).unwrap();
+    assert_eq!(read.title, "Fix the lexer's number parsing");
+    drop(s);
+    let (s, _wake) = session(&model, &file);
+    assert_eq!(s.title().as_deref(), Some("Fix the lexer's number parsing"));
+    s.name_itself();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(model.model_requests().len(), 2, "a titled session asks no more");
+}
+
+#[test]
+fn a_rename_wins_over_the_models_title() {
+    let dir = Dir::new("rename");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![]);
+    {
+        let (h, _) = History::open(&file, "sess-1", Path::new("/tmp"), "sonnet").unwrap();
+        h.set_title("From the model").unwrap();
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| {
+            use std::io::Write;
+            writeln!(f, r#"{{"type":"custom-title","customTitle":"My name","sessionId":"sess-1"}}"#)
+        })
+        .unwrap();
+    let (s, _wake) = session(&model, &file);
+    assert_eq!(s.title().as_deref(), Some("My name"));
+}
+
+#[test]
+fn every_turn_names_its_conversation_to_the_gateway_in_both_formats() {
+    let dir = Dir::new("session-header");
+    for format in [Format::Anthropic, Format::OpenAi] {
+        let turn = |t: &str| match format {
+            Format::Anthropic => fake::anthropic_turn(&[t], &[], Tokens::default()),
+            Format::OpenAi => fake::openai_turn(&[t], &[], None),
+            Format::Responses => fake::responses_turn(&[t], &[], Tokens::default()),
+        };
+        let model = FakeModel::start(vec![turn("one"), turn("two")]);
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let config = Config::new(format, &model.url, Secret::new("k"), "sonnet");
+        let file = dir.0.join(format!("{format:?}.jsonl"));
+        let s = Session::open_file("ses_01 odd/id", config, &file, wake).unwrap();
+        s.send("a");
+        idle(&s, &rx);
+        s.send("b");
+        idle(&s, &rx);
+        let requests = model.model_requests();
+        assert_eq!(requests.len(), 2);
+        for r in &requests {
+            assert_eq!(r.header("model-gateway-session"), Some("ses_01-odd-id"), "{format:?}");
+        }
+    }
+}

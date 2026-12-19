@@ -26,6 +26,7 @@ pub struct History {
     cwd: String,
     model: String,
     state: Mutex<State>,
+    title: Mutex<Option<String>>,
 }
 
 struct State {
@@ -41,7 +42,7 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
-        let (conversation, parent, torn) = read(&mut file)?;
+        let (conversation, parent, torn, title) = read(&mut file)?;
         if torn {
             file.write_all(b"\n")?;
         }
@@ -51,8 +52,23 @@ impl History {
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
             state: Mutex::new(State { file, parent }),
+            title: Mutex::new(title),
         };
         Ok((history, conversation))
+    }
+
+    /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
+    pub fn title(&self) -> Option<String> {
+        self.title.lock().unwrap().clone()
+    }
+
+    /// Saves the model's title as Claude Code does, an `ai-title` record: Switch's session reader
+    /// shows it, and a rename still comes first.
+    pub fn set_title(&self, title: &str) -> io::Result<()> {
+        let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
+        write_line(&mut self.state.lock().unwrap().file, &record)?;
+        self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -199,6 +215,10 @@ fn claude_block(content: &MessageContent) -> Option<Value> {
             Some(json!({"type": "thinking", "thinking": t.thinking, "signature": t.signature}))
         }
         MessageContent::RedactedThinking(t) => Some(json!({"type": "redacted_thinking", "data": t.data})),
+        // A picture the user sent, as Claude Code writes one (M2 P8).
+        MessageContent::Image(i) if i.annotations.is_none() && i.meta.is_none() => {
+            Some(json!({"type": "image", "source": {"type": "base64", "media_type": i.mime_type, "data": i.data}}))
+        }
         MessageContent::ToolRequest(r) if r.metadata.is_none() && r.tool_meta.is_none() => {
             let call = r.tool_call.as_ref().ok()?;
             if call.meta.is_some() || call.input_responses.is_some() {
@@ -233,6 +253,10 @@ fn from_claude_block(block: &Value) -> Option<MessageContent> {
         "text" => MessageContent::text(s("text")?),
         "thinking" => MessageContent::thinking(s("thinking")?, s("signature").unwrap_or_default()),
         "redacted_thinking" => MessageContent::redacted_thinking(s("data")?),
+        "image" if block["source"]["type"] == "base64" => {
+            let source = &block["source"];
+            MessageContent::image(source["data"].as_str()?, source["media_type"].as_str()?)
+        }
         "tool_use" => {
             let mut call = CallToolRequestParams::new(s("name")?);
             if let Value::Object(input) = &block["input"] {
@@ -312,12 +336,13 @@ fn parse(record: &Value) -> Option<Line> {
 
 /// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
 /// file ends in a line cut short.
-fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool)> {
+fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
     let mut torn = false;
+    let (mut custom, mut ai) = (None, None);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -338,6 +363,11 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool)> {
         if let Some(uuid) = record["uuid"].as_str() {
             parent = Some(uuid.to_string());
         }
+        match (record["type"].as_str(), record["customTitle"].as_str(), record["aiTitle"].as_str()) {
+            (Some("custom-title"), Some(t), _) => custom = Some(t.to_owned()),
+            (Some("ai-title"), _, Some(t)) => ai = Some(t.to_owned()),
+            _ => {}
+        }
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
@@ -346,5 +376,5 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool)> {
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
-    Ok((conversation, parent, torn))
+    Ok((conversation, parent, torn, custom.or(ai)))
 }

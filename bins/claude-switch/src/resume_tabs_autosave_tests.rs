@@ -72,6 +72,7 @@ fn row(id: &str) -> Entry {
         handover_point: None,
         handover_continue_in: None,
         native: None,
+        native_requests: Default::default(),
     }
 }
 

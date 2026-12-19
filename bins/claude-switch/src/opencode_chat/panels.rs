@@ -21,8 +21,8 @@ use crate::opencode_chat::types::ModelRef;
 
 const MAX_MCP_SERVERS: usize = 128;
 const MAX_TODOS: usize = 256;
-const MAX_DIFF_FILES: usize = 256;
-const MAX_PATCH_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_DIFF_FILES: usize = 256;
+pub(crate) const MAX_PATCH_BYTES: usize = 512 * 1024;
 pub(super) const MAX_CHILDREN_PER_PAGE: usize = 64;
 const MAX_CHILD_PAGES: usize = 8;
 
@@ -74,6 +74,9 @@ pub struct ContextUsage {
     pub root_cost_nanos: u64,
     pub descendant_cost_nanos: u64,
     pub descendant_count: usize,
+    /// A native tab's cost is Switch's own estimate from catalogue prices (decision E9):
+    /// `Some(true)` priced, `Some(false)` no price known for the model; `None`: OpenCode's figure.
+    pub estimated: Option<bool>,
 }
 
 impl ContextUsage {

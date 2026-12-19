@@ -1,4 +1,6 @@
-//! Read-only history for the two session pickers. Never part of the transcript scan.
+//! Read-only history for the two session pickers. Never part of the transcript scan. The rows are
+//! OpenCode's sessions and the native agent's (`super::native`), newest first; a native row opens
+//! its native tab.
 use super::{
     model::{BUCKETS, Calendar, Filter},
     search::{Fields, Query},
@@ -34,10 +36,16 @@ type Row = (SessionSummary, PathBuf);
 pub struct Choice {
     target: SessionTarget,
     folder: PathBuf,
+    /// A native agent session, with the model it last ran on.
+    native: Option<Option<String>>,
 }
 impl Choice {
     pub(super) fn new((s, folder): &Row) -> Self {
-        Self { target: SessionTarget { id: s.id.clone(), project: s.project.clone() }, folder: folder.clone() }
+        Self {
+            target: SessionTarget { id: s.id.clone(), project: s.project.clone() },
+            folder: folder.clone(),
+            native: None,
+        }
     }
 }
 
@@ -70,6 +78,11 @@ pub struct History {
     pub failed: bool,
     pub snapshot: Option<(Vec<Entry>, Vec<u64>)>,
     pub loading: Option<Lookup<Vec<Row>>>,
+    /// OpenCode's own rows as last listed; `rows` is these and the native ones.
+    opencode_rows: Vec<Row>,
+    /// The native sessions as last indexed, and the running index.
+    native_rows: Vec<super::native::NativeRow>,
+    native_loading: Option<Job<Vec<super::native::NativeRow>>>,
     opening: Option<Opening>,
     physical: Option<PhysicalKey>,
     suppressed: HashSet<PhysicalKey>,
@@ -78,6 +91,25 @@ pub struct History {
 }
 
 impl History {
+    /// Whether the row with this id is a native agent session.
+    pub fn is_native(&self, id: &str) -> bool {
+        self.native_rows.iter().any(|n| n.summary.id == id)
+    }
+
+    /// What pressing `row` opens.
+    pub fn choice(&self, row: &Row) -> Choice {
+        let native = self.native_rows.iter().find(|n| n.summary.id == row.0.id).map(|n| n.model.clone());
+        Choice { native, ..Choice::new(row) }
+    }
+
+    /// The rows from both lists, newest first.
+    fn combined(&self) -> Vec<Row> {
+        let mut rows = self.opencode_rows.clone();
+        rows.extend(self.native_rows.iter().map(|n| (n.summary.clone(), n.folder.clone())));
+        rows.sort_by_key(|b| std::cmp::Reverse(b.0.updated));
+        rows
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.loading
             .as_ref()
@@ -153,18 +185,21 @@ impl History {
         if self.rows.is_empty() {
             return base;
         }
+        let choices: Vec<Choice> = self.rows.iter().map(|row| self.choice(row)).collect();
         let mut other = self
             .rows
             .iter()
+            .zip(choices)
             .enumerate()
-            .map(|(i, row)| {
+            .map(|(i, (row, choice))| {
                 let (s, folder) = row;
                 let key = u32::MAX - 1 - i as u32;
-                self.palette.insert(key, Choice::new(row));
+                let kind = if choice.native.is_some() { "Native" } else { "OpenCode" };
+                self.palette.insert(key, choice);
                 (
                     s.updated,
                     Entry::new(key, format!("Open {}", s.title))
-                        .text_hint(format!("OpenCode · {}", folder_name(folder)))
+                        .text_hint(format!("{kind} · {}", folder_name(folder)))
                         .group(2),
                 )
             })
@@ -196,6 +231,7 @@ impl AppState {
         }
     }
     pub fn load_opencode_history(&mut self) {
+        self.load_native_history();
         if cfg!(test)
             || self.source.is_demo()
             || !self.config.show_opencode_sessions
@@ -209,16 +245,36 @@ impl AppState {
             .map(|job| Lookup::new(job, started));
         self.oc_history.failed = self.oc_history.loading.is_none();
     }
+    /// Indexes the native sessions off the window thread.
+    pub fn load_native_history(&mut self) {
+        let crate::source::Source::Real(roots) = &self.source else { return };
+        if !self.config.show_opencode_sessions || self.oc_history.native_loading.is_some() {
+            return;
+        }
+        let roots = roots.clone();
+        self.oc_history.native_loading = Job::start(self.wake_fn(), move |_, _| super::native::index(&roots)).ok();
+    }
+
     pub fn collect_opencode_history(&mut self) -> bool {
         self.collect_history_at(Instant::now())
     }
     fn collect_history_at(&mut self, now: Instant) -> bool {
         let mut changed = false;
+        if let Some(rows) = self.oc_history.native_loading.as_ref().and_then(|j| j.take()) {
+            self.oc_history.native_loading = None;
+            if rows != self.oc_history.native_rows {
+                self.oc_history.native_rows = rows;
+                let combined = self.oc_history.combined();
+                self.replace_history(combined);
+                changed = true;
+            }
+        }
         if let Some(result) = self.oc_history.loading.as_ref().and_then(|l| l.take(now)) {
             self.oc_history.loading = None;
             let result = result.ok();
             self.oc_history.failed = result.is_none();
-            let rows = result.unwrap_or_default();
+            self.oc_history.opencode_rows = result.unwrap_or_default();
+            let rows = self.oc_history.combined();
             if rows != self.oc_history.rows {
                 self.replace_history(rows);
             }
@@ -282,6 +338,9 @@ impl AppState {
 
     pub fn open_history(&mut self, choice: Choice) {
         self.oc_history.suppress_repeats();
+        if let Some(model) = choice.native.clone() {
+            return self.open_native_history(choice, model);
+        }
         let chat = self.config.opencode_chat;
         if !chat && !self.opencode_terminal_warned && !self.has_history_chat(&choice.target.id) {
             self.confirm_history(choice);
@@ -325,7 +384,7 @@ impl AppState {
         self.oc_history.opening = Job::start(self.wake_fn(), move |_, _| {
             let config = link::LinkConfig { registration_path, ..Default::default() };
             let target = link::verify_listed(config, choice.folder.clone(), choice.target, BUDGET)?;
-            Ok(Choice { target, folder: choice.folder })
+            Ok(Choice { target, folder: choice.folder, native: None })
         })
         .ok()
         .map(|job| Opening { selection, chat, lookup: Lookup::new(job, started) });
@@ -342,7 +401,7 @@ impl AppState {
             self.confirm_history(choice);
             return;
         }
-        let Choice { target, folder } = choice;
+        let Choice { target, folder, .. } = choice;
         let result = if chat || existing_chat {
             self.open_native_chat(
                 Attach { folder, session: Some(target.id), project: target.project, ..Default::default() },
@@ -365,7 +424,15 @@ impl AppState {
     // List selection follows an id through refreshes. Capture exactly the
     // displayed location at activation, then keep it fixed for verification.
     pub fn selected_history(&self) -> Option<Choice> {
-        self.history_at(self.history_cursor()?).map(Choice::new)
+        self.history_at(self.history_cursor()?).map(|r| self.oc_history.choice(r))
+    }
+
+    /// A native session from the list: its tab, reopened on the endpoint that has its model (else
+    /// the first with a model), with its conversation from the file.
+    fn open_native_history(&mut self, choice: Choice, model: Option<String>) {
+        if let Err(why) = self.open_native_session(&choice.folder, choice.target.id, model) {
+            self.error("The session was not opened", why);
+        }
     }
     pub fn history_cursor(&self) -> Option<usize> {
         let id = self.oc_history.selected.as_ref()?;

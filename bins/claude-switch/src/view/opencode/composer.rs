@@ -187,8 +187,9 @@ pub(super) struct Composer {
     pub(super) wake: Option<crate::view::Wake>,
     pub layout: BoxLayout,
     hits: Vec<(Rect, ToolbarHit)>,
-    /// A native agent tab (`native_chat`): no agents, slash commands, compaction, pictures or
-    /// OpenCode terminal, so their chips are not drawn and cannot be pressed.
+    /// A native agent tab (`native_chat`): no agents, compaction or OpenCode terminal, so their
+    /// chips are not drawn and cannot be pressed. Pictures it takes (M2 P8); its slash commands
+    /// are the ones its status names (M3 S2).
     pub(super) native: bool,
     hover: Option<ToolbarHit>,
     /// A Send press carries the draft the user saw at that moment.
@@ -650,8 +651,8 @@ impl Composer {
             x += m_w + 4.0;
         }
         if self.native {
-            // Model only: the rest is OpenCode's.
-            return self.draw_send_row(p, pal, status, r, 0.0, 0.0);
+            // The model and Attach only: the rest is OpenCode's.
+            return self.draw_send_row(p, pal, status, r, attach_w, 0.0);
         }
         let a_w = agent_w.min((left_limit - x).max(0.0));
         if a_w >= 40.0 {
@@ -1518,9 +1519,7 @@ impl Composer {
             Outcome::AppMenu(MENU_PASTE_PLAIN) => self.paste_clipboard(true),
             Outcome::Edited => {
                 self.limit_notice = None;
-                if !self.native {
-                    self.slash.sync_from_draft(self.editor.text());
-                }
+                self.slash.sync_from_draft(self.editor.text());
                 ComposerAction::Redraw
             }
             Outcome::Redraw | Outcome::Focus | Outcome::Find | Outcome::AppMenu(_) => ComposerAction::Redraw,
@@ -1561,9 +1560,7 @@ impl Composer {
 
     fn inserted(&mut self) -> ComposerAction {
         self.limit_notice = None;
-        if !self.native {
-            self.slash.sync_from_draft(self.editor.text());
-        }
+        self.slash.sync_from_draft(self.editor.text());
         ComposerAction::Inserted
     }
 
@@ -1666,8 +1663,7 @@ impl Composer {
         if !self.saved_draft().has_content() {
             return ComposerAction::Taken;
         }
-        // A native tab sends `/text` as it is: it has no slash commands.
-        if let Some(dispatch) = super::slash::resolve_line(&text, status).filter(|_| !self.native) {
+        if let Some(dispatch) = super::slash::resolve_line(&text, status) {
             if matches!(
                 dispatch,
                 SlashDispatch::OpenModelPicker

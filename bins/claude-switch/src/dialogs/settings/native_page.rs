@@ -1,26 +1,37 @@
 //! Settings › Native agent (docs/NATIVE-AGENT-PLAN.md, N6): the gateway's endpoints the native
 //! agent tab talks to, each with its wire format, address, models and their context windows, and
-//! its API key. Shown only with `--native-agent` until the tab is finished (D9).
+//! its API key.
 //!
 //! The key is typed into a secret field and kept in this page's state until Save puts it in the
 //! system's credential store (`claude_switch_core::secret`, D4); it is never in the settings file,
 //! a notice or a log. An endpoint can name an environment variable instead. Reading the models
 //! (`/v1/models`) and Test (one short request) run on a worker thread.
+//!
+//! Saved rules (roadmap M2 P1) are listed under the endpoints, each with Remove: what "Always"
+//! saved, for one folder or every folder.
+//!
+//! MCP servers (roadmap M4 A4, E5) follow: Switch's own list, copied once from OpenCode's local
+//! servers, each with a switch and Remove; a form to add one; and the projects' `.mcp.json` servers
+//! that `/mcp allow` let run, each with Remove.
 use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row};
-use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel, valid_env};
+use claude_switch_core::config::{
+    Endpoint, NativeFormat, NativeMcpServer, NativeModel, NativeRuleKind, SearchKind, SearchProvider, valid_env,
+};
 use mdshared_app::job::Job;
 use mdshared_ui::settings::Value;
 
 pub(crate) const NATIVE_AGENT: &str = "Native agent";
-const FORMATS: [&str; 2] = ["OpenAI-compatible", "Anthropic"];
+const FORMATS: [&str; 3] = ["OpenAI-compatible", "Anthropic", "OpenAI Responses"];
 
 /// The form for a new endpoint.
 pub(super) const NEW_NAME: u32 = 12000;
 pub(super) const NEW_FORMAT: u32 = 12001;
 pub(super) const NEW_URL: u32 = 12002;
 pub(super) const ADD: u32 = 12003;
+/// "Sign in with ChatGPT": a new endpoint on the user's ChatGPT plan (roadmap M4 A9).
+pub(super) const ADD_CHATGPT: u32 = 12004;
 /// Each endpoint's rows: `FIRST + STRIDE * index + part`.
 const FIRST: u32 = 12100;
 const STRIDE: u32 = 100;
@@ -34,14 +45,59 @@ const READ_MODELS: u32 = 6;
 const TEST: u32 = 7;
 const REMOVE: u32 = 8;
 const KEY_ENV: u32 = 9;
+/// A ChatGPT endpoint's sign-in, sign-out and usage page.
+const SIGN_IN: u32 = 10;
+const SIGN_OUT: u32 = 11;
+const USAGE: u32 = 12;
 /// A model's context window: `MODEL + its place`, up to 64 models.
 const MODEL: u32 = 20;
+/// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
+const RULE: u32 = 13700;
+const SHOWN_RULES: usize = 300;
+/// An MCP server's rows: `MCP_FIRST + MCP_STRIDE * place + part`, up to `SHOWN_MCP`.
+const MCP_FIRST: u32 = 14400;
+const MCP_STRIDE: u32 = 10;
+const SHOWN_MCP: usize = 64;
+const MCP_ON: u32 = 0;
+const MCP_REMOVE: u32 = 1;
+pub(super) const NEW_MCP_NAME: u32 = 15090;
+pub(super) const NEW_MCP_COMMAND: u32 = 15091;
+pub(super) const ADD_MCP: u32 = 15092;
+pub(super) const IMPORT_MCP: u32 = 15093;
+/// An allowed project server's Remove: `ALLOWED + its place`.
+const ALLOWED: u32 = 15100;
+/// The browser switch: Browse in Switch's MCP list, on or off.
+pub(super) const BROWSER: u32 = 15095;
+/// How long a tab waits for its cache to go cold before an early compaction (M5 L1).
+pub(super) const COLD_WAIT: u32 = 15096;
+const SHOWN_ALLOWED: usize = 300;
+
+/// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
+const SEARCH_FIRST: u32 = 15500;
+const SEARCH_STRIDE: u32 = 10;
+const SHOWN_SEARCH: usize = 16;
+const S_URL: u32 = 0;
+const S_KEY: u32 = 1;
+const S_SAVE_KEY: u32 = 2;
+const S_REMOVE_KEY: u32 = 3;
+const S_KEY_ENV: u32 = 4;
+const S_DEFAULT: u32 = 5;
+const S_REMOVE: u32 = 6;
+pub(super) const NEW_SEARCH_NAME: u32 = 15700;
+pub(super) const NEW_SEARCH_KIND: u32 = 15701;
+pub(super) const NEW_SEARCH_URL: u32 = 15702;
+pub(super) const ADD_SEARCH: u32 = 15703;
+const SEARCH_KINDS: [&str; 4] = ["SearXNG", "Brave Search", "Tavily", "Exa"];
 
 /// What a worker thread brings back for one endpoint.
 enum Done {
     Models(Result<Vec<claude_switch_agent::probe::Listed>, String>),
     Test(Result<String, String>),
+    SignIn(Result<crate::chatgpt_login::Stored, String>),
 }
+
+/// How long the browser has to finish a ChatGPT sign-in.
+const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The page's state that is not a setting.
 #[derive(Default)]
@@ -58,6 +114,18 @@ pub(crate) struct Read {
     model_notes: HashMap<String, String>,
     /// What the last test said, by endpoint name.
     notes: HashMap<String, String>,
+    /// The new MCP server's fields as typed.
+    new_mcp_name: String,
+    new_mcp_command: String,
+    /// What the last MCP add or import said.
+    mcp_note: Option<String>,
+    /// The ChatGPT endpoints signed in, with the account's email when known (read when the page
+    /// opens and after a sign-in or sign-out).
+    signed_in: HashMap<String, Option<String>>,
+    /// The new search provider's fields as typed.
+    new_search_name: String,
+    new_search_kind: usize,
+    new_search_url: String,
     /// The running read or test: the endpoint's name and its job.
     job: Option<(String, Job<Done>)>,
 }
@@ -70,6 +138,11 @@ impl std::fmt::Debug for Read {
 
 pub(super) fn owns(id: u32) -> bool {
     (NEW_NAME..LAST).contains(&id)
+        || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
+        || (MCP_FIRST..=BROWSER).contains(&id)
+        || id == COLD_WAIT
+        || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
+        || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
 }
 
 /// The endpoint and the part of it an id stands for.
@@ -84,12 +157,17 @@ fn id(index: usize, part: u32) -> u32 {
 fn format_index(format: NativeFormat) -> usize {
     match format {
         NativeFormat::OpenAi => 0,
+        NativeFormat::Responses => 2,
         NativeFormat::Anthropic => 1,
     }
 }
 
 fn format_of(index: usize) -> NativeFormat {
-    if index == 1 { NativeFormat::Anthropic } else { NativeFormat::OpenAi }
+    match index {
+        1 => NativeFormat::Anthropic,
+        2 => NativeFormat::Responses,
+        _ => NativeFormat::OpenAi,
+    }
 }
 
 fn store_name() -> &'static str {
@@ -106,14 +184,16 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let page = &st.native_page;
     let mut rows = Vec::new();
     for (i, e) in st.config.native_agent.endpoints.iter().enumerate() {
+        if e.chatgpt {
+            rows.extend(chatgpt_rows(st, i, e));
+            continue;
+        }
         rows.push(Row::header(format!("{} · {}", e.name, FORMATS[format_index(e.format)])));
-        rows.push(Row::choice(id(i, FORMAT), "Format", &FORMATS, format_index(e.format)).help(
-            if e.format == NativeFormat::Anthropic {
-                "Claude models; keeps prompt caching."
-            } else {
-                "GPT models, Chat Completions."
-            },
-        ));
+        rows.push(Row::choice(id(i, FORMAT), "Format", &FORMATS, format_index(e.format)).help(match e.format {
+            NativeFormat::Anthropic => "Claude models; keeps prompt caching.",
+            NativeFormat::OpenAi => "GPT models, Chat Completions.",
+            NativeFormat::Responses => "GPT models, Responses; what ChatGPT sign-in uses.",
+        }));
         rows.push(
             Row::text(id(i, URL), "Address", e.base_url.clone())
                 .placeholder("http://gateway:8080")
@@ -176,17 +256,575 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::choice(NEW_FORMAT, "Format", &FORMATS, page.new_format),
         Row::text(NEW_URL, "Address", page.new_url.clone()).placeholder("http://gateway:8080"),
         Row::action(ADD, "The endpoint above", "Add"),
+        Row::header("Your ChatGPT plan"),
+        Row::action(ADD_CHATGPT, "GPT models on ChatGPT Plus or Pro", "Sign in with ChatGPT")
+            .help("Through OpenAI's own sign-in in your browser; no key needed."),
     ]);
+    rows.extend(rule_rows(st));
+    rows.extend(mcp_rows(st));
+    rows.extend(search_rows(st));
+    rows.push(Row::header("Compaction"));
+    rows.push(cold_row(st));
+    rows
+}
+
+/// How long a native tab waits after its last turn before an early compaction (M5 L1): the
+/// gateway's idle limit, after which its cache is cold anyway.
+fn cold_row(st: &AppState) -> Row {
+    use claude_switch_core::config::{COLD_CHOICES, COLD_MINUTES};
+    let labels: Vec<String> = COLD_CHOICES.iter().map(|m| format!("{m} minutes")).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let minutes = st.config.native_agent.cold_minutes.unwrap_or(COLD_MINUTES);
+    let at = COLD_CHOICES.iter().position(|m| *m == minutes).unwrap_or(2);
+    Row::choice(COLD_WAIT, "Wait for a cold cache", &labels, at).help("Match the gateway's idle time.")
+}
+
+/// The search providers WebSearch can use (M5 L9, E8), and the form for a new one.
+fn search_rows(st: &AppState) -> Vec<Row> {
+    let agent = &st.config.native_agent;
+    let page = &st.native_page;
+    let mut rows = vec![Row::header("Web search")];
+    if agent.search.is_empty() {
+        rows.push(Row::header("None yet: native tabs have no WebSearch until you add one"));
+    }
+    let default = agent.search_provider().map(|p| p.name.clone());
+    for (i, p) in agent.search.iter().enumerate().take(SHOWN_SEARCH) {
+        let sid = |part| SEARCH_FIRST + i as u32 * SEARCH_STRIDE + part;
+        rows.push(Row::header(format!("{} · {}", p.name, p.kind.label())));
+        let help = match p.kind {
+            SearchKind::SearXng => "settings.yml: json in search.formats.",
+            _ => "Empty: the provider's own address.",
+        };
+        rows.push(
+            Row::text(sid(S_URL), "Address", p.base_url.clone())
+                .placeholder(if p.kind == SearchKind::SearXng { "http://searxng:8888" } else { "default" })
+                .help(help),
+        );
+        if p.kind != SearchKind::SearXng {
+            let secret = claude_switch_core::config::search_secret(&p.name);
+            let saved = page.saved.get(&secret).copied().unwrap_or(false);
+            let typed = page.typed_keys.get(&secret).cloned().unwrap_or_default();
+            rows.push(
+                Row::text(sid(S_KEY), "API key", typed)
+                    .secret()
+                    .placeholder(if saved { "Saved" } else { "Not set" })
+                    .help(format!("Kept in {}, not in settings.", store_name())),
+            );
+            let key_state = match (&p.key_env, saved) {
+                (Some(var), _) => format!("Key: from {var}"),
+                (None, true) => "Key: saved".to_owned(),
+                (None, false) => "Key: not set".to_owned(),
+            };
+            rows.push(Row::action(sid(S_SAVE_KEY), key_state, "Save key"));
+            if saved {
+                rows.push(Row::action(sid(S_REMOVE_KEY), "The saved key", "Remove"));
+            }
+            rows.push(
+                Row::text(sid(S_KEY_ENV), "Key from a variable", p.key_env.clone().unwrap_or_default())
+                    .placeholder("none")
+                    .help("Used instead of the saved key."),
+            );
+        }
+        rows.push(
+            Row::toggle(sid(S_DEFAULT), "Used for WebSearch", default.as_deref() == Some(p.name.as_str()))
+                .help("One at a time; else the first."),
+        );
+        rows.push(Row::action(sid(S_REMOVE), format!("The provider {}", p.name), "Remove"));
+    }
+    rows.extend([
+        Row::text(NEW_SEARCH_NAME, "Name", page.new_search_name.clone()).placeholder("Home SearXNG"),
+        Row::choice(NEW_SEARCH_KIND, "Kind", &SEARCH_KINDS, page.new_search_kind),
+        Row::text(NEW_SEARCH_URL, "Address", page.new_search_url.clone())
+            .placeholder("http://searxng:8888")
+            .help("Needed for SearXNG; optional for others."),
+        Row::action(ADD_SEARCH, "The search provider above", "Add"),
+        Row::header("WebSearch asks before each search; native tabs use it from their next session"),
+    ]);
+    rows
+}
+
+/// One search provider's change, or the new provider's form. False when the page needs no
+/// rebuild (typing).
+fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
+    match (id, value) {
+        (NEW_SEARCH_NAME, Some(Value::Text(t))) => {
+            st.native_page.new_search_name = t;
+            return false;
+        }
+        (NEW_SEARCH_KIND, Some(Value::Choice(c))) => st.native_page.new_search_kind = c.min(SEARCH_KINDS.len() - 1),
+        (NEW_SEARCH_URL, Some(Value::Text(t))) => {
+            st.native_page.new_search_url = t;
+            return false;
+        }
+        (ADD_SEARCH, None) => add_search(st),
+        (id, value) => {
+            let i = ((id - SEARCH_FIRST) / SEARCH_STRIDE) as usize;
+            let part = (id - SEARCH_FIRST) % SEARCH_STRIDE;
+            let Some(p) = st.config.native_agent.search.get(i).cloned() else { return false };
+            let secret = claude_switch_core::config::search_secret(&p.name);
+            match (part, value) {
+                (S_URL, Some(Value::Text(t))) => {
+                    let t = t.trim();
+                    if p.kind != SearchKind::SearXng || !t.is_empty() {
+                        st.config.native_agent.search[i].base_url = t.to_owned();
+                        save(st);
+                    }
+                    return false;
+                }
+                (S_KEY, Some(Value::Text(t))) => {
+                    st.native_page.typed_keys.insert(secret, t);
+                    return false;
+                }
+                (S_SAVE_KEY, None) => save_key(st, &secret),
+                (S_REMOVE_KEY, None) => remove_key(st, &secret),
+                (S_KEY_ENV, Some(Value::Text(t))) => {
+                    let t = t.trim();
+                    let var = (!t.is_empty()).then(|| t.to_owned());
+                    if var.as_deref().is_none_or(claude_switch_core::config::valid_env) {
+                        st.config.native_agent.search[i].key_env = var;
+                        save(st);
+                    }
+                    return false;
+                }
+                (S_DEFAULT, Some(Value::Bool(on))) => {
+                    let agent = &mut st.config.native_agent;
+                    agent.search_default = if on {
+                        Some(p.name.clone())
+                    } else {
+                        // Off on the one in use: the next one takes over.
+                        agent.search.iter().find(|x| x.name != p.name).map(|x| x.name.clone())
+                    };
+                    save(st);
+                }
+                (S_REMOVE, None) => {
+                    remove_key(st, &secret);
+                    let agent = &mut st.config.native_agent;
+                    agent.search.remove(i);
+                    if agent.search_default.as_deref() == Some(p.name.as_str()) {
+                        agent.search_default = None;
+                    }
+                    save(st);
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn add_search(st: &mut AppState) {
+    let name = st.native_page.new_search_name.trim().to_owned();
+    let url = st.native_page.new_search_url.trim().to_owned();
+    let kind = SearchKind::ALL[st.native_page.new_search_kind.min(SearchKind::ALL.len() - 1)];
+    let list = &st.config.native_agent.search;
+    let why = if name.is_empty() {
+        Some("Give it a name.")
+    } else if kind == SearchKind::SearXng && url.is_empty() {
+        Some("A SearXNG provider needs its address.")
+    } else if list.iter().any(|p| p.name == name) {
+        Some("A search provider has that name already.")
+    } else if list.len() >= SHOWN_SEARCH {
+        Some("Sixteen search providers is the most.")
+    } else if name.chars().any(char::is_control) || name.len() > 64 {
+        Some("The name is too long or has a control character.")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        st.error("The search provider was not added", why.to_owned());
+        return;
+    }
+    st.config.native_agent.search.push(SearchProvider { name, kind, base_url: url, key_env: None });
+    st.native_page.new_search_name.clear();
+    st.native_page.new_search_url.clear();
+    save(st);
+}
+
+/// Switch's MCP servers, the form for a new one, and the projects' servers allowed to run.
+fn mcp_rows(st: &AppState) -> Vec<Row> {
+    let agent = &st.config.native_agent;
+    let page = &st.native_page;
+    let mut rows = vec![Row::header("Browser")];
+    rows.push(browser_row(st));
+    rows.push(Row::header("MCP servers"));
+    if agent.mcp.is_empty() {
+        rows.push(Row::header("None yet: add one below, or copy OpenCode's"));
+    }
+    for (i, s) in agent.mcp.iter().enumerate().take(SHOWN_MCP) {
+        let line = std::iter::once(s.command.as_str()).chain(s.args.iter().map(String::as_str)).collect::<Vec<_>>();
+        rows.push(Row::toggle(mcp_id(i, MCP_ON), s.name.clone(), s.enabled).help(line.join(" ")));
+        rows.push(Row::action(mcp_id(i, MCP_REMOVE), format!("The server {}", s.name), "Remove"));
+    }
+    rows.extend([
+        Row::text(NEW_MCP_NAME, "Name", page.new_mcp_name.clone()).placeholder("browse"),
+        Row::text(NEW_MCP_COMMAND, "Command", page.new_mcp_command.clone())
+            .placeholder("npx -y some-mcp-server")
+            .help("Its tools ask before they run."),
+        Row::action(ADD_MCP, page.mcp_note.clone().unwrap_or_else(|| "The server above".into()), "Add"),
+        Row::action(IMPORT_MCP, "OpenCode's local servers not in this list", "Copy"),
+        Row::header("Allowed from projects' .mcp.json"),
+    ]);
+    if agent.mcp_allowed.is_empty() {
+        rows.push(Row::header("None yet: /mcp allow NAME in a native tab adds one"));
+    }
+    for (i, a) in agent.mcp_allowed.iter().enumerate().take(SHOWN_ALLOWED) {
+        rows.push(Row::action(ALLOWED + i as u32, a.name.clone(), "Remove").help(format!("In {}", a.folder)));
+    }
+    rows.push(Row::header("Native tabs start these with their next session"));
+    rows
+}
+
+/// Chrome and Firefox through OpenCode Browse (roadmap M4 A6): a switch while Browse is installed,
+/// a line saying how to get it while it is not. Switch never installs it.
+fn browser_row(st: &AppState) -> Row {
+    let on = st.config.native_agent.mcp.iter().any(|s| s.enabled && claude_switch_core::config::is_browse(s));
+    let found =
+        browse_command(st).is_some() || st.config.native_agent.mcp.iter().any(claude_switch_core::config::is_browse);
+    if found {
+        Row::toggle(BROWSER, "Chrome and Firefox in native tabs", on)
+            .help("Through OpenCode Browse. Reading a page runs unasked; acting asks.")
+    } else {
+        Row::header("Install OpenCode Browse to use Chrome and Firefox")
+    }
+}
+
+/// Where Browse is on this computer, if it is.
+fn browse_command(st: &AppState) -> Option<std::path::PathBuf> {
+    let crate::source::Source::Real(roots) = &st.source else { return None };
+    claude_switch_core::config::find_browse(&roots.home, std::env::var_os("PATH").as_deref())
+}
+
+/// The browser switch: on enables Browse's entry, adding it when the list has none; off turns
+/// every Browse entry off and keeps it.
+fn set_browser(st: &mut AppState, on: bool) {
+    let found = browse_command(st);
+    let servers = &mut st.config.native_agent.mcp;
+    let mut any = false;
+    for s in servers.iter_mut().filter(|s| claude_switch_core::config::is_browse(s)) {
+        s.enabled = on;
+        claude_switch_core::config::browse_plain(s);
+        any = true;
+    }
+    if on && !any {
+        let Some(command) = found else { return };
+        let mut entry = claude_switch_core::config::browse_server(&command);
+        if servers.iter().any(|s| s.name == entry.name) {
+            entry.name = "browser".into();
+            servers.retain(|s| s.name != entry.name);
+        }
+        servers.push(entry);
+    }
+    save(st);
+}
+
+fn mcp_id(index: usize, part: u32) -> u32 {
+    MCP_FIRST + MCP_STRIDE * index as u32 + part
+}
+
+/// A command line as words: spaces split it, double quotes keep spaces in one word.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut any) = (false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    out.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            c => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(word);
+    }
+    out
+}
+
+fn add_mcp(st: &mut AppState) {
+    let name = st.native_page.new_mcp_name.trim().to_owned();
+    let line = words(&st.native_page.new_mcp_command);
+    let agent = &mut st.config.native_agent;
+    let note = if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        "Name: letters, digits, - and _ only"
+    } else if agent.mcp.iter().any(|s| s.name == name) {
+        "A server has that name already"
+    } else if line.is_empty() {
+        "Type the command that starts it"
+    } else if agent.mcp.len() >= SHOWN_MCP {
+        "The list is full"
+    } else {
+        let mut line = line.into_iter();
+        let command = line.next().unwrap_or_default();
+        agent.mcp.push(NativeMcpServer { name, command, args: line.collect(), env: Vec::new(), enabled: true });
+        st.native_page.new_mcp_name.clear();
+        st.native_page.new_mcp_command.clear();
+        st.native_page.mcp_note = None;
+        save(st);
+        return;
+    };
+    st.native_page.mcp_note = Some(note.to_owned());
+}
+
+fn import_mcp(st: &mut AppState) {
+    let crate::source::Source::Real(roots) = &st.source else {
+        st.native_page.mcp_note = Some("The demo has no OpenCode settings".into());
+        return;
+    };
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+    let custom = std::env::var_os("OPENCODE_CONFIG").map(std::path::PathBuf::from);
+    let files = claude_switch_core::bridge::folders::opencode_files(&roots.home, xdg.as_deref(), custom.as_deref());
+    let agent = &mut st.config.native_agent;
+    let mut added = 0;
+    for s in claude_switch_core::config::opencode_mcp(&files) {
+        if agent.mcp.len() < SHOWN_MCP && !agent.mcp.iter().any(|x| x.name == s.name) {
+            agent.mcp.push(s);
+            added += 1;
+        }
+    }
+    agent.mcp_imported = true;
+    st.native_page.mcp_note = Some(match added {
+        0 => "Copied none: nothing new in OpenCode's".to_owned(),
+        1 => "Copied 1 server from OpenCode's".to_owned(),
+        n => format!("Copied {n} servers from OpenCode's"),
+    });
+    save(st);
+}
+
+/// A change or a press in the MCP part. False when the page needs no rebuild (typing).
+fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
+    match (id, value) {
+        (NEW_MCP_NAME, Some(Value::Text(t))) => {
+            st.native_page.new_mcp_name = t;
+            false
+        }
+        (NEW_MCP_COMMAND, Some(Value::Text(t))) => {
+            st.native_page.new_mcp_command = t;
+            false
+        }
+        (ADD_MCP, None) => {
+            add_mcp(st);
+            true
+        }
+        (IMPORT_MCP, None) => {
+            import_mcp(st);
+            true
+        }
+        (BROWSER, Some(Value::Bool(on))) => {
+            set_browser(st, on);
+            true
+        }
+        (id, None) if (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) => {
+            let i = (id - ALLOWED) as usize;
+            if i < st.config.native_agent.mcp_allowed.len() {
+                st.config.native_agent.mcp_allowed.remove(i);
+                save(st);
+            }
+            true
+        }
+        (id, value) if (MCP_FIRST..MCP_FIRST + MCP_STRIDE * SHOWN_MCP as u32).contains(&id) => {
+            let (i, part) = (((id - MCP_FIRST) / MCP_STRIDE) as usize, (id - MCP_FIRST) % MCP_STRIDE);
+            let servers = &mut st.config.native_agent.mcp;
+            if i >= servers.len() {
+                return false;
+            }
+            match (part, value) {
+                (MCP_ON, Some(Value::Bool(on))) => servers[i].enabled = on,
+                (MCP_REMOVE, None) => {
+                    servers.remove(i);
+                }
+                _ => return false,
+            }
+            save(st);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A ChatGPT endpoint's rows: who is signed in, sign in or out, the usage page, its models.
+fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoint) -> Vec<Row> {
+    let page = &st.native_page;
+    let busy = page.job.as_ref().is_some_and(|(name, _)| *name == e.name);
+    let signed = page.signed_in.get(&e.name);
+    let mut rows = vec![Row::header(format!("{} · ChatGPT plan", e.name))];
+    let state = match (busy, signed) {
+        (true, _) => "Working…".to_owned(),
+        (false, Some(Some(email))) => format!("Signed in as {email}"),
+        (false, Some(None)) => "Signed in".to_owned(),
+        (false, None) => "Not signed in".to_owned(),
+    };
+    let again = if signed.is_some() { "Sign in again" } else { "Sign in" };
+    rows.push(Row::action(id(i, SIGN_IN), state, again).help("Opens OpenAI's sign-in in your browser."));
+    if signed.is_some() {
+        rows.push(Row::action(id(i, SIGN_OUT), "This computer's sign-in", "Sign out"));
+    }
+    rows.push(Row::action(id(i, USAGE), "What Switch used of your plan", "Open"));
+    let models = if let Some(note) = page.model_notes.get(&e.name) {
+        note.clone()
+    } else if e.models.is_empty() {
+        "Models: none read".to_owned()
+    } else {
+        format!("Models: {}", e.models.len())
+    };
+    rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
+    for (k, m) in e.models.iter().enumerate().take(64) {
+        rows.push(
+            Row::text(
+                id(i, MODEL + k as u32),
+                m.id.clone(),
+                m.context_window.map(|w| w.to_string()).unwrap_or_default(),
+            )
+            .placeholder("from the catalogue")
+            .help("Context window in tokens."),
+        );
+    }
+    let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
+        Some(m) => format!("Test with {}", m.id),
+        None => "Test: read the models first".to_owned(),
+    });
+    rows.push(Row::action(id(i, TEST), test, "Test"));
+    rows.push(Row::action(id(i, REMOVE), "This endpoint and its sign-in", "Remove"));
+    rows
+}
+
+/// Adds a ChatGPT endpoint and starts its sign-in.
+fn add_chatgpt(st: &mut AppState) {
+    let endpoints = &st.config.native_agent.endpoints;
+    if endpoints.len() >= 16 {
+        st.error("The endpoint was not added", "Sixteen endpoints is the most.".into());
+        return;
+    }
+    let name = (1..)
+        .map(|n| if n == 1 { "ChatGPT".to_owned() } else { format!("ChatGPT {n}") })
+        .find(|n| !endpoints.iter().any(|e| e.name == *n))
+        .unwrap_or_default();
+    st.config.native_agent.endpoints.push(Endpoint {
+        name,
+        format: NativeFormat::Responses,
+        base_url: claude_switch_agent::chatgpt::API.to_owned(),
+        key_env: None,
+        chatgpt: true,
+        models: Vec::new(),
+    });
+    save(st);
+    sign_in(st, st.config.native_agent.endpoints.len() - 1);
+}
+
+/// Opens OpenAI's sign-in in the browser and waits for it on a worker thread.
+fn sign_in(st: &mut AppState, i: usize) {
+    if st.native_page.job.is_some() {
+        st.toast("Wait for the read or test that is running.".into(), std::time::Instant::now());
+        return;
+    }
+    let crate::source::Source::Real(roots) = &st.source else {
+        st.toast("The demo signs in to nothing.".into(), std::time::Instant::now());
+        return;
+    };
+    let roots = roots.clone();
+    let host = match &st.config.native_agent.chatgpt_host_id {
+        Some(h) => h.clone(),
+        None => {
+            let h = claude_switch_agent::chatgpt::new_host_id();
+            st.config.native_agent.chatgpt_host_id = Some(h.clone());
+            save(st);
+            h
+        }
+    };
+    let name = st.config.native_agent.endpoints[i].name.clone();
+    let endpoint = name.clone();
+    let job = Job::start(st.wake_fn(), move |_, _| {
+        Done::SignIn((|| {
+            use claude_switch_agent::chatgpt;
+            let endpoints = chatgpt::discover(chatgpt::ISSUER)?;
+            // A sign-in kept before keeps its client id: OpenAI registered Switch once.
+            let before = crate::chatgpt_login::read(&roots, &endpoint).ok().flatten();
+            let client = before.as_ref().map(|s| s.grant.client_id.as_str());
+            let pending = chatgpt::begin(&endpoints, client, &host)?;
+            crate::shell_open::open_url("Could not open the sign-in page", pending.url())
+                .map_err(|e| format!("The browser could not be opened: {e}"))?;
+            let grant = pending.finish(SIGN_IN_LIMIT)?;
+            if !grant.uses_plan() {
+                return Err("ChatGPT signed you in but did not let Switch use your plan.".into());
+            }
+            Ok(crate::chatgpt_login::Stored { grant, token_url: endpoints.token, revoke_url: endpoints.revoke })
+        })())
+    });
+    match job {
+        Ok(job) => st.native_page.job = Some((name, job)),
+        Err(e) => st.error("The sign-in did not start", e.to_string()),
+    }
+}
+
+/// Forgets the sign-in on this computer and asks OpenAI to end it, off the window thread.
+fn sign_out(st: &mut AppState, name: &str) {
+    let crate::source::Source::Real(roots) = &st.source else { return };
+    if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, name)
+        && let Some(url) = stored.revoke_url.clone()
+    {
+        std::thread::spawn(move || {
+            let _ = claude_switch_agent::chatgpt::revoke(&url, &stored.grant);
+        });
+    }
+    if let Err(why) = crate::chatgpt_login::remove(roots, name) {
+        st.error("The sign-in was not removed", why);
+    }
+    st.native_page.signed_in.remove(name);
+}
+
+/// The saved rules, newest last, each with Remove.
+fn rule_rows(st: &AppState) -> Vec<Row> {
+    let rules = &st.config.native_agent.rules;
+    let mut rows = vec![Row::header("Saved rules")];
+    if rules.is_empty() {
+        rows.push(Row::header("None yet: Always on a question saves one here"));
+        return rows;
+    }
+    for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
+        let what = match r.kind {
+            NativeRuleKind::Command => format!("Commands starting with {}", r.pattern),
+            NativeRuleKind::Path => format!("Edits of {}", r.pattern),
+        };
+        let place = match &r.folder {
+            Some(f) => format!("In {f}"),
+            None => "In every folder".to_owned(),
+        };
+        rows.push(Row::action(RULE + i as u32, what, "Remove").help(place));
+    }
+    if rules.len() > SHOWN_RULES {
+        rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
+    }
     rows
 }
 
 /// Reads which endpoints have a saved key (the page is opening).
 pub(super) fn load(st: &mut AppState) {
     st.native_page.saved.clear();
+    st.native_page.signed_in.clear();
     if let crate::source::Source::Real(roots) = &st.source {
         for e in &st.config.native_agent.endpoints {
+            if e.chatgpt {
+                if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, &e.name) {
+                    st.native_page.signed_in.insert(e.name.clone(), stored.grant.email.clone());
+                }
+                continue;
+            }
             let saved = matches!(claude_switch_core::secret::read(roots, &e.name), Ok(Some(_)));
             st.native_page.saved.insert(e.name.clone(), saved);
+        }
+        for p in st.config.native_agent.search.iter().filter(|p| p.kind != SearchKind::SearXng) {
+            let secret = claude_switch_core::config::search_secret(&p.name);
+            let saved = matches!(claude_switch_core::secret::read(roots, &secret), Ok(Some(_)));
+            st.native_page.saved.insert(secret, saved);
         }
     }
 }
@@ -198,12 +836,39 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.native_page.new_name = t;
             return;
         }
-        (NEW_FORMAT, Some(Value::Choice(c))) => st.native_page.new_format = c.min(1),
+        (NEW_FORMAT, Some(Value::Choice(c))) => st.native_page.new_format = c.min(FORMATS.len() - 1),
         (NEW_URL, Some(Value::Text(t))) => {
             st.native_page.new_url = t;
             return;
         }
         (ADD, None) => add(st),
+        (ADD_CHATGPT, None) => add_chatgpt(st),
+        (COLD_WAIT, Some(Value::Choice(c))) => {
+            let choices = claude_switch_core::config::COLD_CHOICES;
+            st.config.native_agent.cold_minutes = Some(choices[c.min(choices.len() - 1)]);
+            save(st);
+        }
+        (id, value) if (SEARCH_FIRST..=ADD_SEARCH).contains(&id) => {
+            if !search_change(st, id, value) {
+                return;
+            }
+        }
+        (id, value)
+            if (MCP_FIRST..=BROWSER).contains(&id) || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) =>
+        {
+            if !mcp_change(st, id, value) {
+                return;
+            }
+        }
+        (id, None) if (RULE..RULE + SHOWN_RULES as u32).contains(&id) => {
+            let i = (id - RULE) as usize;
+            if i >= st.config.native_agent.rules.len() {
+                return;
+            }
+            st.config.native_agent.rules.remove(i);
+            save(st);
+            st.sync_native_rules();
+        }
         (id, value) => {
             let Some((i, part)) = part(id) else { return };
             if i >= st.config.native_agent.endpoints.len() {
@@ -249,9 +914,22 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         }
         (SAVE_KEY, None) => save_key(st, &name),
         (REMOVE_KEY, None) => remove_key(st, &name),
+        (SIGN_IN, None) => sign_in(st, i),
+        (SIGN_OUT, None) => sign_out(st, &name),
+        (USAGE, None) => {
+            if let Err(e) =
+                crate::shell_open::open_url("Could not open the link", claude_switch_agent::chatgpt::USAGE_PAGE)
+            {
+                st.error("The page did not open", e.to_string());
+            }
+            return false;
+        }
         (READ_MODELS, None) => start(st, i, true),
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
+            if st.config.native_agent.endpoints[i].chatgpt {
+                sign_out(st, &name);
+            }
             remove_key(st, &name);
             st.config.native_agent.endpoints.remove(i);
             st.native_page.notes.remove(&name);
@@ -307,6 +985,7 @@ fn add(st: &mut AppState) {
         format: format_of(st.native_page.new_format),
         base_url: url,
         key_env: None,
+        chatgpt: false,
         models: Vec::new(),
     });
     st.native_page.new_name.clear();
@@ -329,7 +1008,8 @@ fn save_key(st: &mut AppState, name: &str) {
         Ok(()) => {
             st.native_page.typed_keys.remove(name);
             st.native_page.saved.insert(name.to_owned(), true);
-            st.toast(format!("The key for {name} is saved."), std::time::Instant::now());
+            let shown = name.strip_prefix("search/").unwrap_or(name);
+            st.toast(format!("The key for {shown} is saved."), std::time::Instant::now());
         }
         // The error is the store's; it never holds the key.
         Err(e) => st.error("The key was not saved", e.to_string()),
@@ -364,11 +1044,10 @@ fn start(st: &mut AppState, i: usize, models: bool) {
     let source = st.source.clone();
     let name = e.name.clone();
     let job = Job::start(st.wake_fn(), move |_, _| {
-        let key = match crate::native_chat_tab::key_of(&source, &e) {
-            Ok(key) => key,
+        let mut config = match crate::native_chat_tab::config_for(&source, &e, &model, None) {
+            Ok(config) => config,
             Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
         };
-        let mut config = crate::native_chat_tab::agent_config(&e, key, &model);
         config.effort = claude_switch_agent::Effort::Low;
         if models {
             Done::Models(claude_switch_agent::probe::models(&config))
@@ -405,7 +1084,11 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
                 e.models = listed
                     .into_iter()
                     .take(64)
-                    .map(|l| NativeModel { context_window: old.get(&l.id).copied().flatten().or(l.window), id: l.id })
+                    .map(|l| NativeModel {
+                        context_window: old.get(&l.id).copied().flatten().or(l.window),
+                        id: l.id,
+                        efforts: l.efforts,
+                    })
                     .collect();
                 let n = e.models.len();
                 save(st);
@@ -426,6 +1109,29 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
             models = false;
             st.warn(&format!("{name} did not answer the test"), why);
             "Test failed".to_owned()
+        }
+        Some(Done::SignIn(Ok(stored))) => {
+            let kept = match &st.source {
+                crate::source::Source::Real(roots) => crate::chatgpt_login::write(roots, &name, &stored),
+                crate::source::Source::Demo => Ok(()),
+            };
+            if let Err(why) = kept {
+                st.error("The sign-in was not kept", why);
+                refresh(st);
+                return true;
+            }
+            st.native_page.signed_in.insert(name.clone(), stored.grant.email.clone());
+            // Its models next, read with the new sign-in.
+            if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
+                start(st, i, true);
+            }
+            refresh(st);
+            return true;
+        }
+        Some(Done::SignIn(Err(why))) => {
+            st.warn("You were not signed in to ChatGPT", why);
+            refresh(st);
+            return true;
         }
         None => "The read stopped before it ended.".to_owned(),
     };
@@ -490,10 +1196,116 @@ mod tests {
         apply(&mut st, id(0, KEY_ENV), Some(Value::Text("GATEWAY_KEY".into())));
         apply(&mut st, id(0, KEY_ENV), Some(Value::Text("not a; name".into())));
         assert_eq!(st.config.native_agent.endpoints[0].key_env.as_deref(), Some("GATEWAY_KEY"));
+        apply(&mut st, id(0, FORMAT), Some(Value::Choice(2)));
+        assert_eq!(st.config.native_agent.endpoints[0].format, NativeFormat::Responses);
         apply(&mut st, id(0, FORMAT), Some(Value::Choice(0)));
         assert_eq!(st.config.native_agent.endpoints[0].format, NativeFormat::OpenAi);
         apply(&mut st, id(0, REMOVE), None);
         assert!(st.config.native_agent.endpoints.is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_are_added_switched_and_removed_and_allowed_ones_removed() {
+        let mut st = demo();
+        let add = |st: &mut AppState, name: &str, command: &str| {
+            apply(st, NEW_MCP_NAME, Some(Value::Text(name.into())));
+            apply(st, NEW_MCP_COMMAND, Some(Value::Text(command.into())));
+            apply(st, ADD_MCP, None);
+        };
+        add(&mut st, "bad name", "x");
+        assert!(st.config.native_agent.mcp.is_empty());
+        add(&mut st, "files", r#"npx -y "server with space" /tmp"#);
+        let s = &st.config.native_agent.mcp[0];
+        assert_eq!((s.name.as_str(), s.command.as_str()), ("files", "npx"));
+        assert_eq!(s.args, ["-y", "server with space", "/tmp"]);
+        assert!(s.enabled);
+        add(&mut st, "files", "other");
+        assert_eq!(st.config.native_agent.mcp.len(), 1, "names are unique");
+        apply(&mut st, mcp_id(0, MCP_ON), Some(Value::Bool(false)));
+        assert!(!st.config.native_agent.mcp[0].enabled);
+        apply(&mut st, mcp_id(0, MCP_REMOVE), None);
+        assert!(st.config.native_agent.mcp.is_empty());
+        assert!(owns(mcp_id(SHOWN_MCP - 1, MCP_REMOVE)) && owns(IMPORT_MCP) && owns(ALLOWED));
+        // No overlap with the endpoints' rows.
+        assert!(id(15, REMOVE) < MCP_FIRST && RULE + SHOWN_RULES as u32 <= MCP_FIRST);
+
+        st.config.native_agent.mcp_allowed.push(claude_switch_core::config::AllowedMcp {
+            folder: "/p".into(),
+            name: "x".into(),
+            fingerprint: "f".into(),
+        });
+        apply(&mut st, ALLOWED, None);
+        assert!(st.config.native_agent.mcp_allowed.is_empty());
+    }
+
+    #[test]
+    fn search_providers_are_added_chosen_and_removed() {
+        let mut st = demo();
+        let add = |st: &mut AppState, name: &str, kind: usize, url: &str| {
+            apply(st, NEW_SEARCH_NAME, Some(Value::Text(name.into())));
+            apply(st, NEW_SEARCH_KIND, Some(Value::Choice(kind)));
+            apply(st, NEW_SEARCH_URL, Some(Value::Text(url.into())));
+            apply(st, ADD_SEARCH, None);
+        };
+        add(&mut st, "Home", 0, "");
+        assert!(st.config.native_agent.search.is_empty(), "SearXNG needs its address");
+        add(&mut st, "Home", 0, "http://nas:8888");
+        add(&mut st, "Brave", 1, "");
+        add(&mut st, "Brave", 2, "");
+        let agent = &st.config.native_agent;
+        assert_eq!(agent.search.len(), 2, "names are unique");
+        assert_eq!(agent.search[1].kind, SearchKind::Brave);
+        assert_eq!(agent.search_provider().unwrap().name, "Home", "the first until one is chosen");
+        let rows = rows(&st);
+        assert!(!rows.iter().any(|r| r.id() == Some(SEARCH_FIRST + S_KEY)), "SearXNG has no key row");
+        assert!(rows.iter().any(|r| r.id() == Some(SEARCH_FIRST + SEARCH_STRIDE + S_KEY)), "Brave has one");
+        apply(&mut st, SEARCH_FIRST + SEARCH_STRIDE + S_DEFAULT, Some(Value::Bool(true)));
+        assert_eq!(st.config.native_agent.search_provider().unwrap().name, "Brave");
+        apply(&mut st, SEARCH_FIRST + SEARCH_STRIDE + S_DEFAULT, Some(Value::Bool(false)));
+        assert_eq!(st.config.native_agent.search_provider().unwrap().name, "Home");
+        apply(&mut st, SEARCH_FIRST + S_REMOVE, None);
+        assert_eq!(st.config.native_agent.search.len(), 1);
+        assert_eq!(st.config.native_agent.search_provider().unwrap().name, "Brave");
+        assert!(owns(ADD_SEARCH) && owns(SEARCH_FIRST) && ALLOWED + SHOWN_ALLOWED as u32 <= SEARCH_FIRST);
+        assert!(SEARCH_FIRST + SEARCH_STRIDE * SHOWN_SEARCH as u32 <= NEW_SEARCH_NAME);
+    }
+
+    #[test]
+    fn the_browser_switch_turns_an_imported_browse_on_and_off_with_one_tool_per_action() {
+        let mut st = demo();
+        assert!(!rows(&st).iter().any(|r| r.id() == Some(BROWSER)), "not installed: no switch");
+        st.config.native_agent.mcp.push(NativeMcpServer {
+            name: "browse".into(),
+            command: "/home/k/.local/bin/browse".into(),
+            args: vec!["mcp".into()],
+            env: Vec::new(),
+            enabled: false,
+        });
+        assert!(rows(&st).iter().any(|r| r.id() == Some(BROWSER)));
+        apply(&mut st, BROWSER, Some(Value::Bool(true)));
+        let s = &st.config.native_agent.mcp[0];
+        assert!(s.enabled);
+        assert_eq!(s.args, ["mcp", "--tools", "plain"]);
+        apply(&mut st, BROWSER, Some(Value::Bool(false)));
+        assert!(!st.config.native_agent.mcp[0].enabled);
+        assert_eq!(st.config.native_agent.mcp.len(), 1, "kept, off");
+    }
+
+    #[test]
+    fn sign_in_with_chatgpt_adds_a_responses_endpoint_with_no_key_rows() {
+        let mut st = demo();
+        apply(&mut st, ADD_CHATGPT, None);
+        let e = &st.config.native_agent.endpoints[0];
+        assert_eq!((e.name.as_str(), e.chatgpt, e.format), ("ChatGPT", true, NativeFormat::Responses));
+        assert_eq!(e.base_url, claude_switch_agent::chatgpt::API);
+        assert!(st.native_page.job.is_none(), "the demo signs in to nothing");
+        let ids: Vec<u32> = rows(&st).iter().filter_map(Row::id).collect();
+        assert!(ids.contains(&id(0, SIGN_IN)) && ids.contains(&id(0, USAGE)));
+        assert!(!ids.contains(&id(0, KEY)) && !ids.contains(&id(0, URL)) && !ids.contains(&id(0, SIGN_OUT)));
+        apply(&mut st, ADD_CHATGPT, None);
+        assert_eq!(st.config.native_agent.endpoints[1].name, "ChatGPT 2");
+        apply(&mut st, id(0, REMOVE), None);
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
     }
 
     #[test]
@@ -536,7 +1348,7 @@ mod tests {
         let mut st = demo();
         add_one(&mut st, "Claude", "http://gw", 1);
         st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: None }];
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: None, efforts: Vec::new() }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
         assert_eq!(st.config.native_agent.endpoints[0].models[0].context_window, Some(1_000_000));
         apply(&mut st, id(0, MODEL), Some(Value::Text("12".into())));
@@ -553,7 +1365,7 @@ mod tests {
         let mut st = demo();
         add_one(&mut st, "Claude", &model.url, 1);
         st.config.native_agent.endpoints[0].models =
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000) }];
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000), efforts: Vec::new() }];
         let wait = |st: &mut AppState| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while !take_job(st) {
@@ -566,7 +1378,7 @@ mod tests {
         let e = &st.config.native_agent.endpoints[0];
         assert_eq!(
             e.models,
-            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000) }],
+            vec![NativeModel { id: "sonnet[1m]".into(), context_window: Some(900_000), efforts: Vec::new() }],
             "typed wins"
         );
         assert_eq!(st.native_page.model_notes["Claude"], "Read 1 model");

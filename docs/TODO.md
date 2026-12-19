@@ -66,6 +66,78 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   Glob), N4 (Write, Edit, Bash, asking first), N5 (system prompt), N6 (settings and keys), N7 (the native tab), N8
   (handover in place), N9 (the sampler; the numbers are the owner's). The memory comparison is the owner's to run on
   his PC (steps in the plan, section 7).
+- **Native agent M2, a tab to leave working** (owner said go on without the memory numbers, 2026-12-19, E0;
+  roadmap M2). Each item on its own branch, stacked on the first milestone's, merged in order. Done: P6 (TodoWrite and
+  the Tasks panel), P3 (a reason with No is the call's result), P4 (steering after a step's results, Take back), P5
+  (questions as a form), P10 (waiting marks kept over a restart; a closed tab's questions ask again), P2 (Codex's
+  command checks, tree-sitter), P1 (Always and saved rules per folder, the tab's switch for edits, Settings list;
+  E3 as the owner chose), P8 (pictures), P7 (model picker and effort), P9 (tokens and the estimated cost, E9), and
+  the `--native-agent` flag is off (the tab is in the menu, marked experimental). M2 is built; it merges after the
+  first milestone, in order.
+- **Native agent M3, sessions and undo** (owner chose M3 next, 2026-12-19, E12; roadmap M3). Each item on its own
+  branch, stacked on M2's. Done: S1 (native sessions in the Sessions list and Ctrl+K, titles), S2's `/sessions`
+  picker and slash menu, S6 (earlier pages), S5 (background shells), S3 (undo and redo; E1: copies of edited files), S4 (the
+  turn's diff), S2's custom commands (E4: Claude Code's folders). M3 is built; it merges after M2, in order.
+- **Native agent M4, subagents, MCP, workers, browser** (roadmap M4). Done: A1 (subagents, Task, `/subagents N`,
+  the Agents panel; E10 as the owner chose). Added A6 (Chrome and Firefox through OpenCode Browse as an MCP
+  server, after A3; the owner chose this over a stopgap, 2026-12-19). Added A7 to A9 (ChatGPT sign-in, owner 2026-12-19:
+  check OpenAI's docs first, then the Responses format and the sign-in). A2 (agent files from Claude Code's folders). A3 (MCP client, E5 as the owner chose: Settings' own list,
+  copied once from OpenCode's local servers when the first native tab opens; a project's `.mcp.json` server shows as
+  "not allowed yet" until `/mcp allow NAME`, kept per folder while its entry stays the same; MCP tools always ask).
+  Left out of A3: HTTP servers (stdio only), and stopping a stuck server from the panel. A4 (Settings › Native agent lists the MCP servers with a switch and
+  Remove, adds one from a command line, copies OpenCode's again, and lists the allowed project servers with
+  Remove; a change reaches a tab with its next session). A6 (Chrome and Firefox through OpenCode Browse, MIT, used as
+  it is: Settings › Native agent has a switch once `browse` is on the path or in `~/.local/bin`; Switch never installs
+  it. The entry runs `browse mcp --tools plain`, so each browser action is its own tool; reading tools (snapshot,
+  screenshot, tabs, status, wait_for, console, network) run unasked, the rest ask. OpenCode's newer `mcp.servers`
+  shape is read too, and an imported Browse gets `--tools plain` unless it chose. A server's own instructions go at
+  the end of its first tool's description). Not checked here, needs his PC: Browse with Chrome and Firefox on
+  Windows, screenshots reaching the model, and `handoff` within the 10-minute call limit; Browse's relay belongs in
+  the N9 memory numbers. A5 (workers: a `run` call of an MCP server whose answer says "started job_…" shows as a job
+  card in the Agents panel, gone with an undone turn; the bridge's state folders include the native MCP list's
+  `WORKERS_STATE_DIR`; the update check reads the native list's bridge like OpenCode's). Left out of A5: state folders
+  set by a project's `.mcp.json` server allowed with `/mcp allow`. A7 (checked: OpenAI's docs open plan usage to
+  open-source apps that run locally, no waitlist; details in docs/NATIVE-CHATGPT-SIGNIN.md). A8 (an endpoint's format can be "OpenAI Responses":
+  `/v1/responses`, the system prompt as `instructions`, `store` off, streamed, the effort as `reasoning`; checked
+  against the test server only). A9 (Settings › Native agent has "Sign in with ChatGPT":
+  it adds a ChatGPT endpoint in the Responses format, opens OpenAI's sign-in in the browser, registers Switch on the
+  first sign-in, and keeps the tokens in the credential store in pieces, since Windows keeps at most 2560 bytes in one
+  credential; the access token is refreshed two minutes before it ends, one refresh at a time; Sign out ends it at
+  OpenAI too; "Open" shows ChatGPT's usage page). Checked against a test sign-in server only: the first real sign-in
+  needs his PC, and the loopback path `/auth/callback` is a guess OpenAI's docs did not name. Not done: the ID token's
+  signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
+- **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
+  `/compact` and "Compact this conversation" in the tab's menu, and the automatic point when Settings › Handovers
+  continues in the same session; the summary is written by the handover writer in Settings, with the tab's own model only
+  when no other can, and the session goes on from it in the same file; at the Settings point it lands at once, and on a
+  tab whose cache lasts between turns an automatic one may land from half the point once the tab has been idle for the
+  wait in Settings › Native agent, 30 minutes by default). L9 (WebSearch, as E8 chose: a list of
+  search providers in Settings › Native agent, SearXNG, Brave Search, Tavily or Exa, one used at a time, keys in the
+  credential store; SearXNG answers only once its `settings.yml` lists `json` under `search.formats`; it asks before
+  each search). L7 (docs: `docs/NATIVE-AGENT.md` and the README; OpenCode stays the default and is not
+  removed until the owner says native tabs work as well or better, E7; the wiki is a separate repository and was not
+  updated). L4 (no feature, E6: `crates/agent/examples/convert_opencode` converts the owner's OpenCode
+  history once, through OpenCode's server, dry run by default and `--write` to write; tested on sample rows only, not
+  yet on a real server). Still to do: L8 (his PC). Also done:
+  L5 (WebFetch: one page as text, HTML as Markdown, cut at 100000 characters; it asks first like a command). L6 (skills from Claude Code's
+  folders, `~/.claude/skills/<name>/SKILL.md` and the project's, as E4 chose: the Skill tool lists them and loads one
+  without asking; a project's hides a user's of the same name). L2 (the handover preview's "Open in…" offers "In native agent" once an
+  endpoint has a model: a new native tab in the session's folder sends the handover as its first message; the
+  original session is kept). L3 (each native endpoint's models are writers in the handover dialog, after a consent of their
+  own per endpoint; the remembered OpenCode model that automatic handovers use is left as it was. A native endpoint's
+  model can also be the search-by-meaning model, in Settings › Sessions, under the same ask before anything is
+  sent).
+- **Flaky agent test** (found 2026-12-19 while building M4 A2). `a_message_sent_the_moment_the_asks_arrive_starts_
+  the_next_turn` (crates/agent/tests/write_tools.rs) failed once in seven full runs of the agent's tests on Linux,
+  under load, and not in 25 runs of its own file. The failure text was not kept. Look for a race between `send`
+  closing the asks and `settle` reading the end of the turn.
+- **Flaky subagent tab test** (found 2026-12-19 while building M4 A4). `native_chat::tests::subagents_show_in_the_
+  agents_panel_ask_through_the_tab_and_open_on_their_own` passed alone every time and failed in 2 of 3 full runs of the
+  app's tests on the cloud machine, at its 20-second wait. Not looked into yet: find what it waits on under load.
+- **Native agent: the gateway session header** (owner, 2026-12-19, from the Magic Context research). Done on its
+  own branch, after M3's: every native session sends `model-gateway-session` with its id. Not measured yet: compare
+  cache writes and reads on a second turn in the Context panel. A follow-up the research suggests and the owner has
+  not asked for: hand a Claude tab over only when its cache is cold or near 160K, about 1 to 2 days.
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails

@@ -28,7 +28,9 @@ fn the_model_list_is_read_in_both_formats() {
         assert!(request.path.ends_with("/models"), "{}", request.path);
         match format {
             Format::Anthropic => assert_eq!(request.header("x-api-key"), Some(KEY)),
-            Format::OpenAi => assert_eq!(request.header("authorization"), Some(format!("Bearer {KEY}").as_str())),
+            Format::OpenAi | Format::Responses => {
+                assert_eq!(request.header("authorization"), Some(format!("Bearer {KEY}").as_str()))
+            }
         }
     }
 }
@@ -42,7 +44,7 @@ fn a_model_the_catalogue_knows_gets_its_window() {
     );
     let models = probe::models(&config(Format::Anthropic, &model.url)).unwrap();
     let unknown = models.iter().find(|m| m.id == "gateway-only-name").unwrap();
-    assert_eq!(unknown, &Listed { id: "gateway-only-name".into(), window: None });
+    assert_eq!(unknown, &Listed { id: "gateway-only-name".into(), window: None, efforts: Vec::new() });
     let known = models.iter().find(|m| m.id == "claude-opus-4-5").unwrap();
     assert!(known.window.is_some_and(|w| w >= 100_000), "{known:?}");
 }
@@ -52,8 +54,21 @@ fn a_window_the_endpoint_gives_wins() {
     let model = FakeModel::start(vec![]);
     model.set_models(200, json!({"data": [{"id": "sonnet[1m]", "context_window": 1_000_000}, {"id": "gpt-6", "context_length": 400_000}]}));
     let models = probe::models(&config(Format::OpenAi, &model.url)).unwrap();
-    assert_eq!(models[0], Listed { id: "sonnet[1m]".into(), window: Some(1_000_000) });
-    assert_eq!(models[1], Listed { id: "gpt-6".into(), window: Some(400_000) });
+    assert_eq!(models[0], Listed { id: "sonnet[1m]".into(), window: Some(1_000_000), efforts: Vec::new() });
+    assert_eq!(models[1], Listed { id: "gpt-6".into(), window: Some(400_000), efforts: Vec::new() });
+}
+
+#[test]
+fn effort_levels_are_read_from_the_models_capabilities() {
+    let model = FakeModel::start(vec![]);
+    let yes = json!({"supported": true});
+    model.set_models(
+        200,
+        json!({"data": [{"id": "sonnet", "capabilities": {"effort": {"supported": true, "low": yes, "max": yes,
+            "medium": {"supported": false}}}}]}),
+    );
+    let models = probe::models(&config(Format::Anthropic, &model.url)).unwrap();
+    assert_eq!(models[0].efforts, ["low", "max"]);
 }
 
 #[test]

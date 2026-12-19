@@ -16,6 +16,8 @@ pub struct Shown {
     /// Unix seconds.
     pub created: i64,
     pub kind: ShownKind,
+    /// A prompt's pictures: media type and base64 data, in the order sent.
+    pub pictures: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +32,8 @@ pub enum ShownKind {
     Tool { id: String, name: String, input: serde_json::Value, result: Option<(String, bool)> },
     /// A failed model call, in words for the user.
     Error(String),
+    /// The conversation was compacted here (roadmap M5 L1): the summary the model goes on from.
+    Compacted(String),
 }
 
 /// The shown pieces of `conversation`, in order. Tool results are put on their calls.
@@ -56,14 +60,49 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
     }
     let mut out = Vec::new();
     for (i, message) in conversation.messages().iter().enumerate() {
+        if message.is_compaction_summary() {
+            out.push(Shown {
+                message: i,
+                block: 0,
+                message_id: message.id.clone(),
+                created: message.created,
+                kind: ShownKind::Compacted(message.as_concat_text()),
+                pictures: Vec::new(),
+            });
+            continue;
+        }
         if !message.is_user_visible() {
             continue;
         }
+        // A user's message is one prompt: its text and its pictures together.
+        if message.role == Role::User {
+            let mut first = None;
+            let mut text = Vec::new();
+            let mut pictures = Vec::new();
+            for (j, content) in message.content.iter().enumerate() {
+                match content {
+                    MessageContent::Text(t) if !t.text.is_empty() => {
+                        text.push(crate::steer::unwrap(&t.text).to_owned())
+                    }
+                    MessageContent::Image(p) => pictures.push((p.mime_type.clone(), p.data.clone())),
+                    _ => continue,
+                }
+                first.get_or_insert(j);
+            }
+            if let Some(j) = first {
+                let kind = ShownKind::Prompt(text.join("\n"));
+                out.push(Shown {
+                    message: i,
+                    block: j,
+                    message_id: message.id.clone(),
+                    created: message.created,
+                    kind,
+                    pictures,
+                });
+            }
+        }
         for (j, content) in message.content.iter().enumerate() {
             let kind = match content {
-                MessageContent::Text(t) if message.role == Role::User && !t.text.is_empty() => {
-                    ShownKind::Prompt(t.text.clone())
-                }
                 MessageContent::Text(t) if message.role == Role::Assistant && !t.text.is_empty() => {
                     ShownKind::Answer(t.text.clone())
                 }
@@ -81,7 +120,14 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 MessageContent::Error(e) => ShownKind::Error(e.message.clone()),
                 _ => continue,
             };
-            out.push(Shown { message: i, block: j, message_id: message.id.clone(), created: message.created, kind });
+            out.push(Shown {
+                message: i,
+                block: j,
+                message_id: message.id.clone(),
+                created: message.created,
+                kind,
+                pictures: Vec::new(),
+            });
         }
     }
     out

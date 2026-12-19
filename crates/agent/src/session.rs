@@ -2,6 +2,7 @@
 //! woken when there are events. The turn runs as one task on the agent runtime.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use oi_kit_agent::events::AgentEvent;
@@ -14,9 +15,10 @@ use oi_kit_agent::tool::ToolOperation;
 use oi_kit_agent::tool_approval::{ToolApprovalOperation, confirmation_response_message};
 use oi_kit_agent::unhandled_tool_calls::UnhandledToolCallsOperation;
 use oi_kit_provider_types::conversation::Conversation;
-use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
 use oi_kit_provider_types::permission::Permission;
+use rmcp::model::{CallToolResult, ContentBlock};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
@@ -27,6 +29,53 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(s) = &self.subagents {
+            s.stop_all();
+        }
+        if self.temp_undo {
+            let _ = std::fs::remove_dir_all(crate::undo::Undo::dir(&self.undo));
+        }
+    }
+}
+
+const TITLER: &str = "You name chat sessions. Reply with a title for the conversation that starts with the \
+user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
+nothing else.";
+
+/// The first prompt's text, cut to a few thousand characters: all a title needs.
+fn first_prompt(conversation: &Conversation) -> Option<String> {
+    let first = conversation.messages().iter().find(|m| m.role == rmcp::model::Role::User)?;
+    let text: String = first
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            MessageContent::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(4000).collect())
+}
+
+/// The model's answer as one short line: no quotes, no "Title:", at most 80 characters.
+pub(crate) fn clean_title(answer: &str) -> Option<String> {
+    let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.strip_prefix("Title:").unwrap_or(line).trim();
+    let line = line.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '“' | '”' | '.') || c.is_whitespace());
+    if line.is_empty() {
+        return None;
+    }
+    let mut out: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        out = out.trim_end().to_owned();
+        out.push('…');
+    }
+    Some(out)
+}
 
 pub struct Session {
     inner: Arc<Inner>,
@@ -39,23 +88,85 @@ struct Inner {
     store: Store,
     tools: Arc<Tools>,
     events: Events,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    file: Option<Arc<History>>,
+    undo: Arc<crate::undo::Undo>,
+    subagents: Option<Arc<crate::subagents::Subagents>>,
+    /// The undo folder is a temporary one (a session kept in memory): removed with the session.
+    temp_undo: bool,
+    /// A title request is out or done: asked once per session.
+    titling: AtomicBool,
 }
 
 #[derive(Default)]
 struct State {
     running: bool,
     cancel: Option<CancellationToken>,
-    queue: VecDeque<String>,
+    queue: VecDeque<Prompt>,
     /// Calls waiting for the user's answer; the turn goes on when every one is answered.
     asking: Vec<String>,
 }
 
+/// What the user sends: text and the pictures with it, each its media type and base64 data.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Prompt {
+    pub text: String,
+    pub pictures: Vec<(String, String)>,
+}
+
+impl From<String> for Prompt {
+    fn from(text: String) -> Prompt {
+        Prompt { text, pictures: Vec::new() }
+    }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Prompt {
+        Prompt { text: text.to_owned(), pictures: Vec::new() }
+    }
+}
+
+impl Prompt {
+    /// The user message: the text first, then the pictures.
+    pub(crate) fn message(&self, text: String) -> Message {
+        let mut m = Message::user();
+        if !text.is_empty() || self.pictures.is_empty() {
+            m = m.with_text(text);
+        }
+        for (media, data) in &self.pictures {
+            m = m.with_image(data.clone(), media.clone());
+        }
+        m.with_generated_id_if_missing()
+    }
+}
+
+/// One file in the turn diff. `change` reads as what the turn did: `Recreated` is added,
+/// `Removed` deleted, `Restored` modified (see [`crate::undo::FileChange::word`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFile {
+    pub path: std::path::PathBuf,
+    pub change: crate::undo::FileChange,
+    pub patch: String,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
 /// The user's answer to a call that asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Once,
     Reject,
+    /// Rejected, with the user's words for the model: they become the call's result.
+    RejectWith(String),
+    /// Answered by the user in place of running: the text is the call's result (questions).
+    Reply(String),
+    /// Not run, with this text as the call's error result (questions closed unanswered).
+    Error(String),
+}
+
+/// What the model reads for a call the user turned down with words of their own.
+pub fn declined_with(reason: &str) -> String {
+    format!("The user declined to run this tool, and said: {}", reason.trim())
 }
 
 /// The queue the window drains, and the call that wakes it.
@@ -130,21 +241,260 @@ impl Session {
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
-        let client = provider::build(&config)?;
+        let client = provider::build_for_session(&config, &id)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
-        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file);
-        let tools = Arc::new(Tools::all(Arc::new(Context::new(config.cwd.clone())), config.shell_env_remove.clone()));
-        Ok(Session { inner: Arc::new(Inner { id, config, client, store, tools, events, state: Mutex::default() }) })
+        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
+        let temp_undo = file.is_none();
+        let undo_dir = match &file {
+            Some(f) => crate::undo::Undo::dir_for(f.path()),
+            None => std::env::temp_dir().join(format!(
+                "cs-native-undo-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            )),
+        };
+        let undo = Arc::new(crate::undo::Undo::open(undo_dir));
+        let cx = Context::new(config.cwd.clone()).with_undo(undo.clone());
+        // MCP servers: a subagent shares its parent's; a session with none has none.
+        let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
+        let mcp = config.shared_mcp.clone().or_else(|| {
+            own_mcp.then(|| Arc::new(crate::mcp::Mcp::new(&id, config.cwd.clone(), config.mcp_servers.clone())))
+        });
+        config.shared_mcp = mcp.clone();
+        let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone());
+        if let Some(m) = &mcp {
+            tools = tools.with_mcp(m.clone());
+        }
+        if let Some(names) = &config.tools_only {
+            tools = tools.only(names);
+        }
+        let subagents = (!config.child).then(|| {
+            let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
+            Arc::new(crate::subagents::Subagents::new(&id, config.clone(), dir))
+        });
+        if let Some(s) = &subagents {
+            tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
+        }
+        tools = tools.with_skills(crate::skills::load(&config.cwd, config.claude_home.as_deref()));
+        tools = tools.with_search(config.search.clone());
+        let tools = Arc::new(tools);
+        {
+            let events = events.clone();
+            tools.context().shells.set_notify(Arc::new(move || events.push([Event::Shells])));
+        }
+        if let Some(s) = &subagents {
+            let events = events.clone();
+            s.set_notify(Arc::new(move || events.push([Event::Children])));
+        }
+        if let Some(m) = mcp.as_ref().filter(|_| own_mcp) {
+            let events = events.clone();
+            m.set_notify(Arc::new(move || events.push([Event::Mcp])));
+        }
+        // Calls that asked before the session was closed ask again: the conversation reopens
+        // paused at them.
+        let asks = crate::approval::pending(&store.snapshot());
+        let state = State { asking: asks.iter().map(|a| a.id.clone()).collect(), ..State::default() };
+        events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
+        let state = Arc::new(Mutex::new(state));
+        let titling = AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some()));
+        Ok(Session {
+            inner: Arc::new(Inner {
+                id,
+                config,
+                client,
+                store,
+                tools,
+                events,
+                state,
+                file,
+                undo,
+                temp_undo,
+                titling,
+                subagents,
+            }),
+        })
     }
 
     pub fn id(&self) -> &str {
         &self.inner.id
     }
 
+    /// What the newest prompt's turn did to files: each file Write or Edit changed, with its
+    /// patch from before the turn to now (the Files panel's turn diff).
+    pub fn turn_diff(&self) -> Vec<TurnFile> {
+        let Some(anchor) =
+            crate::shown::shown(&self.inner.store.snapshot()).into_iter().rev().find_map(|s| match s.kind {
+                crate::shown::ShownKind::Prompt(_) => s.message_id,
+                _ => None,
+            })
+        else {
+            return Vec::new();
+        };
+        self.inner
+            .undo
+            .turn_files(&anchor)
+            .into_iter()
+            .filter_map(|(path, before)| {
+                let now = std::fs::read(&path).ok();
+                if now == before {
+                    return None;
+                }
+                let text =
+                    |b: &Option<Vec<u8>>| b.as_deref().map(String::from_utf8_lossy).unwrap_or_default().into_owned();
+                let (patch, additions, deletions) = crate::diff::unified(&text(&before), &text(&now));
+                let change = match (&before, &now) {
+                    (None, _) => crate::undo::FileChange::Recreated,
+                    (_, None) => crate::undo::FileChange::Removed,
+                    _ => crate::undo::FileChange::Restored,
+                };
+                Some(TurnFile { path, change, patch, additions, deletions })
+            })
+            .collect()
+    }
+
+    /// The staged undo, if any: the prompt it undid to and what it did to the files.
+    pub fn staged(&self) -> Option<crate::undo::Staged> {
+        self.inner.undo.staged()
+    }
+
+    /// The prompts from `message_id` on, oldest first: what an undo to it takes back.
+    fn prompts_from(&self, message_id: &str) -> Option<Vec<String>> {
+        let prompts: Vec<String> = crate::shown::shown(&self.inner.store.snapshot())
+            .into_iter()
+            .filter_map(|s| match s.kind {
+                crate::shown::ShownKind::Prompt(_) => s.message_id,
+                _ => None,
+            })
+            .collect();
+        let at = prompts.iter().position(|p| p == message_id)?;
+        Some(prompts[at..].to_vec())
+    }
+
+    /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
+    /// files Write and Edit changed since go back. Not while a turn runs.
+    pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
+        if self.is_running() || self.is_asking() {
+            return Err("Stop the turn before undoing.".into());
+        }
+        let prompts = self.prompts_from(message_id).ok_or("That message is not in the conversation.")?;
+        self.inner.undo.stage(message_id, &prompts, files)
+    }
+
+    /// Redo: the staged undo is taken back. The files changed since it are listed, left as they are.
+    pub fn redo(&self, restore_files: bool) -> Result<Vec<std::path::PathBuf>, String> {
+        self.inner.undo.redo(restore_files)
+    }
+
+    /// Makes the staged undo final before a new prompt: the undone messages leave the conversation.
+    pub fn commit_undo(&self) -> Result<(), String> {
+        let Some(staged) = self.inner.undo.staged() else { return Ok(()) };
+        if self.is_running() || self.is_asking() {
+            return Err("Stop the turn before undoing.".into());
+        }
+        let prompts = self.prompts_from(&staged.message_id).unwrap_or_default();
+        let conversation = self.inner.store.snapshot();
+        if let Some(at) = conversation.messages().iter().position(|m| m.id.as_deref() == Some(&staged.message_id)) {
+            let kept = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
+            self.inner.store.replace(kept).map_err(|e| format!("Could not save the undo: {e}"))?;
+        }
+        self.inner.undo.commit(&prompts)
+    }
+
+    /// Goes on from `summary` (roadmap M5 L1): the model reads it in place of the conversation so
+    /// far, which stays in the history and on screen. `basis` is [`Self::version`] when the
+    /// summary's writing started: a conversation that moved on since is not compacted, since the
+    /// summary would miss what came after.
+    pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
+        if self.is_running() || self.is_asking() {
+            return Err("The conversation was not compacted: a turn was running.".into());
+        }
+        if self.inner.store.version() != basis {
+            return Err("The conversation was not compacted: it moved on while the summary was written.".into());
+        }
+        if summary.trim().is_empty() {
+            return Err("The conversation was not compacted: the summary was empty.".into());
+        }
+        let conversation = self.inner.store.snapshot();
+        let compacted = crate::compaction::compacted(conversation.messages(), summary);
+        self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))
+    }
+
+    /// The session's background shells, oldest first.
+    pub fn shells(&self) -> Vec<crate::tools::shells::ShellInfo> {
+        self.inner.tools.context().shells.list()
+    }
+
+    /// Another handle on this session.
+    pub(crate) fn handle(&self) -> Session {
+        Session { inner: self.inner.clone() }
+    }
+
+    /// The session's MCP servers and where each stands.
+    pub fn mcp(&self) -> Vec<crate::mcp::ServerInfo> {
+        self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
+    }
+
+    /// The session's subagents, oldest first.
+    pub fn children(&self) -> Vec<crate::subagents::ChildInfo> {
+        self.inner.subagents.as_ref().map(|s| s.list()).unwrap_or_default()
+    }
+
+    /// A subagent's session, to show its conversation.
+    pub fn child(&self, id: &str) -> Option<Session> {
+        self.inner.subagents.as_ref()?.session(id)
+    }
+
+    /// The user's answer to a subagent's call.
+    pub fn answer_child(&self, child: &str, call: &str, answer: Answer) {
+        if let Some(s) = &self.inner.subagents {
+            s.answer(child, call, answer);
+        }
+    }
+
+    /// How many subagents may run at once.
+    pub fn subagent_limit(&self) -> usize {
+        self.inner.subagents.as_ref().map_or(0, |s| s.limit())
+    }
+
+    /// Sets how many subagents may run at once (1 to 16); gives what was set.
+    pub fn set_subagent_limit(&self, n: usize) -> usize {
+        self.inner.subagents.as_ref().map_or(0, |s| s.set_limit(n))
+    }
+
+    /// The saved session's title, if it has one.
+    pub fn title(&self) -> Option<String> {
+        self.inner.file.as_ref().and_then(|f| f.title())
+    }
+
+    /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
+    /// it in the history (`Event::Title` when it comes). Nothing for a session kept in memory,
+    /// one that has a title, or one with no prompt yet. A failed request leaves it untitled.
+    pub fn name_itself(&self) {
+        let Some(file) = self.inner.file.clone() else { return };
+        let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
+        if self.inner.titling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.inner.clone();
+        crate::runtime::get().spawn(async move {
+            // Its own client, outside the conversation's: under the session's name, this one-off
+            // history would end the gateway's kept process and its cache.
+            let Ok(client) = provider::build(&inner.config) else { return };
+            let ask = Message::user().with_text(prompt);
+            let Ok((reply, _)) = client.provider.complete(&client.model, TITLER, &[ask], &[]).await else {
+                return;
+            };
+            let Some(title) = clean_title(&reply.as_concat_text()) else { return };
+            if file.set_title(&title).is_ok() {
+                inner.events.push([Event::Title(title)]);
+            }
+        });
+    }
+
     /// Sends a message. While a turn runs it waits and goes when the turn ends. While calls wait
     /// for an answer, they are left unrun and the message starts the next turn.
-    pub fn send(&self, text: impl Into<String>) {
-        let text = text.into();
+    pub fn send(&self, prompt: impl Into<Prompt>) {
+        let text: Prompt = prompt.into();
         let mut state = self.inner.state.lock().unwrap();
         if state.running {
             state.queue.push_back(text);
@@ -160,7 +510,7 @@ impl Session {
             if unanswered {
                 inner.close_asks().await;
             }
-            if let Err(e) = inner.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
+            if let Err(e) = inner.store.append(text.message(text.text.clone())) {
                 inner.finish(End::Failed {
                     kind: event::Failure::Other,
                     message: format!("Could not save the message: {e}"),
@@ -179,9 +529,29 @@ impl Session {
         state.asking.remove(at);
         let permission = match answer {
             Answer::Once => Permission::AllowOnce,
-            Answer::Reject => Permission::DenyOnce,
+            Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) => Permission::DenyOnce,
+            Answer::Reply(_) => Permission::AllowOnce,
         };
-        if let Err(e) = self.inner.store.append(confirmation_response_message(id, permission)) {
+        let mut saved = self.inner.store.append(confirmation_response_message(id, permission));
+        // The reason or reply is the call's result, so the approval step and the tool step have
+        // nothing left to do for it.
+        let result = match &answer {
+            Answer::RejectWith(reason) => Some(CallToolResult::error(vec![ContentBlock::text(declined_with(reason))])),
+            Answer::Reply(text) => Some(CallToolResult::success(vec![ContentBlock::text(text.clone())])),
+            Answer::Error(text) => Some(CallToolResult::error(vec![ContentBlock::text(text.clone())])),
+            _ => None,
+        };
+        if let (Ok(()), Some(result)) = (&saved, result)
+            && let Some(result) = self.result_message(id, result)
+        {
+            let mut out = Vec::new();
+            event::from_message(&result, &mut out);
+            saved = self.inner.store.append(result);
+            if saved.is_ok() {
+                self.inner.events.push(out);
+            }
+        }
+        if let Err(e) = saved {
             state.asking.clear();
             drop(state);
             self.inner.finish(End::Failed {
@@ -201,14 +571,31 @@ impl Session {
         crate::runtime::get().spawn(async move { inner.run(cancel).await });
     }
 
+    /// The message that carries `result` for the waiting call `id`.
+    fn result_message(&self, id: &str, result: CallToolResult) -> Option<Message> {
+        let conversation = self.inner.store.snapshot();
+        let request = conversation.messages().iter().rev().find_map(|m| {
+            m.content.iter().find_map(|c| match c {
+                MessageContent::ToolRequest(r) if r.id == id => Some(r.clone()),
+                _ => None,
+            })
+        })?;
+        let mut message = Message::user().with_generated_id_if_missing();
+        message.add_tool_response_with_metadata(request.id.clone(), Ok(result), request.metadata.as_ref());
+        Some(message)
+    }
+
     /// Stops the running turn, or leaves the calls that wait for an answer unrun. Messages waiting
     /// behind the turn come back as [`Event::Unsent`].
     pub fn stop(&self) {
+        if let Some(s) = &self.inner.subagents {
+            s.stop_all();
+        }
         let mut state = self.inner.state.lock().unwrap();
         if let Some(cancel) = &state.cancel {
             cancel.cancel();
         }
-        let unsent: Vec<String> = state.queue.drain(..).collect();
+        let unsent: Vec<String> = state.queue.drain(..).map(|p| p.text).collect();
         let asking = !std::mem::take(&mut state.asking).is_empty() && !state.running;
         if asking {
             state.running = true;
@@ -223,6 +610,33 @@ impl Session {
                 inner.close_asks().await;
                 inner.finish(End::Stopped);
             });
+        }
+    }
+
+    /// The wire format it talks.
+    pub fn format(&self) -> crate::Format {
+        self.inner.config.format
+    }
+
+    /// The folder its tools run in.
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.inner.config.cwd
+    }
+
+    /// The rules this session runs calls by, shared: what is added shows from the next call.
+    pub fn rules(&self) -> &crate::rules::SharedRules {
+        &self.inner.config.rules
+    }
+
+    /// Takes a message back from those waiting behind the turn. False when it already went in.
+    pub fn take_back(&self, text: &str) -> bool {
+        let mut state = self.inner.state.lock().unwrap();
+        match state.queue.iter().position(|p| p.text == text) {
+            Some(at) => {
+                state.queue.remove(at);
+                true
+            }
+            None => false,
         }
     }
 
@@ -306,7 +720,7 @@ impl Inner {
             self.events.wake();
             match next {
                 Some(text) => {
-                    if let Err(e) = self.store.append(Message::user().with_text(text).with_generated_id_if_missing()) {
+                    if let Err(e) = self.store.append(text.message(text.text.clone())) {
                         self.finish(End::Failed {
                             kind: event::Failure::Other,
                             message: format!("Could not save the message: {e}"),
@@ -335,13 +749,20 @@ impl Inner {
                 Arc::new(crate::machine::Preparer { system: self.config.system_prompt.clone() }),
             );
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
-        let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy));
+        let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy {
+            rules: self.config.rules.clone(),
+            cwd: self.config.cwd.clone(),
+            quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
+        }));
+        let state = self.state.clone();
+        let take: crate::steer::Take = Arc::new(move || state.lock().unwrap().queue.drain(..).collect());
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
+            Step::Operation(Arc::new(crate::steer::Steer { take })),
             Step::Inference(Arc::new(runner)),
         ];
         let machine = StateMachine::new(steps, cancel.clone());

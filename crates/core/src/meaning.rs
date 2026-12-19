@@ -36,6 +36,8 @@ pub enum Engine {
     Claude,
     /// An OpenCode `provider/model`, run as the handover's summarizer is.
     OpenCode(String),
+    /// A model of the native agent's endpoint (roadmap M5 L3).
+    Native { endpoint: String, model: String },
 }
 
 impl Engine {
@@ -43,6 +45,7 @@ impl Engine {
         match self {
             Self::Claude => "claude".into(),
             Self::OpenCode(model) => format!("opencode:{model}"),
+            Self::Native { endpoint, model } => format!("native:{endpoint}\t{model}"),
         }
     }
 
@@ -51,6 +54,11 @@ impl Engine {
             None if key == "claude" => Some(Self::Claude),
             Some(("opencode", model)) if crate::compact::provider(model).is_some() => {
                 Some(Self::OpenCode(model.into()))
+            }
+            Some(("native", rest)) => {
+                let (endpoint, model) = rest.split_once('\t')?;
+                let fine = |s: &str| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
+                (fine(endpoint) && fine(model)).then(|| Self::Native { endpoint: endpoint.into(), model: model.into() })
             }
             _ => None,
         }
@@ -61,6 +69,7 @@ impl Engine {
         match self {
             Self::Claude => format!("Claude Haiku (the {worker} account)"),
             Self::OpenCode(model) => format!("OpenCode {model}"),
+            Self::Native { endpoint, model } => format!("{model} on {endpoint} (native agent)"),
         }
     }
 }

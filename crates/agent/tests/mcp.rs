@@ -1,0 +1,93 @@
+//! M4 A3: MCP servers. A stdio server's tools join the session's as `mcp__<server>__<tool>`, a
+//! call asks first and goes to the server once allowed, and a server that cannot start is left
+//! out with its reason.
+
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+use claude_switch_agent::mcp::{ServerSpec, ServerState};
+use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session};
+use oi_kit_provider_types::conversation::Conversation;
+use serde_json::json;
+
+fn open(model: &FakeModel, servers: Vec<ServerSpec>) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = std::env::temp_dir();
+    config.claude_home = None;
+    config.mcp_servers = servers;
+    (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
+}
+
+fn fake_server(name: &str) -> ServerSpec {
+    ServerSpec { name: name.into(), command: env!("CARGO_BIN_EXE_fake-mcp").into(), ..ServerSpec::default() }
+}
+
+fn settle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut all = Vec::new();
+    loop {
+        all.extend(s.drain());
+        if all.iter().any(|e| matches!(e, Event::Idle(_))) || (s.is_asking() && !s.is_running()) {
+            all.extend(s.drain());
+            return all;
+        }
+        assert!(Instant::now() < deadline, "{all:?}");
+        let _ = wake.recv_timeout(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_mcp_tool_is_listed_asks_and_answers() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("m1", "mcp__fake__echo", json!({"text": "hello"}))], Tokens::default()),
+        fake::anthropic_turn(&["It echoed."], &[], Tokens::default()),
+    ]);
+    let missing =
+        ServerSpec { name: "gone".into(), command: "no-such-mcp-server-here".into(), ..ServerSpec::default() };
+    let (s, wake) = open(&model, vec![fake_server("fake"), missing]);
+    assert!(s.mcp().iter().all(|m| m.state == ServerState::Pending), "started with the first call");
+    s.send("echo something");
+    let events = settle(&s, &wake);
+    let ask = events.iter().find_map(|e| match e {
+        Event::Ask { id, name, .. } => Some((id.clone(), name.clone())),
+        _ => None,
+    });
+    assert_eq!(ask, Some(("m1".to_owned(), "mcp__fake__echo".to_owned())), "{events:?}");
+    let states = s.mcp();
+    assert_eq!(states[0].state, ServerState::Ready { tools: 2 });
+    assert!(matches!(&states[1].state, ServerState::Failed(_)), "{states:?}");
+    let first = model.model_requests()[0].json();
+    let names: Vec<String> =
+        first["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    assert!(
+        names.contains(&"mcp__fake__echo".to_owned()) && names.contains(&"mcp__fake__fail".to_owned()),
+        "{names:?}"
+    );
+    s.answer("m1", Answer::Once);
+    settle(&s, &wake);
+    let second = model.model_requests()[1].json();
+    assert!(second["messages"].to_string().contains("echo: hello"), "{second}");
+    assert_eq!(second["tools"].to_string(), first["tools"].to_string(), "the same tool list on every request");
+    let described = first["tools"].as_array().unwrap().iter().find(|t| t["name"] == "mcp__fake__echo").unwrap();
+    assert!(described["description"].as_str().unwrap().ends_with("Echo repeats its text."), "{described}");
+}
+
+#[test]
+fn a_reading_tool_of_a_server_runs_without_asking() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("m1", "mcp__fake__echo", json!({"text": "hi"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let quiet = ServerSpec { quiet: vec!["echo".into()], ..fake_server("fake") };
+    let (s, wake) = open(&model, vec![quiet]);
+    s.send("echo");
+    let events = settle(&s, &wake);
+    assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "{events:?}");
+    assert!(model.model_requests()[1].json()["messages"].to_string().contains("echo: hi"));
+}

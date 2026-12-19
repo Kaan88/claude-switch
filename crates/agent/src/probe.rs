@@ -16,13 +16,21 @@ use crate::config::{Config, Format};
 pub struct Listed {
     pub id: String,
     pub window: Option<u64>,
+    /// The effort levels it lists as supported (the Models API's `capabilities.effort`), in the
+    /// order low to max.
+    pub efforts: Vec<String>,
 }
 
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
 pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     crate::runtime::install_crypto();
     let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
-    let key = config.api_key.expose();
+    // A ChatGPT sign-in's token, refreshed first when it ends soon.
+    let signed = match &config.signed {
+        Some(s) => Some(crate::runtime::get().block_on(s.access()).map_err(|e| clean(config, &e))?),
+        None => None,
+    };
+    let key = signed.as_deref().unwrap_or(config.api_key.expose());
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -35,8 +43,8 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
                 request = request.header("x-api-key", key);
             }
         }
-        Format::OpenAi if !key.is_empty() => request = request.bearer_auth(key),
-        Format::OpenAi => {}
+        Format::OpenAi | Format::Responses if !key.is_empty() => request = request.bearer_auth(key),
+        Format::OpenAi | Format::Responses => {}
     }
     let body = crate::runtime::get().block_on(async {
         let response = request.send().await.map_err(|e| clean(config, &e.to_string()))?;
@@ -50,7 +58,7 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     };
     let catalogue = match config.format {
         Format::Anthropic => "anthropic",
-        Format::OpenAi => "openai",
+        Format::OpenAi | Format::Responses => "openai",
     };
     let mut out: Vec<Listed> = Vec::new();
     for m in data {
@@ -64,9 +72,28 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
             .find_map(|k| m[*k].as_u64())
             .filter(|w| *w >= 1_000);
         let window = given.or_else(|| model_info_for_provider_model(catalogue, id).context_limit.map(|w| w as u64));
-        out.push(Listed { id: id.to_owned(), window });
+        let efforts = ["low", "medium", "high", "xhigh", "max"]
+            .iter()
+            .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
+            .map(|level| (*level).to_owned())
+            .collect();
+        out.push(Listed { id: id.to_owned(), window, efforts });
     }
     Ok(out)
+}
+
+/// Whether the model takes pictures, by oi-kit's catalogue; `None` when it does not know the
+/// model (the gateway's own names often are not in it), so the window lets the user try.
+pub fn takes_pictures(format: Format, model: &str) -> Option<bool> {
+    use oi_kit_provider_types::canonical::{CanonicalModelRegistry, Modality, map_to_canonical_model};
+    let catalogue = match format {
+        Format::Anthropic => "anthropic",
+        Format::OpenAi | Format::Responses => "openai",
+    };
+    let registry = CanonicalModelRegistry::bundled().ok()?;
+    let id = map_to_canonical_model(catalogue, model, &registry)?;
+    let (provider, name) = id.split_once('/')?;
+    Some(registry.get(provider, name)?.modalities.input.contains(&Modality::Image))
 }
 
 /// One short request to `config.model`; its answer's first words on success.
@@ -104,4 +131,52 @@ fn clean(config: &Config, text: &str) -> String {
     let key = config.api_key.expose();
     let text = if key.len() >= 4 { text.replace(key, "<key>") } else { text.to_owned() };
     text.chars().take(300).collect()
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn the_catalogue_says_which_models_take_pictures() {
+        assert_eq!(takes_pictures(Format::Anthropic, "claude-sonnet-4-5"), Some(true));
+        assert_eq!(takes_pictures(Format::OpenAi, "no-such-model-xyz"), None);
+    }
+}
+
+/// A call's cost in US dollars, estimated from oi-kit's catalogue prices for the model (long
+/// context rates included); `None` when the catalogue has no price for it (decision E9: shown
+/// as an estimate).
+pub fn estimate_cost(format: Format, model: &str, usage: &crate::Usage) -> Option<f64> {
+    use oi_kit_provider_types::canonical::{CanonicalModelRegistry, map_to_canonical_model};
+    use oi_kit_provider_types::conversation::token_usage::Usage;
+    let catalogue = match format {
+        Format::Anthropic => "anthropic",
+        Format::OpenAi | Format::Responses => "openai",
+    };
+    let registry = CanonicalModelRegistry::bundled().ok()?;
+    let id = map_to_canonical_model(catalogue, model, &registry)?;
+    let (provider, name) = id.split_once('/')?;
+    let n = |v: u64| Some(i64::try_from(v).unwrap_or(i64::MAX));
+    let usage = Usage {
+        input_tokens: n(usage.input),
+        output_tokens: n(usage.output),
+        total_tokens: n(usage.input.saturating_add(usage.output)),
+        cache_read_input_tokens: n(usage.cache_read),
+        cache_write_input_tokens: n(usage.cache_write),
+    };
+    registry.get(provider, name)?.cost.estimate_cost(&usage).filter(|c| c.is_finite() && *c >= 0.0)
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    #[test]
+    fn a_known_model_has_a_cost_and_an_unknown_one_none() {
+        let usage = crate::Usage { input: 1_000_000, output: 100_000, cache_read: 0, cache_write: 0 };
+        let cost = estimate_cost(Format::Anthropic, "claude-sonnet-4-5", &usage).unwrap();
+        assert!(cost > 0.5 && cost < 50.0, "{cost}");
+        assert_eq!(estimate_cost(Format::OpenAi, "gateway-only-name", &usage), None);
+    }
 }

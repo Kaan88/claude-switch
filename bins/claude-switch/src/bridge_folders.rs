@@ -39,6 +39,8 @@ pub(crate) fn files(roots: &Roots, accounts: &[Account], projects: &[(PathBuf, A
     for account in accounts {
         files.push((claude_switch_core::accounts::claude_json(roots, account), Kind::Claude));
     }
+    // The native agent's own MCP list (roadmap M4 A5).
+    files.push((roots.config_file(), Kind::Native));
     for (project, account) in projects {
         let file = project.join(".mcp.json");
         let approvals = claude_switch_core::accounts::claude_json(roots, account);

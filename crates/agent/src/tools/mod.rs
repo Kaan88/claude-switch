@@ -18,18 +18,25 @@ use crate::store::Loaded;
 
 pub mod bash;
 mod edit;
+pub mod fetch;
 mod glob;
 mod grep;
+pub mod question;
 mod read;
+pub mod search;
+pub mod shells;
 mod todo;
 mod write;
 
 pub use edit::Edit;
+pub use fetch::WebFetch;
 pub use glob::Glob;
 pub use grep::Grep;
 pub use read::Read;
+pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
 pub use write::Write;
+pub(crate) use write::write_atomic;
 
 /// Output of one call. `Err` is shown to the model as the call's error.
 pub type Output = std::result::Result<String, String>;
@@ -38,6 +45,12 @@ pub type Output = std::result::Result<String, String>;
 pub struct Context {
     pub cwd: PathBuf,
     read: Mutex<HashMap<PathBuf, Stamp>>,
+    /// Background shells: they end with the session.
+    pub shells: Arc<shells::Shells>,
+    /// Where Write and Edit keep files as they were, for undo; none in a bare context.
+    undo: Option<Arc<crate::undo::Undo>>,
+    /// The prompt whose turn the tools run in (its message id).
+    anchor: Mutex<Option<String>>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -56,7 +69,33 @@ impl Stamp {
 
 impl Context {
     pub fn new(cwd: PathBuf) -> Context {
-        Context { cwd, read: Mutex::default() }
+        Context { cwd, read: Mutex::default(), shells: Arc::default(), undo: None, anchor: Mutex::default() }
+    }
+
+    pub fn with_undo(mut self, undo: Arc<crate::undo::Undo>) -> Context {
+        self.undo = Some(undo);
+        self
+    }
+
+    pub fn set_anchor(&self, anchor: Option<String>) {
+        *self.anchor.lock().unwrap() = anchor;
+    }
+
+    /// Before Write or Edit changes `path`: undo keeps the file as it is.
+    pub fn before_change(&self, path: &Path) -> std::result::Result<(), String> {
+        let anchor = self.anchor.lock().unwrap().clone();
+        match (&self.undo, anchor) {
+            (Some(undo), Some(anchor)) => undo.before_change(&anchor, path),
+            _ => Ok(()),
+        }
+    }
+
+    /// After Write or Edit changed `path`.
+    pub fn after_change(&self, path: &Path) {
+        let anchor = self.anchor.lock().unwrap().clone();
+        if let (Some(undo), Some(anchor)) = (&self.undo, anchor) {
+            undo.after_change(&anchor, path);
+        }
     }
 
     /// An absolute path, or one taken from the tab's folder.
@@ -89,6 +128,12 @@ pub trait Handler: Send + Sync {
 /// The tools as an oi-kit tool provider.
 pub struct Tools {
     cx: Arc<Context>,
+    mcp: Option<Arc<crate::mcp::Mcp>>,
+    /// An agent file's tool list, which MCP tools are held to as well.
+    only: Option<Vec<String>>,
+    /// The skills the Skill tool loads; none: no Skill tool.
+    skills: Vec<crate::skills::SkillFile>,
+    subagents: Option<Arc<crate::subagents::Subagents>>,
     handlers: Vec<Arc<dyn Handler>>,
     /// Whether Bash is offered, and the variables its commands run without.
     shell: Option<Vec<String>>,
@@ -96,7 +141,7 @@ pub struct Tools {
 }
 
 /// The tools that change something, and so ask first (docs/NATIVE-AGENT-PLAN.md, section 5).
-pub const ASKING: [&str; 3] = ["Write", "Edit", bash::NAME];
+pub const ASKING: [&str; 6] = ["Write", "Edit", bash::NAME, question::NAME, fetch::NAME, search::NAME];
 
 impl Tools {
     pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>, shell: Option<Vec<String>>) -> Tools {
@@ -111,7 +156,7 @@ impl Tools {
             let Value::Object(schema) = bash::schema() else { unreachable!() };
             definitions.insert(3.min(definitions.len()), Tool::new(bash::NAME, bash::description(), Arc::new(schema)));
         }
-        Tools { cx, handlers, shell, definitions }
+        Tools { cx, handlers, shell, definitions, subagents: None, mcp: None, only: None, skills: Vec::new() }
     }
 
     /// The read-only tools (N3).
@@ -130,10 +175,78 @@ impl Tools {
                 Arc::new(edit::Edit),
                 Arc::new(grep::Grep),
                 Arc::new(glob::Glob),
+                Arc::new(fetch::WebFetch),
                 Arc::new(todo::TodoWrite),
+                Arc::new(question::AskUserQuestion),
+                Arc::new(shells::BashOutput),
+                Arc::new(shells::KillShell),
             ],
             Some(env_remove),
         )
+    }
+
+    /// Keeps only the tools named in `names` (an agent file's list).
+    pub(crate) fn only(mut self, names: &[String]) -> Tools {
+        let keep = |n: &str| names.iter().any(|x| x == n);
+        self.definitions.retain(|t| keep(&t.name));
+        self.handlers.retain(|h| keep(h.name()));
+        if !keep(bash::NAME) {
+            self.shell = None;
+        }
+        self.only = Some(names.to_vec());
+        self
+    }
+
+    /// Adds the Task tool, after Bash: its subagents run with `subagents`.
+    pub(crate) fn with_subagents(
+        mut self,
+        subagents: Arc<crate::subagents::Subagents>,
+        models: &[String],
+        agents: &[crate::agents::AgentFile],
+    ) -> Tools {
+        let Value::Object(schema) = crate::subagents::schema(models) else { unreachable!() };
+        let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
+        self.definitions.insert(
+            at,
+            Tool::new(crate::subagents::NAME, crate::subagents::description(models, agents), Arc::new(schema)),
+        );
+        self.subagents = Some(subagents);
+        self
+    }
+
+    /// Adds the Skill tool, after the session's own tools, when there are skills (M5 L6).
+    pub(crate) fn with_skills(mut self, skills: Vec<crate::skills::SkillFile>) -> Tools {
+        if skills.is_empty() || self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == crate::skills::NAME)) {
+            return self;
+        }
+        let Value::Object(schema) = crate::skills::schema(&skills) else { unreachable!() };
+        self.definitions.push(Tool::new(crate::skills::NAME, crate::skills::description(&skills), Arc::new(schema)));
+        self.skills = skills;
+        self
+    }
+
+    /// Adds WebSearch, after WebFetch, when Settings choose a search provider (M5 L9).
+    pub(crate) fn with_search(mut self, provider: Option<search::SearchProvider>) -> Tools {
+        let Some(provider) = provider else { return self };
+        if self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == search::NAME)) {
+            return self;
+        }
+        let handler = search::WebSearch(provider);
+        let Value::Object(schema) = handler.schema() else { unreachable!() };
+        let at = self.definitions.iter().position(|t| t.name == fetch::NAME).map_or(self.definitions.len(), |i| i + 1);
+        self.definitions.insert(at, Tool::new(search::NAME, handler.description(), Arc::new(schema)));
+        self.handlers.push(Arc::new(handler));
+        self
+    }
+
+    /// Adds the MCP servers' tools, which come after the session's own.
+    pub(crate) fn with_mcp(mut self, mcp: Arc<crate::mcp::Mcp>) -> Tools {
+        self.mcp = Some(mcp);
+        self
+    }
+
+    pub fn context(&self) -> &Arc<Context> {
+        &self.cx
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -144,13 +257,21 @@ impl Tools {
 #[async_trait]
 impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
-        Ok(self.definitions.clone())
+        let mut all = self.definitions.clone();
+        if let Some(mcp) = &self.mcp {
+            // The first call starts the servers; the list is the same from then on.
+            mcp.start().await;
+            all.extend(
+                mcp.tools().into_iter().filter(|t| self.only.as_ref().is_none_or(|o| o.iter().any(|n| *n == t.name))),
+            );
+        }
+        Ok(all)
     }
 
     async fn call(
         &self,
-        _session: &Loaded,
-        _request_id: &str,
+        session: &Loaded,
+        request_id: &str,
         call: CallToolRequestParams,
         _emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
@@ -162,6 +283,38 @@ impl ToolProvider<Loaded> for Tools {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
+        }
+        if call.name.starts_with(crate::mcp::PREFIX)
+            && let Some(mcp) = &self.mcp
+        {
+            return Ok(mcp.call(&call.name, call.arguments, request_id).await);
+        }
+        if call.name == crate::skills::NAME && !self.skills.is_empty() {
+            let input = call.arguments.unwrap_or_default();
+            return Ok(match crate::skills::run(&self.skills, &input) {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            });
+        }
+        if call.name == crate::subagents::NAME
+            && let Some(subagents) = &self.subagents
+        {
+            use oi_kit_agent::machine::MachineSession as _;
+            return Ok(match subagents.run(session.conversation(), request_id).await {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            });
+        }
+        if call.name == "Write" || call.name == "Edit" {
+            // The prompt whose turn this is: undo files the change under it.
+            use oi_kit_agent::machine::MachineSession as _;
+            let anchor = session.conversation().and_then(|c| {
+                crate::shown::shown(c).into_iter().rev().find_map(|s| match s.kind {
+                    crate::shown::ShownKind::Prompt(_) => s.message_id,
+                    _ => None,
+                })
+            });
+            self.cx.set_anchor(anchor);
         }
         let Some(handler) = self.handlers.iter().find(|h| h.name() == call.name).cloned() else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!("No tool named {}.", call.name))]));

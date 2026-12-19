@@ -3694,6 +3694,7 @@ impl Chat {
             agents: self.agents.clone(),
             models: self.models.clone(),
             commands: self.actions.commands.clone(),
+            client_commands: None,
             sessions: self.sessions.clone(),
             session_check: self.session_check.clone(),
             wrong_location: self.wrong_location,

@@ -94,6 +94,13 @@ are on the table. Whether to go on and retire OpenCode is decided from those num
 - **R** Caching: `cache_control` is ignored; the CLI caches on its own, and the Messages route
   reports `cache_creation_input_tokens` and `cache_read_input_tokens`. So the reason to prefer the
   Anthropic format for Claude through this gateway is the usage and thinking fields, not caching.
+- **R** Kept conversations (claude-workers #53, 2026-12-19): a request with the
+  `model-gateway-session` header keeps one Claude process per conversation, so the history stays
+  cached from one user turn to the next. Claude models only; GPT through Codex still starts cold.
+  Any change to earlier history, the system prompt, the tool list or the options (model, effort,
+  `max_tokens`) restarts the process and rewrites the cache, and so does a steer; an idle process
+  ends after 30 minutes. Every native session sends its id in it; the title request does not,
+  since its one-message history would end the kept process.
 - **R** Thinking and effort: a request that names no effort, and no `thinking`, runs with thinking
   off (`MAX_THINKING_TOKENS=0`) unless the gateway has `--effort`. We always send an effort.
 - **R** `max_tokens` below 32000 cuts the visible answer at about four characters a token. We send
@@ -520,7 +527,7 @@ task). Not yet run on Windows: written in a cloud session without PowerShell.
 
 1. Build the release once: `cargo build --release --locked -p claude-switch`. Clone this
    repository at a fixed commit into a scratch folder for the task (the same commit every run).
-2. Settings › Native agent (start Switch with `--native-agent`): add the gateway's Claude endpoint
+2. Settings › Native agent (before M2's end, start Switch with `--native-agent`): add the gateway's Claude endpoint
    (Anthropic format), Read models, Test. Point OpenCode at the same gateway and model.
 3. **Baseline:** start Switch with no agent tab and run
    `./tools/agent-mem.ps1 -Name claude-switch -Label baseline -Seconds 120`. Note the private
@@ -578,9 +585,11 @@ Comes after the milestone, roughly in this order if the memory numbers hold:
 - **Subagents** (a Task tool, child sessions in the Agents panel) and per-agent models.
 - **MCP client and the workers bridge** (`rmcp` is already in the build through oi-kit).
 - **Compaction of our own**, if handover turns out not to be enough.
-- **More tools**: TodoWrite and the Tasks panel, web fetch and search, question forms
+- **More tools**: TodoWrite and the Tasks panel (done in M2 P6), web fetch and search, question forms (done in M2 P5)
   (`AskUserQuestion`), background shells and the Shells panel, pictures in prompts.
 - **Steering** a running turn (oi-kit has `steer.rs`); the milestone queues until the turn ends.
+  Done in M2 P4: a queued message goes in after the step's tool results, wrapped in a
+  `<system-reminder>` block so the gateway keeps its run, and shows unwrapped.
 - **Responses API**, more than the two gateway endpoints, a model picker, reasoning effort.
 - **Sandboxing** of commands (Codex's `windows-sandbox-rs` is a candidate).
 - **A headless binary** so claude-workers can use the agent as an engine.

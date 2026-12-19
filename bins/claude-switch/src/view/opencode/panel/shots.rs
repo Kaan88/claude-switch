@@ -255,6 +255,7 @@ fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
             root_cost_nanos: 112_000_000,
             descendant_cost_nanos: 30_000_000,
             descendant_count: 2,
+            estimated: None,
         },
         mcp: McpLoadState::Ready(vec![
             McpServer { name: "github".into(), title: Some("GitHub".into()), status: McpStatus::Connected },
