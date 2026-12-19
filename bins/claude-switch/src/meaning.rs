@@ -100,6 +100,8 @@ enum Route {
         program: PathBuf,
         model: String,
     },
+    /// A native agent endpoint's model (roadmap M5 L3).
+    Native(Box<claude_switch_agent::Config>),
 }
 
 impl Route {
@@ -112,6 +114,12 @@ impl Route {
             }
             Self::OpenCode { program, model } => {
                 crate::compact_runner::search_request(program, model, request, cancelled)
+            }
+            Self::Native(config) => {
+                if cancelled() {
+                    return Err("Cancelled".into());
+                }
+                claude_switch_agent::probe::complete(config, crate::compact_runner::SEARCHER, request)
             }
         }
     }
@@ -276,6 +284,18 @@ impl AppState {
             }),
             Engine::OpenCode(model) => {
                 Ok(Route::OpenCode { program: crate::compact_runner::opencode()?, model: model.clone() })
+            }
+            Engine::Native { endpoint, model } => {
+                let e = self
+                    .config
+                    .native_agent
+                    .endpoints
+                    .iter()
+                    .find(|e| e.name == *endpoint)
+                    .ok_or_else(|| format!("The endpoint {endpoint} is no longer in Settings › Native agent."))?;
+                let mut config = crate::native_chat_tab::config_for(&self.source, e, model, None)?;
+                config.effort = claude_switch_agent::Effort::Low;
+                Ok(Route::Native(Box::new(config)))
             }
         }
     }

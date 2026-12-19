@@ -15,7 +15,18 @@ fn engines(st: &AppState) -> Vec<Engine> {
     {
         models.insert(0, saved.clone());
     }
-    std::iter::once(Engine::Claude).chain(models.into_iter().map(Engine::OpenCode)).collect()
+    let native = st
+        .config
+        .native_agent
+        .endpoints
+        .iter()
+        .flat_map(|e| e.models.iter().map(|m| Engine::Native { endpoint: e.name.clone(), model: m.id.clone() }));
+    let mut all: Vec<Engine> =
+        std::iter::once(Engine::Claude).chain(models.into_iter().map(Engine::OpenCode)).chain(native).collect();
+    if matches!(st.config.meaning.engine, Engine::Native { .. }) && !all.contains(&st.config.meaning.engine) {
+        all.push(st.config.meaning.engine.clone());
+    }
+    all
 }
 
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
