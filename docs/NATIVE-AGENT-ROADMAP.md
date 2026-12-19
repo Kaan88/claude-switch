@@ -156,7 +156,7 @@ can use. Items inside a milestone are in order.
 | P5 | Question forms (done: `AskUserQuestion` as a form; answers are its result) | 2 |
 | P6 | To-dos and Tasks (done: `TodoWrite`, the Tasks panel shows its newest list) | 1 |
 | P7 | Provider profiles, model picker, effort variants | 4 |
-| P8 | Pictures in prompts | 1.5 |
+| P8 | Pictures in prompts (done: Attach and paste in a native tab; kept in the history as Claude Code writes them) | 1.5 |
 | P9 | Context and cost panel | 1 |
 | P10 | Notifications (done: questions and turn ends mark the tab; seen marks kept over a restart, and a closed tab's questions ask again) | 1 |
 

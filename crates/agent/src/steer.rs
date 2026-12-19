@@ -29,7 +29,7 @@ pub fn unwrap(text: &str) -> &str {
 }
 
 /// Takes the messages waiting behind the turn.
-pub(crate) type Take = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+pub(crate) type Take = Arc<dyn Fn() -> Vec<crate::session::Prompt> + Send + Sync>;
 
 pub(crate) struct Steer {
     pub take: Take,
@@ -56,9 +56,7 @@ where
         if texts.is_empty() {
             return not_applicable();
         }
-        let messages = texts.iter().map(|t| {
-            E::from(emit.message(Message::user().with_text(wrap(t)).with_generated_id_if_missing().with_steer()))
-        });
+        let messages = texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.text)).with_steer())));
         applied(messages.collect::<Vec<_>>())
     }
 }

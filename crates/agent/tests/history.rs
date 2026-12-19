@@ -256,3 +256,39 @@ fn a_session_closed_while_asking_asks_again_when_reopened() {
     );
     assert_eq!(model.model_requests().len(), 2);
 }
+
+#[test]
+fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
+    let dir = Dir::new("picture");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["a red dot"], &[], Tokens::default())]);
+    let prompt = claude_switch_agent::Prompt {
+        text: "What is this?".into(),
+        pictures: vec![("image/png".into(), "iVBORw0KGgo=".into())],
+    };
+    let before = {
+        let (s, wake) = session(&model, &file);
+        s.send(prompt);
+        idle(&s, &wake);
+        s.conversation()
+    };
+    let body = model.model_requests()[0].json();
+    let content = &body["messages"][0]["content"];
+    assert_eq!(content[0]["text"], "What is this?", "{body}");
+    assert_eq!(content[1]["type"], "image", "{body}");
+    assert_eq!(content[1]["source"]["data"], "iVBORw0KGgo=", "{body}");
+    let first: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&file).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(first["message"]["content"][1]["source"]["media_type"], "image/png", "{first}");
+    let (s, _) = session(&model, &file);
+    assert_eq!(json(&s.conversation()), json(&before));
+    let shown = s.shown();
+    assert_eq!(shown[0].pictures, vec![("image/png".to_owned(), "iVBORw0KGgo=".to_owned())]);
+    // Switch's own reader sees the picture on the prompt.
+    let reader = Reader::open(&file, 1 << 20).unwrap();
+    let pictures = reader.items().find_map(|(_, i)| match &i.kind {
+        ItemKind::Prompt { pictures, .. } => Some(pictures.len()),
+        _ => None,
+    });
+    assert_eq!(pictures, Some(1));
+}

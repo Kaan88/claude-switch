@@ -199,6 +199,10 @@ fn claude_block(content: &MessageContent) -> Option<Value> {
             Some(json!({"type": "thinking", "thinking": t.thinking, "signature": t.signature}))
         }
         MessageContent::RedactedThinking(t) => Some(json!({"type": "redacted_thinking", "data": t.data})),
+        // A picture the user sent, as Claude Code writes one (M2 P8).
+        MessageContent::Image(i) if i.annotations.is_none() && i.meta.is_none() => {
+            Some(json!({"type": "image", "source": {"type": "base64", "media_type": i.mime_type, "data": i.data}}))
+        }
         MessageContent::ToolRequest(r) if r.metadata.is_none() && r.tool_meta.is_none() => {
             let call = r.tool_call.as_ref().ok()?;
             if call.meta.is_some() || call.input_responses.is_some() {
@@ -233,6 +237,10 @@ fn from_claude_block(block: &Value) -> Option<MessageContent> {
         "text" => MessageContent::text(s("text")?),
         "thinking" => MessageContent::thinking(s("thinking")?, s("signature").unwrap_or_default()),
         "redacted_thinking" => MessageContent::redacted_thinking(s("data")?),
+        "image" if block["source"]["type"] == "base64" => {
+            let source = &block["source"];
+            MessageContent::image(source["data"].as_str()?, source["media_type"].as_str()?)
+        }
         "tool_use" => {
             let mut call = CallToolRequestParams::new(s("name")?);
             if let Value::Object(input) = &block["input"] {

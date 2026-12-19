@@ -23,4 +23,4 @@ pub mod tools;
 
 pub use config::{Config, Effort, Format, Secret};
 pub use event::{End, Event, Failure, Usage};
-pub use session::{Answer, Session, Wake, declined_with};
+pub use session::{Answer, Prompt, Session, Wake, declined_with};
