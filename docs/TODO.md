@@ -57,8 +57,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 - **Native agent tab, first milestone** (owner, 2026-12-19; `docs/NATIVE-AGENT-PLAN.md`, roadmap in
   `docs/NATIVE-AGENT-ROADMAP.md`). One branch per step N0 to N8, merged when CI is green on all three systems;
   N9 (the memory comparison) needs the owner's PC. Done: N0 (oi-kit pinned, licences, size +6.5 MB on Windows),
-  N1 (model client and loop; the owner still records the two fixtures with `examples/record.rs`), N2 (history).
-  Built on branches and waiting for their turn: N3 to N7 (`native/n3-read-tools` .. `native/n7-tab`).
+  N1 (model client and loop; the owner still records the two fixtures with `examples/record.rs`), N2 (history), N3 (Read,
+  Grep, Glob). Built on branches and waiting for their turn: N4 to N7 (`native/n4-write-tools` .. `native/n7-tab`).
 - **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). The stale warning's in-place
   handover has the summary written only by the account the tab runs as (and the one it opens as, if different:
   `helpers::writer_accounts`). When that account has hit its weekly or session limit, the Haiku summary fails
@@ -496,6 +496,8 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Native agent N3: Read, Grep and Glob** (2026-12-19, `crates/agent/src/tools/`). On ripgrep's crates, in
+  Claude Code's names and inputs, with their caps.
 - **Native agent N2: the session's history as JSONL** (2026-12-19, `crates/agent/src/history.rs`). Append-only,
   in Claude Code's record shape with a sidecar for what that shape cannot hold; Switch's transcript reader and the
   handover read it unchanged.

@@ -260,3 +260,38 @@ fn the_turn_stops_at_its_limit_of_model_calls() {
     assert!(matches!(events.last(), Some(Event::Idle(End::TurnLimit))), "{events:?}");
     assert_eq!(model.model_requests().len(), 2);
 }
+
+/// The gateway answers 409 when a follow-up names another run's calls (its run was replaced).
+/// oi-kit 0.1.0-alpha.16 tries a 4xx answer again three times and has no setting against it, so
+/// the turn ends with the gateway's words after those, and every try sends the same tool list.
+#[test]
+fn a_conflict_from_the_gateway_ends_the_turn_with_its_words() {
+    let t = Tree::new("conflict");
+    t.file("a.txt", "x\n");
+    let conflict = || fake::error(false, 409, "conflict", "These tool results belong to another run.");
+    let model = FakeModel::start(vec![
+        fake::openai_turn(&[], &[Call("call_1", "Read", json!({"file_path": "a.txt"}))], None),
+        conflict(),
+        conflict(),
+        conflict(),
+        conflict(),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let mut config = Config::new(Format::OpenAi, format!("{}/v1", model.url), Secret::new("k"), "gpt-6");
+    config.cwd = t.0.clone();
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let s = Session::open("s", config, Conversation::empty(), wake).unwrap();
+    s.send("read a.txt");
+    let events = until_idle(&s, &rx);
+    match events.last() {
+        Some(Event::Idle(End::Failed { message, .. })) => assert!(message.contains("another run"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    let reqs = model.model_requests();
+    assert_eq!(reqs.len(), 5, "the first call and four tries of the follow-up");
+    let tools = reqs[0].json()["tools"].clone();
+    assert!(reqs.iter().all(|r| r.json()["tools"] == tools), "the same tool list on every request");
+}
