@@ -22,6 +22,7 @@ mod attention;
 mod auto_handover;
 mod bridge_folders;
 mod cc_update;
+mod chatgpt_login;
 mod cli_args;
 mod codex_open;
 mod compact_cli;

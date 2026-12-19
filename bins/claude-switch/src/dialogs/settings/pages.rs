@@ -1385,6 +1385,7 @@ mod tests {
                     format: NativeFormat::Anthropic,
                     base_url: "http://gateway.lan:8080".into(),
                     key_env: None,
+                    chatgpt: false,
                     models: vec![model("sonnet[1m]", Some(1_000_000)), model("opus", None)],
                 },
                 Endpoint {
@@ -1392,6 +1393,7 @@ mod tests {
                     format: NativeFormat::OpenAi,
                     base_url: "http://gateway.lan:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
+                    chatgpt: false,
                     models: vec![model("gpt-6.2-sol", None)],
                 },
             ];

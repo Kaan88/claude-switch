@@ -28,6 +28,8 @@ pub(super) const NEW_NAME: u32 = 12000;
 pub(super) const NEW_FORMAT: u32 = 12001;
 pub(super) const NEW_URL: u32 = 12002;
 pub(super) const ADD: u32 = 12003;
+/// "Sign in with ChatGPT": a new endpoint on the user's ChatGPT plan (roadmap M4 A9).
+pub(super) const ADD_CHATGPT: u32 = 12004;
 /// Each endpoint's rows: `FIRST + STRIDE * index + part`.
 const FIRST: u32 = 12100;
 const STRIDE: u32 = 100;
@@ -41,6 +43,10 @@ const READ_MODELS: u32 = 6;
 const TEST: u32 = 7;
 const REMOVE: u32 = 8;
 const KEY_ENV: u32 = 9;
+/// A ChatGPT endpoint's sign-in, sign-out and usage page.
+const SIGN_IN: u32 = 10;
+const SIGN_OUT: u32 = 11;
+const USAGE: u32 = 12;
 /// A model's context window: `MODEL + its place`, up to 64 models.
 const MODEL: u32 = 20;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
@@ -66,7 +72,11 @@ const SHOWN_ALLOWED: usize = 300;
 enum Done {
     Models(Result<Vec<claude_switch_agent::probe::Listed>, String>),
     Test(Result<String, String>),
+    SignIn(Result<crate::chatgpt_login::Stored, String>),
 }
+
+/// How long the browser has to finish a ChatGPT sign-in.
+const SIGN_IN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The page's state that is not a setting.
 #[derive(Default)]
@@ -88,6 +98,9 @@ pub(crate) struct Read {
     new_mcp_command: String,
     /// What the last MCP add or import said.
     mcp_note: Option<String>,
+    /// The ChatGPT endpoints signed in, with the account's email when known (read when the page
+    /// opens and after a sign-in or sign-out).
+    signed_in: HashMap<String, Option<String>>,
     /// The running read or test: the endpoint's name and its job.
     job: Option<(String, Job<Done>)>,
 }
@@ -144,6 +157,10 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let page = &st.native_page;
     let mut rows = Vec::new();
     for (i, e) in st.config.native_agent.endpoints.iter().enumerate() {
+        if e.chatgpt {
+            rows.extend(chatgpt_rows(st, i, e));
+            continue;
+        }
         rows.push(Row::header(format!("{} · {}", e.name, FORMATS[format_index(e.format)])));
         rows.push(Row::choice(id(i, FORMAT), "Format", &FORMATS, format_index(e.format)).help(match e.format {
             NativeFormat::Anthropic => "Claude models; keeps prompt caching.",
@@ -212,6 +229,9 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::choice(NEW_FORMAT, "Format", &FORMATS, page.new_format),
         Row::text(NEW_URL, "Address", page.new_url.clone()).placeholder("http://gateway:8080"),
         Row::action(ADD, "The endpoint above", "Add"),
+        Row::header("Your ChatGPT plan"),
+        Row::action(ADD_CHATGPT, "GPT models on ChatGPT Plus or Pro", "Sign in with ChatGPT")
+            .help("Through OpenAI's own sign-in in your browser; no key needed."),
     ]);
     rows.extend(rule_rows(st));
     rows.extend(mcp_rows(st));
@@ -429,6 +449,136 @@ fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
     }
 }
 
+/// A ChatGPT endpoint's rows: who is signed in, sign in or out, the usage page, its models.
+fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoint) -> Vec<Row> {
+    let page = &st.native_page;
+    let busy = page.job.as_ref().is_some_and(|(name, _)| *name == e.name);
+    let signed = page.signed_in.get(&e.name);
+    let mut rows = vec![Row::header(format!("{} · ChatGPT plan", e.name))];
+    let state = match (busy, signed) {
+        (true, _) => "Working…".to_owned(),
+        (false, Some(Some(email))) => format!("Signed in as {email}"),
+        (false, Some(None)) => "Signed in".to_owned(),
+        (false, None) => "Not signed in".to_owned(),
+    };
+    let again = if signed.is_some() { "Sign in again" } else { "Sign in" };
+    rows.push(Row::action(id(i, SIGN_IN), state, again).help("Opens OpenAI's sign-in in your browser."));
+    if signed.is_some() {
+        rows.push(Row::action(id(i, SIGN_OUT), "This computer's sign-in", "Sign out"));
+    }
+    rows.push(Row::action(id(i, USAGE), "What Switch used of your plan", "Open"));
+    let models = if let Some(note) = page.model_notes.get(&e.name) {
+        note.clone()
+    } else if e.models.is_empty() {
+        "Models: none read".to_owned()
+    } else {
+        format!("Models: {}", e.models.len())
+    };
+    rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
+    for (k, m) in e.models.iter().enumerate().take(64) {
+        rows.push(
+            Row::text(
+                id(i, MODEL + k as u32),
+                m.id.clone(),
+                m.context_window.map(|w| w.to_string()).unwrap_or_default(),
+            )
+            .placeholder("from the catalogue")
+            .help("Context window in tokens."),
+        );
+    }
+    let test = page.notes.get(&e.name).cloned().unwrap_or_else(|| match e.models.first() {
+        Some(m) => format!("Test with {}", m.id),
+        None => "Test: read the models first".to_owned(),
+    });
+    rows.push(Row::action(id(i, TEST), test, "Test"));
+    rows.push(Row::action(id(i, REMOVE), "This endpoint and its sign-in", "Remove"));
+    rows
+}
+
+/// Adds a ChatGPT endpoint and starts its sign-in.
+fn add_chatgpt(st: &mut AppState) {
+    let endpoints = &st.config.native_agent.endpoints;
+    if endpoints.len() >= 16 {
+        st.error("The endpoint was not added", "Sixteen endpoints is the most.".into());
+        return;
+    }
+    let name = (1..)
+        .map(|n| if n == 1 { "ChatGPT".to_owned() } else { format!("ChatGPT {n}") })
+        .find(|n| !endpoints.iter().any(|e| e.name == *n))
+        .unwrap_or_default();
+    st.config.native_agent.endpoints.push(Endpoint {
+        name,
+        format: NativeFormat::Responses,
+        base_url: claude_switch_agent::chatgpt::API.to_owned(),
+        key_env: None,
+        chatgpt: true,
+        models: Vec::new(),
+    });
+    save(st);
+    sign_in(st, st.config.native_agent.endpoints.len() - 1);
+}
+
+/// Opens OpenAI's sign-in in the browser and waits for it on a worker thread.
+fn sign_in(st: &mut AppState, i: usize) {
+    if st.native_page.job.is_some() {
+        st.toast("Wait for the read or test that is running.".into(), std::time::Instant::now());
+        return;
+    }
+    let crate::source::Source::Real(roots) = &st.source else {
+        st.toast("The demo signs in to nothing.".into(), std::time::Instant::now());
+        return;
+    };
+    let roots = roots.clone();
+    let host = match &st.config.native_agent.chatgpt_host_id {
+        Some(h) => h.clone(),
+        None => {
+            let h = claude_switch_agent::chatgpt::new_host_id();
+            st.config.native_agent.chatgpt_host_id = Some(h.clone());
+            save(st);
+            h
+        }
+    };
+    let name = st.config.native_agent.endpoints[i].name.clone();
+    let endpoint = name.clone();
+    let job = Job::start(st.wake_fn(), move |_, _| {
+        Done::SignIn((|| {
+            use claude_switch_agent::chatgpt;
+            let endpoints = chatgpt::discover(chatgpt::ISSUER)?;
+            // A sign-in kept before keeps its client id: OpenAI registered Switch once.
+            let before = crate::chatgpt_login::read(&roots, &endpoint).ok().flatten();
+            let client = before.as_ref().map(|s| s.grant.client_id.as_str());
+            let pending = chatgpt::begin(&endpoints, client, &host)?;
+            crate::shell_open::open_url("Could not open the sign-in page", pending.url())
+                .map_err(|e| format!("The browser could not be opened: {e}"))?;
+            let grant = pending.finish(SIGN_IN_LIMIT)?;
+            if !grant.uses_plan() {
+                return Err("ChatGPT signed you in but did not let Switch use your plan.".into());
+            }
+            Ok(crate::chatgpt_login::Stored { grant, token_url: endpoints.token, revoke_url: endpoints.revoke })
+        })())
+    });
+    match job {
+        Ok(job) => st.native_page.job = Some((name, job)),
+        Err(e) => st.error("The sign-in did not start", e.to_string()),
+    }
+}
+
+/// Forgets the sign-in on this computer and asks OpenAI to end it, off the window thread.
+fn sign_out(st: &mut AppState, name: &str) {
+    let crate::source::Source::Real(roots) = &st.source else { return };
+    if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, name)
+        && let Some(url) = stored.revoke_url.clone()
+    {
+        std::thread::spawn(move || {
+            let _ = claude_switch_agent::chatgpt::revoke(&url, &stored.grant);
+        });
+    }
+    if let Err(why) = crate::chatgpt_login::remove(roots, name) {
+        st.error("The sign-in was not removed", why);
+    }
+    st.native_page.signed_in.remove(name);
+}
+
 /// The saved rules, newest last, each with Remove.
 fn rule_rows(st: &AppState) -> Vec<Row> {
     let rules = &st.config.native_agent.rules;
@@ -457,8 +607,15 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
 /// Reads which endpoints have a saved key (the page is opening).
 pub(super) fn load(st: &mut AppState) {
     st.native_page.saved.clear();
+    st.native_page.signed_in.clear();
     if let crate::source::Source::Real(roots) = &st.source {
         for e in &st.config.native_agent.endpoints {
+            if e.chatgpt {
+                if let Ok(Some(stored)) = crate::chatgpt_login::read(roots, &e.name) {
+                    st.native_page.signed_in.insert(e.name.clone(), stored.grant.email.clone());
+                }
+                continue;
+            }
             let saved = matches!(claude_switch_core::secret::read(roots, &e.name), Ok(Some(_)));
             st.native_page.saved.insert(e.name.clone(), saved);
         }
@@ -478,6 +635,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             return;
         }
         (ADD, None) => add(st),
+        (ADD_CHATGPT, None) => add_chatgpt(st),
         (id, value)
             if (MCP_FIRST..=BROWSER).contains(&id) || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) =>
         {
@@ -539,9 +697,22 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         }
         (SAVE_KEY, None) => save_key(st, &name),
         (REMOVE_KEY, None) => remove_key(st, &name),
+        (SIGN_IN, None) => sign_in(st, i),
+        (SIGN_OUT, None) => sign_out(st, &name),
+        (USAGE, None) => {
+            if let Err(e) =
+                crate::shell_open::open_url("Could not open the link", claude_switch_agent::chatgpt::USAGE_PAGE)
+            {
+                st.error("The page did not open", e.to_string());
+            }
+            return false;
+        }
         (READ_MODELS, None) => start(st, i, true),
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
+            if st.config.native_agent.endpoints[i].chatgpt {
+                sign_out(st, &name);
+            }
             remove_key(st, &name);
             st.config.native_agent.endpoints.remove(i);
             st.native_page.notes.remove(&name);
@@ -597,6 +768,7 @@ fn add(st: &mut AppState) {
         format: format_of(st.native_page.new_format),
         base_url: url,
         key_env: None,
+        chatgpt: false,
         models: Vec::new(),
     });
     st.native_page.new_name.clear();
@@ -654,11 +826,10 @@ fn start(st: &mut AppState, i: usize, models: bool) {
     let source = st.source.clone();
     let name = e.name.clone();
     let job = Job::start(st.wake_fn(), move |_, _| {
-        let key = match crate::native_chat_tab::key_of(&source, &e) {
-            Ok(key) => key,
+        let mut config = match crate::native_chat_tab::config_for(&source, &e, &model, None) {
+            Ok(config) => config,
             Err(why) => return if models { Done::Models(Err(why)) } else { Done::Test(Err(why)) },
         };
-        let mut config = crate::native_chat_tab::agent_config(&e, key, &model);
         config.effort = claude_switch_agent::Effort::Low;
         if models {
             Done::Models(claude_switch_agent::probe::models(&config))
@@ -720,6 +891,29 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
             models = false;
             st.warn(&format!("{name} did not answer the test"), why);
             "Test failed".to_owned()
+        }
+        Some(Done::SignIn(Ok(stored))) => {
+            let kept = match &st.source {
+                crate::source::Source::Real(roots) => crate::chatgpt_login::write(roots, &name, &stored),
+                crate::source::Source::Demo => Ok(()),
+            };
+            if let Err(why) = kept {
+                st.error("The sign-in was not kept", why);
+                refresh(st);
+                return true;
+            }
+            st.native_page.signed_in.insert(name.clone(), stored.grant.email.clone());
+            // Its models next, read with the new sign-in.
+            if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
+                start(st, i, true);
+            }
+            refresh(st);
+            return true;
+        }
+        Some(Done::SignIn(Err(why))) => {
+            st.warn("You were not signed in to ChatGPT", why);
+            refresh(st);
+            return true;
         }
         None => "The read stopped before it ended.".to_owned(),
     };
@@ -845,6 +1039,23 @@ mod tests {
         apply(&mut st, BROWSER, Some(Value::Bool(false)));
         assert!(!st.config.native_agent.mcp[0].enabled);
         assert_eq!(st.config.native_agent.mcp.len(), 1, "kept, off");
+    }
+
+    #[test]
+    fn sign_in_with_chatgpt_adds_a_responses_endpoint_with_no_key_rows() {
+        let mut st = demo();
+        apply(&mut st, ADD_CHATGPT, None);
+        let e = &st.config.native_agent.endpoints[0];
+        assert_eq!((e.name.as_str(), e.chatgpt, e.format), ("ChatGPT", true, NativeFormat::Responses));
+        assert_eq!(e.base_url, claude_switch_agent::chatgpt::API);
+        assert!(st.native_page.job.is_none(), "the demo signs in to nothing");
+        let ids: Vec<u32> = rows(&st).iter().filter_map(Row::id).collect();
+        assert!(ids.contains(&id(0, SIGN_IN)) && ids.contains(&id(0, USAGE)));
+        assert!(!ids.contains(&id(0, KEY)) && !ids.contains(&id(0, URL)) && !ids.contains(&id(0, SIGN_OUT)));
+        apply(&mut st, ADD_CHATGPT, None);
+        assert_eq!(st.config.native_agent.endpoints[1].name, "ChatGPT 2");
+        apply(&mut st, id(0, REMOVE), None);
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
     }
 
     #[test]

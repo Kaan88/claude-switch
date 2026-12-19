@@ -64,7 +64,15 @@ pub struct Endpoint {
     pub base_url: String,
     /// An environment variable that holds the key, instead of the credential store.
     pub key_env: Option<String>,
+    /// Signed in with ChatGPT (roadmap M4 A9): the tokens are in the credential store under
+    /// [`chatgpt_secret`], in place of a key, and the format is Responses.
+    pub chatgpt: bool,
     pub models: Vec<Model>,
+}
+
+/// The credential store's name for an endpoint's ChatGPT sign-in.
+pub fn chatgpt_secret(endpoint: &str) -> String {
+    format!("chatgpt/{endpoint}")
 }
 
 /// What a saved rule covers.
@@ -142,6 +150,9 @@ pub struct NativeAgent {
     /// OpenCode's servers were read into `mcp` once; they are not read again.
     pub mcp_imported: bool,
     pub mcp_allowed: Vec<AllowedMcp>,
+    /// This computer's opaque id for ChatGPT sign-in (never an email or a user id); made at the
+    /// first sign-in and kept, so OpenAI sees one installation.
+    pub chatgpt_host_id: Option<String>,
 }
 
 const MAX_SERVERS: usize = 64;
@@ -286,7 +297,16 @@ impl NativeAgent {
                     .collect();
                 models.push(Model { id: id.to_owned(), context_window, efforts });
             }
-            endpoints.push(Endpoint { name: name.to_owned(), format, base_url: base_url.to_owned(), key_env, models });
+            let chatgpt = e["chatgpt"] == true;
+            let format = if chatgpt { Format::Responses } else { format };
+            endpoints.push(Endpoint {
+                name: name.to_owned(),
+                format,
+                base_url: base_url.to_owned(),
+                key_env,
+                chatgpt,
+                models,
+            });
         }
         let mut rules: Vec<Rule> = Vec::new();
         for r in v["rules"].as_array().into_iter().flatten().take(MAX_RULES) {
@@ -334,7 +354,11 @@ impl NativeAgent {
                 mcp_allowed.push(a);
             }
         }
-        NativeAgent { endpoints, rules, mcp, mcp_imported: v["mcpImported"] == true, mcp_allowed }
+        let chatgpt_host_id = v["chatgptHostId"]
+            .as_str()
+            .filter(|h| h.starts_with("urn:uuid:") && h.len() <= 64 && h.is_ascii())
+            .map(str::to_owned);
+        NativeAgent { endpoints, rules, mcp, mcp_imported: v["mcpImported"] == true, mcp_allowed, chatgpt_host_id }
     }
 
     /// The servers a native tab in `folder` starts: Switch's enabled ones, then the project's
@@ -390,6 +414,7 @@ impl NativeAgent {
                     "format": e.format.name(),
                     "baseUrl": e.base_url,
                     "keyEnv": e.key_env,
+                    "chatgpt": e.chatgpt,
                     "models": e.models.iter().map(|m| json!({"id": m.id, "contextWindow": m.context_window, "efforts": m.efforts})).collect::<Vec<_>>(),
                 })
             })
@@ -421,7 +446,7 @@ impl NativeAgent {
             .collect();
         json!({
             "endpoints": endpoints, "rules": rules, "mcp": mcp,
-            "mcpImported": self.mcp_imported, "mcpAllowed": allowed,
+            "mcpImported": self.mcp_imported, "mcpAllowed": allowed, "chatgptHostId": self.chatgpt_host_id,
         })
     }
 }
@@ -474,6 +499,7 @@ mod tests {
                     format: Format::Anthropic,
                     base_url: "http://gw:8080".into(),
                     key_env: None,
+                    chatgpt: false,
                     models: vec![Model {
                         id: "sonnet[1m]".into(),
                         context_window: Some(1_000_000),
@@ -485,6 +511,7 @@ mod tests {
                     format: Format::OpenAi,
                     base_url: "http://gw:8080/v1".into(),
                     key_env: Some("GATEWAY_KEY".into()),
+                    chatgpt: false,
                     models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None, efforts: Vec::new() }],
                 },
                 Endpoint {
@@ -492,13 +519,16 @@ mod tests {
                     format: Format::Responses,
                     base_url: "https://api.openai.com/v1".into(),
                     key_env: None,
+                    chatgpt: true,
                     models: Vec::new(),
                 },
             ],
             rules: Vec::new(),
+            chatgpt_host_id: Some("urn:uuid:11111111-2222-3333-4444-555555555555".into()),
             ..NativeAgent::default()
         };
         assert_eq!(NativeAgent::read(&saved.json()), saved);
+        assert!(!saved.json().to_string().contains("access"), "no token in the settings");
         assert_eq!(NativeAgent::read(&Value::Null), NativeAgent::default());
         let odd = json!({"endpoints": [
             {"name": "", "baseUrl": "x"},

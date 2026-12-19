@@ -115,6 +115,9 @@ pub struct Config {
     pub mcp_servers: Vec<crate::mcp::ServerSpec>,
     /// A subagent's: its parent's servers, shared.
     pub(crate) shared_mcp: Option<std::sync::Arc<crate::mcp::Mcp>>,
+    /// A ChatGPT sign-in: requests carry its access token, refreshed as needed, in place of
+    /// `api_key` (roadmap M4 A9).
+    pub signed: Option<std::sync::Arc<crate::chatgpt::Signed>>,
 }
 
 impl Config {
@@ -137,6 +140,7 @@ impl Config {
             claude_home: crate::commands::home(),
             mcp_servers: Vec::new(),
             shared_mcp: None,
+            signed: None,
         }
     }
 }

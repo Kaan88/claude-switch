@@ -1304,6 +1304,7 @@ mod tests {
                 native_page::NEW_FORMAT,
                 native_page::NEW_URL,
                 native_page::ADD,
+                native_page::ADD_CHATGPT,
                 native_page::NEW_MCP_NAME,
                 native_page::NEW_MCP_COMMAND,
                 native_page::ADD_MCP,

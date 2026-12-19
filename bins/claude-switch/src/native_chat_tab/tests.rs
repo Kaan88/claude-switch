@@ -13,6 +13,7 @@ fn endpoint(url: &str) -> Endpoint {
         format: NativeFormat::Anthropic,
         base_url: url.into(),
         key_env: None,
+        chatgpt: false,
         models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
     }
 }

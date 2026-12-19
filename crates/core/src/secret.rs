@@ -28,6 +28,74 @@ pub fn remove(roots: &crate::Roots, endpoint: &str) -> io::Result<()> {
     imp::remove(roots, &target(endpoint))
 }
 
+/// The most bytes kept in one entry: Windows takes at most 2560 in a credential.
+const PIECE: usize = 2000;
+/// The most pieces a long value is kept in.
+const MAX_PIECES: usize = 16;
+
+/// The credential store's names for a long value's pieces, and for how many there are.
+fn piece(name: &str, i: usize) -> String {
+    format!("Claude Switch native agent/{name}#{i}")
+}
+fn count(name: &str) -> String {
+    format!("Claude Switch native agent/{name}#n")
+}
+
+/// Saves a value too long for one entry (a ChatGPT sign-in's tokens), in pieces under `name`.
+pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()> {
+    if value.is_empty() || value.contains(['\n', '\r', '\0']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "The value is empty or has a line break."));
+    }
+    let bytes = value.as_bytes();
+    let pieces: Vec<&[u8]> = bytes.chunks(PIECE).collect();
+    if pieces.len() > MAX_PIECES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "The value is too long to keep."));
+    }
+    // ASCII only: a piece never splits a character.
+    if !value.is_ascii() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "The value is not plain text."));
+    }
+    let old = read_count(roots, name)?;
+    for (i, p) in pieces.iter().enumerate() {
+        imp::save(roots, &piece(name, i), std::str::from_utf8(p).unwrap_or_default())?;
+    }
+    imp::save(roots, &count(name), &pieces.len().to_string())?;
+    for i in pieces.len()..old {
+        imp::remove(roots, &piece(name, i))?;
+    }
+    Ok(())
+}
+
+fn read_count(roots: &crate::Roots, name: &str) -> io::Result<usize> {
+    Ok(imp::read(roots, &count(name))?.and_then(|n| n.trim().parse().ok()).unwrap_or(0).min(MAX_PIECES))
+}
+
+/// A long value saved with [`save_long`]; `None` when there is none or a piece is missing.
+pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>> {
+    let n = read_count(roots, name)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut out = String::new();
+    for i in 0..n {
+        match imp::read(roots, &piece(name, i))? {
+            Some(p) => out.push_str(&p),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Removes a long value and its pieces; nothing to remove is not an error.
+pub fn remove_long(roots: &crate::Roots, name: &str) -> io::Result<()> {
+    let n = read_count(roots, name)?.max(1);
+    imp::remove(roots, &count(name))?;
+    for i in 0..n {
+        imp::remove(roots, &piece(name, i))?;
+    }
+    Ok(())
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
     use std::collections::BTreeMap;
@@ -217,6 +285,25 @@ mod tests {
         assert_eq!(super::read(&roots, &name).unwrap().as_deref(), Some("sk-win"));
         super::remove(&roots, &name).unwrap();
         assert_eq!(super::read(&roots, &name).unwrap(), None);
+    }
+
+    /// A value longer than one entry takes: kept in pieces, read whole, shrunk and removed.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_long_value_is_kept_in_pieces() {
+        let t = crate::util::testing::TempDir::new("native-long");
+        let roots = t.roots();
+        let name = format!("test-long-{}", std::process::id());
+        assert_eq!(super::read_long(&roots, &name).unwrap(), None);
+        let long: String = (0..5000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        super::save_long(&roots, &name, &long).unwrap();
+        assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some(long.as_str()));
+        super::save_long(&roots, &name, "short").unwrap();
+        assert_eq!(super::read_long(&roots, &name).unwrap().as_deref(), Some("short"));
+        assert_eq!(super::imp::read(&roots, &super::piece(&name, 1)).unwrap(), None, "the old pieces go");
+        super::remove_long(&roots, &name).unwrap();
+        assert_eq!(super::read_long(&roots, &name).unwrap(), None);
+        assert!(super::save_long(&roots, &name, "é").is_err());
     }
 
     #[test]

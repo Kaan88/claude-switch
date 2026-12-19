@@ -25,7 +25,12 @@ pub struct Listed {
 pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
     crate::runtime::install_crypto();
     let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
-    let key = config.api_key.expose();
+    // A ChatGPT sign-in's token, refreshed first when it ends soon.
+    let signed = match &config.signed {
+        Some(s) => Some(crate::runtime::get().block_on(s.access()).map_err(|e| clean(config, &e))?),
+        None => None,
+    };
+    let key = signed.as_deref().unwrap_or(config.api_key.expose());
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
