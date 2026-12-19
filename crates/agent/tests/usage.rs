@@ -128,11 +128,10 @@ fn a_count_that_is_not_reported_is_not_zero() {
 /// the turn's end is not taken for the context's size.
 #[test]
 fn a_turns_sum_is_not_the_context() {
-    let calls = || [Call("c1", "Glob", json!({"pattern": "*"}))];
-    let silent = || fake::openai_turn(&[], &calls(), Some(Tokens::default()));
+    let silent = |id| fake::openai_turn(&[], &[Call(id, "Glob", json!({"pattern": "*"}))], Some(Tokens::default()));
     let sum = Tokens { input: 180_000, output: 600, cache_read: 120_000, ..Tokens::default() };
     let (u, saved, model) =
-        counts("sum", Format::OpenAi, vec![silent(), silent(), fake::openai_turn(&["Done."], &[], Some(sum))]);
+        counts("sum", Format::OpenAi, vec![silent("c1"), silent("c2"), fake::openai_turn(&["Done."], &[], Some(sum))]);
     assert_eq!(u.len(), 1, "{u:?}");
     assert_eq!((u[0].calls, u[0].input, u[0].cache_read), (3, 180_000, Some(120_000)), "the whole sum, for the cost");
     assert_eq!(u[0].context(0), 60_200, "the average of the three calls");

@@ -191,6 +191,12 @@ fn every_request_of_a_conversation_starts_with_the_one_before() {
             tab.turn("Copy a to b");
             assert!(tab.session.is_asking());
             tab.session.answer("c2", Answer::Once);
+            // Sent while the second answer is on its way, so it goes in before the third.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while model.model_requests().len() < 2 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
             tab.session.send("and mind the line ends");
             open.send(()).unwrap();
             tab.settle();

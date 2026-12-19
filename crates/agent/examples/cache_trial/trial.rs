@@ -154,7 +154,7 @@ pub fn root(o: &Options) -> PathBuf {
 
 fn one(o: &Options, trial: usize, folder: &Path, rows: &mut Vec<Row>, say: &mut dyn FnMut(&str)) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let mut words = Words(o.seed.wrapping_mul(1_000_003).wrapping_add(trial as u64) | 1);
+    let mut words = Words::new(o.seed.wrapping_mul(1_000_003).wrapping_add(trial as u64));
     let code = format!("{}-{}", words.pick(NOUNS), words.below(9_000) + 1_000);
     std::fs::write(folder.join("release-code.txt"), format!("The code of this release is {code}.\n"))
         .map_err(|e| e.to_string())?;
@@ -307,6 +307,14 @@ pub fn summary(rows: &[Row]) -> String {
 struct Words(u64);
 
 impl Words {
+    /// Spread first (splitmix64), so that seeds next to each other give unlike text.
+    fn new(seed: u64) -> Words {
+        let z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Words((z ^ (z >> 31)).max(1))
+    }
+
     fn below(&mut self, n: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
