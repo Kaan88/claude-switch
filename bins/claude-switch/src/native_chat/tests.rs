@@ -365,6 +365,44 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
 }
 
 #[test]
+fn always_saves_a_rule_and_the_same_command_then_runs_without_asking() {
+    let dir = tempfile_dir("always");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "echo one && echo two"}))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("b2", "Bash", json!({"command": "echo three"}))], Tokens::default()),
+        answer("Echoed."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Echo");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask.save, vec!["echo".to_owned()], "Always offers the command's start");
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Always, message: None }));
+    pane.until("done", |p| {
+        p.status.run == RunState::Idle
+            && p.kinds().iter().any(|k| matches!(k, ItemKind::Assistant { markdown, .. } if markdown == "Echoed."))
+    });
+    assert_eq!(pane.status.answers.processed, 1, "the second echo did not ask");
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    assert_eq!(*meter.always.lock().unwrap(), vec![(true, vec!["echo".to_owned()])]);
+}
+
+#[test]
+fn a_dangerous_command_offers_no_always() {
+    let dir = tempfile_dir("no-always");
+    let model = FakeModel::start(vec![fake::anthropic_turn(
+        &[],
+        &[Call("b1", "Bash", json!({"command": "rm -rf build"}))],
+        Tokens::default(),
+    )]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Clean");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+    assert!(ask.save.is_empty());
+}
+
+#[test]
 fn commands_only_opencode_has_are_refused_with_their_text_put_back() {
     let dir = tempfile_dir("refuse");
     let model = FakeModel::start(Vec::new());

@@ -150,15 +150,67 @@ impl Rules {
     }
 }
 
+/// Programs whose first word is a command of their own (`cargo build`, `git status`): "Always"
+/// keeps that word too.
+const WITH_COMMANDS: &[&str] = &[
+    "cargo",
+    "git",
+    "npm",
+    "pnpm",
+    "yarn",
+    "go",
+    "docker",
+    "podman",
+    "kubectl",
+    "gh",
+    "dotnet",
+    "rustup",
+    "pip",
+    "pip3",
+    "uv",
+    "poetry",
+    "mvn",
+    "gradle",
+    "gradlew",
+    "make",
+    "just",
+    "brew",
+    "apt",
+    "apt-get",
+    "winget",
+    "choco",
+    "scoop",
+    "dnf",
+    "pacman",
+    "systemctl",
+    "terraform",
+    "helm",
+    "flutter",
+    "dart",
+    "swift",
+    "composer",
+    "bundle",
+    "rake",
+    "mix",
+    "stack",
+    "cabal",
+    "zig",
+    "deno-task",
+    "npm-run",
+    "jj",
+    "hg",
+    "svn",
+];
+
 /// The words a saved prefix keeps of a command: the program and, for a program with commands of
-/// its own (`cargo build`, `git status`), the first one; a runner keeps every word.
+/// its own, the first one; a runner keeps every word.
 fn prefix_of(words: &[String]) -> Vec<String> {
     let program = program_name(&words[0]);
     if RUNNERS.contains(&program.as_str()) {
         return words.to_vec();
     }
     match words.get(1) {
-        Some(sub) if is_subcommand(sub) => words[..2].to_vec(),
+        Some(sub) if WITH_COMMANDS.contains(&program.as_str()) && is_subcommand(sub) => words[..2].to_vec(),
         _ => words[..1].to_vec(),
     }
 }

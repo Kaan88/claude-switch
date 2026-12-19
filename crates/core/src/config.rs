@@ -40,7 +40,8 @@ pub use chat::{
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
 pub use native_agent::{
-    Endpoint, Format as NativeFormat, Model as NativeModel, NativeAgent, native_history, valid_env,
+    Endpoint, Format as NativeFormat, Model as NativeModel, NativeAgent, Rule as NativeRule,
+    RuleKind as NativeRuleKind, native_history, valid_env,
 };
 pub use notifications::{
     Attention, Notifications, WarningWindow, WarningWindows, claim_warning, load_warning_windows,

@@ -268,6 +268,11 @@ impl Session {
         }
     }
 
+    /// The folder its tools run in.
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.inner.config.cwd
+    }
+
     /// The rules this session runs calls by, shared: what is added shows from the next call.
     pub fn rules(&self) -> &crate::rules::SharedRules {
         &self.inner.config.rules

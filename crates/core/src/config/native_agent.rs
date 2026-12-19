@@ -7,8 +7,14 @@
 //! "nativeAgent": {"endpoints": [
 //!   {"name": "Claude", "format": "anthropic", "baseUrl": "http://gw:8080",
 //!    "keyEnv": null, "models": [{"id": "sonnet[1m]", "contextWindow": 1000000}]}
+//! ], "rules": [
+//!   {"folder": "C:\\work\\app", "kind": "command", "pattern": "cargo build"},
+//!   {"folder": null, "kind": "path", "pattern": "docs/**"}
 //! ]}
 //! ```
+//!
+//! Rules (roadmap M2 P1) say what runs without asking: a command prefix or a path glob, for one
+//! folder or (`folder: null`) for every folder.
 
 use serde_json::{Value, json};
 
@@ -50,14 +56,43 @@ pub struct Endpoint {
     pub models: Vec<Model>,
 }
 
+/// What a saved rule covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleKind {
+    /// A Bash command that starts with these words.
+    Command,
+    /// A Write or Edit of a path that matches this glob, relative to the folder.
+    Path,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    /// The folder it holds in; `None`: every folder.
+    pub folder: Option<String>,
+    pub kind: RuleKind,
+    pub pattern: String,
+}
+
+impl Rule {
+    /// Whether it holds in `folder`.
+    pub fn holds_in(&self, folder: &std::path::Path) -> bool {
+        self.folder
+            .as_ref()
+            .is_none_or(|f| crate::sessions::folder_key(std::path::Path::new(f)) == crate::sessions::folder_key(folder))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct NativeAgent {
     pub endpoints: Vec<Endpoint>,
+    pub rules: Vec<Rule>,
 }
 
 /// Bounds on what is read back, so a damaged file cannot make a huge list.
 const MAX_ENDPOINTS: usize = 16;
 const MAX_MODELS: usize = 64;
+const MAX_RULES: usize = 1024;
+const MAX_PATTERN: usize = 1024;
 /// The largest context window taken: ten million tokens.
 const MAX_WINDOW: u64 = 10_000_000;
 
@@ -83,7 +118,41 @@ impl NativeAgent {
             }
             endpoints.push(Endpoint { name: name.to_owned(), format, base_url: base_url.to_owned(), key_env, models });
         }
-        NativeAgent { endpoints }
+        let mut rules: Vec<Rule> = Vec::new();
+        for r in v["rules"].as_array().into_iter().flatten().take(MAX_RULES) {
+            let kind = match r["kind"].as_str() {
+                Some("command") => RuleKind::Command,
+                Some("path") => RuleKind::Path,
+                _ => continue,
+            };
+            let Some(pattern) =
+                r["pattern"].as_str().map(str::trim).filter(|p| !p.is_empty() && p.len() <= MAX_PATTERN)
+            else {
+                continue;
+            };
+            let folder = r["folder"].as_str().filter(|f| std::path::Path::new(f).is_absolute()).map(str::to_owned);
+            if r["folder"].is_string() && folder.is_none() {
+                continue;
+            }
+            let rule = Rule { folder, kind, pattern: pattern.to_owned() };
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        NativeAgent { endpoints, rules }
+    }
+
+    /// The rules that hold in `folder`, as command prefixes and path globs.
+    pub fn rules_for(&self, folder: &std::path::Path) -> (Vec<String>, Vec<String>) {
+        let mut commands = Vec::new();
+        let mut paths = Vec::new();
+        for r in self.rules.iter().filter(|r| r.holds_in(folder)) {
+            match r.kind {
+                RuleKind::Command => commands.push(r.pattern.clone()),
+                RuleKind::Path => paths.push(r.pattern.clone()),
+            }
+        }
+        (commands, paths)
     }
 
     pub(super) fn json(&self) -> Value {
@@ -100,7 +169,18 @@ impl NativeAgent {
                 })
             })
             .collect();
-        json!({ "endpoints": endpoints })
+        let rules: Vec<Value> = self
+            .rules
+            .iter()
+            .map(|r| {
+                let kind = match r.kind {
+                    RuleKind::Command => "command",
+                    RuleKind::Path => "path",
+                };
+                json!({"folder": r.folder, "kind": kind, "pattern": r.pattern})
+            })
+            .collect();
+        json!({ "endpoints": endpoints, "rules": rules })
     }
 }
 
@@ -162,6 +242,7 @@ mod tests {
                     models: vec![Model { id: "gpt-6.2-sol".into(), context_window: None }],
                 },
             ],
+            rules: Vec::new(),
         };
         assert_eq!(NativeAgent::read(&saved.json()), saved);
         assert_eq!(NativeAgent::read(&Value::Null), NativeAgent::default());
@@ -174,6 +255,29 @@ mod tests {
         assert_eq!(read.endpoints.len(), 1);
         assert_eq!(read.endpoints[0].key_env, None);
         assert_eq!(read.endpoints[0].models, vec![Model { id: "m".into(), context_window: None }]);
+    }
+
+    #[test]
+    fn rules_round_trip_and_hold_in_their_folder() {
+        let folder = if cfg!(windows) { r"C:\work\app" } else { "/work/app" };
+        let saved = NativeAgent {
+            endpoints: Vec::new(),
+            rules: vec![
+                Rule { folder: Some(folder.into()), kind: RuleKind::Command, pattern: "cargo build".into() },
+                Rule { folder: None, kind: RuleKind::Path, pattern: "docs/**".into() },
+            ],
+        };
+        assert_eq!(NativeAgent::read(&saved.json()), saved);
+        let here = saved.rules_for(std::path::Path::new(folder));
+        assert_eq!(here, (vec!["cargo build".to_owned()], vec!["docs/**".to_owned()]));
+        let other = saved.rules_for(std::path::Path::new(if cfg!(windows) { r"C:\other" } else { "/other" }));
+        assert_eq!(other, (Vec::new(), vec!["docs/**".to_owned()]));
+        let odd = json!({"rules": [
+            {"folder": null, "kind": "shell", "pattern": "x"},
+            {"folder": "relative/path", "kind": "command", "pattern": "ls"},
+            {"folder": null, "kind": "command", "pattern": "  "}
+        ]});
+        assert!(NativeAgent::read(&odd).rules.is_empty());
     }
 
     #[test]
