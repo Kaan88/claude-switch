@@ -97,7 +97,16 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 
 **No new features until native tabs are stable on Windows** (owner, 2026-12-20). What is already
 under way is finished: the Windows sandbox (on Microsoft's MXC), the headless binary, the cold wait
-per endpoint, and all of oi-kit's model providers.
+per endpoint, and all of oi-kit's model providers. Agreed on the same day for the first usable version:
+
+- **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
+  must be added in first version."
+- **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
+  project instructions, with a notice when a file is cut or grows long.
+- **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
+  `instructions` ([#64542](https://github.com/anomalyco/opencode/pull/64542)). Measured first, fixed if so.
+- **Memory is compared with OpenCode 2.6's Rust desktop app**, its server included; its code is
+  borrowed where it fits.
 
 ### After native tabs are stable on Windows
 
@@ -111,12 +120,12 @@ auto mode is not offered and commands ask. The current sandbox stays until then.
 
 ### Candidates from OpenCode, for later
 
-None is agreed; the owner picks once native tabs are stable. Read on 2026-12-20 from the docs, releases
+None is agreed; the owner picks once native tabs are stable (number 1, waking the agent, moved to the
+first version; see M6). Read on 2026-12-20 from the docs, releases
 and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is from reading our code.
 
 | | Candidate | Today in native tabs | Source |
 |---|---|---|---|
-| 1 | Wake the agent when a background command, subagent or worker job ends; a timed-out command moves to the background | The panel updates, the agent is not told; a timed-out command is killed | [#63699](https://github.com/anomalyco/opencode/pull/63699) |
 | 2 | Goals, with a separate reviewer that says when the goal is met | Only in Claude tabs | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
 | 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Task blocks and is one-shot | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
 | 4 | `/btw`: a side question that is not added to the conversation | Only in Claude tabs. Check that it does not restart the gateway's kept process | [docs](https://opencode.ai/docs/cli/tui) |
