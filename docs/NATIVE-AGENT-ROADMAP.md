@@ -95,6 +95,67 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | | Removing the OpenCode chat backend | owner's word (E7) |
 | | Summarising in the background | parked |
 
+**No new features until native tabs are stable on Windows** (owner, 2026-12-20). What is already
+under way is finished: the Windows sandbox (on Microsoft's MXC), the headless binary, the cold wait
+per endpoint, and all of oi-kit's model providers. Agreed on the same day for the first usable version:
+
+- **Waking the agent when background work ends** (a command or a worker job). The owner: "crucial,
+  must be added in first version."
+- **Global instructions and skills folders of Switch's own**, Claude's as the fallback; 64 KiB of
+  project instructions, with a notice when a file is cut or grows long.
+- **The system prompt must be cached** with ChatGPT sign-in: OpenCode found that GPT-6.2 does not cache
+  `instructions` ([#64542](https://github.com/anomalyco/opencode/pull/64542)). Measured first, fixed if so.
+
+This makes an **almost feature-complete test build**, which the owner wants first. Optimizations wait for the
+stable version: the memory round, the comparison with OpenCode 2.6's Rust desktop app and the code to
+borrow are in `OPENCODE-BORROW.md`, with a Fable research pass before they start.
+
+**The test is real work** (owner, 2026-12-20): the development of Switch itself goes on in a native tab of the test
+build. What that needs, to be checked before the move:
+
+- a handover from the Claude tab into a native tab ("In native agent"), Claude and GPT through the gateway;
+- the claude-workers bridge, with jobs of up to 4 hours: started, messaged, cancelled, and the agent woken by their
+  answers (a call to an MCP server ends after 10 minutes today);
+- subagents on another model, skills, the global and project instructions;
+- the owner's standing rules for Switch: they are in Claude Code's memory folder, which native tabs do not read, so
+  they go into this repository's `AGENTS.md`;
+- the test build in a folder of its own, so that building Switch never replaces or ends the running one;
+- the way back: the session handed over to a Claude tab if the test build fails.
+
+### After native tabs are stable on Windows
+
+| | Item | State |
+|---|---|---|
+| | Linux and macOS: auto mode's sandbox moves from our own Landlock, seccomp and `sandbox-exec` rules to MXC (bubblewrap, Seatbelt), so all three systems use one borrowed sandbox | not started |
+
+It needs MXC proven on Windows first, without telemetry. To settle then: on Linux bubblewrap may have
+to be installed, and some distributions restrict the user namespaces it needs; where it cannot run,
+auto mode is not offered and commands ask. The current sandbox stays until then.
+
+### Candidates from OpenCode, for later
+
+None is agreed; the owner picks once native tabs are stable (number 1, waking the agent, moved to the
+first version; see M6). Read on 2026-12-20 from the docs, releases
+and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is from reading our code.
+
+| | Candidate | Today in native tabs | Source |
+|---|---|---|---|
+| 2 | Goals, with a separate reviewer that says when the goal is met | Only in Claude tabs | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
+| 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Task blocks and is one-shot | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
+| 4 | `/btw`: a side question that is not added to the conversation | Only in Claude tabs. Check that it does not restart the gateway's kept process | [docs](https://opencode.ai/docs/cli/tui) |
+| 5 | Continue after a usage limit | The tab says the account is out of usage. Needs the reset time from the gateway | [#43126](https://github.com/anomalyco/opencode/issues/43126) |
+| 6 | Comment on lines of a diff | The turn's diff is shown, without comments | [#64410](https://github.com/anomalyco/opencode/pull/64410) |
+| 7 | `@` file picker in the message box | Only in Claude tabs | [docs](https://opencode.ai/docs/cli/tui) |
+| 8 | Fork from an earlier prompt | Undo only | [2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) |
+| 9 | Start a tab in a new worktree | Worktrees are recognised and cleaned up, not created | [docs](https://opencode.ai/docs/tools) |
+
+From Claude Code (2026-12-20), also only candidates: after an auto mode block, ask "once, this session, always" instead of
+only refusing; let one step of code run several tool calls (its Code Mode), which pays off for bulk MCP work only.
+
+Where OpenCode does better at something we have: it keeps the full text of cut command output in a file;
+turns off pagers, editors and git password prompts for commands; Read takes pictures and PDFs;
+compaction keeps about 15,000 recent tokens word for word (touches E2); a dropped MCP server reconnects.
+
 ### What changed from the first roadmap
 
 - **Added:** the browser (A6), ChatGPT sign-in (A7 to A9, with Responses pulled forward from M6),
