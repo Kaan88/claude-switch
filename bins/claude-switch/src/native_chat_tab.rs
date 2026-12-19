@@ -271,6 +271,14 @@ impl AppState {
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
         let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
+        // The same conversation, reopened on another model or endpoint: what its last turn left in
+        // the meter comes along, the token count and since when it is idle. So a summary that
+        // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
+        // instead of being forgotten until the next turn.
+        if let Some(old) = self.native_lives.get(&id) {
+            meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+            *meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
+        }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
@@ -910,10 +918,12 @@ impl AppState {
             let point = threshold(prefs.auto_point, window);
             let at_point = full || point.is_some_and(|p| tokens >= p);
             // The cold-cache rule (the Magic Context research): on a tab whose history is cached
-            // between turns (Claude through the gateway, ChatGPT signed in), an automatic summary
-            // may land early, from half the point, but only once the cache has gone cold anyway.
-            // At the point itself it lands at once.
-            let caches = endpoint.as_ref().is_some_and(|e| e.format == NativeFormat::Anthropic || e.chatgpt);
+            // between turns (Claude and Codex through the gateway, ChatGPT signed in), an automatic
+            // summary may land early, from half the point, once the tab has been idle for its
+            // endpoint's cold wait. The wait is an estimate set just before the gateway gives an
+            // idle conversation up, so its cache has usually gone by then. At the point itself the
+            // summary lands at once.
+            let caches = endpoint.as_ref().is_some_and(Endpoint::caches_between_turns);
             // Early only when it stays in the same session: a handover to a new one is left to
             // the point.
             let early = !at_point
@@ -972,6 +982,28 @@ impl AppState {
     /// When a native tab waiting for its cache to go cold reaches it, so the window wakes then.
     pub(crate) fn native_cold_deadline(&self) -> Option<Instant> {
         self.native_lives.values().filter_map(|l| l.cold_at).min()
+    }
+
+    /// Settings' endpoints are not as they were (`before`): the native tabs' points are judged
+    /// again now. A tab whose wait grew shorter than its idle time is compacted at once, not at the
+    /// wake its old deadline asked for, and one whose wait grew longer gets a later deadline for
+    /// the window's next timer.
+    pub(crate) fn native_endpoints_changed(&mut self, before: &[Endpoint]) {
+        if self.config.native_agent.endpoints != before {
+            self.check_native_points(Instant::now());
+        }
+    }
+
+    /// A native tab's meter, for tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn native_meter(&self, id: u64) -> Option<Arc<crate::native_chat::Meter>> {
+        self.native_lives.get(&id).map(|live| live.meter.clone())
+    }
+
+    /// Whether native tab `id`'s handover or compaction is being written, for tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn native_writing(&self, id: u64) -> bool {
+        self.native_lives.get(&id).is_some_and(Live::writing)
     }
 
     fn show_native_tab(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>, native: NativeTab) -> u64 {

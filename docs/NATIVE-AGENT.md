@@ -85,17 +85,21 @@ or the tab's own model when neither can), and the model goes on from it. The ear
 stays on screen and in its file. **Hand over** goes on in a new session in the same tab.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
-(Claude through a gateway that keeps the session, or ChatGPT signed in), an automatic summary may
-land earlier, from half the point, but only after the tab has been idle for its endpoint's **Wait
-for a cold cache** (Settings › Native agent, under each endpoint beside its key). By then the
-cache has gone cold anyway, so the summary costs nothing extra. The wait is each endpoint's own:
-a tab uses the wait of the endpoint it is on now, so one moved to another endpoint by the model
-picker waits that endpoint's wait. Left on **Default**, it follows the endpoint's format: 55
-minutes for Anthropic, 28 for OpenAI-compatible and 30 for OpenAI Responses, which does not go
-through the gateway. (claude-workers 0.8.1 keeps idle Claude conversations for 59 minutes and
-Codex ones for 30.) Set it to your gateway's idle time when yours differs. A single wait saved by
-an earlier Switch (`coldMinutes` under `nativeAgent`) was taken over by every endpoint without a
-value of its own and is not written again.
+(Claude and Codex through the claude-workers gateway, or ChatGPT signed in), an automatic summary
+may land earlier, from half the point, but only once the tab has been idle for its endpoint's
+**Wait for a cold cache** (Settings › Native agent, under each endpoint beside its key). The wait
+is each endpoint's own: a tab uses the wait of the endpoint it is on now, and one moved to another
+endpoint by the model picker takes its token count and idle time along and waits that endpoint's
+wait. Left on **Default**, it follows the endpoint's format: 55 minutes for Anthropic, 28 for
+OpenAI-compatible and 30 for OpenAI Responses. These are estimates set just before the gateway
+gives an idle conversation up (claude-workers 0.8.1: 59 minutes for Claude, 30 for Codex), so its
+cache has usually gone by then; a summary can still cost a fresh write of the cache. Set the wait
+to your gateway's idle time when yours differs. A change in Settings takes effect at once: a tab
+that has already waited longer than the new wait is compacted right away. A Responses endpoint
+with an API key (not ChatGPT) is not kept between turns and never lands early, so it has no wait
+row. A single wait saved by an earlier Switch (`coldMinutes` under `nativeAgent`) is taken over by
+every endpoint without a value of its own; the first save moves it into the endpoints in the file
+and removes it.
 
 ## Through claude-workers' gateway
 
