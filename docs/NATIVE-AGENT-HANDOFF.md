@@ -27,8 +27,10 @@ left off. Ask me before any decision the roadmap leaves open, with your suggeste
 
 - **Merged into `main`:** M1 (N0 to N9), M2, M3, M4 and M5, each item merged in order with its
   own merge commit, after CI passed on all three systems for the whole set.
-- **Building:** M6's sandbox with auto mode, on `native/m6-sandbox`.
-- **Not started:** M6's headless binary.
+- **Merged too:** M6's sandbox with auto mode on Linux and macOS, and the fixes from the Fable
+  review below.
+- **Not started:** the sandbox on Windows (auto mode is not offered there until it exists), and
+  M6's headless binary.
 - **Waits on the owner:** making native tabs the default and removing the OpenCode chat backend
   (E7).
 
@@ -55,8 +57,10 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
    `cargo run -p claude-switch-agent --example convert_opencode` (dry run: it lists what it would
    write), then the same with `-- --write`. A second run skips what is already written. Set
    `OPENCODE_SERVER_PASSWORD` if the server asks for one.
-6. **Sandbox (M6, once built):** Windows needs a one-time elevated setup for Codex's
-   `windows-sandbox-rs`; its branch says how.
+6. **Auto mode (M6):** on Linux and macOS, the tab menu's "Auto mode: run commands in a sandbox
+   without asking", and "Let auto mode use the network". On Linux it needs kernel 6.2 or later.
+   Not built for Windows yet; Codex's `windows-sandbox-rs` needs a one-time elevated setup, and
+   only this PC can test it.
 
 ## Settings to set
 
@@ -99,6 +103,53 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 | E11 | Sandbox with an auto mode inside it |
 | E12 | M3 before M4 |
 | Added | Browser (OpenCode Browse) in M4; ChatGPT sign-in in M4 |
+
+## Fable review before the handoff (2026-12-19)
+
+Four Fable reviewers read the critical parts at `9b85ecdf`. What they found, and what was done:
+
+**Fixed** (each on its own branch, merged in order after CI passed on all three systems):
+
+| Area | Finding | Fix |
+|---|---|---|
+| Sandbox | `outside_sandbox: "true"` (a string) was read differently by the decision and the run, so it ran unasked and unsandboxed | One reader for both; a doubtful value asks |
+| Sandbox | The run read the rules again, so a call allowed by auto mode could run unsandboxed after a Settings change; and a Settings change turned auto mode off | A call allowed only by auto mode is noted by id and runs sandboxed or not at all; the window keeps auto mode through changes |
+| Sandbox | macOS could reach outside through Apple Events and Launch Services; all of `/dev` was writable; truncating was not covered on older Linux; non-IP sockets passed | Denied in the profile; only the needed devices; Landlock ABI 3 required; only Unix sockets allowed; with ABI 6, abstract sockets and signals are scoped |
+| Sandbox | Programs that reach a local service (systemd-run, D-Bus, launchctl, osascript, docker, kill and others) escaped through Unix sockets | They ask, even in auto mode |
+| Rules | Write and Edit could leave the folder through `link/..`, a link made in the same step, or a dangling link | Paths resolved by the system; `..` only in the part that exists; checked again just before writing |
+| Rules | A rule for `git status` also covered `./git status` or `C:\x\git.cmd status` | A bare name matches a bare name only |
+| Rules | "Always" saved too much (`find`, `timeout`, `git -C x`, `cargo +nightly`) and unescaped globs where `*` crossed folders | Whole commands for those; globs escaped, `*` stays in one folder |
+| Credentials | Every tab had its own ChatGPT token holder, so a refresh in one tab broke the others | One sign-in per endpoint for the whole app; sign-out and a new sign-in end it everywhere |
+| Credentials | Bash and MCP servers inherited key variables | They start without Claude Code's and Anthropic's variables and every key variable Switch knows |
+| Credentials | A ChatGPT sign-in saved in pieces could be read half-written | Two generations; the count, written last, says which is current; one writer at a time |
+| Credentials | Read, Grep and Glob could read Linux's key file | Switch's settings folder is never read; auto mode asks before a command names it |
+| Credentials | Search keys could follow a redirect or travel over http; errors could show a URL | No redirects, https only with a key, errors without the URL |
+| MCP | `/mcp allow` allowed whatever `.mcp.json` said later and never showed the command | `/mcp` shows the command; the entry is allowed only as shown; `.mcp.json` and `.claude/` edits always ask |
+| MCP | A project server named `browse` got Browse's quiet tools | Quiet tools only for Settings' own list; SHA-256 marks |
+| Undo | A failed or interrupted undo left files restored with no record | The plan is saved before any file changes; a file that cannot be put back is listed as kept |
+| Undo | A hand edit between two undone turns was lost | Each turn must start where the one before ended, or the file is kept |
+| Undo | A message sent another way than the usual send left a staged undo in place | Every send makes a staged undo final first |
+| Compaction | Undo across a compaction left the model with no context | No undo to before a compaction, and no compaction while an undo waits |
+| Handover | A handover to a new session could drop a message sent while it was written | It continues only if the conversation is idle and unchanged, and tries again otherwise |
+| Handover | A turned-down compaction stopped automatic compaction for the tab | It is tried again at the next idle |
+| Handover | Summaries included undone turns and left out messages sent mid-turn | The `replace` record is read; mid-turn messages are unwrapped |
+| Converter | A failure mid-run left a half session that a rerun skipped | Written beside, then linked into place without replacing |
+
+**Checked and not a problem:** the gateway compares history after parsing it, without
+`cache_control`, so oi-kit moving its cache markers does not restart the kept process.
+
+**Left, with the reason:**
+
+- Subagents' edits are not undone; the undo notice says so. Sharing the parent's undo across
+  child sessions is a larger change.
+- Two tabs on one session file are not locked against each other; the tab layer opens a session
+  once, and a file lock broke reopening while the old handle was still closing.
+- Changing a file's mode or owner outside the folder is not limited by the Linux sandbox, and a
+  Unix socket file stays reachable (the programs that use them ask).
+- Lows not done: a failed ChatGPT revoke is not shown; the sign-in listener has no line limit;
+  endpoint names may contain `/` or `#`; two MCP servers can clean to the same tool prefix; Write
+  drops a file's BOM and CRLF; the undo folder is never pruned; per-session-open changes to the
+  system prompt (date, git branch) rewrite the gateway cache on reopen.
 
 ## Known gaps
 
