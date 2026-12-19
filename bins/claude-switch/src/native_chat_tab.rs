@@ -53,8 +53,12 @@ pub struct NativeTab {
     pub effort: Option<String>,
 }
 
-/// The key an endpoint uses: its variable's value, else the saved one; empty when there is none.
+/// The key an endpoint uses: its variable's value, else the saved one; empty when there is none
+/// (and for a ChatGPT sign-in, whose requests carry its token instead: [`config_for`]).
 pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<String, String> {
+    if e.chatgpt {
+        return Ok(String::new());
+    }
     if let Some(var) = &e.key_env {
         return std::env::var(var).map_err(|_| format!("{var} is not set."));
     }
@@ -67,7 +71,25 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
     }
 }
 
+/// The agent's settings for `e` and `model` with its credentials: the key, or the ChatGPT
+/// sign-in's token, refreshed as it ends.
+pub(crate) fn config_for(
+    source: &crate::source::Source,
+    e: &Endpoint,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<claude_switch_agent::Config, String> {
+    let key = key_of(source, e)?;
+    let mut config = agent_config_at(e, key, model, effort);
+    if e.chatgpt {
+        config.signed = Some(crate::chatgpt_login::signed(source, e)?);
+        config.base_url = claude_switch_agent::chatgpt::API.to_owned();
+    }
+    Ok(config)
+}
+
 /// The agent's settings for `e` and `model`.
+#[cfg(test)]
 pub(crate) fn agent_config(e: &Endpoint, key: String, model: &str) -> claude_switch_agent::Config {
     agent_config_at(e, key, model, None)
 }
@@ -405,8 +427,7 @@ impl AppState {
         handover: bool,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
-        let key = key_of(&self.source, &endpoint)?;
-        let mut config = agent_config_at(&endpoint, key, &native.model, native.effort.as_deref());
+        let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
         config.cwd = folder.to_path_buf();
         config.rules = self.native_rules(folder, native.edits).shared();
         self.import_native_mcp();
@@ -505,8 +526,7 @@ impl AppState {
         };
         let source = self.source.clone();
         let job = Job::start(self.wake_fn(), move |_, _| {
-            let key = key_of(&source, &endpoint)?;
-            let mut config = agent_config(&endpoint, key, &native.model);
+            let mut config = config_for(&source, &endpoint, &native.model, None)?;
             config.effort = claude_switch_agent::Effort::Medium;
             let session = claude_switch_core::sessions::read_transcript(&file)
                 .ok_or("The conversation's file could not be read.")?;

@@ -37,6 +37,16 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
   D4), never in `config.json`, logs, URLs or tab rows.
 
+## Built (A8, A9)
+
+- `crates/agent/src/chatgpt.rs`: discovery, the sign-in with PKCE and a loopback listener on
+  `127.0.0.1` (path `/auth/callback`), the code exchange, refresh, revoke, and `Signed`, which gives
+  each request a fresh access token.
+- `bins/claude-switch/src/chatgpt_login.rs`: the grant and the sign-in server's addresses in the
+  credential store, in pieces of at most 2000 bytes (Windows keeps at most 2560 in one credential).
+- Settings › Native agent: "Sign in with ChatGPT", then per endpoint Sign in again, Sign out (which
+  also ends the sign-in at OpenAI) and Open (ChatGPT's usage page).
+
 Not done here: the private ChatGPT backend that some tools call is banned by OpenAI and Switch never
 uses it.
 
