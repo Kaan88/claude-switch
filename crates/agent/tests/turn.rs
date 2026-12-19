@@ -65,9 +65,9 @@ fn an_anthropic_turn_streams_text_and_reports_cache_use() {
     assert_eq!(end(&events), End::Done);
     let usage = events.iter().find_map(|e| if let Event::Usage(u) = e { Some(*u) } else { None }).expect("usage");
     assert_eq!(usage.output, 40);
-    assert_eq!(usage.cache_read, 1000);
-    assert_eq!(usage.cache_write, 150);
-    assert!(usage.input >= 1200, "{usage:?}");
+    assert_eq!(usage.cache_read, Some(1000));
+    assert_eq!(usage.cache_write, Some(150));
+    assert_eq!((usage.input, usage.uncached(), usage.context(0)), (2350, 1200, 2390), "cached tokens count once");
 
     let reqs = model.model_requests();
     assert_eq!(reqs.len(), 1);
@@ -85,7 +85,8 @@ fn an_anthropic_turn_streams_text_and_reports_cache_use() {
 
     // The answer is stored as one assistant message.
     let conv = session.conversation();
-    assert_eq!(conv.len(), 2, "{:?}", conv.messages());
+    let shown = conv.messages().iter().filter(|m| m.is_user_visible()).count();
+    assert_eq!(shown, 2, "{:?}", conv.messages());
 }
 
 #[test]

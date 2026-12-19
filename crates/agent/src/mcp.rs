@@ -2,7 +2,8 @@
 //! session. Their tools join the session's as `mcp__<server>__<tool>`, as Claude Code names them,
 //! and every call asks first unless a rule allows it. The servers are started at the first model
 //! call and the list is then fixed for the session, so the tool list stays the same from turn to
-//! turn (the gateway keeps a conversation only while it does). A server that fails to start, or
+//! turn (the gateway keeps a conversation only while it does), and in order of name, whatever order
+//! the servers are named, start or list their tools in. A server that fails to start, or
 //! takes longer than the start limit, is left out and says why.
 
 use std::collections::HashMap;
@@ -182,8 +183,10 @@ impl Mcp {
     /// same.
     pub(crate) fn tools(&self) -> Vec<Tool> {
         let servers = self.servers.lock().unwrap();
+        let mut by_name: Vec<&Server> = servers.iter().collect();
+        by_name.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
         let mut out = Vec::new();
-        for s in servers.iter() {
+        for s in by_name {
             for (i, t) in s.tools.iter().enumerate() {
                 let mut t = t.clone();
                 t.name = format!("{PREFIX}{}__{}", clean(&s.spec.name), t.name).into();
@@ -306,6 +309,7 @@ async fn connect(
             _ => break,
         }
     }
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
     let instructions = client
         .get_info()
         .and_then(|i| i.instructions.clone())

@@ -168,7 +168,7 @@ impl History {
             if let Some(id) = &message.id {
                 body["id"] = json!(id);
             }
-            if let Some(u) = usage {
+            if let Some(u) = usage.filter(|u| crate::event::counted(u)) {
                 body["usage"] = claude_usage(u);
             }
         }
@@ -212,16 +212,22 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Claude Code counts input without the cached part; oi-kit counts it all.
+/// Claude Code counts input without the cached part; oi-kit counts it all. A cache count the
+/// endpoint did not give is left out, not written as none.
 fn claude_usage(u: &ProviderUsage) -> Value {
     let n = |v: Option<i64>| v.unwrap_or(0).max(0);
     let (read, write) = (n(u.usage.cache_read_input_tokens), n(u.usage.cache_write_input_tokens));
-    json!({
+    let mut out = json!({
         "input_tokens": (n(u.usage.input_tokens) - read - write).max(0),
-        "cache_read_input_tokens": read,
-        "cache_creation_input_tokens": write,
         "output_tokens": n(u.usage.output_tokens),
-    })
+    });
+    if u.usage.cache_read_input_tokens.is_some() {
+        out["cache_read_input_tokens"] = json!(read);
+    }
+    if u.usage.cache_write_input_tokens.is_some() {
+        out["cache_creation_input_tokens"] = json!(write);
+    }
+    out
 }
 
 /// The block in Claude Code's shape, when it has one and maps back to the same content.

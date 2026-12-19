@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A native session opened again on another day or git branch no longer loses the provider's prompt cache: the date and branch moved out of the system prompt into a note after your message, sent again only when they change. MCP tools are sent in order of name, whatever order their servers start in.
+- A native tab's context size no longer drops to zero, or jumps to the whole turn's sum, with gateway models that count tokens only at the end of a turn. Cached tokens that an endpoint does not report are no longer saved as zero.
+
 ## 0.1.29 (2026-12-18)
 
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.

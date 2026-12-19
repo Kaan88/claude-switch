@@ -116,6 +116,34 @@ fn a_new_tab_is_ready_and_empty_and_a_turn_shows_prompt_and_answer() {
     assert_eq!(pane.resets, 1, "only the first build is a reset");
 }
 
+/// The context and the handover point count a cached token once, and neither the gateway's zeros for
+/// an answer with tool calls nor its sum for the whole turn is taken for the context's size.
+#[test]
+fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
+    let dir = tempfile_dir("context");
+    let cached = |input, output, cache_read| Tokens { input, output, cache_read, ..Tokens::default() };
+    let look = [Call("g1", "Glob", json!({"pattern": "*"}))];
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["One."], &[], cached(2_000, 500, 61_000)),
+        fake::anthropic_turn(&[], &look, Tokens::default()),
+        fake::anthropic_turn(&["Two."], &[], cached(8_000, 1_000, 122_000)),
+    ]);
+    let mut pane = open(&model, &dir);
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    let tokens =
+        |pane: &Pane| (pane.status.panels.context.tokens, meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
+    pane.send(1, "msg-1", "First");
+    pane.until("answered", |p| p.status.run == RunState::Idle && p.status.panels.context.tokens.is_some());
+    assert_eq!(tokens(&pane), (Some(63_500), 63_500));
+    let b = pane.status.panels.context.step_breakdown.unwrap();
+    assert_eq!((b.input, b.cache_read, b.total()), (2_000, 61_000, 63_500));
+    pane.send(2, "msg-2", "Second");
+    pane.until("answered again", |p| {
+        p.status.run == RunState::Idle && p.status.panels.context.step_breakdown.unwrap().input == 8_000
+    });
+    assert_eq!(tokens(&pane), (Some(65_500), 65_500), "half of the two calls' sum, not 131000");
+}
+
 #[test]
 fn a_saved_session_takes_its_title_after_the_first_turn_and_keeps_it() {
     let dir = tempfile_dir("title");

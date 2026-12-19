@@ -139,7 +139,8 @@ people go to stderr.
 - `result`: the answer after the last tool call, or the error's text.
 - `error_kind`, on errors: `auth`, `context_full`, `usage_limit`, `provider`, `turn_limit`,
   `time_limit`, `cancelled`, `input`, `start`, `session`, `stdout_closed` or `internal`.
-- `num_turns` (model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields.
+- `num_turns` (model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields. The two
+  cache counts are left out when the endpoint did not report them, which is not the same as 0.
   Subagents' tokens are not counted.
 - `total_cost_usd` of the job so far, an estimate from the catalogue's prices; `null` when the model
   has none there.

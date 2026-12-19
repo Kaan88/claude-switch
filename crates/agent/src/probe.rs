@@ -162,8 +162,8 @@ pub fn estimate_cost(format: Format, model: &str, usage: &crate::Usage) -> Optio
         input_tokens: n(usage.input),
         output_tokens: n(usage.output),
         total_tokens: n(usage.input.saturating_add(usage.output)),
-        cache_read_input_tokens: n(usage.cache_read),
-        cache_write_input_tokens: n(usage.cache_write),
+        cache_read_input_tokens: usage.cache_read.and_then(n),
+        cache_write_input_tokens: usage.cache_write.and_then(n),
     };
     registry.get(provider, name)?.cost.estimate_cost(&usage).filter(|c| c.is_finite() && *c >= 0.0)
 }
@@ -174,7 +174,7 @@ mod cost_tests {
 
     #[test]
     fn a_known_model_has_a_cost_and_an_unknown_one_none() {
-        let usage = crate::Usage { input: 1_000_000, output: 100_000, cache_read: 0, cache_write: 0 };
+        let usage = crate::Usage { input: 1_000_000, output: 100_000, ..Default::default() };
         let cost = estimate_cost(Format::Anthropic, "claude-sonnet-4-5", &usage).unwrap();
         assert!(cost > 0.5 && cost < 50.0, "{cost}");
         assert_eq!(estimate_cost(Format::OpenAi, "gateway-only-name", &usage), None);

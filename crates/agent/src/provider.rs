@@ -25,6 +25,10 @@ use crate::config::{Config, Format, MIN_MAX_TOKENS};
 /// ignores it for others.
 pub const SESSION_HEADER: &str = "model-gateway-session";
 
+/// Asks the gateway for the usage of each answer of a Codex model: without it an answer that ends in
+/// tool calls has zeros, and the turn's last answer the sum of them all (claude-workers #51).
+pub const USAGE_HEADER: &str = "model-gateway-usage";
+
 /// A session id as the gateway takes it: 1 to 128 of letters, digits, `.`, `_` and `-`.
 pub fn session_value(id: &str) -> String {
     let v: String = id
@@ -73,7 +77,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
             let mut client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
             if let Some(s) = session {
-                client = client.with_header(SESSION_HEADER, s)?;
+                client = client.with_header(SESSION_HEADER, s)?.with_header(USAGE_HEADER, "response")?;
             }
             // A path of its own, not oi-kit's default: with the default, model names like gpt-6
             // are sent to the Responses API, and the gateway's Chat Completions route is wanted (D10).

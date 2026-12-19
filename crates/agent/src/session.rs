@@ -176,6 +176,8 @@ struct Events {
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<String>>>,
+    /// Model calls of the running turn whose usage came as zeros, since the last real count.
+    uncounted: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Events {
@@ -206,11 +208,19 @@ impl Events {
 
 impl Observer for Events {
     fn usage(&self, usage: &ProviderUsage) {
+        use std::sync::atomic::Ordering::Relaxed;
         // An endpoint that sends no usage still gets an empty record from oi-kit: not a count.
         if usage.usage.input_tokens.is_none() && usage.usage.output_tokens.is_none() {
             return;
         }
-        self.push([Event::Usage(Usage::from_provider(usage))]);
+        // Nor is a count of nothing: the gateway sends zeros for a Codex or Antigravity answer that
+        // ends in tool calls, and the sum of the turn's calls with its last answer.
+        if !event::counted(usage) {
+            self.uncounted.fetch_add(1, Relaxed);
+            return;
+        }
+        let calls = 1 + self.uncounted.swap(0, Relaxed);
+        self.push([Event::Usage(Usage::from_provider(usage, calls))]);
     }
 
     fn steered(&self) {
@@ -250,7 +260,7 @@ impl Session {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
         let client = provider::build_for_session(&config, &id)?;
-        let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
+        let events = Events { queue: Arc::default(), wake, steering: Arc::default(), uncounted: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
         let undo_dir = match &file {
@@ -755,8 +765,16 @@ impl Inner {
 
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
     fn enter(&self, prompt: Prompt) -> bool {
-        match self.store.append(prompt.message(prompt.text.clone())) {
+        let note = crate::prompt::fresh_note(&self.store.snapshot(), &self.config.cwd);
+        let saved = self.store.append(prompt.message(prompt.text.clone()));
+        // After the user's words: the file still starts with the prompt, and an undo to it takes
+        // its note away with it. The prompt is in, so a note that cannot be saved is left out.
+        if let (Ok(()), Some(note)) = (&saved, note) {
+            let _ = self.store.append(note);
+        }
+        match saved {
             Ok(()) => {
+                self.events.uncounted.store(0, Ordering::Relaxed);
                 self.events.push([Event::Taken(1)]);
                 true
             }
