@@ -385,3 +385,23 @@ fn stop_during_a_command_ends_it() {
     std::thread::sleep(Duration::from_secs(6));
     assert!(!marker.exists(), "the command was ended");
 }
+
+#[test]
+fn a_saved_rule_runs_its_command_without_asking() {
+    let t = Tree::new("rule");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("t1", "Bash", json!({"command": "echo ruled"}))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("t2", "Bash", json!({"command": "echo ruled > out.txt"}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.rules().write().unwrap().add_command("echo");
+    s.send("echo it");
+    let events = settle(&s, &wake);
+    // The plain one ran unasked; the one with a redirection asks.
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("ruled"))),
+        "{events:?}"
+    );
+    assert_eq!(asks(&events), vec![("t2".to_owned(), "Bash".to_owned())]);
+}
