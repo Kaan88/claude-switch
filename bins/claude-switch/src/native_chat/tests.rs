@@ -465,7 +465,11 @@ fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
     let meter = Arc::new(Meter::default());
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
-    let port = NativePort::new(session, model_ref, None, meter.clone(), wake).with_mcp_waiting(vec!["files".into()]);
+    let port = NativePort::new(session, model_ref, None, meter.clone(), wake).with_mcp_waiting(vec![(
+        "files".into(),
+        "files-mcp --root .".into(),
+        "mark".into(),
+    )]);
     let mut pane =
         Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
     pane.drain();
@@ -482,13 +486,20 @@ fn a_projects_mcp_server_waits_in_the_panel_until_mcp_allow() {
     };
     assert!(pane.port.send(slash(1, "")));
     pane.drain();
-    assert!(pane.status.notice.as_deref().is_some_and(|n| n.contains("/mcp allow files")), "{:?}", pane.status.notice);
+    assert!(
+        pane.status
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("/mcp allow files") && n.contains("files-mcp --root .")),
+        "{:?}",
+        pane.status.notice
+    );
     assert!(pane.port.send(slash(2, "allow other")));
     pane.drain();
     assert!(meter.allow_mcp.lock().unwrap().is_empty());
     assert!(pane.port.send(slash(3, "allow files")));
     pane.drain();
-    assert_eq!(*meter.allow_mcp.lock().unwrap(), ["files"]);
+    assert_eq!(*meter.allow_mcp.lock().unwrap(), [("files".to_owned(), "mark".to_owned())]);
     assert_eq!(pane.status.panels.mcp, McpLoadState::Ready(Vec::new()));
 }
 

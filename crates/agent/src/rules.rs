@@ -216,6 +216,12 @@ impl Rules {
             }
             "Write" | "Edit" => {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
+                // What starts programs or changes the agent's own commands and agents always asks:
+                // a project's MCP servers, and Claude Code's folder.
+                let lower = rel.to_ascii_lowercase();
+                if lower == ".mcp.json" || lower.starts_with(".claude/") || lower == ".claude" {
+                    return false;
+                }
                 self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
             }
             _ => false,
@@ -531,5 +537,15 @@ mod tests {
             !rules.allows(&cwd, Shell::Bash, "Write", &json!({"file_path": "src/x.rs"})),
             "`*` stays in one folder"
         );
+    }
+
+    #[test]
+    fn mcp_json_and_claudes_folder_always_ask() {
+        let cwd = dir("agent-files");
+        let mut rules = Rules::new(&[], &["**".into()], true);
+        rules.auto = true;
+        let ok = |p: &str| rules.allows(&cwd, Shell::Bash, "Write", &json!({"file_path": p}));
+        assert!(ok("src/x.rs"));
+        assert!(!ok(".mcp.json") && !ok(".claude/commands/x.md") && !ok(".Claude/agents/a.md"));
     }
 }
