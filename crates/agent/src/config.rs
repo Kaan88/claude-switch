@@ -103,6 +103,11 @@ pub struct Config {
     pub subagent_models: Vec<String>,
     /// A subagent's session: it has no Task tool of its own.
     pub child: bool,
+    /// Only these tools, by name (an agent file's `tools`); `None` is all.
+    pub tools_only: Option<Vec<String>>,
+    /// The home folder whose `.claude/agents` holds the user's agent files; `None` reads only the
+    /// project's.
+    pub claude_home: Option<PathBuf>,
 }
 
 impl Config {
@@ -121,6 +126,8 @@ impl Config {
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
             child: false,
+            tools_only: None,
+            claude_home: crate::commands::home(),
         }
     }
 }

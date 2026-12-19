@@ -19,10 +19,17 @@ fn open(model: &FakeModel, name: &str) -> (Session, mpsc::Receiver<()>) {
     });
     let dir = std::env::temp_dir().join(format!("cs-agent-sub-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join(".claude/agents")).unwrap();
+    std::fs::write(
+        dir.join(".claude/agents/reviewer.md"),
+        "---\nname: reviewer\ndescription: Reviews code\ntools: Read, Grep\nmodel: haiku\neffort: low\n---\nYou review code carefully.\n",
+    )
+    .unwrap();
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = dir;
     config.system_prompt = "Parent prompt.".into();
     config.subagent_models = vec!["haiku".into(), "opus".into()];
+    config.claude_home = None;
     (Session::open("parent", config, Conversation::empty(), wake).unwrap(), rx)
 }
 
@@ -142,8 +149,9 @@ fn with_a_limit_of_one_the_second_child_waits_for_the_first() {
     }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(model.model_requests().len(), 2, "the second waits for a place");
-    let states: Vec<_> = s.children().iter().map(|c| c.state).collect();
-    assert_eq!(states, [ChildState::Running, ChildState::Waiting]);
+    let mut states: Vec<_> = s.children().iter().map(|c| format!("{:?}", c.state)).collect();
+    states.sort();
+    assert_eq!(states, ["Running", "Waiting"], "either may take the place first");
     open_gate.send(()).unwrap();
     until(&s, &wake, "idle", idle);
     assert!(s.children().iter().all(|c| c.state == ChildState::Done));
@@ -191,4 +199,41 @@ fn stopping_the_parent_stops_its_children() {
     s.stop();
     until(&s, &wake, "idle", idle);
     until(&s, &wake, "child stopped", |_, s| s.children()[0].state == ChildState::Stopped);
+}
+
+#[test]
+fn an_agent_file_gives_its_instructions_tools_model_and_effort() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call(
+                    "t1",
+                    "Task",
+                    json!({"description": "Review", "prompt": "review lib.rs", "subagent_type": "reviewer"}),
+                ),
+                Call("t2", "Task", json!({"description": "Nobody", "prompt": "x", "subagent_type": "ghost"})),
+            ],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Looks fine."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "agentfile");
+    s.send("review");
+    until(&s, &wake, "idle", idle);
+    let r = model.model_requests();
+    assert_eq!(r.len(), 3, "the unknown agent starts nothing");
+    let parent = r[0].json();
+    let task = parent["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Task").unwrap().clone();
+    assert!(task["description"].as_str().unwrap().contains("- reviewer: Reviews code"));
+    let child = r[1].json();
+    assert_eq!(child["model"], "haiku");
+    assert_eq!(tool_names(&child), ["Read", "Grep"]);
+    assert_eq!(child["output_config"]["effort"], "low");
+    assert!(child["system"].to_string().contains("You review code carefully."));
+    let last = r[2].json()["messages"].to_string();
+    assert!(last.contains("Looks fine.") && last.contains("There is no agent named ghost"), "{last}");
+    let states: Vec<_> = s.children().iter().map(|c| (c.kind.clone(), c.state)).collect();
+    assert_eq!(states, [("reviewer".to_owned(), ChildState::Done), ("ghost".to_owned(), ChildState::Failed)]);
 }

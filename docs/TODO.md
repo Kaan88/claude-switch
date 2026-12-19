@@ -75,7 +75,7 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   turn's diff), S2's custom commands (E4: Claude Code's folders). M3 is built; it merges after M2, in order.
 - **Native agent M4, subagents, MCP, workers, browser** (roadmap M4). Done: A1 (subagents, Task, `/subagents N`,
   the Agents panel; E10 as the owner chose). Added A6 (Chrome and Firefox through OpenCode Browse as an MCP
-  server, after A3; the owner chose this over a stopgap, 2026-12-19). Next: A2 (agent files), A3 (MCP client).
+  server, after A3; the owner chose this over a stopgap, 2026-12-19). A2 (agent files from Claude Code's folders). Next: A3 (MCP client).
 - **Native agent: the gateway session header** (owner, 2026-12-19, from the Magic Context research). Done on its
   own branch, after M3's: every native session sends `model-gateway-session` with its id. Not measured yet: compare
   cache writes and reads on a second turn in the Context panel. A follow-up the research suggests and the owner has

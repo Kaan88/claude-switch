@@ -79,7 +79,7 @@ fn read_dir(dir: &Path, scope: &str, depth: usize, out: &mut Vec<CustomCommand>)
 }
 
 /// A `---` block at the start, as `key: value` pairs, and the rest.
-fn front_matter(text: &str) -> (Vec<(String, String)>, &str) {
+pub(crate) fn front_matter(text: &str) -> (Vec<(String, String)>, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
         return (Vec::new(), text);
