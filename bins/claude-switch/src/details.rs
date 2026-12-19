@@ -37,7 +37,8 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         let x = area.x + PAD;
         let w = area.w - 2. * PAD;
         let y = area.y + 24.;
-        p.text(Face::Semibold, 13., x, y, "OpenCode", pal.accent, w);
+        let kind = if st.oc_history.is_native(&s.id) { "Native agent" } else { "OpenCode" };
+        p.text(Face::Semibold, 13., x, y, kind, pal.accent, w);
         let y = y + 22.;
         let y = y + p.paragraph_wrapped(Face::Semibold, 18., x, y, w, &s.title, pal.text, Wrap::Words) + 6.;
         let y = y
