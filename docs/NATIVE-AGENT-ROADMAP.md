@@ -11,17 +11,17 @@
 
 | | Ends with | Days |
 |---|---|---|
-| M1 | A native tab with six tools, ask-every-time, JSONL, handover out, memory numbers (the plan) | 22 to 25 |
+| M1 | A native tab with six tools, ask-every-time, JSONL, handover out, memory numbers, two wire formats (the plan) | 24 to 28 |
 | M2 | A tab the owner can leave working: saved rules, steering, questions, to-dos, model picker | 18 to 21 |
 | M3 | Sessions and undo: list, search, reopen, revert and redo, Files, background shells | 16 to 19 |
 | M4 | Subagents, MCP servers and workers job cards | 17 to 20 |
 | M5 | Compaction, handover in, history import, defaults flipped. **OpenCode leaves the defaults here** | 17 to 21 |
 | M6 | After retirement, optional: headless engine, Responses API, removing OpenCode chat code | 10 to 13 |
 
-- **After M1, to the retirement point: 68 to 81 days** (M2 to M5). With M1: 90 to 106 days, about
-  18 to 21 weeks. M6 is not in that total.
+- **After M1, to the retirement point: 68 to 81 days** (M2 to M5). With M1: 92 to 109 days, about
+  18 to 22 weeks. M6 is not in that total.
 - This is about twice the earlier estimate of 8 to 11 weeks (`rust-agent-estimate.md`). M1 already
-  showed the same factor when it was planned item by item (2 to 3 weeks estimated, 22 to 25 days
+  showed the same factor when it was planned item by item (2 to 3 weeks estimated, 24 to 28 days
   planned). Tests, offscreen shots and three systems are most of the difference.
 - **Gate:** nothing after M1 starts unless the memory comparison (N9) meets its targets (D6).
 - The native tab is useful before parity. After M2 it does a normal day's work in one session.
@@ -295,7 +295,7 @@ decision, after M6's headless binary.
 7. **Binary size and build time** grow again in M2 (tree-sitter) and M4 (MCP transports). Measure
    as in N0 at the end of each milestone, against the +8 MB limit.
 8. **Two agent stacks** to maintain from M2 until M6's removal, about half a year at this pace.
-9. **The estimate itself.** The ranges assume M1 lands near its 22 to 25 days. If M1 takes 35,
+9. **The estimate itself.** The ranges assume M1 lands near its 24 to 28 days. If M1 takes 35,
    scale the rest by the same factor before deciding to go on.
 
 ## 8. Decisions for the owner

@@ -12,7 +12,9 @@ existing OpenCode chat pane.
 
 ## 1. What the milestone is
 
-1. One provider over an OpenAI-compatible **Chat Completions** endpoint: base URL, API key, model.
+1. The owner's own gateway, in **two wire formats** (owner, 2026-12-19): its OpenAI-compatible
+   **Chat Completions** endpoint for GPT models and its **Anthropic Messages** endpoint for Claude
+   models. Each has its own base URL, key and model list.
 2. Six tools under Claude Code's names and input shapes: Read, Write, Edit, Bash (PowerShell on
    Windows), Grep, Glob.
 3. Permission cards in the existing pane: ask before Write, Edit and Bash. Reads run unasked.
@@ -59,6 +61,21 @@ are on the table. Whether to go on and retire OpenCode is decided from those num
 | R | workspace `Cargo.toml`, `oi-kit-agent/Cargo.toml` | `rust-version` 1.95. `oi-kit-agent`'s default features turn on `rustls-tls`, and the workspace's `rustls` uses `aws_lc_rs` with post-quantum on. Switch uses `ring`. `reqwest` 0.13, `rmcp` 3.9, `tokio` 1.48+. `oi-kit-agent` pulls `oi-kit-context-management` in always (with `minijinja`), used or not. |
 | R | `request_log.rs` | Request logging exists only if the host installs a logger. Nothing is written by default. |
 | R | crates.io index | Published, but the newest there was `0.1.0-alpha.16` when read; the repository is at `alpha.17`. |
+
+### Two wire formats (added 2026-12-19)
+
+- **R** oi-kit covers both against a custom base URL: `oi-kit-providers/src/openai.rs` (Chat
+  Completions, and Responses for models it marks so, custom headers) and `anthropic.rs` (base URL
+  from config, `x-api-key` auth). `oi-kit-provider-types/src/formats/anthropic.rs` puts
+  `cache_control` on the system prompt, the last tool and recent messages, so prompt caching works
+  through the Anthropic format.
+- **R** Claude goes through the Anthropic format, not through an OpenAI-compatible one: Anthropic's
+  own OpenAI compatibility layer has no prompt caching, ignores `strict` on tools, returns no
+  thinking and is "not considered a long-term or production-ready solution"
+  (platform.claude.com, OpenAI SDK compatibility). For an agent that resends a long history every
+  step, caching is most of the cost.
+- **A** What the gateway passes through (caching headers, `usage` in streams, auth header names) is
+  checked against it in N1 and N6.
 
 ### Codex (Apache-2.0, has a `NOTICE` file)
 
@@ -156,7 +173,8 @@ place:
   schemars, jsonschema, minijinja, the embedded catalogue, every oi-kit provider. N0 measures the
   release executable before and after on all three systems and writes the numbers into this file.
   Suggested limit: **+8 MB** on Windows. Past it, the first cut is to drop `oi-kit-providers` and
-  write the one provider ourselves on `oi-kit-provider-types::formats::openai` (decision D2).
+  write the two providers ourselves on `oi-kit-provider-types::formats::{openai, anthropic}`
+  (decision D2).
 - **Toolchain.** oi-kit needs Rust 1.95; CI installs `stable`, so nothing changes there.
 - **Telemetry.** None may be added. oi-kit logs requests only through a logger the host installs;
   we install none. N0 greps the three crates for any other outbound call or file write.
@@ -187,8 +205,8 @@ Input shapes are Claude Code's. Paths are absolute or resolved against the tab's
 
 One branch each, in this order. Merge when CI is green on Windows, Linux and macOS. Nothing here is
 released until the owner says so, after the Fable review of the range. Days are focused days with
-agents coding and the owner reviewing: about 22 to 25 in all (N0 to N7, the usable tab, are
-about 17 to 19).
+agents coding and the owner reviewing: about 24 to 28 in all (N0 to N7, the usable tab, are
+about 19 to 22; two wire formats add about 2 to 3 days).
 
 ### N0. Dependencies build and are accounted for (1 to 2 days)
 
@@ -201,19 +219,20 @@ about 17 to 19).
 - **Outcome written into this file:** size per system, clean-build time, the TLS answer, the
   nested-licence list, the telemetry grep. **This item is the gate for D1 and D2.**
 
-### N1. Fake provider, model client, the loop (3 days)
+### N1. Fake providers, model clients, the loop (4 days)
 
-- **Adds:** `fake.rs`: a scripted Chat Completions server on `std::net::TcpListener`, shaped like
+- **Adds:** `fake.rs`: a scripted server on `std::net::TcpListener` that speaks both Chat
+  Completions and Anthropic Messages streams, shaped like
   `B/opencode_chat/fake_server.rs` (scripts, gates, cuts, delays, recorded requests). `Config`
-  (base URL, key, model, context window). `Agent`, `Session`, `Event`. A turn of text with Stop,
-  usage, step limit (`MaxTurnsOperation`), error stop.
+  (base URL, key, model, context window). `Agent`, `Session`, `Event`. Both formats behind one `Provider` choice. A turn of text with Stop,
+  usage, cache hits read from `usage` in the Anthropic format, step limit (`MaxTurnsOperation`), error stop.
 - **CI:** unit tests against the fake: streamed text in odd chunks, a cut connection, 401, 429 with
   and without `Retry-After`, 500, an endpoint that sends no `usage`, Stop in mid-stream leaving a
   well-formed history, the key never in an error text or log. Recorded streams as fixtures
   (`crates/agent/fixtures/<provider>/<case>.sse`), played by the fake.
 - **Owner's PC:** recording the fixtures needs real keys. A small `examples/record.rs` writes one
-  with the key and any account id scrubbed; the owner (or CI with a secret, D7) runs it for the
-  one provider chosen.
+  with the key and any account id scrubbed; the owner runs it against his gateway, once per
+  format (D7).
 
 ### N2. JSONL history (2 days)
 
@@ -257,9 +276,11 @@ about 17 to 19).
   session (providers cache a stable prefix).
 - **Owner's PC:** judging answers. This is where most later tuning goes.
 
-### N6. Provider settings and the key (2 days)
+### N6. Provider settings and the keys (2 to 3 days)
 
-- **Adds:** Settings › Native agent: base URL, model, context window, API key (write-only field,
+- **Adds:** Settings › Native agent: one row per endpoint of the gateway, each with its format
+  (OpenAI-compatible or Anthropic), base URL, auth header (`Authorization: Bearer` or
+  `x-api-key`), models, context window, API key (write-only field,
   "Saved" / "Not set", Remove), and **Test** (one tiny request off the window thread). Key storage
   per decision D4. The toolkit's settings form and `FieldInput` are used whole (`AGENTS.md`, rule 2).
 - **Touches:** `B/dialogs/` settings pages, `C/config`, a new `C/secret.rs` or `B/` module.
@@ -345,20 +366,21 @@ OpenCode, on the same work?
 
 ## 8. Decisions for the owner
 
-The owner took the suggested picks for D1, D3, D4, D5, D6 and D9 (2026-12-19). D2, D7 and D8
-are still open.
+The owner took the suggested picks for D1, D3, D4, D5, D6 and D9 and named his gateway for D7
+(2026-12-19). D2, D8 and D10 are still open.
 
 | | Decision | Options | Pick |
 |---|---|---|---|
 | D1 | How oi-kit is pinned | (a) exact crates.io version; (b) git revision of Goose `main`; (c) vendor the three crates | Decided (owner, 2026-12-19): **(a)**, newest alpha at N0. (b) only for a fix not yet released. |
-| D2 | `oi-kit-providers` or our own provider | (a) depend on it (60 providers come along); (b) write one provider on `oi-kit-provider-types` (about 600 lines, adapted from `openai_compatible.rs`, Apache-2.0 header kept) | **(a) first.** Switch to (b) if N0 shows more than +8 MB or a TLS problem. |
+| D2 | `oi-kit-providers` or our own providers | (a) depend on it (60 providers come along, both formats covered); (b) write the two we use on `oi-kit-provider-types` (about 1,200 lines, adapted from `openai.rs` and `anthropic.rs`, Apache-2.0 headers kept) | **(a) first.** Switch to (b) if N0 shows more than +8 MB or a TLS problem. With two formats, (b) costs about twice what it did. |
 | D3 | History format | (a) Claude Code's record shape, in Switch's own folder; (b) oi-kit's `Message` JSON, with an adapter for handover and views | Decided (owner, 2026-12-19): **(a).** The handover, the decoder and later the Sessions list read it with no second parser. Cost: the shape is Claude Code's to change; we write a fixed subset and test it against `C/transcript`. |
 | D4 | Where the API key lives | (a) OS store: Credential Manager, macOS Keychain through `/usr/bin/security` (as `C/keychain.rs`), Secret Service or a `0600` file on Linux; (b) a `0600` / user-only file everywhere; (c) the name of an environment variable | Decided (owner, 2026-12-19): **(a)**, with (c) also accepted. Never in `config.json`. |
 | D5 | The shell tool's name on Windows | (a) `Bash` everywhere, description says PowerShell; (b) `PowerShell` on Windows (the card draws either) | Decided (owner, 2026-12-19): **(a).** One name keeps prompts and history the same on every system; models call `Bash` more reliably. |
 | D6 | Memory targets | as in section 7, or the owner's own numbers | Decided (owner, 2026-12-19): **As in section 7.** |
-| D7 | The provider to record and test against | any one OpenAI-compatible endpoint the owner uses; a repository secret for CI recording, or local recording only | **The owner's daily one, recorded locally.** `DEEPSEEK_API_KEY` is already a secret, unused, if a CI recording is wanted. |
+| D7 | The provider to record and test against | — | Decided (owner, 2026-12-19): **his own gateway**, as an OpenAI-compatible endpoint for GPT and an Anthropic Messages endpoint for Claude. Fixtures recorded locally against it. |
 | D8 | Model's context window | (a) a required number in Settings; (b) oi-kit's catalogue when it knows the model, the number as override | **(b).** Handover cannot work without it, so "unknown" blocks the tab's start with a notice. |
 | D9 | While the milestone is built | (a) hidden behind a flag until N8; (b) in the menu from N7, marked experimental | Decided (owner, 2026-12-19): **(a)**: `--native-agent` shows the menu entry and Settings page. Released builds carry the code but not the entry. |
+| D10 | GPT through Chat Completions or Responses | (a) Chat Completions on the gateway's OpenAI endpoint; (b) Responses, if the gateway serves `/v1/responses` (keeps reasoning across turns for OpenAI reasoning models) | **(a)** in this milestone; (b) is already in the roadmap (M6). Check in N1 whether the gateway serves Responses. |
 
 ## 9. Left out, on purpose
 
@@ -375,7 +397,7 @@ Comes after the milestone, roughly in this order if the memory numbers hold:
 - **More tools**: TodoWrite and the Tasks panel, web fetch and search, question forms
   (`AskUserQuestion`), background shells and the Shells panel, pictures in prompts.
 - **Steering** a running turn (oi-kit has `steer.rs`); the milestone queues until the turn ends.
-- **Responses API**, more than one provider, a model picker, reasoning effort.
+- **Responses API**, more than the two gateway endpoints, a model picker, reasoning effort.
 - **Sandboxing** of commands (Codex's `windows-sandbox-rs` is a candidate).
 - **A headless binary** so claude-workers can use the agent as an engine.
 - **Retiring OpenCode** itself: nothing of OpenCode's is removed or changed in this milestone.
