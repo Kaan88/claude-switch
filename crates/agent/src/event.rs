@@ -1,0 +1,134 @@
+//! What a session tells the window. Plain data: no tokio or oi-kit type crosses into the GUI.
+
+use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageErrorKind};
+use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
+use rmcp::model::Role;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A piece of the assistant's answer. Pieces of one message share `message`.
+    Text { message: String, text: String },
+    /// A piece of the model's reasoning, when the provider sends it.
+    Reasoning { message: String, text: String },
+    /// A tool call, whole (the gateway sends a call's arguments at the end of the turn).
+    ToolCall { message: String, id: String, name: String, input: serde_json::Value },
+    /// A tool's result, or the reason it did not run.
+    ToolResult { id: String, output: String, is_error: bool },
+    /// One model call's token counts.
+    Usage(Usage),
+    /// The turn is over and the session waits for the next message.
+    Idle(End),
+    /// Messages sent while a turn ran that were not sent because the turn was stopped.
+    Unsent(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// All input tokens of the call, cached ones included: the context in use.
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl Usage {
+    pub(crate) fn from_provider(u: &ProviderUsage) -> Usage {
+        let n = |v: Option<i64>| v.unwrap_or(0).max(0) as u64;
+        Usage {
+            input: n(u.usage.input_tokens),
+            output: n(u.usage.output_tokens),
+            cache_read: n(u.usage.cache_read_input_tokens),
+            cache_write: n(u.usage.cache_write_input_tokens),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// The model finished its answer.
+    Done,
+    /// Stopped by the user.
+    Stopped,
+    /// The turn made as many model calls as it may (`Config::max_turns`) and stopped to ask.
+    TurnLimit,
+    /// The model call failed; the text is for the user, never holds the key.
+    Failed { kind: Failure, message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The key was refused.
+    Auth,
+    /// The conversation no longer fits the model: hand over, do not retry.
+    ContextFull,
+    /// Out of credits or usage.
+    Exhausted,
+    Other,
+}
+
+/// The events one streamed message (or piece of one) carries.
+pub(crate) fn from_message(message: &Message, out: &mut Vec<Event>) {
+    let id = message.id.clone().unwrap_or_default();
+    for content in &message.content {
+        match content {
+            MessageContent::Text(t) if message.role == Role::Assistant && !t.text.is_empty() => {
+                out.push(Event::Text { message: id.clone(), text: t.text.clone() })
+            }
+            MessageContent::Thinking(t) if !t.thinking.is_empty() => {
+                out.push(Event::Reasoning { message: id.clone(), text: t.thinking.clone() })
+            }
+            MessageContent::ToolRequest(r) => {
+                let (name, input) = match &r.tool_call {
+                    Ok(call) => {
+                        (call.name.to_string(), serde_json::Value::Object(call.arguments.clone().unwrap_or_default()))
+                    }
+                    Err(e) => (String::new(), serde_json::Value::String(e.to_string())),
+                };
+                out.push(Event::ToolCall { message: id.clone(), id: r.id.clone(), name, input })
+            }
+            MessageContent::ToolResponse(r) => {
+                let (output, is_error) = match &r.tool_result {
+                    Ok(result) => (
+                        result
+                            .content
+                            .iter()
+                            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        result.is_error.unwrap_or(false),
+                    ),
+                    Err(e) => (e.to_string(), true),
+                };
+                out.push(Event::ToolResult { id: r.id.clone(), output, is_error })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// How the turn ended, read from the conversation's last message.
+pub(crate) fn end_of(last: Option<&Message>) -> End {
+    let Some(last) = last else { return End::Done };
+    let Some(kind) = last.error_kind() else { return End::Done };
+    let text: String = last
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            MessageContent::Error(e) => Some(e.message.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if kind == MessageErrorKind::ResourceExhausted && text == oi_kit_agent::max_turns::MAX_TURNS_MESSAGE {
+        return End::TurnLimit;
+    }
+    let kind = match kind {
+        MessageErrorKind::Authentication => Failure::Auth,
+        MessageErrorKind::ContextLengthExceeded => Failure::ContextFull,
+        MessageErrorKind::CreditsExhausted | MessageErrorKind::ResourceExhausted => Failure::Exhausted,
+        // oi-kit gives a 429 that outlasted its retries no kind of its own; its text names it.
+        MessageErrorKind::Other if text.contains("Rate limit exceeded") => Failure::Exhausted,
+        MessageErrorKind::Other => Failure::Other,
+    };
+    End::Failed { kind, message: text }
+}

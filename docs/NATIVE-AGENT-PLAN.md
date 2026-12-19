@@ -1,4 +1,4 @@
-> **Plan (2026-12-19); N0 done, see its outcome in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
+> **Plan (2026-12-19); N0 and N1 done, see their outcomes in section 6.** By Fable, for the owner's aim of replacing OpenCode inside
 > Switch with a native Rust agent, mainly to cut memory. It covers the **first milestone** only.
 > Read against Switch 0.1.29, Goose `d7dcf763` (oi-kit `0.1.0-alpha.17`) and Codex `84bae7cb`, both
 > of 2026-12-18. The estimate and research behind the route are in the owner's project files
@@ -302,6 +302,16 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 - **Owner's PC:** recording the fixtures needs real keys. A small `examples/record.rs` writes one
   with the key and any account id scrubbed; the owner runs it against his gateway, once per
   format (D7).
+- **Outcome (2026-12-19).** `config.rs`, `provider.rs`, `session.rs`, `store.rs`, `event.rs`,
+  `machine.rs` and `fake.rs`; 11 turn tests against the fake in both formats. Differences from the
+  plan: no `Agent` type (a `Session` holds its `Config`); the Chat Completions path is set by hand
+  (`chat/completions`) so that gpt-5 and gpt-6 names do not go to the Responses API; Anthropic's
+  effort goes as a declared request parameter, because oi-kit sends its own only for models its
+  catalogue knows. A login out of usage (429 with "Rate limit exceeded") is its own end,
+  `Failure::Exhausted`. The 409 for another run's calls and the byte-identical tool list need
+  tools, so their tests come with N3. `examples/record.rs` is in; no fixture is recorded yet, and the
+  test that plays `fixtures/<format>/*.sse` passes with none. **Owner's PC:** run it once per
+  format against the gateway and commit the two files.
 
 ### N2. JSONL history (2 days)
 

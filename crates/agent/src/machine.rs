@@ -1,0 +1,31 @@
+//! The pieces of the step list that are Switch's own.
+
+use anyhow::Result;
+use async_trait::async_trait;
+use oi_kit_agent::inference::{InferenceRequestPreparer, PreparedInferenceRequest};
+use oi_kit_agent::operation::InferenceInput;
+use oi_kit_provider_types::conversation::Conversation;
+
+use crate::store::Loaded;
+
+/// Builds each request: our system prompt, the tools the steps offer, nothing else. The prompt is
+/// the same text on every call of a session, so the provider can cache it.
+pub(crate) struct Preparer {
+    pub system: String,
+}
+
+#[async_trait]
+impl InferenceRequestPreparer<Loaded> for Preparer {
+    async fn prepare(
+        &self,
+        _session: &Loaded,
+        _conversation: &Conversation,
+        input: InferenceInput,
+    ) -> Result<PreparedInferenceRequest> {
+        Ok(PreparedInferenceRequest {
+            system_prompt: self.system.clone(),
+            tools: input.tools,
+            additional_messages: Vec::new(),
+        })
+    }
+}

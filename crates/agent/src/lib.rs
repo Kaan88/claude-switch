@@ -1,3 +1,17 @@
-//! The native agent (docs/NATIVE-AGENT-PLAN.md). N0: the dependencies build; nothing is wired yet.
+//! The native agent (docs/NATIVE-AGENT-PLAN.md): a model client over the owner's gateway in two
+//! wire formats, oi-kit's step machine, and a blocking front for the window. No tokio, oi-kit or
+//! rmcp type crosses this crate's public face except through `Session::conversation`.
 
+pub mod config;
+pub mod event;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
+mod machine;
+pub mod provider;
 pub mod runtime;
+pub mod session;
+mod store;
+
+pub use config::{Config, Effort, Format, Secret};
+pub use event::{End, Event, Failure, Usage};
+pub use session::{Session, Wake};
