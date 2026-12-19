@@ -17,11 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::compact::{self, AutoHandover, ContinueIn, HardPoint};
-use claude_switch_core::rollover;
 use claude_switch_core::transcript::{
     BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork, ChatPhase as Phase, Reader,
 };
 use claude_switch_core::{Roots, Session};
+use claude_switch_core::{records, rollover};
 use mdshared_app::job::Job;
 use mdshared_ui::host::Cx;
 
@@ -318,12 +318,9 @@ impl Stamp {
 /// Tells [`Stamp::skill_tail`] from [`Stamp::covered_to`]; no real file has this time (a whole
 /// second: Windows keeps time in 100 ns steps, so a nanosecond would be lost).
 const SKILL_MARK: Duration = Duration::from_secs(1);
-/// The most conversation records a skill's tail may hold: its tool calls, their results, its
-/// closing line. More is the session going on with work.
-const SKILL_TAIL: usize = 12;
 
 /// Whether `file` holds nothing past `len` but bookkeeping and a skill's own tail: assistant
-/// records and user records made only of tool results, at most [`SKILL_TAIL`] of them. A user
+/// records and user records made only of tool results, at most [`records::SKILL_TAIL`] of them. A user
 /// record with text of its own (a real turn), a queued prompt, or a record not complete is not.
 pub(crate) fn covers_skill_tail(file: &std::path::Path, stamp: Stamp) -> bool {
     use std::io::{Read as _, Seek as _};
@@ -337,41 +334,7 @@ pub(crate) fn covers_skill_tail(file: &std::path::Path, stamp: Stamp) -> bool {
     if handle.seek(std::io::SeekFrom::Start(len)).is_err() || handle.take(size - len).read_to_end(&mut bytes).is_err() {
         return false;
     }
-    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
-        return false;
-    }
-    let mut turns = 0;
-    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)) {
-        let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else { return false };
-        if bookkeeping_record(&record) {
-            continue;
-        }
-        let tool_results_only = || {
-            record["message"]["content"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty() && items.iter().all(|item| item["type"] == "tool_result"))
-        };
-        match record["type"].as_str() {
-            Some("assistant") => turns += 1,
-            Some("user") if tool_results_only() => turns += 1,
-            _ => return false,
-        }
-        if turns > SKILL_TAIL {
-            return false;
-        }
-    }
-    true
-}
-
-/// A record Claude Code appends that does not change the conversation.
-fn bookkeeping_record(record: &serde_json::Value) -> bool {
-    let kind = record["type"].as_str().unwrap_or_default();
-    match kind {
-        "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
-        "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
-        "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
-        _ => BOOKKEEPING.contains(&kind),
-    }
+    records::tail_covered(&bytes, true)
 }
 
 pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
@@ -379,37 +342,6 @@ pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
     Some(Stamp(meta.modified().ok()?, meta.len()))
 }
 
-/// Records Claude Code appends to a transcript that do not change the conversation, also while
-/// it is idle (the owner's transcripts show them after the last turn: cost, titles, the last
-/// prompt, hook and turn summaries, the away summary, snapshots, context attachments).
-const BOOKKEEPING: &[&str] = &[
-    "cost-state",
-    "last-prompt",
-    "data-flow-records",
-    "data-flow-incomplete",
-    "atis-latch",
-    "session-owner",
-    "mode",
-    "permission-mode",
-    "tools-used",
-    "custom-title",
-    "ai-title",
-    "agent-name",
-    "summary",
-    "file-history-snapshot",
-    "pr-link",
-    "artifact-comment-monitor",
-    "artifact-autoreact-ledger",
-    "api-request",
-    "api-request-blob",
-    "api-request-shape",
-    "derived-from",
-    "relocated",
-    "frame-link",
-    "bridge-session",
-];
-const BOOKKEEPING_SYSTEM: &[&str] =
-    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
 /// More appended than this since a summary is not read through; it counts as a change.
 const COVER_READ: u64 = 8 * 1024 * 1024;
 
@@ -586,11 +518,9 @@ fn appended_bookkeeping(file: &std::path::Path, from: u64, to: u64) -> Option<bo
     if bytes.len() as u64 != to - from || bytes.last() != Some(&b'\n') {
         return None;
     }
-    Some(
-        bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
-            serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| bookkeeping_record(&record))
-        }),
-    )
+    Some(bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
+        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| records::leaves_conversation(&record))
+    }))
 }
 
 /// The hold while the first reading of a transcript is not finished (review F34).
@@ -4614,9 +4544,13 @@ ROLLOVER: READY",
             serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
                 "input": {"command": "claude-switch compact --open"}}]}}),
             serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}),
-            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
-                "input": {"command": "rm handover.tmp"}}]}}),
-            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": ""}]}}),
+            serde_json::json!({"type": "api-request-route", "provider": "p", "credential": "c"}),
+            serde_json::json!({"type": "call-started", "toolUseId": "rm", "name": "Bash",
+                "input": {"command": "rm handover.tmp"}}),
+            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "rm",
+                "name": "Bash", "input": {"command": "rm handover.tmp"}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "rm",
+                "content": ""}]}}),
             serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Handed over."}]}}),
             serde_json::json!({"type": "system", "subtype": "turn_duration"}),
             serde_json::json!({"type": "cost-state"}),
@@ -4636,7 +4570,7 @@ ROLLOVER: READY",
         long.truncate(
             text.len() - line(serde_json::json!({"type": "user", "message": {"content": "one more thing"}})).len(),
         );
-        for _ in 0..SKILL_TAIL {
+        for _ in 0..records::SKILL_TAIL {
             long.push_str(&line(serde_json::json!({"type": "assistant", "message": {"content": "more work"}})));
         }
         std::fs::write(&file, &long).unwrap();
@@ -4933,6 +4867,8 @@ ROLLOVER: READY",
             r#"{"type":"file-history-snapshot","snapshot":{}}"#,
             r#"{"type":"attachment","attachment":{"type":"prompt_snapshot"}}"#,
             r#"{"type":"queue-operation","operation":"remove"}"#,
+            r#"{"type":"api-request-route","provider":"p","credential":"c"}"#,
+            r#"{"type":"repl-mode","replMode":true}"#,
         ] {
             append(&file, &format!("{record}\n"));
             assert!(covers(&file, sampled), "{record}");
@@ -4953,6 +4889,8 @@ ROLLOVER: READY",
             r#"{"type":"system","subtype":"compact_boundary"}"#,
             r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"x"}}"#,
             r#"{"type":"something-new"}"#,
+            r#"{"type":"call-started","toolUseId":"t","name":"Bash","input":{}}"#,
+            r#"{"type":"file-history-delta","messageId":"m","backup":{}}"#,
             r#"{"no":"type"}"#,
             "not json",
         ] {

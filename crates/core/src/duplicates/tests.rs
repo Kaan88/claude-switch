@@ -924,3 +924,45 @@ fn a_transcript_file_link_counts_for_ambiguity_and_stays_out_of_the_index() {
     let (ambiguous, partial) = crate::sessions::ambiguous_transcript_ids(&cfg);
     assert!(!partial && ambiguous.contains(ORIGINAL));
 }
+
+/// Claude Code's newer bookkeeping (2.1.340 to 2.1.353) does not keep a copy, and the announcement
+/// of a call does only when the call's own message is not there.
+#[test]
+fn newer_bookkeeping_is_ignored_and_a_call_without_its_message_keeps_the_candidate() {
+    let (_t, long, short) = pair("dup-newer-records");
+    let base = std::fs::read_to_string(&short).unwrap();
+    let entries = vec![entry("long", "main", &long), entry("short", "main", &short)];
+    let found = |extra: &str| {
+        put(&short, &format!("{base}{extra}"));
+        old(&short);
+        scan(&entries, &none(), crate::modified_ms(&long) + QUIET_MS + 1000).len()
+    };
+    assert_eq!(found(""), 1);
+    for kind in ["api-request-route", "repl-mode", "denial-counts", "history-suppression"] {
+        assert_eq!(found(&format!("{{\"type\":\"{kind}\"}}\n")), 1, "{kind}");
+    }
+    for unheard in [
+        r#"{"type":"call-started","toolUseId":"t","name":"Bash","input":{"command":"ls"}}"#,
+        r#"{"type":"file-history-delta","messageId":"gone","backup":{}}"#,
+        r#"{"type":"continued-in","continuedInSessionId":"x"}"#,
+        r#"{"type":"something-new"}"#,
+    ] {
+        assert_eq!(found(&format!("{unheard}\n")), 0, "{unheard}");
+    }
+
+    // With their own message, both are only announcements: the message itself is compared.
+    let call = |tag: &str| {
+        let use_ = json!([{"type":"tool_use","id":"t","name":"Edit","input":{"file_path":"a.txt"}}]);
+        format!("{}\n", record("assistant", use_, &format!("{tag}-call"), "2026-12-01T11:00:00Z"))
+    };
+    let whole = std::fs::read_to_string(&long).unwrap();
+    put(&long, &format!("{whole}{}{}", call("long"), lines("later", 1)));
+    old(&long);
+    let announced = |input: &str| {
+        call("short")
+            + &format!("{{\"type\":\"call-started\",\"toolUseId\":\"t\",\"input\":{{\"file_path\":\"{input}\"}}}}\n")
+            + "{\"type\":\"file-history-delta\",\"messageId\":\"short-call\",\"backup\":{}}\n"
+    };
+    assert_eq!(found(&announced("a.txt")), 1);
+    assert_eq!(found(&announced("b.txt")), 0, "it ran with another input than its message says");
+}

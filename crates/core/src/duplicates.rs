@@ -5,7 +5,8 @@
 //! `account_copy`). Every non-blank line of a transcript is parsed: only an explicit allow-list of
 //! bookkeeping records may be ignored; every conversation-carrying record (`user`, `assistant`,
 //! `attachment`, conversation/displayed `system` records including `away_summary`, `local_command`,
-//! `stop_hook_summary`, `informational` and `task_notification`, and `queue-operation` enqueues)
+//! `stop_hook_summary`, `informational` and `task_notification`, and `queue-operation` enqueues;
+//! [`crate::records`] says which is which)
 //! is compared as a whole JSON record. Working folders and links between records are compared
 //! separately using folder paths and a mapping of record UUIDs. Any malformed
 //! line, unknown record type, oversized file, unreadable file, mid-read edit, ambiguous session id
@@ -40,6 +41,7 @@ use ring::digest::{Context, SHA256};
 
 pub mod hidden;
 
+use crate::records::{self, Calls};
 use crate::util::reparse as is_reparse;
 
 /// A transcript changed this recently may still be written to: it is left out.
@@ -62,53 +64,6 @@ const RECORD_LINKS: [&str; 5] = [
     "sourceToolAssistantUUID", // The assistant record that produced a tool call.
     "leafUuid",                // The kept leaf of a rewind.
     "cutUuid",                 // The record cut off by a rewind.
-];
-
-/// Allow-listed bookkeeping record types that carry no conversation data and may be ignored.
-/// Every other record type is either compared whole (less [`PER_COPY_FIELDS`]) or rejected as
-/// unknown (keep).
-const BOOKKEEPING: &[&str] = &[
-    "progress",
-    "summary",
-    "ai-title",
-    "agent-name",
-    "cost-state",
-    "data-flow-records",
-    "data-flow-incomplete",
-    "atis-latch",
-    "session-owner",
-    "mode",
-    "permission-mode",
-    "tools-used",
-    "file-history-snapshot",
-    "pr-link",
-    "artifact-comment-monitor",
-    "artifact-autoreact-ledger",
-    "api-request",
-    "api-request-blob",
-    "api-request-shape",
-    "derived-from",
-    "relocated",
-    "frame-link",
-    "bridge-session",
-];
-
-/// Allow-listed `system` record subtypes that carry only timing/bookkeeping and are never shown.
-const BOOKKEEPING_SYSTEM: &[&str] = &["turn_duration"];
-
-/// Known `system` record subtypes that carry conversation or user-visible data (recaps, local
-/// command output, hook errors, notices, compaction boundaries, task notifications, API errors)
-/// and must be compared whole rather than skipped. Any other `system` subtype is unknown (keep).
-const CONVERSATION_SYSTEM: &[&str] = &[
-    "away_summary",
-    "local_command",
-    "stop_hook_summary",
-    "informational",
-    "compact_boundary",
-    "microcompact_boundary",
-    "task_notification",
-    "api_error",
-    "permission_retry",
 ];
 
 /// What a listed session is.
@@ -227,6 +182,7 @@ pub struct Transcript {
     pub note: Option<Note>,
     /// True once the session's opening human message (or an assistant turn) has been seen.
     opening_seen: bool,
+    calls: Calls,
 }
 
 #[derive(Clone, Debug)]
@@ -306,6 +262,10 @@ pub(crate) fn read_within(id: &str, key: FileKey, max: u64, cancelled: impl Fn()
             return None;
         }
     }
+    // A call only its announcement tells of: no other session can be shown to hold it.
+    if !t.calls.all_recorded() {
+        return None;
+    }
     // Written to or replaced while it was read: discard rather than risk an inconsistent view.
     let same_handle = crate::sessions::Stamp::of_file(&f) == Some(before);
     let path_meta = std::fs::symlink_metadata(&t.key.file).ok()?;
@@ -334,7 +294,8 @@ impl Transcript {
         if let Some(uuid) = &uuid {
             self.repeated_uuid |= !self.uuids.insert(Arc::clone(uuid));
         }
-        if is_bookkeeping(kind, v) {
+        self.calls.add(v);
+        if is_bookkeeping(v) {
             return true;
         }
         let Some(digest) = record_digest(v) else { return false };
@@ -425,12 +386,10 @@ impl Transcript {
     }
 }
 
-fn is_bookkeeping(kind: &str, v: &Value) -> bool {
-    match kind {
-        "system" => v["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
-        "queue-operation" => matches!(v["operation"].as_str(), Some("remove" | "dequeue" | "popAll")),
-        _ => BOOKKEEPING.contains(&kind),
-    }
+/// Records a copy need not hold: bookkeeping, and announcements of calls whose own messages are
+/// compared ([`Calls`] makes sure there is one for each).
+fn is_bookkeeping(v: &Value) -> bool {
+    matches!(records::kind(v), records::Kind::Bookkeeping | records::Kind::Running)
 }
 
 /// True when a user message's `content` holds a non-text human attachment block (e.g. an image or
@@ -477,10 +436,7 @@ fn record_digest(v: &Value) -> Option<[u8; 32]> {
     let recognized = match v["type"].as_str()? {
         "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
         "attachment" => !v["attachment"].is_null(),
-        "system" => v["subtype"].as_str().is_some_and(|s| CONVERSATION_SYSTEM.contains(&s)),
-        "queue-operation" => v["operation"].as_str() == Some("enqueue"),
-        "custom-title" | "last-prompt" | "agent-setting" => true,
-        _ => false,
+        _ => matches!(records::kind(v), records::Kind::Conversation | records::Kind::Aside),
     };
     if !recognized {
         return None;
@@ -492,10 +448,10 @@ fn record_digest(v: &Value) -> Option<[u8; 32]> {
 
 /// Account forks preserve identity and links. Include the fields that the
 /// duplicate matcher checks separately, even on records without a UUID.
-/// Only known bookkeeping can be skipped. Unknown or invalid records fail proof.
+/// Only known bookkeeping can be skipped (and an announced call, which [`Calls`] looks up).
+/// Unknown or invalid records fail proof.
 pub(crate) fn fork_digest(v: &Value) -> Result<Option<[u8; 32]>, ()> {
-    let kind = v["type"].as_str().ok_or(())?;
-    if is_bookkeeping(kind, v) {
+    if is_bookkeeping(v) {
         return Ok(None);
     }
     let mut h = Context::new(&SHA256);
@@ -531,6 +487,13 @@ fn hash_record(v: &Value, h: &mut Context) {
 
 /// Hashes a JSON value with its objects' keys in sorted order, so two copies written with keys in
 /// another order still match.
+/// A digest of `v` that does not depend on the order of its keys.
+pub(crate) fn value_digest(v: &Value) -> [u8; 32] {
+    let mut h = Context::new(&SHA256);
+    hash_value(v, &mut h);
+    finish_sha256(h)
+}
+
 fn hash_value(v: &Value, h: &mut Context) {
     match v {
         Value::Null => h.update(&[0]),

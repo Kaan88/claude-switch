@@ -97,50 +97,6 @@ pub struct Coverage {
 
 /// More appended than this since a summary is not read through; it counts as a change.
 const COVER_READ: u64 = 8 * 1024 * 1024;
-/// Maximum conversation records allowed in a skill-initiated handover's own closing tail.
-const SKILL_TAIL: usize = 12;
-
-/// Records Claude Code appends to a transcript that do not change the conversation.
-const BOOKKEEPING: &[&str] = &[
-    "cost-state",
-    "last-prompt",
-    "data-flow-records",
-    "data-flow-incomplete",
-    "atis-latch",
-    "session-owner",
-    "mode",
-    "permission-mode",
-    "tools-used",
-    "custom-title",
-    "ai-title",
-    "agent-name",
-    "summary",
-    "file-history-snapshot",
-    "pr-link",
-    "artifact-comment-monitor",
-    "artifact-autoreact-ledger",
-    "api-request",
-    "api-request-blob",
-    "api-request-shape",
-    "derived-from",
-    "relocated",
-    "frame-link",
-    "bridge-session",
-];
-
-const BOOKKEEPING_SYSTEM: &[&str] =
-    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
-
-/// True when `record` is a bookkeeping entry Claude Code appends without adding conversation.
-pub fn bookkeeping_record(record: &Value) -> bool {
-    let kind = record["type"].as_str().unwrap_or_default();
-    match kind {
-        "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
-        "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
-        "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
-        _ => BOOKKEEPING.contains(&kind),
-    }
-}
 
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -166,39 +122,6 @@ fn sha256_prefix(file: &mut File, len: u64) -> Option<String> {
         remaining -= n as u64;
     }
     Some(hex_lower(ctx.finish().as_ref()))
-}
-
-fn verify_tail(bytes: &[u8], skill_tail: bool) -> bool {
-    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
-        return false;
-    }
-    let mut turns = 0usize;
-    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)) {
-        let Ok(record) = serde_json::from_slice::<Value>(line) else { return false };
-        if !record.is_object() {
-            return false;
-        }
-        if bookkeeping_record(&record) {
-            continue;
-        }
-        if !skill_tail {
-            return false;
-        }
-        let tool_results_only = || {
-            record["message"]["content"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty() && items.iter().all(|item| item["type"] == "tool_result"))
-        };
-        match record["type"].as_str() {
-            Some("assistant") => turns += 1,
-            Some("user") if tool_results_only() => turns += 1,
-            _ => return false,
-        }
-        if turns > SKILL_TAIL {
-            return false;
-        }
-    }
-    true
 }
 
 impl Coverage {
@@ -265,7 +188,7 @@ impl Coverage {
         if tail.len() as u64 != tail_len {
             return Err(KeepReason::OriginalUnverifiable);
         }
-        if !verify_tail(&tail, self.skill_tail) {
+        if !crate::records::tail_covered(&tail, self.skill_tail) {
             return Err(KeepReason::OriginalChanged);
         }
         let same_handle = Stamp::of_file(&f) == Some(before);
@@ -336,30 +259,6 @@ pub struct Report {
     pub failed: Vec<Failed>,
 }
 
-/// Non-conversation record types that do not count as new user/assistant turns.
-const NON_CONVERSATION: &[&str] = &[
-    "progress",
-    "summary",
-    "ai-title",
-    "agent-name",
-    "cost-state",
-    "file-history-snapshot",
-    "turn_duration",
-    "custom-title",
-    "last-prompt",
-    "agent-setting",
-    "session-owner",
-    "derived-from",
-];
-
-fn is_non_conversation(kind: &str, v: &Value) -> bool {
-    match kind {
-        "system" => matches!(v["subtype"].as_str(), Some("turn_duration" | "bridge_status")),
-        "queue-operation" => matches!(v["operation"].as_str(), Some("remove" | "dequeue" | "popAll")),
-        _ => NON_CONVERSATION.contains(&kind),
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Turns {
     first_turn_ms: Option<i64>,
@@ -398,8 +297,9 @@ fn read_turns(file: &Path) -> Option<Turns> {
         if !v.is_object() {
             return None;
         }
-        let kind = v.get("type").and_then(Value::as_str)?;
-        if is_non_conversation(kind, &v) {
+        v.get("type").and_then(Value::as_str)?;
+        // Only a turn shows that a session was started: other records carry a time too.
+        if !crate::records::is_turn(&v) {
             continue;
         }
         if let Some(at) = v["timestamp"].as_str().and_then(crate::transcript::timestamp_ms) {

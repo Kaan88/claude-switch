@@ -432,3 +432,42 @@ fn cycle_in_marks_does_not_loop_or_recycle_without_ended_successor() {
     assert!(p.ready.is_empty());
     let _ = Path::new("");
 }
+
+/// Claude Code 2.1.340 and later write these after the last turn; a call that began after the
+/// handover, and a record nobody has classified, still keep the original.
+#[test]
+fn newer_bookkeeping_after_the_handover_recycles_and_a_started_call_keeps() {
+    for (extra, goes) in [
+        (json!({"type":"api-request-route","provider":"p","credential":"c"}), true),
+        (json!({"type":"repl-mode","replMode":true}), true),
+        (json!({"type":"call-started","toolUseId":"t","name":"Bash","input":{}}), false),
+        (json!({"type":"file-history-delta","messageId":"m","backup":{}}), false),
+        (json!({"type":"continued-in","continuedInSessionId":"x"}), false),
+        (json!({"type":"something-new"}), false),
+    ] {
+        let f = Fixture::new("ho-newer-records");
+        let first = turn("user", "u1", "2026-12-14T10:00:00Z");
+        let orig = f.write_session(A, std::slice::from_ref(&first));
+        let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+        let mut marks = Marks::default();
+        link_covered(&mut marks, &orig, B);
+        f.write_session(A, &[first, extra.to_string()]);
+        let plan = plan(&f.config, &[orig, succ], &marks, &set(&[]), &set(&[]), &set(&[]));
+        assert_eq!(plan.ready.len(), usize::from(goes), "{extra}");
+        assert!(goes || plan.kept[0].reason == KeepReason::OriginalChanged, "{extra}");
+    }
+}
+
+/// A successor that holds only records with a time, and no turn, was never started.
+#[test]
+fn records_with_a_time_but_no_turn_do_not_start_a_successor() {
+    let f = Fixture::new("ho-no-turn");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let dated = ["api-request", "call-started", "something-new"].map(|kind| bookkeeping(kind, "2026-12-14T10:02:00Z"));
+    let succ = f.write_session(B, &dated);
+    let mut marks = Marks::default();
+    link_covered(&mut marks, &orig, B);
+    let plan = plan(&f.config, &[orig, succ], &marks, &set(&[]), &set(&[]), &set(&[]));
+    assert!(plan.ready.is_empty());
+    assert_eq!(plan.kept[0].reason, KeepReason::SuccessorNeverStarted);
+}

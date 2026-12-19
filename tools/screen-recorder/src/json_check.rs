@@ -8,7 +8,8 @@
 //! recorder stream-check <dir> [report.md]
 //!     Every `recorder stream` recording in `dir` (`<script>.jsonl` with its `.stdin.jsonl`) read
 //!     by the app's parser and state machine, and checked against its script's expectations.
-//!     Exit 1 when one fails, 2 when there is nothing to check.
+//!     Also the transcripts copied beside them, for record types Switch has not classified
+//!     (`records`). Exit 1 when one fails, 2 when there is nothing to check.
 
 use claude_switch_stream::compat;
 use std::path::Path;
@@ -83,6 +84,14 @@ pub fn stream_check(args: &[String]) -> i32 {
             let unknown: Vec<&str> = replay.unknown.iter().map(String::as_str).collect();
             report.push(format!("  - line types the parser does not know: {}", unknown.join(", ")));
         }
+    }
+    let files: Vec<_> = crate::records::transcripts(dir)
+        .into_iter()
+        .filter(|p| p.to_string_lossy().ends_with(".transcript.jsonl"))
+        .collect();
+    for (record, count) in crate::records::unclassified(&files) {
+        failed += 1;
+        report.push(format!("- transcript record type Switch does not know: `{}` ({count})", record.replace('`', "'")));
     }
     let text = report.join("\n") + "\n";
     print!("{text}");

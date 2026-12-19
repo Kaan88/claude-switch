@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sessions written by newer Claude Code versions (2.1.340 and later) are handled as before again: their new bookkeeping records no longer make a finished handover summary count as out of date, keep a handed-over original from being cleaned up, hide a session from **Clean up duplicates…** or leave an account copy unverified. A tool call that began and never finished still counts as a change.
+
 ## 0.1.29 (2026-12-18)
 
 - With Claude Workers in CLI mode, the Claude Code update check now also checks the Workers bridge copy OpenCode runs (`bridge\opencode-v1\workers-bridge.exe`, registered as `cliworkers` in OpenCode's config): it must carry the reader checked with the new version, as the Claude bridges must, or the update waits and the notice names it. Not registered, or Print JSON mode, is not checked.

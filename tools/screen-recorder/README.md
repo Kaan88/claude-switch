@@ -102,7 +102,8 @@ the timeline, with every bell and title.
 package whose `claudeCodeVersion` is that version. Free, no model call; exit 1 when one is missing.
 `stream-check` reads every `recorder stream` recording in a folder with the app's own parser and
 state machine (`claude_switch_stream::compat`) and checks each script's expectations
-(`compat::expected`); exit 1 when one fails. `.github/workflows/cli-compat.yml` runs both for a
+(`compat::expected`), and the transcripts copied beside them (`<name>.transcript.jsonl`) for record types
+Switch has not classified; exit 1 when one fails. `.github/workflows/cli-compat.yml` runs both for a
 new Claude Code version, after the screen check, and the version's issue lists what failed.
 
 ## Stream recordings (`recorder stream`)
@@ -322,9 +323,20 @@ its lines in the prompt history, and a small file in `shell-snapshots` per sessi
 
 The recordings and `report.md` (the summary again, with a table of the scripts) and `summary.json`
 go to a new folder under `%LOCALAPPDATA%\claude-switch-cli-compat\runs` (the newest five are kept);
-the path is printed at the end. Exit code 0: every state reads as expected; 1: some do not; 2: the
-check could not run. Output that is not a terminal, or `-Plain`, gives plain lines instead of the
+the path is printed at the end. Exit code 0: every state reads as expected; 1: some do not, or a
+transcript holds a record type Switch does not know; 2: the check could not run. Output that is not a terminal, or `-Plain`, gives plain lines instead of the
 screen: `ok        idle/start`, `MISMATCH  two/second  kind: expected "permission", got "…"`.
+
+**Record types.** At the end of a run every session transcript it wrote is read for record types that
+`crates/core/src/records.rs` does not name. Switch takes such a record for a change of the
+conversation, so handover summaries go stale and sessions are not cleaned up; the check fails (exit
+1, `UNKNOWN   transcript record type "…"`, its own part of the report) so that this is seen with the
+version that brings it. Find out what writes the record, then give it a kind there: bookkeeping only
+when it can never hold or announce part of the conversation. The scripts do not use every feature,
+so also look over an account's real sessions now and then (it prints type names and counts, nothing
+else):
+
+    $REC records %USERPROFILE%\.claude\projects\<project> ...
 
 ### In GitHub Actions
 

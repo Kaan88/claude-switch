@@ -656,6 +656,47 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_need_not_hold_bookkeeping_or_the_announcement_of_a_recorded_call() {
+        use serde_json::json;
+        let dir = crate::testing::Scratch::created("fork-records");
+        let (original, copy) = (dir.join("old.jsonl"), dir.join("new.jsonl"));
+        let call = |id: &str| {
+            json!({"type":"assistant","uuid":"a","parentUuid":"u","sessionId":id,"message":{"content":[
+                {"type":"tool_use","id":"t","name":"Write","input":{"file_path":"a.txt"}}]}})
+        };
+        let user =
+            |id: &str| json!({"type":"user","uuid":"u","parentUuid":null,"sessionId":id,"message":{"content":"go"}});
+        let started = json!({"type":"call-started","toolUseId":"t","name":"Write","input":{"file_path":"a.txt"}});
+        let unheard = json!({"type":"call-started","toolUseId":"t2","name":"Write","input":{"file_path":"b.txt"}});
+        let fork = json!({"type":"derived-from","sessionId":"new","sessions":[{"id":"old","via":"fork"}]});
+        let verify = |extra: &[serde_json::Value]| {
+            let mut records = vec![owner("a"), user("old")];
+            records.extend_from_slice(extra);
+            records.push(call("old"));
+            write(&original, &records);
+            write(&copy, &[owner("b"), fork.clone(), user("new"), call("new")]);
+            let before = stamp(&original).unwrap();
+            let request = Requested {
+                original: "old".into(),
+                copy: "new".into(),
+                from: "a".into(),
+                to: "b".into(),
+                before,
+                checked: None,
+            };
+            verified_copy(&original, &copy, Some(&request)) == Some(Verification::Complete(before))
+        };
+        assert!(verify(&[
+            json!({"type":"api-request-route","provider":"p","credential":"c"}),
+            json!({"type":"repl-mode","replMode":true}),
+            json!({"type":"file-history-delta","messageId":"a","backup":{}}),
+            started.clone(),
+        ]));
+        assert!(!verify(&[started, unheard]), "a call whose own message never came");
+        assert!(!verify(&[json!({"type":"something-new"})]));
+    }
+
+    #[test]
     fn only_the_requested_fork_with_the_right_history_and_owners_can_be_adopted() {
         let dir = crate::testing::Scratch::created("account-fork");
         let original = dir.join("old.jsonl");
