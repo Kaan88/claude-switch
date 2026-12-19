@@ -1427,6 +1427,13 @@ mod tests {
                     _ => continue,
                 };
                 let control = page.form.control_rect(row);
+                if let (Row::Text { value, .. }, true) = (item, control.w == 0.0) {
+                    // Read only: the value beside its label, both whole.
+                    let both = p.measure(Face::Ui, 13.5, label) + p.measure(Face::Ui, 13.0, value) + 12.0;
+                    let room = page.form.rect_of_row(row).w - 28.0;
+                    assert!(both <= room, "{w}: {label}: {value} ({both} in {room})");
+                    continue;
+                }
                 let room = (control.x - page.form.rect_of_row(row).x - 28.0).max(40.0);
                 assert!(p.measure(Face::Ui, 13.5, label) <= room, "{w}: {label}");
                 assert!(p.measure(Face::Ui, 11.5, help) <= room, "{w}: {label}: {help} (room {room})");
