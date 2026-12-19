@@ -9,10 +9,14 @@
 //!
 //! Saved rules (roadmap M2 P1) are listed under the endpoints, each with Remove: what "Always"
 //! saved, for one folder or every folder.
+//!
+//! MCP servers (roadmap M4 A4, E5) follow: Switch's own list, copied once from OpenCode's local
+//! servers, each with a switch and Remove; a form to add one; and the projects' `.mcp.json` servers
+//! that `/mcp allow` let run, each with Remove.
 use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row};
-use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel, NativeRuleKind, valid_env};
+use claude_switch_core::config::{Endpoint, NativeFormat, NativeMcpServer, NativeModel, NativeRuleKind, valid_env};
 use mdshared_app::job::Job;
 use mdshared_ui::settings::Value;
 
@@ -42,6 +46,19 @@ const MODEL: u32 = 20;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
 const RULE: u32 = 13700;
 const SHOWN_RULES: usize = 300;
+/// An MCP server's rows: `MCP_FIRST + MCP_STRIDE * place + part`, up to `SHOWN_MCP`.
+const MCP_FIRST: u32 = 14400;
+const MCP_STRIDE: u32 = 10;
+const SHOWN_MCP: usize = 64;
+const MCP_ON: u32 = 0;
+const MCP_REMOVE: u32 = 1;
+pub(super) const NEW_MCP_NAME: u32 = 15090;
+pub(super) const NEW_MCP_COMMAND: u32 = 15091;
+pub(super) const ADD_MCP: u32 = 15092;
+pub(super) const IMPORT_MCP: u32 = 15093;
+/// An allowed project server's Remove: `ALLOWED + its place`.
+const ALLOWED: u32 = 15100;
+const SHOWN_ALLOWED: usize = 300;
 
 /// What a worker thread brings back for one endpoint.
 enum Done {
@@ -64,6 +81,11 @@ pub(crate) struct Read {
     model_notes: HashMap<String, String>,
     /// What the last test said, by endpoint name.
     notes: HashMap<String, String>,
+    /// The new MCP server's fields as typed.
+    new_mcp_name: String,
+    new_mcp_command: String,
+    /// What the last MCP add or import said.
+    mcp_note: Option<String>,
     /// The running read or test: the endpoint's name and its job.
     job: Option<(String, Job<Done>)>,
 }
@@ -75,7 +97,10 @@ impl std::fmt::Debug for Read {
 }
 
 pub(super) fn owns(id: u32) -> bool {
-    (NEW_NAME..LAST).contains(&id) || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
+    (NEW_NAME..LAST).contains(&id)
+        || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
+        || (MCP_FIRST..=IMPORT_MCP).contains(&id)
+        || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
 }
 
 /// The endpoint and the part of it an id stands for.
@@ -184,7 +209,170 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::action(ADD, "The endpoint above", "Add"),
     ]);
     rows.extend(rule_rows(st));
+    rows.extend(mcp_rows(st));
     rows
+}
+
+/// Switch's MCP servers, the form for a new one, and the projects' servers allowed to run.
+fn mcp_rows(st: &AppState) -> Vec<Row> {
+    let agent = &st.config.native_agent;
+    let page = &st.native_page;
+    let mut rows = vec![Row::header("MCP servers")];
+    if agent.mcp.is_empty() {
+        rows.push(Row::header("None yet: add one below, or copy OpenCode's"));
+    }
+    for (i, s) in agent.mcp.iter().enumerate().take(SHOWN_MCP) {
+        let line = std::iter::once(s.command.as_str()).chain(s.args.iter().map(String::as_str)).collect::<Vec<_>>();
+        rows.push(Row::toggle(mcp_id(i, MCP_ON), s.name.clone(), s.enabled).help(line.join(" ")));
+        rows.push(Row::action(mcp_id(i, MCP_REMOVE), format!("The server {}", s.name), "Remove"));
+    }
+    rows.extend([
+        Row::text(NEW_MCP_NAME, "Name", page.new_mcp_name.clone()).placeholder("browse"),
+        Row::text(NEW_MCP_COMMAND, "Command", page.new_mcp_command.clone())
+            .placeholder("npx -y some-mcp-server")
+            .help("Its tools ask before they run."),
+        Row::action(ADD_MCP, page.mcp_note.clone().unwrap_or_else(|| "The server above".into()), "Add"),
+        Row::action(IMPORT_MCP, "OpenCode's local servers not in this list", "Copy"),
+        Row::header("Allowed from projects' .mcp.json"),
+    ]);
+    if agent.mcp_allowed.is_empty() {
+        rows.push(Row::header("None yet: /mcp allow NAME in a native tab adds one"));
+    }
+    for (i, a) in agent.mcp_allowed.iter().enumerate().take(SHOWN_ALLOWED) {
+        rows.push(Row::action(ALLOWED + i as u32, a.name.clone(), "Remove").help(format!("In {}", a.folder)));
+    }
+    rows.push(Row::header("Native tabs start these with their next session"));
+    rows
+}
+
+fn mcp_id(index: usize, part: u32) -> u32 {
+    MCP_FIRST + MCP_STRIDE * index as u32 + part
+}
+
+/// A command line as words: spaces split it, double quotes keep spaces in one word.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut any) = (false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    out.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            c => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(word);
+    }
+    out
+}
+
+fn add_mcp(st: &mut AppState) {
+    let name = st.native_page.new_mcp_name.trim().to_owned();
+    let line = words(&st.native_page.new_mcp_command);
+    let agent = &mut st.config.native_agent;
+    let note = if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        "Name: letters, digits, - and _ only"
+    } else if agent.mcp.iter().any(|s| s.name == name) {
+        "A server has that name already"
+    } else if line.is_empty() {
+        "Type the command that starts it"
+    } else if agent.mcp.len() >= SHOWN_MCP {
+        "The list is full"
+    } else {
+        let mut line = line.into_iter();
+        let command = line.next().unwrap_or_default();
+        agent.mcp.push(NativeMcpServer { name, command, args: line.collect(), env: Vec::new(), enabled: true });
+        st.native_page.new_mcp_name.clear();
+        st.native_page.new_mcp_command.clear();
+        st.native_page.mcp_note = None;
+        save(st);
+        return;
+    };
+    st.native_page.mcp_note = Some(note.to_owned());
+}
+
+fn import_mcp(st: &mut AppState) {
+    let crate::source::Source::Real(roots) = &st.source else {
+        st.native_page.mcp_note = Some("The demo has no OpenCode settings".into());
+        return;
+    };
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+    let custom = std::env::var_os("OPENCODE_CONFIG").map(std::path::PathBuf::from);
+    let files = claude_switch_core::bridge::folders::opencode_files(&roots.home, xdg.as_deref(), custom.as_deref());
+    let agent = &mut st.config.native_agent;
+    let mut added = 0;
+    for s in claude_switch_core::config::opencode_mcp(&files) {
+        if agent.mcp.len() < SHOWN_MCP && !agent.mcp.iter().any(|x| x.name == s.name) {
+            agent.mcp.push(s);
+            added += 1;
+        }
+    }
+    agent.mcp_imported = true;
+    st.native_page.mcp_note = Some(match added {
+        0 => "Copied none: nothing new in OpenCode's".to_owned(),
+        1 => "Copied 1 server from OpenCode's".to_owned(),
+        n => format!("Copied {n} servers from OpenCode's"),
+    });
+    save(st);
+}
+
+/// A change or a press in the MCP part. False when the page needs no rebuild (typing).
+fn mcp_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
+    match (id, value) {
+        (NEW_MCP_NAME, Some(Value::Text(t))) => {
+            st.native_page.new_mcp_name = t;
+            false
+        }
+        (NEW_MCP_COMMAND, Some(Value::Text(t))) => {
+            st.native_page.new_mcp_command = t;
+            false
+        }
+        (ADD_MCP, None) => {
+            add_mcp(st);
+            true
+        }
+        (IMPORT_MCP, None) => {
+            import_mcp(st);
+            true
+        }
+        (id, None) if (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) => {
+            let i = (id - ALLOWED) as usize;
+            if i < st.config.native_agent.mcp_allowed.len() {
+                st.config.native_agent.mcp_allowed.remove(i);
+                save(st);
+            }
+            true
+        }
+        (id, value) if (MCP_FIRST..MCP_FIRST + MCP_STRIDE * SHOWN_MCP as u32).contains(&id) => {
+            let (i, part) = (((id - MCP_FIRST) / MCP_STRIDE) as usize, (id - MCP_FIRST) % MCP_STRIDE);
+            let servers = &mut st.config.native_agent.mcp;
+            if i >= servers.len() {
+                return false;
+            }
+            match (part, value) {
+                (MCP_ON, Some(Value::Bool(on))) => servers[i].enabled = on,
+                (MCP_REMOVE, None) => {
+                    servers.remove(i);
+                }
+                _ => return false,
+            }
+            save(st);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The saved rules, newest last, each with Remove.
@@ -236,6 +424,13 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             return;
         }
         (ADD, None) => add(st),
+        (id, value)
+            if (MCP_FIRST..=IMPORT_MCP).contains(&id) || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id) =>
+        {
+            if !mcp_change(st, id, value) {
+                return;
+            }
+        }
         (id, None) if (RULE..RULE + SHOWN_RULES as u32).contains(&id) => {
             let i = (id - RULE) as usize;
             if i >= st.config.native_agent.rules.len() {
@@ -539,6 +734,40 @@ mod tests {
         assert_eq!(st.config.native_agent.endpoints[0].format, NativeFormat::OpenAi);
         apply(&mut st, id(0, REMOVE), None);
         assert!(st.config.native_agent.endpoints.is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_are_added_switched_and_removed_and_allowed_ones_removed() {
+        let mut st = demo();
+        let add = |st: &mut AppState, name: &str, command: &str| {
+            apply(st, NEW_MCP_NAME, Some(Value::Text(name.into())));
+            apply(st, NEW_MCP_COMMAND, Some(Value::Text(command.into())));
+            apply(st, ADD_MCP, None);
+        };
+        add(&mut st, "bad name", "x");
+        assert!(st.config.native_agent.mcp.is_empty());
+        add(&mut st, "files", r#"npx -y "server with space" /tmp"#);
+        let s = &st.config.native_agent.mcp[0];
+        assert_eq!((s.name.as_str(), s.command.as_str()), ("files", "npx"));
+        assert_eq!(s.args, ["-y", "server with space", "/tmp"]);
+        assert!(s.enabled);
+        add(&mut st, "files", "other");
+        assert_eq!(st.config.native_agent.mcp.len(), 1, "names are unique");
+        apply(&mut st, mcp_id(0, MCP_ON), Some(Value::Bool(false)));
+        assert!(!st.config.native_agent.mcp[0].enabled);
+        apply(&mut st, mcp_id(0, MCP_REMOVE), None);
+        assert!(st.config.native_agent.mcp.is_empty());
+        assert!(owns(mcp_id(SHOWN_MCP - 1, MCP_REMOVE)) && owns(IMPORT_MCP) && owns(ALLOWED));
+        // No overlap with the endpoints' rows.
+        assert!(id(15, REMOVE) < MCP_FIRST && RULE + SHOWN_RULES as u32 <= MCP_FIRST);
+
+        st.config.native_agent.mcp_allowed.push(claude_switch_core::config::AllowedMcp {
+            folder: "/p".into(),
+            name: "x".into(),
+            fingerprint: "f".into(),
+        });
+        apply(&mut st, ALLOWED, None);
+        assert!(st.config.native_agent.mcp_allowed.is_empty());
     }
 
     #[test]
