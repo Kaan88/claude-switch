@@ -129,7 +129,13 @@ impl Context {
             return Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)));
         }
         let auto = self.rules.as_ref().is_some_and(|r| r.read().unwrap().auto);
-        if !auto || bash::outside(&Value::Object(input.clone())) || crate::sandbox::available().is_err() {
+        if !auto || bash::outside(&Value::Object(input.clone())) {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        crate::sandbox::available()?;
+        #[cfg(not(windows))]
+        if crate::sandbox::available().is_err() {
             return Ok(None);
         }
         Ok(Some(crate::sandbox::Sandbox::for_folder(&self.cwd, network)))

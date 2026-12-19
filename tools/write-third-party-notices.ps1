@@ -82,6 +82,8 @@ $reviewedGit = @(
 # repository. A new version fails again until it is checked. All are macOS only (winit, trash).
 $objc2 = @('notice-assets/objc2-mit.txt', 'notice-assets/objc2-license.md')
 $reviewedTexts = @{
+    # MXC 1.3.0 omits the root LICENSE.md (microsoft/mxc 6ed7dd96129b1acce9abcf612a353e5ef93cf20c).
+    'mxc-sdk 1.3.0' = @('notice-assets/mxc-mit.txt')
     'dispatch 0.2.0' = @('notice-assets/dispatch-mit.txt')
     # The native agent (crates/agent): oi-kit and the crates it brings that ship no licence file.
     # Texts copied from each repository's LICENSE (2026-12-19): Goose d7dcf76, ACP rust-sdk dd927ca,
@@ -292,6 +294,9 @@ foreach ($asset in $assetList.notices) {
 $codex = 'https://github.com/openai/codex/blob/8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e'
 $lines.Add('')
 $lines.Add('OpenAI Codex command checks, copied into the native agent [Apache-2.0]')
+if ($Target -like '*-windows-*') {
+    $lines.Add('OpenAI Codex mxc-sandbox, adapted for native Windows commands [Apache-2.0]')
+}
 Add-Notice "$codex/LICENSE" (Join-Path $PSScriptRoot 'notice-assets/codex-apache-2.0.txt')
 Add-Notice "$codex/NOTICE" (Join-Path $PSScriptRoot 'notice-assets/codex-notice.txt')
 

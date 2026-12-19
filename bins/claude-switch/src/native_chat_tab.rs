@@ -633,15 +633,22 @@ impl AppState {
         use mdshared_ui::menu::Item;
         let writing = self.native_lives.get(&id).is_some_and(Live::writing);
         let native = self.tabs.get(id).and_then(|t| t.native.as_ref());
-        let sandboxed = claude_switch_agent::sandbox::available().is_ok();
+        let availability = claude_switch_agent::sandbox::available();
+        let sandboxed = availability.is_ok();
+        let auto = Item::new(NATIVE_AUTO, "Auto mode: run commands in a sandbox without asking")
+            .checked(sandboxed && native.is_some_and(|n| n.auto))
+            .enabled(sandboxed);
+        #[cfg(windows)]
+        let auto = match availability {
+            Ok(()) => auto,
+            Err(reason) => Item::new(NATIVE_AUTO, "Auto mode").text_hint(reason).enabled(false),
+        };
         vec![
             Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
                 .checked(native.is_some_and(|n| n.edits)),
-            Item::new(NATIVE_AUTO, "Auto mode: run commands in a sandbox without asking")
-                .checked(sandboxed && native.is_some_and(|n| n.auto))
-                .enabled(sandboxed),
+            auto,
             Item::new(NATIVE_NETWORK, "Let auto mode use the network")
                 .checked(native.is_some_and(|n| n.network))
                 .enabled(sandboxed && native.is_some_and(|n| n.auto))

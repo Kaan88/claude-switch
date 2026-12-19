@@ -39,6 +39,9 @@ skills, and the tools of the tab's MCP servers.
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
 - **Background commands** show in the Shells panel.
+- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
+  [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) uses Microsoft MXC ProcessContainer
+  and remains disabled pending approval. There is nothing to install or set up.
 
 ## In the tab
 

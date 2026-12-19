@@ -189,6 +189,10 @@ impl Rules {
         match name {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return false };
+                // An explicit request outside Windows auto mode always needs a decision.
+                if cfg!(windows) && self.auto && bash::outside(input) {
+                    return false;
+                }
                 let checked = command_safety::check(shell, script);
                 if checked.dangerous {
                     return false;
@@ -219,6 +223,9 @@ impl Rules {
                 // What starts programs or changes the agent's own commands and agents always asks:
                 // a project's MCP servers, and Claude Code's folder.
                 let lower = rel.to_ascii_lowercase();
+                if cfg!(windows) && self.auto && (lower == ".git" || lower.starts_with(".git/")) {
+                    return false;
+                }
                 if lower == ".mcp.json" || lower.starts_with(".claude/") || lower == ".claude" {
                     return false;
                 }
