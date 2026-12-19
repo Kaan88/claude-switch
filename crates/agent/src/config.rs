@@ -122,6 +122,11 @@ pub struct Config {
     pub subagent_models: Vec<String>,
     /// A subagent's session: it has no Task tool of its own.
     pub child: bool,
+    /// The model hears of the end of background work: a turn that runs reads it between two steps,
+    /// an idle session starts one, and a command or MCP call that takes long moves to the
+    /// background. Off for a subagent (its Task call is over once it answers) and for the headless
+    /// binary, which tells of endings itself.
+    pub wake: bool,
     /// Only these tools, by name (an agent file's `tools`); `None` is all.
     pub tools_only: Option<Vec<String>>,
     /// These tools, by name, are not offered (the headless binary's `--disallowedTools`, and the
@@ -158,6 +163,7 @@ impl Config {
             rules: crate::rules::Rules::default().shared(),
             subagent_models: Vec::new(),
             child: false,
+            wake: true,
             tools_only: None,
             tools_without: Vec::new(),
             claude_home: crate::commands::home(),

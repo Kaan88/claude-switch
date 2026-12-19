@@ -1042,3 +1042,74 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
     assert_eq!(runs[0].started, Some(1_700_000_000_000));
     assert_eq!(worker_runs_of(&shown, Some(5)).len(), 1, "an undone turn's jobs leave the panel");
 }
+
+/// The owner's case: jobs run on while the user types, and their ends come as small lines that
+/// leave the message box alone.
+#[test]
+fn work_that_ends_while_the_user_types_starts_turns_and_leaves_the_draft() {
+    use crate::opencode_chat_tab::ChatPane;
+    let dir = tempfile_dir("woken");
+    let after = |name: &str, text: &str| {
+        if cfg!(windows) {
+            format!("while (!(Test-Path '{name}')) {{ Start-Sleep -Milliseconds 50 }}; Write-Output '{text}'")
+        } else {
+            format!("while [ ! -e '{name}' ]; do sleep 0.05; done; echo '{text}'")
+        }
+    };
+    let start = |id: &'static str, command: String| {
+        Call(id, "Bash", json!({"command": command, "run_in_background": true, "description": format!("Job {id}")}))
+    };
+    let calls = [start("b1", after("a", "first report")), start("b2", after("b", "second report"))];
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &calls, Tokens::default()),
+        answer("Two jobs run."),
+        answer("The first is done."),
+        answer("The second too."),
+    ]);
+    let (port, woke) = open_port(&model, &dir);
+    let _ = port.send(Command::Send { operation: 1, id: "msg-1".into(), text: "Start both".into() });
+    // Both commands ask once; allowed before the pane takes the port over.
+    let mut allowed = 0;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while allowed < 2 {
+        assert!(Instant::now() < deadline, "{allowed} asked");
+        let asks = port.drain().into_iter().rev().find_map(|u| match u {
+            Update::Status(s) if !s.asks.is_empty() => Some(s.asks.clone()),
+            _ => None,
+        });
+        for ask in asks.into_iter().flatten().skip(allowed) {
+            let Ask::Permission(ask) = ask else { panic!("a permission ask") };
+            allowed += 1;
+            assert!(port.send(Command::Permission { key: ask.key, decision: Decision::Once, message: None }));
+        }
+        let _ = woke.recv_timeout(Duration::from_millis(50));
+    }
+    let attach = crate::opencode_chat::types::Attach {
+        folder: dir.clone(),
+        planned_session: Some("native-1".into()),
+        ..Default::default()
+    };
+    let mut pane = crate::view::opencode::OpenCodePane::with_attach(Box::new(port), attach, Default::default());
+    pane.set_native();
+    let until = |pane: &mut crate::view::opencode::OpenCodePane, turns: u64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            ChatPane::drain(pane, Instant::now());
+            let status = pane.attention_status().unwrap();
+            if status.turn_number == turns && status.run == RunState::Idle && status.outgoing.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "turn {turns}: {:?}", pane.attention_status().map(|s| s.turn_number));
+            let _ = woke.recv_timeout(Duration::from_millis(50));
+        }
+    };
+    until(&mut pane, 1);
+    ChatPane::text(&mut pane, Instant::now(), "and then plea");
+    std::fs::write(dir.join("a"), "").unwrap();
+    until(&mut pane, 2);
+    ChatPane::text(&mut pane, Instant::now(), "se tidy up");
+    std::fs::write(dir.join("b"), "").unwrap();
+    until(&mut pane, 3);
+    assert_eq!(pane.draft(), "and then please tidy up", "the box is left alone");
+    assert_eq!(model.model_requests().len(), 4);
+}

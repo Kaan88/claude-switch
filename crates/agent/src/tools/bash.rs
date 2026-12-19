@@ -1,14 +1,15 @@
 //! Bash: one shell command in the tab's folder. PowerShell on Windows (`pwsh` when found, else
-//! Windows PowerShell), `bash` elsewhere (`sh` without it). The whole process tree is ended on a
-//! timeout or when the turn is stopped: a process group on Unix, a Job Object on Windows.
+//! Windows PowerShell), `bash` elsewhere (`sh` without it). The whole process tree is ended when
+//! the turn is stopped: a process group on Unix, a Job Object on Windows. At its time limit the
+//! command moves to the background (`shells.rs`), or ends where nobody hears of its end.
 
-use std::io::Read as _;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::shells::Ending;
 use super::{Context, Output, number, string};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -35,32 +36,36 @@ const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands ru
      allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
      say why in description; the user is asked first.";
 
-pub fn description() -> &'static str {
-    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TEXT.get_or_init(|| {
-        let base = if cfg!(windows) {
-            "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
+/// Added where the model hears of the end of background work.
+const WAKE_NOTE: &str = " A command still running at its timeout is not ended: it moves to the background. You are told \
+     when a background command ends, with its output, so never wait for one by sleeping or by reading its output again \
+     and again. Such a notice comes in <task-notification> tags: it is not the user speaking.";
+
+/// `wake`: the model hears of the end of background work (`Config::wake`).
+pub fn description(wake: bool) -> String {
+    let base = if cfg!(windows) {
+        "Runs a PowerShell command on Windows in the working folder (the tool keeps the name Bash). \
              Use PowerShell syntax, not bash. timeout is in milliseconds (default 120000, at most 600000). \
              Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not commands, to \
              read and search files."
-        } else {
-            "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
+    } else {
+        "Runs a bash command in the working folder. timeout is in milliseconds (default 120000, at most \
              600000). Output over 30000 characters is cut in the middle. Use Read, Grep and Glob, not \
              commands, to read and search files."
-        };
-        // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
-        // the same when the user flips it.
-        if crate::sandbox::available().is_ok() { format!("{base}{SANDBOX_NOTE}") } else { base.to_owned() }
-    })
-    .as_str()
+    };
+    // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
+    // the same when the user flips it.
+    let sandbox = if crate::sandbox::available().is_ok() { SANDBOX_NOTE } else { "" };
+    format!("{base}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
 }
 
-pub fn schema() -> Value {
+pub fn schema(wake: bool) -> Value {
+    let at_timeout = if wake { "moves to the background" } else { "is ended" };
     json!({
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "The command to run"},
-            "timeout": {"type": "integer", "description": "Milliseconds before it is ended (at most 600000)"},
+            "timeout": {"type": "integer", "description": format!("Milliseconds before it {at_timeout} (at most 600000)")},
             "description": {"type": "string", "description": "What the command does, in a few words"},
             "run_in_background": {
                 "type": "boolean",
@@ -85,61 +90,43 @@ pub async fn run(
 ) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
     let sandbox = cx.sandbox_for(request_id, input)?;
+    let about = string(input, "description");
     if super::flag(input, "run_in_background") == Some(true) {
-        return cx.shells.start(cx, &command, string(input, "description"), env_remove, sandbox.as_ref());
+        return cx.shells.start(cx, request_id, &command, about, env_remove, sandbox.as_ref());
     }
     let timeout =
         Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
-    let mut cmd = prepared(cx, &command, env_remove, sandbox.as_ref())?;
-    let (reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
-    let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
-    cmd.stdout(writer).stderr(writer2);
-    tree::prepare(&mut cmd);
-    let child = cmd.spawn().map_err(|e| format!("Cannot start the shell: {e}"))?;
-    drop(cmd); // the pipe's write ends: only the child holds them now
-    let guard = Arc::new(tree::Tree::new(child)?);
-    // Ends the tree when this future is dropped (the turn was stopped), though the waiter holds it too.
-    let _end_on_drop = EndOnDrop(guard.clone());
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let collect = {
-        let output = output.clone();
-        let mut reader = reader;
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                output.lock().unwrap().extend_from_slice(&buf[..n]);
-            }
-        })
-    };
-    let waiter = {
-        let guard = guard.clone();
-        tokio::task::spawn_blocking(move || guard.wait())
-    };
-    let status = match tokio::time::timeout(timeout, waiter).await {
-        Ok(Ok(status)) => Some(status),
-        _ => None,
-    };
-    // Whatever the shell left running is ended with it, so the output pipe closes.
-    guard.end();
-    let _ = tokio::task::spawn_blocking(move || collect.join()).await;
-    let bytes = std::mem::take(&mut *output.lock().unwrap());
-    let text = middle_cut(String::from_utf8_lossy(&bytes).into_owned(), MAX_OUTPUT);
-    match status {
-        None => Err(format!("{text}\n\nThe command did not finish in {} seconds and was ended.", timeout.as_secs())),
-        Some(Ok(0)) => Ok(if text.trim().is_empty() { "(no output)".into() } else { text }),
-        Some(Ok(code)) => Err(format!("{text}\n\nExit code {code}")),
-        Some(Err(e)) => Err(format!("{text}\n\nThe command could not be waited for: {e}")),
+    let shell = super::shells::spawn(cx, request_id, &command, about, env_remove, sandbox.as_ref())?;
+    // Ends the command when this future is dropped (the turn was stopped).
+    let mut end_on_drop = EndOnDrop(Some(shell.clone()));
+    let in_time = tokio::time::timeout(timeout, shell.wait()).await.is_ok();
+    if !in_time && cx.wake {
+        end_on_drop.0 = None;
+        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT));
+    }
+    if !in_time {
+        shell.kill();
+        shell.wait().await;
+    }
+    let text = middle_cut(shell.output(), MAX_OUTPUT);
+    match shell.ending() {
+        _ if !in_time => {
+            Err(format!("{text}\n\nThe command did not finish in {} seconds and was ended.", timeout.as_secs()))
+        }
+        Some(Ending::Exit(0)) => Ok(if text.trim().is_empty() { "(no output)".into() } else { text }),
+        Some(Ending::Exit(code)) => Err(format!("{text}\n\nExit code {code}")),
+        Some(Ending::Failed(e)) => Err(format!("{text}\n\nThe command could not be waited for: {e}")),
+        _ => Err(format!("{text}\n\nThe command was ended.")),
     }
 }
 
-struct EndOnDrop(Arc<tree::Tree>);
+struct EndOnDrop(Option<Arc<super::shells::Background>>);
 
 impl Drop for EndOnDrop {
     fn drop(&mut self) {
-        self.0.end();
+        if let Some(shell) = &self.0 {
+            shell.kill();
+        }
     }
 }
 

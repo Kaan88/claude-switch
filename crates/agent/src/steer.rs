@@ -31,8 +31,12 @@ pub fn unwrap(text: &str) -> &str {
 /// Takes the messages waiting behind the turn.
 pub(crate) type Take = Arc<dyn Fn() -> Vec<crate::session::Prompt> + Send + Sync>;
 
+/// Takes the message about background work that ended, when there is any (`crate::news`).
+pub(crate) type News = Arc<dyn Fn() -> Option<Message> + Send + Sync>;
+
 pub(crate) struct Steer {
     pub take: Take,
+    pub news: News,
 }
 
 #[async_trait]
@@ -52,12 +56,12 @@ where
         if messages.is_empty() || last_effective_role(messages)? != EffectiveRole::Tool {
             return not_applicable();
         }
+        // The user's own words last: they are what the model should follow.
+        let news = (self.news)().map(|m| E::from(emit.message(m)));
         let texts = (self.take)();
-        if texts.is_empty() {
-            return not_applicable();
-        }
-        let messages = texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.text)).with_steer())));
-        applied(messages.collect::<Vec<_>>())
+        let texts = texts.iter().map(|p| E::from(emit.message(p.message(wrap(&p.text)).with_steer())));
+        let messages: Vec<E> = news.into_iter().chain(texts).collect();
+        if messages.is_empty() { not_applicable() } else { applied(messages) }
     }
 }
 

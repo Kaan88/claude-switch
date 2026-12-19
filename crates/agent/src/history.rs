@@ -170,6 +170,10 @@ impl History {
             "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
             "version": "claude-switch-native", "message": body, "native": native,
         });
+        if crate::news::shown(message).is_some() {
+            // As Claude Code marks one: Switch's readers do not take it for the user's words.
+            record["origin"] = json!({"kind": "task-notification"});
+        }
         if error {
             record["isApiErrorMessage"] = json!(true);
         }

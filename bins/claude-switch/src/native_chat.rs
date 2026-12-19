@@ -45,6 +45,10 @@ pub struct Meter {
     pub full: std::sync::atomic::AtomicBool,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
+    /// Commands or calls of MCP servers run in the background: they end with the session.
+    pub background: std::sync::atomic::AtomicBool,
+    /// Calls of MCP servers do (a worker's job): a model pick waits for them.
+    pub jobs: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
     /// globs, already in the session's rules; the window keeps them in Settings.
     pub always: Mutex<Vec<(bool, Vec<String>)>>,
@@ -88,6 +92,9 @@ pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
 /// Said when `/compact` is taken: the summary is written with the handover writer in Settings.
 pub const COMPACTING: &str = "Writing a summary to compact this conversation, with the handover writer in Settings…";
+/// Said when a model is picked while calls of MCP servers run in the background.
+pub const WAITS_FOR_JOBS: &str =
+    "The model changes once the background calls in the Shells panel have ended: they would end with this session.";
 /// Said once the conversation is compacted.
 pub const COMPACTED: &str =
     "Compacted: the model goes on from the summary. The earlier conversation stays above and in its file.";
@@ -695,6 +702,8 @@ impl Inner {
                 if self.status.model.as_ref() != Some(&m) {
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice("The model changes once this turn is over.");
+                    } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.notice(WAITS_FOR_JOBS);
                     }
                     self.status.model = Some(m.clone());
                     self.status_changed = true;
@@ -793,6 +802,7 @@ impl Inner {
                 }
             }
             Event::Shells => self.shells(),
+            Event::Woke => self.start_turn(),
             Event::Mcp => self.mcp_panel(),
             Event::Title(title) => {
                 self.status.title = Some(title);
@@ -1181,15 +1191,17 @@ impl Inner {
 
     /// The Shells panel: the session's background shells, as they stand.
     fn shells(&mut self) {
-        let shells: Vec<Shell> = self
-            .session
-            .shells()
+        let all = self.session.shells();
+        let running = |calls: bool| all.iter().any(|s| s.ended.is_none() && (s.is_call || !calls));
+        self.meter.background.store(running(false), std::sync::atomic::Ordering::Relaxed);
+        self.meter.jobs.store(running(true), std::sync::atomic::Ordering::Relaxed);
+        let shells: Vec<Shell> = all
             .into_iter()
             .map(|s| {
                 let (state, ended) = match s.ended {
                     None => (ChildState::Running, None),
                     Some((Ending::Exit(0), at)) => (ChildState::Finished, Some(at)),
-                    Some((Ending::Killed, at)) => (ChildState::Stopped, Some(at)),
+                    Some((Ending::Killed | Ending::Lost, at)) => (ChildState::Stopped, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
                 Shell { state, ended, script: false, title: s.title, started: Some(s.started_ms) }
@@ -1444,6 +1456,7 @@ fn item(s: &Shown, running: bool) -> Item {
         ShownKind::Answer(text) => ItemKind::Assistant { markdown: text.clone(), thought: false },
         ShownKind::Thought(text) => ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() },
         ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
+        ShownKind::Background(text) => ItemKind::Notice { kind: NoticeKind::TaskNotification, text: text.clone() },
         ShownKind::Compacted(text) => ItemKind::Notice { kind: NoticeKind::Compaction, text: text.clone() },
         ShownKind::Tool { id, name, input, result } => {
             let summary = claude_switch_core::transcript::tool_summary(name, input);

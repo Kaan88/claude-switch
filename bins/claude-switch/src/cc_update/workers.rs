@@ -101,6 +101,11 @@ fn bridge_name(path: &Path) -> bool {
     if cfg!(windows) { name.eq_ignore_ascii_case("workers-bridge.exe") } else { name == "workers-bridge" }
 }
 
+/// Whether an MCP server of the native agent is the bridge, by its usual name or its program.
+pub(crate) fn is_bridge(name: &str, command: &str) -> bool {
+    name == "cliworkers" || bridge_name(Path::new(command))
+}
+
 fn matches_bridge(path: &Path, id: &str) -> bool {
     if !path.is_absolute() || !bridge_name(path) {
         return false;
@@ -142,11 +147,8 @@ impl Target {
     /// The bridges the native agent runs: its MCP servers named `cliworkers` or whose program is
     /// the bridge, switched on (roadmap M4 A5).
     pub fn with_native(mut self, servers: &[claude_switch_core::config::NativeMcpServer]) -> Self {
-        self.native = servers
-            .iter()
-            .filter(|s| s.enabled && (s.name == "cliworkers" || bridge_name(Path::new(&s.command))))
-            .map(|s| s.command.clone())
-            .collect();
+        self.native =
+            servers.iter().filter(|s| s.enabled && is_bridge(&s.name, &s.command)).map(|s| s.command.clone()).collect();
         self
     }
 
