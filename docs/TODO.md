@@ -54,6 +54,13 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Reminder: go over Settings as a whole with the owner** (owner, 2026-12-20): "it probably needs
+  reorganization and redesign." Not to be started alone, and after the first usable version of native
+  tabs. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what
+  applies to Claude tabs, OpenCode tabs or native tabs is hard to tell (Handovers' "continue in" was
+  taken by native tabs by mistake), and Settings › Native agent grows long (endpoints and all
+  providers, search, rules, MCP servers, instructions, skills, waits).
+
 - **Native agent: what the Fable review left** (2026-12-19; `docs/NATIVE-AGENT-HANDOFF.md`, "Left, with
   the reason"): subagents' edits not undone; no lock between two writers of one session file; the Linux
   sandbox does not limit chmod or chown outside the folder; and the lows listed there.
