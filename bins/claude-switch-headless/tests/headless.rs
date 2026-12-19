@@ -295,8 +295,9 @@ fn mcp_servers_come_from_the_flag_only_and_their_calls_need_a_rule() {
     let end = run(&place, &model, &["--mcp-config", config, "--allowedTools", "mcp__given__echo"], "go");
     assert_eq!(end.code, Some(0), "{}", end.stderr);
     let results = end.blocks("tool_result");
-    assert_eq!(results[0]["content"], "echo: hi");
-    assert!(results[1]["content"].as_str().unwrap().starts_with("Not run: "), "{}", results[1]);
+    let of = |id: &str| results.iter().find(|b| b["tool_use_id"] == id).unwrap()["content"].as_str().unwrap();
+    assert_eq!(of("t1"), "echo: hi");
+    assert!(of("t2").starts_with("Not run: "), "{}", of("t2"));
     let status = end.of("system", "mcp_status");
     assert_eq!(status[0]["mcp_servers"][0]["status"], "connected");
     let offered = model.model_requests()[0].json()["tools"].to_string();
