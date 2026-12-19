@@ -86,9 +86,16 @@ stays on screen and in its file. **Hand over** goes on in a new session in the s
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude through a gateway that keeps the session, or ChatGPT signed in), an automatic summary may
-land earlier, from half the point, but only after the tab has been idle for **Wait for a cold
-cache** in Settings › Native agent (30 minutes by default). By then the cache has gone cold
-anyway, so the summary costs nothing extra. Set the wait to your gateway's idle time.
+land earlier, from half the point, but only after the tab has been idle for its endpoint's **Wait
+for a cold cache** (Settings › Native agent, under each endpoint beside its key). By then the
+cache has gone cold anyway, so the summary costs nothing extra. The wait is each endpoint's own:
+a tab uses the wait of the endpoint it is on now, so one moved to another endpoint by the model
+picker waits that endpoint's wait. Left on **Default**, it follows the endpoint's format: 55
+minutes for Anthropic, 28 for OpenAI-compatible and 30 for OpenAI Responses, which does not go
+through the gateway. (claude-workers 0.8.1 keeps idle Claude conversations for 59 minutes and
+Codex ones for 30.) Set it to your gateway's idle time when yours differs. A single wait saved by
+an earlier Switch (`coldMinutes` under `nativeAgent`) was taken over by every endpoint without a
+value of its own and is not written again.
 
 ## Through claude-workers' gateway
 

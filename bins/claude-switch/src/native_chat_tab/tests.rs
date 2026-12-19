@@ -15,6 +15,7 @@ fn endpoint(url: &str) -> Endpoint {
         key_env: None,
         chatgpt: false,
         models: vec![NativeModel { id: "sonnet".into(), context_window: Some(200_000), efforts: Vec::new() }],
+        cold_minutes: None,
     }
 }
 
@@ -555,9 +556,9 @@ fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_po
         live.meter.tokens.store(tokens, Ordering::Relaxed);
     };
     let now = Instant::now();
-    // Past half the point: early, once the cache has gone cold (the wait from Settings).
+    // Past half the point: early, once the cache has gone cold (the endpoint's own wait).
     let (mut st, id, _) = tab_with_history("cold", &model);
-    st.config.native_agent.cold_minutes = Some(55);
+    st.config.native_agent.endpoints[0].cold_minutes = Some(55);
     let cold = std::time::Duration::from_secs(55 * 60);
     set(&mut st, id, 90_000, now);
     st.check_native_points(now);
@@ -582,4 +583,44 @@ fn an_automatic_compaction_lands_early_only_once_the_cache_is_cold_and_at_the_po
     set(&mut st, id, 90_000, now);
     st.check_native_points(now + cold);
     assert!(!st.native_lives[&id].writing() && st.native_cold_deadline().is_none());
+}
+
+#[test]
+fn a_tab_waits_the_cold_wait_of_the_endpoint_it_is_on_now() {
+    use crate::opencode_chat::types::ModelRef;
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("cold-switch", &model);
+    // A second endpoint: Claude through a gateway that keeps conversations for less long.
+    let mut other = endpoint(&model.url);
+    other.name = "Claude short".into();
+    other.cold_minutes = Some(15);
+    st.config.native_agent.endpoints.push(other);
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    st.config.compact.set_continue_in(ContinueIn::SameSession);
+    let set = |st: &mut AppState, since: Instant| {
+        let live = st.native_lives.get(&id).unwrap();
+        live.meter.idle.store(true, Ordering::Relaxed);
+        *live.meter.idle_since.lock().unwrap() = Some(since);
+        live.meter.tokens.store(90_000, Ordering::Relaxed);
+    };
+    let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
+    let now = Instant::now();
+    // The first endpoint has no wait of its own, so it waits its format's: 55 minutes for Anthropic.
+    set(&mut st, now);
+    st.check_native_points(now);
+    assert_eq!(st.native_cold_deadline(), Some(now + minutes(55)));
+    // The picker moves the tab to the other endpoint: from then on it waits that endpoint's 15.
+    *st.native_lives[&id].meter.switch.lock().unwrap() =
+        Some(ModelRef { provider: "Claude short".into(), id: "sonnet".into(), variant: None });
+    wait(&mut st, "switched", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().endpoint == "Claude short");
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.drain(Instant::now());
+    set(&mut st, now);
+    st.check_native_points(now);
+    assert_eq!(st.native_cold_deadline(), Some(now + minutes(15)), "the new endpoint's wait applies");
+    // Twenty minutes on: cold for the short wait, though not yet for the first endpoint's.
+    st.check_native_points(now + minutes(20));
+    assert!(st.native_lives[&id].compaction.is_some(), "compacted");
+    assert_eq!(st.native_cold_deadline(), None);
 }

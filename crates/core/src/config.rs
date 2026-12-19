@@ -40,10 +40,10 @@ pub use chat::{
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
 pub use native_agent::{
-    AllowedMcp, BROWSE_READING, COLD_CHOICES, COLD_MINUTES, EFFORTS as NATIVE_EFFORTS, Endpoint,
-    Format as NativeFormat, McpServer as NativeMcpServer, Model as NativeModel, NativeAgent, Rule as NativeRule,
-    RuleKind as NativeRuleKind, SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse,
-    is_browse, native_history, opencode_mcp, project_mcp, search_secret, valid_env,
+    AllowedMcp, BROWSE_READING, COLD_CHOICES, EFFORTS as NATIVE_EFFORTS, Endpoint, Format as NativeFormat,
+    McpServer as NativeMcpServer, Model as NativeModel, NativeAgent, Rule as NativeRule, RuleKind as NativeRuleKind,
+    SearchKind, SearchProvider, browse_plain, browse_server, chatgpt_secret, find_browse, is_browse, native_history,
+    opencode_mcp, project_mcp, search_secret, valid_env,
 };
 pub use notifications::{
     Attention, Notifications, WarningWindow, WarningWindows, claim_warning, load_warning_windows,
@@ -775,6 +775,35 @@ mod tests {
         c.workers = WorkersUse::Other;
         save(&roots, &c).unwrap();
         assert_eq!(load(&roots).workers, WorkersUse::Other);
+    }
+
+    #[test]
+    fn the_native_agents_old_single_cold_wait_is_taken_over_by_its_endpoints() {
+        let t = TempDir::new("cfg-native-cold");
+        let roots = t.roots();
+        let file = roots.config_file();
+        put(
+            &file,
+            r#"{"nativeAgent":{"coldMinutes":55,"endpoints":[
+                {"name":"Claude","baseUrl":"http://gw","format":"anthropic"},
+                {"name":"GPT","baseUrl":"http://gw","format":"openai","coldMinutes":40}]}}"#,
+        );
+        let c = load(&roots);
+        let own: Vec<_> = c.native_agent.endpoints.iter().map(|e| e.cold_minutes).collect();
+        assert_eq!(own, [Some(55), Some(40)], "taken over; an endpoint's own wins");
+        save(&roots, &c).unwrap();
+        let raw = read_json(&file).unwrap();
+        assert!(raw["nativeAgent"]["coldMinutes"].is_null(), "not written again");
+        assert_eq!(raw["nativeAgent"]["endpoints"][0]["coldMinutes"], 55, "each endpoint's is");
+        assert_eq!(load(&roots).native_agent, c.native_agent);
+        // A window that saves another setting leaves the group as the file has it; read again,
+        // the old value is taken over the same way.
+        put(&file, r#"{"nativeAgent":{"coldMinutes":55,"endpoints":[{"name":"Claude","baseUrl":"http://gw"}]}}"#);
+        let before = load(&roots);
+        let mut edited = before.clone();
+        edited.show_hidden = true;
+        let saved = save_changes(&roots, &before, &edited).unwrap();
+        assert_eq!(saved.native_agent.endpoints[0].cold_minutes, Some(55));
     }
 
     #[test]

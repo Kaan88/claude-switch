@@ -882,7 +882,6 @@ impl AppState {
         self.switch_native_models();
         self.allow_native_mcp();
         let prefs = &self.config.compact;
-        let cold = self.config.native_agent.cold_wait();
         let mut start = Vec::new();
         let mut offer = Vec::new();
         let mut compact = Vec::new();
@@ -901,6 +900,8 @@ impl AppState {
             }
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
             let endpoint = self.endpoint(&native.endpoint).ok();
+            // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
+            let cold = endpoint.as_ref().map(Endpoint::cold_wait).unwrap_or_default();
             let window = endpoint
                 .as_ref()
                 .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window));

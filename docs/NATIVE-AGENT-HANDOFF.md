@@ -64,8 +64,13 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 
 ## Settings to set
 
-- **Settings › Native agent › Wait for a cold cache:** the gateway's idle time, 30 minutes now. Once
-  claude-workers #55 lands and keeps session conversations for an hour, set 55.
+- **Settings › Native agent › each endpoint's Wait for a cold cache:** the wait is each endpoint's
+  own now, under the endpoint beside its key, not one value at the bottom of the page. On
+  "Default (N minutes)" it follows the format: 55 for Anthropic, 28 for OpenAI-compatible, 30 for
+  OpenAI Responses. claude-workers #55 is closed (PR #56): 0.8.1 keeps idle Claude conversations
+  59 minutes and Codex ones 30, so the defaults already sit under both and there is nothing to set
+  unless your gateway differs. A single wait saved before was taken over by every endpoint: one
+  that shows 55 or 60 minutes on an OpenAI-compatible endpoint keeps that until you choose Default.
 - **Settings › Handovers:** the handover point (400K for the owner) is also the native compaction
   cap; "continue in the same session" makes native tabs compact rather than hand over.
 - **SearXNG:** its `settings.yml` must list `json` under `search.formats`, or WebSearch is refused
@@ -81,8 +86,8 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 | #47 | Each model's context window in `/v1/models` | closed |
 | #48 | Continue the same CLI session across a conversation's user turns | closed (#53) |
 | #49 | Per-response usage and Codex's own failures | closed |
-| #54 | Keep Codex (and optionally agy) conversations warm across user turns | open |
-| #55 | Keep session conversations idle for the agent's cache life, not `--followup-timeout` | open |
+| #54 | Keep Codex (and optionally agy) conversations warm across user turns | open (Codex part done by #57; the optional agy part left open) |
+| #55 | Keep session conversations idle for the agent's cache life, not `--followup-timeout` | closed (#56) |
 
 ## Decisions taken (2026-12-19)
 
