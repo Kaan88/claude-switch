@@ -34,9 +34,29 @@ pub(crate) const ELSEWHERE_KEEPS: &str = "The original session was kept: Switch 
 /// unless the user opted into OpenCode (`claude_switch_core::helpers`).
 pub(crate) const CLAUDE_ENTRY: &str = "claude";
 
+/// A native endpoint's model in the writer list (roadmap M5 L3): `native:<endpoint>\t<model>`.
+pub(crate) const NATIVE_ENTRY: &str = "native:";
+
+/// The endpoint and model of a native writer entry.
+pub(crate) fn native_writer(entry: &str) -> Option<(&str, &str)> {
+    entry.strip_prefix(NATIVE_ENTRY)?.split_once('\t')
+}
+
+/// The writer entries of the native agent's endpoints: each model each endpoint has read.
+pub(crate) fn native_entries(st: &AppState) -> Vec<String> {
+    let endpoints = &st.config.native_agent.endpoints;
+    endpoints.iter().flat_map(|e| e.models.iter().map(move |m| format!("{NATIVE_ENTRY}{}\t{}", e.name, m.id))).collect()
+}
+
 /// How a writer entry reads in the dialog.
 pub(crate) fn writer_label(model: &str) -> std::borrow::Cow<'_, str> {
-    if model == CLAUDE_ENTRY { claude_switch_core::helpers::CLAUDE_LABEL.into() } else { model.into() }
+    if model == CLAUDE_ENTRY {
+        claude_switch_core::helpers::CLAUDE_LABEL.into()
+    } else if let Some((endpoint, model)) = native_writer(model) {
+        format!("{model} · {endpoint} (native agent)").into()
+    } else {
+        model.into()
+    }
 }
 const ACCOUNT: u32 = 11;
 const REFRESH: u32 = 12;
@@ -384,7 +404,7 @@ impl AppState {
             dialog.focus.set(text.clone());
             dialog.picked = Some((Some(kind), text));
             let listed = vec!["demo/summary-fast".to_owned(), "demo/summary-thorough".to_owned()];
-            dialog.models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone()].concat();
+            dialog.models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone(), native_entries(self)].concat();
             self.compact.models = Some(listed);
         } else if !dialog.compact_in_place {
             dialog.load(self, false);
@@ -516,7 +536,7 @@ impl Compact {
             agent_focus: 0,
             program: None,
             data: None,
-            models: vec![CLAUDE_ENTRY.into()],
+            models: [vec![CLAUDE_ENTRY.to_owned()], native_entries(st)].concat(),
             model: 0,
             tried_opencode: false,
             offers: if st.source.is_demo() { Default::default() } else { st.compact.offers.unwrap_or_default() },
@@ -646,7 +666,7 @@ impl Compact {
                 }
                 match models {
                     Ok(listed) => {
-                        let models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone()].concat();
+                        let models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone(), native_entries(st)].concat();
                         let writer = match st.config.helpers.handover_writer(&st.config.compact) {
                             claude_switch_core::helpers::Writer::OpenCode(model) => model,
                             claude_switch_core::helpers::Writer::Claude => CLAUDE_ENTRY.into(),
@@ -666,7 +686,7 @@ impl Compact {
                     }
                     // Claude stays available: the failed list is said, not a blocked dialog.
                     Err(e) => {
-                        self.models.truncate(1);
+                        self.models = [vec![CLAUDE_ENTRY.to_owned()], native_entries(st)].concat();
                         self.model = 0;
                         self.error(format!("{e} Claude writes the handover meanwhile."));
                     }
@@ -730,6 +750,10 @@ impl Compact {
         let Some(model) = self.models.get(self.model).cloned() else { return };
         if model == CLAUDE_ENTRY {
             return self.make_with_claude(st);
+        }
+        if let Some((endpoint, id)) = native_writer(&model) {
+            let (endpoint, id) = (endpoint.to_owned(), id.to_owned());
+            return self.make_with_native(st, &endpoint, &id, approve);
         }
         let Some(provider) = compact::provider(&model) else { return };
         self.message = None;
@@ -832,6 +856,68 @@ impl Compact {
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
             let program = runner::claude()?;
             runner::make_with_claude(&program, &accounts, &data, &focus, || cancel.cancelled()).map(Update::Preview)
+        })
+        .map_err(|_| self.error("Could not start the handover worker.".into()))
+        .ok();
+        self.generating = self.job.is_some();
+    }
+
+    /// Writes the handover with a native endpoint's model (roadmap M5 L3), after the same consent as
+    /// an OpenCode provider: the session's text goes to that endpoint.
+    fn make_with_native(&mut self, st: &mut AppState, endpoint: &str, model: &str, approve: bool) {
+        if let Some(tab) = self.source_tab
+            && st.recheck_tab_identity(tab).as_deref() != Some(self.session.id.as_str())
+        {
+            self.error("The terminal's session changed or could not be verified. Nothing was sent.".into());
+            return;
+        }
+        self.message = None;
+        self.tried_opencode = false;
+        let provider = format!("{NATIVE_ENTRY}{endpoint}");
+        if !approve && !st.config.compact.consents.contains(&provider) {
+            self.phase = Phase::Consent;
+            return;
+        }
+        if st.source.is_demo() {
+            st.config.compact.consents.insert(provider);
+            self.apply(st, Ok(Update::Preview(demo_text(&self.name))));
+            return;
+        }
+        let Source::Real(roots) = &st.source else { return };
+        // Only the consent is kept: the remembered OpenCode model, which automatic handovers use,
+        // stays as it was.
+        match claude_switch_core::config::update_compact(roots, |prefs| {
+            prefs.consents.insert(provider.clone());
+            Ok(())
+        }) {
+            Ok(prefs) => st.config.compact = prefs,
+            Err(e) => return self.error(format!("Could not remember handover consent: {e}")),
+        }
+        let Some(data) = self.data.clone() else { return };
+        let found = st.config.native_agent.endpoints.iter().find(|e| e.name == endpoint).cloned();
+        let Some(e) = found else {
+            return self.error(format!("The endpoint {endpoint} is no longer in Settings › Native agent."));
+        };
+        let mut config = match crate::native_chat_tab::config_for(&st.source, &e, model, None) {
+            Ok(c) => c,
+            Err(why) => return self.error(why),
+        };
+        config.effort = claude_switch_agent::Effort::Medium;
+        self.phase = Phase::Setup;
+        let set = self
+            .source_tab
+            .and_then(|tab| st.tabs.get(tab))
+            .map_or(st.config.compact.auto_point, |t| t.auto.effective_point(st.config.compact.auto_point));
+        crate::auto_handover::log_handover(roots, "dialog, native agent", &self.session, None, set);
+        let focus = self.focus.text.clone();
+        self.job = Job::start(st.wake_fn(), move |cancel, _| {
+            data.make(&focus, claude_switch_core::compact::PART_CHARS, |input| {
+                if cancel.cancelled() {
+                    return Err("Stopped.".into());
+                }
+                claude_switch_agent::probe::complete(&config, crate::native_chat_tab::SUMMARIZER, input)
+            })
+            .map(Update::Preview)
         })
         .map_err(|_| self.error("Could not start the handover worker.".into()))
         .ok();
