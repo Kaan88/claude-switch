@@ -346,6 +346,24 @@ impl AppState {
         Ok(id)
     }
 
+    /// "In native agent" in the handover preview (roadmap M5 L2): a new native tab in the session's
+    /// folder that sends the handover as its first message once ready, beside the source's tab.
+    pub(crate) fn continue_in_native(
+        &mut self,
+        session: &claude_switch_core::Session,
+        text: &str,
+    ) -> Result<u64, String> {
+        let id = self.open_native_agent_tab(&session.cwd, None, Some(text.into()))?;
+        if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
+            pane.arm_handover();
+        }
+        if let Some(source) = self.tabs.by_session(&session.id, |t| t.id != id).map(|t| t.id) {
+            self.tabs.place_after(id, source);
+        }
+        self.autosave_soon(std::time::Instant::now());
+        Ok(id)
+    }
+
     /// A saved native session, in its tab: reopened on the endpoint that has `model` (else the
     /// first with a model), with its conversation from the file.
     pub(crate) fn open_native_session(

@@ -43,7 +43,7 @@ impl Compact {
     /// ChatGPT app where either is installed (its menu is `elsewhere_actions`).
     pub(super) fn left_actions(&self) -> Vec<(&'static str, bool, u32)> {
         let mut items = vec![("Copy", false, COPY), ("Save as…", false, SAVE)];
-        if self.offers.codex || self.offers.chatgpt {
+        if self.offers.codex || self.offers.chatgpt || self.native {
             items.push((OPEN_IN_LABEL, false, OPEN_IN));
         }
         items
@@ -58,13 +58,16 @@ impl Compact {
         if self.offers.chatgpt {
             items.push(("In ChatGPT app", CHATGPT));
         }
+        if self.native {
+            items.push(("In native agent", NATIVE));
+        }
         items
     }
 
     pub fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
         // The review is wider when the window has room, so its footer actions fit in a row.
         // "Open in… ▾" (Codex CLI or the ChatGPT app installed) needs a wider card to stay unfolded.
-        let review_w = if self.offers.codex || self.offers.chatgpt { 880.0_f32 } else { 760.0 };
+        let review_w = if self.offers.codex || self.offers.chatgpt || self.native { 880.0_f32 } else { 760.0 };
         let (width, height) = if self.phase == Phase::Preview { (review_w, 480.0_f32) } else { (660.0, 410.0) };
         let card = dialog_card(width.min(w - 28.0), height.min(h - 24.0), w, h);
         let footer = d.card(p, card);
