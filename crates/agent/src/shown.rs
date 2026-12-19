@@ -1,0 +1,88 @@
+//! The conversation as the window shows it, in plain data: no oi-kit, rmcp or tokio type, so the
+//! window's crate needs none of them (docs/NATIVE-AGENT-PLAN.md, section 3).
+
+use oi_kit_provider_types::conversation::Conversation;
+use oi_kit_provider_types::conversation::message::MessageContent;
+use rmcp::model::Role;
+
+/// One shown piece of the conversation. `message` is its message's place in the conversation and
+/// `block` its place in that message, so the pair stays the same while the message grows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub message: usize,
+    pub block: usize,
+    /// The message's id, when it has one.
+    pub message_id: Option<String>,
+    /// Unix seconds.
+    pub created: i64,
+    pub kind: ShownKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShownKind {
+    /// What the user sent.
+    Prompt(String),
+    /// The model's answer, or a piece of it while it streams.
+    Answer(String),
+    /// The model's reasoning, when the provider sends it.
+    Thought(String),
+    /// A tool call, with its result once there is one: the text and whether it failed.
+    Tool { id: String, name: String, input: serde_json::Value, result: Option<(String, bool)> },
+    /// A failed model call, in words for the user.
+    Error(String),
+}
+
+/// The shown pieces of `conversation`, in order. Tool results are put on their calls.
+pub fn shown(conversation: &Conversation) -> Vec<Shown> {
+    let mut results = std::collections::HashMap::new();
+    for message in conversation.messages() {
+        for content in &message.content {
+            if let MessageContent::ToolResponse(r) = content {
+                let result = match &r.tool_result {
+                    Ok(result) => (
+                        result
+                            .content
+                            .iter()
+                            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        result.is_error.unwrap_or(false),
+                    ),
+                    Err(e) => (e.to_string(), true),
+                };
+                results.insert(r.id.clone(), result);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, message) in conversation.messages().iter().enumerate() {
+        if !message.is_user_visible() {
+            continue;
+        }
+        for (j, content) in message.content.iter().enumerate() {
+            let kind = match content {
+                MessageContent::Text(t) if message.role == Role::User && !t.text.is_empty() => {
+                    ShownKind::Prompt(t.text.clone())
+                }
+                MessageContent::Text(t) if message.role == Role::Assistant && !t.text.is_empty() => {
+                    ShownKind::Answer(t.text.clone())
+                }
+                MessageContent::Thinking(t) if !t.thinking.is_empty() => ShownKind::Thought(t.thinking.clone()),
+                MessageContent::ToolRequest(r) => {
+                    let (name, input) = match &r.tool_call {
+                        Ok(call) => (
+                            call.name.to_string(),
+                            serde_json::Value::Object(call.arguments.clone().unwrap_or_default()),
+                        ),
+                        Err(e) => (String::new(), serde_json::Value::String(e.to_string())),
+                    };
+                    ShownKind::Tool { id: r.id.clone(), name, input, result: results.get(&r.id).cloned() }
+                }
+                MessageContent::Error(e) => ShownKind::Error(e.message.clone()),
+                _ => continue,
+            };
+            out.push(Shown { message: i, block: j, message_id: message.id.clone(), created: message.created, kind });
+        }
+    }
+    out
+}

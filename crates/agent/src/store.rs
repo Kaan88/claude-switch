@@ -68,6 +68,8 @@ pub struct Store {
     conversation: Arc<Mutex<Conversation>>,
     observer: Arc<dyn Observer>,
     history: Option<Arc<History>>,
+    /// Counts the changes to `conversation`.
+    version: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Store {
@@ -77,7 +79,21 @@ impl Store {
         observer: Arc<dyn Observer>,
         history: Option<Arc<History>>,
     ) -> Self {
-        Store { id: id.into(), conversation: Arc::new(Mutex::new(conversation)), observer, history }
+        Store {
+            id: id.into(),
+            conversation: Arc::new(Mutex::new(conversation)),
+            observer,
+            history,
+            version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn changed(&self) {
+        self.version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn snapshot(&self) -> Conversation {
@@ -89,6 +105,7 @@ impl Store {
             h.message(&message, None)?;
         }
         self.conversation.lock().unwrap().push(message);
+        self.changed();
         Ok(())
     }
 
@@ -126,6 +143,7 @@ impl EffectHandler<Loaded, Effect> for Store {
                 }
                 Effect::Conversation(ConversationEffect::AppendMessage(m)) => {
                     self.conversation.lock().unwrap().push(m.clone());
+                    self.changed();
                     match batch.last_mut() {
                         Some((last, _)) if last.id.is_some() && last.id == m.id => {
                             let mut one = Conversation::new_unvalidated([last.clone()]);
@@ -144,6 +162,7 @@ impl EffectHandler<Loaded, Effect> for Store {
                         h.change(effect)?;
                     }
                     apply(&mut self.conversation.lock().unwrap(), effect);
+                    self.changed();
                 }
             }
         }

@@ -1974,7 +1974,8 @@ fn tool_use(block: &Value) -> Option<(&str, &str, &Value)> {
     Some((block["id"].as_str()?, block["name"].as_str()?, block.get("input").filter(|input| input.is_object())?))
 }
 
-fn tool_summary(name: &str, input: &Value) -> String {
+/// The one line a tool row shows for a call (also the native agent's, `B/native_chat`).
+pub fn tool_summary(name: &str, input: &Value) -> String {
     if let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|s| s.split_once("__")) {
         return one_line(&format!("{server} / {tool}"));
     }
@@ -1991,7 +1992,8 @@ fn tool_summary(name: &str, input: &Value) -> String {
     one_line(keys.iter().find_map(|key| input[*key].as_str()).unwrap_or(name))
 }
 
-fn tool_path<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+/// The file a call works on, when its tool has one.
+pub fn tool_path<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
     match name {
         // Handover permission checks use this field as evidence for the Claude Code Read.
         // An informal `path` can be summarized for display but cannot stand for `file_path`.

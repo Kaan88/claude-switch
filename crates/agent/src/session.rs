@@ -234,6 +234,17 @@ impl Session {
     pub fn conversation(&self) -> Conversation {
         self.inner.store.snapshot()
     }
+
+    /// The conversation as the window shows it.
+    pub fn shown(&self) -> Vec<crate::shown::Shown> {
+        crate::shown::shown(&self.inner.store.snapshot())
+    }
+
+    /// A number that changes whenever the conversation does, so the window rebuilds its view
+    /// only then.
+    pub fn version(&self) -> u64 {
+        self.inner.store.version()
+    }
 }
 
 impl Drop for Session {

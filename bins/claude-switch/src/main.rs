@@ -55,6 +55,7 @@ mod list;
 mod list_bar;
 mod local_clock;
 mod meaning;
+mod native_chat;
 mod native_flag;
 mod opencode_chat;
 mod opencode_chat_tab;
