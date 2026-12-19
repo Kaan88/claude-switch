@@ -9,6 +9,8 @@ claude-cli-compat = { path = "../../crates/claude-cli" }
 claude-switch-core = { path = "../../crates/core" }
 opencode-cli = { path = "../../crates/opencode" }
 claude-switch-stream = { path = "../../crates/stream" }
+# The native agent (docs/NATIVE-AGENT-PLAN.md); its Settings page and tab show only with --native-agent.
+claude-switch-agent = { path = "../../crates/agent" }
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6", features = ["host-shadow", "client-margin", "term"] }
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "1641f1e35dbfbe541d337f03bdef5a869335a8a6", features = ["exchange-required"] }
 # HTTPS downloads for the app and Claude Code updaters.
@@ -60,3 +62,7 @@ objc2-image-io = { version = "0.3.2", default-features = false, features = ["std
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# The scripted gateway, for the native agent's Settings page tests.
+claude-switch-agent = { path = "../../crates/agent", features = ["fake"] }

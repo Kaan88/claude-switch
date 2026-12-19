@@ -410,6 +410,8 @@ pub struct AppState {
     pub cc_status: crate::dialogs::CcRead,
     /// Settings › Claude Code › MCP servers, as last read.
     pub mcp_servers: crate::dialogs::McpRead,
+    /// Settings › Native agent: typed keys not saved yet, saved-key flags, the running read or test.
+    pub native_page: crate::dialogs::NativeRead,
     pub confirm_scroll: f32,
     pub compact: crate::compact_dialog::Cache,
     pub opencode: crate::opencode_status::OpenCodeState,
@@ -624,6 +626,7 @@ impl AppState {
             cc_page: Default::default(),
             cc_status: Default::default(),
             mcp_servers: Default::default(),
+            native_page: Default::default(),
             confirm_scroll: 0.0,
             compact: Default::default(),
             opencode: Default::default(),

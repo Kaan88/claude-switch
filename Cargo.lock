@@ -634,6 +634,7 @@ version = "0.1.29"
 dependencies = [
  "base64 0.23.1",
  "claude-cli-compat",
+ "claude-switch-agent",
  "claude-switch-core",
  "claude-switch-stream",
  "getrandom 0.4.4",

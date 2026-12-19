@@ -17,6 +17,7 @@ mod chat_page;
 mod claude_code;
 mod mcp;
 mod meaning;
+mod native_page;
 mod pages;
 pub(crate) mod peek;
 mod theme_editor;
@@ -28,6 +29,7 @@ pub(crate) use claude_code::CLAUDE_CODE;
 pub(crate) use mcp::MCP_SERVERS;
 pub(crate) use mcp::Read as McpRead;
 pub(crate) use mcp::{Plan as McpPlan, run_plan as mcp_run};
+pub(crate) use native_page::Read as NativeRead;
 pub(crate) use pages::Settings;
 
 pub(crate) const TERMINAL: &str = "Terminal";
@@ -54,6 +56,28 @@ const PAGES: &[Page] = &[
     (crate::workers_page::WORKERS, crate::workers_page::rows),
     ("Notification area", notifications),
 ];
+/// The same with Native agent after OpenCode, shown with `--native-agent` (D9).
+const PAGES_NATIVE: &[Page] = &[
+    ("Appearance", appearance::rows),
+    (TERMINAL, terminal),
+    (SESSIONS, sessions),
+    (CHAT, chat_page::rows),
+    (claude_code::CLAUDE_CODE, claude_code::rows),
+    (cc_advanced::ADVANCED, cc_advanced::rows),
+    (cc_status::STATUS, cc_status::rows),
+    (cc_updates::UPDATES, cc_updates::rows),
+    (USAGE, usage),
+    (HANDOVERS, handovers),
+    (OPENCODE, opencode),
+    (native_page::NATIVE_AGENT, native_page::rows),
+    (crate::workers_page::WORKERS, crate::workers_page::rows),
+    ("Notification area", notifications),
+];
+
+/// The pages shown in this run. Tests see every page, so the rail is checked with the longest list.
+fn pages() -> &'static [Page] {
+    if cfg!(test) || crate::native_flag::on() { PAGES_NATIVE } else { PAGES }
+}
 
 const SET_WORKERS: u32 = 1;
 const SET_EMBEDDED: u32 = 2;
@@ -254,7 +278,11 @@ pub(crate) fn refresh_helper_rows(st: &mut AppState) {
 
 /// Shows what the Claude Code pages read or saved in the background. True when there was something.
 pub(crate) fn take_claude_code_jobs(st: &mut AppState) -> bool {
-    cc_advanced::take_job(st) | cc_status::take_job(st) | mcp::take_job(st) | crate::pieces::take_job(st)
+    cc_advanced::take_job(st)
+        | cc_status::take_job(st)
+        | mcp::take_job(st)
+        | crate::pieces::take_job(st)
+        | native_page::take_job(st)
 }
 
 /// Settings, after the one-time question about OpenCode or claude-workers when either was
@@ -262,8 +290,11 @@ pub(crate) fn take_claude_code_jobs(st: &mut AppState) -> bool {
 pub(crate) fn settings(st: &mut AppState, category: Option<&str>) -> Dialog {
     {
         let (opencode, workers) = st.helpers_found();
-        let page =
-            PAGES.iter().map(|(n, _)| *n).find(|n| Some(*n) == category.or(st.settings_category)).unwrap_or(PAGES[0].0);
+        let page = pages()
+            .iter()
+            .map(|(n, _)| *n)
+            .find(|n| Some(*n) == category.or(st.settings_category))
+            .unwrap_or(pages()[0].0);
         if let Some(question) = st.helper_question(opencode, workers, Some(page)) {
             return question;
         }
@@ -273,26 +304,29 @@ pub(crate) fn settings(st: &mut AppState, category: Option<&str>) -> Dialog {
 
 pub(crate) fn settings_page(st: &mut AppState, category: Option<&str>) -> Dialog {
     let category = category.or(st.settings_category);
-    let index = PAGES.iter().position(|(name, _)| Some(*name) == category).unwrap_or(0);
+    let index = pages().iter().position(|(name, _)| Some(*name) == category).unwrap_or(0);
     prepare_page(st, index);
-    st.settings_category = Some(PAGES[index].0);
+    st.settings_category = Some(pages()[index].0);
     Dialog::Settings(Box::new(Settings::new(st, index)))
 }
 
 /// Fresh data for a page that shows more than settings: the accounts' agents and the saved
 /// handover preferences (another window may have changed them).
 fn prepare_page(st: &mut AppState, index: usize) {
-    if PAGES[index].0 == cc_advanced::ADVANCED {
+    if pages()[index].0 == cc_advanced::ADVANCED {
         cc_advanced::load(st);
     }
-    if PAGES[index].0 == crate::workers_page::WORKERS {
+    if pages()[index].0 == crate::workers_page::WORKERS {
         crate::workers_page::load(st);
     }
-    if PAGES[index].0 == cc_status::STATUS {
+    if pages()[index].0 == cc_status::STATUS {
         cc_status::load(st);
         mcp::load(st);
     }
-    if PAGES[index].0 == HANDOVERS {
+    if pages()[index].0 == native_page::NATIVE_AGENT {
+        native_page::load(st);
+    }
+    if pages()[index].0 == HANDOVERS {
         if let crate::source::Source::Real(roots) = &st.source {
             st.config.compact = claude_switch_core::config::load(roots).compact;
         }
@@ -318,7 +352,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
     match event {
         SettingsEvent::Form(outcome) => settings_outcome(st, outcome),
         SettingsEvent::Page(index) => {
-            if let Some((name, _)) = PAGES.get(index)
+            if let Some((name, _)) = pages().get(index)
                 && let Some(Dialog::Settings(mut settings)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_)))
             {
                 prepare_page(st, index);
@@ -331,7 +365,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
 }
 
 fn page_form(st: &AppState, index: usize) -> Form {
-    let (name, rows) = PAGES[index];
+    let (name, rows) = pages()[index];
     let mut form = Form::new(name, rows(st)).single_page().undo(true);
     for id in [SET_ACCENT_COLOUR, SET_TERM_BACKGROUND, SET_TERM_FOREGROUND, SET_TERM_ACCENT] {
         // Changes stay in the picker until Apply, Enter or a press outside; Escape restores.
@@ -699,6 +733,8 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Action(OPEN_HOUSEKEEPING) => st.ask_housekeeping(),
         Outcome::Action(id) if crate::workers_page::owns(id) => crate::workers_page::apply(st, id),
         Outcome::Action(id) if mcp::is_action(id) => mcp::apply(st, id),
+        Outcome::Changed { id, value } if native_page::owns(id) => native_page::apply(st, id, Some(value)),
+        Outcome::Action(id) if native_page::owns(id) => native_page::apply(st, id, None),
         Outcome::Changed { id, value } if chat_page::owns(id) => {
             chat_page::apply(st, id, Some(value));
         }
@@ -706,7 +742,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Changed { id, value } if cc_advanced::owns(id) => cc_advanced::apply(st, id, Some(value)),
         Outcome::Action(id) if cc_advanced::owns(id) => cc_advanced::apply(st, id, None),
         Outcome::Action(cc_status::OPEN_USAGE) => {
-            if let Some(index) = PAGES.iter().position(|(name, _)| *name == USAGE) {
+            if let Some(index) = pages().iter().position(|(name, _)| *name == USAGE) {
                 settings_event(st, SettingsEvent::Page(index));
             }
         }
@@ -1278,13 +1314,15 @@ mod tests {
                 opencode_rows::STUDIO,
                 SYNC_WORKERS,
             ],
+            // Settings › Native agent with no endpoint yet: the form that adds one.
+            &[native_page::NEW_NAME, native_page::NEW_FORMAT, native_page::NEW_URL, native_page::ADD],
             // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],
             &[SET_TRAY, SET_CLOSE_TO_TRAY],
         ];
-        assert_eq!(PAGES.len(), expected.len());
+        assert_eq!(pages().len(), expected.len());
         for (index, ids) in expected.iter().enumerate() {
-            if PAGES[index].0 == crate::workers_page::WORKERS {
+            if pages()[index].0 == crate::workers_page::WORKERS {
                 continue;
             }
             prepare_page(&mut st, index);
