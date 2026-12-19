@@ -132,6 +132,17 @@ fn shell(command: &str) -> Command {
     }
 }
 
+/// The shell the Bash tool runs, as the system prompt names it.
+pub fn shell_name() -> &'static str {
+    if cfg!(windows) {
+        if which("pwsh.exe") { "PowerShell 7 (pwsh)" } else { "Windows PowerShell 5.1" }
+    } else if which("bash") {
+        "bash"
+    } else {
+        "sh"
+    }
+}
+
 fn which(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }

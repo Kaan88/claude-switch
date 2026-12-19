@@ -111,11 +111,15 @@ impl Session {
 
     fn with_store(
         id: String,
-        config: Config,
+        mut config: Config,
         history: Conversation,
         file: Option<Arc<History>>,
         wake: Wake,
     ) -> anyhow::Result<Session> {
+        // Assembled once: the same text on every request of the session, for the provider's cache.
+        if config.system_prompt.is_empty() {
+            config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
+        }
         let client = provider::build(&config)?;
         let events = Events { queue: Arc::new(Mutex::new(Vec::new())), wake };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file);
