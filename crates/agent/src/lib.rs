@@ -4,6 +4,7 @@
 
 pub mod agents;
 mod approval;
+mod budget;
 pub mod chatgpt;
 pub mod command_safety;
 pub mod commands;
