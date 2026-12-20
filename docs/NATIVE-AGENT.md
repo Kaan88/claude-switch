@@ -8,6 +8,9 @@ have proved themselves.
 
 Open one from the ⋯ menu or the palette: **New native agent tab…**.
 
+For jobs run by another program, see [the headless native agent](NATIVE-AGENT-HEADLESS.md). A
+message returned after a save failure is ready to send again.
+
 ## Endpoints
 
 Settings › Native agent lists the endpoints. Each one has:

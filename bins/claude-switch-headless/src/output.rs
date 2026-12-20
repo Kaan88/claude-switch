@@ -52,6 +52,21 @@ fn writer(jobs: impl IntoIterator<Item = Job>, mut to: impl std::io::Write, brok
 }
 
 impl Out {
+    #[cfg(test)]
+    pub(crate) fn capture() -> (Self, impl Fn() -> Vec<Value>) {
+        let (events, jobs) = mpsc::channel();
+        let (notes, _) = mpsc::sync_channel(NOTES);
+        let out = Out { events, notes, redactor: Arc::default() };
+        (out, move || {
+            jobs.try_iter()
+                .filter_map(|job| match job {
+                    Job::Line(line) => Some(serde_json::from_slice(&line).unwrap()),
+                    Job::Flush(_) => None,
+                })
+                .collect()
+        })
+    }
+
     /// Starts the writers. `closed` is called when nobody reads stdout any more: also when there
     /// is nothing to write, since a job may be silent for long.
     pub fn start(closed: impl Fn() + Send + Sync + 'static) -> Out {
