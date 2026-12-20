@@ -305,7 +305,7 @@ const INSTRUCTION: &str = "Write a checkpoint for the model that will continue t
     instructions, errors, open, not_verified, findings. Include current progress, running jobs and promises, reasons \
     for decisions, user rules still in force, fixes and remaining checks. In findings, list every concrete fact \
     needed later. Copy numbers, names, paths, decisions and errors exactly, including facts found only in tool results. \
-    Carry forward every finding and every still-relevant detail from any previous checkpoint verbatim. \
+    Carry forward still-relevant details from any previous checkpoint. Switch keeps previous Findings separately. \
     Use unknown for missing information.";
 const RETRY: &str = "Extract concrete facts and return the requested JSON checkpoint as text. Do not call tools.";
 

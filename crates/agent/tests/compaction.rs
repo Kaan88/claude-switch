@@ -1380,7 +1380,7 @@ fn reopening_bounds_archive_requests_and_consolidates_the_checkpoint() {
     assert!(requests[0].json()["messages"].to_string().contains("previous-checkpoint"));
     assert!(requests[2].json()["messages"].to_string().contains("Consolidate into at most"));
     assert!(written.text.contains("consolidated-progress") && written.text.len() < 2_000);
-    let model = FakeModel::start(vec![body(&big), body(&big), body(&big)]);
+    let model = FakeModel::start(vec![body(&big), body(&big), body(&"long progress ".repeat(1_350))]);
     let Err(error) = write_reopened(&dir, &model, 32_000) else {
         panic!("An oversized checkpoint was accepted");
     };
@@ -1505,6 +1505,7 @@ fn findings_overflow_stays_searchable_and_preserves_internal_spaces() {
 
 #[test]
 fn five_context_windows_budget_the_checkpoint_before_sending() {
+    use oi_kit_provider_types::conversation::message::Message;
     for (window, point, answer) in [
         (None, 32_000, 4096),
         (Some(8_000), 4_000, 2000),
@@ -1514,7 +1515,11 @@ fn five_context_windows_budget_the_checkpoint_before_sending() {
     ] {
         let dir = Dir::new(&format!("checkpoint-window-{point}"));
         let file = dir.0.join("archive.jsonl");
-        seed_archive(&file, &dir.0, 10);
+        {
+            let (history, _) = claude_switch_agent::history::History::open(&file, "archive", &dir.0, "sonnet").unwrap();
+            history.message(&Message::user().with_text("Check the configuration."), None).unwrap();
+            history.message(&Message::assistant().with_text("The configuration is valid."), None).unwrap();
+        }
         let model = FakeModel::start(vec![summary_reply("one finding")]);
         let mut config = archive_config(&dir, &model, window.unwrap_or(64_000));
         config.context_window = window;
