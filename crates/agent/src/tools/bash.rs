@@ -95,7 +95,7 @@ pub async fn run(
     let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
     cmd.stdout(writer).stderr(writer2);
     // Takes the command, and with it the pipe's write ends: only the child holds them now.
-    let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
+    let (tree, _) = spawn_shell(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
     let guard = Arc::new(tree);
     // Ends the tree when this future is dropped (the turn was stopped), though the waiter holds it too.
     let _end_on_drop = EndOnDrop(guard.clone());
@@ -213,6 +213,15 @@ pub fn middle_cut(text: String, max: usize) -> String {
         tail += 1;
     }
     format!("{}\n\n[... {} characters cut ...]\n\n{}", &text[..head], tail - head, &text[tail..])
+}
+
+pub(crate) fn spawn_shell(cmd: Command, sandboxed: bool) -> std::io::Result<(tree::Tree, Pipes)> {
+    #[cfg(windows)]
+    if sandboxed {
+        return tree::Tree::spawn_mxc(cmd);
+    }
+    let _ = sandboxed;
+    tree::Tree::spawn(cmd)
 }
 
 /// The ends of a started process's pipes, where it was given any.
@@ -386,9 +395,27 @@ pub(crate) mod tree {
     }
 
     impl Tree {
+        pub fn spawn_mxc(cmd: Command) -> io::Result<(Tree, super::Pipes)> {
+            Self::spawn_with(cmd, true)
+        }
+
+        #[cfg(test)]
+        pub fn id(&self) -> u32 {
+            self.child.lock().unwrap().as_ref().expect("live launcher").id()
+        }
+
         pub fn spawn(cmd: Command) -> io::Result<(Tree, super::Pipes)> {
+            Self::spawn_with(cmd, false)
+        }
+
+        fn spawn_with(cmd: Command, mxc: bool) -> io::Result<(Tree, super::Pipes)> {
             let job = new_job()?;
             let mut child = spawn_assigned(cmd, job.as_raw_handle())?;
+            if mxc && let Err(error) = crate::sandbox::windows::release_launcher(&mut child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
             let pipes = super::Pipes::of(&mut child);
             Ok((Tree { job, child: Mutex::new(Some(child)) }, pipes))
         }

@@ -1,0 +1,4 @@
+[env]
+# MXC's Windows build script otherwise loads a bundled diagnostic routing DLL in release builds.
+# Keep this explicit even when a builder has configured its own component.
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }

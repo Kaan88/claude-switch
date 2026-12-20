@@ -47,6 +47,12 @@ skills, and the tools of the tab's MCP servers.
 - **Background commands** show in the Shells panel. Agents combines subagents and worker jobs.
   Both panels put active entries first and sort by recency. New entries above the visible cards
   keep the reader's place.
+- **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
+  Commands can read almost all your files, including browser profiles, SSH files and
+  Switch's own settings and sessions. They can write in the project and in the system's
+  shared temporary folders (such as `/tmp`). If you allow network access, commands can send what they read and accept
+  incoming connections. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) is unavailable
+  in this release.
 
 ## In the tab
 

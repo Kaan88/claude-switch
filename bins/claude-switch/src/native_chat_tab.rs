@@ -391,7 +391,7 @@ impl AppState {
     /// The tab's auto mode: commands run unasked in the sandbox (decision E11).
     pub(crate) fn toggle_native_auto(&mut self, id: u64) {
         if let Err(why) = claude_switch_agent::sandbox::available() {
-            self.note("Auto mode is not available", format!("Auto mode needs the sandbox, and {why}"));
+            self.note("Auto mode is not available", why);
             return;
         }
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
@@ -669,25 +669,27 @@ impl AppState {
         use mdshared_ui::menu::Item;
         let writing = self.native_lives.get(&id).is_some_and(Live::writing);
         let native = self.tabs.get(id).and_then(|t| t.native.as_ref());
-        let sandboxed = claude_switch_agent::sandbox::available().is_ok();
-        vec![
+        let mut items = vec![
             Item::new(NATIVE_WORKTREE, "New native tab in a worktree…").enabled(self.tab_folder(id).is_some()),
             Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
                 .checked(native.is_some_and(|n| n.edits)),
-            Item::new(NATIVE_AUTO, "Auto mode: run commands in a sandbox without asking")
-                .checked(sandboxed && native.is_some_and(|n| n.auto))
-                .enabled(sandboxed),
-            Item::new(NATIVE_NETWORK, "Let auto mode use the network")
-                .checked(native.is_some_and(|n| n.network))
-                .enabled(sandboxed && native.is_some_and(|n| n.auto))
+        ];
+        items.extend(auto_menu(
+            claude_switch_agent::sandbox::available(),
+            native.is_some_and(|n| n.auto),
+            native.is_some_and(|n| n.network),
+        ));
+        items.extend([
+            Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder")
+                .enabled(self.tab_folder(id).is_some())
                 .sep(),
-            Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder").enabled(self.tab_folder(id).is_some()),
             Item::new(crate::tabcontrols::RENAME, "Rename tab…").sep(),
             Item::new(crate::tabcontrols::CLOSE, "Close").text_hint("ends its turn"),
             Item::new(crate::tabcontrols::CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
-        ]
+        ]);
+        items
     }
 
     /// Starts writing a summary of native tab `id`'s conversation off the window thread, with the
@@ -1038,6 +1040,22 @@ pub(crate) const NATIVE_EDITS: u32 = 100_031;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
+
+fn auto_menu(availability: Result<(), String>, auto: bool, network: bool) -> Vec<mdshared_ui::menu::Item<u32>> {
+    use mdshared_ui::menu::Item;
+    if let Err(reason) = availability {
+        let label = if cfg!(windows) { reason } else { "Auto mode unavailable".into() };
+        return vec![Item::new(NATIVE_AUTO, label).enabled(false).sep()];
+    }
+    vec![
+        Item::new(NATIVE_AUTO, "Auto mode runs sandboxed commands without asking").checked(auto).sep(),
+        Item::new(100_035, "Commands can read almost all your files, including").enabled(false),
+        Item::new(100_036, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
+        Item::new(100_037, "They can write in the project and shared temporary folders.").enabled(false),
+        Item::new(NATIVE_NETWORK, "Allow network access").checked(network).enabled(auto).sep(),
+        Item::new(100_038, "Commands can then send what they read and accept connections.").enabled(false),
+    ]
+}
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window
 /// and it is unknown. Claude Code's own point has no meaning here; the window's 80% stands for it.

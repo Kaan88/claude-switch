@@ -29,7 +29,7 @@ left off. Ask me before any decision the roadmap leaves open, with your suggeste
   own merge commit, after CI passed on all three systems for the whole set.
 - **Merged too:** M6's sandbox with auto mode on Linux and macOS, and the fixes from the Fable
   review below.
-- **Not started:** the sandbox on Windows (auto mode is not offered there until it exists).
+- **Windows sandbox:** [MXC ProcessContainer](NATIVE-WINDOWS-SANDBOX.md), disabled pending owner approval.
 - **Built, not shipped:** M6's headless binary, `claude-switch-headless`
   ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). Left: a run against a real model, the
   bridge's side in claude-workers, and the owner's word on putting it in a release.
@@ -64,8 +64,8 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
    runs from its `context.db`), read only; `-- --since YYYY-MM-DD` narrows it.
 6. **Auto mode (M6):** on Linux and macOS, the tab menu's "Auto mode: run commands in a sandbox
    without asking", and "Let auto mode use the network". On Linux it needs kernel 6.2 or later.
-   Not built for Windows yet; Codex's `windows-sandbox-rs` needs a one-time elevated setup, and
-   only this PC can test it.
+   On Windows only the availability probe is approved on the owner's PC. Run MXC tests on a
+   disposable VM or a hosted Windows runner. No elevated setup is needed.
 
 ## Settings to set
 

@@ -124,7 +124,8 @@ impl Shells {
         let (reader, writer) = std::io::pipe().map_err(|e| format!("Cannot start the shell: {e}"))?;
         let writer2 = writer.try_clone().map_err(|e| format!("Cannot start the shell: {e}"))?;
         cmd.stdout(writer).stderr(writer2);
-        let (tree, _) = tree::Tree::spawn(cmd).map_err(|e| format!("Cannot start the shell: {e}"))?;
+        let (tree, _) =
+            bash::spawn_shell(cmd, sandbox.is_some()).map_err(|e| format!("Cannot start the shell: {e}"))?;
         let id = format!("bash_{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let title = description.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_owned();
         let shell = Arc::new(Background {
