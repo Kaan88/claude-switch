@@ -812,7 +812,7 @@ impl Recorder {
                     let len = std::fs::copy(&path, &to).map_err(|e| Abort::Io(format!("{}: {e}", to.display())))?;
                     self.note(&format!("tscopy {name} {len} bytes"));
                 }
-                None => self.note("tscopy: no transcript"),
+                None => return Err(Abort::Io(format!("tscopy {name}: no transcript to copy"))),
             },
             Step::AgentCopy(name) => match self.newest_transcript()? {
                 Some(path) => {

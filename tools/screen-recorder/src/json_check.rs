@@ -161,9 +161,13 @@ mod tests {
     fn stream_check_requires_the_transcript_named_by_the_recording() {
         let dir = std::env::temp_dir().join(format!("cs-expected-transcript-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("probe.jsonl"),
+        std::fs::write(dir.join("probe.jsonl"), concat!(
+            "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"probe-init\",\"response\":{}}}\n",
             "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"11111111-1111-4111-8111-111111111111\"}\n",
+        )).unwrap();
+        std::fs::write(
+            dir.join("probe.stdin.jsonl"),
+            "{\"type\":\"control_request\",\"request_id\":\"probe-init\",\"request\":{\"subtype\":\"initialize\"}}\n",
         )
         .unwrap();
         std::fs::write(dir.join("probe.transcripts.json"), r#"{"copies":["probe"],"complete":true}"#).unwrap();
