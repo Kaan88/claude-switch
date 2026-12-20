@@ -109,7 +109,7 @@ fn private_bytes() -> u64 {
     let ok = unsafe {
         K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size)
     };
-    (ok != 0).then_some(counters.PrivateUsage as u64).unwrap_or(0)
+    if ok != 0 { counters.PrivateUsage as u64 } else { 0 }
 }
 
 /// The same on Linux: anonymous resident memory, what this process alone holds, file caches
