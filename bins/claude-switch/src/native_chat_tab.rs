@@ -838,7 +838,12 @@ impl AppState {
         let session_wake: claude_switch_agent::Wake = wake.clone();
         // Summaries between model calls come from the tab's writer in Settings, read when due.
         if let crate::source::Source::Real(roots) = &self.source {
-            config.compaction = Some(Self::native_writer(roots, true, meter.clone()));
+            let mut writer = Self::native_writer(roots, true, meter.clone());
+            if let Some(var) = endpoint.key_env.clone() {
+                let key = config.api_key.clone();
+                writer = writer.while_current(move || std::env::var(&var).is_ok_and(|v| v == key.expose()));
+            }
+            config.compaction = Some(writer);
         }
         // A saved session opens on a worker: the pane says it connects meanwhile, and Try again
         // opens it once more after a failed opening. A session reopened on another model, a
@@ -976,7 +981,9 @@ impl AppState {
         meter: Arc<crate::native_chat::Meter>,
     ) -> claude_switch_agent::compaction::Policy {
         let roots = roots.clone();
+        let live = meter.clone();
         claude_switch_agent::compaction::Policy::live(move || Self::resolve_writer(&roots, automatic, meter.clone()))
+            .while_current(move || !live.endpoint_changed.load(Ordering::Acquire))
     }
 
     fn resolve_writer(
@@ -1086,19 +1093,38 @@ impl AppState {
         }
         let writer = Self::native_writer(roots, automatic, live.meter.clone());
         let owner = self.native_session(id).ok_or("The tab was closed.")?;
-        let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None));
+        let variable = self.bound_endpoint(live)?.key_env.clone();
         let job = Job::start(self.wake_fn(), move |cancel, _| {
-            let session = claude_switch_core::sessions::read_transcript(&file)
-                .ok_or("The conversation's file could not be read.")?;
-            let data =
-                claude_switch_core::compact::Handover::read_cancel(session, "native".into(), || cancel.cancelled())
-                    .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
-            if let Ok(config) = &own {
-                owner.protect_key(&config.api_key);
+            use claude_switch_agent::compaction::{SUMMARY_FAILED, WRITER_CHANGED};
+            for _ in 0..2 {
+                if cancel.cancelled() {
+                    return Err("Stopped.".into());
+                }
+                let session = claude_switch_core::sessions::read_transcript(&file)
+                    .ok_or("The conversation's file could not be read.")?;
+                let data =
+                    claude_switch_core::compact::Handover::read_cancel(session, "native".into(), || cancel.cancelled())
+                        .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
+                let snapshot = owner.summary_snapshot()?;
+                let mut own = snapshot.owner().clone();
+                let mut attempt = writer.clone();
+                // A changed environment key can see only the outside transcript.
+                if let Some(var) = variable.clone() {
+                    let key = claude_switch_agent::Secret::new(
+                        std::env::var(&var).map_err(|_| format!("{var} is not set."))?,
+                    );
+                    owner.protect_key(&key);
+                    own.api_key = key.clone();
+                    attempt = attempt.while_current(move || std::env::var(&var).is_ok_and(|v| v == key.expose()));
+                }
+                let session = owner.clone();
+                let data = data.native(in_place).with_parts(false, move |s| session.redactor().text(s).into_owned());
+                match attempt.write(data, snapshot, Ok(&own), &|| cancel.cancelled()) {
+                    Err(why) if why == WRITER_CHANGED => continue,
+                    result => return result,
+                }
             }
-            let snapshot = owner.summary_snapshot()?;
-            let data = data.native(in_place).with_parts(false, move |s| owner.redactor().text(s).into_owned());
-            writer.write(data, snapshot, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
+            Err(SUMMARY_FAILED.into())
         })
         .map_err(|e| e.to_string())?;
         Ok(Some((job, basis)))
@@ -1382,7 +1408,7 @@ impl AppState {
         let mut waiting = Vec::new();
         for (id, live) in &self.native_lives {
             let endpoint = self.bound_endpoint(live).ok();
-            if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::Relaxed) != endpoint.is_none() {
+            if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
                 self.opencode_chat_wake()();
             }
             if live.writing() || !live.meter.idle.load(Ordering::Relaxed) || live.meter.session().is_none() {

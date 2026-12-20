@@ -304,3 +304,64 @@ fn a_mid_turn_summary_uses_the_replacement_and_hides_both_keys() {
     }
     assert!(texts(&dir.0).iter().all(|t| !t.contains(A1) && !t.contains(B1)));
 }
+
+#[test]
+fn multipart_summary_restarts_before_sending_more_evidence_after_key_replacement() {
+    let dir = Dir::new("multipart");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let file = dir.0.join("s.jsonl");
+    let (release, gate) = mpsc::channel();
+    // About 21 KB including Read's line numbers, enough for exactly two excerpts.
+    let contents = format!("begin-marker\n{}end-marker\n", "ordinary text\n".repeat(1000));
+    std::fs::write(dir.0.join("file.txt"), contents).unwrap();
+    let step = fake::anthropic_turn(
+        &[A1],
+        &[Call("read", "Read", json!({"file_path":"file.txt"}))],
+        Tokens { input: 17_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![
+        step,
+        fake::error(
+            true,
+            400,
+            "invalid_request_error",
+            "prompt is too long: the conversation is longer than the model's context window",
+        ),
+        fake::Reply::Gate(gate, Box::new(said(r#"{"goal":"discarded part"}"#))),
+        said(r#"{"goal":"new first part"}"#),
+        said(&json!({"findings":format!("result {A1} {B1}")}).to_string()),
+        said("Done."),
+    ]);
+    let mut c = config(&model.url, &dir.0);
+    c.context_window = Some(32_000);
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(Default::default()));
+    let current = Arc::new(Mutex::new(A1));
+    let (load, _) = loader(current.clone());
+    let (wake, told) = woke();
+    let s = Session::open_tab("s".into(), c, Some(&file), wake, Some(load)).unwrap();
+    s.send("Read the file");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while model.model_requests().len() < 3 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    replace(&s, &current, B1);
+    release.send(()).unwrap();
+    let events = until_idle(&s, &told);
+    assert_eq!(model.model_requests().len(), 6);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    assert!(
+        keys_sent(&model)
+            == [Some(A1.into()), Some(A1.into()), Some(A1.into()), Some(B1.into()), Some(B1.into()), Some(B1.into())]
+    );
+    for i in [2, 3] {
+        assert!(model.model_requests()[i].json()["messages"].to_string().contains("begin-marker"));
+    }
+    assert!(model.model_requests()[4].json()["messages"].to_string().contains("end-marker"));
+    assert!(!model.model_requests()[5].json().to_string().contains("discarded part"));
+    for r in &model.model_requests()[1..] {
+        let body = r.json().to_string();
+        assert!(!body.contains(A1) && !body.contains(B1));
+    }
+    assert!(texts(&dir.0).iter().all(|t| !t.contains(A1) && !t.contains(B1)));
+}

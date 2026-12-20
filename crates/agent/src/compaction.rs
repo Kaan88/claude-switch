@@ -11,7 +11,7 @@ pub use evidence::{Evidence, Snapshot, Written};
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
 pub(crate) use request::Capture;
-pub use running::{Policy, running_point, threshold};
+pub use running::{Policy, SUMMARY_FAILED, WRITER_CHANGED, running_point, threshold};
 pub(crate) use running::{Progress, Running};
 
 /// What the model reads after the summary.

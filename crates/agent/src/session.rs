@@ -1173,7 +1173,9 @@ impl Session {
     /// The conversation as this session has it, for a summary written from it.
     pub fn summary_snapshot(&self) -> Result<crate::compaction::Snapshot, String> {
         let (config, capture) = self.inner.summary_client()?;
-        Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor()))
+        let inner = self.inner.clone();
+        Ok(crate::compaction::Snapshot::new(&config, self.conversation(), Some(capture), self.redactor())
+            .track(Arc::new(move || inner.summary_client())))
     }
 
     /// The history owned by this session, for checking the basis of a summary.
@@ -2054,7 +2056,7 @@ impl Inner {
                 runner,
                 current: {
                     let inner = self.clone();
-                    Box::new(move || inner.summary_client())
+                    Arc::new(move || inner.summary_client())
                 },
                 file: file.path().to_owned(),
                 config: self.config.clone(),

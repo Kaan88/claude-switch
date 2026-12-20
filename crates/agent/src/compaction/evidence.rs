@@ -59,6 +59,7 @@ impl Written {
 
 pub struct Snapshot {
     owner: Config,
+    pub(super) current: Option<Arc<super::running::Current>>,
     history: Conversation,
     capture: Option<Arc<Capture>>,
     /// Every key the session used when the summary began ([`crate::session::keys`]): hidden in
@@ -72,12 +73,17 @@ impl Snapshot {
     }
 
     /// The session's destination when the summary began.
-    pub(super) fn owner(&self) -> &Config {
+    pub fn owner(&self) -> &Config {
         &self.owner
     }
 
     pub(crate) fn new(owner: &Config, history: Conversation, capture: Option<Arc<Capture>>, redact: Redactor) -> Self {
-        Self { owner: owner.clone(), history, capture, redact }
+        Self { owner: owner.clone(), history, capture, redact, current: None }
+    }
+
+    pub(crate) fn track(mut self, current: Arc<super::running::Current>) -> Self {
+        self.current = Some(current);
+        self
     }
 
     fn redactor(&self) -> Redactor {
@@ -93,8 +99,9 @@ impl Snapshot {
     }
 }
 
-fn same_destination(owner: &Config, writer: &Config) -> bool {
-    owner.base_url == writer.base_url
+pub(super) fn same_destination(owner: &Config, writer: &Config) -> bool {
+    owner.endpoint_name == writer.endpoint_name
+        && owner.base_url == writer.base_url
         && owner.format == writer.format
         && owner.model == writer.model
         && owner.api_key == writer.api_key
@@ -207,7 +214,7 @@ Focus for this summary: {focus}"
                 if stopped() {
                     return Err(ProviderError::RequestFailed("Stopped.".into()));
                 }
-                self.public.check_request().map_err(ProviderError::RequestFailed)?;
+
                 let mut messages = clean(&redact, messages)?;
                 let system = redact.text(system);
                 let tools = clean(&redact, tools)?;
@@ -226,6 +233,7 @@ Focus for this summary: {focus}"
                         text.to_owned()
                     };
                     messages.push(Message::user().with_text(text));
+                    self.public.check_request().map_err(ProviderError::RequestFailed)?;
                     let answer = crate::runtime::get().block_on(async {
                         let complete = capture.client.provider.complete(&model, &system, &messages, &tools);
                         if let Some((budget, cancel)) = &writer.summary {
@@ -245,13 +253,11 @@ Focus for this summary: {focus}"
                         return Ok(Some(summary));
                     }
                     messages.pop();
-                    if !retry && retry_thin {
-                        if stopped() {
-                            return Err(ProviderError::RequestFailed("Stopped.".into()));
-                        }
-                        self.public.check_request().map_err(ProviderError::RequestFailed)?;
-                    } else {
+                    if retry || !retry_thin {
                         break;
+                    }
+                    if stopped() {
+                        return Err(ProviderError::RequestFailed("Stopped.".into()));
                     }
                 }
                 Ok(None)

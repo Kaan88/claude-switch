@@ -2660,3 +2660,35 @@ fn a_worker_keeps_its_bridge_through_the_window_handover() {
         wait(&mut st, "last bridge owner closed", |_| alive() == 0);
     }
 }
+
+#[test]
+fn a_changed_endpoint_blocks_the_thin_retry_and_bounds_writer_reselection() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Original answer."], &[], Tokens::default()),
+        fake::Reply::Gate(gate, Box::new(fake::anthropic_turn(&["{}"], &[], Tokens::default()))),
+    ]);
+    let (st, id, _) = tab_with_endpoint("summary-rebind", endpoint(&model.url));
+    let session = st.native_session(id).unwrap();
+    session.send("Prepare a checkpoint.");
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    let pause = || {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    while session.is_running() {
+        pause();
+    }
+    session.drain();
+    let (job, _) = st.native_summary_job(id, true, false).unwrap().unwrap();
+    while model.model_requests().len() < 2 {
+        pause();
+    }
+    st.native_lives[&id].meter.endpoint_changed.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    while job.running() {
+        pause();
+    }
+    assert_eq!(job.take().unwrap().unwrap_err(), claude_switch_agent::compaction::SUMMARY_FAILED);
+    assert_eq!(model.model_requests().len(), 2);
+}

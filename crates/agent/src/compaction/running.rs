@@ -54,7 +54,9 @@ impl Policy {
     }
 
     fn resolve(&self) -> Self {
-        self.refresh.as_ref().map_or_else(|| self.clone(), |f| f())
+        let Some(resolve) = &self.refresh else { return self.clone() };
+        let policy = resolve();
+        if let Some(check) = self.current.clone() { policy.while_current(move || check()) } else { policy }
     }
 
     pub fn point(&self) -> HardPoint {
@@ -65,7 +67,8 @@ impl Policy {
     }
 
     pub fn while_current(mut self, current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.current = Some(Arc::new(current));
+        let previous = self.current.take();
+        self.current = Some(Arc::new(move || previous.as_ref().is_none_or(|check| check()) && current()));
         self
     }
 
@@ -84,18 +87,34 @@ impl Policy {
     ) -> Result<Written, String> {
         let policy = self.resolve();
         let point = running_point(policy.point, source.window());
-        let data = if let Some(check) = policy.current {
-            data.before_request(move || if check() { Ok(()) } else { Err("Handover settings changed.".into()) })
-        } else {
-            data
-        };
+        let changed = Arc::new(AtomicBool::new(false));
+        let invalid = changed.clone();
+        let current = source.current.clone();
+        let expected = source.owner().clone();
+        let data = data.before_request(move || {
+            if invalid.load(Ordering::Acquire)
+                || policy.current.as_ref().is_some_and(|check| !check())
+                || current
+                    .as_ref()
+                    .is_some_and(|get| !get().is_ok_and(|(now, _)| super::evidence::same_destination(&expected, &now)))
+            {
+                invalid.store(true, Ordering::Release);
+                return Err(WRITER_CHANGED.into());
+            }
+            Ok(())
+        });
         let evidence = Evidence { public: data.defer_context(), source, point };
         if evidence.is_checkpoint() && !evidence.preparing_parts() {
             evidence.checkpoint_limits()?;
         }
         // Bound to the destination it was written for: a handover goes on only in a session that
         // is the same destination ([`Written::permits`]).
-        (policy.write)(&evidence, own, stopped).and_then(|text| evidence.written(text)).map(|mut summary| {
+        let result = (policy.write)(&evidence, own, stopped);
+        // A writer may wrap a refusal or report it as failed consolidation.
+        if changed.load(Ordering::Acquire) {
+            return Err(WRITER_CHANGED.into());
+        }
+        result.and_then(|text| evidence.written(text)).map(|mut summary| {
             summary.bind(evidence.source.owner());
             summary
         })
@@ -156,12 +175,16 @@ impl Progress {
     }
 }
 
-type Current = dyn Fn() -> Result<(Config, Arc<Capture>), String> + Send + Sync;
+pub const WRITER_CHANGED: &str = "Handover settings changed.";
+pub const SUMMARY_FAILED: &str =
+    "Could not write a summary after two attempts. The conversation is saved. Check the handover writer and try again.";
+
+pub(crate) type Current = dyn Fn() -> Result<(Config, Arc<Capture>), String> + Send + Sync;
 
 pub(crate) struct Running {
     pub progress: Arc<Progress>,
     pub runner: InferenceRunner<'static, Loaded, Effect>,
-    pub current: Box<Current>,
+    pub current: Arc<Current>,
     pub file: PathBuf,
     pub config: Config,
     pub policy: Policy,
@@ -225,7 +248,8 @@ impl Running {
             (self.file.clone(), self.policy.clone(), self.cancel.clone(), self.progress.clone());
         let budget = self.budget.clone();
         let used = self.used.clone();
-        let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor());
+        let source =
+            Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor()).track(self.current.clone());
         let task = tokio::task::spawn_blocking(move || {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
             if !stopped()
@@ -257,7 +281,8 @@ impl Running {
             let (config, capture) = self.writer_config().map_err(anyhow::Error::msg)?;
             let (file, policy, cancel) = (self.file.clone(), self.policy.clone(), self.cancel.clone());
             let used = self.used.clone();
-            let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor());
+            let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor())
+                .track(self.current.clone());
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)
@@ -281,9 +306,7 @@ impl Running {
                 _ => {}
             }
         }
-        bail!(
-            "Could not write a summary after two attempts. The conversation is saved. Check the handover writer and try again."
-        )
+        bail!("{SUMMARY_FAILED}")
     }
 }
 
