@@ -108,6 +108,7 @@ pub struct Config {
     pub cwd: PathBuf,
     /// The system prompt (N5 assembles it; N1 takes it as given).
     pub system_prompt: String,
+    pub(crate) load_places: Option<Vec<PathBuf>>,
     /// Variables Bash's commands run without: Switch's sanitized shell environment (Claude
     /// Code's own variables), so no session variable and no key reaches a command.
     pub shell_env_remove: Vec<String>,
@@ -158,6 +159,7 @@ impl Config {
             max_turns: DEFAULT_MAX_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),
             system_prompt: String::new(),
+            load_places: None,
             shell_env_remove: Vec::new(),
             private_folders: Vec::new(),
             rules: crate::rules::Rules::default().shared(),

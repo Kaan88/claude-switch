@@ -679,12 +679,37 @@ fn a_tab_reads_the_global_file_chosen_in_settings_and_tells_of_a_long_one_once()
         let file = claude_switch_core::config::native_history(&roots, &dir, session);
         std::fs::read_to_string(file).unwrap().matches("long ").count()
     };
-    st.native_pane(&dir, &native("ses_one"), None, false).unwrap();
+    st.native_pane(&dir, &native("ses_one"), None, false, None).unwrap();
     assert_eq!(told("ses_one"), 1);
-    st.native_pane(&dir, &native("ses_one"), None, false).unwrap();
+    st.native_pane(&dir, &native("ses_one"), None, false, None).unwrap();
     assert_eq!(told("ses_one"), 1, "not again when the session is opened again");
     assert!(crate::list::native::index(&roots).is_empty(), "a session with no message yet is not listed");
     st.config.native_instructions.source = claude_switch_core::config::UseInstructions::None;
-    st.native_pane(&dir, &native("ses_two"), None, false).unwrap();
+    st.native_pane(&dir, &native("ses_two"), None, false, None).unwrap();
     assert_eq!(told("ses_two"), 0, "no global file");
+}
+
+#[test]
+fn effort_rebuild_keeps_the_original_prompt_and_a_new_open_reads_again() {
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("stable-prompt", &model);
+    let tab = st.tabs.get(id).unwrap();
+    let work = tab.folder.clone().unwrap();
+    let saved = tab.native.clone().unwrap();
+    let get_prompt = |st: &AppState, id| {
+        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
+        st.native_session(id).unwrap().reuse_prompt(&mut config);
+        config.system_prompt
+    };
+    let start = get_prompt(&st, id);
+    std::fs::write(work.join("AGENTS.md"), "Rules added during the session.").unwrap();
+    st.switch_native_model(id, ModelRef {
+        provider: saved.endpoint.clone(),
+        id: saved.model.clone(),
+        variant: Some("low".into()),
+    }).unwrap();
+    assert_eq!(get_prompt(&st, id), start);
+    st.close_tab_now(id);
+    let id = st.open_native_agent_tab(&work, Some(saved), None).unwrap();
+    assert!(get_prompt(&st, id).contains("Rules added during the session."));
 }

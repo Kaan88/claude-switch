@@ -39,6 +39,15 @@ impl Context {
         self
     }
 
+    pub(crate) fn load_places(&self) -> &[PathBuf] {
+        &self.places
+    }
+
+    pub(crate) fn with_resolved_places(mut self, places: Vec<PathBuf>) -> Context {
+        self.places = places;
+        self
+    }
+
     /// Opens the file `path` names for the session to load itself. `Ok(None)` when it may not:
     /// it is a private file ([`Context::is_private`], the check Read makes), or, with `within`
     /// (a project's file), its real place is neither inside `within` nor in a place the user

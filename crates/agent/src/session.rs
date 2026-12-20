@@ -344,11 +344,15 @@ impl Session {
     ) -> anyhow::Result<Session> {
         // What the session loads by itself (instructions, skills) is checked against the tools'
         // rules, so the context comes first.
-        let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
         let cx = Context::new(config.cwd.clone())
             .with_private(&config.private_folders)
-            .with_own(config.own_folder.as_deref())
-            .with_places(&places(&config, global.as_deref()));
+            .with_own(config.own_folder.as_deref());
+        let (cx, global) = if let Some(places) = config.load_places.take() {
+            (cx.with_resolved_places(places), None)
+        } else {
+            let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
+            (cx.with_places(&places(&config, global.as_deref())), global)
+        };
         // Assembled once: the same text on every request of the session, for the provider's cache.
         let mut notes = Vec::new();
         if config.system_prompt.is_empty() {
@@ -821,6 +825,12 @@ impl Session {
     }
 
     /// The folder its tools run in.
+    /// Carries the original prompt and its resolved load locations into a same-session rebuild.
+    pub fn reuse_prompt(&self, config: &mut Config) {
+        config.system_prompt.clone_from(&self.inner.config.system_prompt);
+        config.load_places = Some(self.inner.tools.context().load_places().to_vec());
+    }
+
     /// Refreshes slash commands through the same checks as other automatic loads.
     pub fn commands(&self, home: Option<&std::path::Path>) -> Vec<crate::commands::CustomCommand> {
         crate::commands::load(self.inner.tools.context(), home)
