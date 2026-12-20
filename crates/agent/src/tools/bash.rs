@@ -41,6 +41,8 @@ const WAKE_NOTE: &str = " A command still running at its timeout is not ended: i
      when a background command ends, with its output, so never wait for one by sleeping or by reading its output again \
      and again. Such a notice comes in <task-notification> tags: it is not the user speaking.";
 
+pub(crate) const NO_INPUT: &str = "Commands run without interactive input. Pass any required values as arguments.";
+
 /// `wake`: the model hears of the end of background work (`Config::wake`).
 pub fn description(wake: bool) -> String {
     let base = if cfg!(windows) {
@@ -56,7 +58,7 @@ pub fn description(wake: bool) -> String {
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
     // the same when the user flips it.
     let sandbox = if crate::sandbox::available().is_ok() { SANDBOX_NOTE } else { "" };
-    format!("{base}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
+    format!("{base} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
 }
 
 pub fn schema(wake: bool) -> Value {
@@ -114,6 +116,7 @@ pub async fn run(
             Err(format!("{text}\n\nThe command did not finish in {} seconds and was ended.", timeout.as_secs()))
         }
         Some(Ending::Exit(0)) => Ok(if text.trim().is_empty() { "(no output)".into() } else { text }),
+        Some(Ending::Exit(code)) if text.trim().is_empty() => Err(format!("Exit code {code}. {NO_INPUT}")),
         Some(Ending::Exit(code)) => Err(format!("{text}\n\nExit code {code}")),
         Some(Ending::Failed(e)) => Err(format!("{text}\n\nThe command could not be waited for: {e}")),
         _ => Err(format!("{text}\n\nThe command was ended.")),
@@ -143,6 +146,24 @@ pub(crate) fn prepared(
     for key in env_remove {
         cmd.env_remove(key);
     }
+    // Detached shells cannot handle tools that expect a pager, editor or credential prompt.
+    cmd.envs([
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+        ("SYSTEMD_PAGER", "cat"),
+        ("AWS_PAGER", ""),
+        ("EDITOR", "false"),
+        ("VISUAL", "false"),
+        ("GIT_EDITOR", "false"),
+        ("GIT_SEQUENCE_EDITOR", "false"),
+        ("GIT_MERGE_AUTOEDIT", "no"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", "false"),
+        ("GCM_INTERACTIVE", "never"),
+        ("GH_PROMPT_DISABLED", "1"),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+        ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+    ]);
     match sandbox {
         Some(s) => crate::sandbox::command(s, cmd),
         None => Ok(cmd),
@@ -157,7 +178,9 @@ pub(crate) fn shell(command: &str) -> Command {
         let script = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n\
              {command}\n\
-             if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
+            $succeeded = $?\n\
+             if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+             if (!$succeeded) {{ exit 1 }}"
         );
         c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
         {
@@ -240,7 +263,11 @@ pub(crate) mod tree {
 
     impl Tree {
         pub fn spawn(mut cmd: Command) -> std::io::Result<(Tree, super::Pipes)> {
-            cmd.process_group(0);
+            // SAFETY: setsid is async-signal-safe. It also creates the process group used below
+            // for cleanup, without giving the child a controlling terminal to prompt on.
+            unsafe {
+                cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+            }
             // Dropped, and so taken off the list, when the start fails.
             let registration = Registration::new(&mut cmd);
             let mut child = cmd.spawn()?;

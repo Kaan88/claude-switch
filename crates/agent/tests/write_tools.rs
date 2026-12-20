@@ -148,6 +148,27 @@ fn bash_shows_both_ends_and_read_opens_the_private_full_output() {
     }
 }
 
+#[test]
+fn bash_runs_with_unattended_tool_settings() {
+    let t = Tree::new("bash-unattended");
+    let cmd = if cfg!(windows) {
+        "if ($env:GIT_PAGER -ne 'cat' -or $env:GIT_EDITOR -ne 'false' -or $env:GIT_TERMINAL_PROMPT -ne '0' -or $env:GIT_SSH_COMMAND -notmatch 'BatchMode=yes') { exit 3 }; Read-Host 'value'"
+    } else {
+        "test \"$GIT_PAGER:$GIT_EDITOR:$GIT_TERMINAL_PROMPT:$SSH_ASKPASS_REQUIRE\" = cat:false:0:never || exit 3; IFS= read -r value"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("input", "Bash", json!({"command": cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (session, wake) = open(&model, &t.0);
+    session.send("run the command");
+    settle(&session, &wake);
+    session.answer("input", Answer::Once);
+    let events = settle(&session, &wake);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { output, is_error: true, .. }
+        if output.contains("Exit code 1") && (output.contains("without interactive input") || output.contains("NonInteractive")))));
+}
+
 /// A command that starts a child that outlives it, then never ends: the timeout ends both.
 #[test]
 fn a_timeout_ends_the_whole_process_tree() {

@@ -109,3 +109,18 @@ fn dropping_the_session_ends_its_shells() {
     std::thread::sleep(Duration::from_secs(5));
     assert!(!marker.exists(), "the shell ran on after its session ended");
 }
+
+#[test]
+fn background_commands_have_no_interactive_input() {
+    let cx = context();
+    let command = if cfg!(windows) {
+        "if ($env:GIT_TERMINAL_PROMPT -ne '0') { exit 3 }; Read-Host 'value'"
+    } else {
+        "test \"$GIT_TERMINAL_PROMPT\" = 0 || exit 3; IFS= read -r value"
+    };
+    let id = start(&cx, command);
+    until("input prompt ended", || cx.shells.list()[0].ended.is_some());
+    assert_eq!(cx.shells.list()[0].ended.as_ref().unwrap().0, Ending::Exit(1));
+    let out = read(&cx, &id, None).to_ascii_lowercase();
+    assert!(out.contains("without interactive input") || out.contains("noninteractive"), "{out}");
+}

@@ -39,6 +39,9 @@ skills, and the tools of the tab's MCP servers.
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
 - **Background commands** show in the Shells panel (see "Background work").
+- **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
+  editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through
+  an explicit pipe or redirection.
 - **Long command output** shows the start and end, up to 50 KiB or 2,000 lines. The full stream is
   saved in a user-only file in the system temporary folder for seven days. Read can open that path.
 

@@ -536,7 +536,13 @@ impl Handler for BashOutput {
         }
         if let Some(capture) = &shell.capture {
             let text = capture.lock().unwrap().preview(true, true, filter.as_ref());
-            let text = if text.trim().is_empty() { "(no new output)" } else { &text };
+            let text = if !text.trim().is_empty() {
+                &text
+            } else if matches!(shell.ending(), Some(Ending::Exit(code)) if code != 0) {
+                bash::NO_INPUT
+            } else {
+                "(no new output)"
+            };
             return Ok(format!("{answer}\n\n{text}"));
         }
         let (text, lost) = {

@@ -139,6 +139,9 @@ fn result(b: &Background) -> (String, String) {
     let text = text.trim();
     let max = if b.is_call() { CALL_OUTPUT } else { COMMAND_OUTPUT };
     if text.is_empty() {
+        if !b.is_call() && matches!(b.ending(), Some(Ending::Exit(code)) if code != 0) {
+            return (String::new(), crate::tools::bash::NO_INPUT.into());
+        }
         return (String::new(), "It wrote nothing that you have not read.".into());
     }
     if text.len() <= max {
