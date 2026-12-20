@@ -85,11 +85,13 @@ fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
                 continue;
             }
             // Preserve differing copies of a message without reusing its submission id.
-            let copy = "draft_copy_";
-            if work.unsent.iter().any(|u| u.id.starts_with(copy) && u.text == message.text) {
+            let copy = format!("draft_copy_{}_", message.id);
+            let named = copy.len() + 32 <= crate::opencode_chat_tab::MAX_ID_LEN;
+            if named && work.unsent.iter().any(|u| u.id.starts_with(&copy) && u.text == message.text) {
                 continue;
             }
-            message.id = format!("{copy}{}", uuid::Uuid::new_v4().simple());
+            let prefix = if named { &copy } else { "draft_copy_" };
+            message.id = format!("{prefix}{}", uuid::Uuid::new_v4().simple());
             message.cancelling = false;
         }
         work.unsent.push(message);
@@ -97,7 +99,7 @@ fn merge_native_work(kept: &mut Entry, other: &mut Entry) {
     if work.draft.is_none() {
         work.draft = incoming.draft;
     } else if let Some(draft) = incoming.draft
-        && work.draft.as_ref() != Some(&draft)
+        && work.draft.as_ref().is_none_or(|kept| kept.prompt != draft.prompt)
         && !work.unsent.iter().any(|u| u.id.starts_with("draft_") && u.text == draft.prompt)
     {
         work.unsent.push(crate::opencode_chat::types::Unsent::new(

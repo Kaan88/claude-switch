@@ -386,12 +386,7 @@ impl Session {
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         let cwd = config.cwd.clone();
         let model = config.model.clone();
-        let before = self.inner.store.snapshot();
         file.replace_writer(&model, &cwd, crate::redact::Redactor::new(&config.api_key), |history, conversation| {
-            anyhow::ensure!(
-                conversation == before,
-                "The session file changed. Reopen the conversation before changing models."
-            );
             Self::with_store(self.inner.id.clone(), config, conversation, Some(Arc::new(history)), wake)
         })
     }

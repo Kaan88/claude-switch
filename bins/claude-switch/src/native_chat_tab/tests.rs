@@ -67,6 +67,34 @@ fn held_native_prompts_survive_model_switch_save_and_restore_and_count_as_unsent
     assert!(model.model_requests().is_empty());
 }
 
+#[test]
+fn handover_keeps_the_previous_draft_and_held_prompt() {
+    use crate::opencode_chat::types::Unsent;
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Continued."], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_history("held-handover", &model);
+    let tab = st.tabs.get(id).unwrap();
+    let saved = tab.native.clone().unwrap();
+    let folder = tab.folder.clone().unwrap();
+    st.close_tab_now(id);
+    let id = st
+        .open_native_agent_tab_with_unsent(
+            &folder,
+            Some(saved),
+            Some("Draft for later".into()),
+            vec![Unsent::new("msg_held", "Already held")],
+        )
+        .unwrap();
+    st.continue_native_here(id, "Summary for the new session".into()).unwrap();
+    wait(&mut st, "the handover prompt", |st| {
+        !model.model_requests().is_empty()
+            && st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent.len() == 2
+    });
+    let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+    let mut texts: Vec<_> = pane.attach().unsent.into_iter().map(|u| u.text.full).collect();
+    texts.sort();
+    assert_eq!(texts, ["Already held", "Draft for later"]);
+}
+
 fn endpoint(url: &str) -> Endpoint {
     Endpoint {
         name: "Claude".into(),

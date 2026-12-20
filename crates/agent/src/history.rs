@@ -408,8 +408,13 @@ impl History {
         let mut old = self.state.lock().unwrap();
         old.writer.check()?;
         let Writer::Active(writer) = &old.writer else { unreachable!() };
+        let expected =
+            old.end.as_ref().ok_or_else(moved)?.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;
         let (history, conversation) =
             Self::with_writer(&self.path, &self.session_id, cwd, model, writer.clone(), redactor)?;
+        if history.state.lock().unwrap().end.as_ref() != Some(&expected) {
+            return Err(moved().into());
+        }
         let new = replace(history, conversation)?;
         old.writer = Writer::Closed;
         Ok(new)
@@ -757,9 +762,12 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
-            understood = false;
-            continue;
+        let record = match serde_json::from_slice::<Value>(&line) {
+            Ok(record) if record.is_object() => record,
+            _ => {
+                understood = false;
+                continue;
+            }
         };
         if !claude_switch_core::transcript::native_record_at(&record, start) {
             continue;
@@ -775,7 +783,7 @@ fn read(file: &mut File, writer: bool) -> io::Result<LoadedHistory> {
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
-            None if matches!(record["type"].as_str(), Some("user" | "assistant")) || record["op"] == "replace" => {
+            None if matches!(record["type"].as_str(), Some("user" | "assistant" | OWN_TYPE)) => {
                 understood = false;
             }
             _ => {}

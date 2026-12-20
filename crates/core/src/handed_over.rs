@@ -201,6 +201,7 @@ impl Coverage {
         if tail_len > COVER_READ {
             return Err(KeepReason::OriginalChanged);
         }
+        f.rewind().map_err(|_| KeepReason::OriginalUnverifiable)?;
         let digest = sha256_prefix(&mut f, self.covered_bytes).ok_or(KeepReason::OriginalUnverifiable)?;
         if !digest.eq_ignore_ascii_case(&self.digest) {
             return Err(KeepReason::OriginalChanged);
