@@ -295,7 +295,7 @@ fn check_until(
     let failed = signin::run_until(&options, &mut out, || interrupted(&server));
     let out = String::from_utf8(out).unwrap();
     for secret in ["at-secret", "rt-secret", "the-code", "kaan@example.com", "e30.", "code_challenge=", "server-echo"] {
-        assert!(!out.contains(secret), "{secret} was printed:\n{out}");
+        assert!(!out.contains(secret), "the check exposed a value that belongs only on the wire");
     }
     let sent = server.model_requests();
     let paths = sent.iter().map(|r| format!("{} {}", r.path, r.header("authorization").unwrap_or("-"))).collect();
@@ -348,7 +348,7 @@ fn the_check_against_openai_ends_the_sign_in_also_after_a_failed_turn() {
             json!({"error": {"code": "unsupported_value", "param": "input[0].role",
             "message": "Unsupported role: developer. server-echo"}}),
         ),
-        tokens("at-secret-2", Some("rt-secret-2"), "n", 3600),
+        tokens("at-secret-2", Some("rt-secret-2"), &uuid::Uuid::new_v4().to_string(), 3600),
         fake::responses_turn(&["OK"], &[], Tokens::default()),
         Reply::status(200, json!({})),
         refused(),
