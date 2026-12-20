@@ -287,10 +287,10 @@ pub(super) fn add(st: &mut AppState) {
     let read = (has_key || preset.key != Key::Needed).then(|| st.config.native_agent.endpoints[i].clone());
     if has_key {
         st.native_page.typed_keys.insert(secret.clone(), new.key);
-        super::native_page::credentials::save(st, &secret, read);
+        super::native_page::key_jobs::save(st, &secret, read);
     } else if preset.key != Key::None {
         // A key left under this name by an endpoint that is gone was for another address.
-        super::native_page::credentials::remove(st, &secret, read);
+        super::native_page::key_jobs::remove(st, &secret, read);
     } else if !st.source.is_demo() {
         start(st, i, true);
     }

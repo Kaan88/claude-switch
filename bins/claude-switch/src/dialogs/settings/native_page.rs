@@ -21,7 +21,7 @@ use claude_switch_core::config::{
 };
 use mdshared_app::job::Job;
 
-pub(super) mod credentials;
+pub(super) mod key_jobs;
 use mdshared_ui::settings::Value;
 
 pub(crate) const NATIVE_AGENT: &str = "Native agent";
@@ -137,7 +137,7 @@ pub(crate) struct Read {
     new_search_url: String,
     /// The running read or test: the endpoint's name and its job.
     pub(super) job: Option<(String, Job<Done>)>,
-    credentials: credentials::Queue,
+    credentials: key_jobs::Queue,
 }
 
 impl std::fmt::Debug for Read {
@@ -827,7 +827,7 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
 
 /// Reads which endpoints have a saved key (the page is opening).
 pub(super) fn load(st: &mut AppState) {
-    credentials::load(st);
+    key_jobs::load(st);
 }
 
 /// A change or a press on the page.
@@ -1022,11 +1022,11 @@ fn add(st: &mut AppState) {
 }
 
 pub(super) fn save_key(st: &mut AppState, name: &str) {
-    credentials::save(st, name, None);
+    key_jobs::save(st, name, None);
 }
 
 pub(super) fn remove_key(st: &mut AppState, name: &str) {
-    credentials::remove(st, name, None);
+    key_jobs::remove(st, name, None);
 }
 
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
@@ -1077,7 +1077,7 @@ pub(super) fn start(st: &mut AppState, i: usize, models: bool) {
 
 /// Shows what a read or test found. True when one ended.
 pub(crate) fn take_job(st: &mut AppState) -> bool {
-    credentials::take(st) | take_endpoint_job(st)
+    key_jobs::take(st) | take_endpoint_job(st)
 }
 
 fn take_endpoint_job(st: &mut AppState) -> bool {
@@ -1391,7 +1391,7 @@ mod tests {
         apply(&mut st, id(0, SAVE_KEY), None);
         let wait = |st: &mut AppState| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !credentials::take(st) {
+            while !key_jobs::take(st) {
                 assert!(std::time::Instant::now() < deadline, "the key job did not finish");
                 std::thread::yield_now();
             }
