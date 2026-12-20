@@ -28,6 +28,8 @@ pub(crate) const SUMMARIZER: &str =
 #[derive(Default)]
 pub(crate) struct Live {
     meter: Arc<crate::native_chat::Meter>,
+    /// The endpoint actually used to open this pane.
+    endpoint: Option<Endpoint>,
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
     rules: claude_switch_agent::rules::SharedRules,
     offered: bool,
@@ -49,7 +51,7 @@ impl Live {
 }
 
 /// A native tab's pane with the parts the window keeps of it.
-type NativeParts = (Box<dyn ChatPane>, Arc<crate::native_chat::Meter>, claude_switch_agent::rules::SharedRules);
+type NativeParts = (Box<dyn ChatPane>, Live);
 
 /// The open native tabs' [`Live`] parts, by tab id.
 pub(crate) type Lives = HashMap<u64, Live>;
@@ -273,19 +275,19 @@ impl AppState {
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
+        let (pane, live) = self.native_pane(&folder, &native, draft, false)?;
         // The same conversation, reopened on another model or endpoint: what its last turn left in
         // the meter comes along, the token count and since when it is idle. So a summary that
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
         // instead of being forgotten until the next turn.
         if let Some(old) = self.native_lives.get(&id) {
-            meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
-            *meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
+            live.meter.tokens.store(old.meter.tokens.load(Ordering::Relaxed), Ordering::Relaxed);
+            *live.meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
-        self.native_lives.insert(id, Live { meter, rules, ..Live::default() });
+        self.native_lives.insert(id, live);
         self.autosave_soon(Instant::now());
         Ok(())
     }
@@ -456,9 +458,9 @@ impl AppState {
                 }
             }
         };
-        let (pane, meter, rules) = self.native_pane(folder, &native, draft, false)?;
+        let (pane, live) = self.native_pane(folder, &native, draft, false)?;
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
-        self.native_lives.insert(id, Live { meter, rules, ..Live::default() });
+        self.native_lives.insert(id, live);
         Ok(id)
     }
 
@@ -559,6 +561,14 @@ impl AppState {
             .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native agent."))
     }
 
+    fn bound_endpoint(&self, live: &Live) -> Result<Endpoint, String> {
+        let opened = live.endpoint.as_ref().ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
+        self.endpoint(&opened.name)
+            .ok()
+            .filter(|e| e.base_url == opened.base_url && e.format == opened.format && e.chatgpt == opened.chatgpt)
+            .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
+    }
+
     /// The pane of a native chat, on its session's history file, with `draft` in the box; a
     /// handover's draft is sent by itself once the pane is ready (`arm_handover`).
     fn native_pane(
@@ -635,7 +645,7 @@ impl AppState {
         if self.window_focused {
             pane.focus(Instant::now(), true);
         }
-        Ok((pane, meter, rules))
+        Ok((pane, Live { meter, endpoint: Some(endpoint), rules, ..Live::default() }))
     }
 
     /// The native tab's menu: no terminal, picker or flip, as OpenCode's has.
@@ -692,7 +702,8 @@ impl AppState {
                 .cloned()
                 .collect()
         };
-        let own = self.endpoint(&native.endpoint).and_then(|e| config_for(&self.source, &e, &native.model, None)).map(
+        let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
+        let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, &e, &native.model, None)).map(
             |mut config| {
                 config.effort = claude_switch_agent::Effort::Medium;
                 config
@@ -879,14 +890,15 @@ impl AppState {
 
     /// Native tab `id` goes on in a new session with `text` as its first message.
     fn continue_native_here(&mut self, id: u64, text: String) -> Result<(), String> {
+        self.bound_endpoint(self.native_lives.get(&id).ok_or("The native tab was closed.")?)?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
-        let (pane, meter, rules) = self.native_pane(&folder, &native, Some(text.into()), true)?;
+        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), true)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
-        self.native_lives.insert(id, Live { meter, rules, ..Live::default() });
+        self.native_lives.insert(id, live);
         let now = Instant::now();
         self.autosave_soon(now);
         self.toast("Handed over to a new session. The earlier conversation stays in its file.".into(), now);
@@ -906,6 +918,10 @@ impl AppState {
         let mut compact = Vec::new();
         let mut waiting = Vec::new();
         for (id, live) in &self.native_lives {
+            let endpoint = self.bound_endpoint(live).ok();
+            if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::Relaxed) != endpoint.is_none() {
+                self.opencode_chat_wake()();
+            }
             if live.writing() || !live.meter.idle.load(Ordering::Relaxed) {
                 continue;
             }
@@ -918,11 +934,11 @@ impl AppState {
                 continue;
             }
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
-            let endpoint = self.endpoint(&native.endpoint).ok();
             // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
             let cold = endpoint.as_ref().map(Endpoint::cold_wait).unwrap_or_default();
             let window = endpoint
                 .as_ref()
+                .or(live.endpoint.as_ref())
                 .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window));
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);

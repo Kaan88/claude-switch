@@ -887,3 +887,42 @@ fn another_windows_shorter_wait_reaches_the_open_tab_through_the_next_save() {
     assert!(st.native_lives[&id].compaction.is_some(), "twenty minutes idle is past fifteen: compacted at once");
     assert_eq!(st.native_cold_deadline(), None);
 }
+
+#[test]
+fn an_open_tab_does_not_use_a_replacement_endpoints_wait_or_model() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let replacement = FakeModel::start(Vec::new());
+    let (mut st, id, _, _, _) = tab_with_a_turn("endpoint-replaced", &model, "A question");
+    let original = st.config.native_agent.endpoints[0].clone();
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    let now = Instant::now();
+    let live = &st.native_lives[&id];
+    live.meter.tokens.store(90_000, Ordering::Relaxed);
+    *live.meter.idle_since.lock().unwrap() = Some(now - std::time::Duration::from_secs(600));
+
+    let mut changed = original.clone();
+    changed.cold_minutes = Some(5);
+    changed.format = NativeFormat::OpenAi;
+    st.config.native_agent.endpoints = vec![changed.clone()];
+    st.check_native_points(now);
+    assert!(!st.native_lives[&id].writing(), "a changed format cannot set the wait");
+    assert_eq!(st.native_cold_deadline(), None);
+
+    changed.format = original.format;
+    changed.base_url.clone_from(&replacement.url);
+    st.config.native_agent.endpoints = vec![changed];
+    st.drain_opencode_chats(now);
+    st.drain_opencode_chats(now);
+    assert_eq!(notice(&st, id).as_deref(), Some(crate::native_chat::ENDPOINT_CHANGED));
+    assert!(!st.native_lives[&id].writing(), "a changed address cannot set the wait");
+
+    st.ask_native_compaction(id);
+    wait(&mut st, "the tab's own model was refused", |st| !st.native_lives[&id].writing());
+    assert!(notice(&st, id).unwrap().contains(crate::native_chat::ENDPOINT_CHANGED));
+    assert!(replacement.requests().is_empty());
+
+    st.config.native_agent.endpoints.clear();
+    st.check_native_points(now);
+    assert!(st.bound_endpoint(&st.native_lives[&id]).is_err());
+}

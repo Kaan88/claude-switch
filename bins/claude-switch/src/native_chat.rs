@@ -36,11 +36,14 @@ use std::path::{Path, PathBuf};
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
 pub type Summarized = Result<(String, u64), String>;
+pub const ENDPOINT_CHANGED: &str =
+    "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
 pub struct Meter {
+    pub endpoint_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
@@ -135,6 +138,7 @@ struct Inner {
     session: Session,
     status: Status,
     status_changed: bool,
+    endpoint_warning: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
@@ -256,6 +260,7 @@ impl NativePort {
             session,
             status,
             status_changed: true,
+            endpoint_warning: false,
             items: BTreeMap::new(),
             built: None,
             live: Vec::new(),
@@ -917,6 +922,16 @@ impl Inner {
             }
         }
         self.activity();
+        let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+        if self.endpoint_warning != endpoint_changed {
+            self.endpoint_warning = endpoint_changed;
+            if endpoint_changed {
+                self.notice(ENDPOINT_CHANGED);
+            } else if self.status.notice.as_deref() == Some(ENDPOINT_CHANGED) {
+                self.status.notice = None;
+                self.status_changed = true;
+            }
+        }
         let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         self.meter.version.store(self.session.version(), std::sync::atomic::Ordering::Relaxed);
