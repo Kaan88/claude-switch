@@ -1418,6 +1418,12 @@ mod tests {
         };
         *file.broken.lock().unwrap() = None;
         s.flush_results().unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(
+            saved.split(|b| *b == b'\n').count(),
+            torn.split(|b| *b == b'\n').count() + 1,
+            "the owner replaces its torn record"
+        );
         let (_, disk) = History::open(&path, "s", &dir, "sonnet").unwrap();
         assert_eq!(disk, s.conversation());
         drop(s);
