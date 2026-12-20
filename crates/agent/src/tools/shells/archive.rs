@@ -13,6 +13,8 @@ pub(crate) struct Archive {
     staging: Option<Arc<Staging>>,
 }
 
+pub(super) const PREVIEW: usize = 32 * 1024;
+
 struct Staging {
     root: PathBuf,
     path: PathBuf,
@@ -64,10 +66,14 @@ impl Archive {
         budget::grow(&staging.root, &self.path, growth, || file.write_all(bytes))
     }
 
+    pub(super) fn kept(&self) -> usize {
+        fs::metadata(&self.path).map_or(0, |metadata| metadata.len() as usize)
+    }
+
     pub(super) fn range(&self, from: usize, len: usize) -> io::Result<Vec<u8>> {
         let mut file = File::open(&self.path)?;
         file.seek(SeekFrom::Start(from as u64))?;
-        let mut bytes = vec![0; len];
+        let mut bytes = vec![0; n];
         file.read_exact(&mut bytes)?;
         Ok(bytes)
     }

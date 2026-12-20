@@ -2,8 +2,16 @@
 //! session before every step and never caches it (oi-kit's `SessionLoader` / `EffectHandler`).
 //! N1 keeps it in memory; N2 appends every change to a JSONL file as well.
 
+use crate::news::Scan;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Default)]
+struct DeliveryCache {
+    version: u64,
+    current: Arc<OnceLock<Scan>>,
+    leaving: OnceLock<Arc<Scan>>,
+}
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -51,6 +59,7 @@ impl InferenceEffect for Effect {
 
 /// The session as one pass of the machine sees it.
 pub struct Loaded {
+    current: Arc<OnceLock<Scan>>,
     reads: std::sync::OnceLock<Mutex<crate::news::Scan>>,
     id: String,
     conversation: Conversation,
@@ -59,7 +68,10 @@ pub struct Loaded {
 impl Loaded {
     /// Calls in the same step share their ranges until the response message is assembled.
     pub(crate) fn reads(&self) -> std::sync::MutexGuard<'_, crate::news::Scan> {
-        self.reads.get_or_init(|| Mutex::new(crate::news::scan(&self.conversation))).lock().unwrap()
+        self.reads
+            .get_or_init(|| Mutex::new(self.current.get_or_init(|| crate::news::scan(&self.conversation)).clone()))
+            .lock()
+            .unwrap()
     }
 }
 
@@ -81,6 +93,7 @@ pub trait Observer: Send + Sync {
 
 #[derive(Clone)]
 pub struct Store {
+    delivery: Arc<Mutex<DeliveryCache>>,
     id: String,
     conversation: Arc<Mutex<Conversation>>,
     observer: Arc<dyn Observer>,
@@ -100,10 +113,13 @@ impl Store {
         history: Option<Arc<History>>,
     ) -> Self {
         Store {
+            delivery: Arc::default(),
             id: id.into(),
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
-            users: Arc::new(std::sync::atomic::AtomicU64::new(history.as_ref().map_or(0, |h| h.users))),
+            users: Arc::new(std::sync::atomic::AtomicU64::new(
+                history.as_ref().map_or(0, |h| h.users),
+            )),
             history,
             pending: Arc::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -121,15 +137,35 @@ impl Store {
     /// The same provider tool ID can be used again after undo.
     pub(crate) fn launch_message(&self, call: &str) -> Option<String> {
         use oi_kit_provider_types::conversation::message::MessageContent;
-        self.conversation
-            .lock()
-            .unwrap()
-            .messages()
+        let c = self.conversation.lock().unwrap();
+        c.messages()
             .iter()
             .rev()
-            .find(|m| m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(r) if r.id == call)))?
-            .id
-            .clone()
+            .find(|m| m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(r) if r.id == call)))
+            .and_then(crate::news::launch)
+    }
+
+    // Hold the conversation lock through version selection. A Loaded step
+    // keeps the old cell, so late parallel reads always see their own version.
+    fn cache(&self) -> std::sync::MutexGuard<'_, DeliveryCache> {
+        let mut cache = self.delivery.lock().unwrap();
+        let version = self.version();
+        if cache.version != version {
+            *cache = DeliveryCache { version, ..Default::default() };
+        }
+        cache
+    }
+
+    pub(crate) fn delivery(&self) -> Arc<OnceLock<Scan>> {
+        let conversation = self.conversation.lock().unwrap();
+        let current = self.cache().current.clone();
+        current.get_or_init(|| crate::news::scan(&conversation));
+        current
+    }
+
+    pub(crate) fn answered(&self) -> Arc<Scan> {
+        let conversation = self.conversation.lock().unwrap();
+        self.cache().leaving.get_or_init(|| Arc::new(crate::news::answered(&conversation))).clone()
     }
 
     pub fn snapshot(&self) -> Conversation {
@@ -137,8 +173,9 @@ impl Store {
     }
 
     pub(crate) fn reload(&self, conversation: Conversation, users: u64) {
-        *self.conversation.lock().unwrap() = conversation;
         self.users.store(users, std::sync::atomic::Ordering::Release);
+        let mut current = self.conversation.lock().unwrap();
+        *current = conversation;
         self.changed();
     }
 
@@ -146,7 +183,8 @@ impl Store {
         self.submit(None, message)
     }
 
-    pub(crate) fn submit(&self, notice: Option<Message>, message: Message) -> Result<()> {
+    pub(crate) fn submit(&self, notice: Option<Message>, mut message: Message) -> Result<()> {
+        crate::news::mark_launch(&mut message);
         let mut unsaved = self.pending.lock().unwrap();
         self.save_results(&mut unsaved)?;
         if let Some(h) = &self.history {
@@ -167,7 +205,8 @@ impl Store {
         if let Some(h) = &self.history {
             h.change(&effect)?;
         }
-        apply(&mut self.conversation.lock().unwrap(), &effect);
+        let mut current = self.conversation.lock().unwrap();
+        apply(&mut current, &effect);
         self.changed();
         Ok(())
     }
@@ -216,14 +255,16 @@ impl Store {
         if crate::news::own(&message) {
             self.users.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        self.conversation.lock().unwrap().push(message);
+        let mut current = self.conversation.lock().unwrap();
+        current.push(message);
         self.changed();
     }
 
     /// Writes the messages of one step, each whole, the usage on the assistant message it is for.
     fn write(&self, batch: &mut Vec<(Message, Option<ProviderUsage>)>, unsaved: &mut VecDeque<Pending>) -> Result<()> {
         let mut messages = batch.drain(..);
-        while let Some((m, usage)) = messages.next() {
+        while let Some((mut m, usage)) = messages.next() {
+            crate::news::mark_launch(&mut m);
             if let Some(h) = &self.history
                 && let Err(error) =
                     self.save_results(unsaved).and_then(|()| h.message(&m, usage.as_ref()).map_err(Into::into))
@@ -256,7 +297,13 @@ impl SessionLoader<Loaded> for Store {
     async fn load(&self, session_id: &str) -> Result<Loaded> {
         anyhow::ensure!(session_id == self.id, "unknown session {session_id}");
         self.flush_results()?;
-        Ok(Loaded { reads: Default::default(), id: self.id.clone(), conversation: self.snapshot() })
+        let c = self.conversation.lock().unwrap();
+        Ok(Loaded {
+            current: self.cache().current.clone(),
+            reads: Default::default(),
+            id: self.id.clone(),
+            conversation: c.clone(),
+        })
     }
 }
 
@@ -298,7 +345,8 @@ impl EffectHandler<Loaded, Effect> for Store {
                     if let Some(h) = &self.history {
                         h.change(effect)?;
                     }
-                    apply(&mut self.conversation.lock().unwrap(), effect);
+                    let mut current = self.conversation.lock().unwrap();
+                    apply(&mut current, effect);
                     self.changed();
                 }
             }

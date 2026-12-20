@@ -16,9 +16,14 @@ a session with a missing result, the model is told that the tool's outcome is un
 
 One window or headless job can write a native session at a time. Another window can read the
 saved conversation. It shows who has the session when that information is available. Send
-again after the first window closes to continue in the second. The operating system releases
-the lock if the writer crashes. On filesystems without locking support, Switch still checks
-for outside changes before replacing history and leaves partial lines in place.
+again after the first window closes to continue in the second. If the conversation or staged
+undo changed, Switch reloads it and returns your prompt to the box for review. Held prompts
+are saved with the tab and kept when its model changes. The operating system releases the
+lock if the writer crashes. If Switch cannot open the lock, it opens the transcript for
+reading and retries when you try to continue. Switch separates partial history lines from
+new records with a line break, preserving the bytes already on disk.
+On filesystems without locking support, Switch still checks for outside changes before
+replacing history.
 
 ## Endpoints
 
@@ -136,16 +141,17 @@ When a handover is ready, a separate notice brings the new session the results t
   response from an undone start, even when a provider reuses a call ID. Each stopped run records
   how many saved user submissions will release it. Automatic rounds do not advance that count.
 - Output stays available by ID. Memory holds the first 16 KB and a rolling tail of about 1 MB.
-  A temporary file keeps overflow. For results over 32 KiB, the end record points to a redacted
-  copy under `<session>.undo/work`. Shorter output fits in the record itself.
-- `news::delivery` reads structured IDs, byte ranges and end status from notices and tool responses.
+  Results over 32 KiB keep a bounded prefix on disk and the end in the ledger, up to 200 MB
+  together. The writer masks sensitive text in place and moves the file to `<session>.undo/work`.
+  Missing bytes are reported. Opening the session for writing removes archives over seven days old.
+- `news::delivery` caches its result per conversation version. It reads structured IDs, byte ranges and end status from notices and tool responses.
   The next request includes visible messages and the model has already seen messages it answered
   before compaction. A failed request is no answer. Undoing a read restores its range. Only the
   importer for older files needs the old response wording.
 - `session.rs` decides when to send news. After a reply in the user's words it waits one step.
   A model change saves pending results and notices before opening the file again. Compaction
-  appends a separate notice to the replacement conversation. Handover copies the unanswered
-  work and its output into the new session when the summary is applied. Publication and switching
+  appends a separate notice to the replacement conversation. Handover transfers unanswered
+  results and their running waiters when the summary is applied. The summary does not lift Stop. Publication and switching
   share a lock so no ending can arrive between that last check and the switch.
 - `budget.rs` counts the model calls of a turn from the last message the user wrote (after oi-kit's
   `max_turns`, Apache-2.0); a notice is not the user's message. `Config::wake_turns` is what a turn

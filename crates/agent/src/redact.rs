@@ -191,35 +191,39 @@ impl Redactor {
         }
     }
 
-    /// Copy a byte stream, retaining enough lookahead to redact keys that
-    /// straddle a chunk boundary. Preserve byte offsets for range reads.
-    pub(crate) fn copy(&self, source: &mut impl std::io::Read, dest: &mut impl std::io::Write) -> std::io::Result<()> {
+    /// Mask in place with enough lookahead to catch a match across chunks.
+    /// Keep the original byte offsets without allocating a second archive.
+    pub(crate) fn archive(&self, file: &mut std::fs::File) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
         let key = self.key.expose().as_bytes();
         if key.is_empty() {
-            std::io::copy(source, dest)?;
             return Ok(());
         }
         let mut buf = vec![0; 64 * 1024 + key.len()];
-        let mut left = 0;
-        loop {
-            let n = source.read(&mut buf[left..])?;
-            let size = left + n;
+        let len = file.metadata()?.len() as usize;
+        let mut start = 0;
+        while start < len {
+            file.seek(SeekFrom::Start(start as u64))?;
+            let n = (len - start).min(buf.len());
+            file.read_exact(&mut buf[..n])?;
             let mut pos = 0;
-            while pos + key.len() <= size {
-                if buf[pos..].starts_with(key) {
+            let mut dirty = false;
+            while pos < n.min(64 * 1024) {
+                if buf[pos..n].starts_with(key) {
                     buf[pos..pos + key.len()].fill(b'*');
+                    dirty = true;
                     pos += key.len();
                 } else {
                     pos += 1;
                 }
             }
-            if n == 0 {
-                return dest.write_all(&buf[..size]);
+            if dirty {
+                file.seek(SeekFrom::Start(start as u64))?;
+                file.write_all(&buf[..pos])?;
             }
-            dest.write_all(&buf[..pos])?;
-            buf.copy_within(pos..size, 0);
-            left = size - pos;
+            start += pos;
         }
+        Ok(())
     }
 
     /// A Debug-formatted error may contain the escaped spelling of the key.
@@ -262,9 +266,14 @@ mod tests {
     #[test]
     fn redaction_across_archive_chunks_preserves_ranges() {
         let r = Redactor::new(&Secret::new("redact-me"));
-        let source = format!("{}redact-meend", "x".repeat(65540));
+        let source = format!("{}redact-meend", "x".repeat(65533));
+        use std::io::{Read, Seek, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(source.as_bytes()).unwrap();
+        r.archive(&mut file).unwrap();
+        file.rewind().unwrap();
         let mut out = Vec::new();
-        r.copy(&mut source.as_bytes(), &mut out).unwrap();
+        file.read_to_end(&mut out).unwrap();
         assert_eq!(out.len(), source.len());
         assert!(out.ends_with(b"*********end"));
         let mut preview = source;

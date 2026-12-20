@@ -8,7 +8,7 @@
 //! (`news::scan`) wherever it matters, so it cannot disagree with what the model has.
 
 pub(crate) mod archive;
-use archive::Archive;
+use archive::{Archive, PREVIEW};
 use std::io::Read as _;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::news::Scan;
-use oi_kit_provider_types::conversation::Conversation;
+
 use rmcp::model::JsonObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -97,6 +97,7 @@ pub(crate) struct Background {
     /// The tool call that started it.
     call: String,
     launch: OnceLock<String>,
+    destination: Mutex<Option<Weak<Shells>>>,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
     started_ms: i64,
@@ -126,6 +127,20 @@ struct Buffer {
     at: usize,
     /// All that was written.
     total: usize,
+}
+
+/// Keep byte offsets stable for binary output. Each malformed input byte
+/// consumes exactly one byte in the saved text too.
+fn preview(bytes: &[u8]) -> String {
+    let mut bytes = bytes.to_vec();
+    let mut pos = 0;
+    while let Err(error) = std::str::from_utf8(&bytes[pos..]) {
+        pos += error.valid_up_to();
+        let n = error.error_len().unwrap_or(bytes.len() - pos);
+        bytes[pos..pos + n].fill(b'?');
+        pos += n;
+    }
+    String::from_utf8(bytes).unwrap()
 }
 
 impl Buffer {
@@ -177,11 +192,9 @@ impl Buffer {
 
     /// What was not read yet, and how many bytes of it were not kept.
     fn unread(&self, read: usize) -> (String, usize) {
-        let (from, lost) = self.start(read);
-        (
-            String::from_utf8_lossy(&self.tail[from - self.at..]).into_owned(),
-            if self.archive.is_some() { 0 } else { lost },
-        )
+        let (from, _) = self.start(read);
+        let kept = self.archive.as_ref().map_or(0, Archive::kept);
+        (String::from_utf8_lossy(&self.tail[from - self.at..]).into_owned(), from.saturating_sub(read.max(kept)))
     }
 
     /// The next `max` bytes of what was not read, ending at a character's end; they count as
@@ -273,6 +286,7 @@ impl Background {
             title: Mutex::new(title),
             call: call.to_owned(),
             launch: OnceLock::new(),
+            destination: Mutex::default(),
             resume_at: AtomicU64::new(0),
             started_ms: now_ms(),
             work,
@@ -332,8 +346,16 @@ impl Background {
     /// Names what a call waits for, once that is known, and names the work by it.
     pub(crate) fn set_waiting(&self, shells: &Weak<Shells>, tool: &str, input: Value) {
         let Work::Call { server, .. } = &self.work else { return };
-        let Some(shells) = shells.upgrade() else { return };
-        let sealed = shells.sealed.lock().unwrap();
+        let previous = shells.upgrade();
+        let gate = previous.as_ref().map(|s| s.sealed.lock().unwrap());
+        let next = self.destination.lock().unwrap().clone();
+        if let Some(next) = next
+            && !next.ptr_eq(shells)
+        {
+            drop(gate);
+            return self.set_waiting(&next, tool, input);
+        }
+        let (Some(shells), Some(sealed)) = (previous.as_ref(), gate) else { return };
         if *sealed {
             return;
         }
@@ -376,15 +398,22 @@ impl Background {
         let mut out = self.out.lock().unwrap();
         // Small answers fit in the end record. Larger ones leave a preview
         // and a reference to the full byte stream.
-        const PREVIEW: usize = 32 * 1024;
         if end.is_some() && out.total > PREVIEW && out.at == 0 && out.archive.is_none() {
             out.archive = Archive::new(&out.tail).ok();
         }
-        let mut skip = if out.archive.is_some() { out.tail.len().saturating_sub(PREVIEW) } else { 0 };
+        let mut skip = out.tail.len().saturating_sub(PREVIEW);
         // The persisted preview must start on a character boundary. Replacing
         // half a character on reopen would change every later byte offset.
-        while skip > 0 && skip < out.tail.len() && (out.tail[skip] & 0xC0) == 0x80 {
+        while skip > 0
+            && skip < out.tail.len()
+            && skip < out.tail.len().saturating_sub(PREVIEW) + 3
+            && (out.tail[skip] & 0xC0) == 0x80
+        {
             skip += 1;
+        }
+        if end.is_some() && skip > 0 {
+            out.tail.drain(..skip);
+            out.at += skip;
         }
         Record {
             id: self.id().into(),
@@ -394,11 +423,10 @@ impl Background {
             title: self.title(),
             start: self.started_ms,
             wait: self.waits_for().filter(|(_, tool, _)| tool == "result"),
-            at: out.at + skip,
-            capture: self.capture.as_ref().filter(|_| end.is_some()).and_then(|c| c.lock().unwrap().saved()),
+            at: out.at,
             file: out.archive.as_ref().filter(|_| end.is_some()).map(|_| uuid::Uuid::new_v4().to_string()),
             archive: out.archive.clone(),
-            output: if end.is_some() { String::from_utf8_lossy(&out.tail[skip..]).into_owned() } else { String::new() },
+            output: if end.is_some() { preview(&out.tail) } else { String::new() },
             end,
         }
     }
@@ -406,6 +434,13 @@ impl Background {
     pub(crate) fn finish(&self, ending: Ending, shells: &Weak<Shells>) {
         let owner = shells.upgrade();
         let gate = owner.as_ref().map(|s| s.sealed.lock().unwrap());
+        let next = self.destination.lock().unwrap().clone();
+        if let Some(next) = next
+            && !next.ptr_eq(shells)
+        {
+            drop(gate);
+            return self.finish(ending, &next);
+        }
         let mut end = self.end.lock().unwrap();
         if end.is_some() {
             return;
@@ -587,7 +622,12 @@ impl Shells {
 
     fn save(&self, item: &Background) {
         if let Some(store) = self.store.get() {
-            store.record(item.record());
+            let mut record = item.record();
+            if item.destination.lock().unwrap().is_some() {
+                record.call.clear();
+                record.launch = None;
+            }
+            store.record(record);
         }
     }
 
@@ -619,6 +659,7 @@ impl Shells {
             .iter()
             .filter(|b| {
                 (b.call().is_empty()
+                    || b.destination.lock().unwrap().is_some()
                     || b.launch.get().map_or_else(|| scan.calls.contains(b.call()), |id| scan.launches.contains(id)))
                     && (delivery != Delivery::Automatic || !self.paused(b))
                     && !scan.told.contains(b.id())
@@ -635,13 +676,12 @@ impl Shells {
 
     pub(crate) fn news(
         &self,
-        conversation: &Conversation,
+        scan: &Scan,
         steered: bool,
         delivery: Delivery,
     ) -> Option<oi_kit_provider_types::conversation::message::Message> {
-        let scan = crate::news::scan(conversation);
-        let ended = self.pending(&scan, delivery);
-        (!ended.is_empty()).then(|| crate::news::message(&ended, steered, &scan))
+        let ended = self.pending(scan, delivery);
+        (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
     pub(crate) fn restore(&self, cx: &Context, store: crate::store::Store, records: Vec<Record>, known: usize) {
@@ -692,21 +732,41 @@ impl Shells {
 
     /// Imported entries have no local launch call. Their output is still
     /// available to BashOutput in the new session, including after restart.
-    pub(crate) fn transfer(&self, conversation: &Conversation, cx: &Context) {
+    pub(crate) fn transfer(&self, scan: &Scan, cx: &Context) -> Vec<Arc<Background>> {
         let target = &cx.shells;
-        let scan = crate::news::answered(conversation);
+        let mut running = Vec::new();
         target.next.fetch_max(self.next.load(Ordering::Relaxed), Ordering::Relaxed);
-        for b in self.pending(&scan, Delivery::Handover) {
+        for b in self.pending(scan, Delivery::Handover) {
             let mut record = b.record();
             record.call.clear();
             record.launch = None;
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
-            if record.capture.take().is_some() {
-                // The new session gets the same bounded report as a wake. The full log
-                // stays in the session that ran the command.
-                record.output = b.output();
+            if record.end.is_none() {
+                if let Some(store) = target.store.get() {
+                    store.record(record);
+                }
+                running.push(b);
+            } else {
+                if record.capture.take().is_some() {
+                    record.output = b.output();
+                }
+                target.install(cx, record, true);
             }
-            target.install(cx, record, true);
+        }
+        running
+    }
+
+    /// The source gate is still held. Redirect existing waiters only after the
+    /// destination saved every record, so a failed handover leaves them intact.
+    pub(crate) fn adopt_running(&self, target: &Arc<Self>, running: Vec<Arc<Background>>) {
+        let mut source = self.list.lock().unwrap();
+        let mut dest = target.list.lock().unwrap();
+        for b in running {
+            let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
+            b.resume_at.store(resume, Ordering::Release);
+            *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
+            source.retain(|old| !Arc::ptr_eq(old, &b));
+            dest.push(b);
         }
     }
 
@@ -847,7 +907,7 @@ impl Shells {
             let Some(b) = list.iter().rev().find(|b| {
                 b.waits_for()
                     .is_some_and(|(s, t, i)| s == server && t == "result" && crate::news::waits_only_for(&i, job))
-                    && !matches!(b.ending(), Some(Ending::Killed | Ending::Lost))
+                    && (self.paused(b) || matches!(b.ending(), None | Some(Ending::Exit(0))))
             }) else {
                 unknown.push(job);
                 continue;

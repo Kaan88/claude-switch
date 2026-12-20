@@ -19,6 +19,7 @@ enum EventKind {
     Model,
     FailedModel,
     PendingStart,
+    ReusedIds,
     Stop,
     Compact,
     Handover,
@@ -70,6 +71,7 @@ fn each_ending_in_the_provider_request_once() {
         Model,
         FailedModel,
         PendingStart,
+        ReusedIds,
         Stop,
         Compact,
         Handover,
@@ -103,8 +105,11 @@ fn each_ending_in_the_provider_request_once() {
                 };
                 let mut s = open("source", "sonnet");
                 let store = s.inner.store.clone();
-                store.append(Message::user().with_text("start")).unwrap();
-                store.append(request("launch", if job { "mcp__w__run" } else { "Bash" }, json!({}))).unwrap();
+                let first = Message::user().with_text("start").with_generated_id_if_missing();
+                let first_id = first.id.clone().unwrap();
+                store.append(first).unwrap();
+                let launch = request("launch", if job { "mcp__w__run" } else { "Bash" }, json!({}));
+                store.append(launch.clone()).unwrap();
                 let ledger = s.inner.tools.context().shells.clone();
                 if event == PendingStart {
                     *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = Some("work".into());
@@ -130,7 +135,9 @@ fn each_ending_in_the_provider_request_once() {
                 let prompt = Message::user().with_text("second").with_generated_id_if_missing();
                 let cut = prompt.id.clone().unwrap();
                 store.append(prompt).unwrap();
+                let cached = store.delivery();
                 let basis = s.prepare_history_read().unwrap();
+                assert!(Arc::ptr_eq(&cached, &store.delivery()));
                 let broken =
                     |on: Option<&str>| *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = on.map(str::to_owned);
                 if event == Save && moment == Finished {
@@ -146,6 +153,24 @@ fn each_ending_in_the_provider_request_once() {
                 let mut expected = 1;
                 let mut lost = false;
                 match event {
+                    ReusedIds => {
+                        // Undo the launch itself. The next turn reuses both provider IDs.
+                        s.stage_undo(&first_id, false).unwrap();
+                        s.commit_undo().unwrap();
+                        store.append(Message::user().with_text("again").with_generated_id_if_missing()).unwrap();
+                        store.append(launch).unwrap();
+                        let newer = ledger.fixture(job);
+                        store.append(response("launch", newer.id())).unwrap();
+                        newer.collect(b"REPLACEMENT_END");
+                        newer.finish(Ending::Exit(0), &Arc::downgrade(&ledger));
+                        if moment == Running {
+                            finish(&ledger, &b);
+                        }
+                        assert!(!Arc::ptr_eq(&cached, &store.delivery()));
+                        drop(s);
+                        s = open("source", "sonnet");
+                        expected = 0;
+                    }
                     PendingStart => {
                         if moment == Running {
                             finish(&ledger, &b);
@@ -213,7 +238,9 @@ fn each_ending_in_the_provider_request_once() {
                     Model | Reopen => {
                         lost = moment == Running;
                         if event == Model {
-                            s = s.reopen_file(config("other"), Arc::new(|| ())).unwrap();
+                            let mut config = s.inner.config.clone();
+                            config.model = "other".into();
+                            s = s.reopen_file(config, Arc::new(|| ())).unwrap();
                         } else {
                             drop(s);
                             s = open("source", "sonnet");
@@ -336,6 +363,9 @@ fn each_ending_in_the_provider_request_once() {
                 let body = requests[before].json()["messages"].to_string();
                 assert_eq!(body.matches("ended when the session was closed").count(), usize::from(lost), "{case}");
                 assert_eq!(body.matches("REPORT_END").count(), if lost { 0 } else { expected }, "{case}");
+                if event == ReusedIds {
+                    assert_eq!(body.matches("REPLACEMENT_END").count(), 1, "{case}");
+                }
                 if moment == Running && event == Handover {
                     assert!(body.contains("BashOutput gives the rest"), "{case}");
                 }
@@ -344,6 +374,79 @@ fn each_ending_in_the_provider_request_once() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn old_notices_and_answers_keep_their_ranges_on_both_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.jsonl");
+    {
+        let (h, _) = History::open(&path, "old", dir.path(), "test", Default::default()).unwrap();
+        let save = |m: Message| h.message(&m, None).unwrap();
+        for (call, id, job) in
+            [("a", "bash_1", ""), ("b", "bash_2", ""), ("c", "call_3", "job_3"), ("d", "call_4", "job_4")]
+        {
+            if job.is_empty() {
+                save(request(call, "Bash", json!({})));
+                save(response(call, &format!("{}{id}.", crate::tools::shells::STARTED)));
+            } else {
+                save(request(call, "mcp__w__run", json!({})));
+                save(response(call, &format!("started {job} on w. {}{id}.", crate::tools::shells::MOVED)));
+            }
+        }
+        let mut notice = Message::user().with_text("notice");
+        notice.metadata.set_operation_note("background", "ids", json!(["bash_1"]));
+        notice.metadata.set_operation_note("background", "shown", json!(["finished\nONE"]));
+        save(notice);
+        save(request("look", "BashOutput", json!({"bash_id":"bash_2"})));
+        save(response("look", "Status: finished, exit code 0\n\nTWO"));
+        save(request("jobs", "mcp__w__result", json!({"jobs":["job_3","job_4"]})));
+        save(response(
+            "jobs",
+            &format!(
+                "{}call_3, call_4.\ncall_3 was answered after 1 s:\nTHREE\ncall_4 was answered after 2 s:\nFOUR\n",
+                crate::news::ALREADY
+            ),
+        ));
+    }
+    for _ in 0..2 {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        let session = Session::open_file("old", config, &path, Arc::new(|| ())).unwrap();
+        let mut scan = crate::news::scan(&session.conversation());
+        for (id, expected) in [("bash_1", "ONE"), ("bash_2", "TWO"), ("call_3", "THREE"), ("call_4", "FOUR")] {
+            let args = json!({"bash_id":id});
+            let read = |scan: &mut crate::news::Scan| {
+                BashOutput::read(session.inner.tools.context(), args.as_object().unwrap(), "read", scan).unwrap()
+            };
+            assert!(read(&mut scan).contains("(no new output)"), "{id}");
+            assert_eq!(read(&mut Default::default()).split_once("\n\n").unwrap().1, expected);
+        }
+    }
+}
+
+#[test]
+fn a_reader_refreshes_the_ledger_only_after_taking_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.path().to_owned();
+        config.claude_home = None;
+        Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap()
+    };
+    let owner = open();
+    let reader = open();
+    owner.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+    let ledger = &owner.inner.tools.context().shells;
+    let b = ledger.fixture(false);
+    owner.inner.store.append(response("launch", b.id())).unwrap();
+    finish(ledger, &b);
+    assert!(reader.settle().is_err());
+    drop(owner);
+    assert!(reader.try_take_writer().unwrap());
+    reader.compact("summary", reader.version()).unwrap();
+    assert_eq!(reader.conversation().last().unwrap().as_concat_text().matches("REPORT_END").count(), 1);
 }
 
 #[test]
@@ -362,7 +465,9 @@ fn child_runs_keep_their_own_ids_when_a_tool_call_is_reused() {
         let store = &s.inner.store;
         let ledger = &s.inner.tools.context().shells;
         let start = |id: &str| {
-            store.append(request("task", "Task", json!({"run_in_background":true}))).unwrap();
+            let mut msg = request("task", "Task", json!({"run_in_background":true}));
+            msg.id = Some("same-assistant".into());
+            store.append(msg).unwrap();
             let work = ledger.fixture_child(id.into());
             finish(ledger, &work);
             // A blocking sibling is still holding up both tool responses.
@@ -385,6 +490,46 @@ fn child_runs_keep_their_own_ids_when_a_tool_call_is_reused() {
     assert!(notice.contains(&new) && !notice.contains(&old));
     assert_eq!(notice.matches("REPORT_END").count(), 1);
     assert!(s.shells().is_empty());
+}
+
+#[test]
+fn a_missing_archive_keeps_the_preview_and_binary_offsets_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let open = || {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.path().into();
+        config.claude_home = None;
+        Session::open_file("s", config, &path, Arc::new(|| ())).unwrap()
+    };
+    {
+        let s = open();
+        std::fs::create_dir_all(path.with_extension("undo")).unwrap();
+        std::fs::write(path.with_extension("undo").join("work"), "blocked").unwrap();
+        let store = &s.inner.store;
+        store.append(request("launch", "Bash", json!({}))).unwrap();
+        let shells = &s.inner.tools.context().shells;
+        let work = shells.fixture(false);
+        store.append(response("launch", work.id())).unwrap();
+        work.collect(&vec![b'x'; 40_000]);
+        work.collect(&[0xff, 0xfe]);
+        finish(shells, &work);
+        s.settle().unwrap();
+        assert!(!store.has_unsaved_results());
+        store.append(Message::assistant().with_text("seen")).unwrap();
+    }
+    let s = open();
+    assert!(s.conversation().messages().iter().any(|m| m.as_concat_text().contains("were not kept")));
+    let mut scan = crate::news::scan(&s.conversation());
+    let args = json!({"bash_id":"bash_1"});
+    let mut parts = String::new();
+    for _ in 0..3 {
+        parts.push_str(
+            &BashOutput::read(s.inner.tools.context(), args.as_object().unwrap(), "page", &mut scan).unwrap(),
+        );
+    }
+    assert_eq!(scan.offset("bash_1"), 40_012);
+    assert_eq!(parts.matches("REPORT_END").count(), 1);
 }
 
 #[test]

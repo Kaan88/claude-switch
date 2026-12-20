@@ -250,6 +250,16 @@ impl NativePort {
         self
     }
 
+    pub fn with_unsent(self, unsent: Vec<crate::opencode_chat::types::Unsent>) -> Self {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for prompt in unsent {
+                inner.set_outgoing(&prompt.id, prompt.text, SendState::Held);
+            }
+        }
+        self
+    }
+
     pub fn new(
         session: Session,
         model: ModelRef,
@@ -355,13 +365,33 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
+        self.submit_text(id, text, false);
+    }
+    fn submit_text(&mut self, id: String, text: PromptText, handover: bool) {
         let was_read_only = self.session.writer_status().is_err();
+        let before = was_read_only.then(|| (self.session.conversation(), self.session.staged()));
         match self.session.try_take_writer() {
             Ok(_) if was_read_only => {
                 self.status.notice = None;
                 self.status.title = self.session.title();
-                self.status.revert = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), 0));
+                let staged = self.session.staged();
+                let (conversation_changed, undo_changed) = before
+                    .map(|(conversation, undo)| (conversation != self.session.conversation(), undo != staged))
+                    .unwrap_or_default();
+                let notice = match (conversation_changed || self.session.is_asking(), undo_changed) {
+                    (true, true) => Some("The conversation and staged undo changed. Review them, then send again."),
+                    (true, false) => Some("The conversation changed. Review it, then send again."),
+                    (false, true) => Some("The staged undo changed. Review it, then send again."),
+                    (false, false) => None,
+                };
+                self.status.revert = staged.map(|s| revert_info(&s, self.session.cwd(), 0));
                 self.status_changed = true;
+                if let Some(notice) = notice {
+                    self.status.outgoing.retain(|outgoing| outgoing.id != id);
+                    self.early.push(Update::PutBack { id, text });
+                    self.notice(notice);
+                    return;
+                }
             }
             Ok(_) => {}
             Err(why) => {
@@ -373,7 +403,8 @@ impl Inner {
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let submission = self.session.send(claude_switch_agent::Prompt { text: text.full.clone(), pictures });
+        let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
+        let submission = if handover { self.session.send_handover(prompt) } else { self.session.send(prompt) };
         let state = if idle { SendState::Sending } else { SendState::Queued };
         self.set_outgoing(&id, text.clone(), state);
         self.waiting.insert(submission, (id, text));
@@ -555,13 +586,14 @@ impl Inner {
     }
 
     fn command(&mut self, command: Command) {
+        let handover = matches!(&command, Command::Handover { .. });
         match command {
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.ack(operation);
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
-                self.send_text(id, text);
+                self.submit_text(id, text, handover);
             }
             Command::Resend { operation, id } => {
                 self.ack(operation);
@@ -773,8 +805,6 @@ impl Inner {
                     } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
                         self.notice(WAITS_FOR_JOBS);
                     }
-                    self.status.model = Some(m.clone());
-                    self.status_changed = true;
                     *self.meter.switch.lock().unwrap() = Some(m);
                 }
             }
@@ -1447,7 +1477,11 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
+        // Transferred notices can precede the armed handover's first prompt.
+        let session = (shown.iter().any(|s| !matches!(s.kind, ShownKind::Background(_)))
+            || !self.live.is_empty()
+            || !self.status.outgoing.is_empty())
+        .then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;

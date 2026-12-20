@@ -30,6 +30,43 @@ fn auto_menu_explains_permissions_before_opt_in() {
     }
 }
 
+#[test]
+fn held_native_prompts_survive_model_switch_save_and_restore_and_count_as_unsent() {
+    use crate::opencode_chat::types::Unsent;
+
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_history("native-held", &model);
+    let native = st.tabs.get(id).unwrap().native.clone().unwrap();
+    let folder = st.tabs.get(id).unwrap().folder.clone().unwrap();
+    st.close_tab_now(id);
+    let held = Unsent::new("msg_held", "Hold this prompt");
+    let id = st
+        .open_native_agent_tab_with_unsent(
+            &folder,
+            Some(native.clone()),
+            Some("Draft in the box".into()),
+            vec![held.clone()],
+        )
+        .unwrap();
+    let check = |st: &AppState, id| {
+        let tab = st.tabs.get(id).unwrap();
+        assert_eq!(tab.opencode_work().unsent, 1);
+        let pane = tab.opencode_chat.as_ref().unwrap();
+        assert_eq!(pane.attach().unsent.as_slice(), std::slice::from_ref(&held));
+        assert_eq!(pane.draft().unwrap().prompt.full, "Draft in the box");
+        assert_eq!(pane.attention_status().unwrap().outgoing[0].state, crate::opencode_chat::types::SendState::Held);
+    };
+    check(&st, id);
+    st.switch_native_model(id, ModelRef { provider: native.endpoint, id: native.model, variant: None }).unwrap();
+    check(&st, id);
+    let saved = crate::resume_tabs::saved_text(&st.tabs);
+    st.close_tab_now(id);
+    crate::resume_tabs::restore_native_rows(&mut st, &saved);
+    let restored = st.tabs.list.iter().find(|t| t.native.is_some()).unwrap();
+    check(&st, restored.id);
+    assert!(model.model_requests().is_empty());
+}
+
 fn endpoint(url: &str) -> Endpoint {
     Endpoint {
         name: "Claude".into(),
@@ -234,6 +271,99 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     wait(&mut st, "the handover sent", |_| model.model_requests().len() >= 3);
     let first = model.model_requests()[2].json()["messages"].to_string();
     assert!(first.contains("finish the parser") && first.contains("Fix the parser please"), "{first}");
+}
+
+#[test]
+fn handover_delivers_the_summary_and_each_worker_result_through_the_pane() {
+    for (when, stopped) in [
+        ("before", false),
+        ("read", false),
+        ("during", false),
+        ("after", false),
+        ("before", true),
+        ("during", true),
+        ("after", true),
+    ] {
+        let (send, gate) = std::sync::mpsc::channel();
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let model = FakeModel::start(vec![
+            say("Original work."),
+            fake::Reply::Gate(gate, Box::new(say(r#"{"goal":"SUMMARY_READY"}"#))),
+            say("Continuing."),
+            say("Thanks."),
+            say("OK."),
+            say("Done."),
+        ]);
+        let (mut st, id, _) = tab_with_history(&format!("pane-{when}-{stopped}"), &model);
+        let old = st.native_session(id).unwrap();
+        old.send("start");
+        let until = Instant::now() + Duration::from_secs(20);
+        while old.is_running() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        old.drain();
+        let mut finish: Option<Box<dyn FnOnce()>> = Some(Box::new(old.fake_worker("first")));
+        let mut second: Option<Box<dyn FnOnce()>> = Some(Box::new(old.fake_worker("second")));
+        if stopped {
+            old.stop();
+        }
+        let complete = |st: &mut AppState, s: &claude_switch_agent::Session, f: &mut Option<_>, g: &mut Option<_>| {
+            let a: Box<dyn FnOnce()> = f.take().unwrap();
+            let b: Box<dyn FnOnce()> = g.take().unwrap();
+            a();
+            b();
+            wait(st, "both completions", |_| s.shells().iter().filter(|s| s.ended.is_some()).count() == 2);
+        };
+        if matches!(when, "before" | "read") {
+            complete(&mut st, &old, &mut finish, &mut second);
+            if when == "read" {
+                old.fake_worker_read("first");
+            }
+        }
+        st.start_native_handover(id);
+        wait(&mut st, "summarizer", |_| model.model_requests().len() >= 2);
+        if when == "during" {
+            complete(&mut st, &old, &mut finish, &mut second);
+        }
+        send.send(()).unwrap();
+        wait(&mut st, "summary at provider", |_| model.model_requests().len() >= 3);
+        let first = model.model_requests()[2].json()["messages"].to_string();
+        assert_eq!(first.matches("SUMMARY_READY").count(), 1, "{when} {stopped}");
+        let next = st.native_session(id).unwrap();
+        assert_ne!(old.id(), next.id());
+        drop(old);
+        let expected = usize::from(!stopped && when != "after");
+        for tag in ["REPORT_first", "REPORT_second"] {
+            assert_eq!(first.matches(tag).count(), expected, "{when} {stopped}");
+        }
+        if when == "after" {
+            complete(&mut st, &next, &mut finish, &mut second);
+        }
+        if stopped {
+            // A completion after the summary also has to stay quiet through the wake delay.
+            wait(&mut st, "idle after summary", |_| !next.is_running());
+            if when == "after" {
+                let since = Instant::now();
+                wait(&mut st, "wake delay", |_| since.elapsed() >= Duration::from_secs(1));
+            }
+            assert!(
+                model.model_requests().iter().skip(3).all(|r| !r.json()["messages"].to_string().contains("REPORT_")),
+                "{when} woke a stopped session"
+            );
+            next.send("resume");
+        }
+        if stopped || when == "after" {
+            wait(&mut st, "released results", |_| {
+                model.model_requests().iter().skip(3).any(|r| {
+                    let messages = r.json()["messages"].to_string();
+                    (!stopped || messages.contains("resume"))
+                        && messages.matches("REPORT_first").count() == 1
+                        && messages.matches("REPORT_second").count() == 1
+                })
+            });
+        }
+    }
 }
 
 fn tab_with_unsaved_result() -> (AppState, u64, PathBuf, FakeModel, String) {
@@ -607,7 +737,8 @@ fn the_sessions_picker_opens_a_saved_session_or_a_new_one_in_a_tab_of_its_own() 
     let file = claude_switch_core::config::native_history(&roots, &folder, &other);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     {
-        let (h, _) = claude_switch_agent::history::History::open(&file, &other, &folder, "sonnet").unwrap();
+        let (h, _) =
+            claude_switch_agent::history::History::open(&file, &other, &folder, "sonnet", Default::default()).unwrap();
         h.set_title("Earlier work").unwrap();
     }
     let target = crate::opencode_chat::types::SessionTarget { id: other.clone(), project: None };

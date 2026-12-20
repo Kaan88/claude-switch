@@ -32,6 +32,7 @@ fn main() {
     let reconnect = std::env::var_os("FAKE_RECONNECT").map(PathBuf::from);
     let restarted = reconnect.as_ref().is_some_and(|path| path.exists());
     let mut started = 0;
+    let mut failed = false;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -53,6 +54,12 @@ fn main() {
                         continue;
                     }
                     Some(answer)
+                }
+                "result" if !failed && dir.join("fail-first").exists() => {
+                    failed = true;
+                    let failure = json!({"content":[{"type":"text","text":"wait unavailable"}],"isError":true});
+                    println!("{}", json!({"jsonrpc":"2.0","id":id,"result":failure}));
+                    continue;
                 }
                 "result" => {
                     when_there(id.clone(), done(&args["job"]), |answer| answer);

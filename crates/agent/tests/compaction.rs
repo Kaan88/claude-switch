@@ -117,7 +117,7 @@ fn a_compaction_refuses_a_history_extended_by_an_older_writer() {
     {
         // Older versions of Switch can append without taking the native writer lock.
         let foreign = dir.0.join("exchange.jsonl");
-        let (history, _) = History::open(&foreign, "sess-1", &dir.0, "sonnet").unwrap();
+        let (history, _) = History::open(&foreign, "sess-1", &dir.0, "sonnet", Default::default()).unwrap();
         history.message(&Message::user().with_text("second prompt"), None).unwrap();
         history.message(&Message::assistant().with_text("second answer"), None).unwrap();
         drop(history);

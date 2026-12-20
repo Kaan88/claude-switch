@@ -91,7 +91,8 @@ fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
     let dir = crate::testing::Scratch::created("native-writer-port");
     let path = dir.join("session.jsonl");
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Continued."], &[], Tokens::default())]);
-    let (owner, _) = claude_switch_agent::history::History::open(&path, "s", &dir, "sonnet").unwrap();
+    let (owner, _) =
+        claude_switch_agent::history::History::open(&path, "s", &dir, "sonnet", Default::default()).unwrap();
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = dir.to_path_buf();
     config.claude_home = None;
@@ -126,6 +127,63 @@ fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
 
 fn answer(text: &str) -> Reply {
     fake::anthropic_turn(&[text], &[], Tokens { input: 100, output: 5, ..Tokens::default() })
+}
+
+#[test]
+fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_changed() {
+    for stage_undo in [true, false] {
+        let dir = crate::testing::Scratch::created("native-takeover-review");
+        let path = dir.join("session.jsonl");
+        let mut replies = vec![answer("First.")];
+        if !stage_undo {
+            replies.push(answer("Added in the first window."));
+        }
+        replies.push(answer("Continued."));
+        let model = FakeModel::start(replies);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.to_path_buf();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| {});
+        let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        owner.send("First prompt.");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while owner.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reader = Session::open_file("s", config, &path, wake.clone()).unwrap();
+        let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+        let port = NativePort::new(reader, model_ref, None, Default::default(), wake);
+        port.drain();
+        if stage_undo {
+            let prompt = owner.shown().into_iter().find_map(|s| s.message_id).unwrap();
+            owner.stage_undo(&prompt, false).unwrap();
+        } else {
+            owner.send("Another prompt.");
+            while owner.is_running() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let before = model.model_requests().len();
+        drop(owner);
+        let send =
+            |operation| port.send(Command::Send { operation, id: format!("msg-{operation}"), text: "Go on.".into() });
+        assert!(send(1));
+        let updates = port.drain();
+        assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text.full == "Go on.")));
+        let change = if stage_undo { "staged undo changed" } else { "conversation changed" };
+        assert!(updates.iter().any(|u| matches!(u, Update::Status(status) if status.revert.is_some() == stage_undo
+            && status.notice.as_deref().is_some_and(|text| text.contains(change) && text.contains("send again")))));
+        assert_eq!(model.model_requests().len(), before);
+        assert!(send(2));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while port.inner.lock().unwrap().session.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(model.model_requests().len(), before + 1);
+    }
 }
 
 #[test]
@@ -919,14 +977,15 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
 }
 
 #[test]
-fn a_model_picked_is_shown_and_handed_to_the_window() {
+fn a_model_pick_reaches_the_window_without_changing_the_displayed_model() {
     let dir = tempfile_dir("pick");
     let model = FakeModel::start(Vec::new());
     let mut pane = open(&model, &dir);
+    let current = pane.status.model.clone().unwrap();
     let pick = ModelRef { provider: "GPT".into(), id: "gpt-6".into(), variant: Some("low".into()) };
     assert!(pane.port.send(Command::Model(pick.clone())));
     pane.drain();
-    assert_eq!(pane.status.model.as_ref(), Some(&pick));
+    assert_eq!(pane.status.model, Some(current));
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
 }
@@ -1264,7 +1323,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     config.system_prompt = "Test.".into();
     let file = dir.join("native-1.jsonl");
     // This fixture supplies two turn replies. A title request must not compete for either.
-    let (history, _) = claude_switch_agent::history::History::open(&file, "native-1", &dir, "sonnet").unwrap();
+    let (history, _) = claude_switch_agent::history::History::open(&file, "native-1", &dir, "sonnet", Default::default()).unwrap();
     history.set_title("Compaction fixture").unwrap();
     drop(history);
     let session = Session::open_file("native-1", config, &file, wake.clone()).unwrap();
