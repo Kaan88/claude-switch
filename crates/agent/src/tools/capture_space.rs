@@ -66,6 +66,13 @@ impl CaptureSpace {
     }
 
     pub(super) fn allows(&self, path: &Path, traverse: bool) -> bool {
+        // Immutable ledger pages require BashOutput's current session masks.
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("ledger-") && super::capture_budget::name_is_capture(&lower)
+        }) {
+            return false;
+        }
         if path.starts_with(&self.root) {
             return path.starts_with(&self.own) || (traverse && self.own.starts_with(path));
         }

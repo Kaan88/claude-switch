@@ -1051,6 +1051,13 @@ mod tests {
             log.save(b"an output fixture\n").unwrap();
         }
 
+        let archive = child_log.path.with_file_name(format!("ledger-{}.log",uuid::Uuid::new_v4()));
+        fs::write(&archive,b"ledgerfixture").unwrap();
+        assert!(Read.call(&parent,json!({"file_path":archive}).as_object().unwrap()).is_err());
+        assert!(Grep.call(&parent,json!({"path":archive,"pattern":"ledgerfixture"}).as_object().unwrap()).is_err());
+        let hits=Grep.call(&parent,json!({"path":archive.parent(),"pattern":"ledgerfixture","output_mode":"content"}).as_object().unwrap()).unwrap();
+        assert!(!hits.contains("ledgerfixture"));
+        fs::remove_file(archive).unwrap();
         let read = json!({"file_path": child_log.path});
         assert!(Read.call(&parent, read.as_object().unwrap()).unwrap().contains("an output fixture"));
         assert!(Read.call(&stranger, read.as_object().unwrap()).is_err());
