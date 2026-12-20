@@ -35,7 +35,7 @@ enum Update {
         name: String,
         origin: Option<String>,
         typed: Option<String>,
-        then: Option<Endpoint>,
+        then: Option<Box<Endpoint>>,
         result: io::Result<()>,
     },
 }
@@ -86,11 +86,11 @@ fn run(roots: &Roots, action: Action) -> Update {
         },
         Action::Save { name, typed, origin, add } => {
             let result = secret::save_at(roots, &name, origin.as_deref(), typed.trim());
-            Update::Changed { name, typed: Some(typed), then: add, origin, result }
+            Update::Changed { name, typed: Some(typed), then: add.map(Box::new), origin, result }
         }
         Action::Remove { name, then } => {
             let result = secret::remove_queued(roots, &name);
-            Update::Changed { name, typed: None, then, origin: None, result }
+            Update::Changed { name, typed: None, then: then.map(Box::new), origin: None, result }
         }
     }
 }
@@ -221,7 +221,7 @@ fn take_with(st: &mut AppState, refresh_page: bool) -> bool {
                 st.toast("The key is saved.".into(), Instant::now());
             }
             if let Some(endpoint) = then {
-                let i = st.config.native_agent.endpoints.iter().position(|e| e == &endpoint);
+                let i = st.config.native_agent.endpoints.iter().position(|e| e == endpoint.as_ref());
                 if refresh_page && let Some(i) = i {
                     start(st, i, true);
                 }
