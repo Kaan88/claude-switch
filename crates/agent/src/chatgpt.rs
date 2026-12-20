@@ -366,12 +366,18 @@ fn token_request(
             Ok(v)
         } else {
             // The error's code and words only: never the body whole, which could hold a token.
-            let what = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("no reason given");
+            let error = &v["error"];
+            let code = error.as_str().or_else(|| error["code"].as_str());
+            let what = v["error_description"]
+                .as_str()
+                .or_else(|| error["message"].as_str())
+                .or(code)
+                .unwrap_or("no reason given");
             let description = what.to_ascii_lowercase();
             Err(TokenError {
                 message: format!("OpenAI's sign-in answered {status}: {what}"),
                 invalid_grant: status.is_client_error()
-                    && (v["error"] == "invalid_grant"
+                    && (code == Some("invalid_grant")
                         || [
                             "the refresh token was invalidated",
                             "refresh token has been invalidated",

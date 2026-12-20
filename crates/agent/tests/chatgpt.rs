@@ -490,6 +490,25 @@ fn invalid_client_is_not_proof_of_revocation() {
 }
 
 #[test]
+fn an_explicit_invalidation_message_is_proof_of_revocation() {
+    let (_, out, _) = check(
+        PLAN,
+        true,
+        0,
+        vec![
+            Reply::status(200, json!({})),
+            Reply::status(
+                401,
+                json!({"error": {
+                    "message": "Your refresh token has been invalidated. Please sign in again."
+                }}),
+            ),
+        ],
+    );
+    assert!(out.contains("ok      refresh after the sign-out"), "{out}");
+}
+
+#[test]
 fn zero_budget_blocks_native_turns_and_the_refresh_probe() {
     let (failed, out, sent) = check(PLAN, false, 0, vec![Reply::status(200, json!({})), refused()]);
     assert_eq!(failed, 1, "{out}");
