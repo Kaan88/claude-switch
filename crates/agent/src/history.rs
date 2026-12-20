@@ -638,6 +638,9 @@ impl History {
             "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
             "version": "claude-switch-native", "message": body, "native": native,
         });
+        if crate::news::is_news(message) {
+            record["origin"] = json!({"kind": "task-notification"});
+        }
         if error {
             record["isApiErrorMessage"] = json!(true);
         }
