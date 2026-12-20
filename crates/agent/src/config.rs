@@ -101,6 +101,8 @@ pub struct Config {
     pub api_key: Secret,
     /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
     pub model: String,
+    /// The id of an oi-kit catalogue provider. A custom endpoint has no provider id.
+    pub catalogue_provider: Option<String>,
     /// The model's context window in tokens, from the catalogue or Settings (D8).
     pub context_window: Option<u64>,
     pub effort: Effort,
@@ -155,8 +157,9 @@ pub struct Config {
 }
 
 impl Config {
-    pub(crate) fn read_images(&self) -> bool {
-        crate::probe::takes_pictures(self.format, &self.model) == Some(true)
+    pub fn supports_pictures(&self) -> bool {
+        let provider = self.catalogue_provider.as_deref().or(self.signed.as_ref().map(|_| "openai"));
+        crate::probe::supports_pictures(self.format, &self.model, provider)
     }
 
     pub fn new(format: Format, base_url: impl Into<String>, api_key: Secret, model: impl Into<String>) -> Self {
@@ -165,6 +168,7 @@ impl Config {
             base_url: base_url.into(),
             api_key,
             model: model.into(),
+            catalogue_provider: None,
             context_window: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,

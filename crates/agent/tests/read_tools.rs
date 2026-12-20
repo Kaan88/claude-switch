@@ -171,14 +171,21 @@ fn grep_caps_its_output() {
 }
 
 fn open(model: &FakeModel, cwd: &Path, max_turns: u32) -> (Session, mpsc::Receiver<()>) {
-    open_model(model, cwd, max_turns, "sonnet")
+    open_model(model, cwd, max_turns, "sonnet", None)
 }
 
-fn open_model(model: &FakeModel, cwd: &Path, max_turns: u32, name: &str) -> (Session, mpsc::Receiver<()>) {
+fn open_model(
+    model: &FakeModel,
+    cwd: &Path,
+    max_turns: u32,
+    name: &str,
+    provider: Option<&str>,
+) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), name);
     config.cwd = cwd.to_path_buf();
+    config.catalogue_provider = provider.map(str::to_owned);
     config.max_turns = max_turns;
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
@@ -192,12 +199,16 @@ fn read_sends_picture_content_only_when_the_model_supports_it() {
     let t = Tree::new("image");
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=";
     t.file("one.png", STANDARD.decode(png).unwrap());
-    for (name, supported) in [("claude-sonnet-4-5", true), ("unknown-model", false)] {
+    for (name, provider, supported) in [
+        ("claude-sonnet-4-5", Some("anthropic"), true),
+        ("sonnet[1m]", None, true),
+        ("sonnet[1m]", Some("anthropic"), false),
+    ] {
         let model = FakeModel::start(vec![
             fake::anthropic_turn(&[], &[Call("img", "Read", json!({"file_path": "one.png"}))], Tokens::default()),
             fake::anthropic_turn(&["done"], &[], Tokens::default()),
         ]);
-        let (s, wake) = open_model(&model, &t.0, 10, name);
+        let (s, wake) = open_model(&model, &t.0, 10, name, provider);
         s.send("Read this picture");
         until_idle(&s, &wake);
         let reqs = model.model_requests();

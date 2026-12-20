@@ -259,7 +259,11 @@ impl AppState {
                     id: m.id.clone(),
                     name: m.id.clone(),
                     variants: m.efforts.clone(),
-                    images: claude_switch_agent::probe::takes_pictures(format, &m.id),
+                    images: Some(claude_switch_agent::probe::supports_pictures(
+                        format,
+                        &m.id,
+                        e.chatgpt.then_some("openai"),
+                    )),
                 });
             }
         }

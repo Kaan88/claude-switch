@@ -85,11 +85,23 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
 /// Whether the model takes pictures, by oi-kit's catalogue; `None` when it does not know the
 /// model (the gateway's own names often are not in it), so the window lets the user try.
 pub fn takes_pictures(format: Format, model: &str) -> Option<bool> {
-    use oi_kit_provider_types::canonical::{CanonicalModelRegistry, Modality, map_to_canonical_model};
     let catalogue = match format {
         Format::Anthropic => "anthropic",
         Format::OpenAi | Format::Responses => "openai",
     };
+    catalogue_pictures(catalogue, model)
+}
+
+/// Custom endpoints may use aliases absent from the bundled catalogue.
+pub fn supports_pictures(format: Format, model: &str, provider: Option<&str>) -> bool {
+    match provider {
+        Some(provider) => catalogue_pictures(provider, model).unwrap_or(false),
+        None => takes_pictures(format, model).unwrap_or(true),
+    }
+}
+
+fn catalogue_pictures(catalogue: &str, model: &str) -> Option<bool> {
+    use oi_kit_provider_types::canonical::{CanonicalModelRegistry, Modality, map_to_canonical_model};
     let registry = CanonicalModelRegistry::bundled().ok()?;
     let id = map_to_canonical_model(catalogue, model, &registry)?;
     let (provider, name) = id.split_once('/')?;

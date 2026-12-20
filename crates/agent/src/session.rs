@@ -545,7 +545,7 @@ impl Session {
             .get_or_insert_with(|| crate::tools::capture_space::session_scope(file.as_deref().map(History::path)));
         let mut cx = Context::new(config.cwd.clone())
             .with_capture_scope(scope)
-            .with_read_images(config.read_images())
+            .with_read_images(config.supports_pictures())
             .with_undo(undo.clone())
             .require_bash_approval()
             .with_wake(config.wake)
@@ -1078,6 +1078,10 @@ impl Session {
     /// The wire format it talks.
     pub fn format(&self) -> crate::Format {
         self.inner.config.format
+    }
+
+    pub fn supports_pictures(&self) -> bool {
+        self.inner.config.supports_pictures()
     }
 
     /// Whether the selected model can receive pictures.

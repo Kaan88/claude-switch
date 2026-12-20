@@ -76,11 +76,13 @@ skills, and the tools of the tab's MCP servers.
   session's own command logs and its subagents' logs.
   Seven-day retention starts once each command finishes.
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn.
-- **Pictures and PDFs.** Read sends PNG, JPEG, GIF or WebP files up to 5 MiB to models with
-  confirmed picture support. It extracts text from PDFs up to 16 MiB in a separate process
+- **Pictures and PDFs.** Read and the conversation history follow the same picture rules.
+  Custom endpoints may send pictures to model aliases the catalogue does not know.
+  Catalogue providers require confirmed picture support. Text-only models see an omission
+  marker for pictures. Read accepts PNG, JPEG, GIF or WebP files up to 5 MiB.
+  It extracts text from PDFs up to 16 MiB in a separate process
   with an eight-second deadline and a 384 MiB memory limit (a cumulative allocation budget on macOS). Use `pages` with a page
   number or range such as `3-8`, up to 20 pages at a time.
-  Switching to a known text-only model replaces old pictures with a marker in its requests.
 
 ## Background work
 

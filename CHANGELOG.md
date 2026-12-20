@@ -20,7 +20,7 @@
 
 - A dropped MCP server reconnects on the next native tool call if its working folder still exists. A call interrupted by the disconnect is never replayed.
 
-- Native Read sends pictures to models with confirmed vision support and extracts text by PDF page range. Text-only models see an omission marker for pictures in prior turns.
+- Native Read and conversation history allow pictures for unknown model aliases on custom endpoints. Catalogue providers require confirmed support, and text-only models see a picture omission marker. Read also extracts text by PDF page range.
 
 - Native Bash runs commands without interactive input, with pagers, editors and Git credential prompts disabled in foreground and background work. It preserves configured Git SSH transports.
 

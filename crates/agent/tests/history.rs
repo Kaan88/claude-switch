@@ -360,7 +360,7 @@ fn a_picture_goes_to_the_model_and_round_trips_in_claude_codes_shape() {
 }
 
 #[test]
-fn switching_to_a_text_model_omits_attached_and_read_pictures_from_requests() {
+fn picture_history_follows_custom_and_catalogue_model_support() {
     let dir = Dir::new("switch-pictures");
     let file = dir.0.join("session.jsonl");
     std::fs::write(dir.0.join("picture.png"), b"\x89PNG\r\n\x1a\nfixture").unwrap();
@@ -368,6 +368,8 @@ fn switching_to_a_text_model_omits_attached_and_read_pictures_from_requests() {
     let model = FakeModel::start(vec![
         fake::anthropic_turn(&[], &[read], Tokens::default()),
         fake::anthropic_turn(&["Both pictures received."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Gateway alias."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Unknown catalogue model."], &[], Tokens::default()),
         fake::openai_turn(&["Text received."], &[], Some(Tokens::default())),
     ]);
     let (tx, rx) = mpsc::channel();
@@ -385,6 +387,20 @@ fn switching_to_a_text_model_omits_attached_and_read_pictures_from_requests() {
     let before = model.model_requests()[1].json().to_string();
     assert_eq!(before.matches("\"type\":\"image\"").count(), 2);
 
+    let mut alias = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet[1m]");
+    alias.cwd = dir.0.clone();
+    let session = session.reopen_file(alias.clone(), wake.clone()).unwrap();
+    session.send("Continue with the gateway alias.");
+    idle(&session, &rx);
+    assert_eq!(model.model_requests()[2].json().to_string().matches("\"type\":\"image\"").count(), 2);
+    alias.catalogue_provider = Some("anthropic".into());
+    let session = session.reopen_file(alias, wake.clone()).unwrap();
+    session.send("Continue with the catalogue provider.");
+    idle(&session, &rx);
+    let catalogue = model.model_requests()[3].json().to_string();
+    assert_eq!(catalogue.matches("[image omitted: this provider takes no pictures]").count(), 2);
+    assert!(!catalogue.contains("iVBORw0KGgo"));
+
     // The fake endpoint accepts a catalogue fixture with an explicit text-only input modality.
     let mut words = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "text-embedding-3-small");
     words.cwd = dir.0.clone();
@@ -392,7 +408,7 @@ fn switching_to_a_text_model_omits_attached_and_read_pictures_from_requests() {
     let session = session.reopen_file(words, wake).unwrap();
     session.send("Keep going.");
     idle(&session, &rx);
-    let after = model.model_requests()[2].json().to_string();
+    let after = model.model_requests()[4].json().to_string();
     assert_eq!(after.matches("[image omitted: this provider takes no pictures]").count(), 2);
     assert!(!after.contains("iVBORw0KGgo"));
     assert!(std::fs::read_to_string(file).unwrap().contains("iVBORw0KGgo="));
