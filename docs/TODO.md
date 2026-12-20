@@ -122,16 +122,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
     Small. Today only the note about two accounts on one login can show it, and only when the new login is already
     another account in Switch.
 
-- **Side panel: running subagents, workers and shells belong at the top** (owner, 2026-12-20, seen in OpenCode chats:
-  "in a random order within the list, not visible unless I scroll down instead of being pinned to the top"). It affects
-  native tabs too, which use the same panel (`view/opencode/panel.rs` `build_cards`). Read in the code, not reproduced:
-  - Agents: all subagents come first, finished ones included, and worker jobs after them, so a running worker sits below
-    every finished subagent. Sort both as one list: active first, newest first, then the ended ones.
-  - Shells: the panel draws the list as it comes. OpenCode's is sorted with active ones first (`reducer.rs:383`); a native
-    tab's is not (`native_chat.rs` `shells`), oldest first, so a running shell is at the bottom. Sort in the panel, for both.
-  - To check: whether the panel keeps its scroll position when something new starts above it, and entries whose start
-    time is unknown (0 or none).
-
 - **Reminder: Fable research on OpenCode and our optimizations** (owner, 2026-12-20): what else to borrow from OpenCode
   and where Switch can be made lighter and faster. Before the stable work on native tabs, not now: first comes an
   almost feature-complete test build. Start from `docs/OPENCODE-BORROW.md`, which holds all of the first research.
@@ -673,9 +663,9 @@ Memory, CPU, sessions, first checks:
 - **Native agent A8 and A9: ChatGPT sign-in check** (2026-12-20). The owner's first live example verified the
   grant lifecycle and accepted both system prompt forms. Signed-in requests now use a leading developer
   message with a session fallback. The longer cache comparison is covered by the stand-in tests.
+- **Side panel: running subagents, workers and shells belong at the top.** The shared panel lists active cards first and keeps the visible card in place when new work starts above it.
 - **Settings › Native agent refreshes its endpoints after a save** (#166). The open page rebuilds
   when a save brings in another window's endpoint changes, and its controls follow each endpoint.
-
 - **Native agent N9: the memory sampler** (2026-12-19, `tools/agent-mem.ps1`). The steps for the owner's PC are in
   the plan, section 7; the numbers are still to be taken.
 - **Native agent N8: handover in place** (2026-12-19, `native_chat_tab.rs`). Written by the tab's own model, at the

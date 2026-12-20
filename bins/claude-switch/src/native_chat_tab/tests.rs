@@ -546,6 +546,41 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
 }
 
 #[test]
+fn a_side_question_survives_a_native_tab_model_switch() {
+    use crate::opencode_chat::types::ModelRef;
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::KeyName;
+
+    let (finish, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![fake::Reply::Gate(
+        gate,
+        Box::new(fake::anthropic_turn(&["Side answer"], &[], Tokens::default())),
+    )]);
+    let (mut st, id, _) = tab_with_history("side-model-switch", &model);
+    st.config.native_agent.endpoints[0].models.push(NativeModel {
+        id: "opus".into(),
+        context_window: Some(200_000),
+        efforts: Vec::new(),
+    });
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    let now = Instant::now();
+    pane.text(now, "/btw Side prompt");
+    pane.key(now, &KeyPress { name: Some(KeyName::Enter), mods: Default::default(), text: None, repeat: false });
+    wait(&mut st, "the side request reached the old model", |_| !model.model_requests().is_empty());
+    st.switch_native_model(id, ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None }).unwrap();
+    finish.send(()).unwrap();
+    wait(&mut st, "the answer appeared in the replaced pane", |st| {
+        let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+        let side = pane.take_side_question().unwrap();
+        let answered =
+            side.open && side.answer.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|a| a.text == "Side answer");
+        pane.restore_side_question(side);
+        answered
+    });
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
 fn the_palette_offers_no_opencode_terminal_for_a_native_tab() {
     let model = FakeModel::start(Vec::new());
     let mut st = AppState::new(Source::Demo, None, Default::default());

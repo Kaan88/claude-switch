@@ -110,7 +110,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
         }
     }
     let mut out = Vec::new();
-    for m in messages {
+    for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data

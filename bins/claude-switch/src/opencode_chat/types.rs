@@ -865,6 +865,30 @@ pub enum Command {
     },
 }
 
+pub struct SideJob {
+    job: mdshared_app::job::Job<Result<claude_switch_agent::SideAnswer, String>>,
+    cancel: claude_switch_agent::SideCancel,
+}
+
+impl SideJob {
+    pub fn new(
+        job: mdshared_app::job::Job<Result<claude_switch_agent::SideAnswer, String>>,
+        cancel: claude_switch_agent::SideCancel,
+    ) -> Self {
+        Self { job, cancel }
+    }
+
+    pub fn finished(&self) -> Option<Option<Result<claude_switch_agent::SideAnswer, String>>> {
+        self.job.finished()
+    }
+}
+
+impl Drop for SideJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
@@ -874,6 +898,14 @@ pub trait Port: Send {
     fn send(&self, command: Command) -> bool;
     /// The updates since the last call, oldest first. The window is woken when there are some.
     fn drain(&self) -> Vec<Update>;
+
+    fn ask_side_question(&self, _question: String) -> Option<SideJob> {
+        None
+    }
+
+    fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
+        None
+    }
 }
 
 // ---- a chat's state and the connection ------------------------------------------------------

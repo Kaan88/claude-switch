@@ -3,6 +3,7 @@
 //! `view/look.rs`), with OpenCode’s own model and agent choices.
 
 mod cards;
+mod files;
 mod pictures;
 pub(crate) use pictures::ReviewDraft;
 
@@ -200,6 +201,7 @@ pub(super) struct Composer {
     picker: Option<PickerMenu>,
     session_request: u64,
     slash: SlashMenu,
+    files: files::FilePicker,
     limit_notice: Option<String>,
     caret: Option<Rect>,
     scale: f32,
@@ -248,6 +250,7 @@ impl Composer {
             picker: None,
             session_request: 0,
             slash: SlashMenu::default(),
+            files: files::FilePicker::default(),
             limit_notice: None,
             caret: None,
             scale: 1.0,
@@ -269,6 +272,7 @@ impl Composer {
         self.pictures.clear();
         self.limit_notice = None;
         self.slash.close();
+        self.files.close();
         self.editor.set_text("");
         self.cards = Cards::default();
     }
@@ -339,7 +343,46 @@ impl Composer {
     }
 
     pub fn popup_open(&self) -> bool {
-        self.picker.is_some() || self.slash.is_open() || self.editor.menu_open()
+        self.picker.is_some() || self.slash.is_open() || self.files.is_open() || self.editor.menu_open()
+    }
+
+    pub(super) fn enable_files(&mut self, folder: std::path::PathBuf, private: Vec<std::path::PathBuf>) {
+        self.files.root = Some(folder);
+        self.files.private = private;
+    }
+
+    pub(super) fn collect_files(&mut self) -> bool {
+        self.files.collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn files_loading(&self) -> bool {
+        self.files.loading()
+    }
+
+    #[cfg(test)]
+    pub(super) fn file_popup_bounds(&self) -> Rect {
+        self.files.bounds
+    }
+
+    fn choose_file(&mut self, row: usize) -> ComposerAction {
+        let token = files::FilePicker::token(&self.editor);
+        let insertion = self.files.path(row).map(crate::view::chat::popups::mention);
+        self.files.close();
+        if let (Some(token), Some(mut insertion)) = (token, insertion) {
+            if self.editor.text()[token.end..].starts_with(char::is_whitespace) {
+                insertion.pop();
+            }
+            let length = self.expanded_len(0..self.editor.text().len());
+            if length - self.expanded_len(token.clone()) + insertion.len() <= MAX_DRAFT_BYTES {
+                self.edit_from(token.start, |editor| {
+                    if editor.replace_range(token, &insertion) { Outcome::Edited } else { Outcome::Redraw }
+                });
+            } else {
+                self.set_notice(DRAFT_LIMIT_MSG);
+            }
+        }
+        ComposerAction::Redraw
     }
 
     pub fn picker_kind(&self) -> Option<PickerKind> {
@@ -412,6 +455,7 @@ impl Composer {
         let mut changed = self.pressed.take().is_some();
         changed |= self.notice_pressed.take().is_some();
         changed |= self.slash.cancel();
+        changed |= self.files.pressed.take().is_some();
         changed |= self.editor.cancel();
         if let Some(picker) = &mut self.picker {
             changed |= picker.filter_input.cancel();
@@ -429,6 +473,7 @@ impl Composer {
     }
 
     pub fn pointer_left(&mut self) {
+        self.files.hover = None;
         self.mouse = (-1.0, -1.0);
         self.hover = None;
         self.notice_hover = None;
@@ -603,6 +648,9 @@ impl Composer {
 
     /// Draws open popups (model/agent picker, slash menu, or editor context menu) above everything else.
     pub fn draw_overlays(&mut self, p: &mut Painter, pal: &Palette, window: Rect, status: &Status) {
+        if self.files.is_open() && !self.editor.menu_open() {
+            self.files.draw(p, pal, self.layout.box_frame, window);
+        }
         if self.slash.is_open() {
             self.slash.draw(p, pal, self.layout.box_frame, window, self.editor.text(), status);
         }
@@ -807,6 +855,7 @@ impl Composer {
             self.picker = None;
         }
         self.slash.close();
+        self.files.close();
         self.editor.close_menu();
     }
 
@@ -954,6 +1003,9 @@ impl Composer {
         if let Some(c) = self.slash.cursor(x, y) {
             return Some(c);
         }
+        if !self.editor.menu_open() && self.files.bounds.contains(x, y) {
+            return Some(if self.files.hit(x, y).is_some() { Cursor::Hand } else { Cursor::Default });
+        }
         if self.editor.menu_open() {
             return Some(Cursor::Default);
         }
@@ -991,6 +1043,14 @@ impl Composer {
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32, now: Instant) -> ComposerAction {
+        let file = (!self.editor.menu_open()).then(|| self.files.hit(x, y)).flatten();
+        if self.files.hover != file {
+            self.files.hover = file;
+            return ComposerAction::Redraw;
+        }
+        if !self.editor.menu_open() && self.files.bounds.contains(x, y) {
+            return ComposerAction::Taken;
+        }
         if let Some(picker) = &mut self.picker {
             let scale = self.scale;
             if let Some(root) = picker.cascade.menu_mut(0)
@@ -1054,6 +1114,18 @@ impl Composer {
             return ComposerAction::Taken;
         }
         let (x, y) = at;
+        if self.files.is_open() && !self.editor.menu_open() {
+            if self.files.bounds.contains(x, y) {
+                if button == Button::Left {
+                    self.files.pressed = self.files.hit(x, y);
+                }
+                return ComposerAction::Taken;
+            }
+            self.files.close();
+            if !self.layout.box_frame.contains(x, y) {
+                return ComposerAction::Redraw;
+            }
+        }
         if self.picker.is_some() {
             return self.picker_press(x, y, button, mods, now);
         }
@@ -1186,6 +1258,14 @@ impl Composer {
         status: &Status,
         outgoing_count: usize,
     ) -> ComposerAction {
+        if let Some(row) = self.files.pressed.take()
+            && !self.editor.menu_open()
+        {
+            if button == Button::Left && self.files.hit(x, y) == Some(row) {
+                return self.choose_file(row);
+            }
+            return ComposerAction::Redraw;
+        }
         if let Some(picker) = &mut self.picker {
             let scale = self.scale;
             if let Some(root) = picker.cascade.menu_mut(0)
@@ -1272,6 +1352,12 @@ impl Composer {
     }
 
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, status: &Status) -> ComposerAction {
+        if !self.editor.menu_open() && self.files.bounds.contains(x, y) {
+            if dy != 0. {
+                self.files.step(dy < 0.);
+            }
+            return ComposerAction::Redraw;
+        }
         if self.slash.is_open() && self.slash.contains(x, y) {
             let so = self.slash.wheel(x, y, dy, self.editor.text(), status);
             return self.apply_slash_outcome(so, status);
@@ -1321,6 +1407,27 @@ impl Composer {
             }
             // While composing IME preedit, Enter and Escape belong to IME (handled by TextArea).
             if self.editor.preedit().is_none() {
+                if self.files.is_open() && mods.none() {
+                    match name {
+                        KeyName::Escape => {
+                            self.files.close();
+                            return ComposerAction::Redraw;
+                        }
+                        KeyName::Up | KeyName::Down => {
+                            self.files.step(*name == KeyName::Down);
+                            return ComposerAction::Redraw;
+                        }
+                        KeyName::Enter if self.files.loading() => return ComposerAction::Taken,
+                        KeyName::Tab | KeyName::Enter if self.files.path(self.files.selected).is_some() => {
+                            return if repeat { ComposerAction::Taken } else { self.choose_file(self.files.selected) };
+                        }
+                        KeyName::Tab => {
+                            self.files.close();
+                            return ComposerAction::Redraw;
+                        }
+                        _ => {}
+                    }
+                }
                 if self.slash.is_open() {
                     let so = self.slash.key(name, mods, repeat, self.editor.text(), status);
                     if !matches!(so, SlashOutcome::Unused) {
@@ -1500,6 +1607,9 @@ impl Composer {
     }
 
     fn map_editor_outcome(&mut self, outcome: Outcome) -> ComposerAction {
+        if self.editor.menu_open() {
+            self.files.close();
+        }
         match outcome {
             Outcome::AppMenu(MENU_COPY) => {
                 if self.editor.has_selection() {
@@ -1519,7 +1629,11 @@ impl Composer {
             Outcome::AppMenu(MENU_PASTE_PLAIN) => self.paste_clipboard(true),
             Outcome::Edited => {
                 self.limit_notice = None;
-                self.slash.sync_from_draft(self.editor.text());
+                self.sync_completions();
+                ComposerAction::Redraw
+            }
+            Outcome::Redraw if self.files.is_open() => {
+                self.files.sync(&self.editor, self.wake.clone());
                 ComposerAction::Redraw
             }
             Outcome::Redraw | Outcome::Focus | Outcome::Find | Outcome::AppMenu(_) => ComposerAction::Redraw,
@@ -1560,8 +1674,17 @@ impl Composer {
 
     fn inserted(&mut self) -> ComposerAction {
         self.limit_notice = None;
-        self.slash.sync_from_draft(self.editor.text());
+        self.sync_completions();
         ComposerAction::Inserted
+    }
+
+    fn sync_completions(&mut self) {
+        self.slash.sync_from_draft(self.editor.text());
+        if self.slash.is_open() {
+            self.files.close();
+        } else if self.native {
+            self.files.sync(&self.editor, self.wake.clone());
+        }
     }
 
     fn paste_clipboard(&mut self, as_plain: bool) -> ComposerAction {

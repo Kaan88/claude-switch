@@ -2,6 +2,9 @@
 //! experimental), opening one in a folder on an endpoint of Settings › Native agent, and the
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
+pub(crate) mod fork;
+pub(crate) mod worktree;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -299,7 +302,7 @@ impl AppState {
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, draft, false)?;
+        let (mut pane, live) = self.native_pane(&folder, &native, draft, false)?;
         // The same conversation, reopened on another model or endpoint: what its last turn left in
         // the meter comes along, the token count and since when it is idle. So a summary that
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
@@ -309,6 +312,9 @@ impl AppState {
             *live.meter.idle_since.lock().unwrap() = *old.meter.idle_since.lock().unwrap();
         }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
+        if let Some(side) = tab.opencode_chat.as_mut().and_then(|old| old.take_side_question()) {
+            pane.restore_side_question(side);
+        }
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
         self.native_lives.insert(id, live);
@@ -621,6 +627,17 @@ impl AppState {
         draft: Option<DraftText>,
         handover: bool,
     ) -> Result<NativeParts, String> {
+        self.native_pane_with_session(folder, native, draft, handover, None)
+    }
+
+    fn native_pane_with_session(
+        &mut self,
+        folder: &Path,
+        native: &NativeTab,
+        draft: Option<DraftText>,
+        handover: bool,
+        preview: Option<claude_switch_agent::Session>,
+    ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
         config.cwd = folder.to_path_buf();
@@ -651,22 +668,26 @@ impl AppState {
             })
             .collect();
         config.search = search_provider(&self.source, &self.config.native_agent);
-        let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
-        let session = match &self.source {
-            crate::source::Source::Real(roots) => {
-                let file = claude_switch_core::config::native_history(roots, folder, &native.session);
-                claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
+        let session = if let Some(session) = preview {
+            Ok(session)
+        } else {
+            match &self.source {
+                crate::source::Source::Real(roots) => {
+                    let file = claude_switch_core::config::native_history(roots, folder, &native.session);
+                    claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
+                }
+                crate::source::Source::Demo => claude_switch_agent::Session::open(
+                    native.session.clone(),
+                    config.clone(),
+                    Default::default(),
+                    session_wake,
+                ),
             }
-            crate::source::Source::Demo => claude_switch_agent::Session::open(
-                native.session.clone(),
-                config.clone(),
-                Default::default(),
-                session_wake,
-            ),
         }
         .map_err(|e| e.to_string())?;
+        let rules = session.rules().clone();
         let model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
@@ -682,6 +703,7 @@ impl AppState {
             crate::view::opencode::OpenCodePane::with_attach(Box::new(port), attach, draft.unwrap_or_default());
         pane.set_picture_wake(wake);
         pane.set_native();
+        pane.enable_files(config.private_folders.clone());
         let mut pane: Box<dyn ChatPane> = Box::new(pane);
         if handover {
             pane.arm_handover();
@@ -699,6 +721,7 @@ impl AppState {
         let writing = self.native_lives.get(&id).is_some_and(Live::writing);
         let native = self.tabs.get(id).and_then(|t| t.native.as_ref());
         let mut items = vec![
+            Item::new(NATIVE_WORKTREE, "New native tab in a worktree…").enabled(self.tab_folder(id).is_some()),
             Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
@@ -924,7 +947,10 @@ impl AppState {
             }
             self.check_native_points(now);
         }
-        !compacted.is_empty() | self.take_written_native_handovers()
+        !compacted.is_empty()
+            | self.take_written_native_handovers()
+            | self.take_native_forks()
+            | self.take_native_worktrees()
     }
 
     fn take_written_native_handovers(&mut self) -> bool {
@@ -1146,6 +1172,7 @@ pub(crate) const NATIVE_COMPACT: u32 = 100_032;
 pub(crate) const NATIVE_EDITS: u32 = 100_031;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
+pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
 
 fn auto_menu(availability: Result<(), String>, auto: bool, network: bool) -> Vec<mdshared_ui::menu::Item<u32>> {
     use mdshared_ui::menu::Item;

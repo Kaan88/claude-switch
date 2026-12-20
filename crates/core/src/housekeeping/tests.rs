@@ -66,6 +66,42 @@ fn by_name<'a>(found: &'a Found, name: &str) -> &'a Worktree {
     found.worktrees.iter().find(|w| w.path.file_name().is_some_and(|n| n == name)).unwrap_or_else(|| panic!("{name}"))
 }
 
+#[test]
+fn new_worktrees_use_the_projects_location_and_never_replace_an_existing_checkout() {
+    let t = TempDir::new("hk-worktree-add");
+    let Some(main) = repo(&t.0) else { return };
+    let created = add_worktree(&main, "first-native").unwrap();
+    assert!(!created.has_submodules);
+    let first = created.path;
+    assert_eq!(canonical(first.parent().unwrap()), canonical(&main.join(".claude/worktrees")));
+    assert!(crate::grouping::in_linked_worktree(&first));
+    put(&first.join("draft.txt"), "uncommitted");
+    run(&first, &["commit", "--allow-empty", "-m", "unpushed"]);
+    let committed = run(&first, &["rev-parse", "HEAD"]);
+    assert!(add_worktree(&first, "first-native").is_err());
+    assert!(add_worktree(&first, "../escaped").is_err());
+    assert_eq!(std::fs::read_to_string(first.join("draft.txt")).unwrap(), "uncommitted");
+    assert_eq!(run(&first, &["rev-parse", "HEAD"]), committed);
+    let second = add_worktree(&first, "second-native").unwrap().path;
+    assert_eq!(run(&second, &["rev-parse", "HEAD"]), committed);
+    assert!(!second.join("draft.txt").exists());
+    assert_eq!(canonical(second.parent().unwrap()), canonical(first.parent().unwrap()));
+}
+
+#[test]
+fn new_worktrees_report_gitlinks_without_fetching_submodules() {
+    let t = TempDir::new("hk-worktree-submodule");
+    let Some(main) = repo(&t.0) else { return };
+    let commit = run(&main, &["rev-parse", "HEAD"]);
+    run(&main, &["update-index", "--add", "--cacheinfo", &format!("160000,{},vendor/sub", commit.trim())]);
+    put(&main.join(".gitmodules"), "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = ./missing-fixture\n");
+    run(&main, &["add", ".gitmodules"]);
+    run(&main, &["commit", "-m", "record a submodule"]);
+    let tree = add_worktree(&main, "with-submodule").unwrap();
+    assert!(tree.has_submodules);
+    assert!(!tree.path.join("vendor/sub/.git").exists());
+}
+
 type FileSnapshot = BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime, Option<std::time::SystemTime>)>;
 
 fn snapshot_files(root: &Path) -> FileSnapshot {

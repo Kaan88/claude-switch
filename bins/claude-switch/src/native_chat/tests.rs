@@ -539,8 +539,10 @@ fn a_custom_command_from_the_projects_claude_folder_sends_its_prompt() {
     };
     pane.drain();
     let names: Vec<_> = pane.status.commands.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect();
-    assert_eq!(names[2], ("fix", "Fix an issue (project)"));
-    assert_eq!((names[0].0, names[1].0), (MCP, SUBAGENTS));
+    assert!(names.contains(&("fix", "Fix an issue (project)")));
+    for builtin in [BTW, MCP, SUBAGENTS] {
+        assert!(names.iter().any(|(name, _)| *name == builtin), "{builtin}");
+    }
     assert!(pane.port.send(Command::Slash {
         operation: 1,
         id: "msg-1".into(),
@@ -639,7 +641,8 @@ fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own(
     }));
     pane.drain();
     assert_eq!(pane.status.notice.as_deref(), Some("Up to 2 subagents run at once in this tab."));
-    assert!(pane.status.commands[1].description.contains("now 2"));
+    let command_info = pane.status.commands.iter().find(|c| c.name == SUBAGENTS).expect("subagents command");
+    assert!(command_info.description.contains("now 2"));
 
     pane.send(2, "msg-1", "Greet");
     pane.until("the subagent asks", |p| !p.status.asks.is_empty());
@@ -993,6 +996,41 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
 }
 
 #[test]
+fn undo_reusing_a_prompt_position_cannot_reuse_its_fork_picture() {
+    let dir = tempfile_dir("fork-picture");
+    let model = FakeModel::start(vec![answer("First."), answer("Second.")]);
+    let mut pane = open(&model, &dir);
+    let prompt = |byte| PromptText {
+        full: "Image fixture".into(),
+        pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![byte])]),
+        ..PromptText::default()
+    };
+    assert!(pane.port.send(Command::Send { operation: 1, id: "old-picture".into(), text: prompt(1) }));
+    pane.until("first picture answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    let (slot, id) = pane
+        .items
+        .iter()
+        .find_map(|(slot, item)| match &item.kind {
+            ItemKind::Prompt { uuid: Some(id), .. } => Some((*slot, id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert!(pane.port.send(Command::RevertStage { message_id: id, files: false }));
+    pane.until("undo staged", |p| p.status.revert.is_some());
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 2,
+        id: "new-picture".into(),
+        text: prompt(2),
+        expected: pane.status.revert.clone().unwrap(),
+    }));
+    pane.until("replacement answered", |p| {
+        p.status.revert.is_none() && p.status.run == RunState::Idle && p.items.len() >= 2
+    });
+    let ItemKind::Prompt { pictures, .. } = &pane.items[&slot].kind else { panic!("replacement prompt missing") };
+    assert_eq!(pictures[0].bytes(), Some(&[2][..]));
+}
+
+#[test]
 fn a_model_picked_is_shown_and_handed_to_the_window() {
     let dir = tempfile_dir("pick");
     let model = FakeModel::start(Vec::new());
@@ -1130,6 +1168,7 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
         message,
         block: 0,
         message_id: None,
+        inherited: false,
         created: 1_700_000_000,
         kind: ShownKind::Tool {
             id: id.into(),
@@ -1153,6 +1192,9 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
     assert_eq!(runs[0].input.worker.as_deref(), Some("codex"));
     assert_eq!(runs[0].started, Some(1_700_000_000_000));
     assert_eq!(worker_runs_of(&shown, Some(5)).len(), 1, "an undone turn's jobs leave the panel");
+    let mut fork = shown.clone();
+    fork[0].inherited = true;
+    assert_eq!(worker_runs_of(&fork, None).iter().map(|r| r.call.as_str()).collect::<Vec<_>>(), ["c5"]);
 }
 
 #[test]

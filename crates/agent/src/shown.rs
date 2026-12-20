@@ -13,6 +13,8 @@ pub struct Shown {
     pub block: usize,
     /// The message's id, when it has one.
     pub message_id: Option<String>,
+    /// Copied from another session. Its tool rows are historical.
+    pub inherited: bool,
     /// Unix seconds.
     pub created: i64,
     pub kind: ShownKind,
@@ -71,6 +73,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 message: i,
                 block: 0,
                 message_id: message.id.clone(),
+                inherited: crate::history::inherited(message),
                 created: message.created,
                 kind: ShownKind::Compacted(message.as_concat_text()),
                 pictures: Vec::new(),
@@ -101,6 +104,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                     message: i,
                     block: j,
                     message_id: message.id.clone(),
+                    inherited: crate::history::inherited(message),
                     created: message.created,
                     kind,
                     pictures,
@@ -130,6 +134,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 message: i,
                 block: j,
                 message_id: message.id.clone(),
+                inherited: crate::history::inherited(message),
                 created: message.created,
                 kind,
                 pictures: Vec::new(),

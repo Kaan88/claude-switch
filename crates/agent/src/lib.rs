@@ -4,6 +4,7 @@
 
 pub mod agents;
 mod approval;
+mod btw;
 pub mod chatgpt;
 pub mod command_safety;
 pub mod commands;
@@ -35,6 +36,7 @@ pub mod tools;
 pub mod undo;
 
 pub use approval::REFUSED;
+pub use btw::{SideAnswer, SideCancel, SideRequest};
 pub use config::{Config, Effort, Format, RequestGuard, Secret};
 pub use event::{End, Event, Failure, Usage};
 pub use session::{Answer, Prompt, Session, Wake, declined_with};

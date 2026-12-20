@@ -137,6 +137,11 @@ fn note_of(date: &str, branch: Option<&str>) -> String {
     format!("{NOTE}{date} (UTC)\nGit branch of the working folder: {branch}{NOTE_END}")
 }
 
+/// Whether `message` is the app's [`note`], which follows a message and belongs to its turn.
+pub(crate) fn is_note(message: &Message) -> bool {
+    message.is_agent_visible() && !message.is_user_visible() && message.as_concat_text().starts_with(NOTE)
+}
+
 /// The note to send with a new message: none while the newest one the model still reads says the
 /// same. Read from the conversation itself, so it holds after reopening, undo and compaction.
 pub(crate) fn fresh_note(conversation: &Conversation, folder: &Path) -> Option<Message> {

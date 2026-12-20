@@ -106,6 +106,15 @@ impl Store {
         self.conversation.lock().unwrap().clone()
     }
 
+    pub(crate) fn snapshot_before(&self, boundary: Option<&str>) -> Conversation {
+        let conversation = self.conversation.lock().unwrap();
+        let messages = conversation.messages();
+        let end = boundary.map_or(messages.len(), |id| {
+            messages.iter().position(|message| message.id.as_deref() == Some(id)).unwrap_or(0)
+        });
+        Conversation::new_unvalidated(messages[..end].iter().cloned())
+    }
+
     pub fn append(&self, message: Message) -> Result<()> {
         let mut unsaved = self.unsaved_results.lock().unwrap();
         self.save_results(&mut unsaved)?;

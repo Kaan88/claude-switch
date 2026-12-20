@@ -854,6 +854,38 @@ impl Session {
         self.inner.store.snapshot()
     }
 
+    /// Captures the request settings and undo boundary. The worker reads the messages.
+    pub fn side_question(&self, question: String) -> crate::SideRequest {
+        let store = self.inner.store.clone();
+        let boundary = self.inner.undo.staged_message_id();
+        crate::SideRequest::new(self.inner.config.clone(), self.inner.client.model.clone(), question, move || {
+            store.snapshot_before(boundary.as_deref())
+        })
+    }
+
+    fn active_conversation(&self) -> Conversation {
+        self.inner.store.snapshot_before(self.inner.undo.staged_message_id().as_deref())
+    }
+
+    /// Fork an in-memory preview session. Saved sessions use the historical journal position.
+    pub fn fork_preview(&self, id: String, prompt: &str, wake: Wake) -> Option<Session> {
+        if self.inner.file.is_some() {
+            return None;
+        }
+        let history = self.active_conversation();
+        let at = history.messages().iter().position(|m| m.id.as_deref() == Some(prompt))?;
+        let mut prefix = Conversation::new_unvalidated(history.messages().iter().take(at).cloned());
+        crate::history::mark_fork_prefix(&mut prefix);
+        let mut config = self.inner.config.clone();
+        let mut rules = self.inner.config.rules.read().ok()?.clone();
+        rules.folder_edits = false;
+        rules.auto = false;
+        rules.auto_network = false;
+        config.rules = rules.shared();
+        config.shared_mcp = None;
+        Self::open(id, config, prefix, wake).ok()
+    }
+
     /// The conversation as the window shows it.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
         crate::shown::shown(&self.inner.store.snapshot())

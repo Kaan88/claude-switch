@@ -69,6 +69,11 @@ pub enum HostAction {
     OpenLink(String),
     /// Show a worker job (by id, in this bridge state folder when known) in the Workers tab.
     ShowWorkerJob(String, Option<PathBuf>),
+    DiffComment(crate::opencode_chat::panels::DiffComment),
+    Fork {
+        prompt: String,
+        draft: DraftText,
+    },
 }
 
 /// Result of routing a user input event or timer tick into a [`ChatPane`].
@@ -111,6 +116,24 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
+        None
+    }
+
+    fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
+    fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
+        None
+    }
+
+    fn draft_notice(&mut self, _text: &str) {}
+
+    fn append_diff_comment(
+        &mut self,
+        _comment: &crate::opencode_chat::panels::DiffComment,
+        _text: &str,
+    ) -> Result<(), String> {
+        Err("The diff is unavailable.".into())
+    }
     fn session_missing(&self) -> bool {
         false
     }
@@ -1354,6 +1377,14 @@ impl AppState {
                     }
                 }
                 HostAction::OpenTerminal => self.ask_open_opencode_terminal(tab_id),
+                HostAction::DiffComment(comment) => {
+                    self.dialog = Some(crate::dialogs::name_dialog(
+                        "Comment on diff lines",
+                        "",
+                        crate::dialogs::NameFor::DiffComment { tab: tab_id, comment },
+                    ));
+                }
+                HostAction::Fork { prompt, draft } => self.start_native_fork(tab_id, &prompt, draft),
                 HostAction::Copy(text) => {
                     if !copy(&text) {
                         self.toast("Could not copy: the clipboard did not take the text".into(), now);

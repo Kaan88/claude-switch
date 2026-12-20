@@ -51,7 +51,9 @@ skills, and the tools of the tab's MCP servers.
   A command that the safety checks call dangerous, or can't read, always asks. Settings ›
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
-- **Background commands** show in the Shells panel.
+- **Background commands** show in the Shells panel. Agents combines subagents and worker jobs.
+  Both panels put active entries first and sort by recency. New entries above the visible cards
+  keep the reader's place.
 - **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
   Commands can read almost all your files, including browser profiles, SSH files and
   Switch's own settings and sessions. They can write in the project and in the system's
@@ -72,7 +74,28 @@ skills, and the tools of the tab's MCP servers.
 - `/compact` writes a summary and goes on from it in the same session (below).
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
-  `$1` to `$9` work. Claude Code's `!` commands and `@` files stay plain text.
+  `$1` to `$9` work. Claude Code's `!` commands stay plain text.
+- The native tab menu offers **New native tab in a worktree…**. Name the checkout or use the
+  suggested name. Switch starts a new branch at this tab’s commit and uses the project’s worktree
+  location, falling back to `.claude/worktrees`. The checkout shows in the existing worktree inventory.
+  If it has submodules, the new tab shows the command to initialize them in that checkout.
+- Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
+  conversation before that prompt and puts the prompt in its message box. This also works across
+  compaction. The new tab uses the same working folder and leaves project files as they are.
+  The fork starts with its permission switches off and has its own live jobs.
+- In the Files panel, open a diff and click a line. Shift-click extends the range. **Add comment**
+  appends a quote with the file, line range, and comment to the draft. Repeat to collect more comments.
+  If the diff changes while you write, select the lines again before adding the comment.
+- `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
+  It uses the current model context, including any compaction summary, and sends a separate
+  request with the tab's model settings and without the conversation's gateway session ID.
+  The card shows its input and output tokens. The tab counts the call toward its cost, and its
+  context meter still follows the main conversation. The card says when earlier turns were
+  omitted or tool results shortened to fit. Changing the model keeps the card. Closing the tab
+  cancels the request.
+- Type `@` in the message box to find a file or folder in the tab’s working folder. Tab or Enter
+  inserts its relative path when results are ready. The picker skips ignored paths, limits the scan,
+  and leaves file reads to the usual Read tool.
 
 ## MCP servers and the browser
 

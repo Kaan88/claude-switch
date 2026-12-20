@@ -8,6 +8,7 @@ mod actions_shots;
 mod actions_tests;
 mod activity;
 mod asks;
+pub(crate) mod btw;
 mod composer;
 mod panel;
 mod revert;
@@ -54,6 +55,7 @@ use self::revert::{RevertAction, RevertCard};
 
 /// Conversation context menu ID for staging a revert at the right-clicked user prompt.
 const MENU_UNDO: u32 = 100;
+const MENU_FORK: u32 = 101;
 
 /// Height of the quiet one-line `Status.notice` strip under the composer box.
 const NOTICE_LINE_H: f32 = 20.0;
@@ -94,6 +96,11 @@ pub enum PaneEvent {
     OpenLink(String),
     /// Show a worker job in the Workers tab.
     WorkerJob(String, Option<PathBuf>),
+    DiffComment(crate::opencode_chat::panels::DiffComment),
+    Fork {
+        prompt: String,
+        draft: DraftText,
+    },
     Redraw,
 }
 
@@ -258,7 +265,9 @@ pub struct OpenCodePane {
     outgoing_hover: Option<OutgoingHit>,
     outgoing_pressed: Option<OutgoingHit>,
     conv_menu: Option<Menu<u32>>,
+    conv_fork_prompt: Option<String>,
     find_input: FieldInput,
+    side_question: btw::SideQuestion,
     find_hits: Vec<(Rect, FindControl)>,
     find_hover: Option<FindControl>,
     find_pressed: Option<FindControl>,
@@ -356,7 +365,9 @@ impl OpenCodePane {
             outgoing_hover: None,
             outgoing_pressed: None,
             conv_menu: None,
+            conv_fork_prompt: None,
             find_input: FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true),
+            side_question: btw::SideQuestion::default(),
             find_hits: Vec::new(),
             find_hover: None,
             find_pressed: None,
@@ -392,6 +403,7 @@ impl OpenCodePane {
         self.native = true;
         self.composer.native = true;
         self.asks.native = true;
+        self.panel.enable_diff_comments();
         self.ui.set_memory_rewind(false);
     }
 
@@ -401,6 +413,10 @@ impl OpenCodePane {
         self.composer.wake = Some(wake);
     }
 
+    pub(crate) fn enable_files(&mut self, private: Vec<PathBuf>) {
+        self.composer.enable_files(self.folder.clone(), private);
+    }
+
     /// Drains updates from the port into the in-memory model and status.
     /// Safe to call for hidden tabs without ever calling [`draw`](Self::draw).
     pub fn drain(&mut self) -> bool {
@@ -408,9 +424,14 @@ impl OpenCodePane {
             let batch = std::mem::take(&mut self.unadopted_unsent);
             self.unadopted_unsent = self.submit_adoptions(batch);
         }
-        let mut changed = self.composer.collect_pictures() | self.model.collect();
-        if self.workers.collect(Instant::now()) {
-            changed |= self.workers.fill(&mut self.status.panels.workers);
+        let mut changed = self.composer.collect_pictures()
+            | self.composer.collect_files()
+            | self.model.collect()
+            | self.side_question.collect();
+        self.side_question.apply_usage(&mut self.status.panels.context);
+        if self.workers.collect(Instant::now()) && self.workers.fill(&mut self.status.panels.workers) {
+            self.panel.observe_order(&self.status.panels);
+            changed = true;
         }
         let updates = self.port.drain();
         if updates.is_empty() {
@@ -506,8 +527,10 @@ impl OpenCodePane {
                         self.composer.session_results(&st, list);
                     }
                     self.status = *st;
+                    self.side_question.apply_usage(&mut self.status.panels.context);
                     self.workers.want(&self.status.panels.workers, Instant::now());
                     self.workers.fill(&mut self.status.panels.workers);
+                    self.panel.observe_order(&self.status.panels);
                     changed = true;
                 }
                 Update::PutBack { id, text } => {
@@ -897,6 +920,7 @@ impl OpenCodePane {
     pub fn lost_press(&mut self) -> bool {
         let mut changed = self.outgoing_pressed.take().is_some() || self.find_pressed.take().is_some();
         changed |= self.composer.cancel();
+        changed |= self.side_question.cancel();
         changed |= self.find_input.cancel();
         changed |= self.revert.cancel_press();
         self.ui.pointer_lost();
@@ -926,7 +950,7 @@ impl OpenCodePane {
         if self.model.agent.is_none()
             && let Some(message) = self.composer.limit_notice()
         {
-            lines.push((message.to_owned(), true));
+            lines.extend(message.lines().map(|line| (line.to_owned(), true)));
         } else if self.model.agent.is_none()
             && !self.composer.saved_draft().prompt.pictures.is_empty()
             && crate::opencode_chat::types::image_support(self.status.model.as_ref(), &self.status.models).is_none()
@@ -1081,7 +1105,8 @@ impl OpenCodePane {
 
         let popup = self.popup_open();
         self.ui.working_covered = self.usage_open || popup || self.revert.is_open();
-        let bg_mouse = if popup { (-1.0, -1.0) } else { self.mouse };
+        let answer_covered = self.side_question.rect.contains(self.mouse.0, self.mouse.1);
+        let bg_mouse = if popup || answer_covered { (-1.0, -1.0) } else { self.mouse };
 
         let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
         let visible = !self.ui.working_covered && !self.ui.overlay_open() && conv_rect.h > 0.;
@@ -1171,30 +1196,28 @@ impl OpenCodePane {
             }
         }
 
-        // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
-        self.ui.motion.card().draw(p, asks_rect, |p| {
-            self.asks.draw(
-                p,
-                asks_rect,
-                pal,
-                focused
-                    && !self.usage_open
-                    && !self.ui.motion.card_entering()
-                    && !self.revert.is_open()
-                    && !self.popup_open(),
-            );
-        });
-        if revert_rect.h > 0.0 {
-            self.revert.draw(p, revert_rect, pal, now);
-        }
-
-        // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
         let composer_box = Rect::new(
             composer_layout.box_frame.x,
             composer_top + composer_layout.box_frame.y,
             composer_layout.box_frame.w,
             composer_layout.box_frame.h,
         );
+        if self.model.agent.is_none() {
+            self.side_question.layout(p, composer_box, area);
+        } else {
+            self.side_question.rect = Rect::default();
+        }
+        let asks_covered = self.asks_covered();
+        self.release_covered_ask();
+        // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
+        self.ui.motion.card().draw(p, asks_rect, |p| {
+            self.asks.draw(p, asks_rect, pal, focused && !asks_covered);
+        });
+        if revert_rect.h > 0.0 {
+            self.revert.draw(p, revert_rect, pal, now);
+        }
+
+        // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
         self.panel.draw_rail(
             p,
             pal,
@@ -1218,6 +1241,7 @@ impl OpenCodePane {
             self.find_input.draw_menu(p, pal, area);
         }
         if self.model.agent.is_none() {
+            self.side_question.draw(p, pal);
             self.composer.draw_overlays(p, pal, area, &self.status);
         }
         self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
@@ -1787,12 +1811,40 @@ impl OpenCodePane {
     }
 
     fn popup_open(&self) -> bool {
+        self.popup_above_asks() || self.asks.menu_open()
+    }
+
+    fn popup_above_asks(&self) -> bool {
         self.conv_menu.is_some()
             || self.find_input.menu_open()
             || self.composer.popup_open()
-            || self.asks.menu_open()
             || self.ui.overlay_open()
             || self.panel.overlay_open()
+    }
+
+    /// Permission review, focus and dispatch share the same visibility gate.
+    fn asks_covered(&self) -> bool {
+        let ask = self.layout.asks;
+        let side = self.side_question.rect;
+        self.popup_above_asks()
+            || self.usage_open
+            || self.revert.is_open()
+            || self.ui.motion.card_entering()
+            || (side.w > 0.
+                && side.h > 0.
+                && ask.w > 0.
+                && ask.h > 0.
+                && side.x < ask.right()
+                && ask.x < side.right()
+                && side.y < ask.bottom()
+                && ask.y < side.bottom())
+    }
+
+    fn release_covered_ask(&mut self) {
+        if self.asks_covered() {
+            let _ = self.asks.lost();
+            self.asks.clear_focus();
+        }
     }
 
     fn find_focused(&self) -> bool {
@@ -1864,6 +1916,23 @@ impl OpenCodePane {
     fn handle_composer_action(&mut self, action: ComposerAction, now: Instant) -> Option<PaneEvent> {
         if self.model.agent.is_some() {
             return None;
+        }
+        if self.native
+            && let ComposerAction::RunSlash { name, text, .. } = &action
+            && name.eq_ignore_ascii_case(crate::native_chat::BTW)
+        {
+            if text.is_empty() {
+                self.composer.set_notice("Type /btw followed by your question.");
+            } else if self.side_question.job.is_some() {
+                self.side_question.open = true;
+                self.composer.set_notice("A side question is already running.");
+            } else if let Some(job) = self.port.ask_side_question(text.clone()) {
+                self.composer.clear_draft();
+                self.side_question.start(job);
+            } else {
+                self.composer.set_notice("Could not start the side question.");
+            }
+            return Some(PaneEvent::Redraw);
         }
         if self.status.session_sync_pending
             && matches!(
@@ -2035,6 +2104,10 @@ impl OpenCodePane {
     fn handle_ask_event(&mut self, event: Option<AskEvent>) -> Option<PaneEvent> {
         match event? {
             AskEvent::Command(cmd) => {
+                if self.asks_covered() {
+                    self.asks.send_failed();
+                    return Some(PaneEvent::Redraw);
+                }
                 if !self.port.send(cmd) {
                     self.asks.send_failed();
                 }
@@ -2050,6 +2123,7 @@ impl OpenCodePane {
             PanelEvent::None => None,
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
             PanelEvent::WorkerJob(job, dir) => Some(PaneEvent::WorkerJob(job, dir)),
+            PanelEvent::DiffComment(location) => Some(PaneEvent::DiffComment(location)),
             PanelEvent::Command(cmd) => {
                 if matches!(cmd, Command::ViewChild(Some(_))) {
                     self.ui.focused = self.focus_before_press;
@@ -2129,6 +2203,34 @@ impl OpenCodePane {
             matches!(self.status.run, RunState::Running | RunState::Stopping) || self.status.compaction.is_active();
         self.focus_revert();
         self.revert.open(msg_id, text, running, now);
+    }
+
+    fn fork_from_menu(&self) -> Option<PaneEvent> {
+        let item = self.model.items.get(&self.ui.menu_item()?)?;
+        let claude_switch_core::transcript::ItemKind::Prompt {
+            text,
+            uuid: Some(prompt),
+            pastes,
+            pictures,
+            synthetic: false,
+            queued: false,
+        } = &item.kind
+        else {
+            return None;
+        };
+        if !self.native || self.conv_fork_prompt.as_ref() != Some(prompt) {
+            return None;
+        }
+        let draft = DraftText {
+            prompt: PromptText {
+                full: text.clone(),
+                pastes: pastes.clone(),
+                pictures: std::sync::Arc::new(pictures.clone()),
+                unavailable: false,
+            },
+            shown: Vec::new(),
+        };
+        Some(PaneEvent::Fork { prompt: prompt.clone(), draft })
     }
 
     fn open_revert_for_latest(&mut self, now: Instant) {
@@ -2241,6 +2343,9 @@ impl OpenCodePane {
     }
 
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
+        if self.side_question.rect.contains(x, y) && !self.popup_open() {
+            return self.side_question.cursor(x, y);
+        }
         if self.ui.overlay_open() {
             return self.ui.pointer_cursor(x, y).unwrap_or(Cursor::Default);
         }
@@ -2288,14 +2393,19 @@ impl OpenCodePane {
             || self.conv_menu.is_some()
             || self.find_input.menu_open()
             || self.asks.menu_open()
-            || self.composer.popup_open();
+            || self.composer.popup_open()
+            || self.side_question.rect.contains(x, y);
         let over = if covered { None } else { self.tip_under(x, y) };
         let tip = self.tip.hover_at(now, over, (x, y));
         ev.or(tip.then_some(PaneEvent::Redraw))
     }
 
     fn pointer_move_inner(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         self.mouse = (x, y);
+        if self.side_question.rect.contains(x, y) && !self.popup_open() {
+            return None;
+        }
         if self.ui.overlay_open() {
             return self.ui.moved(x, y).then_some(PaneEvent::Redraw);
         }
@@ -2346,7 +2456,8 @@ impl OpenCodePane {
             }
         }
 
-        if self.layout.asks.h > 0.0
+        if !self.asks_covered()
+            && self.layout.asks.h > 0.0
             && let Some(ev) = self.asks.pointer_move(x, y, now)
         {
             let handled = self.handle_ask_event(Some(ev));
@@ -2398,8 +2509,15 @@ impl OpenCodePane {
         mods: Mods,
         now: Instant,
     ) -> Option<PaneEvent> {
+        self.release_covered_ask();
         self.outgoing_focus = None;
         self.mouse = (x, y);
+        if self.side_question.rect.contains(x, y) && !self.popup_open() {
+            if button == Button::Left {
+                self.side_question.press(x, y);
+            }
+            return Some(PaneEvent::Redraw);
+        }
         if self.ui.overlay_open() {
             if button == Button::Left {
                 self.ui.press(x, y, clicks, mods, &mut self.model);
@@ -2408,7 +2526,7 @@ impl OpenCodePane {
         }
         // 0. Panel modal overlays (diff viewer / Magic Context detail popup).
         if self.panel.overlay_open() {
-            let ev = self.panel.pointer_press(x, y, button).unwrap_or(PanelEvent::Redraw);
+            let ev = self.panel.pointer_press(x, y, button, mods).unwrap_or(PanelEvent::Redraw);
             return self.handle_panel_event(ev);
         }
         // 1. Conversation context menu.
@@ -2421,6 +2539,9 @@ impl OpenCodePane {
                             self.open_revert_for_item(item_id, now);
                         }
                         return Some(PaneEvent::Redraw);
+                    }
+                    if id == MENU_FORK {
+                        return self.fork_from_menu().or(Some(PaneEvent::Redraw));
                     }
                     if id == crate::view::ui::QUOTE {
                         return self.quote_reply(now);
@@ -2502,7 +2623,7 @@ impl OpenCodePane {
 
         self.focus_before_press = self.ui.focused;
         // The rail and chip are painted above the cards.
-        if let Some(ev) = self.panel.pointer_press(x, y, button) {
+        if let Some(ev) = self.panel.pointer_press(x, y, button, mods) {
             self.asks.clear_focus();
             self.ui.pointer_lost();
             return self.handle_panel_event(ev);
@@ -2520,7 +2641,7 @@ impl OpenCodePane {
 
         // 6. Ask cards. Use the last painted position, even if the next
         // frame is late and the card's own safety delay has elapsed.
-        if self.ui.motion.card_entering() && self.layout.asks.contains(x, y) {
+        if self.asks_covered() && self.layout.asks.contains(x, y) {
             return Some(PaneEvent::Redraw);
         }
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
@@ -2557,19 +2678,27 @@ impl OpenCodePane {
             if button == Button::Right {
                 let quote = self.takes_quote();
                 if let Some(mut items) = self.ui.context_menu(x, y, quote) {
-                    let is_user_prompt =
-                        self.ui.menu_item().and_then(|id| self.model.items.get(&id)).is_some_and(|item| {
-                            matches!(
-                                &item.kind,
+                    self.conv_fork_prompt = None;
+                    let current_prompt =
+                        self.ui.menu_item().and_then(|id| self.model.items.get(&id)).and_then(|item| {
+                            match &item.kind {
                                 claude_switch_core::transcript::ItemKind::Prompt {
-                                    uuid: Some(m),
+                                    uuid: Some(id),
                                     synthetic: false,
+                                    queued: false,
                                     ..
-                                } if !m.is_empty()
-                            )
+                                } if !id.is_empty() => Some(id),
+                                _ => None,
+                            }
                         });
-                    if is_user_prompt && self.model.agent.is_none() {
+                    if let Some(prompt) = current_prompt
+                        && self.model.agent.is_none()
+                    {
                         items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Undo to here…").sep());
+                        if self.native {
+                            self.conv_fork_prompt = Some(prompt.clone());
+                            items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Fork from this prompt"));
+                        }
                     }
                     let mut menu = Menu::new(items, x, y, false);
                     menu.set_high_contrast(self.high_contrast);
@@ -2594,7 +2723,13 @@ impl OpenCodePane {
     }
 
     fn pointer_release_inner(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         self.mouse = (x, y);
+        if button == Button::Left
+            && let Some(event) = self.side_question.release(x, y)
+        {
+            return Some(event);
+        }
         if self.ui.overlay_open() {
             if button == Button::Left {
                 self.ui.release(x, y, mods, &mut self.model);
@@ -2643,7 +2778,8 @@ impl OpenCodePane {
             return self.handle_composer_action(comp, now);
         }
 
-        if self.layout.asks.h > 0.0
+        if !self.asks_covered()
+            && self.layout.asks.h > 0.0
             && let Some(ev) = self.asks.pointer_release(x, y, button, now)
         {
             return self.handle_ask_event(Some(ev));
@@ -2673,7 +2809,12 @@ impl OpenCodePane {
     }
 
     fn wheel_input(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant, precise: bool) -> Option<PaneEvent> {
+        self.release_covered_ask();
         self.tip.hide();
+        if self.side_question.rect.contains(x, y) && !self.popup_open() {
+            self.side_question.scroll(dy);
+            return Some(PaneEvent::Redraw);
+        }
         if self.ui.overlay_open() {
             return Some(PaneEvent::Redraw);
         }
@@ -2695,7 +2836,7 @@ impl OpenCodePane {
         if comp.taken() {
             return self.handle_composer_action(comp, now);
         }
-        if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
+        if !self.asks_covered() && self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
             let ev = self.asks.wheel(x, y, dy);
             return self.handle_ask_event(ev);
         }
@@ -2746,6 +2887,11 @@ impl OpenCodePane {
         repeat: bool,
         now: Instant,
     ) -> Option<PaneEvent> {
+        self.release_covered_ask();
+        if self.side_question.open && name == Some(&KeyName::Escape) && !self.popup_open() {
+            self.side_question.dismiss();
+            return Some(PaneEvent::Redraw);
+        }
         if self.ui.overlay_open() {
             if let Some(name) = name {
                 self.ui.key(name, mods);
@@ -2784,6 +2930,9 @@ impl OpenCodePane {
                                     self.open_revert_for_item(item_id, now);
                                 }
                                 return Some(PaneEvent::Redraw);
+                            }
+                            if id == MENU_FORK {
+                                return self.fork_from_menu().or(Some(PaneEvent::Redraw));
                             }
                             if id == crate::view::ui::QUOTE {
                                 return self.quote_reply(now);
@@ -2833,7 +2982,7 @@ impl OpenCodePane {
                 let index = self.outgoing_hits.iter().position(|(_, h)| *h == hit)?;
                 let next = index.wrapping_add_signed(if mods.shift { -1 } else { 1 });
                 self.outgoing_focus = self.outgoing_hits.get(next).map(|(_, h)| h.clone());
-                if self.outgoing_focus.is_none() && !mods.shift {
+                if self.outgoing_focus.is_none() && !mods.shift && !self.asks_covered() {
                     self.asks.enter_focus(true);
                 }
             } else if name == Some(&KeyName::Escape) {
@@ -2869,7 +3018,8 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
         // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
-        if !self.asks.is_empty()
+        if !self.asks_covered()
+            && !self.asks.is_empty()
             && let Some(name) = name
         {
             if *name == KeyName::Tab && !mods.ctrl && !mods.alt && self.asks.enter_focus(!mods.shift) {
@@ -2951,6 +3101,7 @@ impl OpenCodePane {
     }
 
     fn menu_key_inner(&mut self, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if self.outgoing_focus.is_some() {
             return None;
         }
@@ -2979,6 +3130,7 @@ impl OpenCodePane {
     }
 
     pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if text.is_empty()
             || self.ui.overlay_open()
             || self.panel.overlay_open()
@@ -3008,6 +3160,7 @@ impl OpenCodePane {
     }
 
     pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if text.is_empty()
             || self.ui.overlay_open()
             || self.panel.overlay_open()
@@ -3042,6 +3195,7 @@ impl OpenCodePane {
 
     #[cfg(test)]
     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if self.ui.overlay_open()
             || self.panel.overlay_open()
             || self.revert_owns_keys()
@@ -3210,6 +3364,8 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
             PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
+            PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
+            PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
             PaneEvent::Redraw => {}
         }
     }
@@ -3228,6 +3384,36 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
+        Some(std::mem::take(&mut self.side_question))
+    }
+
+    fn restore_side_question(&mut self, mut side: btw::SideQuestion) {
+        side.cancel();
+        side.rect = Rect::default();
+        self.side_question = side;
+    }
+    fn fork_preview(&self, id: String, prompt: &str) -> Option<claude_switch_agent::Session> {
+        self.port.fork_preview(id, prompt)
+    }
+
+    fn draft_notice(&mut self, text: &str) {
+        self.composer.set_notice(text);
+    }
+
+    fn append_diff_comment(
+        &mut self,
+        comment: &crate::opencode_chat::panels::DiffComment,
+        text: &str,
+    ) -> Result<(), String> {
+        if !comment.matches(&self.status.panels.diff) {
+            return Err("The diff changed. Select the lines again.".into());
+        }
+        let annotation = format!("{}\n{text}", comment.location);
+        matches!(self.composer.quote(&annotation), ComposerAction::Inserted)
+            .then_some(())
+            .ok_or_else(|| "The comment could not fit in the message box.".into())
+    }
     #[cfg(test)]
     fn reading_offset(&self) -> Option<f32> {
         self.ui.reading_offset()

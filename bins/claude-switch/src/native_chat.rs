@@ -103,6 +103,7 @@ pub const MCP: &str = "mcp";
 
 /// The built-in slash commands a native tab answers.
 pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
+pub const BTW: &str = "btw";
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
@@ -121,7 +122,7 @@ fn worker_runs_of(
     use crate::opencode_chat::panels::WorkerRun;
     use crate::opencode_chat::session::worker_runs::started_jobs;
     let mut runs: Vec<WorkerRun> = Vec::new();
-    for s in shown.iter().filter(|s| undone.is_none_or(|at| s.message < at)) {
+    for s in shown.iter().filter(|s| !s.inherited && undone.is_none_or(|at| s.message < at)) {
         let ShownKind::Tool { id, name, input, result: Some((text, false)) } = &s.kind else { continue };
         if !(name.starts_with(claude_switch_agent::mcp::PREFIX) && name.ends_with("__run")) {
             continue;
@@ -167,8 +168,8 @@ struct Inner {
     send_after_stop: bool,
     context_window: Option<u64>,
     meter: Arc<Meter>,
-    /// Prompts' pictures as the pane shows them, decoded once, by message and block.
-    pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
+    /// Prompts' pictures as the pane shows them, decoded once by message identity.
+    pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
@@ -316,6 +317,18 @@ impl Port for NativePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().drain()
+    }
+
+    fn ask_side_question(&self, question: String) -> Option<crate::opencode_chat::types::SideJob> {
+        let work = self.inner.lock().unwrap().session.side_question(question);
+        let wake = self.wake.clone();
+        let cancel = work.cancellation();
+        let job = mdshared_app::job::Job::start(move || wake(), move |_, _| work.run()).ok()?;
+        Some(crate::opencode_chat::types::SideJob::new(job, cancel))
+    }
+
+    fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {
+        self.inner.lock().unwrap().session.fork_preview(id, prompt, self.wake.clone())
     }
 }
 
@@ -1169,6 +1182,7 @@ impl Inner {
     fn load_commands(&mut self) {
         self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
         let mut infos = vec![
+            CommandInfo { name: BTW.into(), description: "Ask a side question".into() },
             CommandInfo {
                 name: MCP.into(),
                 description: if self.mcp_waiting.is_empty() {
@@ -1188,7 +1202,7 @@ impl Inner {
         infos.extend(
             self.custom
                 .iter()
-                .filter(|c| c.name != SUBAGENTS && c.name != MCP)
+                .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
         if infos != self.status.commands {
@@ -1294,7 +1308,7 @@ impl Inner {
                     Some((Ending::Killed, at)) => (ChildState::Stopped, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
-                Shell { state, ended, script: false, title: s.title, started: Some(s.started_ms) }
+                Shell { id: s.id, state, ended, script: false, title: s.title, started: Some(s.started_ms) }
             })
             .collect();
         if shells != self.status.panels.shells {
@@ -1356,24 +1370,22 @@ impl Inner {
             if !s.pictures.is_empty()
                 && let ItemKind::Prompt { pictures, .. } = &mut item.kind
             {
-                *pictures = self
-                    .pictures
-                    .entry((s.message, s.block))
-                    .or_insert_with(|| {
-                        s.pictures
-                            .iter()
-                            .filter_map(|(media, data)| {
-                                Some(claude_switch_core::transcript::Picture::inline(
-                                    media,
-                                    STANDARD.decode(data).ok()?,
-                                ))
-                            })
-                            .collect()
-                    })
-                    .clone();
+                let decode = || {
+                    s.pictures
+                        .iter()
+                        .filter_map(|(media, data)| {
+                            Some(claude_switch_core::transcript::Picture::inline(media, STANDARD.decode(data).ok()?))
+                        })
+                        .collect()
+                };
+                *pictures = match &s.message_id {
+                    Some(id) => self.pictures.entry(id.clone()).or_insert_with(decode).clone(),
+                    None => decode(),
+                };
             }
             items.insert(id, item);
         }
+        self.pictures.retain(|id, _| known.contains(id));
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {
             ShownKind::Tool { name, input, .. } if name == "TodoWrite" => Some(todo_items(input)),

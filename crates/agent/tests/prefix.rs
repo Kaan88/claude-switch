@@ -1,12 +1,15 @@
 //! What a provider's prompt cache sees: the bytes of consecutive requests, read back from the
 //! scripted server. Each request must start with the one before it, whatever happened between
-//! them, and what changes from day to day must not stand in front of the conversation.
+//! them, and what changes from day to day must not stand in front of the conversation. A side
+//! question and a fork start as the tab's own requests do.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use claude_switch_agent::chatgpt::{self, Grant, Signed};
 use claude_switch_agent::fake::{self, Call, FakeModel, Recorded, Reply, Tokens};
+use claude_switch_agent::history::History;
 use claude_switch_agent::mcp::ServerSpec;
 use claude_switch_agent::shown::ShownKind;
 use claude_switch_agent::{Answer, Config, Effort, Event, Format, Secret, Session};
@@ -480,5 +483,225 @@ fn the_date_and_branch_are_told_again_when_a_message_goes_in_mid_turn() {
         extends(format, &r[0], &r[1], "the steered turn");
         // The next turn finds the newest note as of now: not told a third time.
         assert_eq!((said(&r[2], "main"), said(&r[2], "feature")), (1, 1), "{format:?}");
+    }
+}
+
+/// Waits until the scripted model has `n` requests.
+fn requested(model: &FakeModel, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while model.model_requests().len() < n {
+        assert!(Instant::now() < deadline, "{} requests", model.model_requests().len());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A ChatGPT sign-in whose token stays fresh; its refresh would go to `url`.
+fn signed_in(url: &str) -> Arc<Signed> {
+    Signed::new(
+        Grant {
+            client_id: "app_1".into(),
+            access: "at-1".into(),
+            refresh: "rt-1".into(),
+            id_token: None,
+            expires_at: i64::MAX,
+            scope: chatgpt::PLAN_SCOPE.into(),
+            email: None,
+        },
+        format!("{url}/oauth/token"),
+        |_| {},
+    )
+}
+
+/// `side` is a side question asked of the same tab as `own`, a request of its turn: the same
+/// outside the history but the tools, and the same history with the question at its end.
+fn asks_like(format: Format, own: &Recorded, side: &Recorded, what: &str) {
+    // The tab's model settings and system prompt; the tools are the turn's own.
+    for field in [
+        "model",
+        "max_tokens",
+        "max_output_tokens",
+        "output_config",
+        "reasoning",
+        "reasoning_effort",
+        "system",
+        "instructions",
+    ] {
+        assert_eq!(own.json()[field].to_string(), side.json()[field].to_string(), "{format:?}, {what}: {field}");
+    }
+    assert!(side.json()["tools"].as_array().is_none_or(Vec::is_empty), "{format:?}, {what}: no tools");
+    let (history, side_history) = (parts(format, own).1, parts(format, side).1);
+    let (last, kept) = history.split_last().expect("a history");
+    starts_with(format, kept, &side_history, what);
+    let with_question = side_history.get(kept.len()).expect("the question");
+    let (last, with_question): (Value, Value) =
+        (serde_json::from_str(last).unwrap(), serde_json::from_str(with_question).unwrap());
+    if side_history.len() > kept.len() + 1 {
+        // The question is a message of its own after the last one.
+        assert_eq!(last.to_string(), with_question.to_string(), "{format:?}, {what}");
+        assert!(side_history.last().unwrap().contains("Which?"), "{format:?}, {what}");
+        return;
+    }
+    // The question is added to the last message: what the tab sent, then the question.
+    let blocks = |v: &Value| match &v["content"] {
+        Value::Array(parts) => parts.clone(),
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        other => vec![other.clone()],
+    };
+    let (sent, asked): (Vec<Value>, Vec<Value>) = (blocks(&last), blocks(&with_question));
+    assert_eq!(asked.len(), sent.len() + 1, "{format:?}, {what}: {with_question}");
+    assert_eq!(last["role"], with_question["role"], "{format:?}, {what}");
+    for (a, b) in sent.iter().zip(&asked) {
+        assert_eq!(a.to_string(), b.to_string(), "{format:?}, {what}: {with_question}");
+    }
+    assert!(asked.last().unwrap().to_string().contains("Which?"), "{format:?}, {what}");
+}
+
+/// A side question starts as the tab's own request does: the same model settings and system
+/// prompt, then the conversation and the question. With a ChatGPT sign-in the system prompt is
+/// the leading developer message, or `instructions` where the model refused it.
+#[test]
+fn a_side_question_starts_as_the_tabs_own_request_does() {
+    for format in FORMATS {
+        let d = Dir::project(&format!("btw-{format:?}"));
+        let model = FakeModel::start(vec![reply(format, &["First."], &[]), reply(format, &["Side."], &[])]);
+        let tab = Tab::open(config(&model, format, &d.work()), &d.0.join("s.jsonl"));
+        tab.turn("One");
+        assert_eq!(tab.session.side_question("Which?".into()).run().unwrap().text, "Side.");
+        let r = model.model_requests();
+        assert_eq!(r.len(), 2, "{format:?}");
+        asks_like(format, &r[0], &r[1], "the side question");
+        // Not the conversation's own request: no gateway session named.
+        assert_eq!(r[1].header(claude_switch_agent::provider::SESSION_HEADER), None, "{format:?}");
+        if format != Format::Responses {
+            assert_eq!(r[0].header(claude_switch_agent::provider::SESSION_HEADER), Some("s"), "{format:?}");
+        }
+    }
+    let answer = |text: &str| fake::responses_turn(&[text], &[], Tokens::default());
+    let refusal = || {
+        Reply::status(
+            400,
+            json!({"error": {
+                "code": "unsupported_value", "param": "input[0].role", "message": "Unsupported value: developer"
+            }}),
+        )
+    };
+    // Each session's provider tries the developer message once, then keeps to `instructions`: the
+    // side question's as the tab's did.
+    for refuses in [false, true] {
+        let d = Dir::project(if refuses { "btw-signed-refused" } else { "btw-signed" });
+        let model = FakeModel::start(if refuses {
+            vec![refusal(), answer("First."), refusal(), answer("Side.")]
+        } else {
+            vec![answer("First."), answer("Side.")]
+        });
+        let mut c = config(&model, Format::Responses, &d.work());
+        c.signed = Some(signed_in(&model.url));
+        let tab = Tab::open(c, &d.0.join("s.jsonl"));
+        tab.turn("One");
+        assert_eq!(tab.session.side_question("Which?".into()).run().unwrap().text, "Side.");
+        let r = model.model_requests();
+        let (own, side) = if refuses { (&r[1], &r[3]) } else { (&r[0], &r[1]) };
+        if refuses {
+            for turned_down in [&r[0], &r[2]] {
+                assert_eq!(turned_down.json()["input"][0]["role"], "developer", "tried once each");
+            }
+            assert_eq!(own.json()["instructions"], side.json()["instructions"]);
+            assert_eq!(own.json()["input"][0]["role"], "user");
+        } else {
+            assert!(own.json().get("instructions").is_none() && side.json().get("instructions").is_none());
+            assert_eq!(own.json()["input"][0]["role"], "developer");
+        }
+        asks_like(Format::Responses, own, side, "the signed side question");
+    }
+}
+
+/// A fork starts as the tab's own request did at its prompt: the same outside the history and
+/// the same messages, with the developer message of a ChatGPT sign-in.
+#[test]
+fn a_fork_starts_as_the_tab_did_at_its_prompt() {
+    for signed in [false, true] {
+        for format in FORMATS {
+            if signed && format != Format::Responses {
+                continue;
+            }
+            let d = Dir::project(&format!("fork-{signed}-{format:?}"));
+            let file = d.0.join("s.jsonl");
+            let model = FakeModel::start(vec![
+                reply(format, &["First."], &[]),
+                reply(format, &["Second."], &[]),
+                reply(format, &["Again."], &[]),
+            ]);
+            let mut c = config(&model, format, &d.work());
+            if signed {
+                c.signed = Some(signed_in(&model.url));
+            }
+            let at = {
+                let tab = Tab::open(c.clone(), &file);
+                tab.turn("One");
+                let id = tab.session.send("Two");
+                tab.settle();
+                id
+            };
+            let fork = d.0.join("fork.jsonl");
+            History::fork_before(&file, &fork, "fork", &at).unwrap();
+            Tab::open(c, &fork).turn("Again");
+            let r = model.model_requests();
+            assert_eq!(r.len(), 3, "{format:?}, signed {signed}");
+            extends(format, &r[0], &r[1], "the second turn");
+            // The fork's request: everything of the second turn's but its last message.
+            let ((head, own), (fork_head, forked)) = (parts(format, &r[1]), parts(format, &r[2]));
+            assert_eq!(head.to_string(), fork_head.to_string(), "{format:?}, signed {signed}: outside the history");
+            let kept = own.len() - 1;
+            starts_with(format, &own[..kept], &forked, "the fork");
+            assert!(forked.last().unwrap().contains("Again") && !forked.last().unwrap().contains("Two"));
+            if signed {
+                let first: Value = serde_json::from_str(&forked[0]).unwrap();
+                assert_eq!(first["role"], "developer");
+            }
+        }
+    }
+}
+
+/// A side question asked while a turn runs on, after a message went in mid-turn with a fresh
+/// note, reads that message with its note and starts as the turn's request does; the turn goes on
+/// from the same start, and the question stays out of the conversation.
+#[test]
+fn a_side_question_reads_a_steered_message_with_its_fresh_note() {
+    for format in FORMATS {
+        let d = Dir::project(&format!("btw-steer-{format:?}"));
+        let file = d.0.join("s.jsonl");
+        let (open, gate) = mpsc::channel();
+        let (see, held) = mpsc::channel();
+        let look = [Call("g1", "Glob", json!({"pattern": "*"}))];
+        let model = FakeModel::start(vec![
+            Reply::Gate(gate, Box::new(reply(format, &["Looking."], &look))),
+            Reply::Gate(held, Box::new(reply(format, &["Seen."], &[]))),
+            reply(format, &["Side."], &[]),
+            reply(format, &["Next."], &[]),
+        ]);
+        let tab = Tab::open(config(&model, format, &d.work()), &file);
+        tab.session.send("One");
+        requested(&model, 1);
+        tab.session.send("and use tabs");
+        d.file("work/.git/HEAD", "ref: refs/heads/feature\n");
+        open.send(());
+        // The message went in with its note, and the request after it is out and waiting.
+        requested(&model, 2);
+        assert!(tab.session.is_running(), "{format:?}");
+        assert_eq!(tab.session.side_question("Which?".into()).run().unwrap().text, "Side.");
+        see.send(());
+        tab.settle();
+        tab.turn("Three");
+        let r = model.model_requests();
+        assert_eq!(r.len(), 4, "{format:?}");
+        extends(format, &r[0], &r[1], "the steered turn");
+        let steered = parts(format, &r[1]).1.join("\n");
+        let at = steered.find("use tabs").expect("steered");
+        assert!(steered[at..].contains("Git branch of the working folder: feature"), "{format:?}: the note follows");
+        asks_like(format, &r[1], &r[2], "the side question");
+        let side = parts(format, &r[2]).1.join("\n");
+        assert!(side.contains("use tabs"), "{format:?}: the side question reads the steered message");
+        assert!(!parts(format, &r[3]).1.join("\n").contains("Which?"), "{format:?}: out of the conversation");
+        extends(format, &r[1], &r[3], "the next turn");
     }
 }
