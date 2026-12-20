@@ -64,11 +64,15 @@ impl Fixture {
     fn save_marks(&self, marks: &mut Marks) {
         marks.save(&self.roots).unwrap();
     }
+
+    fn write_started(&self, id: &str, uuid: &str, at: &str) -> Entry {
+        self.write_session(id, &[turn("user", uuid, at), turn("assistant", &format!("answer-{uuid}"), at)])
+    }
 }
 
 fn link_covered(marks: &mut Marks, from: &Entry, to: &str) {
     let len = std::fs::metadata(&from.file).unwrap().len();
-    let cov = Coverage::capture(&from.file, len, to, false).unwrap();
+    let cov = Coverage::capture(&from.file, len, to, false).unwrap().for_prompt("hello");
     assert!(marks.set_handed_over_to(&from.id, to));
     assert!(marks.set_handed_over_coverage(&from.id, &cov));
     marks.set_parent(to, &from.id);
@@ -136,7 +140,7 @@ fn successor_ended_recycles_original_and_cleans_marks_and_meaning() {
 fn successor_active_keeps_original() {
     let f = Fixture::new("ho-active");
     let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let succ = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
 
     let mut marks = Marks::default();
     marks.set_handed_over_to(A, B);
@@ -158,9 +162,9 @@ fn successor_active_keeps_original() {
 fn successor_handed_over_recycles_chain_behind_active_tip() {
     let f = Fixture::new("ho-chain");
     let a = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
-    let b = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:10:00Z")]);
-    let c = f.write_session(C, &[turn("user", "u3", "2026-12-14T10:20:00Z")]);
-    let d = f.write_session(D, &[turn("user", "u4", "2026-12-14T10:30:00Z")]);
+    let b = f.write_started(B, "u2", "2026-12-14T10:10:00Z");
+    let c = f.write_started(C, "u3", "2026-12-14T10:20:00Z");
+    let d = f.write_started(D, "u4", "2026-12-14T10:30:00Z");
 
     let mut marks = Marks::default();
     link_covered(&mut marks, &a, B);
@@ -197,7 +201,7 @@ fn successor_handed_over_recycles_chain_behind_active_tip() {
 fn pinned_original_stays() {
     let f = Fixture::new("ho-pinned");
     let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let succ = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
 
     let mut marks = Marks::default();
     marks.pin(A, &orig.file, true);
@@ -234,11 +238,77 @@ fn successor_never_started_stays() {
     assert_eq!(p2.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::SuccessorNeverStarted }]);
 
     // 3. Transcript for B has a turn, but pendingPinFile is still set (launch not yet completed).
-    let started_b = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let started_b = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
     marks.await_handover_pin(B, &started_b.file);
     let p3 = plan(&f.config, &[orig.clone(), started_b], &marks, &set(&[]), &set(&[]), &set(&[]));
     assert!(p3.ready.is_empty());
     assert_eq!(p3.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::SuccessorNeverStarted }]);
+}
+
+#[test]
+fn a_cleared_successor_must_answer_the_handover_before_cleanup() {
+    let f = Fixture::new("ho-clear-only");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let at = "2026-12-14T10:02:00Z";
+    let clear = json!({"type":"user","timestamp":at,"message":{"content":
+        "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"}});
+    let wrong = json!({"type":"user","timestamp":at,"message":{"content":"unrelated prompt"}});
+    let prompt = turn("user", "u2", at);
+    let answer = turn("assistant", "a2", at);
+    let mut marks = Marks::default();
+    link_covered(&mut marks, &orig, B);
+    for (lines, ready) in [
+        (vec![clear.to_string()], false),
+        (vec![clear.to_string(), prompt.clone()], false),
+        (vec![clear.to_string(), wrong.to_string(), answer.clone()], false),
+        (vec![clear.to_string(), prompt, answer], true),
+    ] {
+        let succ = f.write_session(B, &lines);
+        let plan = plan(&f.config, &[orig.clone(), succ], &marks, &set(&[]), &set(&[]), &set(&[]));
+        assert_eq!(plan.ready.len(), usize::from(ready));
+        assert!(ready || plan.kept[0].reason == KeepReason::SuccessorNeverStarted);
+    }
+}
+
+#[test]
+fn skill_coverage_keeps_an_edit_and_a_call_interrupted_across_the_boundary() {
+    let f = Fixture::new("ho-skill-tail");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let launch = format!("claude-switch compact --session {A} --open --background --focus-file /tmp/focus");
+    let receipt = crate::records::skill_handover_receipt("Work");
+    let input = json!({"command":launch});
+    let started = json!({"type":"call-started","toolUseId":"launch","name":"Bash","input":input});
+    let call = json!({"type":"assistant","uuid":"call","message":{"content":[
+        {"type":"tool_use","id":"launch","name":"Bash","input":input}]}});
+    let result = json!({"type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":"launch","content":receipt}]}});
+    let answer = json!({"type":"assistant","message":{"content":[{"type":"text","text":receipt}]}});
+    let append = |records: &[Value]| {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&orig.file).unwrap();
+        for record in records {
+            writeln!(file, "{record}").unwrap();
+        }
+    };
+    append(&[started]);
+    let len = std::fs::metadata(&orig.file).unwrap().len();
+    let coverage = Coverage::capture(&orig.file, len, B, true).unwrap();
+    append(&[call]);
+    assert_eq!(coverage.verify(&orig.file), Err(KeepReason::OriginalChanged), "open across the boundary");
+    append(&[result, answer]);
+    assert!(coverage.verify(&orig.file).is_ok(), "the skill finished its own call");
+
+    let len = std::fs::metadata(&orig.file).unwrap().len();
+    let coverage = Coverage::capture(&orig.file, len, B, true).unwrap();
+    append(&[
+        json!({"type":"call-started","toolUseId":"edit","name":"Edit","input":{"file_path":"example.txt"}}),
+        json!({"type":"file-history-delta","messageId":"edit-message"}),
+        json!({"type":"assistant","uuid":"edit-message","message":{"content":[
+            {"type":"tool_use","name":"Edit","id":"edit","input":{"file_path":"example.txt"}}]}}),
+        json!({"type":"user","sourceToolAssistantUUID":"edit-message",
+            "message":{"content":[{"type":"tool_result","tool_use_id":"edit","content":"ok"}]}}),
+    ]);
+    assert_eq!(coverage.verify(&orig.file), Err(KeepReason::OriginalChanged), "another edit");
 }
 
 #[test]
@@ -254,7 +324,7 @@ fn changed_original_stays_while_bookkeeping_tail_still_recycles() {
     let mut with_extra_turn = base_lines.clone();
     with_extra_turn.push(turn("user", "u3", "2026-12-14T10:02:00Z"));
     let orig_extra = f.write_session(A, &with_extra_turn);
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:05:00Z")]);
+    let succ = f.write_started(B, "u2", "2026-12-14T10:05:00Z");
     f.save_marks(&mut marks);
 
     let report = cleanup(
@@ -286,7 +356,7 @@ fn changed_original_stays_while_bookkeeping_tail_still_recycles() {
 fn original_without_persisted_coverage_stays() {
     let f = Fixture::new("ho-no-cov");
     let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let succ = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
     let mut marks = Marks::default();
     marks.set_handed_over_to(A, B);
     marks.set_parent(B, A);
@@ -305,7 +375,7 @@ fn original_without_persisted_coverage_stays() {
 fn damaged_or_disabled_saved_config_stops_cleanup_under_lock() {
     let f = Fixture::new("ho-damaged-cfg");
     let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let succ = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
     let mut marks = Marks::default();
     link_covered(&mut marks, &orig, B);
     f.save_marks(&mut marks);
@@ -342,7 +412,7 @@ fn outside_account_root_and_ambiguous_originals_stay() {
     let outside_file = outside_dir.join(format!("{A}.jsonl"));
     put(&outside_file, &format!("{}\n", turn("user", "u1", "2026-12-14T10:00:00Z")));
     let orig_outside = Entry { id: A.into(), file: outside_file.clone() };
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let succ = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
 
     let mut marks = Marks::default();
     marks.set_handed_over_to(A, B);
@@ -365,7 +435,7 @@ fn outside_account_root_and_ambiguous_originals_stay() {
 fn bin_refusal_keeps_file_and_reports_failure() {
     let mut f = Fixture::new("ho-refuse");
     let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let succ = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
     f.bin.refuse = Some(format!("{A}.jsonl"));
 
     let mut marks = Marks::default();
@@ -401,7 +471,7 @@ fn cleanup_setting_defaults_on_and_round_trips() {
 fn original_open_in_tab_or_running_stays() {
     let f = Fixture::new("ho-orig-busy");
     let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let succ = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
 
     let mut marks = Marks::default();
     marks.set_handed_over_to(A, B);
@@ -421,7 +491,7 @@ fn original_open_in_tab_or_running_stays() {
 fn cycle_in_marks_does_not_loop_or_recycle_without_ended_successor() {
     let f = Fixture::new("ho-cycle");
     let a = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
-    let b = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let b = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
 
     let mut marks = Marks::default();
     marks.set_handed_over_to(A, B);
@@ -452,7 +522,7 @@ fn newer_bookkeeping_after_the_handover_recycles_and_a_started_call_keeps() {
         let f = Fixture::new("ho-newer-records");
         let first = turn("user", "u1", "2026-12-14T10:00:00Z");
         let orig = f.write_session(A, std::slice::from_ref(&first));
-        let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+        let succ = f.write_started(B, "u2", "2026-12-14T10:02:00Z");
         let mut marks = Marks::default();
         link_covered(&mut marks, &orig, B);
         f.write_session(A, &[first, extra.to_string()]);

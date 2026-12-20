@@ -42,7 +42,7 @@ impl NewHandover {
     }
 
     pub fn with_coverage(mut self, coverage: Option<claude_switch_core::handed_over::Coverage>) -> Self {
-        self.coverage = coverage;
+        self.coverage = coverage.map(|c| c.for_prompt(&self.handover.prompt));
         self
     }
 }

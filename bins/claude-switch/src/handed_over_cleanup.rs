@@ -335,12 +335,20 @@ mod tests {
         let fb = proj.join(format!("{B}.jsonl"));
         let fc = proj.join(format!("{C}.jsonl"));
         std::fs::write(&fa, format!("{}\n", turn("user", "u1", "2026-12-14T10:00:00Z"))).unwrap();
-        std::fs::write(&fb, format!("{}\n", turn("user", "u2", "2026-12-14T10:10:00Z"))).unwrap();
-        std::fs::write(&fc, format!("{}\n", turn("user", "u3", "2026-12-14T10:20:00Z"))).unwrap();
+        for (file, user, assistant, at) in
+            [(&fb, "u2", "a2", "2026-12-14T10:10:00Z"), (&fc, "u3", "a3", "2026-12-14T10:20:00Z")]
+        {
+            std::fs::write(file, format!("{}\n{}\n", turn("user", user, at), turn("assistant", assistant, at)))
+                .unwrap();
+        }
 
         let mut marks = Marks::default();
-        let cov_a = handed_over::Coverage::capture(&fa, std::fs::metadata(&fa).unwrap().len(), B, false).unwrap();
-        let cov_b = handed_over::Coverage::capture(&fb, std::fs::metadata(&fb).unwrap().len(), C, false).unwrap();
+        let cov_a = handed_over::Coverage::capture(&fa, std::fs::metadata(&fa).unwrap().len(), B, false)
+            .unwrap()
+            .for_prompt("hi");
+        let cov_b = handed_over::Coverage::capture(&fb, std::fs::metadata(&fb).unwrap().len(), C, false)
+            .unwrap()
+            .for_prompt("hi");
         marks.set_handed_over_to(A, B);
         marks.set_handed_over_coverage(A, &cov_a);
         marks.set_parent(B, A);

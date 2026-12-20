@@ -15,6 +15,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+mod skill_tail;
+pub use skill_tail::{skill_handover_receipt, skill_tail_covered};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Claude Code's own notes: costs, requests, snapshots, modes. Never part of the conversation.
@@ -163,55 +166,15 @@ pub fn leaves_conversation(record: &Value) -> bool {
     matches!(kind(record), Kind::Bookkeeping | Kind::Aside)
 }
 
-/// A turn of the user's or Claude's: what shows that a session was started.
-pub fn is_turn(record: &Value) -> bool {
-    matches!(record["type"].as_str(), Some("user" | "assistant"))
-}
-
-/// The most conversation records a skill's own tail may hold: its tool calls, their results, its
-/// closing line. More is the session going on with work.
-pub const SKILL_TAIL: usize = 12;
-
-/// Whether the whole records in `bytes`, appended past what a summary read, add nothing to it: they
-/// are no conversation or, with `skill_tail` (a handover the session asked for itself), what the
-/// skill goes on writing: assistant records and user records made only of tool results, at most
-/// [`SKILL_TAIL`], each tool announced as running having its result among them.
-pub fn tail_covered(bytes: &[u8], skill_tail: bool) -> bool {
+/// Whether the whole records appended past what a summary read add nothing to it.
+pub fn tail_covered(bytes: &[u8]) -> bool {
     if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
         return false;
     }
-    let mut turns = 0;
-    let mut running: HashSet<String> = HashSet::new();
-    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)) {
-        let Ok(record) = serde_json::from_slice::<Value>(line) else { return false };
-        if leaves_conversation(&record) {
-            continue;
-        }
-        if !skill_tail {
-            return false;
-        }
-        let results = || record["message"]["content"].as_array().filter(|items| !items.is_empty());
-        match record["type"].as_str() {
-            Some("call-started" | "file-history-delta") => {
-                let Some(call) = announced(&record) else { return false };
-                running.insert(call.to_owned());
-                continue;
-            }
-            Some("assistant") => {}
-            Some("user") if results().is_some_and(|items| items.iter().all(|i| i["type"] == "tool_result")) => {
-                for result in results().into_iter().flatten() {
-                    running.remove(result["tool_use_id"].as_str().unwrap_or_default());
-                }
-                running.remove(record["sourceToolAssistantUUID"].as_str().unwrap_or_default());
-            }
-            _ => return false,
-        }
-        turns += 1;
-        if turns > SKILL_TAIL {
-            return false;
-        }
-    }
-    running.is_empty()
+    bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .all(|line| serde_json::from_slice::<Value>(line).is_ok_and(|record| leaves_conversation(&record)))
 }
 
 /// What an announcement of a call names: the call's id, or the message that makes the edit.
@@ -298,11 +261,6 @@ mod tests {
         json!({"type":"file-history-delta","messageId":message,"trackingPath":"a.txt","backup":{"version":1}})
     }
 
-    fn result(id: &str) -> Value {
-        json!({"type":"user","sourceToolAssistantUUID":format!("m-{id}"),
-            "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}})
-    }
-
     #[test]
     fn a_type_nobody_has_classified_is_a_change_and_is_named() {
         for (record, name) in [
@@ -317,7 +275,7 @@ mod tests {
             (json!([]), "(no type)"),
         ] {
             assert!(!leaves_conversation(&record), "{record}");
-            assert!(!tail_covered(&lines(std::slice::from_ref(&record)), true), "{record}");
+            assert!(!tail_covered(&lines(std::slice::from_ref(&record))), "{record}");
             assert_eq!(unclassified(&record).as_deref(), Some(name));
         }
         for known in ["user", "api-request-route", "call-started", "continued-in", "last-prompt"] {
@@ -327,15 +285,13 @@ mod tests {
 
     #[test]
     fn a_rewind_after_a_summary_changes_the_conversation() {
-        for skill_tail in [false, true] {
-            assert!(tail_covered(&lines(&[json!({"type":"last-prompt","leafUuid":"m","rewound":false})]), skill_tail));
-            for rewind in [
-                json!({"type":"last-prompt","rewound":true,"cutUuid":"u"}),
-                json!({"type":"last-prompt","rewound":true}),
-                json!({"type":"last-prompt","cutUuid":"u"}),
-            ] {
-                assert!(!tail_covered(&lines(&[rewind]), skill_tail));
-            }
+        assert!(tail_covered(&lines(&[json!({"type":"last-prompt","leafUuid":"m","rewound":false})])));
+        for rewind in [
+            json!({"type":"last-prompt","rewound":true,"cutUuid":"u"}),
+            json!({"type":"last-prompt","rewound":true}),
+            json!({"type":"last-prompt","cutUuid":"u"}),
+        ] {
+            assert!(!tail_covered(&lines(&[rewind])));
         }
     }
 
@@ -354,32 +310,23 @@ mod tests {
             let record = json!({"type":"attachment","attachment":{"type":name}});
             assert_eq!(kind(&record), Kind::Conversation, "{name}");
             let tail = lines(&[record]);
-            assert!(!tail_covered(&tail, false), "{name}");
-            assert!(!tail_covered(&tail, true), "{name}");
+            assert!(!tail_covered(&tail), "{name}");
         }
     }
 
     #[test]
     fn bookkeeping_past_a_summary_adds_nothing_and_a_call_or_a_continuation_does() {
         for kind in ["api-request-route", "repl-mode", "denial-counts", "history-suppression", "last-prompt"] {
-            assert!(tail_covered(&lines(&[json!({"type":kind})]), false), "{kind}");
+            assert!(tail_covered(&lines(&[json!({"type":kind})])), "{kind}");
         }
         for record in [started("t", "ls"), delta("m"), json!({"type":"continued-in","continuedInSessionId":"x"})] {
-            for skill_tail in [false, true] {
-                assert!(!tail_covered(&lines(std::slice::from_ref(&record)), skill_tail), "{record}");
-            }
+            assert!(!tail_covered(&lines(std::slice::from_ref(&record))), "{record}");
         }
     }
 
     #[test]
-    fn in_a_skills_tail_an_announced_call_needs_its_result() {
-        // Announced before its message, as most are, and after it.
-        let before = [started("t", "rm x"), delta("m-t"), call("t", "rm x"), result("t")];
-        let after = [
-            call("t", "rm x"),
-            started("t", "rm x"),
-            delta("m-t"),
-            result("t"),
+    fn routine_attachment_and_request_metadata_leaves_a_summary_current() {
+        let tail = [
             json!({"type":"api-request-route"}),
             json!({"type":"repl-mode"}),
             json!({"type":"attachment","attachment":{"type":"environment"}}),
@@ -387,13 +334,7 @@ mod tests {
             json!({"type":"attachment","attachment":{"type":"model"}}),
             json!({"type":"attachment","attachment":{"type":"total_tokens_reminder"}}),
         ];
-        for tail in [&before[..], &after[..]] {
-            assert!(tail_covered(&lines(tail), true));
-            assert!(!tail_covered(&lines(tail), false), "the session's own turns");
-            assert!(!tail_covered(&lines(&tail[..3]), true), "still running");
-        }
-        assert!(!tail_covered(&lines(&[call("t", "a"), result("t"), started("u", "b")]), true), "another began");
-        assert!(!tail_covered(&lines(&[json!({"type":"call-started"}), call("t", "a"), result("t")]), true));
+        assert!(tail_covered(&lines(&tail)));
     }
 
     #[test]

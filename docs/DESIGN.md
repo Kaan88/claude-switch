@@ -1341,6 +1341,14 @@ the original session from being recycled. Routine attachment metadata leaves the
 An unrecognized attachment type also keeps the original, and the compatibility check reports its
 type as `attachment/<type>`.
 
+Cleanup after a handover requires an answer to the first prompt saved with the handover link.
+Switch stores a digest of that prompt, so a local `/clear` or a later unrelated prompt cannot
+authorize cleanup. Older links without the digest keep their originals. For `/switch-compact`,
+only the recognized launch, its result, cleanup of its focus file and a closing answer repeating
+the launch result can extend past the summary. Calls still open at the boundary must be resolved.
+Account-copy cleanup requires both transcripts to match their verified versions, and identical
+unknown attachments cannot prove a copy.
+
 Incoming deliveries use the quiet, expandable notice row, not a prompt bubble. They do not
 become the newest human prompt, confirm a send, appear in recall or Rewind, or split a Branch cut
 or a set of changed files. An idle delivery that starts a turn can reveal a rewind only if it

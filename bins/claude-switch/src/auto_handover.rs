@@ -319,22 +319,45 @@ impl Stamp {
 /// second: Windows keeps time in 100 ns steps, so a nanosecond would be lost).
 const SKILL_MARK: Duration = Duration::from_secs(1);
 
-/// Whether `file` holds nothing past `len` but bookkeeping and a skill's own tail: assistant
-/// records and user records made only of tool results, at most [`records::SKILL_TAIL`] of them. A user
-/// record with text of its own (a real turn), a queued prompt, or a record not complete is not.
+/// Whether the transcript contains only the skill's own closing steps past the summary boundary.
 pub(crate) fn covers_skill_tail(file: &std::path::Path, stamp: Stamp) -> bool {
-    use std::io::{Read as _, Seek as _};
+    use claude_switch_core::sessions::Stamp as FileStamp;
+    use std::io::{BufReader, Read as _};
     let len = stamp.1;
-    let Ok(mut handle) = std::fs::File::open(file) else { return false };
-    let Ok(size) = handle.metadata().map(|m| m.len()) else { return false };
-    if size < len || size - len > COVER_READ {
+    let Ok(handle) = std::fs::File::open(file) else { return false };
+    let Some(before) = FileStamp::of_file(&handle) else { return false };
+    let Some(session) = file.file_stem().and_then(|stem| stem.to_str()) else { return false };
+    let size = before.size();
+    if size < len || size - len > COVER_READ || size > claude_switch_core::duplicates::MAX_TRANSCRIPT {
         return false;
     }
-    let mut bytes = Vec::new();
-    if handle.seek(std::io::SeekFrom::Start(len)).is_err() || handle.take(size - len).read_to_end(&mut bytes).is_err() {
-        return false;
-    }
-    records::tail_covered(&bytes, true)
+    records::skill_tail_covered(BufReader::new((&handle).take(size)), len, session)
+        && FileStamp::of_file(&handle) == Some(before)
+        && std::fs::File::open(file).ok().and_then(|f| FileStamp::of_file(&f)) == Some(before)
+}
+
+#[cfg(test)]
+pub(crate) fn skill_tail_fixture(session: &str) -> String {
+    use serde_json::json;
+    let launch = format!("claude-switch compact --session {session} --open --background --focus-file /tmp/handover");
+    let receipt = records::skill_handover_receipt("Work");
+    let remove = "rm -- /tmp/handover";
+    [
+        json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"launch","name":"Bash","input":{"command":launch}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"launch","content":receipt}]}}),
+        json!({"type":"api-request-route"}),
+        json!({"type":"call-started","toolUseId":"rm","name":"Bash","input":{"command":remove}}),
+        json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"rm","name":"Bash","input":{"command":remove}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"rm","content":""}]}}),
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":receipt}]}}),
+        json!({"type":"system","subtype":"turn_duration"}),
+        json!({"type":"cost-state"}),
+    ]
+    .iter()
+    .map(|record| format!("{record}\n"))
+    .collect()
 }
 
 pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
@@ -4536,29 +4559,12 @@ ROLLOVER: READY",
     #[test]
     fn a_skills_own_tail_is_covered_and_a_user_turn_is_not() {
         let dir = crate::testing::Scratch::created("skill-tail");
-        let file = dir.join("t.jsonl");
+        let session = "11111111-1111-4111-8111-111111111111";
+        let file = dir.join(format!("{session}.jsonl"));
         let line = |v: serde_json::Value| format!("{v}\n");
-        std::fs::write(&file, line(serde_json::json!({"type": "user", "message": {"content": "work"}}))).unwrap();
-        let basis = std::fs::metadata(&file).unwrap().len();
-        let tail = [
-            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
-                "input": {"command": "claude-switch compact --open"}}]}}),
-            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}),
-            serde_json::json!({"type": "api-request-route", "provider": "p", "credential": "c"}),
-            serde_json::json!({"type": "call-started", "toolUseId": "rm", "name": "Bash",
-                "input": {"command": "rm handover.tmp"}}),
-            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "rm",
-                "name": "Bash", "input": {"command": "rm handover.tmp"}}]}}),
-            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "rm",
-                "content": ""}]}}),
-            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Handed over."}]}}),
-            serde_json::json!({"type": "system", "subtype": "turn_duration"}),
-            serde_json::json!({"type": "cost-state"}),
-        ];
-        let mut text = std::fs::read_to_string(&file).unwrap();
-        for record in tail {
-            text.push_str(&line(record));
-        }
+        let prefix = line(serde_json::json!({"type":"user","message":{"content":"/switch-compact"}}));
+        let basis = prefix.len() as u64;
+        let mut text = prefix + &skill_tail_fixture(session);
         std::fs::write(&file, &text).unwrap();
         assert!(covers_skill_tail(&file, Stamp::skill_tail(basis)));
         assert!(Stamp::skill_tail(basis).allows_skill_tail() && !Stamp::covered_to(basis).allows_skill_tail());
@@ -4566,15 +4572,10 @@ ROLLOVER: READY",
         text.push_str(&line(serde_json::json!({"type": "user", "message": {"content": "one more thing"}})));
         std::fs::write(&file, &text).unwrap();
         assert!(!covers_skill_tail(&file, Stamp::skill_tail(basis)), "a user's own turn");
-        let mut long = std::fs::read_to_string(&file).unwrap();
-        long.truncate(
-            text.len() - line(serde_json::json!({"type": "user", "message": {"content": "one more thing"}})).len(),
-        );
-        for _ in 0..records::SKILL_TAIL {
-            long.push_str(&line(serde_json::json!({"type": "assistant", "message": {"content": "more work"}})));
-        }
-        std::fs::write(&file, &long).unwrap();
-        assert!(!covers_skill_tail(&file, Stamp::skill_tail(basis)), "more than a skill's tail");
+        let text = text.lines().take(text.lines().count() - 1).collect::<Vec<_>>().join("\n") + "\n";
+        let continued = text + &line(serde_json::json!({"type":"assistant","message":{"content":"more work"}}));
+        std::fs::write(&file, continued).unwrap();
+        assert!(!covers_skill_tail(&file, Stamp::skill_tail(basis)), "further work after the closing answer");
         assert!(!scans_background(&compact::Preferences::default()), "off: no scan");
     }
 
