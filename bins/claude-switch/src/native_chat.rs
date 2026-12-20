@@ -749,7 +749,8 @@ impl Inner {
                     } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
                         self.notice(WAITS_FOR_JOBS);
                     }
-                    self.status.model = Some(m.clone());
+                    self.meter.limit.lock().unwrap().clear();
+                    self.session.switching(true);
                     self.status_changed = true;
                     *self.meter.switch.lock().unwrap() = Some(m);
                 }
@@ -867,7 +868,11 @@ impl Inner {
             }
             Event::Idle(end) => {
                 if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
-                    goal.ended(end == End::Done);
+                    if end == End::TurnLimit && goal.active {
+                        goal.pause("Model call limit reached")
+                    } else {
+                        goal.ended(end == End::Done);
+                    }
                 }
                 self.status.run = RunState::Idle;
                 self.load_commands();
@@ -976,10 +981,14 @@ impl Inner {
         let idle = self.status.run == RunState::Idle
             && self.status.asks.is_empty()
             && !self.status.panels.children.iter().any(|c| c.state.active());
-        self.advance_limit(idle);
-        self.advance_goal(idle && self.status.run == RunState::Idle && self.status.native_limit.is_none());
-        let idle =
-            idle && self.status.run == RunState::Idle && !self.status.native_goal.as_ref().is_some_and(|g| g.active);
+        let switching = self.meter.switch.lock().unwrap().is_some();
+        self.advance_limit(idle && !switching);
+        self.advance_goal(
+            !switching && idle && self.status.run == RunState::Idle && self.status.native_limit.is_none(),
+        );
+        let idle = idle
+            && self.status.run == RunState::Idle
+            && (switching || !self.status.native_goal.as_ref().is_some_and(|g| g.active));
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
         if !idle {

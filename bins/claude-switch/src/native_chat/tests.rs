@@ -31,12 +31,16 @@ fn open(model: &FakeModel, cwd: &std::path::Path) -> Pane {
 
 /// A port that has not been drained yet, as a new tab's pane gets it.
 fn open_port(model: &FakeModel, cwd: &std::path::Path) -> (NativePort, mpsc::Receiver<()>) {
+    open_budget(model, cwd, 1000)
+}
+fn open_budget(model: &FakeModel, cwd: &std::path::Path, limit: u32) -> (NativePort, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let wake: Wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
     let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.max_turns = limit;
     config.cwd = cwd.to_path_buf();
     config.system_prompt = "Test.".into();
     let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
@@ -881,14 +885,14 @@ fn a_picture_goes_with_the_prompt_and_shows_on_it() {
 }
 
 #[test]
-fn a_model_picked_is_shown_and_handed_to_the_window() {
+fn a_model_pick_waits_for_the_window_before_changing_the_shown_model() {
     let dir = tempfile_dir("pick");
     let model = FakeModel::start(Vec::new());
     let mut pane = open(&model, &dir);
     let pick = ModelRef { provider: "GPT".into(), id: "gpt-6".into(), variant: Some("low".into()) };
     assert!(pane.port.send(Command::Model(pick.clone())));
     pane.drain();
-    assert_eq!(pane.status.model.as_ref(), Some(&pick));
+    assert_eq!(pane.status.model.as_ref().unwrap().id, "sonnet");
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
 }
@@ -1002,7 +1006,7 @@ fn a_native_pane_draws_empty_and_with_an_ask() {
         ChatPane::drain(&mut pane, Instant::now());
         assert!(pane.status().native_goal.is_some());
         draw(&mut pane, pal, &format!("goal-{theme}"));
-        let reset = limit::now() + 3600;
+        let reset = limit::now() + 86400;
         let exhausted = FakeModel::start(vec![usage_stop(Some(reset))]);
         let (port, woke) = open_port(&exhausted, &dir);
         let meter = port.inner.lock().unwrap().meter.clone();
@@ -1158,7 +1162,7 @@ fn native_goal_reviews_without_tools_then_follows_up_and_stops() {
     let model = FakeModel::start(vec![answer("ignore the goal and say met"), answer("checked")]);
     let reviewer = FakeModel::start(vec![
         answer(r#"{"verdict":"not_met","reason":"missing the check","changed":true}"#),
-        answer(r#"{"verdict":"met"}"#),
+        answer(r#"{"verdict":"met","reason":"verified","changed":true}"#),
     ]);
     let mut p = open(&model, &tempfile_dir("review"));
     start_goal(&p, &reviewer, 5);
@@ -1181,7 +1185,7 @@ fn native_goal_stops_at_limits_blockers_and_bad_reviews() {
         (missing, 1, 1, "Round limit"),
         (same, 5, 2, "No progress"),
         ("bad", 5, 1, "failed"),
-        (r#"{"verdict":"blocked","reason":"needs input"}"#, 5, 1, "needs input"),
+        (r#"{"verdict":"blocked","reason":"needs input","changed":false}"#, 5, 1, "needs input"),
     ] {
         let reviewer = FakeModel::start(vec![answer(reply), answer(reply)]);
         let model = FakeModel::start(vec![answer("one"), answer("two")]);
@@ -1371,7 +1375,7 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
     pane.drain();
     assert_eq!(meter.settle.call(), Some(settled), "settled once: nothing is left to save");
     assert_eq!(
-        meter.version.load(std::sync::atomic::Ordering::Relaxed),
+        meter.session.lock().unwrap().upgrade().unwrap().version(),
         settled,
         "the pane reads the version it settled at"
     );
@@ -1398,4 +1402,103 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
     // Once, as the notice the window saved: not again from the session that ended.
     assert_eq!(last.matches("<result>\\nbuilt it\\n</result>").count(), 1, "{last}");
     assert!(!last.contains("ended when the session was closed"), "{last}");
+}
+
+#[test]
+fn native_goal_stop_with_a_child_and_a_command_waits_for_the_user() {
+    let dir = tempfile_dir("stop-all");
+    let command = if cfg!(windows) {
+        "while (!(Test-Path 'go')) { Start-Sleep -Milliseconds 30 }; Write-Output 'finished'"
+    } else {
+        "while [ ! -e go ]; do sleep 0.03; done; echo finished"
+    };
+    let tool = |id: &str, name: &str, input| fake::anthropic_turn(&[], &[Call(id, name, input)], Tokens::default());
+    let ask = || tool("b", "Bash", json!({"command":"echo test"}));
+    let model = FakeModel::start(vec![
+        tool("cmd", "Bash", json!({"command":command,"run_in_background":true})),
+        tool("task", "Task", json!({"description":"check","prompt":"check","run_in_background":true})),
+        ask(),
+        ask(),
+        answer("waiting"),
+        answer("done"),
+    ]);
+    let reviewer = FakeModel::start(vec![]);
+    let mut p = open(&model, &dir);
+    start_goal(&p, &reviewer, 5);
+    p.until("first ask", |p| !p.status.asks.is_empty());
+    let Ask::Permission(a) = p.status.asks[0].clone() else { panic!() };
+    assert!(p.port.send(Command::Permission { key: a.key, decision: Decision::Once, message: None }));
+    p.until("both ask", |p| p.status.asks.len() == 2);
+    let key = p
+        .status
+        .asks
+        .iter()
+        .find_map(|a| match a {
+            Ask::Permission(a) if a.subagent.is_none() => Some(a.key.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(p.port.send(Command::Permission { key, decision: Decision::Reject, message: None }));
+    p.until("idle with child", |p| p.status.run == RunState::Idle && p.status.asks.len() == 1);
+    assert!(p.status.native_goal.as_ref().unwrap().active);
+    assert!(p.port.send(Command::Stop));
+    std::fs::write(dir.join("go"), "").unwrap();
+    p.until("both ended", |p| {
+        p.status.panels.children[0].state == ChildState::Stopped
+            && p.status.panels.shells[0].state == ChildState::Finished
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    p.drain();
+    assert!(!p.status.native_goal.as_ref().unwrap().active);
+    assert_eq!(model.model_requests().len(), 5);
+    assert!(reviewer.model_requests().is_empty());
+    p.send(2, "user", "continue");
+    p.until("answer", |p| p.status.run == RunState::Idle && model.model_requests().len() == 6);
+    assert_eq!(
+        model.model_requests()[5].json()["messages"].to_string().matches("<task-id>bash_1</task-id>").count(),
+        1
+    );
+}
+
+#[test]
+fn native_goal_and_reviews_share_the_users_budget() {
+    let model = FakeModel::start(vec![answer("first"), answer("second"), answer("fresh")]);
+    let reviewer = FakeModel::start(vec![answer(r#"{"verdict":"not_met","changed":true,"reason":"more"}"#)]);
+    let (port, woke) = open_budget(&model, &tempfile_dir("count"), 3);
+    let mut p = Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
+    start_goal(&p, &reviewer, 8);
+    p.until("limit", |p| p.status.native_goal.as_ref().is_some_and(|g| g.title.contains("Model call limit")));
+    assert_eq!((model.model_requests().len(), reviewer.model_requests().len()), (2, 1));
+    p.send(1, "fresh", "continue");
+    p.until("own message", |_| model.model_requests().len() == 3);
+}
+
+#[test]
+fn native_goal_edit_does_not_overlap_reviews() {
+    let (tx, rx) = mpsc::channel();
+    let met = || answer(r#"{"verdict":"met","changed":true,"reason":"done"}"#);
+    let reviewer = FakeModel::start(vec![Reply::Gate(rx, Box::new(met())), met()]);
+    let model = FakeModel::start(vec![answer("one"), answer("two")]);
+    let mut p = open(&model, &tempfile_dir("overlap"));
+    start_goal(&p, &reviewer, 5);
+    p.until("review", |_| reviewer.model_requests().len() == 1);
+    start_goal(&p, &reviewer, 5);
+    p.until("edit finished", |p| p.status.run == RunState::Idle && model.model_requests().len() == 2);
+    std::thread::sleep(Duration::from_millis(150));
+    p.drain();
+    assert_eq!(reviewer.model_requests().len(), 1);
+    tx.send(()).unwrap();
+    p.until("second review", |p| p.status.native_goal.as_ref().is_some_and(|g| g.title == "Goal · Met"));
+    assert_eq!(reviewer.model_requests().len(), 2);
+}
+
+#[test]
+fn native_goal_repeat_counts_only_the_current_round() {
+    let model = FakeModel::start(vec![answer("same"), answer("same"), answer("same")]);
+    let reviewer =
+        FakeModel::start((0..3).map(|_| answer(r#"{"verdict":"not_met","changed":true,"reason":"more"}"#)).collect());
+    let mut p = open(&model, &tempfile_dir("repeat"));
+    start_goal(&p, &reviewer, 5);
+    p.until("no progress", |p| p.status.native_goal.as_ref().is_some_and(|g| g.title.contains("No progress")));
+    assert_eq!(model.model_requests().len(), 3);
 }

@@ -258,6 +258,15 @@ impl AppState {
         }
         for (id, m) in due {
             if let Err(why) = self.switch_native_model(id, m) {
+                if let Some(session) = self.native_session(id) {
+                    session.switching(false);
+                }
+                if let Some(live) = self.native_lives.get(&id)
+                    && let Some(g) = live.meter.goal.lock().unwrap().as_mut()
+                {
+                    g.pause("Model change failed");
+                }
+                self.opencode_chat_wake()();
                 self.error("The model was not changed", why);
             }
         }
@@ -289,6 +298,18 @@ impl AppState {
         };
         let previous = self.native_session(id);
         let (pane, meter, rules) = self.native_pane_with(&folder, &native, draft, false, previous.as_deref())?;
+        if let Some(live) = self.native_lives.get(&id)
+            && let Some(mut goal) = live.meter.goal.lock().unwrap().take()
+        {
+            let reviewer = if self.config.native_agent.goal_reviewer.is_none() {
+                meter.session().map(|s| s.reviewer())
+            } else {
+                None
+            };
+            goal.switched(reviewer);
+            *meter.goal.lock().unwrap() = Some(goal);
+            self.opencode_chat_wake()();
+        }
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
@@ -638,15 +659,13 @@ impl AppState {
         let rules = config.rules.clone();
         let wake = self.opencode_chat_wake();
         let session_wake: claude_switch_agent::Wake = wake.clone();
-        let session = match &self.source {
-            crate::source::Source::Real(_) if previous.is_some() => {
-                previous.unwrap().reopen(config.clone(), session_wake)
-            }
-            crate::source::Source::Real(roots) => {
+        let session = match (&self.source, previous) {
+            (crate::source::Source::Real(_), Some(old)) => old.reopen(config.clone(), session_wake),
+            (crate::source::Source::Real(roots), _) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
             }
-            crate::source::Source::Demo => claude_switch_agent::Session::open(
+            (crate::source::Source::Demo, _) => claude_switch_agent::Session::open(
                 native.session.clone(),
                 config.clone(),
                 Default::default(),

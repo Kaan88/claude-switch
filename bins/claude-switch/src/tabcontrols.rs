@@ -23,7 +23,7 @@ const SPLIT_DOWN: u32 = 100_003;
 const CLOSE_PANE: u32 = 100_004;
 /// The goal's entries (`view::chat::goal`): set or edit, pause or resume, clear.
 pub(crate) const GOAL: u32 = 100_010;
-const GOAL_END: u32 = GOAL + 3;
+const GOAL_END: u32 = GOAL + 8;
 /// A JSON-mode tab's protocol log (`stream_tab`).
 const COPY_PROTOCOL: u32 = 100_020;
 /// Per-tab automatic handover point override (`tab_handover_point_menu`).

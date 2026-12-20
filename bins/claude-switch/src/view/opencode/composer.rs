@@ -1925,13 +1925,22 @@ pub(super) fn state_infobar(status: &Status) -> Option<InfoBar> {
                 return Some(bar.action_with(NATIVE + TRY, "Try again", ActionKind::Secondary));
             }
             if let Some(goal) = &status.native_goal {
+                use crate::native_chat::goal::{END_ACTIVE, END_PAUSED, PAUSE, RESUME};
                 return Some(
                     InfoBar::new(Severity::Info, &goal.title, &goal.detail)
                         .closable(false)
                         .side_actions(true)
-                        .action_with(NATIVE + 1, if goal.active { "Pause" } else { "Resume" }, ActionKind::Secondary)
+                        .action_with(
+                            NATIVE + if goal.active { PAUSE } else { RESUME },
+                            if goal.active { "Pause" } else { "Resume" },
+                            ActionKind::Secondary,
+                        )
                         .action_with(NATIVE, "Edit goal…", ActionKind::Secondary)
-                        .action_with(NATIVE + 2, "Clear goal", ActionKind::Secondary),
+                        .action_with(
+                            NATIVE + if goal.active { END_ACTIVE } else { END_PAUSED },
+                            "Clear goal",
+                            ActionKind::Secondary,
+                        ),
                 );
             }
             match status.run {

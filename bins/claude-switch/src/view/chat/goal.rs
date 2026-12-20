@@ -1789,7 +1789,7 @@ impl AppState {
     /// Pause, or Resume (which also takes a met goal up again).
     pub(crate) fn toggle_goal(&mut self, id: u64) {
         if self.native_goal(id).is_some() {
-            return self.toggle_native_goal(id);
+            return self.native_goal_action(id, TOGGLE);
         }
         self.goal_next = None;
         let Some(tab) = self.tabs.get_mut(id) else { return };
@@ -1864,6 +1864,7 @@ impl AppState {
     fn goal_items(&self, id: u64) -> Vec<Item<u32>> {
         let goal = self.tabs.get(id).and_then(|tab| tab.goal.as_ref());
         let native = self.native_goal(id);
+        let paused = native.is_some() && !self.native_goal_active(id);
         let exists = goal.is_some() || native.is_some_and(|t| !t.is_empty());
         let toggle = match goal.map(|goal| &goal.status) {
             _ if self.native_goal_active(id) => "Pause goal",
@@ -1874,8 +1875,8 @@ impl AppState {
         };
         vec![
             Item::new(EDIT, if exists { "Edit goal…" } else { "Set goal…" }),
-            Item::new(TOGGLE, toggle).enabled(exists),
-            Item::new(CLEAR, "Clear goal").enabled(exists),
+            Item::new(if paused { crate::native_chat::goal::RESUME } else { TOGGLE }, toggle).enabled(exists),
+            Item::new(if paused { crate::native_chat::goal::END_PAUSED } else { CLEAR }, "Clear goal").enabled(exists),
         ]
     }
 
@@ -1897,6 +1898,9 @@ impl AppState {
 
     /// A goal entry chosen in a menu: `item` counts from the first entry.
     pub(crate) fn goal_chosen(&mut self, id: u64, item: u32) {
+        if item != EDIT && self.native_goal(id).is_some() {
+            return self.native_goal_action(id, item);
+        }
         match item {
             EDIT => self.goal_dialog(id),
             TOGGLE => self.toggle_goal(id),

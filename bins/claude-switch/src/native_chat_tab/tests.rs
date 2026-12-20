@@ -715,3 +715,63 @@ fn native_limit_is_saved_only_in_the_tab_that_chose_it_and_cancel_clears_it() {
     assert!(st.native_cold_deadline().is_none());
     assert_eq!(model.model_requests().len(), 1);
 }
+
+#[test]
+fn native_goal_stale_controls_do_not_toggle_or_clear_a_changed_state() {
+    let model = FakeModel::start(vec![]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let id = st.open_native_agent_tab(&folder("stale"), None, None).unwrap();
+    st.set_goal(Instant::now(), id, "first");
+    let action = st.native_tab_menu_items(id)[1].id - crate::tabcontrols::GOAL;
+    st.native_lives[&id].meter.goal.lock().unwrap().as_mut().unwrap().pause("Met");
+    st.goal_chosen(id, action);
+    assert!(!st.native_goal_active(id));
+    st.goal_chosen(id, 2);
+    assert!(!st.native_goal(id).unwrap().is_empty());
+    let resume = st.native_tab_menu_items(id)[1].id - crate::tabcontrols::GOAL;
+    st.goal_chosen(id, resume);
+    st.goal_chosen(id, resume);
+    assert!(st.native_goal_active(id));
+}
+
+#[test]
+fn native_goal_default_reviewer_uses_the_live_connection() {
+    let original = FakeModel::start(vec![
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"verdict":"met","reason":"done","changed":true}"#], &[], Tokens::default()),
+    ]);
+    let changed = FakeModel::start(vec![]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&original.url)];
+    let id = st.open_native_agent_tab(&folder("address"), None, None).unwrap();
+    st.config.native_agent.endpoints[0].base_url = changed.url.clone();
+    st.set_goal(Instant::now(), id, "work");
+    wait(&mut st, "review", |st| !st.native_goal_active(id));
+    assert_eq!(original.model_requests().len(), 2);
+    assert!(changed.model_requests().is_empty());
+}
+
+#[test]
+fn native_goal_switch_precedes_the_next_round() {
+    let model = FakeModel::start(
+        (0..3)
+            .map(|_| {
+                fake::anthropic_turn(&[r#"{"verdict":"met","changed":true,"reason":"done"}"#], &[], Tokens::default())
+            })
+            .collect(),
+    );
+    let (mut st, id, _) = tab_with_history("goal-switch", &model);
+    st.config.native_agent.endpoints[0].models.push(NativeModel {
+        id: "opus".into(),
+        context_window: None,
+        efforts: vec![],
+    });
+    st.set_goal(Instant::now(), id, "work");
+    *st.native_lives[&id].meter.switch.lock().unwrap() =
+        Some(ModelRef { provider: "Claude".into(), id: "opus".into(), variant: None });
+    st.drain_opencode_chats(Instant::now());
+    assert!(model.model_requests().is_empty());
+    wait(&mut st, "review", |st| !st.native_goal_active(id) && model.model_requests().len() == 3);
+    assert!(model.model_requests().iter().all(|r| r.json()["model"] == "opus"));
+}
