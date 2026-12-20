@@ -1169,6 +1169,7 @@ impl Inner {
             InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
                 Arc::new(crate::machine::Preparer {
                     system: self.config.system_prompt.clone(),
+                    redact: crate::redact::Redactor::new(&self.config.api_key),
                     point: crate::compaction::running_point(Default::default(), self.config.context_window),
                     calling: {
                         let budget = budget.clone();

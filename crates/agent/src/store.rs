@@ -50,8 +50,11 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    pub(crate) fn projected(&self, point: Option<u64>) -> Option<Self> {
-        Some(Self { id: self.id.clone(), conversation: crate::compaction::projected(&self.conversation, point)? })
+    pub(crate) fn projected(&self, point: Option<u64>, redact: &crate::redact::Redactor) -> Option<Self> {
+        Some(Self {
+            id: self.id.clone(),
+            conversation: crate::compaction::projected(&self.conversation, point, redact)?,
+        })
     }
 }
 

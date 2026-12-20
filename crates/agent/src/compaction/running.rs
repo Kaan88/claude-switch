@@ -301,7 +301,7 @@ impl Inference<Loaded, Effect> for Running {
         let visible = &messages[start..];
         let window = self.config.context_window;
         let point = running_point(self.policy.point(), window);
-        let projected = super::projected(c, point);
+        let projected = super::projected(c, point, &crate::redact::Redactor::new(&self.config.api_key));
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input);
         let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();

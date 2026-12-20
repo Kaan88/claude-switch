@@ -13,6 +13,7 @@ use crate::store::Loaded;
 pub(crate) struct Preparer {
     pub system: String,
     pub point: Option<u64>,
+    pub redact: crate::redact::Redactor,
     /// Told that a model call is about to be made.
     pub calling: Box<dyn Fn() -> Result<()> + Send + Sync>,
 }
@@ -22,7 +23,7 @@ impl InferenceRequestPreparer<Loaded> for Preparer {
     // The plain runner (without automatic compaction) can reopen an
     // already compacted session or receive a manual compaction.
     async fn prepare_session(&self, session: &Loaded) -> Result<Option<Loaded>> {
-        Ok(session.projected(self.point))
+        Ok(session.projected(self.point, &self.redact))
     }
 
     async fn prepare(
