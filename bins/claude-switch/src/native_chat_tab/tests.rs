@@ -366,7 +366,13 @@ fn handover_delivers_the_summary_and_each_worker_result_through_the_pane() {
             assert_eq!(first.matches(tag).count(), expected, "{when} {stopped}");
         }
         if when == "after" {
+            let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+            let panel = &pane.attention_status().unwrap().panels.shells;
+            assert_eq!(panel.len(), 2);
+            assert!(panel.iter().all(|s| s.ended.is_none()));
+            assert!(st.native_lives[&id].meter.jobs.load(Ordering::Relaxed));
             complete(&mut st, &next, &mut finish, &mut second);
+            wait(&mut st, "picker released", |st| !st.native_lives[&id].meter.jobs.load(Ordering::Relaxed));
         }
         if stopped {
             // A completion after the summary also has to stay quiet through the wake delay.

@@ -733,6 +733,9 @@ impl Shells {
     /// The source gate is still held. Redirect existing waiters only after the
     /// destination saved every record, so a failed handover leaves them intact.
     pub(crate) fn adopt_running(&self, target: &Arc<Self>, running: Vec<Arc<Background>>) {
+        if running.is_empty() {
+            return;
+        }
         let mut source = self.list.lock().unwrap();
         let mut dest = target.list.lock().unwrap();
         for b in running {
@@ -742,6 +745,9 @@ impl Shells {
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
         }
+        drop(dest);
+        drop(source);
+        target.notify();
     }
 
     /// Register each execution under its own ID and its launching message,
