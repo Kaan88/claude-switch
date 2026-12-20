@@ -55,6 +55,8 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 pub struct Shells {
     store: OnceLock<crate::store::Store>,
+    /// The redactor the session's file shares with its session: every key used there.
+    redactor: OnceLock<Arc<Mutex<crate::redact::Redactor>>>,
     // Serializes publication with a model change or transfer to a new session.
     pub(crate) sealed: Mutex<bool>,
     list: Mutex<Vec<Arc<Background>>>,
@@ -106,6 +108,9 @@ pub(crate) struct Background {
     /// took long becomes the wait for the job it started.
     waiting: Mutex<Option<(String, Value)>>,
     out: Mutex<Buffer>,
+    /// A guest came from another session (a handover). Its output is read through that
+    /// session's redactor, since what it wrote may hold a key used there.
+    hide: Mutex<Option<Arc<Mutex<crate::redact::Redactor>>>>,
     killed: AtomicBool,
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
@@ -289,6 +294,7 @@ impl Background {
             work,
             waiting: Mutex::new(None),
             out: Mutex::default(),
+            hide: Mutex::new(None),
             killed: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             end: Mutex::default(),
@@ -481,12 +487,33 @@ impl Background {
 
     /// What was not read yet, and how many bytes of it were not kept.
     pub(crate) fn unread(&self, read: usize) -> (String, usize) {
-        self.out.lock().unwrap().unread(read)
+        let (mut text, lost) = self.out.lock().unwrap().unread(read);
+        self.keep_out(&mut text);
+        (text, lost)
+    }
+
+    /// The next `max` bytes of what was not read, ending at a character's end; how many unread
+    /// bytes were not kept; and how many follow this part.
+    pub(crate) fn part(&self, read: usize, max: usize) -> (String, usize, usize) {
+        let (mut text, lost, more) = self.out.lock().unwrap().next_part(read, max);
+        self.keep_out(&mut text);
+        (text, lost, more)
     }
 
     /// All the output that is kept.
     pub(crate) fn output(&self) -> String {
-        self.out.lock().unwrap().whole()
+        let mut text = self.out.lock().unwrap().whole();
+        self.keep_out(&mut text);
+        text
+    }
+
+    /// A guest's output is read masked with the session's redactor: every key used in the
+    /// session it came from stays out of what this session is shown and told, as of its file.
+    /// Each key as `*` of its own length, so byte offsets hold.
+    fn keep_out(&self, text: &mut String) {
+        if let Some(redactor) = self.hide.lock().unwrap().as_ref() {
+            redactor.lock().unwrap().output(text);
+        }
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -667,8 +694,15 @@ impl Shells {
         (!ended.is_empty()).then(|| crate::news::message(&ended, steered, scan))
     }
 
-    pub(crate) fn restore(&self, store: crate::store::Store, records: Vec<Record>, known: usize) {
+    pub(crate) fn restore(
+        &self,
+        store: crate::store::Store,
+        redactor: Arc<Mutex<crate::redact::Redactor>>,
+        records: Vec<Record>,
+        known: usize,
+    ) {
         let _ = self.store.set(store);
+        let _ = self.redactor.set(redactor);
         // Commands and calls share a counter. Child runs (including resumes)
         // have their own UUIDs. Preserve launch order and key by the full ID.
         let mut positions = std::collections::HashMap::new();
@@ -690,8 +724,17 @@ impl Shells {
         }
     }
 
+    /// The redactor of the session these shells belong to, once it is known.
+    fn keeps_out(&self) -> Option<Arc<Mutex<crate::redact::Redactor>>> {
+        self.redactor.get().cloned()
+    }
+
     fn install(&self, r: Record, transfer: bool) {
         let mut b = Background::new(r.title, &r.call, Work::Gone { call: r.id.starts_with("call_"), wait: r.wait });
+        if transfer {
+            // A guest: what it wrote is read masked in the session it is installed in.
+            *b.hide.get_mut().unwrap() = self.keeps_out();
+        }
         b.started_ms = r.start;
         *b.resume_at.get_mut() = r.resume_at;
         let _ = b.id.set(r.id);
@@ -721,6 +764,10 @@ impl Shells {
             record.launch = None;
             record.archive = record.archive.as_ref().map(Archive::for_transfer);
             record.resume_at = if self.paused(&b) { target.users() + 1 } else { 0 };
+            // Masked before it is the destination's: of its file and of what it reads.
+            if let Some(redactor) = target.keeps_out() {
+                redactor.lock().unwrap().output(&mut record.output);
+            }
             if record.end.is_none() {
                 if let Some(store) = target.store.get() {
                     store.record(record);
@@ -745,6 +792,7 @@ impl Shells {
             let resume = if self.paused(&b) { target.users() + 1 } else { 0 };
             b.resume_at.store(resume, Ordering::Release);
             *b.destination.lock().unwrap() = Some(Arc::downgrade(target));
+            *b.hide.lock().unwrap() = target.keeps_out();
             source.retain(|old| !Arc::ptr_eq(old, &b));
             dest.push(b);
         }
@@ -932,7 +980,7 @@ impl Shells {
                 continue;
             }
             text.push_str(&format!("{id} {}\n", status_line(b, b.ending())));
-            let (part, lost, more) = b.out.lock().unwrap().next_part(scan.offset(id), PART);
+            let (part, lost, more) = b.part(scan.offset(id), PART);
             text.push_str(&part);
             if lost > 0 {
                 text.push_str(&format!("\n[{lost} bytes of its output were not kept]"));
@@ -1059,10 +1107,8 @@ impl BashOutput {
         let ended = ending.is_some();
         let mut answer = status_line(&shell, ending);
         let from = scan.offset(id);
-        let out = shell.out.lock().unwrap();
-        let (text, lost, more) = out.next_part(from, PART);
-        let to = out.total - more;
-        drop(out);
+        let (text, lost, more) = shell.part(from, PART);
+        let to = shell.total() - more;
         let text = match filter {
             Some(re) => text.lines().filter(|l| re.is_match(l)).collect::<Vec<_>>().join("\n"),
             None => text,

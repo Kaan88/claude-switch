@@ -18,8 +18,6 @@ use crate::opencode_chat::types::{DraftText, ModelRef};
 use crate::source::Source;
 use crate::state::AppState;
 
-const A: &str = "Keys fixture A";
-const B: &str = "Keys fixture B";
 const KA: &str = "sk-fixture-key-a-00000001";
 const KA2: &str = "sk-fixture-key-a-00000002";
 const KB: &str = "sk-fixture-key-b-00000003";
@@ -38,14 +36,11 @@ struct Fixture {
     b: FakeModel,
     origin_a: String,
     origin_b: String,
+    a_name: String,
+    b_name: String,
+    /// The keys this test saved, under names of the guard's own; removed when it drops.
+    keys: secret::testing::Keys,
     _scratch: crate::testing::Scratch,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = secret::remove_queued(&self.roots, A);
-        let _ = secret::remove_queued(&self.roots, B);
-    }
 }
 
 fn model(id: &str) -> NativeModel {
@@ -99,16 +94,20 @@ fn fixture_with(
     let b = FakeModel::start(replies_b);
     let origin = |url: &str| claude_switch_agent::providers::origin(url).unwrap();
     let (origin_a, origin_b) = (origin(&a.url), origin(&b.url));
+    // Under names of the guard's own: on Windows and macOS the store is the user's own, where
+    // parallel tests under one name would overwrite each other's key, or a real endpoint's.
+    let keys = secret::testing::Keys::new(&roots);
+    let (a_name, b_name) = (keys.endpoint("Keys fixture A"), keys.endpoint("Keys fixture B"));
     let mut file = settings::load(&roots);
-    file.native_agent.endpoints = vec![endpoint(A, &a.url), endpoint(B, &b.url)];
+    file.native_agent.endpoints = vec![endpoint(&a_name, &a.url), endpoint(&b_name, &b.url)];
     settings::save(&roots, &file).unwrap();
-    secret::save_at(&roots, A, Some(&origin_a), KA).unwrap();
-    secret::save_at(&roots, B, Some(&origin_b), KB).unwrap();
+    keys.save_at("Keys fixture A", Some(&origin_a), KA).unwrap();
+    keys.save_at("Keys fixture B", Some(&origin_b), KB).unwrap();
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     setup(&dir, &mut st);
     let tab = NativeTab {
         session: format!("ses_keys_{}", name.replace('-', "_")),
-        endpoint: A.into(),
+        endpoint: a_name.clone(),
         model: "sonnet".into(),
         edits: false,
         effort: None,
@@ -116,7 +115,7 @@ fn fixture_with(
         network: false,
     };
     let id = st.open_native_agent_tab(&dir, Some(tab), None).unwrap();
-    let mut f = Fixture { st, roots, dir, id, a, b, origin_a, origin_b, _scratch: scratch };
+    let mut f = Fixture { st, roots, dir, id, a, b, origin_a, origin_b, a_name, b_name, keys, _scratch: scratch };
     wait(&mut f, "the tab is ready", |f| f.ready(f.id));
     f
 }
@@ -221,23 +220,23 @@ enum Change {
 fn apply(f: &mut Fixture, change: Change) {
     match change {
         Change::Switch => {
-            let to = ModelRef { provider: B.into(), id: "sonnet".into(), variant: None };
+            let to = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
             f.st.switch_native_model(f.id, to).unwrap();
             wait(f, "the tab reopened on B", |f| f.ready(f.id));
         }
         Change::Rename => {
-            f.st.config.native_agent.endpoints[0].name = "Keys fixture A, renamed".into();
+            f.st.config.native_agent.endpoints[0].name = format!("{}, renamed", f.a_name);
             f.st.save_config();
         }
         Change::ReplacedKey => {
-            secret::save_at(&f.roots, A, Some(&f.origin_a), KA2).unwrap();
-            f.st.native_key_saved(A, &f.origin_a);
+            f.keys.save_at("Keys fixture A", Some(&f.origin_a), KA2).unwrap();
+            f.st.native_key_saved(&f.a_name.clone(), &f.origin_a);
         }
         Change::ReplacedEndpoint => {
             // Remove, then add one under the same name at B's address, with its own key: as
             // Settings does it, the old key gone before the new one is saved.
-            secret::remove_queued(&f.roots, A).unwrap();
-            secret::save_at(&f.roots, A, Some(&f.origin_b), KB2).unwrap();
+            f.keys.remove_queued("Keys fixture A").unwrap();
+            f.keys.save_at("Keys fixture A", Some(&f.origin_b), KB2).unwrap();
             f.st.config.native_agent.endpoints[0].base_url = f.b.url.clone();
             f.st.save_config();
         }
@@ -304,7 +303,7 @@ fn every_caller_of_a_tabs_key_gets_the_key_of_the_endpoint_it_is_on() {
             // A tab opened on the endpoint that stands in A's name: B's server, with B's key.
             let tab = NativeTab {
                 session: "ses_keys_replacement".into(),
-                endpoint: A.into(),
+                endpoint: f.a_name.clone(),
                 model: "sonnet".into(),
                 edits: false,
                 effort: None,
@@ -385,9 +384,10 @@ fn a_fork_made_while_its_endpoint_is_replaced_is_not_opened() {
 
 /// A command started in the background on A with A's first key; then the key is replaced and the
 /// tab hands over in place. The running command and the tab's MCP server go along into the new
-/// session, which is on A's new key. When the command ends, printing the key it was started
-/// with, what it wrote is kept masked with every key the tab used, the old one as the new: no
-/// file of either session holds a key, and nothing goes to B.
+/// session, which is on A's new key. When the command ends there, printing the key it was
+/// started with, what it wrote is masked with every key the tab used, the old one as the new:
+/// no file of either session holds a key, the destination's model is not told it, and nothing
+/// goes to B.
 #[test]
 fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key() {
     use claude_switch_agent::mcp::ServerState;
@@ -469,8 +469,13 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
     f.turn_ends(id);
     let told: Vec<_> = f.a.model_requests()[asked..].iter().map(|r| r.json().to_string()).collect();
     assert!(told.iter().any(|body| body.contains("task-notification") && body.contains("prints a key")), "{told:?}");
-    // Every request went to A's server under a key of A's; B has nothing.
+    // Every request went to A's server under a key of A's; B has nothing. The command ended in
+    // the destination, and what it printed there is not the model's there either.
     assert!(keys(&f.b).is_empty(), "nothing is sent on B");
+    assert!(
+        f.a.model_requests()[handed..].iter().all(|r| !r.json().to_string().contains(KA)),
+        "the old key is the model's in the destination: {told:?}"
+    );
     assert!(keys(&f.a).iter().all(|key| OF_A.contains(&key.as_str())), "{:?}", keys(&f.a));
     // The tab's server stands in the new session.
     assert!(

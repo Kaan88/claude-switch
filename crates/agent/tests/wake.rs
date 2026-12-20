@@ -133,6 +133,20 @@ fn start<'a>(id: &'a str, command: &str) -> Call<'a> {
     Call(id, "Bash", json!({"command": command, "run_in_background": true, "description": format!("work {id}")}))
 }
 
+/// The session in `dir` under `key`, kept in `name`.jsonl there.
+fn keyed(model: &FakeModel, dir: &Path, name: &str, key: &str) -> Tab {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(key), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    let s = Session::open_file(name, config, &dir.join(format!("{name}.jsonl")), wake).unwrap();
+    Tab { s, woke: rx, events: Vec::new(), dir: dir.to_path_buf(), hold: "AskUserQuestion" }
+}
+
 fn turn(calls: &[Call]) -> Reply {
     fake::anthropic_turn(&[], calls, Tokens::default())
 }
@@ -239,6 +253,58 @@ fn a_handovers_first_message_leaves_what_stop_left_waiting() {
     t.s.send("and now?");
     t.turns(3);
     assert!(news(&model, 3).contains("built it"), "with the user's own message");
+}
+
+/// The key is replaced while background work runs, and the work ends with the old key in its
+/// output; then the session hands over to one on the new key. Nothing of the destination, its
+/// file, what it tells the model or what the model reads back, has the old key: what the source
+/// keeps out is kept out in the destination before anything moves, and what moves is read masked.
+#[test]
+fn a_handover_keeps_the_sources_keys_out_of_the_destination() {
+    const OLD: &str = "sk-fixture-old-key-000001";
+    const NEW: &str = "sk-fixture-new-key-000002";
+    // More than a notice carries, so the rest is read back with BashOutput.
+    let wrote = format!("built with {OLD} {}", "x".repeat(5000));
+    let read = Call("read", "BashOutput", json!({"bash_id": "bash_1"}));
+    let model = FakeModel::start(vec![
+        turn(&[start("b1", &after("a", &wrote, 0))]),
+        say("Running."),
+        turn(&[read]),
+        say("Told."),
+    ]);
+    let dir = folder("handover-keys");
+    let mut a = keyed(&model, &dir, "source", OLD);
+    a.s.send("build");
+    a.turns(1);
+    a.go("a");
+    a.until("the work ended", |t| t.s.shells().first().is_some_and(|s| s.ended.is_some()));
+    a.s.settle().unwrap();
+    assert_eq!(a.s.shells().len(), 1);
+
+    // The key is replaced meanwhile: the destination is a session on the new one.
+    let mut b = keyed(&model, &dir, "next", NEW);
+    let basis = a.s.prepare_history_read().unwrap();
+    a.s.handover_to(basis, &b.s).unwrap();
+    drop(a);
+    b.s.send("What came of it?");
+    b.turns(1);
+    // Told of the end: the end of the output, which has no key in it.
+    let told = sent(&model, 2);
+    assert!(told.contains("task-notification") && told.contains("Only the end of its output is here"), "{told}");
+    assert!(!told.contains(OLD), "the old key is the model's in the destination: {told}");
+    // The rest, read back with BashOutput: masked, as long as the key.
+    let read = sent(&model, 3);
+    assert!(read.contains(&format!("built with {}", "*".repeat(OLD.len()))), "masked as it is read: {read}");
+    assert!(!read.contains(OLD), "the old key is the model's in what it reads: {read}");
+    assert_eq!(b.s.shells().len(), 1, "the ended work is the destination's to read");
+    for name in ["source.jsonl", "next.jsonl"] {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        for key in [OLD, NEW] {
+            assert!(!text.contains(key), "{name} holds a key");
+        }
+        assert!(text.contains(&format!("built with {}", "*".repeat(OLD.len()))), "{name} keeps the masked output");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

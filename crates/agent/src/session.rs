@@ -693,7 +693,12 @@ impl Session {
             let mut records = std::mem::take(&mut *file.work.lock().unwrap());
             let known = records.len();
             crate::news::legacy(&mut conversation, &mut records);
-            self.inner.tools.context().shells.restore(self.inner.store.clone(), records, known);
+            self.inner.tools.context().shells.restore(
+                self.inner.store.clone(),
+                self.inner.used.clone(),
+                records,
+                known,
+            );
         }
         let title = file.title();
         self.inner.store.reload(
@@ -809,7 +814,7 @@ impl Session {
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
         if config.wake && writable {
-            tools.context().shells.restore(store.clone(), records, known);
+            tools.context().shells.restore(store.clone(), used.clone(), records, known);
         }
         if let Some(s) = &subagents {
             let events = events.clone();
@@ -1185,10 +1190,10 @@ impl Session {
         self.flush_results()?;
         self.inner.save_news()?;
         let target = &next.inner.tools.context().shells;
-        let running = shells.transfer(&self.inner.store.answered(), target);
-        // Work that goes on in the destination may bring a result with a key of this session in
-        // it: the destination keeps every key used here out too.
+        // Before anything of this session reaches the destination: every key this session ever
+        // used is kept out there too, of its file and of what it shows and tells.
         next.keep_out(&self.inner.redactor());
+        let running = shells.transfer(&self.inner.store.answered(), target);
         next.settle()?;
         if let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
             new.inherit(old);
