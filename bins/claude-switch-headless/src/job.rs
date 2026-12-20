@@ -529,9 +529,11 @@ impl<'a> Job<'a> {
         self.session.stop();
         self.session.end_shells();
         let until = Instant::now() + WIND_UP;
+        let mut completed = false;
         loop {
             let running = self.session.is_running();
             for event in self.session.drain() {
+                completed |= matches!(event, Event::Idle(ref end) if *end != End::Stopped);
                 self.stopping_event(event);
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -541,6 +543,9 @@ impl<'a> Job<'a> {
             let _ = self.inbox.next(Some(Instant::now() + left.min(Duration::from_millis(50))));
         }
         self.flush();
+        if stop.kind == "cancelled" && completed && self.at_rest() && self.running_shells.is_empty() {
+            return stop.code;
+        }
         if !self.running_shells.is_empty() {
             self.running_shells.clear();
             self.event_out("system", json!({"subtype": "background_tasks_changed", "tasks": []}));
@@ -575,17 +580,19 @@ mod tests {
     use claude_switch_agent::{Config, Secret, event::Unsent};
 
     fn with_job(test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
+        with_job_at("http://127.0.0.1:1", test);
+    }
+
+    fn with_job_at(base_url: &str, test: impl FnOnce(Job<'_>, &dyn Fn() -> Vec<Value>)) {
         let (_mail, inbox) = inbox();
         let (out, read) = Out::capture();
         let crate::args::Parsed::Run(args) = crate::args::parse(
-            ["--model", "test", "--base-url", "http://127.0.0.1:1", "--api-format", "anthropic"]
-                .into_iter()
-                .map(str::to_owned),
+            ["--model", "test", "--base-url", base_url, "--api-format", "anthropic"].into_iter().map(str::to_owned),
         )
         .unwrap() else {
             panic!("expected run arguments");
         };
-        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::default(), "test");
+        let mut config = Config::new(Format::Anthropic, base_url, Secret::default(), "test");
         config.claude_home = None;
         let dir = std::env::temp_dir().join(format!("cs-headless-job-{}", uuid::Uuid::new_v4()));
         config.cwd = dir.clone();
@@ -627,6 +634,27 @@ mod tests {
             assert_eq!(results[0]["user_message_uuids"], json!(["u1"]));
             assert_eq!(results[1]["subtype"], "error_timeout");
             assert_eq!(results[1]["user_message_uuids"], json!(["u2"]));
+        });
+    }
+
+    #[test]
+    fn cancellation_after_a_queued_completion_emits_one_result() {
+        use claude_switch_agent::fake::{self, FakeModel};
+
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Default::default())]);
+        with_job_at(&model.url, |mut job, read| {
+            job.send("go".into(), Sent { uuid: Some("u1".into()), line: false });
+            let until = Instant::now() + Duration::from_secs(20);
+            while job.session.is_running() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let code = job.stop(Stop::new("cancelled", exit::CANCELLED, "cancelled"));
+            assert_eq!(code, exit::CANCELLED);
+            let results: Vec<_> = read().into_iter().filter(|event| event["type"] == "result").collect();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["subtype"], "success");
+            assert_eq!(results[0]["user_message_uuids"], json!(["u1"]));
         });
     }
 
