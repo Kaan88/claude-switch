@@ -56,6 +56,8 @@ skills, and the tools of the tab's MCP servers.
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands stay plain text.
+- In the Files panel, open a diff and click a line. Shift-click extends the range. **Add comment**
+  appends a quote with the file, line range, and comment to the draft. Repeat to collect more comments.
 - `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
   It uses a snapshot of the conversation and sends a separate request without its gateway session ID.
 - Type `@` in the message box to find a file or folder in the tab’s working folder. Tab or Enter

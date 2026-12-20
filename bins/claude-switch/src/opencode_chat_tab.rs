@@ -69,6 +69,7 @@ pub enum HostAction {
     OpenLink(String),
     /// Show a worker job (by id, in this bridge state folder when known) in the Workers tab.
     ShowWorkerJob(String, Option<PathBuf>),
+    DiffComment(String),
 }
 
 /// Result of routing a user input event or timer tick into a [`ChatPane`].
@@ -111,6 +112,9 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    fn append_diff_comment(&mut self, _location: &str, _text: &str) -> bool {
+        false
+    }
     fn session_missing(&self) -> bool {
         false
     }
@@ -1349,6 +1353,13 @@ impl AppState {
                     }
                 }
                 HostAction::OpenTerminal => self.ask_open_opencode_terminal(tab_id),
+                HostAction::DiffComment(location) => {
+                    self.dialog = Some(crate::dialogs::name_dialog(
+                        "Comment on diff lines",
+                        "",
+                        crate::dialogs::NameFor::DiffComment { tab: tab_id, location },
+                    ));
+                }
                 HostAction::Copy(text) => {
                     if !copy(&text) {
                         self.toast("Could not copy: the clipboard did not take the text".into(), now);

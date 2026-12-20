@@ -645,7 +645,7 @@ fn exact_region_boundaries_and_scroll_anchors() {
 }
 
 fn click_panel(pane: &mut OpenCodePane, x: f32, y: f32) -> Option<PanelEvent> {
-    pane.panel.pointer_press(x, y, Button::Left);
+    pane.panel.pointer_press(x, y, Button::Left, Mods::default());
     pane.panel.pointer_release(x, y, Button::Left, &pane.status.panels)
 }
 
@@ -1126,6 +1126,55 @@ fn native_btw_shots() {
             let path = dir.join(format!("native-btw-{theme}-{size}.png"));
             render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
             assert!(pane.side_question.rect.h > 0.);
+        }
+    }
+}
+
+fn selected_diff(wide: f32, dark: bool) -> OpenCodePane {
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_native();
+    pane.panel.diff_overlay.open(0);
+    render_size(&mut pane, dark, wide, 710., 1.);
+    for (index, shift) in [(3, false), (4, true)] {
+        let row = pane.panel.diff_overlay.line_rect(index);
+        pane.pointer_press(row.cx(), row.cy(), Button::Left, 1, Mods { shift, ..Mods::default() }, Instant::now());
+        pane.pointer_release(row.cx(), row.cy(), Button::Left, Mods::default(), Instant::now());
+        render_size(&mut pane, dark, wide, 710., 1.);
+    }
+    pane
+}
+
+#[test]
+fn native_diff_comments_append_to_the_draft_as_separate_quotes() {
+    let mut pane = selected_diff(W, true);
+    let Some(crate::view::opencode::PaneEvent::DiffComment(location)) =
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now())
+    else {
+        panic!("the selected diff range should offer a comment");
+    };
+    assert!(location.ends_with("lines 20–21"));
+    pane.panel.diff_overlay.close();
+    assert!(crate::opencode_chat_tab::ChatPane::append_diff_comment(&mut pane, &location, "Check this limit."));
+    assert!(crate::opencode_chat_tab::ChatPane::append_diff_comment(
+        &mut pane,
+        "src/test.rs, old line 2",
+        "Keep this case."
+    ));
+    let draft = pane.draft();
+    assert!(draft.contains("> Check this limit.\n\n> src/test.rs, old line 2\n> Keep this case."));
+}
+
+#[test]
+#[ignore = "writes offscreen diff comment screenshots"]
+fn native_diff_comment_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", W), ("narrow", 520.)] {
+            let mut pane = selected_diff(width, dark);
+            let path = dir.join(format!("native-diff-comment-{theme}-{size}.png"));
+            render_size(&mut pane, dark, width, 710., 1.).write_png(&path).unwrap();
         }
     }
 }

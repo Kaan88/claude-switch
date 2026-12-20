@@ -253,6 +253,10 @@ pub enum NameFor {
     Tab(u64),
     /// The goal Switch keeps for the session of this tab (`view::chat::goal`).
     Goal(u64),
+    DiffComment {
+        tab: u64,
+        location: String,
+    },
 }
 
 pub enum Dialog {
@@ -601,8 +605,12 @@ pub fn draw_with(
             d.footer(p, footer, &buttons);
         }
         Dialog::Name { title, field, hit, error, then } => {
-            let goal_note = matches!(then, NameFor::Goal(_)).then(|| goal_explainer(st.config.chat.goal_nudges));
-            let note_h = goal_note.as_ref().map_or(0.0, |n| {
+            let note = match then {
+                NameFor::Goal(_) => Some(goal_explainer(st.config.chat.goal_nudges)),
+                NameFor::DiffComment { location, .. } => Some(location.clone()),
+                _ => None,
+            };
+            let note_h = note.as_ref().map_or(0.0, |n| {
                 p.paragraph_height_wrapped(Face::Ui, 12.0, 420.0 - 2.0 * DIALOG_PAD, n, Wrap::Words) + 12.0
             });
             let card = dialog_card(420.0, 120.0 + note_h + DIALOG_FOOTER, w, h);
@@ -616,6 +624,7 @@ pub fn draw_with(
             let placeholder = match then {
                 NameFor::Tab(_) => "Tab name (blank resets it)",
                 NameFor::Goal(_) => "What Claude should keep working toward (blank clears it)",
+                NameFor::DiffComment { .. } => "Comment",
                 _ => "Account name",
             };
             field.draw(p, inner, Face::Ui, 13.0, &colors, placeholder, true, true);
@@ -624,10 +633,14 @@ pub fn draw_with(
             if let Some(e) = error {
                 p.text(Face::Ui, 12.0, fr.x, fr.bottom() + 14.0, e, pal.danger, fr.w);
             }
-            if let Some(note) = &goal_note {
+            if let Some(note) = &note {
                 p.paragraph_wrapped(Face::Ui, 12.0, fr.x, fr.bottom() + 24.0, fr.w, note, pal.muted, Wrap::Words);
             }
-            let ok = if goal_note.is_some() { "Start goal" } else { "OK" };
+            let ok = match then {
+                NameFor::Goal(_) => "Start goal",
+                NameFor::DiffComment { .. } => "Add to draft",
+                _ => "OK",
+            };
             d.footer(p, footer, &[(ok, true, OK), ("Cancel", false, CANCEL)]);
         }
         Dialog::About => {
@@ -1039,7 +1052,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         },
         Dialog::Name { field, hit, then, title, error } => match id {
             OK => submit_name(st, now, field, hit, then, title),
-            CANCEL if matches!(then, NameFor::Tab(_) | NameFor::Goal(_)) => {}
+            CANCEL if matches!(then, NameFor::Tab(_) | NameFor::Goal(_) | NameFor::DiffComment { .. }) => {}
             CANCEL => st.dialog = Some(accounts(st, now)),
             _ => st.dialog = Some(Dialog::Name { title, field, hit, then, error }),
         },
@@ -1221,6 +1234,18 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
         NameFor::Goal(id) => {
             st.set_goal(now, *id, &name);
             return;
+        }
+        NameFor::DiffComment { tab, location } => {
+            if name.is_empty() {
+                return;
+            }
+            if let Some(pane) = st.tabs.get_mut(*tab).and_then(|t| t.opencode_chat.as_mut())
+                && pane.append_diff_comment(location, &name)
+            {
+                st.autosave_soon(now);
+                return;
+            }
+            Err("The comment could not fit in the message box.".into())
         }
     };
     match result {

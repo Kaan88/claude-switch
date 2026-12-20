@@ -95,6 +95,7 @@ pub enum PaneEvent {
     OpenLink(String),
     /// Show a worker job in the Workers tab.
     WorkerJob(String, Option<PathBuf>),
+    DiffComment(String),
     Redraw,
 }
 
@@ -395,6 +396,7 @@ impl OpenCodePane {
         self.native = true;
         self.composer.native = true;
         self.asks.native = true;
+        self.panel.enable_diff_comments();
         self.ui.set_memory_rewind(false);
     }
 
@@ -2079,6 +2081,7 @@ impl OpenCodePane {
             PanelEvent::None => None,
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
             PanelEvent::WorkerJob(job, dir) => Some(PaneEvent::WorkerJob(job, dir)),
+            PanelEvent::DiffComment(location) => Some(PaneEvent::DiffComment(location)),
             PanelEvent::Command(cmd) => {
                 if matches!(cmd, Command::ViewChild(Some(_))) {
                     self.ui.focused = self.focus_before_press;
@@ -2446,7 +2449,7 @@ impl OpenCodePane {
         }
         // 0. Panel modal overlays (diff viewer / Magic Context detail popup).
         if self.panel.overlay_open() {
-            let ev = self.panel.pointer_press(x, y, button).unwrap_or(PanelEvent::Redraw);
+            let ev = self.panel.pointer_press(x, y, button, mods).unwrap_or(PanelEvent::Redraw);
             return self.handle_panel_event(ev);
         }
         // 1. Conversation context menu.
@@ -2540,7 +2543,7 @@ impl OpenCodePane {
 
         self.focus_before_press = self.ui.focused;
         // The rail and chip are painted above the cards.
-        if let Some(ev) = self.panel.pointer_press(x, y, button) {
+        if let Some(ev) = self.panel.pointer_press(x, y, button, mods) {
             self.asks.clear_focus();
             self.ui.pointer_lost();
             return self.handle_panel_event(ev);
@@ -3261,6 +3264,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
             PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
+            PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
             PaneEvent::Redraw => {}
         }
     }
@@ -3279,6 +3283,10 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn append_diff_comment(&mut self, location: &str, text: &str) -> bool {
+        let annotation = format!("{location}\n{text}");
+        matches!(self.composer.quote(&annotation), ComposerAction::Inserted)
+    }
     #[cfg(test)]
     fn reading_offset(&self) -> Option<f32> {
         self.ui.reading_offset()

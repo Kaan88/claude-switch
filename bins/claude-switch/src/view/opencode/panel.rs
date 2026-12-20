@@ -81,6 +81,7 @@ pub(super) enum PanelEvent {
     Command(Command),
     /// Show this worker job (by id, in this state folder when known) in the Workers tab.
     WorkerJob(String, Option<std::path::PathBuf>),
+    DiffComment(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +226,9 @@ fn draw_card(p: &mut Painter, pal: &Palette, frame: Rect, card: Card, hot: bool,
     }
 }
 impl SidePanel {
+    pub fn enable_diff_comments(&mut self) {
+        self.diff_overlay.comments = true;
+    }
     /// Computes the right-hand rail width for `area` (0 when hidden or window too narrow).
     /// Matches Claude Chat's `Layout::panel_width` (`(area.w * 0.24).clamp(252.0, 300.0)`).
     pub fn width_for(&self, area: Rect, panels: &PanelSnapshot) -> f32 {
@@ -372,9 +376,9 @@ impl SidePanel {
         PanelEvent::None
     }
 
-    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button) -> Option<PanelEvent> {
+    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button, mods: Mods) -> Option<PanelEvent> {
         if self.diff_overlay.is_open() {
-            let _ = self.diff_overlay.pointer_press(x, y, button);
+            let _ = self.diff_overlay.pointer_press(x, y, button, mods);
             return Some(PanelEvent::Redraw);
         }
         if self.magic_popup.open {
@@ -414,8 +418,11 @@ impl SidePanel {
                 DiffLoadState::Ready(files) => files.len(),
                 _ => 0,
             };
-            let _ = self.diff_overlay.pointer_release(x, y, button, count);
-            return Some(PanelEvent::Redraw);
+            return Some(
+                self.diff_overlay
+                    .pointer_release(x, y, button, count)
+                    .map_or(PanelEvent::Redraw, PanelEvent::DiffComment),
+            );
         }
         if self.magic_popup.open {
             return Some(match self.magic_popup.pointer_release(x, y, button) {
@@ -510,8 +517,7 @@ impl SidePanel {
                 DiffLoadState::Ready(files) => files.len(),
                 _ => 0,
             };
-            let _ = self.diff_overlay.key(name, mods, count);
-            return Some(PanelEvent::Redraw);
+            return Some(self.diff_overlay.key(name, mods, count).map_or(PanelEvent::Redraw, PanelEvent::DiffComment));
         }
         if self.magic_popup.open {
             return Some(match self.magic_popup.key(name, mods) {
