@@ -202,7 +202,7 @@ struct Stream {
 impl Stream {
     fn streamed(&mut self, e: AgentEvent) {
         if let AgentEvent::Message(m) = e {
-            event::from_message(&m, &mut self.events);
+            crate::join::from_message(&m, &mut self.events);
         }
     }
 

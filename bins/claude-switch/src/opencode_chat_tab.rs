@@ -25,6 +25,10 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::{Reading, look};
 
+mod once;
+
+pub(crate) use once::Once;
+
 /// Maximum byte length of an OpenCode session, project, or message id we persist or pass to CLI.
 pub const MAX_ID_LEN: usize = 256;
 
@@ -787,13 +791,9 @@ impl AppState {
     }
 
     pub(crate) fn opencode_chat_wake(&self) -> Wake {
-        let proxy = self.proxy.clone();
+        let (proxy, once) = (self.proxy.clone(), self.opencode_once.clone());
         Arc::new(move || {
-            if let Some(proxy) = &proxy
-                && let Ok(proxy) = proxy.lock()
-            {
-                proxy.send(Msg::OpenCode);
-            }
+            once.post(|| proxy.as_ref().is_some_and(|proxy| proxy.lock().is_ok_and(|p| p.send(Msg::OpenCode))));
         })
     }
 
@@ -1188,6 +1188,7 @@ impl AppState {
 
     /// Drains background updates for every OpenCode chat tab, including hidden ones.
     pub fn opencode_chat_woke(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.opencode_once.take();
         let now = cx.now();
         let (shown_changed, strip_changed) = self.drain_opencode_chats(now);
         if self.tabs.list.iter().any(|tab| tab.is_opencode_chat() && tab.attention.pending_signal()) {

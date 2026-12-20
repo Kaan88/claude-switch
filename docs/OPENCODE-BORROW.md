@@ -62,7 +62,7 @@ saving for very long sessions and the riskiest: late, with its own review.
 | # | Item | Gain | Size, risk | Where | Collides with |
 |---|---|---|---|---|---|
 | A | **Built, 2026-12-20** (`native_chat/live.rs`). While an answer streams, update only the streamed items when the stored conversation's version is the same (the ids and the next place are remembered from the last full build) | C: no copy of the whole conversation per piece on the window's thread | small; low to medium, the hand-over from streamed to stored must stay exact | `B/native_chat.rs` 1204-1338 | goals, all-providers, long-turns, pane-tools edit the file elsewhere: textual merge only |
-| C | Join wakes: one pending `Msg::OpenCode` at a time (a flag cleared at the drain; the toolkit's `Proxy::send` is winit's `send_event`, which joins nothing), and the text pieces of one message joined in the queue | C: drains from one per piece per tab to one under load | small; low to medium, a lost wake stalls a tab: needs a test | `A/session.rs` 174-203, `B/opencode_chat_tab.rs` 789-798 | wake-on-finish, tool-upgrades, goals (`session.rs`, `event.rs`) |
+| C | **Built, 2026-12-20** (`B/opencode_chat_tab/once.rs`, `A/join.rs`), kept if the harness shows the gain. Join wakes: one pending `Msg::OpenCode` at a time (a flag cleared at the drain; the toolkit's `Proxy::send` is winit's `send_event`, which joins nothing), and the text pieces of one message joined in the queue | C: drains from one per piece per tab to one under load | small; low to medium, a lost wake stalls a tab: needs a test | `A/session.rs` 174-203, `B/opencode_chat_tab.rs` 789-798 | wake-on-finish, tool-upgrades, goals (`session.rs`, `event.rs`) |
 | B | `Store::read(\|c\| ...)`: `shown()` and the id lookups under the lock, no snapshot | C: one full copy less per build, per Write or Edit, per answered ask | small; low | `A/store.rs`, `A/session.rs` 340, 376, 604, 714, `A/tools/mod.rs` 397 | the same three rewrite `session.rs` and `tools/mod.rs`: on top of them |
 | H | `turn_diff` on a worker; `Status` without the patches inside it (`Arc` for the diff, models and sessions) | C: no file reads or diffs on the window's thread; a status clone from MBs to bytes | small to medium; low | `B/native_chat.rs` 914, 1099-1135; `B/opencode_chat/types.rs` 654; `panels.rs` | pane-tools, goals |
 | E | Wait for a shell's end without polling (`WaitForSingleObject` on the process handle, a blocking `wait` on Unix); a ring buffer for its output | C: 50 wake-ups a second per running shell to 0; no megabyte moves | small to medium; medium, ending the tree while another thread waits | `A/tools/bash.rs` 245-258, 326-339; `shells.rs` 140-146 | as D |
@@ -164,10 +164,16 @@ size and shape, with made-up text.
   tools/mem-harness.ps1`.
 - **Linux:** `linux-ci --wait exec bash -c 'cargo test --release --locked -p claude-switch --bin claude-switch -- --
   --ignored --nocapture memory_harness'`.
+- **GitHub's runners, both systems:** the CI workflow started by hand with `before` (a commit) given, as
+  `gh workflow run ci.yml --ref <branch> -f before=<commit>`, and `after=<commit>` when it is not the branch's
+  head. Every job of such a run is in it, and its two Memory harness jobs measure the commits in the release
+  profile on the Linux and the Windows runner, with both tables in the run's summary and its artifacts. A
+  workflow of its own cannot be started from a branch: GitHub knows only the files on `main`.
 
 It opens no window. It is the window's thread: a tab's pane over the scripted gateway's session, drawn offscreen; each
-wake is one `Msg::OpenCode`, which drains, and a frame follows once no message waits, as the loop paints when its queue
-is empty. Five cases: idle; 10 tabs of 150 calls; one long session (about 1.3 MB of text in 450 calls, compacted twice:
+wake is one `Msg::OpenCode`, which drains (from item C, one message at a time: a wake that comes while one waits
+sends none, and a run's notes count the wakes joined), and a frame follows once no message waits, as the loop
+paints when its queue is empty. Five cases: idle; 10 tabs of 150 calls; one long session (about 1.3 MB of text in 450 calls, compacted twice:
 opened, then the streamed answer into it and the same into a new tab, so the cost of one piece can be compared); a
 command printing 200 MB in the foreground and in the background; 10 prompts of a 1 MB PNG, then the streamed answer.
 It prints private bytes (`PrivateUsage` on Windows, `RssAnon` on Linux), and per drain that gave updates the port's time

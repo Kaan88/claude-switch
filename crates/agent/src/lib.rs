@@ -16,6 +16,7 @@ pub mod fake;
 #[cfg(feature = "fake")]
 pub mod fixture;
 pub mod history;
+mod join;
 mod machine;
 pub mod mcp;
 pub mod orphans;

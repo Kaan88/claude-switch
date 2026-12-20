@@ -449,6 +449,8 @@ pub struct AppState {
     pub chat_find_caret: bool,
     pub win_file: WindowFile,
     pub proxy: Option<Arc<Mutex<Proxy<Msg>>>>,
+    /// `Msg::OpenCode` one at a time: wakes that come while one waits join into it.
+    pub opencode_once: crate::opencode_chat_tab::Once,
     pub list_area: Rect,
     pub main_top: f32,
     /// The session list's scrollbar as last drawn (track, thumb), and its mouse (`list_bar`).
@@ -658,6 +660,7 @@ impl AppState {
             session_view: crate::view::Window::new(&win_file),
             win_file,
             proxy: None,
+            opencode_once: Default::default(),
             list_area: Rect::default(),
             main_top: 0.0,
             list_scroll_track: None,

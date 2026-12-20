@@ -108,7 +108,7 @@ only if every protection test passes in the VM and the outside review is clean, 
 | `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
 | `native/tool-upgrades` | Full text of cut command output in a file, no pagers, editors or password prompts, Read for pictures and PDFs, MCP reconnect, "once, this session, always" after an auto mode block, what the Fable review left |
 | `native/goals` | Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), going on after a usage limit |
-| `native/memory` | the memory round (`OPENCODE-BORROW.md`): the measuring harness and item A (streamed pieces without copying the conversation) built, item C next |
+| `native/memory` | the memory round (`OPENCODE-BORROW.md`): the measuring harness, item A (streamed pieces without copying the conversation) and item C (one wake at a time) built; A and C await their numbers |
 
 Not in it: the Settings redesign (with the owner), MXC on Linux and macOS (after Windows is stable).
 
