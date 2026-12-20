@@ -1047,7 +1047,13 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
 fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_conversation_is_dropped() {
     use claude_switch_core::transcript::NoticeKind;
     let dir = tempfile_dir("quiet-compaction");
-    let model = FakeModel::start(vec![answer("First answer."), answer("Second answer.")]);
+    // A saved session asks for its title when its first turn ends (`Session::name_itself`), and that
+    // request takes the next reply of the script like any other. So the title's reply comes second,
+    // and the second message goes once the title has landed: before, the title's request and the
+    // second turn's raced for one reply, the turn that lost was reported failed, and the test said
+    // "not a word" now and then on macOS and Windows.
+    let model =
+        FakeModel::start(vec![answer("First answer."), answer("Two short questions"), answer("Second answer.")]);
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let wake: Wake = Arc::new(move || {
@@ -1071,6 +1077,8 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     pane.drain();
     pane.send(1, "m1", "First question");
     pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    pane.until("titled", |p| p.status.title.is_some());
+    assert_eq!(pane.status.title.as_deref(), Some("Two short questions"), "the title took the second reply");
     let then = version();
 
     // A message is sent and answered while a summary of what came before it is being written.
@@ -1121,6 +1129,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
         Some((true, Err("The conversation was not compacted: the writer failed.".into())));
     pane.drain();
     assert_eq!(pane.status.notice.as_deref(), Some("The conversation was not compacted: the writer failed."));
+    assert_eq!(model.model_requests().len(), 3, "two turns and one title: nothing else was asked of the model");
 }
 
 #[test]
