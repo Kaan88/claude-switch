@@ -206,4 +206,25 @@ mod tests {
         let index = reopened.add_endpoint(groq("Groq"));
         assert_ne!(reopened.endpoints[index].secret(), reopened.endpoints[0].secret());
     }
+
+    #[test]
+    fn a_save_from_the_gateway_only_schema_leaves_provider_cold_waits() {
+        let t = TempDir::new("cfg-provider-waits-old");
+        let roots = t.roots();
+        put(
+            &roots.config_file(),
+            r#"{"nativeAgent":{"endpoints":[{"name":"Gateway","baseUrl":"http://gw"}]},"nativeProviders":[
+                {"name":"Groq","provider":"groq","coldMinutes":17},
+                {"name":"Second","provider":"groq","coldMinutes":41}]}"#,
+        );
+        let mut before = load(&roots);
+        before.native_agent.endpoints.retain(|e| e.provider.is_none());
+        let mut edited = before.clone();
+        edited.native_agent.endpoints[0].base_url = "http://new-gw".into();
+        save_changes(&roots, &before, &edited).unwrap();
+        let after = load(&roots);
+        assert_eq!(after.native_agent.endpoints[0].base_url, "http://new-gw");
+        assert_eq!(after.native_agent.endpoints[1].cold_minutes, Some(17));
+        assert_eq!(after.native_agent.endpoints[2].cold_minutes, Some(41));
+    }
 }
