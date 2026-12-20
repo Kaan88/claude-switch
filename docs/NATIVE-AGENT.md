@@ -126,7 +126,7 @@ input plus estimates for attempts without a count. The first estimate uses one t
 bytes. Later estimates use the last answer's input tokens per byte plus 15%. The byte count includes
 the conversation and system prompt, with an allowance for tools and request fields. The default plan
 is 540,000 tokens, with a 9,000-token margin for the next request at the planned size. The client
-checks the budget before each attempt. The endpoint supplies the actual token count after answering,
+checks the budget before each attempt and follows no redirects. The endpoint supplies the actual token count after answering,
 so an underestimate can exceed the budget. An answer without an input count stops the run. The key
 is read from the variable you name.
 

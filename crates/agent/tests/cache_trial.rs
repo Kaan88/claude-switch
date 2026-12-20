@@ -159,6 +159,19 @@ fn a_refused_request_stops_without_exposing_the_key() {
 }
 
 #[test]
+fn the_trial_does_not_follow_even_a_same_origin_redirect() {
+    let model = FakeModel::start(vec![
+        Reply::status_with(307, &[("Location", "/redirect-target")], json!({"error": "redirected"})),
+        fake::openai_turn(&["No."], &[], None),
+    ]);
+    let (rows, failed) = run(&options(&model, &["--tokens", "2000"]), &mut |_| ());
+    assert!(rows.is_empty() && failed.is_some());
+    let requests = model.requests();
+    assert!(!requests.is_empty());
+    assert!(requests.iter().all(|r| r.path == "/v1/chat/completions"));
+}
+
+#[test]
 fn the_command_line_names_the_variable_not_the_key_and_no_more_trials_than_a_run_may_make() {
     let parse = |args: &[&str]| Options::parse(args.iter().map(|a| a.to_string()), |_| None).map(|_| ());
     assert_eq!(parse(&["--key-env", "NO_SUCH"]), Err("The variable NO_SUCH is not set.".into()));
