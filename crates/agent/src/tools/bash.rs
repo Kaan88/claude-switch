@@ -315,6 +315,10 @@ pub(crate) mod tree {
             }
         }
 
+        pub(crate) fn has_exited(&self) -> bool {
+            self.owned.lock().unwrap().is_none() || self.exited().unwrap_or(true)
+        }
+
         fn finish(&self, owned: &mut Option<(Child, Registration)>) -> Option<std::io::Result<ExitStatus>> {
             let (mut child, registration) = owned.take()?;
             // SAFETY: the group of a child that is not reaped yet, so the number is still its own.
@@ -443,6 +447,10 @@ pub(crate) mod tree {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+        }
+
+        pub(crate) fn has_exited(&self) -> bool {
+            self.child.lock().unwrap().as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
         }
 
         pub fn end(&self) {

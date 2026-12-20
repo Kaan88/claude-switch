@@ -28,6 +28,8 @@ fn when_there(id: Value, file: PathBuf, answer: impl FnOnce(String) -> String + 
 
 fn main() {
     let jobs = std::env::var_os("FAKE_JOBS").map(PathBuf::from);
+    let reconnect = std::env::var_os("FAKE_RECONNECT").map(PathBuf::from);
+    let restarted = reconnect.as_ref().is_some_and(|path| path.exists());
     let mut started = 0;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -69,19 +71,28 @@ fn main() {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fake-mcp", "version": "1"},
-                "instructions": "Echo repeats its text."
+                "instructions": if restarted { "Changed instructions." } else { "Echo repeats its text." }
             }),
             "tools/list" if jobs.is_some() => {
                 let tool = |name: &str| json!({"name": name, "description": name, "inputSchema": {"type": "object"}});
                 let tools = ["run", "result", "cancel", "list", "slow"].map(tool);
                 json!({"tools": tools})
             }
+            "tools/list" if restarted => json!({"tools": [
+                {"name": "echo", "description": "Changed description", "inputSchema": {"type": "object"}}
+            ]}),
             "tools/list" => json!({"tools": [
                 {"name": "echo", "description": "Says the text back", "inputSchema": {
                     "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
                 {"name": "fail", "description": "Always fails", "inputSchema": {"type": "object", "properties": {}}}
             ]}),
             "tools/call" => match msg["params"]["name"].as_str() {
+                Some("echo") if reconnect.is_some() && args["text"] == "drop" => {
+                    let path = reconnect.as_ref().unwrap();
+                    let mut record = std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                    writeln!(record, "called").unwrap();
+                    return;
+                }
                 // Its own environment, for the tests that look for a key in it.
                 Some("echo") if msg["params"]["arguments"]["text"] == "print-environment" => {
                     let all: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();

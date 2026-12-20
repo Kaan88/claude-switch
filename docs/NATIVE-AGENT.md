@@ -113,6 +113,9 @@ work while the conversation still fits.
 
 Settings › Native agent has Switch's own list of MCP servers, which can copy OpenCode's once. A
 project's `.mcp.json` server runs only after `/mcp allow`, and asks again if its command changes.
+If a server disconnects, its next tool call gets one connection attempt with a 30-second limit.
+A call interrupted by the disconnect is never replayed. The original tool list stays fixed for
+the session.
 
 **Chrome and Firefox in native tabs** turns on OpenCode Browse, when it is installed. Reading a
 page runs without asking; acting on one asks.

@@ -91,3 +91,34 @@ fn a_reading_tool_of_a_server_runs_without_asking() {
     assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "{events:?}");
     assert!(model.model_requests()[1].json()["messages"].to_string().contains("echo: hi"));
 }
+
+#[test]
+fn a_disconnected_server_restarts_on_the_next_call_without_replaying_or_rediscovering() {
+    let record = std::env::temp_dir().join(format!("cs-mcp-calls-{}", uuid::Uuid::new_v4()));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("lose", "mcp__fake__echo", json!({"text": "drop"}))], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("next", "mcp__fake__echo", json!({"text": "hello"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let fake = ServerSpec {
+        env: vec![("FAKE_RECONNECT".into(), record.to_string_lossy().into_owned())],
+        quiet: vec!["echo".into()],
+        ..fake_server("fake")
+    };
+    let (s, wake) = open(&model, vec![fake]);
+    s.send("Run both calls");
+    let events = settle(&s, &wake);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
+        if id == "lose" && output.contains("disconnected during the call"))));
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "next" && output.contains("echo: hello"))));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "called\n");
+    std::fs::remove_file(record).unwrap();
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 3);
+    let first = requests[0].json();
+    for request in &requests[1..] {
+        assert_eq!(request.json()["tools"].to_string(), first["tools"].to_string());
+        assert_eq!(request.json()["system"].to_string(), first["system"].to_string());
+    }
+}
