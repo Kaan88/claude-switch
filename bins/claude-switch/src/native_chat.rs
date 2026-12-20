@@ -667,6 +667,7 @@ impl Inner {
     /// form for questions, else a permission card.
     fn add_ask(&mut self, session: &str, id: String, name: String, input: Value, subagent: Option<String>) {
         self.ask_revision += 1;
+        let subagent = subagent.map(|label| self.session.mask_text(&label));
         let mut input = input;
         let original = input.clone();
         self.session.mask_value(&mut input);
@@ -1443,6 +1444,13 @@ impl Inner {
                 }
             }
             for ask in &mut self.status.asks {
+                let label = match ask {
+                    Ask::Permission(card) => &mut card.subagent,
+                    Ask::Form(card) => &mut card.subagent,
+                };
+                if let Some(text) = label {
+                    *text = self.session.mask_text(text);
+                }
                 if let Ask::Form(form) = ask
                     && let Some(questions) = self.forms.get_mut(&form.key)
                 {

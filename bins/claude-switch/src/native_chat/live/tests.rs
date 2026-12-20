@@ -1068,3 +1068,23 @@ fn stop_cancels_a_deferred_title() {
     inner.stop();
     assert!(!inner.meter.title_waits.load(std::sync::atomic::Ordering::Acquire));
 }
+
+#[test]
+fn pending_child_approval_masks_its_label_across_replacement() {
+    let (dir, _folder) = scratch("approval-label");
+    let model = FakeModel::start(vec![]);
+    let (port, _) = open(&model, &dir, None);
+    let mut inner = port.inner.lock().unwrap();
+    inner.session.protect_key(&Secret::new("fixture-old"));
+    inner.drain();
+    let id = inner.session.id().to_owned();
+    inner.add_ask(&id, "ask".into(), "Bash".into(), json!({"command":"echo ok"}), Some("child fixture-old fixture-new".into()));
+    let label = |i: &Inner| match &i.status.asks[0] {
+        Ask::Permission(card) => card.subagent.clone().unwrap(),
+        _ => panic!(),
+    };
+    assert_eq!(label(&inner), "child [key removed] fixture-new");
+    inner.session.protect_key(&Secret::new("fixture-new"));
+    inner.drain();
+    assert_eq!(label(&inner), "child [key removed] [key removed]");
+}
