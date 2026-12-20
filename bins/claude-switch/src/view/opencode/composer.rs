@@ -466,7 +466,7 @@ impl Composer {
         let stacked = inner_w < left_w + right_w + 8.0;
         let toolbar_h = if stacked { 64.0 } else { 34.0 };
 
-        let bar = state_infobar(status);
+        let bar = state_infobar(status, self.native);
         let notice_h = bar.as_ref().map_or(0.0, |b| b.height(p, (inner_w - 4.0).max(0.0)).ceil() + 4.0);
         self.notice_bar = bar;
 
@@ -1783,8 +1783,13 @@ fn placeholder_for(status: &Status) -> &'static str {
     }
 }
 
-pub(super) fn state_infobar(status: &Status) -> Option<InfoBar> {
+/// The bar over the box for the connection's state. In a native tab (`native`) it speaks of the
+/// agent, and a session that could not be opened is tried again from there.
+pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
     match &status.link {
+        LinkState::Connecting if native => {
+            Some(InfoBar::new(Severity::Info, "", "Opening the native agent…").closable(false))
+        }
         LinkState::Connecting => Some(InfoBar::new(Severity::Info, "", "Connecting to OpenCode…").closable(false)),
         LinkState::NoServer { why } => {
             let reason = why.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1814,6 +1819,16 @@ pub(super) fn state_infobar(status: &Status) -> Option<InfoBar> {
         }
         LinkState::Lost => {
             Some(InfoBar::new(Severity::Warning, "", "Lost connection to OpenCode. Trying again…").closable(false))
+        }
+        LinkState::Unsupported { version, why } if native => {
+            // The native tab's session could not be opened: what went wrong, in its own words.
+            let reason = why.trim().trim_end_matches('.');
+            let body = if reason.is_empty() { "No reason was given.".to_owned() } else { reason.to_owned() };
+            Some(
+                InfoBar::new(Severity::Error, "Could not open the native agent", body)
+                    .closable(false)
+                    .action(ACT_RETRY_HISTORY, "Try again"),
+            )
         }
         LinkState::Unsupported { version, why } => {
             let reason = why.trim().trim_end_matches('.');

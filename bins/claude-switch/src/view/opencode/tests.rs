@@ -3105,7 +3105,7 @@ mod history {
         }
         check_blocked(&mut pane);
         assert_eq!(pane.attach().unsent, attach.unsent);
-        let bar = super::super::composer::state_infobar(&pane.status).unwrap();
+        let bar = super::super::composer::state_infobar(&pane.status, false).unwrap();
         assert!(bar.message().contains("no longer exists on this server"));
         let reads = |requests: &[crate::opencode_chat::fake_server::RecordedRequest]| {
             requests.iter().filter(|r| r.path == path || r.path == messages).count()
@@ -3137,6 +3137,48 @@ mod history {
     #[test]
     fn deleted_messages_keep_work_until_retry() {
         deleted_session("/message");
+    }
+
+    /// A native tab whose session could not be opened says what went wrong in its own words, with
+    /// Try again: not OpenCode's words for an unsupported version, nor a terminal button.
+    #[test]
+    fn a_native_tab_that_could_not_open_says_why_and_tries_again() {
+        let dir = Scratch::created("native-failed");
+        let port = FakePort::new();
+        port.push_status(Status {
+            link: LinkState::Unsupported { version: "native".into(), why: "The endpoint is gone.".into() },
+            ..Status::default()
+        });
+        let mut pane = OpenCodePane::with_attach(
+            Box::new(port.clone()),
+            Attach { folder: dir.to_path_buf(), ..Default::default() },
+            Default::default(),
+        );
+        pane.set_native();
+        assert!(
+            matches!(&pane.status.link, LinkState::Unsupported { version, why } if version == "native" && why == "The endpoint is gone."),
+            "{:?}",
+            pane.status.link
+        );
+        let bar = super::super::composer::state_infobar(&pane.status, true).unwrap();
+        assert_eq!((bar.title(), bar.message()), ("Could not open the native agent", "The endpoint is gone"));
+        let opencode = super::super::composer::state_infobar(&pane.status, false).unwrap();
+        assert!(opencode.message().contains("OpenCode native is not supported"), "OpenCode's words stay its own");
+        let now = Instant::now();
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(900, 700);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.draw(&mut p, &dark_pal(), Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
+        let again = pane.composer.notice_action_rect(&mut p, super::super::composer::ACT_RETRY_HISTORY).unwrap();
+        assert!(
+            pane.composer.notice_action_rect(&mut p, super::super::composer::TEST_OPEN_TERMINAL_ID).is_none(),
+            "no terminal button"
+        );
+        click(&mut pane, again, now);
+        assert!(
+            matches!(port.take_commands().as_slice(), [Command::RetryHistory]),
+            "Try again asks for the opening again"
+        );
     }
 
     #[test]

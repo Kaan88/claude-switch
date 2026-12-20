@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A native tab whose session could not be opened says what went wrong, with Try again. It showed the words for an unsupported OpenCode version and a button to open a terminal.
 - Headless jobs say on stderr what was cut or left out of their instructions. The events on stdout are as before.
 - Native tabs read the global instructions and the project's instructions each within three seconds. A slow project folder no longer takes the global ones down: a part that takes too long is left out on its own and said so. A file that was left out, then sent, then left out again is said again.
 - Native tabs keep their starting instructions when changing effort or allowing an MCP server. Tabs open in the background, report unavailable instruction files, and show every instruction notice and /mcp entry in the chat. Headless jobs use the same instructions and skills.
