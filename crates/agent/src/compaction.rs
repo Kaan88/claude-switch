@@ -181,9 +181,11 @@ fn replay_from(before: &[Message], summary: &str) -> usize {
     before.len()
 }
 
-/// Steering belongs with the preceding exchange. Always keep the newest batch.
+/// Steering belongs with the preceding exchange. Always keep the newest batch. A notice of
+/// background work is never kept: what no answer followed is told again after the summary
+/// (`news::scan`), so the model reads each end once.
 fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize) -> Vec<(usize, Message)> {
-    let mut messages = before.iter().enumerate().rev().filter(|(_, m)| visible(m));
+    let mut messages = before.iter().enumerate().rev().filter(|(_, m)| visible(m) && !crate::news::is_news(m));
     let batches = std::iter::from_fn(|| {
         let mut batch = Vec::new();
         let mut pending = std::collections::HashSet::new();
@@ -349,8 +351,34 @@ pub(crate) fn legacy_continuation(m: &Message) -> bool {
         && m.as_concat_text().starts_with("Your context was compacted.")
 }
 
-fn recent_tokens(point: Option<u64>) -> usize {
+/// The tokens of recent messages the model keeps reading after a summary.
+pub(crate) fn recent_tokens(point: Option<u64>) -> usize {
     point.map_or(15_000, |n| (n / 4).min(15_000) as usize)
+}
+
+/// The messages before the summary at `at` that the model keeps reading after it: where they
+/// are in the conversation. [`projected`] sends the same; the ledger (`news::scan_kept`) reads
+/// the places to know what the model was told of.
+pub(crate) fn retained(messages: &[Message], at: usize, tokens: usize) -> Vec<usize> {
+    kept_before(messages, at, tokens).messages.into_iter().map(|(at, _)| at).collect()
+}
+
+/// What [`retained`] keeps, with what else the projection needs of the same summary.
+struct Kept {
+    messages: Vec<(usize, Message)>,
+    /// The first of the user's messages a legacy handover repeats word for word.
+    replay: usize,
+    /// Main stored a full handover followed by a private continuation: keep the archived
+    /// messages intact for undo and future markers.
+    legacy: bool,
+}
+
+fn kept_before(messages: &[Message], at: usize, tokens: usize) -> Kept {
+    let before = &messages[..at];
+    let legacy = messages.get(at + 1).is_some_and(legacy_continuation);
+    let verbatim = if legacy { messages[at].as_concat_text() } else { String::new() };
+    let replay = replay_from(before, &verbatim);
+    Kept { messages: tail(before, tokens, &verbatim, replay), replay, legacy }
 }
 
 pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor) -> Option<Conversation> {
@@ -359,12 +387,7 @@ pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor)
     let tokens = recent_tokens(point);
     let mut note = messages[at].clone();
     let before = &messages[..at];
-    // Main stored a full handover followed by a private continuation.
-    // Keep the archived messages intact for undo and future markers.
-    let legacy = messages.get(at + 1).is_some_and(legacy_continuation);
-    let verbatim = if legacy { note.as_concat_text() } else { String::new() };
-    let replay = replay_from(before, &verbatim);
-    let mut kept = tail(before, tokens, &verbatim, replay);
+    let Kept { messages: mut kept, replay, legacy } = kept_before(messages, at, tokens);
     let cut = kept.first().map_or(at, |(i, _)| *i);
     let recall = note.metadata.operation_note("native", "recall") == Some(&serde_json::Value::Bool(true));
     let mut extra = local(before, cut, tokens * 2, recall, replay, redact);
@@ -393,12 +416,29 @@ pub(crate) fn projected(c: &Conversation, point: Option<u64>, redact: &Redactor)
     let mut out = vec![note];
     out.extend(kept.into_iter().map(|(_, m)| m));
     out.extend_from_slice(&messages[at + 1 + usize::from(legacy)..]);
+    if !redact.is_empty() {
+        // Fail closed if a value cannot round-trip after removing a key.
+        out = evidence::clean(redact, &out).unwrap_or_else(|_| vec![Message::user().with_text("[redacted]")]);
+    }
     Some(Conversation::new_unvalidated(out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_hides_both_the_previous_key_and_its_replacement() {
+        let old = crate::Secret::new("old-fixture");
+        let new = crate::Secret::new("new-fixture");
+        let mut c = Conversation::new_unvalidated([Message::user().with_text("old-fixture")]);
+        let config = crate::Config::new(crate::Format::Anthropic, "", Default::default(), "test");
+        c.push(marker(&c, &"new-fixture".into(), &config));
+        let view = projected(&c, Some(4000), &Redactor::new(&old).and(&new)).unwrap();
+        let text = serde_json::to_string(view.messages()).unwrap();
+        assert!(!text.contains("old-fixture") && !text.contains("new-fixture"));
+        assert!(text.contains("[key removed]"));
+    }
 
     #[test]
     fn dropped_calls_name_the_file_in_the_projection_only() {

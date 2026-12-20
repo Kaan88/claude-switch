@@ -5,6 +5,7 @@
 //! for. Messages the user never sees, and changes to earlier messages, are records of a type of our
 //! own (`native-agent`) that the transcript reader skips.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -19,16 +20,38 @@ use serde_json::{Value, json};
 
 /// Our own record type: hidden messages and changes to earlier messages.
 pub const OWN_TYPE: &str = "native-agent";
+const FORK_PREFIX: &str = "fork-prefix";
+
+pub(crate) fn mark_fork_prefix(conversation: &mut Conversation) {
+    for message in conversation.messages_mut() {
+        if let Some(inference) = &mut message.metadata.inference {
+            inference.provider_session_id = None;
+        }
+        message.metadata.set_operation_note(FORK_PREFIX, "inherited", json!(true));
+    }
+}
+
+pub(crate) fn inherited(message: &Message) -> bool {
+    message.metadata.operation_note(FORK_PREFIX, "inherited").and_then(Value::as_bool) == Some(true)
+}
+
+use crate::tools::shells::Record;
 
 pub struct History {
+    pub(crate) work: Mutex<Vec<Record>>,
+    pub(crate) users: std::sync::atomic::AtomicU64,
     path: PathBuf,
     session_id: String,
     cwd: String,
     model: String,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
-    /// Takes the endpoint's key out of whatever is written (an error text may repeat it).
-    redactor: crate::redact::Redactor,
+    /// The notices about instruction files already shown in this session, by their keys.
+    told: Mutex<Vec<String>>,
+    /// Takes the endpoint's keys out of whatever is written (an error text may repeat one).
+    /// Shared with the session, which adds each key it takes; the same one stays through a
+    /// writer taken over or replaced, so a key used before stays out.
+    redactor: Arc<Mutex<crate::redact::Redactor>>,
     /// Writing a record that holds this fails, for tests.
     #[cfg(any(test, feature = "fake"))]
     pub(crate) broken: Mutex<Option<String>>,
@@ -38,16 +61,20 @@ struct State {
     writer: Writer,
     file: File,
     parent: Option<String>,
-    /// The start and expected end of our failed append.
-    partial_at: Option<(u64, FileEnd)>,
+    submissions: HashSet<String>,
     end: Option<FileEnd>,
+    /// The expected end after our own failed append and its separating newline.
+    separated: Option<FileEnd>,
+    /// The current turn's model calls that came without a count, since the last one that had a
+    /// count, as the file has them when it was read ([`History::uncounted`]).
+    uncounted: u32,
 }
 
 // Use the same OS lock and writer transfer as #173, on the sidecar shared with headless.
 #[derive(Clone)]
 pub struct LockedWriter {
     path: PathBuf,
-    lock: Option<Arc<WriterFile>>,
+    _lock: Option<Arc<WriterFile>>,
 }
 
 struct WriterFile {
@@ -74,7 +101,13 @@ impl LockedWriter {
         }
         // Never unlink this file. Two programs could then lock different files for one session.
         let sidecar = path.with_extension("lock");
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(sidecar)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sidecar)
+            .map_err(|error| io::Error::new(error.kind(), format!("Cannot open the session lock: {error}")))?;
         match lock(&file) {
             Ok(()) => {
                 let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
@@ -83,7 +116,7 @@ impl LockedWriter {
                     owner.push_str(&format!(" on {host}"));
                 }
                 let _ = file.set_len(0).and_then(|()| file.write_all(owner.as_bytes()));
-                Ok(Self { path: path.into(), lock: Some(Arc::new(WriterFile { _file: file })) })
+                Ok(Self { path: path.into(), _lock: Some(Arc::new(WriterFile { _file: file })) })
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let mut owner = String::new();
@@ -94,7 +127,7 @@ impl LockedWriter {
                     format!("This session is in use by another writer{detail}. Try again after it closes."),
                 ))
             }
-            Err(e) if locking_unsupported(&e) => Ok(Self { path: path.into(), lock: None }),
+            Err(e) if locking_unsupported(&e) => Ok(Self { path: path.into(), _lock: None }),
             Err(e) => Err(e),
         }
     }
@@ -209,13 +242,29 @@ impl FileEnd {
         let mut line = Vec::new();
         while end.len < len {
             line.clear();
-            if reader.by_ref().take(1024 * 1024).read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+            if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
                 return Ok(None);
             }
-            let Ok(record) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
+            if line.iter().all(u8::is_ascii_whitespace) {
+                end.advance(&line);
+                continue;
+            }
+            let record = match serde_json::from_slice::<Value>(&line) {
+                Ok(record) => record,
+                Err(_) if torn(&line) => {
+                    end.advance(&line);
+                    continue;
+                }
+                Err(_) => return Ok(None),
+            };
+            // A record that changes no message of the conversation: a title, a note on one, which
+            // instruction notices were told, or background work of the ledger.
+            let bookkeeping = (matches!(record["op"].as_str(), Some("note" | "told" | "untold"))
+                && parse(&record).is_some())
+                || (record["op"] == "work" && record["item"].is_object());
             let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
                 || (record["type"] == OWN_TYPE
-                    && (record["op"] == "note" || !claude_switch_core::transcript::native_record_at(&record, end.len)));
+                    && (!claude_switch_core::transcript::native_record_at(&record, end.len) || bookkeeping));
             if !harmless {
                 return Ok(None);
             }
@@ -230,27 +279,27 @@ fn moved() -> io::Error {
 }
 
 impl State {
+    fn separate_tail(&mut self) -> io::Result<()> {
+        let end = FileEnd::read(&mut self.file)?;
+        if end.tail.last().is_some_and(|b| *b != b'\n') {
+            // An older writer may be appending concurrently. Only append to the file.
+            self.file.write_all(b"\n")?;
+        }
+        if let Some(separated) = self.separated.take()
+            && self.file.metadata()?.len() >= separated.len
+            && FileEnd::read_at(&mut self.file, separated.len)? == separated
+        {
+            self.end = Some(separated);
+        }
+        Ok(())
+    }
+
     fn append(&mut self, bytes: &[u8], replacing: bool, broken: bool) -> io::Result<()> {
         if !replacing && let Some(end) = &self.end {
             self.end = end.with_metadata(&mut self.file)?;
         }
-        if replacing && self.end.is_none() {
-            return Err(moved());
-        }
-        let mut start = match &self.end {
-            Some(end) => end.clone(),
-            None => FileEnd::read(&mut self.file)?,
-        };
-        if !replacing && bytes != b"\n" && start.tail.last().is_some_and(|b| *b != b'\n') {
-            // Another writer's torn line must not absorb this record.
-            self.file.write_all(b"\n")?;
-            start.advance(b"\n");
-            if let Some(end) = &mut self.end {
-                end.advance(b"\n");
-            }
-        }
         let mut remaining = if broken { &bytes[..bytes.len() / 2] } else { bytes };
-        let len = remaining.len();
+        let attempted = remaining.len();
         let result = (|| {
             while !remaining.is_empty() {
                 match self.file.write(remaining) {
@@ -263,11 +312,14 @@ impl State {
             if broken { Err(io::Error::other("the disk is full")) } else { self.file.flush() }
         })();
         if let Err(error) = result {
-            let written = len - remaining.len();
-            if written > 0 {
-                let at = start.len;
-                start.advance(&bytes[..written]);
-                self.partial_at = Some((at, start));
+            let written = attempted - remaining.len();
+            if written > 0
+                && written < bytes.len()
+                && let Some(mut separated) = self.end.clone()
+            {
+                separated.advance(&bytes[..written]);
+                separated.advance(b"\n");
+                self.separated = Some(separated);
             }
             return Err(error);
         }
@@ -284,15 +336,74 @@ impl State {
 }
 
 impl History {
+    /// Copies the journal up to the selected prompt, using the history as it was when that
+    /// prompt arrived. A later compaction or undo must not rewrite the new session's prefix.
+    pub fn fork_before(source: &Path, target: &Path, session: &str, prompt: &str) -> io::Result<()> {
+        let mut input = BufReader::new(File::open(source)?);
+        let dir = target.parent().ok_or_else(|| io::Error::other("The fork has no history folder."))?;
+        std::fs::create_dir_all(dir)?;
+        let temporary = dir.join(format!(".fork-{}.tmp", uuid::Uuid::new_v4()));
+        let mut output = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let result = (|| {
+            let mut line = Vec::new();
+            let mut offset = 0;
+            loop {
+                line.clear();
+                let read = input.read_until(b'\n', &mut line)? as u64;
+                if read == 0 {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "The prompt is no longer in the journal."));
+                }
+                let at = offset;
+                offset += read;
+                let Ok(mut record) = serde_json::from_slice::<Value>(&line) else { continue };
+                let kind = record["type"].as_str();
+                if kind == Some("user") && record["native"]["id"].as_str() == Some(prompt) {
+                    break;
+                }
+                if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
+                    continue;
+                }
+                // A replacement counts only at the byte it was written for. Read as it was here,
+                // it is read so in the fork: at its new place, or not at all.
+                if let Some(written_for) = record["replacesAt"].as_u64() {
+                    if written_for != at {
+                        continue;
+                    }
+                    record["replacesAt"] = json!(output.stream_position()?);
+                }
+                record["sessionId"] = json!(session);
+                serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+            }
+            serde_json::to_writer(&mut output, &json!({"type": OWN_TYPE, "op": FORK_PREFIX, "sessionId": session}))
+                .map_err(io::Error::other)?;
+            output.write_all(b"\n")?;
+            output.sync_all()
+        })();
+        drop(output);
+        // Publish only a complete fork, and refuse a destination already claimed by another tab.
+        let result = result.and_then(|()| std::fs::hard_link(&temporary, target));
+        let _ = std::fs::remove_file(temporary);
+        result
+    }
+
     /// Reads the conversation, opening read-only if another writer owns the file. Only the
     /// writer may create the file or separate a line cut short by a crash from the next record.
-    pub fn open(path: &Path, session_id: &str, cwd: &Path, model: &str) -> io::Result<(History, Conversation)> {
+    pub fn open(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        redactor: crate::redact::Redactor,
+    ) -> io::Result<(History, Conversation)> {
         match LockedWriter::acquire(path) {
-            Ok(writer) => Self::with_writer(path, session_id, cwd, model, writer),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                Self::open_locked(path, session_id, cwd, model, Writer::Busy(error.to_string()))
+            Ok(writer) => Self::with_writer(path, session_id, cwd, model, writer, redactor),
+            Err(error) => {
+                match Self::open_locked(path, session_id, cwd, model, Writer::Busy(error.to_string()), redactor) {
+                    Err(read) if read.kind() == io::ErrorKind::NotFound => Err(error),
+                    other => other,
+                }
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -302,11 +413,12 @@ impl History {
         cwd: &Path,
         model: &str,
         writer: LockedWriter,
+        redactor: crate::redact::Redactor,
     ) -> io::Result<(History, Conversation)> {
         if path != writer.path {
             return Err(io::Error::other("The writer belongs to a different session file."));
         }
-        Self::open_locked(path, session_id, cwd, model, Writer::Active(writer))
+        Self::open_locked(path, session_id, cwd, model, Writer::Active(writer), redactor)
     }
 
     fn open_locked(
@@ -315,8 +427,12 @@ impl History {
         cwd: &Path,
         model: &str,
         writer: Writer,
+        redactor: crate::redact::Redactor,
     ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
+        if active {
+            crate::tools::shells::archive::prune(path);
+        }
         let mut file = if active {
             // Older writers can still append without the lock. The OS must choose EOF at write time.
             OpenOptions::new().read(true).append(true).create(true).open(path)?
@@ -324,19 +440,29 @@ impl History {
             File::open(path)?
         };
         let end = FileEnd::read(&mut file)?;
-        let (conversation, parent, torn, title) = read(&mut file, active)?;
-        let mut state = State { writer, file, parent, end: Some(end), partial_at: None };
-        if torn && active {
-            state.append(b"\n", false, false)?;
+        let mut work = Vec::new();
+        let mut users = 0;
+        let LoadedHistory { conversation, parent, submissions, title, complete, uncounted, told } =
+            read(&mut file, &mut work, &mut users, path, active)?;
+        let mut state =
+            State { writer, file, parent, submissions, end: complete.then(|| end.clone()), separated: None, uncounted };
+        if active {
+            state.separate_tail()?;
+            if complete {
+                state.end = end.with_metadata(&mut state.file)?;
+            }
         }
         let history = History {
+            work: Mutex::new(work),
+            users: users.into(),
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
             state: Mutex::new(state),
             title: Mutex::new(title),
-            redactor: Default::default(),
+            told: Mutex::new(told),
+            redactor: Arc::new(Mutex::new(redactor)),
             #[cfg(any(test, feature = "fake"))]
             broken: Default::default(),
         };
@@ -347,9 +473,28 @@ impl History {
         self.state.lock().unwrap().writer.check()
     }
 
+    pub fn has_submission(&self, id: &str) -> bool {
+        self.state.lock().unwrap().submissions.contains(id)
+    }
+
+    /// A reader may have received saved work from another window since opening the file.
+    pub fn refresh_submissions(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.writer, Writer::Busy(_)) {
+            let mut file = File::open(&self.path)?;
+            if let Some(old) = &state.end
+                && old.with_metadata(&mut file)?.is_some()
+            {
+                return Ok(());
+            }
+            let (mut work, mut users) = (Vec::new(), 0);
+            state.submissions.extend(read(&mut file, &mut work, &mut users, &self.path, false)?.submissions);
+        }
+        Ok(())
+    }
+
     pub(crate) fn take_writer(
         &self,
-        key: &crate::Secret,
         recover: impl FnOnce(&History, &mut Conversation) -> anyhow::Result<()>,
     ) -> anyhow::Result<Option<Conversation>> {
         let mut old = self.state.lock().unwrap();
@@ -359,12 +504,22 @@ impl History {
             Writer::Busy(_) => {}
         }
         let writer = LockedWriter::acquire(&self.path)?;
-        let (history, mut conversation) =
-            Self::with_writer(&self.path, &self.session_id, Path::new(&self.cwd), &self.model, writer)?;
-        let history = history.without_key(key);
+        let (history, mut conversation) = Self::with_writer(
+            &self.path,
+            &self.session_id,
+            Path::new(&self.cwd),
+            &self.model,
+            writer,
+            Default::default(),
+        )?;
+        // The keys used before stay out: the file keeps the redactor it shares with its session.
+        let history = history.keeping_out(self.redactor.clone());
         recover(&history, &mut conversation)?;
+        self.users.store(history.users.into_inner(), std::sync::atomic::Ordering::Release);
+        *self.work.lock().unwrap() = history.work.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
+        *self.told.lock().unwrap() = history.told.into_inner().unwrap();
         Ok(Some(conversation))
     }
 
@@ -372,12 +527,22 @@ impl History {
         &self,
         model: &str,
         cwd: &Path,
+        redactor: crate::redact::Redactor,
         replace: impl FnOnce(History, Conversation) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut old = self.state.lock().unwrap();
         old.writer.check()?;
         let Writer::Active(writer) = &old.writer else { unreachable!() };
-        let (history, conversation) = Self::with_writer(&self.path, &self.session_id, cwd, model, writer.clone())?;
+        let expected =
+            old.end.as_ref().ok_or_else(moved)?.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;
+        let (history, conversation) =
+            Self::with_writer(&self.path, &self.session_id, cwd, model, writer.clone(), redactor.clone())?;
+        if history.state.lock().unwrap().end.as_ref() != Some(&expected) {
+            return Err(moved().into());
+        }
+        // The keys used before stay out under the new model, and the one given now from here on.
+        self.redactor.lock().unwrap().also(&redactor);
+        let history = history.keeping_out(self.redactor.clone());
         let new = replace(history, conversation)?;
         old.writer = Writer::Closed;
         Ok(new)
@@ -387,43 +552,86 @@ impl History {
         self.state.lock().unwrap().writer = Writer::Closed;
     }
 
-    /// Keeps `key` out of every record written from here on.
-    pub fn without_key(mut self, key: &crate::Secret) -> History {
-        self.redactor = crate::redact::Redactor::new(key);
+    /// Whether the notice `key` was shown in this session before.
+    pub fn told(&self, key: &str) -> bool {
+        self.told.lock().unwrap().iter().any(|k| k == key)
+    }
+
+    /// Every notice shown in this session before, by its key.
+    pub fn told_keys(&self) -> Vec<String> {
+        self.told.lock().unwrap().clone()
+    }
+
+    /// Remembers that the notices `keys` were shown.
+    pub fn set_told(&self, keys: Vec<String>) -> io::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let record = json!({"type": OWN_TYPE, "op": "told", "timestamp": now(), "sessionId": self.session_id,
+                            "keys": keys});
+        self.write(&mut self.state.lock().unwrap(), record, false)?;
+        self.told.lock().unwrap().extend(keys);
+        Ok(())
+    }
+
+    /// Forgets that the notices `keys` were shown, so that one that comes again is told again.
+    pub fn untold(&self, keys: Vec<String>) -> io::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let record = json!({"type": OWN_TYPE, "op": "untold", "timestamp": now(), "sessionId": self.session_id,
+                            "keys": keys});
+        self.write(&mut self.state.lock().unwrap(), record, false)?;
+        let mut told = self.told.lock().unwrap();
+        told.retain(|k| !keys.contains(k));
+        Ok(())
+    }
+
+    /// Keeps `key` out of every record written from here on, whoever holds the file.
+    pub(crate) fn protect(&self, key: &crate::Secret) {
+        self.redactor.lock().unwrap().add(key);
+    }
+
+    /// What the file keeps out, to add to from a session that shares the file.
+    pub(crate) fn shared(&self) -> Arc<Mutex<crate::redact::Redactor>> {
+        self.redactor.clone()
+    }
+
+    /// Writes with `redactor` from here on, shared with whoever holds it.
+    pub(crate) fn keeping_out(mut self, redactor: Arc<Mutex<crate::redact::Redactor>>) -> History {
+        self.redactor = redactor;
         self
     }
 
-    fn write(&self, state: &mut State, mut record: Value, replacing: bool) -> io::Result<()> {
+    pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
         state.writer.check()?;
-        if let Some((at, written)) = &state.partial_at {
-            // The append handle cannot truncate on Windows. Only remove a tail that is still ours.
-            let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-            let current = FileEnd::read(&mut file)?;
-            if current != FileEnd::read(&mut state.file)? {
-                return Err(moved());
-            }
-            if current == *written {
-                if matches!(&state.writer, Writer::Active(writer) if writer.lock.is_some()) {
-                    file.set_len(*at)?;
-                } else if let Some(end) = &mut state.end {
-                    // A different writer could append at any time without a working lock.
-                    // Leave this fragment in place and start the retry on its own line.
-                    *end = written.clone();
-                }
-            } else if let Some(end) = &state.end {
-                // An opener can finish the torn line before adding metadata or a new message.
-                // Account for our own fragment and its newline, then check everything after it.
-                let mut separated = written.clone();
-                separated.advance(b"\n");
-                state.end =
-                    if current.len >= separated.len && end.len == *at && FileEnd::read_at(&mut file, *at)? == *end {
-                        separated.with_metadata(&mut file)?
-                    } else {
-                        None
-                    };
-            }
-            state.partial_at = None;
+        let mut record = json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item});
+        // Masked with every key the session has used: the redactor is the one it shares.
+        let redactor = self.redactor.lock().unwrap().clone();
+        if let (Some(archive), Some(name)) = (&item.archive, &item.file)
+            && !archive.save(&self.path, name, &redactor)
+        {
+            record["item"]["file"] = Value::Null;
         }
+        if let Value::String(output) = &mut record["item"]["output"] {
+            redactor.output(output);
+        }
+        self.write(&mut state, record, false)
+    }
+
+    fn write(&self, state: &mut State, record: Value, replacing: bool) -> io::Result<()> {
+        self.write_prefixed(state, None, record, replacing)
+    }
+    fn write_prefixed(
+        &self,
+        state: &mut State,
+        mut prefix: Option<Value>,
+        mut record: Value,
+        replacing: bool,
+    ) -> io::Result<()> {
+        state.writer.check()?;
+        state.separate_tail()?;
         if replacing {
             let end = state.end.as_ref().ok_or_else(moved)?;
             let end = end.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;
@@ -435,11 +643,22 @@ impl History {
             state.end = Some(end);
         }
         #[cfg(any(test, feature = "fake"))]
-        let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
+        let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| {
+            record.to_string().contains(b) || prefix.as_ref().is_some_and(|p| p.to_string().contains(b))
+        });
         #[cfg(not(any(test, feature = "fake")))]
         let broken = false;
-        self.redactor.json(&mut record);
-        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        let mut line = Vec::new();
+        {
+            let redactor = self.redactor.lock().unwrap();
+            redactor.json(&mut record);
+            if let Some(first) = &mut prefix {
+                redactor.json(first);
+                serde_json::to_writer(&mut line, first).map_err(io::Error::other)?;
+                line.push(b'\n');
+            }
+        }
+        serde_json::to_writer(&mut line, &record).map_err(io::Error::other)?;
         line.push(b'\n');
         state.append(&line, replacing, broken)
     }
@@ -476,13 +695,41 @@ impl History {
         }
     }
 
+    /// Of the current turn's model calls, how many came without a count since the last one that
+    /// had a count, as the file had them when it was last read. For a session opened again while
+    /// its calls wait for an answer: the turn goes on, and the gateway's sum over it is still
+    /// shared out over its calls.
+    pub fn uncounted(&self) -> u32 {
+        self.state.lock().unwrap().uncounted
+    }
+
     /// One whole message, with the usage of the model call that wrote it, if any.
     pub fn message(&self, message: &Message, usage: Option<&ProviderUsage>) -> io::Result<()> {
+        self.prefixed(None, message, usage)
+    }
+
+    /// A notice released by a user prompt and that prompt share a single
+    /// append and retry boundary. Never publish the notice alone on failure.
+    pub(crate) fn prefixed(
+        &self,
+        notice: Option<&Message>,
+        message: &Message,
+        usage: Option<&ProviderUsage>,
+    ) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        let first = notice.map(|_| uuid::Uuid::new_v4().to_string());
         let uuid = uuid::Uuid::new_v4().to_string();
-        let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        self.write(&mut state, record, message.is_compaction_summary())?;
+        let prefix = notice.zip(first.as_deref()).map(|(m, id)| {
+            let mut record = self.record(m, None, id, state.parent.as_deref());
+            record["before"] = json!(uuid);
+            record
+        });
+        let record = self.record(message, usage, &uuid, first.as_deref().or(state.parent.as_deref()));
+        self.write_prefixed(&mut state, prefix, record, message.is_compaction_summary())?;
         state.parent = Some(uuid);
+        if let Some(id) = submission_id(message) {
+            state.submissions.insert(id.to_owned());
+        }
         Ok(())
     }
 
@@ -549,7 +796,7 @@ impl History {
             if let Some(id) = &message.id {
                 body["id"] = json!(id);
             }
-            if let Some(u) = usage {
+            if let Some(u) = usage.filter(|u| crate::event::counted(u)) {
                 body["usage"] = claude_usage(u);
             }
         }
@@ -558,6 +805,10 @@ impl History {
             "sessionId": self.session_id, "cwd": self.cwd, "isSidechain": false, "userType": "external",
             "version": "claude-switch-native", "message": body, "native": native,
         });
+        if crate::news::shown(message).is_some() {
+            // As Claude Code marks one: Switch's readers do not take it for the user's words.
+            record["origin"] = json!({"kind": "task-notification"});
+        }
         if error {
             record["isApiErrorMessage"] = json!(true);
         }
@@ -593,16 +844,22 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Claude Code counts input without the cached part; oi-kit counts it all.
+/// Claude Code counts input without the cached part; oi-kit counts it all. A cache count the
+/// endpoint did not give is left out, not written as none.
 fn claude_usage(u: &ProviderUsage) -> Value {
     let n = |v: Option<i64>| v.unwrap_or(0).max(0);
     let (read, write) = (n(u.usage.cache_read_input_tokens), n(u.usage.cache_write_input_tokens));
-    json!({
+    let mut out = json!({
         "input_tokens": (n(u.usage.input_tokens) - read - write).max(0),
-        "cache_read_input_tokens": read,
-        "cache_creation_input_tokens": write,
         "output_tokens": n(u.usage.output_tokens),
-    })
+    });
+    if u.usage.cache_read_input_tokens.is_some() {
+        out["cache_read_input_tokens"] = json!(read);
+    }
+    if u.usage.cache_write_input_tokens.is_some() {
+        out["cache_creation_input_tokens"] = json!(write);
+    }
+    out
 }
 
 /// The block in Claude Code's shape, when it has one and maps back to the same content.
@@ -683,6 +940,7 @@ enum Line {
     Cut(String),
     Message(Message),
     Change(ConversationEffect),
+    ForkPrefix,
     Other,
 }
 
@@ -693,7 +951,10 @@ fn parse(record: &Value) -> Option<Line> {
         }
         let s = |k: &str| record[k].as_str().map(str::to_string);
         let change = match record["op"].as_str()? {
+            // The headless writer records the folder before announcing the session.
+            "start" if s("sessionId").is_some() && s("cwd").is_some() => return Some(Line::Other),
             "cut" => return Some(Line::Cut(s("before")?)),
+            FORK_PREFIX => return Some(Line::ForkPrefix),
             "replace" => {
                 ConversationEffect::ReplaceConversation(serde_json::from_value(record["conversation"].clone()).ok()?)
             }
@@ -712,7 +973,9 @@ fn parse(record: &Value) -> Option<Line> {
                 user_visible: record["user_visible"].as_bool()?,
                 agent_visible: record["agent_visible"].as_bool()?,
             },
-            _ => return Some(Line::Other),
+            // Which instruction notices were shown: no message of the conversation.
+            "told" | "untold" if record["keys"].is_array() => return Some(Line::Other),
+            _ => return None,
         };
         return Some(Line::Change(change));
     }
@@ -736,17 +999,59 @@ fn parse(record: &Value) -> Option<Line> {
     serde_json::from_value(Value::Object(native)).ok().map(Line::Message)
 }
 
-/// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
-/// file ends in a line cut short.
-fn read(file: &mut File, writer: bool) -> io::Result<(Conversation, Option<String>, bool, Option<String>)> {
+/// What [`read`] gives back: the visible conversation, the last record's uuid, the submission
+/// ids the file recorded, the title, whether every record was understood, and the current turn's
+/// model calls that came without a count.
+struct LoadedHistory {
+    conversation: Conversation,
+    parent: Option<String>,
+    submissions: HashSet<String>,
+    title: Option<String>,
+    complete: bool,
+    uncounted: u32,
+    /// The notices about instruction files shown before, by their keys.
+    told: Vec<String>,
+}
+
+pub(crate) fn submission_id(message: &Message) -> Option<&str> {
+    // The program's notice of background work is not a submission of the user's.
+    if message.role == Role::User && !message.is_tool_response() && !crate::news::is_news(message) {
+        message.id.as_deref()
+    } else {
+        None
+    }
+}
+
+fn torn(line: &[u8]) -> bool {
+    // IgnoredAny validates JSON using serde_json's iterative scanner, with no nested Value
+    // to deserialize or drop. Validate UTF-8 separately for strings the scanner skips.
+    !std::str::from_utf8(line).is_ok_and(|text| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok())
+}
+
+/// Reads the visible conversation and records whether replay omitted any unreadable work.
+fn read(
+    file: &mut File,
+    work: &mut Vec<Record>,
+    users: &mut u64,
+    path: &Path,
+    writer: bool,
+) -> io::Result<LoadedHistory> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
-    let mut torn = false;
+    // Replacements (including a committed undo) can remove prompts from the visible history.
+    let mut submissions = HashSet::new();
+    // A notice of background work written before the message that releases it, to pair on a
+    // short write.
+    let mut prefix: Option<(String, Message)> = None;
     let (mut custom, mut ai) = (None, None);
+    // Whether each message's answer kept a count, as the conversation grows.
+    let mut counted: Vec<bool> = Vec::new();
     let mut line = Vec::new();
     let mut offset = 0;
+    let mut understood = true;
+    let mut told: Vec<String> = Vec::new();
     loop {
         line.clear();
         let start = offset;
@@ -758,16 +1063,17 @@ fn read(file: &mut File, writer: bool) -> io::Result<(Conversation, Option<Strin
         if !complete && !writer {
             break;
         }
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
-            if !complete {
-                torn = true;
-            }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
-        };
-        if !complete {
-            // Whole JSON but no line end: still a record, the next one needs its own line.
-            torn = true;
         }
+        let mut record = match serde_json::from_slice::<Value>(&line) {
+            Ok(record) if record.is_object() => record,
+            Err(_) if torn(&line) => continue,
+            _ => {
+                understood = false;
+                continue;
+            }
+        };
         if !claude_switch_core::transcript::native_record_at(&record, start) {
             continue;
         }
@@ -779,43 +1085,269 @@ fn read(file: &mut File, writer: bool) -> io::Result<(Conversation, Option<Strin
             (Some("ai-title"), _, Some(t)) => ai = Some(t.to_owned()),
             _ => {}
         }
+        if record["type"] == OWN_TYPE && record["op"] == "work" {
+            let mut item: Record = serde_json::from_value(record["item"].take()).map_err(io::Error::other)?;
+            if let Some(name) = &item.file {
+                item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
+            }
+            work.push(item);
+            continue;
+        }
+        if record["type"] == OWN_TYPE && record["op"] == "told" {
+            told.extend(record["keys"].as_array().into_iter().flatten().filter_map(|k| Some(k.as_str()?.to_owned())));
+        }
+        if record["type"] == OWN_TYPE && record["op"] == "untold" {
+            let passed: Vec<&str> =
+                record["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+            told.retain(|k| !passed.contains(&k.as_str()));
+        }
         match parse(&record) {
-            Some(Line::Message(m)) => conversation.push(m),
+            Some(Line::Message(m)) => {
+                // A short write can leave a whole notice and only half of the submission that
+                // releases it. Ignore that prefix.
+                if let Some((id, notice)) = prefix.take()
+                    && record["uuid"].as_str() == Some(&id)
+                {
+                    conversation.push(notice);
+                    counted.push(false);
+                }
+                if let Some(id) = record["before"].as_str()
+                    && crate::news::is_news(&m)
+                {
+                    prefix = Some((id.to_owned(), m));
+                    continue;
+                }
+                if let Some(id) = submission_id(&m) {
+                    submissions.insert(id.to_owned());
+                }
+                *users += u64::from(crate::news::own(&m));
+                conversation.push(m);
+                let usage = &record["message"]["usage"];
+                counted.push(
+                    record["type"] == "assistant"
+                        && ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                            .iter()
+                            .any(|field| usage[field].as_i64().is_some_and(|n| n > 0)),
+                );
+            }
+            // An undo made final: the message it names and what follows are gone for good.
             Some(Line::Cut(id)) => {
                 if let Some(at) = conversation.messages().iter().position(|m| m.id.as_ref() == Some(&id)) {
                     conversation = Conversation::new_unvalidated(conversation.messages()[..at].iter().cloned());
+                    counted.truncate(at);
                 }
             }
-            Some(Line::Change(ConversationEffect::ReplaceConversation(mut replacement))) => {
-                // Old compaction hid the whole prefix. Recover its original
-                // visibility before projection, recall or an undo can see it.
-                // Deliberately private records and block audiences stay private.
-                let old = conversation.messages();
-                let legacy = |messages: &[Message]| {
-                    messages.windows(2).rposition(|pair| {
-                        pair[0].is_compaction_summary() && crate::compaction::legacy_continuation(&pair[1])
-                    })
-                };
-                if let Some(end) = legacy(replacement.messages()).or_else(|| legacy(old)) {
-                    for (i, m) in replacement.messages_mut().iter_mut().take(end).enumerate() {
-                        if m.is_user_visible()
-                            && !m.is_agent_visible()
-                            && old.get(i).is_none_or(|prior| prior.id == m.id && prior.is_agent_visible())
-                        {
-                            m.metadata.agent_visible = true;
+            Some(Line::Change(mut effect)) => {
+                if let ConversationEffect::ReplaceConversation(replacement) = &mut effect {
+                    // Old compaction hid the whole prefix. Recover its original
+                    // visibility before projection, recall or an undo can see it.
+                    // Deliberately private records and block audiences stay private.
+                    let old = conversation.messages();
+                    let legacy = |messages: &[Message]| {
+                        messages.windows(2).rposition(|pair| {
+                            pair[0].is_compaction_summary() && crate::compaction::legacy_continuation(&pair[1])
+                        })
+                    };
+                    if let Some(end) = legacy(replacement.messages()).or_else(|| legacy(old)) {
+                        for (i, m) in replacement.messages_mut().iter_mut().take(end).enumerate() {
+                            if m.is_user_visible()
+                                && !m.is_agent_visible()
+                                && old.get(i).is_none_or(|prior| prior.id == m.id && prior.is_agent_visible())
+                            {
+                                m.metadata.agent_visible = true;
+                            }
                         }
                     }
+                    counted = replacement
+                        .messages()
+                        .iter()
+                        .map(|m| {
+                            m.metadata.usage.as_ref().is_some_and(|u| {
+                                [u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|n| n > 0)
+                            })
+                        })
+                        .collect();
                 }
-                conversation = replacement;
+                crate::store::apply(&mut conversation, &effect);
             }
-            Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
+            Some(Line::ForkPrefix) => mark_fork_prefix(&mut conversation),
+            None if matches!(record["type"].as_str(), Some("user" | "assistant" | OWN_TYPE)) => {
+                understood = false;
+            }
             _ => {}
         }
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
-    prefer_saved_results(&mut conversation);
-    Ok((conversation, parent, torn, custom.or(ai)))
+    prefer_saved_results(&mut conversation, &mut counted);
+    let uncounted = uncounted_in_turn(&conversation, &counted);
+    Ok(LoadedHistory { conversation, parent, submissions, title: custom.or(ai), complete: understood, uncounted, told })
+}
+/// Of the current turn's model calls, how many came without a count since the last one that had a
+/// count; `counted` says of each message whether its answer kept one. The gateway gives zeros for
+/// an answer that ends in tool calls and the sum of the turn's calls with its last answer, so a
+/// turn that waits for an answer when the session is closed needs this to read that sum.
+fn uncounted_in_turn(conversation: &Conversation, counted: &[bool]) -> u32 {
+    let messages = conversation.messages();
+    // As in oi-kit's kickoff lookup, prefer the user's message over an agent-only prompt,
+    // but steering already belongs to the active turn.
+    let kickoff = |m: &Message| m.role == Role::User && !m.is_tool_response() && !m.metadata.steer;
+    let Some(start) = messages
+        .iter()
+        .rposition(|m| kickoff(m) && m.is_user_visible())
+        .or_else(|| messages.iter().rposition(|m| kickoff(m) && m.is_agent_visible()))
+    else {
+        return 0;
+    };
+    let mut n = 0;
+    for (i, m) in messages.iter().enumerate().skip(start) {
+        if m.role == Role::Assistant && m.is_agent_visible() {
+            n = if counted.get(i).copied().unwrap_or(false) { 0 } else { n + 1 };
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    fn reopen(messages: &[Message], usage: &[Value]) -> u32 {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("history.jsonl");
+        let (history, _) = History::open(&path, "session", &dir, "model", Default::default()).unwrap();
+        for (i, m) in messages.iter().enumerate() {
+            let mut record = history.record(m, None, &i.to_string(), None);
+            if let Some(u) = usage.get(i).filter(|u| u.is_object()) {
+                record["message"]["usage"] = u.clone();
+            }
+            history.write(&mut history.state.lock().unwrap(), record, false).unwrap();
+        }
+        drop(history);
+        let (history, _) = History::open(&path, "session", &dir, "model", Default::default()).unwrap();
+        let n = history.uncounted();
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+        n
+    }
+
+    #[test]
+    fn all_zero_legacy_usage_does_not_end_the_uncounted_run() {
+        let messages = [Message::user().with_text("Start."), Message::assistant().with_text("Working.")];
+        let usage = |n| {
+            [
+                Value::Null,
+                json!({"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": n}),
+            ]
+        };
+        assert_eq!(reopen(&messages, &usage(0)), 1);
+        assert_eq!(reopen(&messages, &usage(10)), 0);
+    }
+
+    #[test]
+    fn reopening_counts_from_the_turn_start_before_steering() {
+        let messages = [
+            Message::user().with_text("Previous turn."),
+            Message::assistant().with_text("Finished."),
+            Message::user().with_text("Start."),
+            Message::assistant().with_text("Working."),
+            Message::user().with_text("Continue.").with_steer(),
+            Message::assistant().with_text("Still working."),
+        ];
+        assert_eq!(reopen(&messages, &[]), 2);
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    #[test]
+    fn a_fork_restores_the_context_at_the_prompt_even_after_compaction() {
+        let dir = std::env::temp_dir().join(format!("cs-fork-{}", uuid::Uuid::new_v4()));
+        let original = dir.join("original.jsonl");
+        let before = dir.join("before.jsonl");
+        let after = dir.join("after.jsonl");
+        let (source, _) = History::open(&original, "original", &dir, "test", Default::default()).unwrap();
+        let mut first = Message::user().with_text("First question");
+        first.id = Some("one".into());
+        let mut reply = Message::assistant().with_text("First answer");
+        reply.metadata.inference = Some(oi_kit_provider_types::conversation::message::InferenceMetadata {
+            provider: "fixture".into(),
+            requested_model: "test".into(),
+            resolved_model: None,
+            provider_session_id: Some("original-provider-process".into()),
+        });
+        let mut second = Message::user().with_text("Second question");
+        second.id = Some("two".into());
+        for message in [&first, &reply, &second] {
+            source.message(message, None).unwrap();
+        }
+        let compacted = crate::compaction::compacted(&[first, reply, second], "Earlier summary");
+        source.change(&ConversationEffect::ReplaceConversation(compacted)).unwrap();
+        let mut third = Message::user().with_text("Third question");
+        third.id = Some("three".into());
+        source.message(&third, None).unwrap();
+
+        let original_bytes = std::fs::read(&original).unwrap();
+        History::fork_before(&original, &before, "before", "two").unwrap();
+        History::fork_before(&original, &after, "after", "three").unwrap();
+        assert!(std::fs::read_to_string(&before).unwrap().contains("\"sessionId\":\"before\""));
+        let (fork, prefix) = History::open(&before, "before", &dir, "test", Default::default()).unwrap();
+        assert_eq!(prefix.messages().len(), 2);
+        assert_eq!(prefix.messages()[1].as_concat_text(), "First answer");
+        assert!(prefix.messages().iter().all(|m| m.metadata.agent_visible));
+        assert!(prefix.messages().iter().all(inherited));
+        assert!(prefix.messages()[1].metadata.inference.as_ref().unwrap().provider_session_id.is_none());
+        let (after_fork, prefix) = History::open(&after, "after", &dir, "test", Default::default()).unwrap();
+        assert!(prefix.messages().iter().any(|m| m.is_compaction_summary()));
+        assert!(prefix.messages().iter().all(|m| m.id.as_deref() != Some("three")));
+        assert!(History::fork_before(&original, &before, "ignored", "one").is_err());
+        assert!(std::fs::read(&original).unwrap() == original_bytes);
+        drop((source, fork, after_fork));
+        // Each file's writer lock is a sidecar next to it.
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A replacement counts only at the byte it was written for: one that another writer's record
+    /// moved, which its own file no longer reads, is left out of a fork too.
+    #[test]
+    fn a_fork_leaves_out_a_replacement_that_no_longer_counts() {
+        let dir = std::env::temp_dir().join(format!("cs-fork-moved-{}", uuid::Uuid::new_v4()));
+        let original = dir.join("original.jsonl");
+        let fork = dir.join("fork.jsonl");
+        let (source, _) = History::open(&original, "moved", &dir, "test", Default::default()).unwrap();
+        let mut first = Message::user().with_text("First question");
+        first.id = Some("one".into());
+        source.message(&first, None).unwrap();
+        let whole = std::fs::read(&original).unwrap();
+        let compacted = crate::compaction::compacted(&[first.clone()], "Earlier summary");
+        source.change(&ConversationEffect::ReplaceConversation(compacted)).unwrap();
+        drop(source);
+        // Another writer's record landed between the replacement's check and its write.
+        let with_it = std::fs::read(&original).unwrap();
+        let mut moved = whole.clone();
+        moved.extend_from_slice(b"{\"type\":\"ai-title\",\"aiTitle\":\"Late title\",\"sessionId\":\"moved\"}\n");
+        moved.extend_from_slice(&with_it[whole.len()..]);
+        std::fs::write(&original, moved).unwrap();
+        let (source, read) = History::open(&original, "moved", &dir, "test", Default::default()).unwrap();
+        assert!(read.messages().iter().all(|m| !m.is_compaction_summary()), "no longer read as a replacement");
+        let mut second = Message::user().with_text("Second question");
+        second.id = Some("two".into());
+        source.message(&second, None).unwrap();
+        drop(source);
+
+        History::fork_before(&original, &fork, "fork", "two").unwrap();
+        assert!(!std::fs::read_to_string(&fork).unwrap().contains("Earlier summary"));
+        let (fork, prefix) = History::open(&fork, "fork", &dir, "test", Default::default()).unwrap();
+        assert_eq!(prefix.messages().len(), 1);
+        assert_eq!(prefix.messages()[0].as_concat_text(), "First question");
+        drop(fork);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 pub(crate) const UNKNOWN_OUTCOME: &str =
@@ -823,7 +1355,8 @@ pub(crate) const UNKNOWN_OUTCOME: &str =
 
 // Older versions could write a recovery result while the original writer was still alive.
 // Only remove the recovery result if an actual result belongs to that occurrence of the call.
-fn prefer_saved_results(conversation: &mut Conversation) {
+// `counted` says of each message whether its answer kept a count, and follows the messages.
+fn prefer_saved_results(conversation: &mut Conversation, counted: &mut Vec<bool>) {
     use std::collections::{HashMap, HashSet};
 
     let mut requests = HashMap::new();
@@ -860,6 +1393,7 @@ fn prefer_saved_results(conversation: &mut Conversation) {
         messages[message].content.remove(block);
         if messages[message].content.is_empty() {
             messages.remove(message);
+            counted.remove(message);
         }
     }
 }
@@ -872,12 +1406,48 @@ mod writer_tests {
         std::env::temp_dir().join(format!("cs-history-writer-{}", uuid::Uuid::new_v4())).join("session.jsonl")
     }
 
+    #[test]
+    fn a_replacement_does_not_erase_recorded_submission_ids() {
+        let path = path();
+        let open = || History::open(&path, "s", Path::new("."), "test", Default::default());
+        let (owner, _) = open().unwrap();
+        let mut prompt = Message::user().with_text("Saved.");
+        prompt.id = Some("submission".into());
+        owner.message(&prompt, None).unwrap();
+        owner.change(&ConversationEffect::ReplaceConversation(Conversation::empty())).unwrap();
+        drop(owner);
+        let (reopened, conversation) = open().unwrap();
+        assert_eq!(conversation.len(), 0);
+        assert!(reopened.has_submission("submission"));
+    }
+
+    #[test]
+    fn a_transcript_can_be_read_and_retried_when_its_sidecar_cannot_open() {
+        let path = path();
+        let open = || History::open(&path, "s", Path::new("."), "test", Default::default());
+        let (owner, _) = open().unwrap();
+        owner.message(&Message::user().with_text("saved"), None).unwrap();
+        drop(owner);
+        let sidecar = path.with_extension("lock");
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        let (reader, conversation) = open().unwrap();
+        assert_eq!(conversation.len(), 1);
+        assert!(reader.writer_status().unwrap_err().to_string().contains("session lock"));
+        assert!(reader.take_writer(|_, _| Ok(())).is_err());
+        std::fs::remove_dir(&sidecar).unwrap();
+        assert!(reader.take_writer(|_, _| Ok(())).unwrap().is_some());
+        reader.set_title("Available again").unwrap();
+        drop(reader);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn closing_the_writer_unlocks_even_with_an_inherited_descriptor() {
         let path = path();
         let writer = LockedWriter::acquire(&path).unwrap();
-        let duplicate = writer.lock.as_ref().unwrap()._file.try_clone().unwrap();
+        let duplicate = writer._lock.as_ref().unwrap()._file.try_clone().unwrap();
         assert_eq!(LockedWriter::acquire(&path).err().unwrap().kind(), io::ErrorKind::WouldBlock);
         drop(writer);
         let next = LockedWriter::acquire(&path).unwrap();
@@ -889,7 +1459,8 @@ mod writer_tests {
     fn unsupported_locking_keeps_append_and_file_end_checks_without_truncating() {
         let path = path();
         let writer = LockedWriter::acquire_with(&path, |_| Err(io::ErrorKind::Unsupported.into())).unwrap();
-        let (history, _) = History::with_writer(&path, "s", Path::new("."), "test", writer).unwrap();
+        let (history, _) =
+            History::with_writer(&path, "s", Path::new("."), "test", writer, Default::default()).unwrap();
         history.message(&Message::user().with_text("first"), None).unwrap();
         *history.broken.lock().unwrap() = Some("tool result".into());
         let result = Message::user().with_text("tool result");
@@ -910,7 +1481,7 @@ mod writer_tests {
     #[test]
     fn appends_at_the_actual_end_after_an_unlocked_writer_moves_it() {
         let path = path();
-        let (history, _) = History::open(&path, "s", Path::new("."), "test").unwrap();
+        let (history, _) = History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap();
         history.message(&Message::user().with_text("first"), None).unwrap();
         let original = std::fs::read(&path).unwrap();
         assert!(history.is_current().unwrap(), "a separate transcript reader can read under the sidecar lock");
@@ -931,9 +1502,40 @@ mod writer_tests {
     }
 
     #[test]
+    fn only_invalid_json_is_a_torn_line() {
+        assert!(torn(b"{\"type\":\"native-agent\",\"native\":{\"content\":\"part"));
+        assert!(torn(b"\"\xff\""));
+        let deep = format!("{}0{}", "[".repeat(4096), "]".repeat(4096));
+        assert!(!torn(deep.as_bytes()));
+        assert!(torn(&deep.as_bytes()[..deep.len() - 1]));
+        assert!(!torn(b"1e10000"));
+    }
+
+    #[test]
+    fn an_unreadable_complete_record_blocks_replacing_history_even_after_reopen() {
+        let path = path();
+        let (history, _) = History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap();
+        history.message(&Message::user().with_text("known"), None).unwrap();
+        let deep = format!("{{\"type\":\"assistant\",\"data\":{}0{}}}\n", "[".repeat(512), "]".repeat(512));
+        let mut foreign = OpenOptions::new().append(true).open(&path).unwrap();
+        foreign.write_all(deep.as_bytes()).unwrap();
+        drop(foreign);
+        let before = std::fs::read(&path).unwrap();
+        let replace = ConversationEffect::ReplaceConversation(Conversation::empty());
+        assert!(history.change(&replace).is_err());
+        drop(history);
+        let (reopened, visible) = History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert!(reopened.change(&replace).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(reopened);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn replay_prefers_the_saved_result_only_for_its_own_request() {
         let path = path();
-        let (history, _) = History::open(&path, "s", Path::new("."), "test").unwrap();
+        let (history, _) = History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap();
         let call = || {
             Message::assistant()
                 .with_tool_request("reused", Ok(CallToolRequestParams::new("Read")))
@@ -959,12 +1561,54 @@ mod writer_tests {
         ] {
             history.message(&message, None).unwrap();
         }
-        let (_, replay) = History::open(&path, "s", Path::new("."), "test").unwrap();
+        let (_, replay) = History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap();
         assert!(replay.messages()[1].is_tool_response());
         assert!(serde_json::to_string(&replay.messages()[1]).unwrap().contains("actual result"));
         assert_eq!(replay.messages().len(), 5);
         assert!(serde_json::to_string(&replay.messages()[4]).unwrap().contains(UNKNOWN_OUTCOME));
         drop(history);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_notice_append_is_retried_and_survives_reopening() {
+        let path = std::env::temp_dir().join(format!("cs-history-told-{}.jsonl", uuid::Uuid::new_v4()));
+        let cwd = path.parent().unwrap();
+        let key = "cut AGENTS.md";
+        let (history, _) = History::open(&path, "notice", cwd, "model", Default::default()).unwrap();
+        *history.broken.lock().unwrap() = Some(key.into());
+        assert!(history.set_told(vec![key.into()]).is_err());
+        assert!(!history.told(key));
+        *history.broken.lock().unwrap() = None;
+        history.set_told(vec![key.into()]).unwrap();
+        drop(history);
+        let (history, _) = History::open(&path, "notice", cwd, "model", Default::default()).unwrap();
+        assert!(history.told(key));
+        drop(history);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A notice whose state passed is forgotten for good, also in the file: told again when it
+    /// comes back.
+    #[test]
+    fn a_notice_that_passed_is_not_told_after_reopening() {
+        let path = std::env::temp_dir().join(format!("cs-history-untold-{}.jsonl", uuid::Uuid::new_v4()));
+        let cwd = path.parent().unwrap();
+        let (passed, kept) = ("left-out AGENTS.md", "unreadable CLAUDE.md");
+        let (history, _) = History::open(&path, "notice", cwd, "model", Default::default()).unwrap();
+        history.set_told(vec![passed.into(), kept.into()]).unwrap();
+        assert_eq!(history.told_keys(), [passed, kept]);
+        history.untold(vec![passed.into()]).unwrap();
+        assert!(!history.told(passed) && history.told(kept));
+        drop(history);
+        let (history, _) = History::open(&path, "notice", cwd, "model", Default::default()).unwrap();
+        assert!(!history.told(passed) && history.told(kept), "the file remembers what was forgotten");
+        drop(history);
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -121,6 +121,7 @@ const WORDS: &[&str] = &[
     "structuredContent",
     "subagent_type",
     "systemNotification",
+    "task-notification",
     "task_type",
     "thinking",
     "thinkingMessage",
@@ -157,16 +158,47 @@ const WORDS: &[&str] = &[
     "WebSearch",
 ];
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Redactor {
-    /// The key; empty: nothing to look for.
-    key: Secret,
+    /// Every key kept out, each one that can be looked for ([`Redactor::add`]); empty: nothing to
+    /// look for. A key used before stays here after it is replaced: what was written with it
+    /// then may still be shown or written again.
+    keys: Vec<Secret>,
 }
 
 impl Redactor {
     pub fn new(key: &Secret) -> Redactor {
-        let looked_for = key.expose().len() >= SHORTEST && Self::can_hide(key);
-        Redactor { key: if looked_for { key.clone() } else { Secret::default() } }
+        Redactor::default().and(key)
+    }
+
+    /// A redactor that keeps `key` out too.
+    pub fn and(mut self, key: &Secret) -> Redactor {
+        self.add(key);
+        self
+    }
+
+    /// Keeps `key` out from now on. One shorter than [`SHORTEST`], or a word the records use, is
+    /// not looked for ([`Redactor::can_hide`]).
+    pub fn add(&mut self, key: &Secret) {
+        if key.expose().len() >= SHORTEST && Self::can_hide(key) && !self.hides(key) {
+            self.keys.push(key.clone());
+        }
+    }
+
+    /// Everything `other` keeps out.
+    pub fn also(&mut self, other: &Redactor) {
+        for key in &other.keys {
+            self.add(key);
+        }
+    }
+
+    pub fn hides(&self, key: &Secret) -> bool {
+        self.keys.iter().any(|kept| kept == key)
+    }
+
+    /// Whether anything is looked for.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     /// Whether the key is no part of the words that give a record its shape.
@@ -175,23 +207,84 @@ impl Redactor {
     }
 
     pub fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.key.is_empty() || !text.contains(self.key.expose()) {
+        if self.keys.is_empty() || !self.keys.iter().any(|key| text.contains(key.expose())) {
             return Cow::Borrowed(text);
         }
-        Cow::Owned(text.replace(self.key.expose(), GONE))
+        let mut out = text.to_owned();
+        for key in &self.keys {
+            out = out.replace(key.expose(), GONE);
+        }
+        Cow::Owned(out)
+    }
+
+    /// A persisted preview uses the same byte offsets as its archive.
+    pub(crate) fn output(&self, text: &mut String) {
+        // Every key the session used: one replaced before may come back in a later result.
+        for key in &self.keys {
+            let key = key.expose();
+            if !key.is_empty() && text.contains(key) {
+                *text = text.replace(key, &"*".repeat(key.len()));
+            }
+        }
+    }
+
+    /// Mask in place with enough lookahead to catch a match across chunks.
+    /// Keep the original byte offsets without allocating a second archive.
+    pub(crate) fn archive(&self, file: &mut std::fs::File) -> std::io::Result<()> {
+        for key in &self.keys {
+            self.archive_key(file, key.expose().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn archive_key(&self, file: &mut std::fs::File, key: &[u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut buf = vec![0; 64 * 1024 + key.len()];
+        let len = file.metadata()?.len() as usize;
+        let mut start = 0;
+        while start < len {
+            file.seek(SeekFrom::Start(start as u64))?;
+            let n = (len - start).min(buf.len());
+            file.read_exact(&mut buf[..n])?;
+            let mut pos = 0;
+            let mut dirty = false;
+            while pos < n.min(64 * 1024) {
+                if buf[pos..n].starts_with(key) {
+                    buf[pos..pos + key.len()].fill(b'*');
+                    dirty = true;
+                    pos += key.len();
+                } else {
+                    pos += 1;
+                }
+            }
+            if dirty {
+                file.seek(SeekFrom::Start(start as u64))?;
+                file.write_all(&buf[..pos])?;
+            }
+            start += pos;
+        }
+        Ok(())
     }
 
     /// A Debug-formatted error may contain the escaped spelling of the key.
     pub(crate) fn debug_text(&self, text: &str) -> String {
-        let text = self.text(text);
-        let key = self.key.expose();
-        let escaped = format!("{key:?}");
-        let escaped = &escaped[1..escaped.len() - 1];
-        if escaped == key { text.into_owned() } else { text.replace(escaped, GONE) }
+        let mut text = self.text(text).into_owned();
+        for key in &self.keys {
+            let key = key.expose();
+            let escaped = format!("{key:?}");
+            let escaped = &escaped[1..escaped.len() - 1];
+            if escaped != key {
+                text = text.replace(escaped, GONE);
+            }
+        }
+        text
     }
 
     pub fn json(&self, value: &mut Value) {
-        if self.key.is_empty() {
+        if self.keys.is_empty() {
             return;
         }
         match value {
@@ -202,7 +295,7 @@ impl Redactor {
             }
             Value::Array(all) => all.iter_mut().for_each(|v| self.json(v)),
             Value::Object(fields) => {
-                if fields.keys().any(|k| k.contains(self.key.expose())) {
+                if fields.keys().any(|k| self.keys.iter().any(|key| k.contains(key.expose()))) {
                     *fields =
                         std::mem::take(fields).into_iter().map(|(k, v)| (self.text(&k).into_owned(), v)).collect();
                 }
@@ -217,6 +310,24 @@ impl Redactor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn redaction_across_archive_chunks_preserves_ranges() {
+        let r = Redactor::new(&Secret::new("redact-me"));
+        let source = format!("{}redact-meend", "x".repeat(65533));
+        use std::io::{Read, Seek, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(source.as_bytes()).unwrap();
+        r.archive(&mut file).unwrap();
+        file.rewind().unwrap();
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).unwrap();
+        assert_eq!(out.len(), source.len());
+        assert!(out.ends_with(b"*********end"));
+        let mut preview = source;
+        r.output(&mut preview);
+        assert_eq!(preview.as_bytes(), out);
+    }
 
     #[test]
     fn the_key_goes_and_the_shape_stays() {
@@ -245,5 +356,31 @@ mod tests {
         }
         assert!(Redactor::can_hide(&Secret::new("k")), "too short to look for, not refused");
         assert!(Redactor::can_hide(&Secret::new("sk-assistant-1")));
+    }
+
+    /// A key that was replaced stays out with the one that replaced it: an error read before may
+    /// be written again, and a file read before may hold either.
+    #[test]
+    fn a_key_used_before_stays_out_after_it_is_replaced() {
+        let (before, after, short) =
+            (Secret::new("sk-before-0123456789"), Secret::new("sk-after-987654321"), Secret::new("tiny"));
+        let mut r = Redactor::new(&before);
+        r.add(&after);
+        r.add(&after);
+        r.add(&short);
+        assert_eq!(r.keys.len(), 2, "each key once, and a short one never");
+        assert!(r.hides(&before) && r.hides(&after) && !r.hides(&short));
+        let mut v = json!({"error": format!("{} then {}", before.expose(), after.expose()),
+                           "tool_input": {after.expose().to_owned(): "x"}});
+        r.json(&mut v);
+        let gone = json!({"error": format!("{GONE} then {GONE}"), "tool_input": {GONE: "x"}});
+        assert_eq!(v, gone);
+        assert_eq!(r.text(&format!("{} {}", after.expose(), before.expose())), format!("{GONE} {GONE}"));
+        let other = Redactor::new(&Secret::new("sk-other-abcdef123456"));
+        let mut both = r.and(&Secret::default());
+        both.also(&other);
+        both.also(&other);
+        assert_eq!(both.keys.len(), 3);
+        assert!(matches!(Redactor::default().text("anything"), Cow::Borrowed(_)), "nothing to look for borrows");
     }
 }

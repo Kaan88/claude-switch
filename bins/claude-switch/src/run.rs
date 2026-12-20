@@ -390,7 +390,8 @@ pub(crate) fn folder_shell_call(folder: &Path) -> (&'static str, OsString) {
 }
 
 /// Opens `folder` in Explorer through the shell, as a double-click would. Only an existing folder
-/// with an absolute path: never a file, so nothing can be started this way.
+/// with an absolute path: never a file, so nothing can be started this way. Elsewhere it is the
+/// desktop's file manager, through the program that opens things with it.
 pub fn open_folder(folder: &Path) -> io::Result<()> {
     if !folder.is_absolute() || !folder.is_dir() {
         return Err(io::ErrorKind::NotFound.into());
@@ -404,8 +405,22 @@ pub fn open_folder(folder: &Path) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        Err(io::ErrorKind::Unsupported.into())
+        // Queued the same way, so a slow desktop never holds the window thread.
+        let (program, target) = folder_opener(folder);
+        let owned = folder.to_path_buf();
+        crate::shell_open::global()
+            .submit_task("Could not open the folder", target, Default::default(), move || {
+                std::process::Command::new(program).arg(&owned).spawn().map(drop)
+            })
+            .map(|_| ())
     }
+}
+
+/// The program that opens a folder with the desktop's file manager (the one the toolkit's own
+/// opener starts), and what it is given: the folder as it is, since a folder opens as a folder.
+#[cfg(not(windows))]
+fn folder_opener(folder: &Path) -> (&'static str, OsString) {
+    (if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, folder.as_os_str().to_owned())
 }
 
 /// Whether [`reveal`] can show a file in its folder here (Explorer: Windows only).
@@ -532,6 +547,22 @@ mod tests {
         let (_, kept) = folder_shell_call(&PathBuf::from(target.clone()));
         assert_eq!(kept, target, "a trailing separator is not doubled");
         assert!(open_folder(&dir.join("build.cmd")).is_err(), "a file is refused");
+    }
+
+    /// Linux and macOS: a folder is opened with the desktop's file manager, not refused as
+    /// unsupported, which left Settings' Open for Switch's skills folder failing every time.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_folder_opens_with_the_desktops_file_manager() {
+        let dir = crate::testing::Scratch::created("cs-open-folder-unix");
+        let folder = dir.join("build");
+        std::fs::create_dir(&folder).unwrap();
+        let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        assert_eq!(folder_opener(&folder), (program, OsString::from(folder.as_os_str())));
+        assert!(open_folder(&folder).is_ok(), "queued for the desktop");
+        std::fs::write(dir.join("build.txt"), "x").unwrap();
+        assert!(open_folder(&dir.join("build.txt")).is_err(), "a file is refused");
+        assert!(open_folder(&dir.join("missing")).is_err(), "a missing folder is refused");
     }
 
     fn launch(place: Place) -> Launch {

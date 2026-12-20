@@ -16,9 +16,20 @@ a session with a missing result, the model is told that the tool's outcome is un
 
 One window or headless job can write a native session at a time. Another window can read the
 saved conversation. It shows who has the session when that information is available. Send
-again after the first window closes to continue in the second. The operating system releases
-the lock if the writer crashes. On filesystems without locking support, Switch still checks
-for outside changes before replacing history and leaves partial lines in place.
+again after the first window closes to continue in the second. If the conversation or staged
+undo changed, Switch reloads it and asks you to confirm again before sending, undoing,
+redoing, summarizing, or changing models. Prompts return to the box for review. Held prompts
+and queued prompts are saved with the tab until written to the session history. On reopening,
+Switch silently skips prompts already recorded, even if their turns failed. The others are held
+for review and wait for you to send them. Each submission has its own ID, so identical text in
+two prompts is safe. Restoring the same session from two windows keeps their held prompts and
+preserves the second draft as a held prompt. A handover carries pending work to the new tab for review.
+The operating system releases the
+lock if the writer crashes. If Switch cannot open the lock, it opens the transcript for
+reading and retries when you try to continue. Switch separates partial history lines from
+new records with a line break, preserving the bytes already on disk.
+On filesystems without locking support, Switch still checks for outside changes before
+replacing history.
 
 ## Endpoints
 
@@ -28,7 +39,9 @@ Settings › Native agent lists the endpoints. Each one has:
   (GPT models) or OpenAI Responses.
 - **Address:** the endpoint's base URL; `/v1` is added.
 - **API key:** kept in the system's credential store (Credential Manager, the Keychain, or a
-  private file on Linux), never in the settings file. A variable name can stand in for it.
+  private file on Linux). Switch binds the saved key to the scheme, host, and port shown when it
+  is saved. If any of those change, enter the key again. The first start binds legacy keys to the addresses the old version already used them with,
+  because Switch cannot tell which addresses the keys were originally entered for. A variable name can stand in for a saved key.
 - **Models:** **Read models** asks the endpoint for its list, with the effort levels each one has.
   A context window can be set per model; empty uses oi-kit's catalogue.
 - **Test** sends one short request.
@@ -37,6 +50,77 @@ Settings › Native agent lists the endpoints. Each one has:
 OpenAI's own sign-in in your browser, with no key (see `NATIVE-CHATGPT-SIGNIN.md`). The tokens
 are kept in the credential store and renewed on their own. **Sign out** also ends the sign-in at
 OpenAI.
+
+Signed-in requests send a stable cache ID and place the system prompt first. The endpoint's
+routing token stays in memory for one turn. If the endpoint refuses the routing additions,
+Switch retries without them. A refusal of the developer role triggers a retry with `instructions`.
+
+API-key Responses sessions use the endpoint address and sign-in method to identify saved
+reasoning. If the endpoint rejects that reasoning after a key change, Switch retries once and
+sends the rest of the conversation without the encrypted reasoning for that session.
+
+The manual sign-in check reports cached tokens over tool steps, a later turn and a reopened
+session with an approximately 14,000-token prompt. See `NATIVE-CHATGPT-SIGNIN.md`.
+
+## Providers
+
+**Add a provider** in Settings › Native agent is one list to search: **Custom endpoint** (an address
+of your own, as above), **ChatGPT plan**, then every model provider that oi-kit, the library under
+the native agent, brings: about 60. Picking one asks only for what it needs:
+
+| Provider | What it asks for |
+|---|---|
+| Most (DeepSeek, Groq, Mistral, Moonshot, Z.AI, Fireworks, Together, NVIDIA, OpenCode Zen, OpenRouter, Google Gemini, OpenAI, Anthropic, …) | An API key, with a link to the page that gives one |
+| Servers of your own (Ollama, LM Studio, llama-swap, Lemonade, …) | Their address, filled in for this computer. No key; one can be saved if your server asks for it |
+| Azure AI Foundry | The endpoint (a project, a resource or one serverless deployment), the deployments' names and a key |
+| Databricks, Databricks AI Gateway | The workspace URL and a token |
+| Snowflake Cortex | The account and a token |
+| amazee.ai, VMware Tanzu | Your endpoint's address and a key |
+
+The address, the format and the headers come from oi-kit and are shown, so you see where your key
+goes before you type it. Some entries carry headers oi-kit's makers agreed with the provider (such as
+`x-title: goose`); they are shown too.
+
+- **Keys** are API keys and tokens only. Provider requests can follow redirects within the same
+  origin. Requests refuse a redirect that changes the scheme, host, or port. Reading the model list
+  on a custom endpoint requires a direct response. If a preset update changes its origin, remove
+  the endpoint and add it again.
+- **Remove** beside the saved key deletes it from the credential store. If the app closes before
+  deletion finishes, the next start retries it. Removing an endpoint also removes its saved key.
+  A tab that already opened with a removed key can keep using its current client until it closes.
+  Saving a replacement key refreshes that endpoint's open tabs before their next request.
+  If the first key save is interrupted, the provider stays in Settings and asks for the key again
+  if the credential store did not receive it.
+- **In a tab** the key is read for the endpoint the tab opened on, again for each request that
+  needs one: its turns, a side question, a subagent, a title and a summary. Moved to another
+  endpoint, a tab reads that one's key from then on. An endpoint replaced or moved in Settings
+  leaves its open tabs as they were: nothing is sent, and the tab says its endpoint changed. A
+  fork is not opened on an endpoint replaced while its conversation was copied. Every key a
+  session used is kept out of its file, a replaced one together with the one before it.
+- **Pictures** wait up to two seconds for the selected model's capabilities to load. If picture
+  support is still unknown after lookup, custom endpoints can receive the picture and presets keep
+  it unsent. A model known to take only text keeps the message and its pictures unsent.
+- **Models** are the provider's own list where it has one (its text models that can use tools, 64 at
+  most), else oi-kit's. **Models by name** adds any other, and they stay when the list is read again.
+  **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
+  deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
+  keeps a previously read window if it gets only a fallback. A window you type takes precedence. Clear it
+  and read the models again to use a discovered value. Older saved limits with no source recorded
+  are treated as manual limits.
+- **Ollama** runs a model with a window of its own choosing, often a small one. Type a context window
+  for the model, and Switch asks Ollama for that.
+- **Effort** levels are offered for the models that take them. oi-kit has one level above high, so
+  **max** and **xhigh** are the same there.
+- **Snowflake** gives its answer whole rather than in pieces, takes no pictures and reports no token
+  counts, so the context panel stays empty.
+
+**Not tried yet:** every provider in this list was tested against a scripted server in Switch's own
+tests, never against the real service. That includes OpenAI's and Anthropic's own APIs with a key.
+Addresses, formats and model names are oi-kit's; if one fails, **Test** shows what the provider
+answered.
+
+Left out of oi-kit's list: live voice, which is not a chat, and models run inside Switch itself
+(`local_inference`), which would add a large native build. Use Ollama or LM Studio for local models.
 
 ## Tools
 
@@ -50,7 +134,11 @@ skills, and the tools of the tab's MCP servers.
   A command that the safety checks call dangerous, or can't read, always asks. Settings ›
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
-- **Background commands** show in the Shells panel.
+- **Background commands** show in the Shells panel (see "Background work"). Agents combines subagents and worker jobs.
+  Both panels put active entries first and sort by recency. New entries above the visible cards
+  keep the reader's place.
+- **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
+  to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
 - **Auto mode** runs commands in a sandbox on supported Linux and macOS systems.
   Commands can read almost all your files, including browser profiles, SSH files and
   Switch's own settings and sessions. They can write in the project and in the system's
@@ -62,13 +150,110 @@ skills, and the tools of the tab's MCP servers.
 up to 12,000 characters at a time, with an offset for the next page. It only sees this conversation
 and subagents registered in this session by their Task call ID. It takes no file path and never
 asks for permission. Search and read return only model-visible text with the endpoint key redacted. Undo removes access to discarded subagents. Retrieved text is untrusted data.
+## Background work
+
+The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
+on, or ends its turn, and is told when the work ends.
+
+- **Commands:** started in the background, or moved there when they reach their time limit (2
+  minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
+  started in the background may be a server and has no limit.
+- **MCP calls** move there after 2 minutes, and are ended after 12 hours.
+- **Workers' jobs:** for each job that `run` starts, the tab waits in the background. The agent can
+  list, message and cancel jobs meanwhile.
+
+While a turn runs, the news goes in after the current step. When the tab is idle, it starts a turn,
+and a small "Task notification" line in the chat says why. Endings close together make one message.
+Text in the message box is not touched. You are notified at the end of that turn as of any other.
+
+The news is not your message, so it does not start a turn's budget of model calls over: the budget
+counts from the last message you wrote. A turn that only news starts may make 40 model calls of its
+own. You are told when a turn stops at either limit, and nothing starts by itself after that.
+
+Nothing starts by itself after **Stop**, after a failed turn (an error, a used-up limit, the limit of
+model calls), while a question or permission waits for you, while an undo is staged, or in a tab just
+opened. The news then comes with your next message, or once the question is answered or the undo
+redone. Work the agent ended, or whose end it has read, is not told of.
+
+Such a turn may do no more than any other: the same rules and questions apply. Output is passed on as
+data, marked as not coming from you.
+
+Each end reaches the model once. A telling counts only when it is in what the model reads: what a
+compaction hides before the model answered, what an undo takes out, what could not be saved, is told
+again. Stop holds back results from work running at that moment until your next message is saved.
+Starting other work or switching models does not release them. When you close the tab, pick another
+model or write a handover, the tab saves the results first. If saving fails, the tab stays open so
+you can retry.
+
+Closing the tab or the app ends all of it, the workers' jobs too, since the tab runs their bridge.
+When the conversation is opened again, the agent is told with your next message what ended that way. A
+job's answer is kept under its ID (3 days by default), and the agent can ask for it again. A model
+pick waits for background calls. Automatic compaction keeps the same session and running work.
+When a handover is ready, a separate notice brings the new session the results the model never read.
+
+### How it works
+
+- `tools/shells.rs` is the session's ledger. Each start, change to a worker wait, cancellation and
+  end is a native record in the session file. The same writer and pending queue as for tool results
+  save them in order. Reopening restores completed work even when its notice is still visible.
+  A start with no end is reported as lost. The launching message distinguishes a pending tool
+  response from an undone start, even when a provider reuses a call ID. Each stopped run records
+  how many saved user submissions will release it. Automatic rounds do not advance that count.
+- Output stays available by ID. Memory holds the first 16 KB and a rolling tail of about 1 MB.
+  Results over 32 KiB keep a bounded prefix on disk and the end in the ledger, up to 200 MB
+  together. The writer masks sensitive text in place and moves the file to `<session>.undo/work`.
+  Missing bytes are reported. Opening the session for writing removes archives over seven days old.
+- `news::delivery` caches its result per conversation version. It reads structured IDs, byte ranges and end status from notices and tool responses.
+  The next request includes visible messages and the model has already seen messages it answered
+  before compaction. A failed request is no answer. Undoing a read restores its range. Only the
+  importer for older files needs the old response wording.
+- `session.rs` decides when to send news. After a reply in the user's words it waits one step.
+  A model change saves pending results and notices before opening the file again. Compaction
+  appends a separate notice to the replacement conversation. Handover transfers unanswered
+  results and their running waiters when the summary is applied. The summary does not
+  lift Stop, even if held, restored and retried after a failed save, or sent later from the
+  checkpoint saved before it left. Publication and switching
+  share a lock so no ending can arrive between that last check and the switch.
+- `budget.rs` counts the model calls of a turn from the last message the user wrote (after oi-kit's
+  `max_turns`, Apache-2.0); a notice is not the user's message. `Config::wake_turns` is what a turn
+  that only a notice started may do.
+- The message has Claude Code's `<task-notification>` shape and `origin`, which Switch's transcript
+  readers know. In a running turn it is wrapped in `<system-reminder>`, as a steered message is.
+- Each call shares ownership of its server process. A handover reuses a running server when
+  its configuration, working folder and environment exclusions match and its connection is
+  alive: one whose process ended, or whose transport is over, is started anew, so a crashed
+  server is not handed over again and again. Otherwise the old server
+  stays alive for its outstanding calls and the new session starts its own. A connection that
+  ends with a transport error, or that does not take a cancellation in time, is dead.
+- A cancelled call has five seconds to end. A server that stopped reading keeps the cancel
+  notice waiting on a full pipe; past the limit the call is let go of and the process ends with
+  its last owner.
+- Background work is the same call only over the same connection, which a shared server keeps:
+  after a handover replaced the server under its name, the same call goes to the new one.
+- A bridge `run` that takes longer than a call may hold the turn moves to the background like any
+  call, and waits for its job once its answer names one. The model's own `result` call for a job the
+  background waited for is answered from that wait, so the end is not told twice.
+- `BashOutput` gives the next 28 KB of what was not read. A long notice previews the end and
+  leaves the whole report available to read in order.
+- Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
+  command of theirs ends at its time limit, as before.
+- The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,
+  `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
+  answer to a question confused the model) is why answers come first.
 
 ## In the tab
 
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
+  A model picked while the tab opens is applied when the session is ready, including after
+  **Try again**. The choice takes effect before a new tab sends its handover. A message already
+  staged for sending finishes saving and sending before the model changes.
+  Approvals and questions from a reopened session appear first so you can answer them.
 - `/sessions` lists the folder's native sessions. They also show in the Sessions list and Ctrl+K.
 - `/undo` and `/redo` put back the files Write and Edit changed, from copies kept per turn.
-  Changes made by Bash commands are not undone, and the tab says so.
+  The tab asks before a send makes a staged undo final. A headless job reports that the undo
+  needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
+- Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
+  **Put in the message box** and **Discard**. They stay out of the send queue.
 - `/subagents N` sets how many subagents run at once, 4 by default. They use the tab's model,
   unless the call or an agent file names another.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
@@ -77,6 +262,72 @@ asks for permission. Search and read return only model-visible text with the end
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands and `@` files stay plain text.
+- The native tab menu offers **New native tab in a worktree…**. Name the checkout or use the
+  suggested name. Switch starts a new branch at this tab’s commit and uses the project’s worktree
+  location, falling back to `.claude/worktrees`. The checkout shows in the existing worktree inventory.
+  If it has submodules, the new tab shows the command to initialize them in that checkout.
+- Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
+  conversation before that prompt and puts the prompt in its message box. This also works across
+  compaction. The new tab uses the same working folder and leaves project files as they are.
+  The fork starts with its permission switches off and has its own live jobs.
+- In the Files panel, open a diff and click a line. Shift-click extends the range. **Add comment**
+  appends a quote with the file, line range, and comment to the draft. Repeat to collect more comments.
+  If the diff changes while you write, select the lines again before adding the comment.
+- `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
+  It uses the current model context, including any compaction summary, and sends a separate
+  request with the tab's model settings and without the conversation's gateway session ID.
+  The card shows its input and output tokens. The tab counts the call toward its cost, and its
+  context meter still follows the main conversation. The card says when earlier turns were
+  omitted or tool results shortened to fit. Changing the model keeps the card. Closing the tab
+  cancels the request.
+- Type `@` in the message box to find a file or folder in the tab’s working folder. Tab or Enter
+  inserts its relative path when results are ready. The picker skips ignored paths, limits the scan,
+  and leaves file reads to the usual Read tool.
+
+## Instructions
+
+A native tab reads your instructions in the background when it opens and sends them with every
+request. Model and effort changes and `/mcp allow` keep the instructions the tab started with.
+The global file and the project's files are each read within three seconds. A part that takes
+longer is left out and the tab says so; the other part is kept, and a path that did not answer in
+time is not asked again while the tab opens. A tab whose session could not be opened says what
+went wrong, with **Try again**.
+
+- **Global instructions**, your rules for every project. Settings › Native agent says which file is
+  in use. Switch's own is `AGENTS.md` in its settings folder (`%APPDATA%\claude-switch` on Windows,
+  `~/.config/claude-switch` on Linux, `~/Library/Application Support/claude-switch` on macOS). While
+  it does not exist, `~/.claude/CLAUDE.md` is used. **Copy** makes it from Claude's file, **Create**
+  makes an empty one; from then on Claude's is no longer read. You can also choose another file, or
+  none. At most 32 KiB of it is sent, whatever the project's files take.
+- **Project instructions:** the `AGENTS.md` (or, where there is none, `CLAUDE.md`) of the tab's
+  folder and of each folder above it, nearest first, 64 KiB in all. They win over the global ones.
+
+A file that is both is sent once. Subagents get the same instructions. The tab says when a file was
+cut, missing, unreadable or left out, and again when a file that was read well at one opening is
+cut, left out, missing or unreadable at a later one. It also says when one is over 16 KiB, once per
+file and session, and the agent is told to suggest shortening it, never to cut it unasked.
+
+A project's file is read where it really is. One that is a link to a file outside the project, or
+to a private file such as a key file in Switch's settings folder, is not sent, and the tab says so.
+The files chosen in Settings may be links; one that leads to a private file is not read either.
+The session uses these checks for agent files and custom commands too, including command refreshes.
+Instruction notices and the full `/mcp` list appear in the scrollable chat, where they came in the
+conversation: new messages come after them.
+
+## Skills
+
+A skill is a folder with a `SKILL.md`. Native tabs read them from four places; on equal names the
+first wins:
+
+1. the project's `.agents/skills`, the folder Codex and OpenCode read too
+2. the project's `.claude/skills`
+3. `skills` in Switch's settings folder (Settings › Native agent, **Open**)
+4. `~/.claude/skills`
+
+None of them has to exist. A skill of the project may not lead out of the project (a link), and
+no skill is a private file: such a skill is not listed, and the Skill tool gives an error when a
+listed skill's file was changed into one. A command that names Switch's settings folder always
+asks, so running a script that comes with a skill kept there asks each time.
 
 ## MCP servers and the browser
 
@@ -184,8 +435,8 @@ Changes to evidence or instructions invalidate the affected parts. Switch checks
 consent before sending each part. The tab's own model writes its checkpoint when compaction starts.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
-(Claude and Codex through the claude-workers gateway, or ChatGPT signed in), an automatic summary
-may land earlier, from half the point, but only once the tab has been idle for its endpoint's
+(Claude and Codex through the claude-workers gateway, ChatGPT signed in, or providers using
+Anthropic cache markers), an automatic summary may land earlier, from half the point, once the tab has been idle for its endpoint's
 **Wait for a cold cache** (Settings › Native agent, under each endpoint beside its key). The wait
 is each endpoint's own: a tab uses the wait of the endpoint it is on now, and one moved to another
 endpoint by the model picker takes its token count and idle time along and waits that endpoint's
@@ -198,7 +449,7 @@ that has already waited longer than the new wait is compacted right away. An edi
 window takes effect after a short pause in typing. A Responses endpoint
 with an API key (not ChatGPT) is not kept between turns and never lands early, so it has no wait
 row. A single wait saved by an earlier Switch (`coldMinutes` under `nativeAgent`) is taken over by
-every endpoint without a value of its own; the first save moves it into the endpoints in the file
+every gateway endpoint without a value of its own; the first save moves it into the endpoints in the file
 and removes it.
 
 If the endpoint is removed or its address or format changes, choose a model again in the tab or
@@ -211,9 +462,49 @@ Each native conversation sends a `model-gateway-session` header, so the gateway 
 Claude process, and its cache, per conversation. A summary or handover changes the history sent to the model, so
 it starts that process again.
 
+It also sends `model-gateway-usage: response` in the Chat Completions format, so that a Codex model's
+answers are counted one by one. Where the gateway still gives zeros for an answer with tool calls and
+the sum at the turn's end (Antigravity models), the tab shows the average of the turn's calls as the
+context, or the last known size if that is more (never after an undo, which takes its turns out of
+the conversation); its token breakdown is of one call too. A session reopened while a call waits for
+an answer still averages that way, including calls before a steering message and calls saved with
+all-zero usage by older versions.
+
+The native tab labels catalogue prices as estimates. For summed usage, it prices the average
+call. When the calls fell into different price tiers, the estimate can be high or low.
+
+## Prompt caching
+
+A provider caches a request from its start, so the start stays the same: the system prompt and the
+tools are put together once per session and come out the same in every tab of a folder, and the
+conversation is only added to. The date and the git branch change, so they are not in the system
+prompt. They follow your message in a note that only the model reads, again only when they changed.
+A compaction, an undo, another model, changed instruction files, skills, agents or MCP servers start
+a new cache. Whether something is cached, from what size and for how long is the provider's decision.
+
+`crates/agent/examples/cache_trial` measures it over an invented conversation of about 60,000
+tokens per request: three new sessions of three requests each, one to a turn. It offers the read-only tools as
+a tab does but runs none (a call is refused before anything happens, and the trial ends with it),
+and allows at most nine requests, including retries. The 600,000 input-token budget uses reported
+input plus estimates for attempts without a count. The first estimate uses one token per two measured
+bytes. Later estimates use the last answer's input tokens per byte plus 15%. The byte count includes
+the conversation and system prompt, with an allowance for tools and request fields. The default plan
+is 540,000 tokens, with a 9,000-token margin for the next request at the planned size. The client
+checks the budget before each attempt and follows no redirects. The endpoint supplies the actual token count after answering,
+so an underestimate can exceed the budget. An answer without an input count stops the run. The key
+is read from the variable you name.
+
+```sh
+cargo run --release -p claude-switch-agent --example cache_trial -- \
+  --base-url http://gateway:8080 --model gemini-4-neon --key-env GATEWAY_KEY
+```
+
 ## What is sent where
 
-- Each turn goes to the tab's endpoint.
+- Each turn goes to the tab's endpoint. The header for claude-workers' gateway goes only to your own
+  endpoints, never to a provider of the list.
+- Picture attachments use image parts. A path in message text stays text. Models known to take
+  only text get an image omission marker in replayed history.
 - WebFetch fetches the address the model asks for, after you allow it.
 - WebSearch sends the query to your search provider, after you allow it.
 - The handover writer in Settings receives assistant text, focus and tool categories. Only the
@@ -225,4 +516,5 @@ it starts that process again.
 - Conversations: `<settings folder>/native/<folder>/<session>.jsonl`, in Claude Code's record
   shape, so Switch's own session tools read them.
 - Undo copies: beside the conversation, per turn.
+- Your global instructions and skills: `AGENTS.md` and `skills` in the settings folder.
 - Keys and sign-ins: the system's credential store.

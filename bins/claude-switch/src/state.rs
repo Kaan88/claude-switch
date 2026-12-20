@@ -414,6 +414,8 @@ pub struct AppState {
     pub native_page: crate::dialogs::NativeRead,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
+    pub(crate) native_forks: crate::native_chat_tab::fork::Jobs,
+    pub(crate) native_worktrees: crate::native_chat_tab::worktree::Jobs,
     pub confirm_scroll: f32,
     pub compact: crate::compact_dialog::Cache,
     pub opencode: crate::opencode_status::OpenCodeState,
@@ -630,6 +632,8 @@ impl AppState {
             mcp_servers: Default::default(),
             native_page: Default::default(),
             native_lives: Default::default(),
+            native_forks: Default::default(),
+            native_worktrees: Default::default(),
             confirm_scroll: 0.0,
             compact: Default::default(),
             opencode: Default::default(),

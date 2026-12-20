@@ -17,7 +17,9 @@ mod chat_page;
 mod claude_code;
 mod mcp;
 mod meaning;
+mod native_instructions;
 mod native_page;
+mod native_providers;
 mod pages;
 pub(crate) mod peek;
 mod theme_editor;
@@ -29,8 +31,10 @@ pub(crate) use claude_code::CLAUDE_CODE;
 pub(crate) use mcp::MCP_SERVERS;
 pub(crate) use mcp::Read as McpRead;
 pub(crate) use mcp::{Plan as McpPlan, run_plan as mcp_run};
+pub(crate) use native_instructions::global as native_global;
 pub(crate) use native_page::NATIVE_AGENT;
 pub(crate) use native_page::Read as NativeRead;
+pub(crate) use native_page::key_jobs::{finish as finish_key_jobs, startup as start_key_jobs};
 pub(crate) use pages::Settings;
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
@@ -271,6 +275,7 @@ pub(crate) fn take_claude_code_jobs(st: &mut AppState) -> bool {
         | mcp::take_job(st)
         | crate::pieces::take_job(st)
         | native_page::take_job(st)
+        | native_instructions::take_job(st)
 }
 
 /// Settings, after the one-time question about OpenCode or claude-workers when either was
@@ -360,6 +365,9 @@ fn page_form(st: &AppState, index: usize) -> Form {
         form.show_as_colour_with_confirmation(id);
     }
     crate::workers_page::mark(&mut form);
+    if name == native_page::NATIVE_AGENT {
+        native_providers::mark(&mut form);
+    }
     form
 }
 
@@ -1305,11 +1313,15 @@ mod tests {
             ],
             // Settings › Native agent with no endpoint yet: the form that adds one.
             &[
+                native_providers::PICK,
                 native_page::NEW_NAME,
                 native_page::NEW_FORMAT,
                 native_page::NEW_URL,
                 native_page::ADD,
                 native_page::ADD_CHATGPT,
+                native_instructions::SOURCE,
+                native_instructions::CREATE,
+                native_instructions::SKILLS,
                 native_page::NEW_MCP_NAME,
                 native_page::NEW_MCP_COMMAND,
                 native_page::ADD_MCP,

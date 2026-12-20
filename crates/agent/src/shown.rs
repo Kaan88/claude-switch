@@ -13,6 +13,8 @@ pub struct Shown {
     pub block: usize,
     /// The message's id, when it has one.
     pub message_id: Option<String>,
+    /// Copied from another session. Its tool rows are historical.
+    pub inherited: bool,
     /// Unix seconds.
     pub created: i64,
     pub kind: ShownKind,
@@ -34,6 +36,9 @@ pub enum ShownKind {
     Error(String),
     /// The conversation was compacted here (roadmap M5 L1): the summary the model goes on from.
     Compacted(String),
+    /// Background work ended and the model was told: how it ended in the first line, then its
+    /// output. It may have started the turn that follows.
+    Background(String),
 }
 
 /// The shown pieces of `conversation`, in order. Tool results are put on their calls.
@@ -71,6 +76,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 message: i,
                 block: 0,
                 message_id: message.id.clone(),
+                inherited: crate::history::inherited(message),
                 created: message.created,
                 kind: ShownKind::Compacted(message.as_concat_text()),
                 pictures: Vec::new(),
@@ -78,6 +84,18 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
             continue;
         }
         if !message.is_user_visible() {
+            continue;
+        }
+        if let Some(endings) = crate::news::shown(message) {
+            out.extend(endings.into_iter().enumerate().map(|(block, text)| Shown {
+                message: i,
+                block,
+                message_id: message.id.clone(),
+                created: message.created,
+                kind: ShownKind::Background(text),
+                pictures: Vec::new(),
+                inherited: crate::history::inherited(message),
+            }));
             continue;
         }
         // A user's message is one prompt: its text and its pictures together.
@@ -101,6 +119,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                     message: i,
                     block: j,
                     message_id: message.id.clone(),
+                    inherited: crate::history::inherited(message),
                     created: message.created,
                     kind,
                     pictures,
@@ -130,6 +149,7 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
                 message: i,
                 block: j,
                 message_id: message.id.clone(),
+                inherited: crate::history::inherited(message),
                 created: message.created,
                 kind,
                 pictures: Vec::new(),

@@ -61,6 +61,9 @@ pub struct Snapshot {
     owner: Config,
     history: Conversation,
     capture: Option<Arc<Capture>>,
+    /// Every key the session used when the summary began ([`crate::session::keys`]): hidden in
+    /// the captured request, in the parts and in what the summary lists of the earlier messages.
+    redact: Redactor,
 }
 
 impl Snapshot {
@@ -68,8 +71,13 @@ impl Snapshot {
         self.owner.context_window
     }
 
-    pub(crate) fn new(owner: &Config, history: Conversation, capture: Option<Arc<Capture>>) -> Self {
-        Self { owner: owner.clone(), history, capture }
+    /// The session's destination when the summary began.
+    pub(super) fn owner(&self) -> &Config {
+        &self.owner
+    }
+
+    pub(crate) fn new(owner: &Config, history: Conversation, capture: Option<Arc<Capture>>, redact: Redactor) -> Self {
+        Self { owner: owner.clone(), history, capture, redact }
     }
 
     fn matches(&self, writer: &Config) -> bool {
@@ -137,7 +145,9 @@ impl Evidence {
         } else {
             usize::MAX
         };
-        let (text, archived_findings) = findings::carry(&text, &self.previous_checkpoint(), limit);
+        let redact = &self.source.redact;
+        let (text, archived_findings) =
+            findings::carry(&redact.text(&text), &redact.text(&self.previous_checkpoint()), limit);
         Ok(Written { text, archived_findings, destination: None })
     }
     /// Resolve after fallback. The immutable destination checked here is
@@ -164,7 +174,8 @@ impl Evidence {
             return Ok(String::new());
         }
         let capture = self.source.capture.as_ref().ok_or("The tab's summary client is unavailable.")?;
-        let redact = Redactor::new(&writer.api_key);
+        // Every key the session used, and the writer's own.
+        let redact = self.source.redact.clone().and(&writer.api_key);
         let focus = excerpt(focus, 512);
         let prompt = redact.debug_text(&format!(
             "{INSTRUCTION}
@@ -309,7 +320,7 @@ const INSTRUCTION: &str = "Write a checkpoint for the model that will continue t
     Use unknown for missing information.";
 const RETRY: &str = "Extract concrete facts and return the requested JSON checkpoint as text. Do not call tools.";
 
-fn clean<T: serde::Serialize + serde::de::DeserializeOwned>(
+pub(super) fn clean<T: serde::Serialize + serde::de::DeserializeOwned>(
     redact: &Redactor,
     values: &[T],
 ) -> Result<Vec<T>, ProviderError> {
@@ -405,14 +416,14 @@ mod tests {
         use crate::chatgpt::{Grant, Signed};
         let owner =
             Config::new(crate::Format::Anthropic, "http://gateway", crate::Secret::new("sk-first-key"), "sonnet");
-        assert!(Snapshot::new(&owner, Conversation::empty(), None).matches(&owner.clone()));
+        assert!(Snapshot::new(&owner, Conversation::empty(), None, Redactor::default()).matches(&owner.clone()));
         for other in [
             Config::new(crate::Format::Anthropic, "http://gateway", crate::Secret::new("sk-first-key"), "opus"),
             Config::new(crate::Format::OpenAi, "http://gateway", crate::Secret::new("sk-first-key"), "sonnet"),
             Config::new(crate::Format::Anthropic, "http://gateway/v1", crate::Secret::new("sk-first-key"), "sonnet"),
             Config::new(crate::Format::Anthropic, "http://gateway", crate::Secret::new("sk-second-key"), "sonnet"),
         ] {
-            assert!(!Snapshot::new(&owner, Conversation::empty(), None).matches(&other));
+            assert!(!Snapshot::new(&owner, Conversation::empty(), None, Redactor::default()).matches(&other));
         }
         // A sign-in is the same one only while the very same live sign-in is meant.
         let grant = || Grant {
@@ -426,7 +437,7 @@ mod tests {
         };
         let mut signed = owner.clone();
         signed.signed = Some(Signed::new(grant(), String::new(), |_| {}));
-        let snapshot = Snapshot::new(&signed, Conversation::empty(), None);
+        let snapshot = Snapshot::new(&signed, Conversation::empty(), None, Redactor::default());
         assert!(!snapshot.matches(&owner), "a sign-in against a key");
         let live = signed.signed.clone().unwrap();
         signed.signed = Some(live.clone());
@@ -457,6 +468,7 @@ mod tests {
                 Message::assistant().with_text(format!("it said {key}")),
             ]),
             None,
+            Redactor::default(),
         );
         let text = parts(source.history.messages(), &Redactor::new(&config.api_key), 16_000).join("");
         assert!(text.contains("the key is [key removed]"), "{text}");

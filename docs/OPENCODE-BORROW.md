@@ -24,7 +24,7 @@ at 2.6.5 (2026-12-19), source at commit `c3a0e3dea`. Links below start at
 | Segment heap | https://github.com/anomalyco/opencode-rune/pull/2685 | One line in the manifest. Their gains are over mimalloc, which we do not use; against the normal heap 6 to 9 MB at rest in two suites, almost nothing in others, higher peaks. Try, expect little | small |
 | Smaller picture limits for hidden tabs | `packages/desktop/crates/session-view/src/images/budget.rs` | Idea only | small |
 | Packing old messages of idle tabs | `packages/desktop/crates/opencode-kit/src/model/cold_chunks.rs` | Idea only: tied to their types. Our history is on disk, so unloading and rereading is simpler | medium |
-| System prompt that is cached | PR #64542 | GPT-6.2 does not cache `instructions`; a leading "developer" message is cached. The ChatGPT sign-in check measures it; fixed for the first version if so | small |
+| System prompt eligible for caching | PR #64542 | ChatGPT sign-in uses a leading developer message and cache routing. The owner measured 99.9% cached reads with the Codex-style additions. | small |
 | Shell settings for unattended use | release 2.6.4 | Turn off pagers, editors and git password prompts for commands | small |
 | Read takes pictures and PDFs | docs, tools | Ours refuses binary files | small to medium |
 | Recent messages kept word for word when compacting | docs, compaction | About 15,000 tokens; ours hides everything behind the summary. Touches decision E2: the owner's choice | small to medium |
@@ -56,9 +56,9 @@ start after those are merged. Measure before and after each.
    keep 48 MB of pictures (`B/view/model.rs:1032`).
 5. **Finished subagents keep their whole session** until the tab closes (`A/subagents.rs:323`), though it is on disk too.
 6. **Background shells** keep up to 1 MB each, even after they end (`A/tools/shells.rs:16`).
-7. **The model catalogue**, roughly 10 MB kept and more while loading: the first native tab calls `takes_pictures`
-   (`B/native_chat.rs:233`, `A/probe.rs:87`), which loads oi-kit's 9,945 models (6.7 MB of JSON) for good; prices use it
-   too (`B/native_chat.rs:770`). Check whether oi-kit loads it by itself anyway.
+7. **The model catalogue**, roughly 10 MB kept and more while loading: oi-kit holds its bundled
+   catalogue for the life of the process after its first lookup. Native tabs resolve picture
+   support and initialize their model clients on workers. Cost estimates also use the catalogue.
 
 Already good: only 12 Markdown answers keep their drawing data, shared by all tabs (`B/view/preview.rs:1549`). The CI memory
 test would miss most of this: Linux only, one tiny file read repeatedly, the pane never opened.
@@ -94,6 +94,6 @@ test would miss most of this: Linux only, one tiny file read repeatedly, the pan
 
 - How the 40 and 90 MB were measured, on which machine and with what open.
 - Every saving above. Least certain as "missing in Switch": MCP reconnect, the `@` picker.
-- Whether ChatGPT sign-in accepts a developer message from Switch, and whether it is cached.
+- Which individual request addition enables the cache reads in the owner's comparison.
 - Whether the server detaches the same way in the installed 2.6.5 (read in the source only).
 - Rune's fonts and GPU buffers.

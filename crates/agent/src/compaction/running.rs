@@ -20,6 +20,7 @@ use super::{
     evidence::{PART_FAILED, TOO_LARGE},
 };
 use crate::Config;
+use crate::redact::Redactor;
 use crate::store::{Effect, Loaded};
 
 type Write = dyn Fn(&Evidence, Result<&Config, &str>, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync;
@@ -92,7 +93,12 @@ impl Policy {
         if evidence.is_checkpoint() && !evidence.preparing_parts() {
             evidence.checkpoint_limits()?;
         }
-        (policy.write)(&evidence, own, stopped).and_then(|text| evidence.written(text))
+        // Bound to the destination it was written for: a handover goes on only in a session that
+        // is the same destination ([`Written::permits`]).
+        (policy.write)(&evidence, own, stopped).and_then(|text| evidence.written(text)).map(|mut summary| {
+            summary.bind(evidence.source.owner());
+            summary
+        })
     }
 
     /// Reserve space for instructions, JSON framing and the writer's
@@ -157,6 +163,8 @@ pub(crate) struct Running {
     pub file: PathBuf,
     pub config: Config,
     pub policy: Policy,
+    /// Every key the session used, shared with it (`session::keys`).
+    pub used: Arc<std::sync::Mutex<Redactor>>,
     pub usage: Arc<AtomicU64>,
     pub cancel: CancellationToken,
     pub retried: AtomicBool,
@@ -171,8 +179,12 @@ impl Running {
         config
     }
 
-    fn evidence(data: Handover, config: &Config, background: bool) -> Handover {
-        let redact = crate::redact::Redactor::new(&config.api_key);
+    /// Every key the session used so far.
+    fn redactor(&self) -> Redactor {
+        self.used.lock().unwrap().clone()
+    }
+
+    fn evidence(data: Handover, config: &Config, redact: Redactor, background: bool) -> Handover {
         let (budget, cancel) = config.summary.clone().expect("running writer");
         let limit = config.max_turns;
         data.native(true).with_parts(background, move |s| redact.text(s).into_owned()).before_request(move || {
@@ -204,7 +216,8 @@ impl Running {
         let (file, policy, config, cancel, progress) =
             (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone(), self.progress.clone());
         let budget = self.budget.clone();
-        let source = Snapshot::new(&self.config, conversation.clone(), Some(self.capture.clone()));
+        let redact = self.redactor();
+        let source = Snapshot::new(&self.config, conversation.clone(), Some(self.capture.clone()), redact.clone());
         let task = tokio::task::spawn_blocking(move || {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
             if !stopped()
@@ -212,7 +225,7 @@ impl Running {
                 && let Ok(data) = Handover::read_cancel(session, "native".into(), stopped)
                 && !stopped()
             {
-                let data = Self::evidence(data, &config, true);
+                let data = Self::evidence(data, &config, redact, true);
                 if policy.prepares_parts() && policy.write(data, source, Ok(&config), &stopped).is_err() && !stopped() {
                     // Never turn a failing background writer into a retry loop.
                     // Foreground compaction still has its normal retry.
@@ -235,7 +248,8 @@ impl Running {
             }
             let (file, policy, config, cancel) =
                 (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone());
-            let source = Snapshot::new(&self.config, conversation.clone(), Some(self.capture.clone()));
+            let redact = self.redactor();
+            let source = Snapshot::new(&self.config, conversation.clone(), Some(self.capture.clone()), redact.clone());
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)
@@ -244,7 +258,7 @@ impl Running {
                 if stopped() {
                     return Err("Stopped.".into());
                 }
-                let data = Self::evidence(data, &config, false);
+                let data = Self::evidence(data, &config, redact, false);
                 policy.write(data, source, Ok(&config), &stopped)
             })
             .await;
@@ -304,7 +318,7 @@ impl Inference<Loaded, Effect> for Running {
         let visible = &messages[start..];
         let window = self.config.context_window;
         let point = running_point(self.policy.point(), window);
-        let projected = super::projected(c, point, &crate::redact::Redactor::new(&self.config.api_key));
+        let projected = super::projected(c, point, &self.redactor());
         let request = projected.as_ref().unwrap_or(c);
         let fixed = fixed_tokens(&self.config.system_prompt, &input.tools);
         let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();

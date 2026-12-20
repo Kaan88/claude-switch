@@ -25,7 +25,7 @@ pub(super) const MAX_ROWS: usize = 50;
 const SKIP: [&str; 8] = ["node_modules", "target", "dist", "build", "out", "__pycache__", "venv", "bin"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(in crate::view) enum Kind {
     Files,
     History,
 }
@@ -49,7 +49,7 @@ pub(super) struct Popups {
 }
 
 /// The `@word` the caret is in or just after: its byte range, `@` included.
-pub(super) fn at_token(text: &str, caret: usize) -> Option<Range<usize>> {
+pub(in crate::view) fn at_token(text: &str, caret: usize) -> Option<Range<usize>> {
     let caret = caret.min(text.len());
     let start = text[..caret]
         .rfind(|c: char| c.is_whitespace())
@@ -59,16 +59,25 @@ pub(super) fn at_token(text: &str, caret: usize) -> Option<Range<usize>> {
 }
 
 /// The completion for `path`: `@path`, quoted when it holds a space, then a space.
-pub(super) fn mention(path: &str) -> String {
-    if path.contains(' ') { format!("@\"{path}\" ") } else { format!("@{path} ") }
+pub(in crate::view) fn mention(path: &str) -> String {
+    if path.contains(char::is_whitespace) { format!("@\"{path}\" ") } else { format!("@{path} ") }
 }
 
 /// The entries matching `query`, best first: a name that starts with it, then a path that
 /// contains it, shorter paths first within each. Case does not matter.
 pub(super) fn rank_files<'a>(list: &'a [String], query: &str) -> Vec<&'a str> {
+    rank_files_cancel(list, query, || false)
+}
+
+pub(in crate::view) fn rank_files_cancel<'a>(
+    paths: &'a [String],
+    query: &str,
+    cancelled: impl Fn() -> bool,
+) -> Vec<&'a str> {
     let q = query.trim_start_matches(['"', '/']).to_lowercase();
-    let mut found: Vec<(u8, usize, &str)> = list
+    let mut found: Vec<(u8, usize, &str)> = paths
         .iter()
+        .take_while(|_| !cancelled())
         .filter_map(|path| {
             let lower = path.to_lowercase();
             let name = lower.trim_end_matches('/').rsplit('/').next().unwrap_or(&lower);
@@ -82,8 +91,12 @@ pub(super) fn rank_files<'a>(list: &'a [String], query: &str) -> Vec<&'a str> {
             Some((rank, path.len(), path.as_str()))
         })
         .collect();
-    found.sort();
-    found.into_iter().take(MAX_ROWS).map(|(_, _, p)| p).collect()
+    if found.len() > MAX_ROWS {
+        found.select_nth_unstable(MAX_ROWS);
+        found.truncate(MAX_ROWS);
+    }
+    found.sort_unstable();
+    found.into_iter().map(|(_, _, p)| p).collect()
 }
 
 /// Earlier prompts containing every word of `query`, newest first, each once.
@@ -105,14 +118,14 @@ fn skipped(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(in crate::view) fn is_link(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const REPARSE_POINT: u32 = 0x400;
     meta.file_type().is_symlink() || meta.file_attributes() & REPARSE_POINT != 0
 }
 
 #[cfg(not(windows))]
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(in crate::view) fn is_link(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
@@ -265,7 +278,7 @@ pub(super) fn next_prompt(screen: &Screen) -> Option<String> {
 }
 
 /// What a pop-up shows this frame, placed in the slash picker's envelope.
-pub(super) struct Plan {
+pub(in crate::view) struct Plan {
     pub kind: Kind,
     pub bounds: Rect,
     pub items: Vec<String>,
@@ -275,13 +288,46 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub fn draw(
+        &self,
+        p: &mut mdshared_ui::gfx::Painter,
+        pal: &mdshared_ui::theme::Palette,
+        heading: &str,
+        empty: &str,
+        hover: Option<usize>,
+    ) -> Vec<(Rect, usize)> {
+        use mdshared_ui::gfx::Face;
+
+        let r = self.bounds;
+        p.rbox(r, 8.0, pal.popup_line);
+        p.rbox(r.inset(1.0), 7.0, pal.popup);
+        let clip = p.clip(r);
+        p.text(Face::Ui, 11.0, r.x + 10.0, r.y + 11.0, heading, pal.muted, r.w - 20.0);
+        if self.items.is_empty() {
+            p.text(Face::Ui, 12.0, r.x + 10.0, r.y + HEADER + ROW / 2.0, empty, pal.muted, r.w - 20.0);
+        }
+        let mut hits = Vec::new();
+        for (n, item) in self.items.iter().enumerate().skip(self.first).take(self.visible) {
+            let row = Rect::new(r.x + 4.0, r.y + HEADER + (n - self.first) as f32 * ROW, r.w - 8.0, ROW - 1.0);
+            if n == self.selected || hover == Some(n) {
+                p.rbox(row, 5.0, if n == self.selected { pal.on } else { pal.hover });
+            }
+            let shown = item.split_whitespace().collect::<Vec<_>>().join(" ");
+            let face = if self.kind == Kind::Files { Face::Mono } else { Face::Ui };
+            p.text(face, 12.0, row.x + 8.0, row.cy(), &shown, pal.text, row.w - 16.0);
+            hits.push((row, n));
+        }
+        p.restore(clip);
+        hits
+    }
+
     pub fn pointer_behind(&self, mouse: (f32, f32)) -> (f32, f32) {
         if self.bounds.contains(mouse.0, mouse.1) { (-1.0, -1.0) } else { mouse }
     }
 }
 
-pub(super) const HEADER: f32 = 22.0;
-pub(super) const ROW: f32 = 25.0;
+pub(in crate::view) const HEADER: f32 = 22.0;
+pub(in crate::view) const ROW: f32 = 25.0;
 
 impl Chat {
     /// The rows of the open pop-up, or `None` when it has nothing to stand on (the caret left

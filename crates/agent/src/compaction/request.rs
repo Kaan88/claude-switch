@@ -32,12 +32,13 @@ struct State {
 }
 
 pub(crate) struct Capture {
-    pub client: Client,
+    /// The client each request goes through, and the summary written from what it kept.
+    pub client: Arc<Client>,
     state: Mutex<State>,
 }
 
 impl Capture {
-    pub fn new(client: Client) -> Self {
+    pub fn new(client: Arc<Client>) -> Self {
         Self { client, state: Mutex::default() }
     }
 

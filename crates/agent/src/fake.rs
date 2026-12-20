@@ -56,12 +56,16 @@ impl Reply {
     }
 }
 
+type Pages = Arc<Mutex<HashMap<String, String>>>;
+
 pub struct FakeModel {
     pub url: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
     script: Arc<Mutex<VecDeque<Reply>>>,
     /// The answer to `GET /v1/models` (status and body); none gives a 404.
-    models: Arc<Mutex<Option<(u16, String)>>>,
+    models: Arc<Mutex<Option<(u16, String, bool)>>>,
+    /// What other GETs answer, by path without its query (a sign-in server's discovery document).
+    pages: Pages,
     /// Off: requests are answered but not kept (a long run's bodies would be most of the memory).
     recording: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -73,19 +77,22 @@ impl FakeModel {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
         let models = Arc::new(Mutex::new(None));
+        let pages = Pages::default();
         let recording = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (reqs, scr, list, rec) = (requests.clone(), script.clone(), models.clone(), recording.clone());
+        let others = pages.clone();
         thread::Builder::new()
             .name("fake-model".into())
             .spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
                     let (reqs, scr, list, rec) = (reqs.clone(), scr.clone(), list.clone(), rec.clone());
-                    thread::spawn(move || serve(stream, &reqs, &scr, &list, &rec));
+                    let others = others.clone();
+                    thread::spawn(move || serve(stream, &reqs, &scr, &list, &others, &rec));
                 }
             })
             .unwrap();
-        FakeModel { url, requests, script, models, recording }
+        FakeModel { url, requests, script, models, pages, recording }
     }
 
     /// Whether requests are kept for [`Self::requests`] (on at the start).
@@ -95,7 +102,17 @@ impl FakeModel {
 
     /// What `GET /v1/models` answers from now on.
     pub fn set_models(&self, status: u16, body: Value) {
-        *self.models.lock().unwrap() = Some((status, body.to_string()));
+        *self.models.lock().unwrap() = Some((status, body.to_string(), false));
+    }
+
+    /// Answer one model inventory request, then return to the unscripted response.
+    pub fn set_models_once(&self, body: Value) {
+        *self.models.lock().unwrap() = Some((200, body.to_string(), true));
+    }
+
+    /// What `GET path` answers from now on (its query is not looked at).
+    pub fn set_page(&self, path: &str, body: Value) {
+        self.pages.lock().unwrap().insert(path.to_owned(), body.to_string());
     }
 
     /// Adds replies to the end of the script.
@@ -117,7 +134,8 @@ fn serve(
     stream: TcpStream,
     requests: &Mutex<Vec<Recorded>>,
     script: &Mutex<VecDeque<Reply>>,
-    models: &Mutex<Option<(u16, String)>>,
+    models: &Mutex<Option<(u16, String, bool)>>,
+    pages: &Mutex<HashMap<String, String>>,
     recording: &std::sync::atomic::AtomicBool,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -149,14 +167,21 @@ fn serve(
         if reader.read_exact(&mut body).is_err() {
             return;
         }
+        let page =
+            pages.lock().unwrap().get(path.split('?').next().unwrap_or_default()).filter(|_| method == "GET").cloned();
         let listing = method == "GET" && path.trim_end_matches('/').ends_with("/models");
         if recording.load(std::sync::atomic::Ordering::Relaxed) {
             requests.lock().unwrap().push(Recorded { method: method.clone(), path, headers, body });
         }
         let reply = if method == "POST" {
             script.lock().unwrap().pop_front()
+        } else if let Some(body) = page {
+            Some(Reply::Status { status: 200, headers: Vec::new(), body })
         } else if listing {
-            models.lock().unwrap().clone().map(|(status, body)| Reply::Status { status, headers: Vec::new(), body })
+            let mut models = models.lock().unwrap();
+            let once = models.as_ref().is_some_and(|(_, _, once)| *once);
+            let response = if once { models.take() } else { models.clone() };
+            response.map(|(status, body, _)| Reply::Status { status, headers: Vec::new(), body })
         } else {
             None
         };
@@ -209,7 +234,9 @@ fn sse(w: &mut TcpStream, chunks: Vec<(Duration, String)>, cut: bool) -> bool {
     w.write_all(b"0\r\n\r\n").is_ok()
 }
 
-/// Usage of one model call. `cache_read` and `cache_write` are the Anthropic format's.
+/// Usage of one model call, in each format's own sense: `input` is without the cached part in the
+/// Anthropic format and with it in the OpenAI ones. Chat Completions gives a cached count only when
+/// there is one, as an endpoint that does not report it; the OpenAI ones have no `cache_write`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Tokens {
     pub input: u64,
@@ -271,13 +298,17 @@ pub fn openai_turn(text_pieces: &[&str], calls: &[Call], usage: Option<Tokens>) 
     let finish = if calls.is_empty() { "stop" } else { "tool_calls" };
     out.push((now(), chunk(json!({}), json!(finish))));
     if let Some(t) = usage {
+        let mut usage = json!({"prompt_tokens": t.input, "completion_tokens": t.output,
+                               "total_tokens": t.input + t.output});
+        if t.cache_read > 0 {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": t.cache_read});
+        }
         out.push((
             now(),
             format!(
                 "data: {}\n\n",
                 json!({"id": id, "object": "chat.completion.chunk", "created": 1, "model": "fake", "choices": [],
-                       "usage": {"prompt_tokens": t.input, "completion_tokens": t.output,
-                                 "total_tokens": t.input + t.output}})
+                       "usage": usage})
             ),
         ));
     }

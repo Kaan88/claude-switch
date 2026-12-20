@@ -451,7 +451,7 @@ fn history_search_and_read_are_local_and_never_ask() {
         fake::anthropic_turn(&["child answer"], &[], Tokens::default()),
         history("search", serde_json::json!({"query":"find exact"})),
         history("read", serde_json::json!({"start":1,"end":1})),
-        history("child", serde_json::json!({"task":"child-task","start":1,"end":2})),
+        history("child", serde_json::json!({"task":"child-task","start":1,"end":3})),
         history("other", serde_json::json!({"task":"../other.jsonl","start":1})),
         fake::anthropic_turn(&["ok"], &[], Tokens::default()),
     ]);
@@ -471,7 +471,11 @@ fn history_search_and_read_are_local_and_never_ask() {
     let data = |key: &str| serde_json::from_str::<serde_json::Value>(output(key).0).unwrap();
     assert!(data("search")["matches"].as_array().unwrap().iter().any(|v| v["message"] == 1));
     assert_eq!(data("read")["range"][0]["text"], "Exact\n  Find");
-    assert_eq!(data("child")["range"][1]["text"], "child answer");
+    // The child's conversation carries the app's date note after its prompt (#172): three messages.
+    let child = data("child");
+    let child = child["range"].as_array().unwrap();
+    assert!(child.iter().any(|row| row["text"] == "child answer"), "{child:?}");
+    assert!(child.iter().all(|row| !row["text"].as_str().unwrap_or_default().contains("Exact\n  Find")));
     assert!(output("other").1);
 }
 
@@ -746,7 +750,7 @@ fn a_compaction_refuses_the_history_another_window_extended() {
     {
         // Older versions of Switch can append without taking the native writer lock.
         let foreign = dir.0.join("exchange.jsonl");
-        let (history, _) = History::open(&foreign, "sess-1", &dir.0, "sonnet").unwrap();
+        let (history, _) = History::open(&foreign, "sess-1", &dir.0, "sonnet", Default::default()).unwrap();
         history.message(&Message::user().with_text("second prompt"), None).unwrap();
         history.message(&Message::assistant().with_text("second answer"), None).unwrap();
         drop(history);
@@ -811,7 +815,7 @@ fn legacy_compaction_recovers_instructions_for_projection_recall_and_undo() {
         Message::assistant().with_text("finished"),
     ];
     {
-        let (h, _) = History::open(&path, "sess-1", &dir.0, "sonnet").unwrap();
+        let (h, _) = History::open(&path, "sess-1", &dir.0, "sonnet", Default::default()).unwrap();
         for m in &original {
             h.message(m, None).unwrap();
         }
@@ -1280,7 +1284,8 @@ fn own_summary_length_refusal_splits_results_without_losing_the_middle() {
     let markers = ["middle-check-123456", "tail-check-654321"];
     std::fs::write(
         dir.0.join("file-0.txt"),
-        format!("{}\n{}\n{}\n{}", "ordinary text\n".repeat(600), markers[0], "other text\n".repeat(900), markers[1]),
+        // Two parts for a 32K window's writer, with the app's note after the prompt (#172).
+        format!("{}\n{}\n{}\n{}", "ordinary text\n".repeat(600), markers[0], "other text\n".repeat(860), markers[1]),
     )
     .unwrap();
     let model = FakeModel::start(vec![
@@ -1305,7 +1310,8 @@ fn seed_archive(path: &Path, folder: &Path, fresh: usize) {
     use oi_kit_provider_types::conversation::message::{Message, MessageMetadata};
     use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
 
-    let (history, _) = claude_switch_agent::history::History::open(path, "archive", folder, "sonnet").unwrap();
+    let (history, _) =
+        claude_switch_agent::history::History::open(path, "archive", folder, "sonnet", Default::default()).unwrap();
     history.message(&Message::user().with_text("Inspect the files."), None).unwrap();
     for i in 0..7 {
         let id = format!("read-{i}");
@@ -1352,7 +1358,7 @@ fn write_archive(session: &Session, config: &Config) -> Result<claude_switch_age
     )
     .unwrap()
     .native(true);
-    Policy::local(Default::default()).write(data, session.summary_snapshot(), Ok(config), &|| false)
+    Policy::local(Default::default()).write(data, session.summary_snapshot().unwrap(), Ok(config), &|| false)
 }
 
 fn write_reopened(
@@ -1404,7 +1410,7 @@ fn a_smaller_model_gets_findings_and_the_projection() {
     session.compact("previous-checkpoint\n\n## Findings\n\n> old-destination-fact", session.version()).unwrap();
     let mut config = archive_config(&dir, &model, 8_000);
     config.model = "smaller-sonnet".into();
-    let session = session.reopen_file(config.clone(), Arc::new(|| {})).unwrap();
+    let session = session.reopen_file(config.clone(), Arc::new(|| {}), None).unwrap();
     let written = write_archive(&session, &config).unwrap();
     assert!(written.text.contains("smaller-window"));
     let requests = model.model_requests();
@@ -1516,7 +1522,9 @@ fn five_context_windows_budget_the_checkpoint_before_sending() {
         let dir = Dir::new(&format!("checkpoint-window-{point}"));
         let file = dir.0.join("archive.jsonl");
         {
-            let (history, _) = claude_switch_agent::history::History::open(&file, "archive", &dir.0, "sonnet").unwrap();
+            let (history, _) =
+                claude_switch_agent::history::History::open(&file, "archive", &dir.0, "sonnet", Default::default())
+                    .unwrap();
             history.message(&Message::user().with_text("Check the configuration."), None).unwrap();
             history.message(&Message::assistant().with_text("The configuration is valid."), None).unwrap();
         }

@@ -5,6 +5,9 @@
 
 use std::io;
 
+mod native;
+pub use native::{bind_endpoints, finish_removals, queue_remove, read_at, read_unbound, remove_queued, save_at};
+
 /// The credential store's name for an endpoint's key.
 pub fn target(endpoint: &str) -> String {
     format!("Claude Switch native agent/{endpoint}")
@@ -270,19 +273,28 @@ mod imp {
         if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
-    pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
-        let target = wide(target);
+    fn credential<T>(target: &[u16], inspect: impl FnOnce(&CREDENTIALW) -> T) -> io::Result<Option<T>> {
         let mut found: *mut CREDENTIALW = std::ptr::null_mut();
         // SAFETY: CredReadW fills `found` with a buffer freed by CredFree below.
         unsafe {
             if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) == 0 {
                 return if GetLastError() == ERROR_NOT_FOUND { Ok(None) } else { Err(io::Error::last_os_error()) };
             }
-            let cred = &*found;
-            let bytes = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize).to_vec();
+            let value = inspect(&*found);
             CredFree(found as *const _);
-            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+            Ok(Some(value))
         }
+    }
+
+    pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
+        credential(&wide(target), |cred| {
+            if cred.CredentialBlobSize == 0 {
+                return String::new();
+            }
+            // SAFETY: CredReadW returned this blob and its size; it lives for the callback.
+            let bytes = unsafe { std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize) };
+            String::from_utf8_lossy(bytes).into_owned()
+        })
     }
 
     pub fn remove(_roots: &crate::Roots, target: &str) -> io::Result<()> {
@@ -292,6 +304,23 @@ mod imp {
             if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) == 0 && GetLastError() != ERROR_NOT_FOUND {
                 return Err(io::Error::last_os_error());
             }
+        }
+        // The same target and generic type identify one credential. Confirm absence before
+        // clearing the caller's pending removal, without reading the credential blob.
+        confirm_removal(|| Ok(credential(&target, |_| ())?.is_some()), std::time::Duration::from_millis(300))
+    }
+
+    pub(super) fn confirm_removal(
+        mut present: impl FnMut() -> io::Result<bool>,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        while present()? {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::other("Credential Manager still reports the removed key."));
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(15)));
         }
         Ok(())
     }
@@ -324,11 +353,22 @@ mod tests {
     fn a_key_is_saved_read_and_removed_in_credential_manager() {
         let t = crate::util::testing::TempDir::new("native-keys");
         let roots = t.roots();
-        let name = format!("test-{}", std::process::id());
+        let name = format!("test-{}", t.0.file_name().unwrap().to_string_lossy());
         super::save(&roots, &name, "sk-win").unwrap();
         assert_eq!(super::read(&roots, &name).unwrap().as_deref(), Some("sk-win"));
         super::remove(&roots, &name).unwrap();
         assert_eq!(super::read(&roots, &name).unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credential_removal_requires_the_key_to_disappear() {
+        use std::time::Duration;
+
+        let mut checks = [true, false].into_iter();
+        super::imp::confirm_removal(|| Ok(checks.next().unwrap()), Duration::from_millis(300)).unwrap();
+        assert!(checks.next().is_none(), "the delayed deletion must be checked again");
+        assert!(super::imp::confirm_removal(|| Ok(true), Duration::ZERO).is_err());
     }
 
     /// A value longer than one entry takes: kept in pieces, read whole, shrunk and removed.

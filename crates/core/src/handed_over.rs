@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use ring::digest::{Context, SHA256};
@@ -168,6 +168,10 @@ impl Coverage {
     /// match `digest`, and anything appended past `covered_bytes` is only bookkeeping (or a
     /// skill's closing tail when `skill_tail` is set). Returns the verified handle stamp.
     pub fn verify(&self, file: &Path) -> Result<Stamp, KeepReason> {
+        self.verify_with_successor(file, None)
+    }
+
+    fn verify_with_successor(&self, file: &Path, successor: Option<&Path>) -> Result<Stamp, KeepReason> {
         if self.covered_bytes > MAX_TRANSCRIPT || self.digest.len() != 64 {
             return Err(KeepReason::OriginalUnverifiable);
         }
@@ -187,16 +191,24 @@ impl Coverage {
         if before.size() < self.covered_bytes {
             return Err(KeepReason::OriginalChanged);
         }
-        let tail_len = before.size() - self.covered_bytes;
+        let fragment = transcript_fragment(&f, before.size()).map_err(|_| KeepReason::OriginalUnverifiable)?;
+        if !fragment.is_empty() && !successor.is_some_and(|path| contains_fragment(path, &fragment)) {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        let complete_len = before.size() - fragment.len() as u64;
+        let covered_bytes = self.covered_bytes.min(complete_len);
+        let tail_len = complete_len - covered_bytes;
         if tail_len > COVER_READ {
             return Err(KeepReason::OriginalChanged);
         }
+        f.rewind().map_err(|_| KeepReason::OriginalUnverifiable)?;
         let digest = sha256_prefix(&mut f, self.covered_bytes).ok_or(KeepReason::OriginalUnverifiable)?;
         if !digest.eq_ignore_ascii_case(&self.digest) {
             return Err(KeepReason::OriginalChanged);
         }
+        f.seek(SeekFrom::Start(covered_bytes)).map_err(|_| KeepReason::OriginalUnverifiable)?;
         let mut tail = Vec::with_capacity(tail_len as usize);
-        if (&f).take(tail_len.saturating_add(1)).read_to_end(&mut tail).is_err() {
+        if (&f).take(tail_len).read_to_end(&mut tail).is_err() {
             return Err(KeepReason::OriginalUnverifiable);
         }
         if tail.len() as u64 != tail_len {
@@ -205,8 +217,17 @@ impl Coverage {
         let covered = if self.skill_tail {
             f.rewind().map_err(|_| KeepReason::OriginalUnverifiable)?;
             let session = file.file_stem().and_then(|stem| stem.to_str()).ok_or(KeepReason::OriginalUnverifiable)?;
-            crate::records::skill_tail_covered(BufReader::new((&f).take(before.size())), self.covered_bytes, session)
+            crate::records::skill_tail_covered(BufReader::new((&f).take(complete_len)), covered_bytes, session)
         } else {
+            if covered_bytes != 0 && !tail.is_empty() {
+                f.seek(SeekFrom::Start(covered_bytes - 1)).map_err(|_| KeepReason::OriginalUnverifiable)?;
+                let mut previous = [0];
+                f.read_exact(&mut previous).map_err(|_| KeepReason::OriginalUnverifiable)?;
+                if previous != *b"\n" {
+                    // This suffix can finish a record that was torn in the summary's snapshot.
+                    return Err(KeepReason::OriginalChanged);
+                }
+            }
             crate::records::tail_covered(&tail)
         };
         if !covered {
@@ -226,6 +247,44 @@ impl Coverage {
     }
 }
 
+/// Cleanup needs stronger evidence than replay. A malformed complete line is unknown work,
+/// and a fragment can only be discarded if the successor holds exactly those bytes.
+fn transcript_fragment(mut file: &File, size: u64) -> std::io::Result<Vec<u8>> {
+    file.rewind()?;
+    let mut reader = BufReader::new(file.take(size));
+    let mut total = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        total += n as u64;
+        if n == 0 || line.last() != Some(&b'\n') {
+            return if total == size { Ok(line) } else { Err(std::io::ErrorKind::UnexpectedEof.into()) };
+        }
+        if !line.iter().all(u8::is_ascii_whitespace)
+            && !serde_json::from_slice::<Value>(&line).is_ok_and(|record| record.is_object())
+        {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+}
+
+fn contains_fragment(path: &Path, fragment: &[u8]) -> bool {
+    let proved = || {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || is_link(&meta) {
+            return Some(false);
+        }
+        let file = File::open(path).ok()?;
+        let before = Stamp::of_file(&file)?;
+        if before.size() > MAX_TRANSCRIPT || transcript_fragment(&file, before.size()).ok()? != fragment {
+            return Some(false);
+        }
+        Some(Stamp::of_file(&file) == Some(before) && Stamp::of_file(&File::open(path).ok()?) == Some(before))
+    };
+    proved() == Some(true)
+}
+
 /// A handed-over session eligible to be moved to the Recycle Bin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready {
@@ -237,6 +296,7 @@ pub struct Ready {
     pub stamp: Stamp,
     /// The persisted coverage boundary verified for this handover.
     pub coverage: Coverage,
+    successor_file: PathBuf,
 }
 
 /// A handed-over session that was kept and why.
@@ -321,13 +381,16 @@ fn answered_prompt(file: &Path) -> Option<String> {
             break;
         }
         total = total.saturating_add(n as u64);
-        if total > MAX_TRANSCRIPT || line.last() != Some(&b'\n') {
+        if total > MAX_TRANSCRIPT {
             return None;
+        }
+        if line.last() != Some(&b'\n') {
+            break;
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(&line) else { return None };
+        let v = serde_json::from_slice::<Value>(&line).ok()?;
         if !v.is_object() {
             return None;
         }
@@ -508,7 +571,8 @@ pub fn plan(
             out.kept.push(keep(KeepReason::OriginalUnverifiable));
             continue;
         };
-        let stamp = match coverage.verify(&entry.file) {
+        let successor_file = &by_id[&s_key].file;
+        let stamp = match coverage.verify_with_successor(&entry.file, Some(successor_file)) {
             Ok(stamp) => stamp,
             Err(keep_reason) => {
                 out.kept.push(keep(keep_reason));
@@ -523,6 +587,7 @@ pub fn plan(
             reason,
             stamp,
             coverage,
+            successor_file: successor_file.clone(),
         });
     }
     out
@@ -566,6 +631,9 @@ pub fn cleanup(
             let f = File::open(&item.file).map_err(|e| format!("could not open transcript: {e}"))?;
             if Stamp::of_file(&f) != Some(item.stamp) {
                 return Err("the original transcript changed while checking".into());
+            }
+            if item.coverage.verify_with_successor(&item.file, Some(&item.successor_file)) != Ok(item.stamp) {
+                return Err("the handover transcripts no longer prove the original is safe to recycle".into());
             }
             let saved_roots = account_projects_roots(&saved_config);
             if !file_in_account_projects(&item.file, &projects_roots)

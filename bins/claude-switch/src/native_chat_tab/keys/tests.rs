@@ -1,0 +1,504 @@
+//! One table over every caller of an endpoint's key in a native tab, with two endpoints at two
+//! stand-in servers, A and B, each with its own key: the tab's own turn, a title, a side question,
+//! a subagent and a summary, each after a switch, a rename, a replaced key and a replaced endpoint
+//! under the same name; then a fork made during such a change. A's server never sees B's key and
+//! the other way round, and no key is in a session file.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel, native_history};
+use claude_switch_core::secret;
+use claude_switch_core::{Roots, config as settings};
+
+use super::super::NativeTab;
+use crate::native_chat::ENDPOINT_CHANGED;
+use crate::opencode_chat::types::{DraftText, ModelRef};
+use crate::source::Source;
+use crate::state::AppState;
+
+const A: &str = "Keys fixture A";
+const B: &str = "Keys fixture B";
+const KA: &str = "sk-fixture-key-a-00000001";
+const KA2: &str = "sk-fixture-key-a-00000002";
+const KB: &str = "sk-fixture-key-b-00000003";
+const KB2: &str = "sk-fixture-key-b-00000004";
+const OF_A: [&str; 2] = [KA, KA2];
+const OF_B: [&str; 2] = [KB, KB2];
+const ALL: [&str; 4] = [KA, KA2, KB, KB2];
+
+struct Fixture {
+    st: AppState,
+    roots: Roots,
+    dir: PathBuf,
+    /// The tab on A.
+    id: u64,
+    a: FakeModel,
+    b: FakeModel,
+    origin_a: String,
+    origin_b: String,
+    _scratch: crate::testing::Scratch,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = secret::remove_queued(&self.roots, A);
+        let _ = secret::remove_queued(&self.roots, B);
+    }
+}
+
+fn model(id: &str) -> NativeModel {
+    NativeModel { id: id.into(), context_window: Some(200_000), manual_window: true, efforts: Vec::new() }
+}
+
+fn endpoint(name: &str, url: &str) -> Endpoint {
+    Endpoint {
+        name: name.into(),
+        format: NativeFormat::Anthropic,
+        base_url: url.into(),
+        key_env: None,
+        chatgpt: false,
+        models: vec![model("sonnet"), model("other")],
+        cold_minutes: None,
+        provider: None,
+    }
+}
+
+/// What each stand-in server answers, in the order a tab asks: a turn, a title, a side question,
+/// a call of Task, the child, the turn's end; then the same words ever after. Each repeats the
+/// keys a session on that server may have used, so that a file found holding one is a fault.
+fn script(echo: &str) -> Vec<fake::Reply> {
+    let said = || fake::anthropic_turn(&[echo], &[], Tokens::default());
+    let task = || {
+        let call =
+            [Call("call_1", "Task", serde_json::json!({"description": "Child", "prompt": "Reply", "model": "other"}))];
+        fake::anthropic_turn(&[], &call, Tokens::default())
+    };
+    vec![said(), said(), said(), task(), said(), said(), said(), said(), said(), said()]
+}
+
+/// Settings with endpoints A and B, each with its saved key at its own address; a native tab on A.
+fn fixture(name: &str, echo_a: &str, echo_b: &str) -> Fixture {
+    fixture_with(name, script(echo_a), script(echo_b), &|_, _| {})
+}
+
+/// `fixture` with what each server answers, after `setup` had the folder and the settings.
+fn fixture_with(
+    name: &str,
+    replies_a: Vec<fake::Reply>,
+    replies_b: Vec<fake::Reply>,
+    setup: &dyn Fn(&Path, &mut AppState),
+) -> Fixture {
+    let scratch = crate::testing::Scratch::created(&format!("cs-native-keys-{name}"));
+    let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = FakeModel::start(replies_a);
+    let b = FakeModel::start(replies_b);
+    let origin = |url: &str| claude_switch_agent::providers::origin(url).unwrap();
+    let (origin_a, origin_b) = (origin(&a.url), origin(&b.url));
+    let mut file = settings::load(&roots);
+    file.native_agent.endpoints = vec![endpoint(A, &a.url), endpoint(B, &b.url)];
+    settings::save(&roots, &file).unwrap();
+    secret::save_at(&roots, A, Some(&origin_a), KA).unwrap();
+    secret::save_at(&roots, B, Some(&origin_b), KB).unwrap();
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    setup(&dir, &mut st);
+    let tab = NativeTab {
+        session: format!("ses_keys_{}", name.replace('-', "_")),
+        endpoint: A.into(),
+        model: "sonnet".into(),
+        edits: false,
+        effort: None,
+        auto: false,
+        network: false,
+    };
+    let id = st.open_native_agent_tab(&dir, Some(tab), None).unwrap();
+    let mut f = Fixture { st, roots, dir, id, a, b, origin_a, origin_b, _scratch: scratch };
+    wait(&mut f, "the tab is ready", |f| f.ready(f.id));
+    f
+}
+
+impl Fixture {
+    /// The tab's session opened on its worker and the pane read its first drain.
+    fn ready(&self, id: u64) -> bool {
+        self.st.native_meter(id).is_some_and(|meter| meter.idle.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// How many model requests both servers had.
+    fn asked(&self) -> usize {
+        self.a.model_requests().len() + self.b.model_requests().len()
+    }
+}
+
+fn wait(f: &mut Fixture, what: &str, mut done: impl FnMut(&mut Fixture) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !done(f) {
+        assert!(Instant::now() < deadline, "{what}: A {:?}, B {:?}", keys(&f.a), keys(&f.b));
+        std::thread::sleep(Duration::from_millis(20));
+        f.st.take_native_handovers();
+        f.st.drain_opencode_chats(Instant::now());
+    }
+}
+
+/// The key of each model request a server had.
+fn keys(server: &FakeModel) -> Vec<String> {
+    server.model_requests().iter().map(|r| r.header("x-api-key").unwrap_or("").to_owned()).collect()
+}
+
+impl Fixture {
+    /// Sends `text` as tab `id`'s message, as its pane does once the message box takes Enter.
+    fn say(&mut self, id: u64, text: &str) {
+        // A tab the fork just opened is still opening its session.
+        wait(self, "the tab's session", |f| f.st.native_session(id).is_some());
+        self.st.native_session(id).expect("the tab's session").send(text);
+    }
+
+    /// Waits for the turn just sent from tab `id` to end, and for the pane to have read its end.
+    fn turn_ends(&mut self, id: u64) {
+        wait(self, "the turn ended", |f| f.st.native_session(id).is_some_and(|s| !s.is_running()));
+        // The pane reads the turn's end, and asks the title that follows a finished one.
+        for _ in 0..10 {
+            self.st.take_native_handovers();
+            self.st.drain_opencode_chats(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn session_files(f: &Fixture, id: u64) -> Vec<String> {
+    let native = f.st.tabs.get(id).and_then(|t| t.native.clone()).expect("a native tab");
+    let file = native_history(&f.roots, &f.dir, &native.session);
+    let mut out = Vec::new();
+    let mut read = |path: &Path| {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            out.push(text);
+        }
+    };
+    read(&file);
+    if let Ok(entries) = std::fs::read_dir(file.with_extension("agents")) {
+        for entry in entries.flatten() {
+            read(&entry.path());
+        }
+    }
+    assert!(!out.is_empty(), "the session's file is written: {}", file.display());
+    out
+}
+
+/// What the servers saw since `since` and what the files hold. Every request to A carried
+/// `on_a`, every one to B `on_b` (`None`: no request), none carried the other endpoint's key, and
+/// no file holds a key.
+fn check(f: &Fixture, id: u64, what: &str, since: (usize, usize), on_a: Option<&str>, on_b: Option<&str>) {
+    for (server, from, own, other, name) in [(&f.a, since.0, on_a, OF_B, 'A'), (&f.b, since.1, on_b, OF_A, 'B')] {
+        for r in &server.requests()[from..] {
+            let seen = format!("{:?} {}", r.headers, String::from_utf8_lossy(&r.body));
+            for key in other {
+                assert!(!seen.contains(key), "{what}: server {name} saw the other endpoint's key");
+            }
+        }
+        for key in keys(server).into_iter().skip(from) {
+            assert_eq!(Some(key.as_str()), own, "{what}: a request to server {name} carried another key");
+        }
+    }
+    for text in session_files(f, id) {
+        for key in ALL {
+            assert!(!text.contains(key), "{what}: a key is in the session file");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    Switch,
+    Rename,
+    ReplacedKey,
+    ReplacedEndpoint,
+}
+
+/// What Settings or the user did to the tab's endpoint.
+fn apply(f: &mut Fixture, change: Change) {
+    match change {
+        Change::Switch => {
+            let to = ModelRef { provider: B.into(), id: "sonnet".into(), variant: None };
+            f.st.switch_native_model(f.id, to).unwrap();
+            wait(f, "the tab reopened on B", |f| f.ready(f.id));
+        }
+        Change::Rename => {
+            f.st.config.native_agent.endpoints[0].name = "Keys fixture A, renamed".into();
+            f.st.save_config();
+        }
+        Change::ReplacedKey => {
+            secret::save_at(&f.roots, A, Some(&f.origin_a), KA2).unwrap();
+            f.st.native_key_saved(A, &f.origin_a);
+        }
+        Change::ReplacedEndpoint => {
+            // Remove, then add one under the same name at B's address, with its own key: as
+            // Settings does it, the old key gone before the new one is saved.
+            secret::remove_queued(&f.roots, A).unwrap();
+            secret::save_at(&f.roots, A, Some(&f.origin_b), KB2).unwrap();
+            f.st.config.native_agent.endpoints[0].base_url = f.b.url.clone();
+            f.st.save_config();
+        }
+    }
+}
+
+/// Where requests may go after a change, and whether the tab is refused instead.
+fn after(change: Change) -> (Option<&'static str>, Option<&'static str>, bool) {
+    match change {
+        Change::Switch => (None, Some(KB), false),
+        Change::Rename => (Some(KA), None, false),
+        Change::ReplacedKey => (Some(KA2), None, false),
+        Change::ReplacedEndpoint => (None, None, true),
+    }
+}
+
+impl Fixture {
+    /// The tab's summary, written to its end.
+    fn summary(&mut self) -> Result<String, String> {
+        let (job, _basis) = self.st.native_summary_job(self.id, false, false)?.expect("a summary is started");
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while job.running() {
+            assert!(Instant::now() < deadline, "the summary did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        job.take().ok_or_else(|| "The summary ended without a result.".to_owned())?.map(|written| written.text)
+    }
+}
+
+#[test]
+fn every_caller_of_a_tabs_key_gets_the_key_of_the_endpoint_it_is_on() {
+    for change in [Change::Switch, Change::Rename, Change::ReplacedKey, Change::ReplacedEndpoint] {
+        let (on_a, on_b, refused) = after(change);
+        let name = format!("{change:?}");
+        let (echo_a, echo_b) = match change {
+            Change::Switch => (String::from("."), format!("Saw {KB}.")),
+            Change::Rename => (format!("Saw {KA}."), String::from(".")),
+            Change::ReplacedKey => (format!("Saw {KA2}."), String::from(".")),
+            Change::ReplacedEndpoint => (String::from("."), String::from(".")),
+        };
+        // A tab with no turn yet: its first turn, the title that follows, a side question and a
+        // subagent.
+        let mut f = fixture(&format!("{name}-fresh"), &echo_a, &echo_b);
+        apply(&mut f, change);
+        f.say(f.id, "Two");
+        f.turn_ends(f.id);
+        if !refused {
+            wait(&mut f, "the turn and its title were asked", |f| f.asked() >= 2);
+        }
+        let side = f.st.native_session(f.id).unwrap().side_question("Which?".into()).run();
+        if refused {
+            assert!(side.unwrap_err().contains("endpoint changed"), "the side question says what to do");
+        } else {
+            side.unwrap();
+        }
+        f.say(f.id, "Three");
+        f.turn_ends(f.id);
+        if !refused {
+            wait(&mut f, "the call, the child and the turn's end were asked", |f| f.asked() >= 6);
+        }
+        check(&f, f.id, &format!("{name}: a fresh tab"), (0, 0), on_a, on_b);
+        if refused {
+            assert!(f.asked() == 0, "{name}: nothing is sent from a tab whose endpoint is gone");
+            // A tab opened on the endpoint that stands in A's name: B's server, with B's key.
+            let tab = NativeTab {
+                session: "ses_keys_replacement".into(),
+                endpoint: A.into(),
+                model: "sonnet".into(),
+                edits: false,
+                effort: None,
+                auto: false,
+                network: false,
+            };
+            let new = f.st.open_native_agent_tab(&f.dir, Some(tab), None).unwrap();
+            f.say(new, "Hello");
+            f.turn_ends(new);
+            wait(&mut f, "the new tab's turn and title were asked", |f| f.asked() >= 2);
+            check(&f, new, "the replacement's own tab", (0, 0), None, Some(KB2));
+            assert!(keys(&f.a).is_empty());
+        }
+        if !refused {
+            assert!(
+                session_files(&f, f.id).iter().any(|t| t.contains("[key removed]")),
+                "{name}: the key was kept out"
+            );
+        }
+
+        // A tab with a turn behind it (asked of A twice: the turn and its title): its summary.
+        let echo_b = if change == Change::Switch { format!("Saw {KB}.") } else { String::from(".") };
+        let mut f = fixture(&format!("{name}-summary"), &format!("Saw {KA}."), &echo_b);
+        f.say(f.id, "One");
+        f.turn_ends(f.id);
+        wait(&mut f, "the turn and its title were asked", |f| f.asked() >= 2);
+        assert_eq!(keys(&f.a), [KA, KA]);
+        apply(&mut f, change);
+        // A tab still turns on an endpoint that was only renamed, but a summary needs Settings to
+        // resolve the endpoint, and says it changed.
+        let refused_summary = refused || change == Change::Rename;
+        let written = f.summary();
+        if refused_summary {
+            assert!(
+                written.unwrap_err().contains("endpoint changed"),
+                "{name}: the summary says why it was not written"
+            );
+        } else {
+            // The scripted answer is no handover, so the job ends in an error: where its request
+            // went is what this is about.
+            assert!(written.is_err(), "{name}: the scripted answer is no summary");
+            assert!(f.asked() > 2, "{name}: the summary was not asked of the tab's model");
+        }
+        check(&f, f.id, &format!("{name}: the summary"), (2, 0), on_a, on_b);
+        if refused_summary {
+            assert_eq!(keys(&f.a), [KA, KA], "{name}: nothing more was asked of A");
+            assert!(keys(&f.b).is_empty(), "{name}: nor of B");
+        }
+    }
+    assert!(ENDPOINT_CHANGED.contains("endpoint changed"));
+}
+
+/// A fork copies the file off the window thread. The endpoint it was started on is replaced
+/// under the same name meanwhile: the fork is not opened on the replacement.
+#[test]
+fn a_fork_made_while_its_endpoint_is_replaced_is_not_opened() {
+    let mut f = fixture("fork", ".", ".");
+    f.say(f.id, "One");
+    f.turn_ends(f.id);
+    wait(&mut f, "the turn and its title were asked", |f| f.asked() >= 2);
+    let prompt = f.st.native_session(f.id).unwrap().shown().into_iter().find_map(|s| s.message_id).unwrap();
+    f.st.start_native_fork(f.id, &prompt, DraftText::default());
+    apply(&mut f, Change::ReplacedEndpoint);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        f.st.take_native_forks();
+        if f.st.native_forks.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the fork's copy did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.st.tabs.list.len(), 1, "the fork was not opened on the replaced endpoint");
+    check(&f, f.id, "a fork during a change", (0, 0), Some(KA), None);
+    assert_eq!(keys(&f.a), [KA, KA], "nothing more was asked");
+    assert!(f.st.info.is_some(), "the window says why the fork stayed closed");
+}
+
+/// A command started in the background on A with A's first key; then the key is replaced and the
+/// tab hands over in place. The running command and the tab's MCP server go along into the new
+/// session, which is on A's new key. When the command ends, printing the key it was started
+/// with, what it wrote is kept masked with every key the tab used, the old one as the new: no
+/// file of either session holds a key, and nothing goes to B.
+#[test]
+fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key() {
+    use claude_switch_agent::mcp::ServerState;
+
+    // Says A's first key once the file `go` is there, as a command may print one it was given.
+    let held = if cfg!(windows) {
+        "while (!(Test-Path 'go')) { Start-Sleep -Milliseconds 50 }; Write-Output '".to_owned() + KA + "'"
+    } else {
+        "while [ ! -e 'go' ]; do sleep 0.05; done; echo '".to_owned() + KA + "'"
+    };
+    let said = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let start = fake::anthropic_turn(
+        &[],
+        &[fake::Call(
+            "bg",
+            "Bash",
+            serde_json::json!({"command": held, "run_in_background": true, "description": "prints a key"}),
+        )],
+        Tokens::default(),
+    );
+    // A answers the turn that starts the command and its title, the handover's turn and its
+    // title, then the turn that hears of the end.
+    let replies_a =
+        vec![start, said("Started."), said("Title one."), said("Continued."), said("Title two."), said("Heard of it.")];
+    let bridge = super::super::tests::bridge_exe();
+    let mut f = fixture_with("handover", replies_a, Vec::new(), &|dir, st| {
+        std::fs::write(dir.join("track"), "").unwrap();
+        st.config.native_agent.mcp.push(claude_switch_core::config::NativeMcpServer {
+            name: "fixture".into(),
+            enabled: true,
+            command: bridge.display().to_string(),
+            env: vec![("FAKE_JOBS".into(), dir.display().to_string())],
+            ..Default::default()
+        });
+    });
+    // The servers the stand-in keeps running, each while it holds its lock.
+    let alive = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("alive-"))
+            .filter(|e| std::fs::OpenOptions::new().read(true).write(true).open(e.path()).unwrap().try_lock().is_err())
+            .count()
+    };
+    let id = f.id;
+    let first = f.st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    f.say(id, "Start the work.");
+    wait(&mut f, "the permission request", |f| f.st.native_session(id).is_some_and(|s| s.is_asking()));
+    f.st.native_session(id).unwrap().answer("bg", claude_switch_agent::Answer::Once);
+    f.turn_ends(id);
+    assert_eq!(f.st.native_session(id).unwrap().shells().len(), 1, "the command runs in the background");
+    assert_eq!(alive(&f.dir), 1, "the tab's MCP server runs");
+
+    // The key is replaced meanwhile; the handover in place takes the running command and the
+    // server along, into a session on the new key.
+    apply(&mut f, Change::ReplacedKey);
+    let basis = f.st.native_session(id).unwrap().prepare_history_read().unwrap();
+    f.st.continue_native_here(id, "Summary for the new session".into(), basis).unwrap();
+    let handed = f.a.model_requests().len();
+    wait(&mut f, "the handover's turn answered", |f| {
+        f.a.model_requests()[handed..].iter().any(|r| r.json().to_string().contains("Summary for the new session"))
+    });
+    f.turn_ends(id);
+    let second = f.st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    assert_ne!(first, second);
+    assert_eq!(alive(&f.dir), 1, "the server is shared, not started again");
+    assert_eq!(f.st.native_session(id).unwrap().shells().len(), 1, "the command went along");
+    assert!(
+        f.a.model_requests()[handed..].iter().all(|r| r.header("x-api-key") == Some(KA2)),
+        "the new session is on the replaced key"
+    );
+
+    // The command ends, printing the key it was started with.
+    let asked = f.a.model_requests().len();
+    std::fs::write(f.dir.join("go"), "").unwrap();
+    wait(&mut f, "the model heard of the end", |f| {
+        f.a.model_requests()[asked..].iter().any(|r| r.json().to_string().contains("task-notification"))
+    });
+    f.turn_ends(id);
+    let told: Vec<_> = f.a.model_requests()[asked..].iter().map(|r| r.json().to_string()).collect();
+    assert!(told.iter().any(|body| body.contains("task-notification") && body.contains("prints a key")), "{told:?}");
+    // Every request went to A's server under a key of A's; B has nothing.
+    assert!(keys(&f.b).is_empty(), "nothing is sent on B");
+    assert!(keys(&f.a).iter().all(|key| OF_A.contains(&key.as_str())), "{:?}", keys(&f.a));
+    // The tab's server stands in the new session.
+    assert!(
+        matches!(f.st.native_session(id).unwrap().mcp().as_slice(), [server] if matches!(server.state, ServerState::Ready { .. })),
+        "the server stands in the new session"
+    );
+
+    // No file of the tab's folder, and none beside either session's file (what they archive,
+    // and their ledgers), holds a key.
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() { walk(&path, files) } else { files.push(path) }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&f.dir, &mut files);
+    let history = native_history(&f.roots, &f.dir, &first);
+    assert!(history.is_file() && native_history(&f.roots, &f.dir, &second).is_file(), "both sessions are kept");
+    walk(history.parent().unwrap(), &mut files);
+    let masked = "*".repeat(KA.len());
+    let mut saw_mask = false;
+    for file in &files {
+        let Ok(bytes) = std::fs::read(file) else { continue };
+        for key in ALL {
+            assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()), "{} holds {key}", file.display());
+        }
+        saw_mask |= bytes.windows(masked.len()).any(|w| w == masked.as_bytes());
+    }
+    assert!(saw_mask, "the command's output is kept masked, as long as the key it printed");
+}

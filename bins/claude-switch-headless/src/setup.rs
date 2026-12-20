@@ -1,6 +1,7 @@
 //! From the command line to a session's settings: the endpoint and its key, what may run, the MCP
 //! servers, and the session's file with its lock.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
@@ -20,10 +21,6 @@ use serde_json::{Value, json};
 use crate::Stop;
 use crate::args::{Allowed, Args, KeyFrom, Mode, Target};
 
-/// Variables that hold a key whatever the job's endpoint is.
-const KEY_VARIABLES: &[&str] =
-    &["OPENAI_API_KEY", "OPENCODE_SERVER_PASSWORD", "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY"];
-
 /// The endpoint, with its key unless that comes on stdin.
 pub struct Endpoint {
     pub format: Format,
@@ -34,7 +31,8 @@ pub struct Endpoint {
     pub context_window: Option<u64>,
     /// The endpoint's other models, which the Task tool may name.
     pub models: Vec<String>,
-    pub windows: std::collections::HashMap<String, u64>,
+    /// Their context windows as Settings has them.
+    pub windows: HashMap<String, u64>,
     /// The variable it came from.
     pub variables: Vec<String>,
 }
@@ -59,7 +57,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
                 compact: Default::default(),
                 context_window: args.context_window,
                 models: Vec::new(),
-                windows: Default::default(),
+                windows: HashMap::new(),
                 variables,
             });
         }
@@ -83,26 +81,39 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         // Each renewal replaces the saved sign-in, so a second program using it would end the window's.
         return Err(Stop::start(format!("{name} is a ChatGPT sign-in, which only Claude Switch itself can use.")));
     }
+    // Through the one function the window's tabs use: the saved key at this address, or an
+    // error that says what to do, and nothing sent.
     let key = match &e.key_env {
         Some(name) => variable(name)?,
-        None => claude_switch_core::secret::read(roots, &e.name)
-            .map_err(|why| Stop::start(format!("The saved key of {name} cannot be read: {why}")))?
-            .map(Secret::new)
-            .unwrap_or_default(),
+        None => claude_switch_agent::keys::for_endpoint(roots, e)
+            .map_err(|why| Stop::start(format!("The saved key of {name} cannot be used: {why}")))?,
     };
     let listed = e.models.iter().find(|m| m.id == args.model);
+    let format = match e.format {
+        settings::NativeFormat::OpenAi => Format::OpenAi,
+        settings::NativeFormat::Anthropic => Format::Anthropic,
+        settings::NativeFormat::Responses => Format::Responses,
+        // Its client comes from oi-kit's list and its key from Switch's own Settings page; the
+        // headless binary serves an address of the user's own.
+        settings::NativeFormat::Provider => {
+            return Err(Stop::start(format!(
+                "{name} is a provider of oi-kit's list, which the headless binary does not serve."
+            )));
+        }
+    };
     Ok(Endpoint {
-        format: match e.format {
-            settings::NativeFormat::OpenAi => Format::OpenAi,
-            settings::NativeFormat::Anthropic => Format::Anthropic,
-            settings::NativeFormat::Responses => Format::Responses,
-        },
+        format,
         base_url: e.base_url.clone(),
         key: Some(key),
         compact: config.compact,
         context_window: args.context_window.or_else(|| listed.and_then(|m| m.context_window)),
         models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
-        windows: e.models.iter().filter_map(|m| Some((m.id.clone(), m.context_window?))).collect(),
+        windows: e
+            .models
+            .iter()
+            .filter(|m| m.id != args.model)
+            .filter_map(|m| Some((m.id.clone(), m.context_window?)))
+            .collect(),
         variables: e.key_env.iter().cloned().collect(),
     })
 }
@@ -115,18 +126,17 @@ pub fn checked_key(key: &str) -> Result<Secret, Stop> {
     Ok(Secret::new(key))
 }
 
-/// The variables commands and MCP servers start without, wherever the key came from: Claude Code's
-/// and Anthropic's, the known key variables, the ones Claude Switch's settings name for its
-/// endpoints and search providers, and every one that holds the key.
+/// The variables commands and MCP servers start without, wherever the key came from: the list
+/// the window's native tabs use (`claude_switch_agent::keys::scrubbed`: Claude Code's and
+/// Anthropic's, every key variable a provider of oi-kit's list reads, and the ones Claude
+/// Switch's settings name for its endpoints and search providers), the key's own source, and
+/// every one that holds the key.
 fn excluded_variables(endpoint: &Endpoint, key: &Secret, roots: Option<&Roots>) -> Vec<String> {
-    let mut names = claude_switch_core::launch::scrubbed_names();
-    names.extend(KEY_VARIABLES.iter().map(|k| (*k).to_owned()));
+    let mut names = match roots {
+        Some(roots) => claude_switch_agent::keys::scrubbed(&settings::load(roots).native_agent),
+        None => claude_switch_agent::keys::scrubbed(&settings::NativeAgent::default()),
+    };
     names.extend(endpoint.variables.iter().cloned());
-    if let Some(roots) = roots {
-        let saved = settings::load(roots).native_agent;
-        names.extend(saved.endpoints.into_iter().filter_map(|e| e.key_env));
-        names.extend(saved.search.into_iter().filter_map(|p| p.key_env));
-    }
     let key = key.expose().as_bytes();
     if !key.is_empty() {
         let holds = |v: &std::ffi::OsStr| {
@@ -151,15 +161,34 @@ pub fn config(
     if !Redactor::can_hide(&key) {
         return Err(Stop::start(RESERVED_KEY));
     }
+    let user_roots = roots.filter(|_| !args.no_settings);
+    let saved = user_roots.map(settings::load);
     let variables = excluded_variables(endpoint, &key, roots);
     let mut c = Config::new(endpoint.format, endpoint.base_url.clone(), key, &args.model);
     c.shell_env_remove = variables;
     c.cwd = cwd.to_path_buf();
+    c.load_instructions = !args.no_instructions;
+    c.claude_home = user_roots.map(|r| r.home.clone());
+    c.own_folder = user_roots.map(settings::native_folder);
+    if c.load_instructions
+        && let Some(saved) = saved
+    {
+        use claude_switch_agent::instructions::Global;
+        use settings::UseInstructions;
+        c.global = match saved.native_instructions.source {
+            UseInstructions::None => Global::None,
+            UseInstructions::File if !saved.native_instructions.file.is_empty() => {
+                Global::File(saved.native_instructions.file.into())
+            }
+            _ => Global::Own,
+        };
+    }
     c.effort = args.effort;
     c.context_window = endpoint.context_window;
     c.compaction = Some(claude_switch_agent::compaction::Policy::local(endpoint.compact.clone()).in_background());
     c.subagent_models = endpoint.models.clone();
-    c.subagent_windows.clone_from(&endpoint.windows);
+    // A subagent on another model of the endpoint runs in that model's window.
+    c.subagent_windows = endpoint.windows.clone();
     if let Some(n) = args.max_turns {
         c.max_turns = n;
     }
@@ -192,14 +221,15 @@ pub fn config(
         rules.tools.push(rule.clone());
     }
     c.rules = rules.shared();
+    // The job itself tells the model of commands that ended, between turns (`Job::rest`).
+    c.wake = false;
     c.tools_without = args.disallowed.clone();
     c.tools_without.push(claude_switch_agent::tools::question::NAME.to_owned());
     c.unattended = Some(Unattended(Arc::new({
         let (mode, allowed) = (args.mode, args.allowed.clone());
         move |name, input| declined(mode, &allowed, name, input)
     })));
-    c.system_prompt = claude_switch_agent::prompt::system(&claude_switch_agent::prompt::Environment::here(cwd));
-    c.system_prompt.push_str(&job_prompt(args));
+    c.system_prompt_suffix = job_prompt(args);
     Ok(c)
 }
 
@@ -314,7 +344,7 @@ fn mcp_servers(file: &Path) -> Result<Vec<ServerSpec>, Stop> {
         if out.iter().any(|s| tool_prefix(&s.name) == prefix) {
             return Err(bad(format!("{name} has the same tool names as another server.")));
         }
-        out.push(ServerSpec { name: name.clone(), command, args, env, quiet: Vec::new() });
+        out.push(ServerSpec { name: name.clone(), command, args, env, ..ServerSpec::default() });
     }
     Ok(out)
 }

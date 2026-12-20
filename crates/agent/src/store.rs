@@ -2,8 +2,16 @@
 //! session before every step and never caches it (oi-kit's `SessionLoader` / `EffectHandler`).
 //! N1 keeps it in memory; N2 appends every change to a JSONL file as well.
 
+use crate::news::Scan;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Default)]
+struct DeliveryCache {
+    version: u64,
+    current: Arc<OnceLock<Scan>>,
+    leaving: OnceLock<Arc<Scan>>,
+}
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -15,6 +23,12 @@ use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
 
 use crate::history::History;
+use crate::tools::shells::Record;
+
+enum Pending {
+    Tool(Box<Message>),
+    Work(Box<Record>),
+}
 
 /// What the machine's steps produce.
 pub enum Effect {
@@ -45,6 +59,8 @@ impl InferenceEffect for Effect {
 
 /// The session as one pass of the machine sees it.
 pub struct Loaded {
+    current: Arc<OnceLock<Scan>>,
+    reads: std::sync::OnceLock<Mutex<crate::news::Scan>>,
     id: String,
     conversation: Conversation,
 }
@@ -52,9 +68,19 @@ pub struct Loaded {
 impl Loaded {
     pub(crate) fn projected(&self, point: Option<u64>, redact: &crate::redact::Redactor) -> Option<Self> {
         Some(Self {
+            current: self.current.clone(),
+            reads: Default::default(),
             id: self.id.clone(),
             conversation: crate::compaction::projected(&self.conversation, point, redact)?,
         })
+    }
+
+    /// Calls in the same step share their ranges until the response message is assembled.
+    pub(crate) fn reads(&self) -> std::sync::MutexGuard<'_, crate::news::Scan> {
+        self.reads
+            .get_or_init(|| Mutex::new(self.current.get_or_init(|| crate::news::scan(&self.conversation)).clone()))
+            .lock()
+            .unwrap()
     }
 }
 
@@ -76,14 +102,19 @@ pub trait Observer: Send + Sync {
 
 #[derive(Clone)]
 pub struct Store {
+    delivery: Arc<Mutex<DeliveryCache>>,
     id: String,
     conversation: Arc<Mutex<Conversation>>,
     observer: Arc<dyn Observer>,
     history: Option<Arc<History>>,
-    /// Tool results already in the live conversation, in the order they still need to be saved.
-    unsaved_results: Arc<Mutex<VecDeque<Message>>>,
+    /// Completed work and tool results already in memory, in the order they still need to be saved.
+    pending: Arc<Mutex<VecDeque<Pending>>>,
     /// Counts the changes to `conversation`.
     version: Arc<std::sync::atomic::AtomicU64>,
+    users: Arc<std::sync::atomic::AtomicU64>,
+    /// The tokens of recent messages a summary keeps before it (`compaction::retained`): what the
+    /// model goes on reading there, which the ledger counts as told (`news::scan_kept`).
+    recent: usize,
 }
 
 impl Store {
@@ -92,13 +123,19 @@ impl Store {
         conversation: Conversation,
         observer: Arc<dyn Observer>,
         history: Option<Arc<History>>,
+        recent: usize,
     ) -> Self {
         Store {
+            delivery: Arc::default(),
             id: id.into(),
+            recent,
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
+            users: Arc::new(std::sync::atomic::AtomicU64::new(
+                history.as_ref().map_or(0, |h| h.users.load(std::sync::atomic::Ordering::Acquire)),
+            )),
             history,
-            unsaved_results: Arc::default(),
+            pending: Arc::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -111,20 +148,94 @@ impl Store {
         self.version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
+    /// The same provider tool ID can be used again after undo.
+    pub(crate) fn launch_message(&self, call: &str) -> Option<String> {
+        use oi_kit_provider_types::conversation::message::MessageContent;
+        let c = self.conversation.lock().unwrap();
+        c.messages()
+            .iter()
+            .rev()
+            .find(|m| m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(r) if r.id == call)))
+            .and_then(crate::news::launch)
+    }
+
+    // Hold the conversation lock through version selection. A Loaded step
+    // keeps the old cell, so late parallel reads always see their own version.
+    fn cache(&self) -> std::sync::MutexGuard<'_, DeliveryCache> {
+        let mut cache = self.delivery.lock().unwrap();
+        let version = self.version();
+        if cache.version != version {
+            *cache = DeliveryCache { version, ..Default::default() };
+        }
+        cache
+    }
+
+    pub(crate) fn delivery(&self) -> Arc<OnceLock<Scan>> {
+        let conversation = self.conversation.lock().unwrap();
+        let current = self.cache().current.clone();
+        let recent = self.recent;
+        current.get_or_init(|| crate::news::scan_kept(&conversation, recent));
+        current
+    }
+
+    pub(crate) fn answered(&self) -> Arc<Scan> {
+        let conversation = self.conversation.lock().unwrap();
+        self.cache().leaving.get_or_init(|| Arc::new(crate::news::answered(&conversation))).clone()
+    }
+
     pub fn snapshot(&self) -> Conversation {
         self.conversation.lock().unwrap().clone()
     }
 
-    pub(crate) fn reload(&self, conversation: Conversation) {
-        *self.conversation.lock().unwrap() = conversation;
-        self.changed();
+    pub(crate) fn snapshot_before(&self, boundary: Option<&str>) -> Conversation {
+        let conversation = self.conversation.lock().unwrap();
+        let messages = conversation.messages();
+        let end = boundary.map_or(messages.len(), |id| {
+            messages.iter().position(|message| message.id.as_deref() == Some(id)).unwrap_or(0)
+        });
+        Conversation::new_unvalidated(messages[..end].iter().cloned())
+    }
+
+    pub(crate) fn has_submission(&self, id: &str) -> bool {
+        self.history.as_ref().map_or_else(
+            || {
+                self.conversation
+                    .lock()
+                    .unwrap()
+                    .messages()
+                    .iter()
+                    .any(|m| crate::history::submission_id(m) == Some(id))
+            },
+            |history| history.has_submission(id),
+        )
+    }
+
+    /// `users`: how many of the user's own saved messages the conversation holds; `display_changed`:
+    /// the title or the staged undo moved although the messages did not.
+    pub(crate) fn reload(&self, conversation: Conversation, users: u64, display_changed: bool) {
+        self.users.store(users, std::sync::atomic::Ordering::Release);
+        let mut current = self.conversation.lock().unwrap();
+        if *current != conversation {
+            *current = conversation;
+            self.changed();
+        } else if display_changed {
+            self.changed();
+        }
     }
 
     pub fn append(&self, message: Message) -> Result<()> {
-        let mut unsaved = self.unsaved_results.lock().unwrap();
+        self.submit(None, message)
+    }
+
+    pub(crate) fn submit(&self, notice: Option<Message>, mut message: Message) -> Result<()> {
+        crate::news::mark_launch(&mut message);
+        let mut unsaved = self.pending.lock().unwrap();
         self.save_results(&mut unsaved)?;
         if let Some(h) = &self.history {
-            h.message(&message, None)?;
+            h.prefixed(notice.as_ref(), &message, None)?;
+        }
+        if let Some(m) = notice {
+            self.remember(m);
         }
         self.remember(message);
         Ok(())
@@ -132,7 +243,7 @@ impl Store {
 
     /// Puts `conversation` in place of the stored one (an undo made final), saved as a change.
     pub fn cut(&self, before: &str, conversation: Conversation) -> Result<()> {
-        let mut unsaved = self.unsaved_results.lock().unwrap();
+        let mut unsaved = self.pending.lock().unwrap();
         self.save_results(&mut unsaved)?;
         if let Some(h) = &self.history {
             h.cut(before)?;
@@ -143,47 +254,75 @@ impl Store {
     }
 
     pub fn has_unsaved_results(&self) -> bool {
-        !self.unsaved_results.lock().unwrap().is_empty()
+        !self.pending.lock().unwrap().is_empty()
     }
 
     pub fn flush_results(&self) -> Result<()> {
-        self.save_results(&mut self.unsaved_results.lock().unwrap())
+        self.save_results(&mut self.pending.lock().unwrap())
     }
 
-    fn save_results(&self, unsaved: &mut VecDeque<Message>) -> Result<()> {
+    pub(crate) fn record(&self, item: Record) {
+        if self.history.is_none() {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        pending.push_back(Pending::Work(Box::new(item)));
+        // Completion can run on a waiter thread. Keep the failed record at the
+        // front so the next load, append or transition retries it before proceeding.
+        let _ = self.save_results(&mut pending);
+    }
+
+    fn save_results(&self, unsaved: &mut VecDeque<Pending>) -> Result<()> {
         if let Some(h) = &self.history {
             while let Some(message) = unsaved.front() {
-                h.message(message, None).map_err(|e| anyhow::anyhow!("Could not save a tool result: {e}"))?;
+                match message {
+                    Pending::Tool(m) => {
+                        h.message(m, None).map_err(|e| anyhow::anyhow!("Could not save a tool result: {e}"))?
+                    }
+                    Pending::Work(w) => {
+                        h.work(w).map_err(|e| anyhow::anyhow!("Could not save background work: {e}"))?
+                    }
+                }
                 unsaved.pop_front();
             }
         }
         Ok(())
     }
 
+    pub(crate) fn users(&self) -> u64 {
+        self.users.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn remember(&self, message: Message) {
-        self.conversation.lock().unwrap().push(message);
+        if crate::news::own(&message) {
+            self.users.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        let mut current = self.conversation.lock().unwrap();
+        current.push(message);
         self.changed();
     }
 
     /// Writes the messages of one step, each whole, the usage on the assistant message it is for.
-    fn write(&self, batch: &mut Vec<(Message, Option<ProviderUsage>)>, unsaved: &mut VecDeque<Message>) -> Result<()> {
+    fn write(&self, batch: &mut Vec<(Message, Option<ProviderUsage>)>, unsaved: &mut VecDeque<Pending>) -> Result<()> {
         let mut messages = batch.drain(..);
-        while let Some((m, usage)) = messages.next() {
+        while let Some((mut m, usage)) = messages.next() {
+            crate::news::mark_launch(&mut m);
             if let Some(h) = &self.history
-                && let Err(error) = h.message(&m, usage.as_ref())
+                && let Err(error) =
+                    self.save_results(unsaved).and_then(|()| h.message(&m, usage.as_ref()).map_err(Into::into))
             {
                 // The tool has already run. Keep its result visible and block further work until
                 // it can be saved. Unacknowledged steering never enters the live conversation.
                 for (message, _) in std::iter::once((m, usage)).chain(messages) {
                     if message.is_tool_response() {
                         self.remember(message.clone());
-                        unsaved.push_back(message);
+                        unsaved.push_back(Pending::Tool(Box::new(message)));
                     }
                 }
                 if !unsaved.is_empty() {
                     anyhow::bail!("Could not save a tool result: {error}");
                 }
-                return Err(error.into());
+                return Err(error);
             }
             let steered = m.metadata.steer.then(|| m.clone());
             self.remember(m);
@@ -200,16 +339,22 @@ impl SessionLoader<Loaded> for Store {
     async fn load(&self, session_id: &str) -> Result<Loaded> {
         anyhow::ensure!(session_id == self.id, "unknown session {session_id}");
         self.flush_results()?;
-        Ok(Loaded { id: self.id.clone(), conversation: self.snapshot() })
+        let c = self.conversation.lock().unwrap();
+        Ok(Loaded {
+            current: self.cache().current.clone(),
+            reads: Default::default(),
+            id: self.id.clone(),
+            conversation: c.clone(),
+        })
     }
 }
 
 #[async_trait]
 impl EffectHandler<Loaded, Effect> for Store {
-    async fn apply_effects(&self, _session: &Loaded, effects: &mut [Effect], _emit: &Emitter) -> Result<()> {
+    async fn apply_effects(&self, session: &Loaded, effects: &mut [Effect], _emit: &Emitter) -> Result<()> {
         // A step's streamed pieces come as many appends of one message: written as one record.
         let mut batch: Vec<(Message, Option<ProviderUsage>)> = Vec::new();
-        let mut unsaved = self.unsaved_results.lock().unwrap();
+        let mut unsaved = self.pending.lock().unwrap();
         let mut usage: Option<ProviderUsage> = None;
         for effect in effects.iter_mut() {
             match effect {
@@ -217,23 +362,33 @@ impl EffectHandler<Loaded, Effect> for Store {
                     self.observer.usage(u);
                     usage = Some((**u).clone());
                 }
-                Effect::Conversation(ConversationEffect::AppendMessage(m)) => match batch.last_mut() {
-                    Some((last, _)) if last.id.is_some() && last.id == m.id => {
-                        let mut one = Conversation::new_unvalidated([last.clone()]);
-                        one.push(m.clone());
-                        *last = one.messages()[0].clone();
+                Effect::Conversation(ConversationEffect::AppendMessage(m)) => {
+                    if m.is_tool_response() {
+                        if let Some(reads) = session.reads.get() {
+                            reads.lock().unwrap().annotate(m);
+                        } else {
+                            m.metadata.set_operation_note("background", "reads", serde_json::json!([]));
+                        }
                     }
-                    _ => {
-                        let u = if m.role == rmcp::model::Role::Assistant { usage.take() } else { None };
-                        batch.push((m.clone(), u));
+                    match batch.last_mut() {
+                        Some((last, _)) if last.id.is_some() && last.id == m.id => {
+                            let mut one = Conversation::new_unvalidated([last.clone()]);
+                            one.push(m.clone());
+                            *last = one.messages()[0].clone();
+                        }
+                        _ => {
+                            let u = if m.role == rmcp::model::Role::Assistant { usage.take() } else { None };
+                            batch.push((m.clone(), u));
+                        }
                     }
-                },
+                }
                 Effect::Conversation(effect) => {
                     self.write(&mut batch, &mut unsaved)?;
                     if let Some(h) = &self.history {
                         h.change(effect)?;
                     }
-                    apply(&mut self.conversation.lock().unwrap(), effect);
+                    let mut current = self.conversation.lock().unwrap();
+                    apply(&mut current, effect);
                     self.changed();
                 }
             }

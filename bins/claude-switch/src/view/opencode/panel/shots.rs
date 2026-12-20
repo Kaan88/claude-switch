@@ -7,11 +7,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use claude_switch_core::transcript::{Item, ItemId, ItemKind};
 use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
+use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::{DARK, LIGHT};
 
 use super::{Button, PanelEvent, PanelHit, Section, Side};
@@ -254,6 +255,8 @@ fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
             compacted_waiting: false,
             total_cost_nanos: 142_000_000,
             root_cost_nanos: 112_000_000,
+            side_tokens: 0,
+            side_cost_nanos: None,
             descendant_cost_nanos: 30_000_000,
             descendant_count: 2,
             estimated: None,
@@ -408,13 +411,18 @@ fn render_pane(pane: &mut OpenCodePane, dark: bool) -> Bitmap {
 }
 
 fn render_at(pane: &mut OpenCodePane, dark: bool, height: f32, scale: f32) -> Bitmap {
+    render_size(pane, dark, W, height, scale)
+}
+
+fn render_size(pane: &mut OpenCodePane, dark: bool, width: f32, height: f32, scale: f32) -> Bitmap {
+    pane.panel.observe_order(&pane.status.panels);
     let pal = if dark { &DARK } else { &LIGHT };
     let mut gfx = Gfx::new();
-    let mut bmp = Bitmap::new((W * scale) as u32, (height * scale) as u32);
+    let mut bmp = Bitmap::new((width * scale) as u32, (height * scale) as u32);
     let now = Instant::now();
     {
         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, W, height), now, false, true);
+        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, width, height), now, false, true);
     }
     bmp
 }
@@ -641,7 +649,7 @@ fn exact_region_boundaries_and_scroll_anchors() {
 }
 
 fn click_panel(pane: &mut OpenCodePane, x: f32, y: f32) -> Option<PanelEvent> {
-    pane.panel.pointer_press(x, y, Button::Left);
+    pane.panel.pointer_press(x, y, Button::Left, Mods::default());
     pane.panel.pointer_release(x, y, Button::Left, &pane.status.panels)
 }
 
@@ -911,6 +919,7 @@ fn opencode_compact_shots() {
         ]
         .into_iter()
         .map(|(script, title, state)| Shell {
+            id: title.into(),
             script,
             title: title.into(),
             started: Some(now - 20000),
@@ -970,6 +979,423 @@ fn opencode_compact_shots() {
                 }
             }
             bmp.write_png(&dir.join(format!("{kind}-{}.png", (scale * 100.) as u32))).unwrap();
+        }
+    }
+}
+
+/// A panel with ended subagents, a running worker job among them in time, and shells.
+fn mixed_panel(side: Side) -> OpenCodePane {
+    use crate::opencode_chat::panels::{Child, ChildState, Shell};
+    let mut pane = worker_pane();
+    pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
+    pane.panel.side = Some(side);
+    let at = 1_797_373_800_000;
+    pane.status.panels.children = Arc::new(
+        (0..6)
+            .map(|i| Child {
+                id: format!("child_{i}"),
+                name: "explore".into(),
+                title: format!("Review workspace package {}", i + 1),
+                state: if i == 2 { ChildState::Running } else { ChildState::Finished },
+                started: at + i * 60_000,
+                ended: (i != 2).then_some(at + i * 60_000 + 30_000),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    pane.status.panels.shells = (0..8)
+        .map(|i| Shell {
+            id: format!("shell_{i}"),
+            state: if i == 5 { ChildState::Running } else { ChildState::Finished },
+            script: false,
+            title: format!("cargo test -p package-{i}"),
+            started: Some(at + i * 60_000),
+            ended: (i != 5).then_some(at + i * 60_000 + 9_000),
+        })
+        .collect();
+    pane
+}
+
+#[test]
+fn the_reader_keeps_their_card_when_a_subagent_starts_above_it() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let mut pane = mixed_panel(Side::Agents);
+    Arc::make_mut(&mut pane.status.panels.children).extend((0..24).map(|i| Child {
+        id: format!("ended_{i}"),
+        name: "explore".into(),
+        state: ChildState::Finished,
+        started: 1_697_373_800_000 + i * 60_000,
+        ..Default::default()
+    }));
+    render_at(&mut pane, true, 1400., 1.);
+    let first = pane.panel.cards.viewport;
+    // At the top, what starts is shown there.
+    let start = |pane: &mut OpenCodePane, id: &str, started: i64| {
+        Arc::make_mut(&mut pane.status.panels.children).push(Child {
+            id: id.into(),
+            name: "explore".into(),
+            state: ChildState::Running,
+            started,
+            ..Default::default()
+        });
+    };
+    start(&mut pane, "top", 1_897_373_800_000);
+    render_at(&mut pane, true, 1400., 1.);
+    assert_eq!(hit_y(&pane, PanelHit::Child("top".into())), first.y);
+
+    // Scrolled down, the cards on screen stay where they are.
+    pane.panel.wheel(first.cx(), first.cy(), -(2.5 * super::CHILD_H));
+    render_at(&mut pane, true, 1400., 1.);
+    let cards = |pane: &OpenCodePane| -> Vec<(Rect, PanelHit)> {
+        let card = |h: &PanelHit| matches!(h, PanelHit::Child(_) | PanelHit::Worker(_));
+        pane.panel.hits.iter().filter(|(_, h)| card(h)).cloned().collect()
+    };
+    let before = cards(&pane);
+    assert!(before.len() > 1);
+    start(&mut pane, "above", 1_997_373_800_000);
+    render_at(&mut pane, true, 1400., 1.);
+    assert_eq!(cards(&pane), before);
+}
+
+#[test]
+#[ignore = "writes offscreen frames of the Agents and Shells lists"]
+fn opencode_panel_order_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (name, side) in [("agents", Side::Agents), ("shells", Side::Shells)] {
+            for (size, width) in [("wide", W), ("narrow", 760.)] {
+                for mode in ["opencode", "native"] {
+                    let mut pane = mixed_panel(side);
+                    if mode == "native" {
+                        pane.set_native();
+                    }
+                    let path = dir.join(format!("panel-order-{mode}-{name}-{theme}-{size}.png"));
+                    render_size(&mut pane, dark, width, 850., 1.).write_png(&path).unwrap();
+                    assert!(pane.panel.cards.viewport.h > 0.);
+                }
+            }
+        }
+    }
+}
+
+fn native_with_file_picker() -> (tempfile::TempDir, OpenCodePane) {
+    let root = tempfile::tempdir().unwrap();
+    for path in ["src/main.rs", "docs/Quick start.md", "docs/Reference.md"] {
+        let file = root.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+    }
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_panel_open(false);
+    pane.folder = root.path().to_owned();
+    pane.set_native();
+    pane.enable_files(Vec::new());
+    let (tx, rx) = std::sync::mpsc::channel();
+    pane.set_picture_wake(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    render_at(&mut pane, true, 800., 1.);
+    pane.text("See @Quick", Instant::now());
+    while pane.composer.files_loading() {
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        pane.drain();
+    }
+    (root, pane)
+}
+
+#[test]
+fn native_at_completion_inserts_the_quoted_relative_path() {
+    let (_root, mut pane) = native_with_file_picker();
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, Instant::now());
+    assert_eq!(pane.composer.text(), "See @\"docs/Quick start.md\" ");
+    assert!(!pane.composer.popup_open());
+}
+
+#[test]
+fn native_at_completion_enter_waits_for_results() {
+    let (root, mut pane) = native_with_file_picker();
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, Instant::now());
+    pane.enable_files(vec![root.path().join("docs")]);
+    pane.text("x", Instant::now());
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
+    assert_eq!(pane.draft(), "See @Quickx");
+}
+
+#[test]
+fn native_at_completion_edit_menu_retires_the_file_row() {
+    let (_root, mut pane) = native_with_file_picker();
+    render_at(&mut pane, true, 800., 1.);
+    let files = pane.composer.file_popup_bounds();
+    assert!(files.h > 0.);
+    pane.composer.menu_key();
+    render_at(&mut pane, true, 800., 1.);
+    assert_eq!(pane.composer.file_popup_bounds().h, 0.);
+    assert!(pane.composer.popup_open(), "the edit menu is open");
+}
+
+#[test]
+#[ignore = "writes offscreen native file picker screenshots"]
+fn native_file_picker_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", W), ("narrow", 550.)] {
+            let (_root, mut pane) = native_with_file_picker();
+            assert!(pane.composer.popup_open());
+            let path = dir.join(format!("native-file-picker-{theme}-{size}.png"));
+            render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "writes offscreen side question screenshots"]
+fn native_btw_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", W), ("narrow", 520.)] {
+            let mut pane = sample_pane(false);
+            pane.drain();
+            pane.set_native();
+            pane.set_panel_open(false);
+            pane.side_question.open = true;
+            pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
+                text: "The test runner starts a fresh process for each integration suite. You can pass the name of a single test to run it by itself.".into(),
+                context_note: Some("Some tool results were shortened to fit the model's context window."),
+                ..Default::default()
+            }));
+            let path = dir.join(format!("native-btw-{theme}-{size}.png"));
+            render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
+            assert!(pane.side_question.rect.h > 0.);
+        }
+    }
+}
+
+#[test]
+fn panel_card_layout_is_reused_until_the_order_changes() {
+    let mut pane = mixed_panel(Side::Agents);
+    pane.panel.observe_order(&pane.status.panels);
+    let first = pane.panel.ordered_cards(&pane.status.panels, 100).unwrap();
+    let again = pane.panel.ordered_cards(&pane.status.panels, 200).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    Arc::make_mut(&mut pane.status.panels.children)[0].started += 50;
+    let before_update = pane.panel.ordered_cards(&pane.status.panels, 250).unwrap();
+    assert!(Arc::ptr_eq(&first, &before_update), "paint must use the published revision");
+    pane.panel.observe_order(&pane.status.panels);
+    let changed = pane.panel.ordered_cards(&pane.status.panels, 300).unwrap();
+    assert!(!Arc::ptr_eq(&first, &changed));
+}
+
+#[test]
+fn closing_a_pane_cancels_the_side_job_and_replacing_it_preserves_the_answer() {
+    use crate::opencode_chat::types::SideJob;
+    use crate::opencode_chat_tab::ChatPane;
+
+    let mut old = sample_pane(false);
+    let cancel = claude_switch_agent::SideCancel::default();
+    let job = mdshared_app::job::Job::start(
+        || {},
+        |_, _| {
+            Ok(claude_switch_agent::SideAnswer {
+                text: "The answer from the previous model.".into(),
+                context_note: None,
+                ..Default::default()
+            })
+        },
+    )
+    .unwrap();
+    old.side_question.start(SideJob::new(job, cancel.clone()));
+    let mut replacement = sample_pane(false);
+    replacement.restore_side_question(old.take_side_question().unwrap());
+    drop(old);
+    assert!(!cancel.is_cancelled());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !replacement.side_question.collect() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        replacement.side_question.answer.as_ref().unwrap().as_ref().unwrap().text,
+        "The answer from the previous model."
+    );
+
+    let cancel = claude_switch_agent::SideCancel::default();
+    let (_finish, gate) = std::sync::mpsc::channel::<()>();
+    let job = mdshared_app::job::Job::start(
+        || {},
+        move |_, _| {
+            let _ = gate.recv();
+            Err("Finished".into())
+        },
+    )
+    .unwrap();
+    replacement.side_question.start(SideJob::new(job, cancel.clone()));
+    drop(replacement);
+    assert!(cancel.is_cancelled());
+}
+
+#[test]
+fn a_side_question_leaves_the_composer_outbox_empty() {
+    struct BtwPort(Arc<Mutex<Vec<String>>>);
+    impl Port for BtwPort {
+        fn send(&self, _: Command) -> bool {
+            panic!("a side question went through the normal chat port");
+        }
+
+        fn drain(&self) -> Vec<Update> {
+            Vec::new()
+        }
+
+        fn ask_side_question(&self, question: String) -> Option<crate::opencode_chat::types::SideJob> {
+            self.0.lock().unwrap().push(question);
+            let job = mdshared_app::job::Job::start(
+                || {},
+                |_, _| {
+                    Ok(claude_switch_agent::SideAnswer {
+                        text: "A side answer.".into(),
+                        context_note: None,
+                        ..Default::default()
+                    })
+                },
+            )
+            .ok()?;
+            Some(crate::opencode_chat::types::SideJob::new(job, Default::default()))
+        }
+    }
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.port = Box::new(BtwPort(asked.clone()));
+    pane.set_native();
+    pane.status.run = RunState::Running;
+    pane.status.commands.push(crate::opencode_chat::types::CommandInfo {
+        name: "btw".into(),
+        description: "Ask a side question".into(),
+    });
+    render_at(&mut pane, true, 800., 1.);
+    let now = Instant::now();
+    pane.text("/btw How was this tested?", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(*asked.lock().unwrap(), ["How was this tested?"]);
+    assert!(pane.draft().is_empty());
+    assert!(pane.side_question.open);
+    assert_eq!(pane.status.run, RunState::Running);
+}
+
+fn selected_diff(wide: f32, dark: bool) -> OpenCodePane {
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_native();
+    pane.panel.diff_overlay.open(0);
+    render_size(&mut pane, dark, wide, 710., 1.);
+    for (index, shift) in [(3, false), (4, true)] {
+        let row = pane.panel.diff_overlay.line_rect(index);
+        pane.pointer_press(row.cx(), row.cy(), Button::Left, 1, Mods { shift, ..Mods::default() }, Instant::now());
+        pane.pointer_release(row.cx(), row.cy(), Button::Left, Mods::default(), Instant::now());
+        render_size(&mut pane, dark, wide, 710., 1.);
+    }
+    pane
+}
+
+#[test]
+fn native_diff_comments_append_to_the_draft_as_separate_quotes() {
+    let mut pane = selected_diff(W, true);
+    let Some(crate::view::opencode::PaneEvent::DiffComment(comment)) =
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now())
+    else {
+        panic!("the selected diff range should offer a comment");
+    };
+    assert!(comment.location.ends_with("lines 20–21"));
+    pane.panel.diff_overlay.close();
+    crate::opencode_chat_tab::ChatPane::append_diff_comment(&mut pane, &comment, "Check this limit.").unwrap();
+    let another = crate::opencode_chat::panels::DiffComment { location: "src/test.rs, old line 2".into(), ..comment };
+    crate::opencode_chat_tab::ChatPane::append_diff_comment(&mut pane, &another, "Keep this case.").unwrap();
+    let draft = pane.draft();
+    assert!(draft.contains("> Check this limit.\n\n> src/test.rs, old line 2\n> Keep this case."));
+}
+
+#[test]
+fn native_diff_comment_refuses_a_patch_changed_while_the_dialog_was_open() {
+    let mut pane = selected_diff(W, true);
+    let Some(crate::view::opencode::PaneEvent::DiffComment(comment)) =
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now())
+    else {
+        panic!("the range should offer a comment")
+    };
+    let DiffLoadState::Ready(files) = &mut pane.status.panels.diff else { unreachable!() };
+    files[0].patch.push_str("\n+changed");
+    assert!(crate::opencode_chat_tab::ChatPane::append_diff_comment(&mut pane, &comment, "Fixture").is_err());
+    assert!(pane.draft().is_empty());
+}
+
+#[test]
+#[ignore = "writes offscreen diff comment screenshots"]
+fn native_diff_comment_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", W), ("narrow", 520.)] {
+            let mut pane = selected_diff(width, dark);
+            let path = dir.join(format!("native-diff-comment-{theme}-{size}.png"));
+            render_size(&mut pane, dark, width, 710., 1.).write_png(&path).unwrap();
+        }
+    }
+}
+
+fn fork_prompt_menu(dark: bool, width: f32) -> OpenCodePane {
+    let mut pane = sample_pane(false);
+    pane.drain();
+    pane.set_native();
+    pane.set_panel_open(false);
+    let items = pane.model.items.values().cloned().collect::<Vec<_>>();
+    let items = items.into_iter().enumerate().map(|(i, mut item)| {
+        if let ItemKind::Prompt { uuid, .. } = &mut item.kind {
+            *uuid = Some("source-prompt".into());
+        }
+        (ItemId { offset: i as u64 + 1, block: 0 }, item)
+    });
+    pane.model.set_items(items);
+    render_size(&mut pane, dark, width, 750., 1.);
+    let (x, y) = pane.ui.prompt_point().unwrap();
+    pane.pointer_press(x, y, Button::Right, 1, Mods::default(), Instant::now());
+    pane
+}
+
+#[test]
+fn a_native_prompt_menu_carries_the_source_id_and_draft_into_the_fork() {
+    let pane = fork_prompt_menu(true, W);
+    let Some(crate::view::opencode::PaneEvent::Fork { prompt, draft }) = pane.fork_from_menu() else {
+        panic!("a sent native prompt should offer a fork");
+    };
+    assert_eq!(prompt, "source-prompt");
+    assert!(draft.prompt.full.starts_with("Add the OpenCode side panel"));
+}
+
+#[test]
+fn a_native_prompt_menu_refuses_a_reused_row_after_the_prompt_changes() {
+    let mut pane = fork_prompt_menu(true, W);
+    let id = pane.ui.menu_item().unwrap();
+    assert!(pane.fork_from_menu().is_some());
+    let ItemKind::Prompt { uuid, .. } = &mut pane.model.items.get_mut(&id).unwrap().kind else { panic!("prompt") };
+    *uuid = Some("different-prompt".into());
+    assert!(pane.fork_from_menu().is_none());
+}
+
+#[test]
+#[ignore = "writes offscreen fork prompt menu screenshots"]
+fn native_fork_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", W), ("narrow", 520.)] {
+            let mut pane = fork_prompt_menu(dark, width);
+            assert!(pane.conv_menu.is_some());
+            let path = dir.join(format!("native-fork-{theme}-{size}.png"));
+            render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
         }
     }
 }

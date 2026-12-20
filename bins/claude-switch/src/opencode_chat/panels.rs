@@ -78,11 +78,13 @@ pub struct ContextUsage {
     /// A native tab's cost is Switch's own estimate from catalogue prices (decision E9):
     /// `Some(true)` priced, `Some(false)` no price known for the model; `None`: OpenCode's figure.
     pub estimated: Option<bool>,
+    pub side_tokens: u64,
+    pub side_cost_nanos: Option<u64>,
 }
 
 impl ContextUsage {
     pub fn total_cost_usd(&self) -> f64 {
-        self.total_cost_nanos as f64 / 1_000_000_000.0
+        self.total_cost_nanos.saturating_add(self.side_cost_nanos.unwrap_or(0)) as f64 / 1_000_000_000.0
     }
 }
 
@@ -151,7 +153,7 @@ pub struct TodoItem {
     pub status: TodoStatus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileDiffStatus {
     Added,
     Deleted,
@@ -168,7 +170,7 @@ impl FileDiffStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileDiffItem {
     pub file: String,
     pub patch: String,
@@ -177,6 +179,27 @@ pub struct FileDiffItem {
     pub status: FileDiffStatus,
     /// True when OpenCode truncated the patch.
     pub more: bool,
+}
+
+impl FileDiffItem {
+    pub(crate) fn revision(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        hash.finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffComment {
+    pub location: String,
+    pub revision: u64,
+}
+
+impl DiffComment {
+    pub(crate) fn matches(&self, diff: &DiffLoadState) -> bool {
+        matches!(diff, DiffLoadState::Ready(files) if files.iter().any(|file| file.revision() == self.revision))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1040,6 +1063,7 @@ impl WorkerRun {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shell {
+    pub id: String,
     pub state: ChildState,
     pub ended: Option<i64>,
     pub script: bool,

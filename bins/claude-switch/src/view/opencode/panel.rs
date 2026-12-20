@@ -4,12 +4,14 @@
 
 mod diff_view;
 mod magic_popup;
+mod order;
 #[cfg(test)]
 mod shots;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mdshared_ui::cursor::Cursor;
@@ -80,6 +82,7 @@ pub(super) enum PanelEvent {
     Command(Command),
     /// Show this worker job (by id, in this state folder when known) in the Workers tab.
     WorkerJob(String, Option<std::path::PathBuf>),
+    DiffComment(crate::opencode_chat::panels::DiffComment),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +149,17 @@ pub(super) struct SidePanel {
     expanded_todos: BTreeSet<usize>,
     details: RailScroll,
     cards: RailScroll,
+    order: order::Order,
+    /// The agent or shell cards as last drawn, to keep the reader's place when one starts above.
+    last_cards: Option<Arc<RailRows>>,
+    agent_revision: u64,
+    shell_revision: u64,
+    agent_count: (usize, usize),
+    shell_count: (usize, usize),
+    agent_timer: bool,
+    shell_timer: bool,
+    agent_rows: Option<(u64, Arc<RailRows>)>,
+    shell_rows: Option<(u64, Arc<RailRows>)>,
     /// Height before the cards when the whole body shares the cards scrollbar.
     shared_prefix: Option<f32>,
     rail_rect: Rect,
@@ -221,6 +235,9 @@ fn draw_card(p: &mut Painter, pal: &Palette, frame: Rect, card: Card, hot: bool,
     }
 }
 impl SidePanel {
+    pub fn enable_diff_comments(&mut self) {
+        self.diff_overlay.comments = true;
+    }
     /// Computes the right-hand rail width for `area` (0 when hidden or window too narrow).
     /// Matches Claude Chat's `Layout::panel_width` (`(area.w * 0.24).clamp(252.0, 300.0)`).
     pub fn width_for(&self, area: Rect, panels: &PanelSnapshot) -> f32 {
@@ -368,9 +385,9 @@ impl SidePanel {
         PanelEvent::None
     }
 
-    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button) -> Option<PanelEvent> {
+    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button, mods: Mods) -> Option<PanelEvent> {
         if self.diff_overlay.is_open() {
-            let _ = self.diff_overlay.pointer_press(x, y, button);
+            let _ = self.diff_overlay.pointer_press(x, y, button, mods);
             return Some(PanelEvent::Redraw);
         }
         if self.magic_popup.open {
@@ -410,8 +427,11 @@ impl SidePanel {
                 DiffLoadState::Ready(files) => files.len(),
                 _ => 0,
             };
-            let _ = self.diff_overlay.pointer_release(x, y, button, count);
-            return Some(PanelEvent::Redraw);
+            return Some(
+                self.diff_overlay
+                    .pointer_release(x, y, button, count)
+                    .map_or(PanelEvent::Redraw, PanelEvent::DiffComment),
+            );
         }
         if self.magic_popup.open {
             return Some(match self.magic_popup.pointer_release(x, y, button) {
@@ -506,8 +526,7 @@ impl SidePanel {
                 DiffLoadState::Ready(files) => files.len(),
                 _ => 0,
             };
-            let _ = self.diff_overlay.key(name, mods, count);
-            return Some(PanelEvent::Redraw);
+            return Some(self.diff_overlay.key(name, mods, count).map_or(PanelEvent::Redraw, PanelEvent::DiffComment));
         }
         if self.magic_popup.open {
             return Some(match self.magic_popup.key(name, mods) {
@@ -545,7 +564,7 @@ impl SidePanel {
             self.cards.hide();
             // Draw compact Context / Details toggle pill (styled like Claude Chat's context chip).
             if main_area.w >= 600.0 && main_area.h >= 60.0 {
-                let (n, _) = agents_count(panels);
+                let (n, _) = self.agent_count;
                 let label = if n > 0 { format!("Agents · {n}") } else { context_chip_label(&panels.context) };
                 let w = (p.measure(Face::Semibold, 11.5, &label) + 28.0).ceil().clamp(72.0, 180.0);
                 let chip = if composer_frame.w > 0.0 && main_area.right() - composer_frame.right() >= w + 22.0 {
@@ -609,18 +628,11 @@ impl SidePanel {
             (
                 Side::Agents,
                 Segment::new(p, "Agents", {
-                    let (running, total) = agents_count(panels);
+                    let (running, total) = self.agent_count;
                     count(running, total)
                 }),
             ),
-            (
-                Side::Shells,
-                Segment::new(
-                    p,
-                    "Shells",
-                    count(panels.shells.iter().filter(|c| c.state.active()).count(), panels.shells.len()),
-                ),
-            ),
+            (Side::Shells, Segment::new(p, "Shells", count(self.shell_count.0, self.shell_count.1))),
             (Side::Files, Segment::new(p, "Files", files)),
         ];
         let start = head.bottom() + 5.;
@@ -634,10 +646,25 @@ impl SidePanel {
         }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let details = self.build_details(p, panels, width, now_ms);
-        let cards = self.build_cards(p, panels, width);
+        let ordered = self.ordered_cards(panels, now_ms);
+        let other;
+        let cards = if let Some(rows) = &ordered {
+            rows.as_ref()
+        } else {
+            other = self.build_cards(p, panels, width);
+            &other
+        };
         let body = Rect::new(side_area.x + 8., start, width, bottom - start);
         let rects = wrapped_rects(Rect::new(body.x, 0., width, body.h), p.px(), &tabs);
         let strip_h = DIVIDER_H + rects.last().unwrap().bottom() + 6.;
+        // Something that started or ended above moves the cards, not the reader.
+        if let (Some(old), Some(new)) = (&self.last_cards, &ordered)
+            && !Arc::ptr_eq(old, new)
+        {
+            let local = self.cards.offset - self.shared_prefix.unwrap_or(0.);
+            self.cards.offset += old.placed.shift(&new.placed, local, self.cards.viewport.h);
+        }
+        self.last_cards = ordered.clone();
         self.layout_regions(body, details.height, strip_h, cards.height);
 
         let (details_clip, details_y, divider_y) = if self.shared_prefix.is_some() {
@@ -671,7 +698,7 @@ impl SidePanel {
         }
         p.restore(tabs_clip);
         let cards_y = self.cards.viewport.y + self.shared_prefix.unwrap_or(0.) - self.cards.offset;
-        self.draw_rows(p, pal, panels, diff_colours, &cards, self.cards.viewport, cards_y);
+        self.draw_rows(p, pal, panels, diff_colours, cards, self.cards.viewport, cards_y);
         let allow_hover = !self.overlay_open();
         for (region, hit) in [(&mut self.details, PanelHit::DetailsScroll), (&mut self.cards, PanelHit::CardsScroll)] {
             if let Some(bar) = region.bar {
@@ -751,10 +778,11 @@ impl SidePanel {
             hot
         };
 
-        for (y, h, row) in &rows.items {
+        let first = rows.items.partition_point(|(y, h, _)| origin + y + h < body.y);
+        for (y, h, row) in &rows.items[first..] {
             let r = Rect::new(body.x, origin + *y, body.w, *h);
-            if r.bottom() < body.y || r.y > body.bottom() {
-                continue;
+            if r.y > body.bottom() {
+                break;
             }
             match row {
                 RailRow::Rule => {
@@ -1010,13 +1038,21 @@ impl SidePanel {
         }
     }
 
+    /// Update the order keys and counts when publishers deliver panel data, outside paint.
+    pub fn observe_order(&mut self, panels: &PanelSnapshot) {
+        self.agent_revision = order::Order::agents_revision(panels);
+        self.shell_revision = order::Order::shells_revision(panels);
+        self.agent_count = agents_count(panels);
+        self.shell_count = (panels.shells.iter().filter(|s| s.state.active()).count(), panels.shells.len());
+        self.agent_timer = panels.children.iter().any(|c| c.state.active() && c.started > 0)
+            || panels.workers.iter().any(WorkerRun::live);
+        self.shell_timer = panels.shells.iter().any(|s| s.state.active() && s.started.is_some());
+    }
+
     pub fn timer_visible(&self, panels: &PanelSnapshot) -> bool {
         match self.selected(panels) {
-            Side::Agents => {
-                panels.children.iter().any(|c| c.state.active() && c.started > 0)
-                    || panels.workers.iter().any(WorkerRun::live)
-            }
-            Side::Shells => panels.shells.iter().any(|s| s.state.active() && s.started.is_some()),
+            Side::Agents => self.agent_timer,
+            Side::Shells => self.shell_timer,
             _ => false,
         }
     }
@@ -1025,7 +1061,7 @@ impl SidePanel {
         self.side.unwrap_or_else(|| {
             if !panels.children.is_empty() || !panels.workers.is_empty() {
                 Side::Agents
-            } else if panels.shells.iter().any(|s| s.state.active()) {
+            } else if self.shell_count.0 > 0 {
                 Side::Shells
             } else if !panels.todos.is_empty() {
                 Side::Tasks
@@ -1036,36 +1072,51 @@ impl SidePanel {
             }
         })
     }
+    fn ordered_cards(&mut self, panels: &PanelSnapshot, now_ms: i64) -> Option<Arc<RailRows>> {
+        type BuildOrder = fn(&mut order::Order, &PanelSnapshot, i64) -> Vec<order::Entry>;
+        let (cache, revision, height, empty, order): (_, _, _, _, BuildOrder) = match self.selected(panels) {
+            Side::Agents => {
+                (&mut self.agent_rows, self.agent_revision, CHILD_H, "No agents yet.", order::Order::agents)
+            }
+            Side::Shells => (
+                &mut self.shell_rows,
+                self.shell_revision,
+                agent_card::HEAD + agent_card::BOTTOM + 21.,
+                "No shells or scripts yet.",
+                order::Order::shells,
+            ),
+            _ => return None,
+        };
+        if let Some((cached, rows)) = cache
+            && *cached == revision
+        {
+            return Some(rows.clone());
+        }
+        let mut rows = RailRows::default();
+        let entries = order(&mut self.order, panels, now_ms);
+        let placed = entries.into_iter().map(|entry| {
+            if !rows.items.is_empty() {
+                rows.height += agent_card::GAP;
+            }
+            let y = rows.height;
+            rows.push(height, entry.row());
+            (entry, y, height)
+        });
+        let placed = order::Placed::new(placed);
+        rows.placed = placed;
+        if rows.items.is_empty() {
+            rows.push(30., RailRow::MutedNote(empty.into()));
+        }
+        let rows = Arc::new(rows);
+        *cache = Some((revision, rows.clone()));
+        Some(rows)
+    }
+
     fn build_cards(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32) -> RailRows {
         let mut out = RailRows::default();
         let text_w = (width - 12.0).max(40.0);
         let warn_w = (width - 28.0).max(40.0);
-
         let side = self.selected(panels);
-        if side == Side::Agents {
-            let mut order = (0..panels.children.len()).collect::<Vec<_>>();
-            order.sort_by_key(|&i| {
-                let c = &panels.children[i];
-                (!c.state.active(), std::cmp::Reverse(c.started))
-            });
-            for i in order {
-                out.push_card(CHILD_H, RailRow::Child(i));
-            }
-            // Worker jobs after the subagents: running ones first, newest first.
-            let mut order = (0..panels.workers.len()).collect::<Vec<_>>();
-            order.sort_by_key(|&i| {
-                let w = &panels.workers[i];
-                (!w.live(), std::cmp::Reverse(w.started_ms()))
-            });
-            for i in order {
-                out.push_card(CHILD_H, RailRow::Worker(i));
-            }
-        }
-        if side == Side::Shells {
-            for i in 0..panels.shells.len() {
-                out.push_card(agent_card::HEAD + agent_card::BOTTOM + 21., RailRow::Shell(i));
-            }
-        }
         if side == Side::Tasks && !panels.todos.is_empty() {
             let done = panels.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
             let total = panels.todos.len();
@@ -1172,13 +1223,24 @@ impl SidePanel {
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Tokens"), value: tok_val, tone: StatTone::Normal });
 
-            let cost_val = match ctx.estimated {
+            let estimate = ctx.side_cost_nanos.map(|_| true).or(ctx.estimated);
+            let cost_val = match estimate {
                 Some(false) => "unknown".to_owned(),
                 Some(true) => format!("~{} (estimate)", format_usd(ctx.total_cost_usd())),
                 None if ctx.descendant_cost_nanos > 0 => format!("{} (+sub)", format_usd(ctx.total_cost_usd())),
                 None => format_usd(ctx.total_cost_usd()),
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Cost"), value: cost_val, tone: StatTone::Normal });
+            if ctx.side_tokens > 0 {
+                out.push(
+                    ROW_H,
+                    RailRow::Stat {
+                        label: Cow::Borrowed("Side question tokens"),
+                        value: format_compact_tokens(ctx.side_tokens),
+                        tone: StatTone::Muted,
+                    },
+                );
+            }
 
             if ctx.writer != Default::default() {
                 out.push(
@@ -1477,16 +1539,10 @@ impl SidePanel {
 struct RailRows {
     items: Vec<(f32, f32, RailRow)>,
     height: f32,
+    placed: order::Placed,
 }
 
 impl RailRows {
-    fn push_card(&mut self, h: f32, row: RailRow) {
-        if !self.items.is_empty() {
-            self.height += agent_card::GAP;
-        }
-        self.push(h, row);
-    }
-
     fn push(&mut self, h: f32, row: RailRow) {
         self.items.push((self.height, h, row));
         self.height += h;

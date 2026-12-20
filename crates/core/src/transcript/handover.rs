@@ -18,6 +18,10 @@ pub(crate) enum Entry {
         id: String,
         text: String,
     },
+    /// The native agent's notice that background work ended (`claude_switch_agent::news`),
+    /// which no model answer followed: the model never read it, so the summary carries it. It
+    /// is the program's, not the user's words.
+    Notice(String),
     /// The native agent replaced its conversation (an undo made final, a compaction): what came
     /// before is set aside, and the entries that follow are the conversation as it now is.
     Reset,
@@ -30,6 +34,63 @@ const STEER_CLOSE: &str = "\n</system-reminder>";
 
 fn unwrap_steer(text: &str) -> &str {
     text.strip_prefix(STEER_OPEN).and_then(|t| t.strip_suffix(STEER_CLOSE)).unwrap_or(text)
+}
+
+/// The native agent's wrapping of a notice sent while a turn ran (`claude_switch_agent::news`).
+fn unwrap_notice(text: &str) -> &str {
+    text.strip_prefix("<system-reminder>\n").and_then(|t| t.strip_suffix("\n</system-reminder>")).unwrap_or(text)
+}
+
+/// The notices of background work on the way through a file: each is held until it is known
+/// whether a model answer followed it. One nobody answered is work the summary must carry.
+#[derive(Default)]
+struct Notices(Option<String>);
+
+impl Notices {
+    fn notice(&mut self, text: &str, visit: &mut impl FnMut(Entry)) {
+        self.flush(visit);
+        self.0 = Some(text.to_owned());
+    }
+
+    /// A model answer: the notice before it was read.
+    fn answered(&mut self) {
+        self.0 = None;
+    }
+
+    fn flush(&mut self, visit: &mut impl FnMut(Entry)) {
+        if let Some(text) = self.0.take() {
+            visit(Entry::Notice(text));
+        }
+    }
+
+    /// Of records kept back so far ([`retain_record`]), the notice no model answer followed:
+    /// the last one that is a notice or an answer decides.
+    fn unread_in(records: &[(LineKind, Value)]) -> Option<String> {
+        for (_, r) in records.iter().rev() {
+            if r["message"]["role"] == "assistant" && !flag(r, "isApiErrorMessage") {
+                return None;
+            }
+            if let Some(text) = notice_of(r) {
+                return Some(text);
+            }
+        }
+        None
+    }
+}
+
+/// A record of the native agent that is its notice of background work: the text, unwrapped.
+fn notice_of(record: &Value) -> Option<String> {
+    if record["version"] != "claude-switch-native" || record["origin"]["kind"] != "task-notification" {
+        return None;
+    }
+    let content = &record["message"]["content"];
+    let text = content
+        .as_str()
+        .into_iter()
+        .chain(blocks(content).filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(unwrap_notice(&text).to_owned())
 }
 
 /// Calls carrying provider metadata have no lossless Claude Code block.
@@ -53,10 +114,12 @@ fn native_tool(block: &Value) -> Option<Value> {
 
 /// Turn a legacy replacement back into the same blocks as ordinary
 /// records, including the calls that rebuild local plans and shell history.
+/// The native agent's notice of background work keeps its marks, as the record it was has them.
 fn replaced(m: &Value) -> Option<(LineKind, Value)> {
     use serde_json::json;
     let meta = &m["metadata"];
-    if meta["userVisible"] != true || meta["compactionSummary"] == true {
+    let notice = meta["agentVisible"] == true && meta["operations"]["background"]["ids"].is_array();
+    if (meta["userVisible"] != true && !notice) || meta["compactionSummary"] == true {
         return None;
     }
     let kind = match m["role"].as_str()? {
@@ -72,11 +135,13 @@ fn replaced(m: &Value) -> Option<(LineKind, Value)> {
             _ => content.extend(native_tool(b)),
         }
     }
-    Some((
-        kind,
-        json!({"type":m["role"],"native":{"id":m["id"]},"timestamp":m["created"].as_i64().map(|n|n.to_string()),
-        "message":{"role":m["role"],"content":content}}),
-    ))
+    let mut record = json!({"type":m["role"],"native":{"id":m["id"]},"timestamp":m["created"].as_i64().map(|n|n.to_string()),
+        "message":{"role":m["role"],"content":content}});
+    if notice {
+        record["version"] = json!("claude-switch-native");
+        record["origin"] = json!({"kind": "task-notification"});
+    }
+    Some((kind, record))
 }
 
 /// Keep the small handover inputs until we know which native turns survive.
@@ -240,7 +305,12 @@ fn without_pictures(source: &mut File, count: u64, line: &mut Vec<u8>) -> io::Re
     Ok(line.len() <= MAX_LINE)
 }
 
-pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl FnMut(Entry)) -> io::Result<Vec<Task>> {
+pub(crate) fn read(
+    path: &Path,
+    cancelled: impl Fn() -> bool,
+    notices: bool,
+    mut visit: impl FnMut(Entry),
+) -> io::Result<Vec<Task>> {
     if path.parent().and_then(Path::file_name).is_some_and(|n| n == "subagents") {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a main transcript"));
     }
@@ -261,6 +331,7 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
     let mut native_is_latest = false;
     // Calls to the task tools: their results (task subjects included) stay local, failed or not.
     let mut plan_calls = std::collections::HashSet::<String>::new();
+    let mut unread = Notices::default();
     let mut offset = 0;
     loop {
         if cancelled() {
@@ -309,7 +380,22 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
                 }
                 match value["op"].as_str() {
                     Some("replace") => {
+                        // A notice of background work that no answer followed before the
+                        // replacement is work a handover carries; a compaction leaves it to the
+                        // session. A replacement that reissues the notice supersedes the old one.
+                        let reissued = value["conversation"].as_array().into_iter().flatten().any(|m| {
+                            m["metadata"]["agentVisible"] == true
+                                && m["metadata"]["operations"]["background"]["ids"].is_array()
+                        });
                         visit(Entry::Reset);
+                        if notices {
+                            if reissued {
+                                unread.answered();
+                            } else if let Some(text) = Notices::unread_in(&records) {
+                                unread.notice(&text, &mut visit);
+                            }
+                            unread.flush(&mut visit);
+                        }
                         records.clear();
                         tasks.clear();
                         native = native_tasks::Tasks::default();
@@ -348,94 +434,105 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
             && value["parent_tool_use_id"].is_null()
         {
             let content = &value["message"]["content"];
-            match kind {
-                LineKind::User if value["message"]["role"].as_str().is_none_or(|r| r == "user") => {
-                    if native.results(content, &value["toolUseResult"]) {
-                        native_is_latest = true;
-                    }
-                    for block in blocks(content).filter(|b| b["type"] == "tool_result" && b["is_error"] == true) {
-                        let Some(id) = string(&block["tool_use_id"]).filter(|id| !plan_calls.contains(id)) else {
-                            continue;
-                        };
-                        let text = match &block["content"] {
-                            Value::String(text) => text.clone(),
-                            other => blocks(other)
-                                .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        };
-                        if let Some(text) = failure_excerpt(&text) {
-                            visit(Entry::Failed { id, text });
-                        }
-                    }
-                    let parts =
-                        content.as_str().map(unwrap_steer).into_iter().chain(blocks(content).filter_map(|block| {
-                            match block["type"].as_str()? {
-                                "text" => block["text"].as_str().map(unwrap_steer),
-                                "image" => Some("[picture]"),
-                                _ => None,
-                            }
-                        }));
-                    let text = if crate::prompt_clean::main_user(&value) {
-                        crate::prompt_clean::user_blocks(parts).collect::<Vec<_>>().join("\n")
-                    } else {
-                        String::new()
-                    };
-                    if !text.is_empty() {
-                        visit(Entry::Prompt(string(&value["timestamp"]), text));
-                    }
+            // The native agent's notice of background work, which no answer followed (or none is
+            // looked for): the program's, not the user's words.
+            if let Some(text) = notice_of(&value) {
+                if notices {
+                    unread.notice(&text, &mut visit);
                 }
-                LineKind::Assistant if value["message"]["role"].as_str().is_none_or(|r| r == "assistant") => {
-                    if let Some(text) = content.as_str() {
-                        visit(Entry::Assistant(text.into()));
-                    }
-                    let mut cleaned = crate::prompt_clean::strip_blocks(
-                        blocks(content).filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten()),
-                    )
-                    .into_iter();
-                    for block in blocks(content) {
-                        if block["type"] == "text" {
-                            if block["text"].is_string()
-                                && let Some(text) = cleaned.next().filter(|s| !s.is_empty())
-                            {
-                                visit(Entry::Assistant(text));
-                            }
-                        } else if let Some((id, name, input)) = tool_use(block) {
-                            native.call(id, name, input);
-                            if matches!(name, "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TodoWrite") {
-                                plan_calls.insert(id.to_owned());
-                            }
-                            if let Some(plan) = Plan::parse(name, input) {
-                                native_is_latest = false;
-                                match plan {
-                                    Plan::Snapshot(snapshot) => tasks = snapshot,
-                                    other => other.apply(&mut tasks),
-                                }
-                            }
-                            let path = matches!(name, "Write" | "Edit" | "MultiEdit")
-                                .then(|| string(&input["file_path"]).or_else(|| string(&input["path"])))
-                                .flatten();
-                            let command =
-                                matches!(name, "Bash" | "PowerShell").then(|| string(&input["command"])).flatten();
-                            let kind = match name {
-                                "Write" => "Write",
-                                "Edit" | "MultiEdit" => "Edit",
-                                "Read" => "Read",
-                                "Bash" | "PowerShell" => "Shell",
-                                "Grep" | "Glob" => "Search",
-                                "WebFetch" | "WebSearch" => "Web",
-                                name if delegates(name) => "Delegate",
-                                _ => "Other",
+            } else {
+                match kind {
+                    LineKind::User if value["message"]["role"].as_str().is_none_or(|r| r == "user") => {
+                        if native.results(content, &value["toolUseResult"]) {
+                            native_is_latest = true;
+                        }
+                        for block in blocks(content).filter(|b| b["type"] == "tool_result" && b["is_error"] == true) {
+                            let Some(id) = string(&block["tool_use_id"]).filter(|id| !plan_calls.contains(id)) else {
+                                continue;
                             };
-                            visit(Entry::Tool { id: id.into(), kind, path, command });
+                            let text = match &block["content"] {
+                                Value::String(text) => text.clone(),
+                                other => blocks(other)
+                                    .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            };
+                            if let Some(text) = failure_excerpt(&text) {
+                                visit(Entry::Failed { id, text });
+                            }
+                        }
+                        let parts =
+                            content.as_str().map(unwrap_steer).into_iter().chain(blocks(content).filter_map(|block| {
+                                match block["type"].as_str()? {
+                                    "text" => block["text"].as_str().map(unwrap_steer),
+                                    "image" => Some("[picture]"),
+                                    _ => None,
+                                }
+                            }));
+                        let text = if crate::prompt_clean::main_user(&value) {
+                            crate::prompt_clean::user_blocks(parts).collect::<Vec<_>>().join("\n")
+                        } else {
+                            String::new()
+                        };
+                        if !text.is_empty() {
+                            visit(Entry::Prompt(string(&value["timestamp"]), text));
                         }
                     }
+                    LineKind::Assistant if value["message"]["role"].as_str().is_none_or(|r| r == "assistant") => {
+                        // A model answer: whatever notice came before it was read.
+                        unread.answered();
+                        if let Some(text) = content.as_str() {
+                            visit(Entry::Assistant(text.into()));
+                        }
+                        let mut cleaned = crate::prompt_clean::strip_blocks(
+                            blocks(content).filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten()),
+                        )
+                        .into_iter();
+                        for block in blocks(content) {
+                            if block["type"] == "text" {
+                                if block["text"].is_string()
+                                    && let Some(text) = cleaned.next().filter(|s| !s.is_empty())
+                                {
+                                    visit(Entry::Assistant(text));
+                                }
+                            } else if let Some((id, name, input)) = tool_use(block) {
+                                native.call(id, name, input);
+                                if matches!(name, "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TodoWrite") {
+                                    plan_calls.insert(id.to_owned());
+                                }
+                                if let Some(plan) = Plan::parse(name, input) {
+                                    native_is_latest = false;
+                                    match plan {
+                                        Plan::Snapshot(snapshot) => tasks = snapshot,
+                                        other => other.apply(&mut tasks),
+                                    }
+                                }
+                                let path = matches!(name, "Write" | "Edit" | "MultiEdit")
+                                    .then(|| string(&input["file_path"]).or_else(|| string(&input["path"])))
+                                    .flatten();
+                                let command =
+                                    matches!(name, "Bash" | "PowerShell").then(|| string(&input["command"])).flatten();
+                                let kind = match name {
+                                    "Write" => "Write",
+                                    "Edit" | "MultiEdit" => "Edit",
+                                    "Read" => "Read",
+                                    "Bash" | "PowerShell" => "Shell",
+                                    "Grep" | "Glob" => "Search",
+                                    "WebFetch" | "WebSearch" => "Web",
+                                    name if delegates(name) => "Delegate",
+                                    _ => "Other",
+                                };
+                                visit(Entry::Tool { id: id.into(), kind, path, command });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         line.clear();
     }
+    unread.flush(&mut visit);
     Ok(if native_is_latest { native.finish() } else { tasks })
 }
 

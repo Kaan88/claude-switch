@@ -90,7 +90,8 @@ fn main() {
         let part = file.with_extension("jsonl.part");
         let _ = std::fs::remove_file(&part);
         let written = (|| -> Result<(), String> {
-            let (history, _) = History::open(&part, id, folder, "opencode").map_err(|e| e.to_string())?;
+            let (history, _) =
+                History::open(&part, id, folder, "opencode", Default::default()).map_err(|e| e.to_string())?;
             for m in &messages {
                 history.message(m, None).map_err(|e| e.to_string())?;
             }

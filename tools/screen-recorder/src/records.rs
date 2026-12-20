@@ -50,8 +50,7 @@ pub fn unclassified(files: &[PathBuf]) -> Result<Unknown, String> {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let record = serde_json::from_slice(&line)
-                .map_err(|_| format!("{}:{line_no}: invalid transcript record", file.display()))?;
+            let Ok(record) = serde_json::from_slice(&line) else { continue };
             saw_record = true;
             if let Some(name) = claude_switch_core::records::unclassified(&record) {
                 *found.entry(name).or_default() += 1;
@@ -143,5 +142,15 @@ mod tests {
         assert_eq!(main(&args), 1);
         assert!(unclassified(&[known, extra]).unwrap_err().contains("unfinished transcript record"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn separated_torn_records_are_skipped_but_later_record_types_are_checked() {
+        let dir = std::env::temp_dir().join(format!("cs-torn-records-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        std::fs::write(&path, b"{\"type\":\"user\"}\n{\"type\":\"part\xff\n{\"type\":\"new-kind\"}\n").unwrap();
+        assert_eq!(unclassified(&[path]).unwrap(), Unknown::from([("new-kind".to_owned(), 1)]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

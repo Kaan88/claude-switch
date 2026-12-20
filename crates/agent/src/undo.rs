@@ -209,6 +209,10 @@ impl Undo {
         self.state.lock().unwrap().staged.clone()
     }
 
+    pub(crate) fn staged_message_id(&self) -> Option<String> {
+        self.state.lock().unwrap().staged.as_ref().map(|staged| staged.message_id.clone())
+    }
+
     fn blob_path(&self, name: &str) -> PathBuf {
         self.dir.join("blobs").join(name)
     }

@@ -79,6 +79,10 @@ impl AppState {
         true
     }
 
+    pub(crate) fn has_saved_native_provider(&self, name: &str) -> bool {
+        self.config_baseline.native_agent.endpoints.iter().any(|e| e.secret() == name)
+    }
+
     /// Waits for a save of the settings still under way and applies it (the exit).
     pub fn drain_config(&mut self) {
         // A change made while one ran is saved after it: wait for that one too.

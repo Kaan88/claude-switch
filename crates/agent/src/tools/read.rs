@@ -39,6 +39,9 @@ impl Handler for Read {
 
     fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
         let path = cx.resolve(string(input, "file_path").ok_or("file_path is required.")?);
+        if cx.read_files.as_ref().is_some_and(|files| !files.contains(&path)) {
+            return Err("Read can only open the fixture files.".into());
+        }
         if cx.is_private(&path) {
             return Err(format!(
                 "{} is in Claude Switch's settings folder, which holds its keys; it is not read.",

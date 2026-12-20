@@ -259,7 +259,7 @@ impl Composer {
     }
 
     /// As [`edit`](Self::edit), for a change that starts at `start` and not at the selection.
-    fn edit_from(&mut self, start: usize, f: impl FnOnce(&mut TextArea) -> Outcome) -> Outcome {
+    pub(super) fn edit_from(&mut self, start: usize, f: impl FnOnce(&mut TextArea) -> Outcome) -> Outcome {
         let old = self.editor.text().len();
         let outcome = f(&mut self.editor);
         let mut restored = false;

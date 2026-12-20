@@ -29,7 +29,8 @@ pub const MAX_LIMIT: usize = 16;
 const CHILD_PROMPT: &str = "\n\nYou are a subagent: another agent started you for the one task \
 below. Do it with your tools, then end with a reply that holds everything that agent needs, \
 since it sees only your last message. You cannot ask that agent anything; ask the user only \
-when the task cannot go on without them.";
+when the task cannot go on without them. Say nothing about long instruction files: the other \
+agent does.";
 
 pub fn description(models: &[String], agents: &[AgentFile]) -> String {
     let mut text = "Starts a subagent for one self-contained task: searching or reading widely, or \
@@ -141,6 +142,9 @@ type Relay = Arc<dyn Fn(Event) + Send + Sync>;
 pub struct Subagents {
     parent: String,
     config: Config,
+    key_loader: Option<crate::KeyLoader>,
+    /// Every key the parent used: kept out of a child's file and of what it shows too.
+    used: Arc<Mutex<crate::redact::Redactor>>,
     dir: Option<PathBuf>,
     limit: Mutex<usize>,
     running: Mutex<usize>,
@@ -161,11 +165,20 @@ fn now_ms() -> i64 {
 
 impl Subagents {
     /// `config` is the parent's, its system prompt assembled; children's files go in `dir`.
-    pub(crate) fn new(parent: &str, config: Config, dir: Option<PathBuf>) -> Subagents {
-        let agents = crate::agents::load(&config.cwd, config.claude_home.as_deref());
+    pub(crate) fn new(
+        parent: &str,
+        config: Config,
+        dir: Option<PathBuf>,
+        key_loader: Option<crate::KeyLoader>,
+        used: Arc<Mutex<crate::redact::Redactor>>,
+        cx: &crate::tools::Context,
+    ) -> Subagents {
+        let agents = crate::agents::load(cx, config.claude_home.as_deref());
         Subagents {
             parent: parent.to_owned(),
             config,
+            key_loader,
+            used,
             dir,
             limit: Mutex::new(DEFAULT_LIMIT),
             running: Mutex::new(0),
@@ -410,6 +423,9 @@ impl Subagents {
 
     async fn run_child(&self, child: &Child) -> Result<String, String> {
         let mut config = self.config.clone();
+        if let Some(load) = &self.key_loader {
+            config.api_key = load()?;
+        }
         if child.model != config.model {
             config.context_window = config.subagent_windows.get(&child.model).copied();
         }
@@ -427,6 +443,7 @@ impl Subagents {
         config.subagent_models = Vec::new();
         config.subagent_windows.clear();
         config.child = true;
+        config.wake = false;
         let woke = Arc::new(tokio::sync::Notify::new());
         let wake: crate::session::Wake = {
             let woke = woke.clone();
@@ -437,8 +454,12 @@ impl Subagents {
             None => Session::open(child.id.clone(), config, Conversation::empty(), wake),
         }
         .map_err(|e| format!("The subagent could not be started: {e}"))?;
+        // The parent's keys stay out of the child's file too: the conversation it reads from may
+        // hold one, and the key it loads is the parent's.
+        let used = self.used.lock().unwrap().clone();
         let _ = child.session.set(session);
         let session = child.session.get().unwrap();
+        session.keep_out(&used);
         child.run.lock().unwrap().state = ChildState::Running;
         self.changed();
         if child.stop.load(Ordering::SeqCst) {

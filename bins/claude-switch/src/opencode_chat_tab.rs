@@ -55,6 +55,7 @@ pub struct DrawCtx {
 /// Actions a [`ChatPane`] can ask the window host to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
+    Checkpoint,
     ChoosePictures,
     ReviewWork,
     /// Open another native chat in the source folder. None requests a fresh tab.
@@ -69,6 +70,11 @@ pub enum HostAction {
     OpenLink(String),
     /// Show a worker job (by id, in this bridge state folder when known) in the Workers tab.
     ShowWorkerJob(String, Option<PathBuf>),
+    DiffComment(crate::opencode_chat::panels::DiffComment),
+    Fork {
+        prompt: String,
+        draft: DraftText,
+    },
 }
 
 /// Result of routing a user input event or timer tick into a [`ChatPane`].
@@ -111,6 +117,24 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
+        None
+    }
+
+    fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
+    fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
+        None
+    }
+
+    fn draft_notice(&mut self, _text: &str) {}
+
+    fn append_diff_comment(
+        &mut self,
+        _comment: &crate::opencode_chat::panels::DiffComment,
+        _text: &str,
+    ) -> Result<(), String> {
+        Err("The diff is unavailable.".into())
+    }
     fn session_missing(&self) -> bool {
         false
     }
@@ -120,10 +144,18 @@ pub trait ChatPane {
     fn switching_blocked(&self) -> bool {
         self.awaiting_checkpoint()
     }
+    fn native_switch_blocked(&self) -> bool {
+        self.switching_blocked()
+            || self.attention_status().is_some_and(|status| !status.outgoing.is_empty())
+            || self.unsent_count() > 0
+    }
     fn arm_handover(&mut self) {}
     fn arm_native_handover(&mut self, _text: PromptText) {}
     fn hold_native_messages(&mut self, _messages: Vec<Unsent>) {}
     fn hold_handover(&mut self, _text: Option<String>, _reason: &str) {}
+    fn handover_armed(&self) -> bool {
+        false
+    }
     fn stage_handover(&mut self, _now: Instant) -> bool {
         false
     }
@@ -213,6 +245,9 @@ pub trait ChatPane {
 
     /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
+
+    /// Keeps drafts and held prompts brought in by a second native window's saved row.
+    fn adopt_native_work(&mut self, _draft: Option<DraftText>, _unsent: Vec<crate::opencode_chat::types::Unsent>) {}
 
     /// Picture chips whose bytes aren't available for autosave yet.
     fn unsaved_pictures(&self) -> bool {
@@ -1320,6 +1355,7 @@ impl AppState {
     ) {
         for action in actions {
             match action {
+                HostAction::Checkpoint => self.checkpoint_input(now),
                 HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.native.is_some()) => {
                     self.open_from_native_picker(tab_id, target);
                 }
@@ -1357,6 +1393,14 @@ impl AppState {
                     }
                 }
                 HostAction::OpenTerminal => self.ask_open_opencode_terminal(tab_id),
+                HostAction::DiffComment(comment) => {
+                    self.dialog = Some(crate::dialogs::name_dialog(
+                        "Comment on diff lines",
+                        "",
+                        crate::dialogs::NameFor::DiffComment { tab: tab_id, comment },
+                    ));
+                }
+                HostAction::Fork { prompt, draft } => self.start_native_fork(tab_id, &prompt, draft),
                 HostAction::Copy(text) => {
                     if !copy(&text) {
                         self.toast("Could not copy: the clipboard did not take the text".into(), now);

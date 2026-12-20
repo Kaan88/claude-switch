@@ -21,9 +21,11 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   `agent_name_hint` ("Claude Switch") and a stable opaque `ext_agent_host_id`
   (`urn:uuid:…` is accepted; never an email or user id). OpenAI issues a `client_id` bound to the
   user and workspace; Switch keeps it with the tokens and uses it from then on. No secret, no API key.
-- **OAuth with PKCE** and a loopback callback on `127.0.0.1`; fresh state, nonce and PKCE each time.
-  Scopes: the identity scopes, `offline_access`, and `chatgpt.tokens.use.direct` (plan usage; check
-  it is in the granted scopes before sending any request). Resource: `https://api.openai.com/v1`.
+- **OAuth with PKCE** and a loopback callback; fresh state, nonce and PKCE each time. The redirect is
+  `http://127.0.0.1:<port>/auth/callback`: any free port, never `localhost`, and always the same path.
+  Scopes: `openid profile email`, `offline_access`, `resource.invoke` and
+  `chatgpt.tokens.use.direct` (plan usage; check it is in the granted scopes before sending any
+  request). Resource: `https://api.openai.com/v1`.
   The authorize and revocation endpoints come from
   `https://auth.openai.com/.well-known/openid-configuration`; tokens from
   `https://auth.openai.com/api/accounts/oauth/token`.
@@ -33,7 +35,26 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 - **Sign out:** revoke the refresh token (`token`, `token_type_hint=refresh_token`, `client_id`).
 - **Requests:** `POST https://api.openai.com/v1/responses` with `Authorization: Bearer <access token>`,
   `store: false`, `stream: true`, the whole context in `input` every time, and the system prompt
-  as `instructions` (a `system` message item is refused).
+  as the first `developer` message. If a model refuses that role, Switch retries with
+  `instructions` and keeps using that form for the session. The prompt goes on the wire only.
+- **Cache routing:** Signed-in requests send typed input items, `include: ["reasoning.encrypted_content"]`
+  and `tool_choice: "auto"`. A hash of the existing session ID supplies `prompt_cache_key`,
+  `session-id`, `thread-id` and `x-client-request-id`. Reopening, switching models and compacting
+  retain the ID. Child sessions and one-shot requests use distinct IDs. The first `x-codex-turn-state`
+  response header is echoed within that turn, including tool and approval continuations. It stays
+  in memory and is cleared at turn end, on model or endpoint change, or when the sign-in changes.
+  If the endpoint rejects a routing header or field, Switch retries once with the routing
+  additions removed and remembers that response for the endpoint during the sign-in.
+- **Reasoning replay:** The Responses provider stamps reasoning with an opaque identity for
+  the endpoint address and sign-in kind. For ChatGPT sign-in the identity also uses the
+  user-and-workspace-bound OAuth registration, so a token refresh keeps the identity. Reasoning
+  and its summary stay with that identity. Old shared provider names are excluded from replay,
+  and the visible conversation stays in place.
+  An API-key replacement keeps the same identity. If the endpoint explicitly rejects replayed
+  encrypted reasoning, Switch sends the request once more without it and omits replay for the
+  rest of the open session.
+- **Models:** `GET https://api.openai.com/v1/models` answers `{"models": [{"slug", "display_name",
+  "visibility"}]}` with this token, not the usual `data`; only `visibility: "list"` is to be shown.
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
   D4), never in `config.json`, logs, URLs or tab rows.
 
@@ -47,11 +68,71 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 - Settings › Native agent: "Sign in with ChatGPT", then per endpoint Sign in again, Sign out (which
   also ends the sign-in at OpenAI) and Open (ChatGPT's usage page).
 
-Not done here: the private ChatGPT backend that some tools call is banned by OpenAI and Switch never
-uses it.
+## Checking it against OpenAI
+
+`cargo run -p claude-switch-agent --example chatgpt_signin -- --model gpt-6.2-sol` opens the sign-in
+(press Allow), then runs two turns with a tool,
+forces a refresh, and revokes the sign-in even when a check fails. Ctrl+C, Ctrl+Break and closing
+the Windows console request cleanup. Windows gives a closing console a limited cleanup window,
+so use Ctrl+C when you can. If the program cannot confirm sign-out, disconnect Claude Switch at
+https://chatgpt.com/settings/usage. The grant stays in memory. Each run registers Switch anew.
+
+`--cache-only` drives a native session with an approximately 14,000-token prompt and low reasoning
+effort, matching the earlier comparison. The first turn
+reads three temporary files in separate steps. The second turn reuses the open session and the
+third reopens its temporary transcript. The report gives input and cached tokens for every model
+call, with missing usage shown explicitly. The temporary transcript and files are removed.
+`--max-input` sets one budget for all model attempts, including retries, with a default of 150,000.
+The first attempt reserves one token per two serialized characters. Later attempts reserve the
+last reported input plus 15% and an allowance for added characters at the same rate. The check
+stops if reported input is missing or the reservation exceeds the remaining budget.
+`--pause` controls seconds before each model request in cache mode (default 5).
+The other options are `--port <n>`, `--localhost` and `--no-browser`. Manual sign-in puts the
+authorization link in a temporary file and removes it after the callback or timeout.
+
+**First run (2026-12-20, gpt-6.2-sol), with the owner:** every step was ok: the sign-in on a free port
+of `127.0.0.1`, the scopes `chatgpt.tokens.use.direct email offline_access openid profile
+resource.invoke`, 9 models listed (the first gpt-6.3-astra), the Read turn and the second turn, a
+refresh (the refresh token was replaced), the revoke, and the old refresh token refused after it.
+So OpenAI takes Switch's tools as they are sent, outside any namespace.
+Nothing was cached, though: 0 cached tokens for `instructions` (2610, 2627 and 2644 input tokens), for
+the developer message (2612, 2629, 2646) and in the two turns (4251 over two calls, then 2176). That
+run tried only this one size, so it does not settle which way is cached.
+
+**Owner's longer run (2026-12-20, gpt-6.2-sol, ChatGPT plan):** 293,784 input tokens charged.
+Sign-out completed.
+
+| System text and request form | Request 1 | Request 2 | Request 3 |
+| --- | ---: | ---: | ---: |
+| 2,600, 14,000 and 26,000 tokens as `instructions` | 0% | 0% | 0% |
+| 2,600, 14,000 and 26,000 tokens as a plain developer message | 0% | 0% | 0% |
+| 14,000 tokens with the Codex request additions | 0% | 99.9% (13,807 / 13,827) | 99.9% (13,824 / 13,844) |
+
+A routing token arrived with the first answer in the last row. The run changed headers and
+request fields together, so the effect of each individual addition remains unknown.
+
+**What OpenAI's prompt caching guide says:** from GPT-6.2 on, `instructions` are put after `input`,
+beyond what can be cached, and billed in full on every request; a text to be reused belongs in a
+developer message at the start of `input`. The minimum eligible prefix varies by model and
+`prompt_cache_key` is generally optional from GPT-5.6 on. The first run did not measure a cache
+read for the developer message at 2,600 tokens.
+
+OpenCode PR #64542 applies the leading developer form to all models on its OpenAI Responses routes,
+including API-key and ChatGPT sign-in, Azure and Cloudflare's OpenAI route. Its OpenAI-compatible
+routes and `/responses/compact` retain `instructions`. Switch applies the change only to its
+ChatGPT sign-in endpoint.
+
+**Codex source at `07dbaa63`:** a new model turn creates fresh routing state. The first header
+is kept for same-turn continuation and discarded on a new turn, auth-owner change or model
+fallback. Switch uses that lifetime on the public Responses endpoint above, with Switch's own
+sign-in identity.
 
 ## Sources
 
 - https://developers.openai.com/cookbook/articles/sign-in-with-chatgpt
-- https://developers.openai.com/siwc/token-sharing-open-source
+- https://developers.openai.com/siwc/token-sharing-open-source (its pages "Sign in", "Models and
+  inference" and "Preview limitations" hold the details above)
 - https://developers.openai.com/siwc/llms-full.txt
+- https://developers.openai.com/api/docs/guides/prompt-caching
+- https://github.com/anomalyco/opencode/pull/64542
+- https://github.com/openai/codex/blob/07dbaa63b2fbff7a0e8540b8ac07541613435d9f/codex-rs/core/src/client.rs

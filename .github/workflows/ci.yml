@@ -6,7 +6,13 @@ name: CI
       - main
   pull_request:
   # Started by hand on a branch, every job runs, the macOS one too (it skips pull requests).
+  # With only_macos just that one: a pull request's own run already covers Windows and Linux.
   workflow_dispatch:
+    inputs:
+      only_macos:
+        description: Run only the macOS job
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,6 +23,7 @@ permissions:
 
 jobs:
   windows:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.only_macos }}
     runs-on: windows-latest
     env:
       CARGO_BUILD_JOBS: '4'
@@ -79,6 +86,7 @@ jobs:
   linux:
     # The Linux port (docs/LINUX-PORT.md): the whole workspace's tests, and the AppImage (P3)
     # built by tools/package-appimage.sh, which also runs the packed program's --help.
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.only_macos }}
     runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: '4'

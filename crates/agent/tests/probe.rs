@@ -44,9 +44,24 @@ fn a_model_the_catalogue_knows_gets_its_window() {
     );
     let models = probe::models(&config(Format::Anthropic, &model.url)).unwrap();
     let unknown = models.iter().find(|m| m.id == "gateway-only-name").unwrap();
-    assert_eq!(unknown, &Listed { id: "gateway-only-name".into(), window: None, efforts: Vec::new() });
+    assert_eq!(
+        unknown,
+        &Listed { id: "gateway-only-name".into(), window: None, live_window: false, efforts: Vec::new() }
+    );
     let known = models.iter().find(|m| m.id == "claude-opus-4-5").unwrap();
     assert!(known.window.is_some_and(|w| w >= 100_000), "{known:?}");
+}
+
+#[test]
+fn a_chatgpt_sign_ins_list_is_read() {
+    let model = FakeModel::start(vec![]);
+    model.set_models(
+        200,
+        json!({"models": [{"slug": "internal", "visibility": "hide"},
+                          {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"}]}),
+    );
+    let models = probe::models(&config(Format::Responses, &model.url)).unwrap();
+    assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-sol"]);
 }
 
 #[test]
@@ -54,8 +69,11 @@ fn a_window_the_endpoint_gives_wins() {
     let model = FakeModel::start(vec![]);
     model.set_models(200, json!({"data": [{"id": "sonnet[1m]", "context_window": 1_000_000}, {"id": "gpt-6", "context_length": 400_000}]}));
     let models = probe::models(&config(Format::OpenAi, &model.url)).unwrap();
-    assert_eq!(models[0], Listed { id: "sonnet[1m]".into(), window: Some(1_000_000), efforts: Vec::new() });
-    assert_eq!(models[1], Listed { id: "gpt-6".into(), window: Some(400_000), efforts: Vec::new() });
+    assert_eq!(
+        models[0],
+        Listed { id: "sonnet[1m]".into(), window: Some(1_000_000), live_window: true, efforts: Vec::new() }
+    );
+    assert_eq!(models[1], Listed { id: "gpt-6".into(), window: Some(400_000), live_window: true, efforts: Vec::new() });
 }
 
 #[test]

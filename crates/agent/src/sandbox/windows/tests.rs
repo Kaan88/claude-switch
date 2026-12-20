@@ -190,6 +190,7 @@ fn cancellation(cwd: &Path) {
     cmd.current_dir(cwd);
     let mut wrapped = command(&Sandbox::for_folder(cwd, false), cmd).unwrap();
     wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The tree starts the launcher in its job and then releases it; the pipes stay open with it.
     let (tree, _pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
     let until = Instant::now() + Duration::from_secs(25);
     let pid: u32 = loop {

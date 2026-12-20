@@ -239,12 +239,13 @@ impl Rules {
             "Write" | "Edit" => {
                 let Some(rel) = input["file_path"].as_str().and_then(|p| inside(cwd, p)) else { return false };
                 // What starts programs or changes the agent's own commands and agents always asks:
-                // a project's MCP servers, and Claude Code's folder.
+                // a project's MCP servers, Claude Code's folder and the shared `.agents`.
                 let lower = rel.to_ascii_lowercase();
                 if cfg!(windows) && self.auto && (lower == ".git" || lower.starts_with(".git/")) {
                     return false;
                 }
-                if lower == ".mcp.json" || lower.starts_with(".claude/") || lower == ".claude" {
+                let top = lower.split('/').next().unwrap_or_default();
+                if lower == ".mcp.json" || matches!(top, ".claude" | ".agents") {
                     return false;
                 }
                 self.folder_edits || self.auto || self.paths.iter().any(|(_, m)| m.is_match(&rel))
@@ -588,5 +589,6 @@ mod tests {
         let ok = |p: &str| rules.allows(&cwd, Shell::Bash, "Write", &json!({"file_path": p}));
         assert!(ok("src/x.rs"));
         assert!(!ok(".mcp.json") && !ok(".claude/commands/x.md") && !ok(".Claude/agents/a.md"));
+        assert!(!ok(".agents/skills/x/SKILL.md") && ok(".agentsx/y.md"));
     }
 }

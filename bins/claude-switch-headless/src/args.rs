@@ -24,6 +24,8 @@ Session:
   --resume ID                   go on with a saved session
   --session-dir DIR             where sessions are kept
   --append-system-prompt TEXT   added to the system prompt
+  --no-settings                skip user settings, instructions and skills
+  --no-instructions            skip global and project instruction files
 
 What may run (reading only, unless these say otherwise):
   --permission-mode MODE        dontAsk (default), acceptEdits (Write and Edit in the folder) or
@@ -98,6 +100,8 @@ pub struct Args {
     pub resume: Option<String>,
     pub session_dir: Option<PathBuf>,
     pub append_system_prompt: String,
+    pub no_settings: bool,
+    pub no_instructions: bool,
     pub mode: Mode,
     pub sandbox_network: bool,
     pub allowed: Allowed,
@@ -130,6 +134,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let (mut mode, mut network, mut allowed, mut disallowed) =
         (Mode::DontAsk, false, Allowed::default(), Vec::<String>::new());
     let (mut mcp_config, mut max_turns, mut timeout) = (None, None, None);
+    let (mut no_settings, mut no_instructions) = (false, false);
     let mut background_wait = Duration::from_secs(1800);
 
     while let Some(arg) = given.next() {
@@ -192,6 +197,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "-r" | "--resume" => resume = Some(filled(&flag, value()?)?),
             "--session-dir" => session_dir = Some(PathBuf::from(filled(&flag, value()?)?)),
             "--append-system-prompt" => append = value()?,
+            "--no-settings" => no_settings = true,
+            "--no-instructions" => no_instructions = true,
             "--permission-mode" => {
                 mode = match value()?.as_str() {
                     "dontAsk" => Mode::DontAsk,
@@ -259,6 +266,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             Target::Given { format, base_url, key }
         }
     };
+    if no_settings && matches!(&target, Target::Saved(_)) {
+        return Err("--no-settings needs --api-format and --base-url in place of --endpoint.".into());
+    }
     if network && mode != Mode::Auto {
         return Err("--sandbox-network is for --permission-mode auto.".into());
     }
@@ -270,6 +280,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         resume,
         session_dir,
         append_system_prompt: append,
+        no_settings,
+        no_instructions,
         mode,
         sandbox_network: network,
         allowed,

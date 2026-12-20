@@ -40,6 +40,8 @@ pub enum Event {
     Children,
     /// A background shell started or ended (`Session::shells`).
     Shells,
+    /// The session started a turn by itself, to tell the model of background work that ended.
+    Woke,
     /// The session's title, once the model has named it (`Session::name_itself`).
     Title(String),
 }
@@ -55,18 +57,71 @@ pub struct Usage {
     /// All input tokens of the call, cached ones included: the context in use.
     pub input: u64,
     pub output: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
+    /// Of `input`: read from the provider's cache, and written to it. `None` is "not reported",
+    /// which is not the same as none.
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    /// The model calls these counts are the sum of: more than one when the endpoint gave zeros for
+    /// the ones before (0 in a default value reads as 1).
+    pub calls: u32,
+}
+
+/// Whether a usage record counts anything: a model call always reads something.
+pub(crate) fn counted(u: &ProviderUsage) -> bool {
+    u.usage.input_tokens.unwrap_or(0) > 0 || u.usage.output_tokens.unwrap_or(0) > 0
 }
 
 impl Usage {
-    pub(crate) fn from_provider(u: &ProviderUsage) -> Usage {
-        let n = |v: Option<i64>| v.unwrap_or(0).max(0) as u64;
+    pub(crate) fn from_provider(u: &ProviderUsage, calls: u32) -> Usage {
+        let known = |v: Option<i64>| v.map(|v| v.max(0) as u64);
+        let n = |v: Option<i64>| known(v).unwrap_or(0);
         Usage {
             input: n(u.usage.input_tokens),
             output: n(u.usage.output_tokens),
-            cache_read: n(u.usage.cache_read_input_tokens),
-            cache_write: n(u.usage.cache_write_input_tokens),
+            cache_read: known(u.usage.cache_read_input_tokens),
+            cache_write: known(u.usage.cache_write_input_tokens),
+            calls,
+        }
+    }
+
+    /// The input that was neither read from the cache nor written to it, as far as that is known.
+    pub fn uncached(&self) -> u64 {
+        self.input.saturating_sub(self.cache_read.unwrap_or(0).saturating_add(self.cache_write.unwrap_or(0)))
+    }
+
+    /// The tokens in the context after the newest of these calls, cached ones counted once.
+    /// `before` is what it was: a sum over several calls is far more than the context, so then it
+    /// is their average, and never less than before.
+    pub fn context(&self, before: u64) -> u64 {
+        match self.calls {
+            0 | 1 => self.input + self.output,
+            n => ((self.input + self.output) / u64::from(n)).max(before),
+        }
+    }
+
+    /// The counts of one call when these are the sum of `calls`: each shared out over them, in
+    /// whole tokens. For a breakdown shown beside [`Self::context`], so that both speak of one
+    /// call and not of a turn beside it.
+    pub fn per_call(self) -> Usage {
+        let n = u64::from(self.calls.max(1));
+        Usage {
+            input: self.input / n,
+            output: self.output / n,
+            cache_read: self.cache_read.map(|c| c / n),
+            cache_write: self.cache_write.map(|c| c / n),
+            calls: self.calls,
+        }
+    }
+
+    /// The sum of both. A cache count is reported in the sum when either reported it.
+    pub fn plus(self, other: Usage) -> Usage {
+        let sum = |a: Option<u64>, b: Option<u64>| a.map_or(b, |a| Some(a + b.unwrap_or(0)));
+        Usage {
+            input: self.input + other.input,
+            output: self.output + other.output,
+            cache_read: sum(self.cache_read, other.cache_read),
+            cache_write: sum(self.cache_write, other.cache_write),
+            calls: self.calls + other.calls,
         }
     }
 }
