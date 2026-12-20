@@ -9,7 +9,7 @@
 //! are answered with a notice and their text put back, never dropped.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_agent::shown::{Shown, ShownKind};
@@ -57,14 +57,19 @@ pub struct Meter {
     pub allow_mcp: Mutex<Vec<(String, String)>>,
     /// `/compact` was asked (M5 L1): the window writes the summary once the tab is idle.
     pub compact: std::sync::atomic::AtomicBool,
-    /// The session's version (`Session::version`): a summary applies only to the conversation
-    /// it was written from.
-    pub version: std::sync::atomic::AtomicU64,
+    /// Access to the session for history reads and close, while the pane owns it.
+    session: Mutex<Weak<Session>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was. The
     /// pane compacts the session with it at its next drain.
     pub compacted: Mutex<Option<Result<(String, u64), String>>>,
+}
+
+impl Meter {
+    pub(crate) fn session(&self) -> Option<Arc<Session>> {
+        self.session.lock().unwrap().upgrade()
+    }
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -128,7 +133,7 @@ pub struct NativePort {
 }
 
 struct Inner {
-    session: Session,
+    session: Arc<Session>,
     status: Status,
     status_changed: bool,
     items: BTreeMap<ItemId, Item>,
@@ -228,6 +233,8 @@ impl NativePort {
         meter: Arc<Meter>,
         wake: Wake,
     ) -> NativePort {
+        let session = Arc::new(session);
+        *meter.session.lock().unwrap() = Arc::downgrade(&session);
         let images = claude_switch_agent::probe::takes_pictures(session.format(), &model.id);
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
@@ -907,7 +914,6 @@ impl Inner {
         self.activity();
         let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
-        self.meter.version.store(self.session.version(), std::sync::atomic::Ordering::Relaxed);
         let mut since = self.meter.idle_since.lock().unwrap();
         if !idle {
             *since = None;
