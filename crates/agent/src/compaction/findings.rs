@@ -9,7 +9,7 @@ pub(super) fn split(text: &str) -> (String, Vec<&str>, usize) {
     let mut body = String::new();
     let mut lines = Vec::new();
     let mut in_findings = false;
-    let mut omitted = 0;
+    let mut omitted = 0usize;
     for line in text.lines() {
         if line.trim() == "## Findings" {
             in_findings = true;

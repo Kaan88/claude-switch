@@ -426,9 +426,9 @@ fn a_held_handover_and_picture_draft_stay_separate_after_reopen() {
     assert!(held[0].text.full.contains("private fixture checkpoint"));
     assert!(st.toasts.find(|t| t.contains("destination changed")).is_some());
     drop(session);
-    let rows = crate::resume_tabs::saved_text(&st.tabs);
+    let restore = crate::resume_tabs::native_resume_snapshot(&st.tabs);
     st.close_tab_now(id);
-    crate::resume_tabs::restore_native_rows(&mut st, &rows);
+    restore(&mut st);
     st.drain_opencode_chats(Instant::now());
     let restored = st.tabs.list.iter().find_map(|tab| tab.opencode_chat.as_ref()).unwrap();
     assert!(restored.draft() == Some(draft));
