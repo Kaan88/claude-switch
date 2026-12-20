@@ -71,7 +71,7 @@ skills, and the tools of the tab's MCP servers.
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
 
-- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, tools and history. With `run_in_background` the answer comes as a notification. Permission questions still come to you. Stop ends these children too.
+- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, tools and history. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
@@ -83,7 +83,8 @@ While a turn runs, the news goes in after the current step. When the tab is idle
 and a small "Task notification" line in the chat says why. Endings close together make one message.
 Text in the message box is not touched. You are notified at the end of that turn as of any other.
 
-Stop or Undo during an automatic summary discards it. Stop during a requested handover prevents the new session from starting.
+Stop or Undo during an automatic summary discards it. A handover you asked for goes on once its summary is written;
+the new session then waits for you.
 
 The tab can make up to 1,000 model calls after each message you write. This includes calls by
 subagents, goal rounds, reviews, the title request and scheduled continuations. The count starts
@@ -103,7 +104,7 @@ data, marked as not coming from you.
 Each end reaches the model once. A telling counts only when it is in what the model reads: what a
 compaction hides before the model answered, what an undo takes out, what could not be saved, is told
 again. Stop holds back results from work running at that moment until your next message is saved.
-Starting other work or switching models does not release them. When you close the tab, pick another
+Starting other work, resuming a goal or switching models does not release them. When you close the tab, pick another
 model or write a handover, the tab saves the results first. If saving fails, the tab stays open so
 you can retry.
 
@@ -172,7 +173,7 @@ When a handover is ready, a separate notice brings the new session the results t
 
 Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
 
-Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
+Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. Work that ran when you stopped still waits for a message of your own, also inside the goal's rounds; work the goal starts itself is told as usual. While a goal is active, the title request waits for it. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
 
 **Settings › Native agent › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A native goal that is set or resumed after Stop no longer brings back the results Stop held back: they wait for your next message. A subagent that finishes before its answer could be saved keeps it. Another program's rewrite of a session file is still found after Switch writes to it, and a file that only changed its time no longer pauses a goal or cancels a continuation. With few model calls left, a goal's review goes before the tab's title.
 - Native goals can resume after Stop with the calls left in the tab. At the limit, choose whether to start a fresh budget. Subagents leave the last 20 calls for the parent, and the estimated cost includes goal reviews.
 - If a scheduled continuation is more than 30 minutes late, the native tab waits for you to choose Try again.
 
