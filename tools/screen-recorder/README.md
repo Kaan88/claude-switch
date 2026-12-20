@@ -61,8 +61,8 @@ does not read (an unknown op, a number that is not one) ends the script before a
 | `watch MS NAME` | Snaps `NAME-001`, `NAME-002`, … once a second while the screen changes. |
 | `resize COLS ROWS` | |
 | `longpaste UNITS TEXT` | A bracketed paste as Chat sends a message of several lines (CR between them): TEXT, then numbered filler lines up to UNITS characters. |
-| `tscopy NAME` | Copies the newest transcript of the work folder (`REC_PROJECT`; in `recorder compat` the run's own) to `NAME.jsonl`, as it is on disk now. |
-| `agentcopy NAME` | As `tscopy`, and its agents' transcripts and sidecars (`agent-*.jsonl`, `agent-*.meta.json`) into `NAME/subagents/`, where the app's reader finds them beside `NAME.jsonl`. For `agent-message`: whether a message sent while an agent is shown lands in the agent's transcript. |
+| `tscopy NAME` | Copies the transcript named by the recorded process's live session record from the work folder's transcript directory to `NAME.jsonl`. Fails if the live record or transcript is missing. |
+| `agentcopy NAME` | Copies the newest transcript of the work folder and its agents' transcripts and sidecars (`agent-*.jsonl`, `agent-*.meta.json`) into `NAME/subagents/`, where the app's reader finds them beside `NAME.jsonl`. For `agent-message`: whether a message sent while an agent is shown lands in the agent's transcript. |
 | `live NAME` | What the recorded Claude Code's live record (`sessions/<pid>.json` in its config folder) names, into `NAME.live.json` (the pid and the record, `null` when there is none), and a copy of every transcript of the work folder in `NAME.transcripts/`, as they are now. For `fork`: whether `/fork` moves the record and when the new session's transcript is written. |
 | `taskfiles NAME` | What Claude Code keeps for the newest session's tasks: every entry of the account's `tasks` and `todos` folders named after the session, copied into `NAME.tasks/tasks/` and `NAME.tasks/todos/` as they are now (an empty folder when there is none). For `rewind-task`. |
 | `memfiles NAME` | Only in a `recorder compat` script with `#: memory-root`: the work folder's memory folder, where Claude Code was told to keep it, copied into `NAME.memory/` as it is now (an empty folder when nothing was written there). For `memory-write`. |
@@ -97,12 +97,17 @@ the timeline, with every bell and title.
     $REC names CLAUDE_EXE [SDK_D_TS]
     $REC stream-check OUTDIR [report.md]
 
+Use the output of the current `recorder stream`. Each recording's `*.transcripts.json` lists the
+transcripts it was expected to copy. A missing manifest, unfinished copy, unreadable transcript or
+incomplete record fails the check.
+
 `names` looks for every name Chat depends on in JSON mode (`crates/stream/used.txt`) in the given
 `claude.exe`, and for the public ones also in `sdk.d.ts` of the `@anthropic-ai/claude-agent-sdk`
 package whose `claudeCodeVersion` is that version. Free, no model call; exit 1 when one is missing.
 `stream-check` reads every `recorder stream` recording in a folder with the app's own parser and
 state machine (`claude_switch_stream::compat`) and checks each script's expectations
-(`compat::expected`); exit 1 when one fails. `.github/workflows/cli-compat.yml` runs both for a
+(`compat::expected`), and the transcripts copied beside them (`<name>.transcript.jsonl`) for record types
+Switch has not classified; exit 1 when one fails. `.github/workflows/cli-compat.yml` runs both for a
 new Claude Code version, after the screen check, and the version's issue lists what failed.
 
 ## Stream recordings (`recorder stream`)
@@ -322,9 +327,20 @@ its lines in the prompt history, and a small file in `shell-snapshots` per sessi
 
 The recordings and `report.md` (the summary again, with a table of the scripts) and `summary.json`
 go to a new folder under `%LOCALAPPDATA%\claude-switch-cli-compat\runs` (the newest five are kept);
-the path is printed at the end. Exit code 0: every state reads as expected; 1: some do not; 2: the
-check could not run. Output that is not a terminal, or `-Plain`, gives plain lines instead of the
+the path is printed at the end. Exit code 0: every state reads as expected; 1: some do not, or a
+transcript holds a record type Switch does not know; 2: the check could not run. Output that is not a terminal, or `-Plain`, gives plain lines instead of the
 screen: `ok        idle/start`, `MISMATCH  two/second  kind: expected "permission", got "…"`.
+
+**Record types.** At the end of a run every session transcript it wrote is read for record types that
+`crates/core/src/records.rs` does not name. Switch takes such a record for a change of the
+conversation, so handover summaries go stale and sessions are not cleaned up; the check fails (exit
+1, `UNKNOWN   transcript record type "…"`, its own part of the report) so that this is seen with the
+version that brings it. Find out what writes the record, then give it a kind there: bookkeeping only
+when it can never hold or announce part of the conversation. The scripts do not use every feature,
+so also look over an account's real sessions now and then (it prints type names and counts, nothing
+else):
+
+    $REC records %USERPROFILE%\.claude\projects\<project> ...
 
 ### In GitHub Actions
 
