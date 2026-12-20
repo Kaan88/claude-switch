@@ -1,14 +1,14 @@
 //! From the command line to a session's settings: the endpoint and its key, what may run, the MCP
 //! servers, and the session's file with its lock.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use claude_switch_agent::command_safety::{self, Shell};
 use claude_switch_agent::config::Unattended;
-use claude_switch_agent::history::OWN_TYPE;
+use claude_switch_agent::history::{LockedWriter, OWN_TYPE};
 use claude_switch_agent::mcp::{ServerSpec, tool_prefix};
 use claude_switch_agent::redact::{RESERVED_KEY, Redactor, SHORTEST};
 use claude_switch_agent::rules::Rules;
@@ -325,7 +325,7 @@ pub struct Saved {
     pub file: PathBuf,
     /// The length of a new session's file before anything was said in it.
     empty: Option<u64>,
-    _lock: File,
+    pub writer: LockedWriter,
 }
 
 impl Saved {
@@ -375,22 +375,13 @@ pub fn session(args: &Args, cwd: &Path) -> Result<Saved, Stop> {
     }
     // Held until the process ends, however it ends. The file stays: removing it would let two
     // processes lock two different files of one name.
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(format!("{id}.lock")))
-        .map_err(|e| Stop::session(format!("Cannot lock session {id}: {e}")))?;
-    lock.try_lock().map_err(|e| match e {
-        std::fs::TryLockError::WouldBlock => Stop::session(format!("Session {id} is in use by another process.")),
-        std::fs::TryLockError::Error(e) => Stop::session(format!("Cannot lock session {id}: {e}")),
-    })?;
+    let writer = LockedWriter::acquire(&file).map_err(|e| Stop::session(format!("Cannot lock session {id}: {e}")))?;
     if args.resume.is_none() {
         // On disk before the id is told to anybody: whose session it is, and where it works.
         let start = json!({"type": OWN_TYPE, "op": "start", "sessionId": id, "cwd": cwd.to_string_lossy()});
         let line = format!("{start}\n");
         std::fs::write(&file, &line).map_err(|e| Stop::start(format!("Cannot write {}: {e}", file.display())))?;
-        return Ok(Saved { id, file, empty: Some(line.len() as u64), _lock: lock });
+        return Ok(Saved { id, file, empty: Some(line.len() as u64), writer });
     }
     let Some(folder) = started_in(&file, &id) else {
         return Err(Stop::session(format!("The file of session {id} does not say which folder it belongs to.")));
@@ -403,7 +394,7 @@ pub fn session(args: &Args, cwd: &Path) -> Result<Saved, Stop> {
         let folder = folder.display();
         return Err(Stop::session(format!("Session {id} belongs to {folder}. Resume it in that folder.")));
     }
-    Ok(Saved { id, file, empty: None, _lock: lock })
+    Ok(Saved { id, file, empty: None, writer })
 }
 
 fn make_private(dir: &Path) -> std::io::Result<()> {

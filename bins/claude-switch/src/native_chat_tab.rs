@@ -295,13 +295,13 @@ impl AppState {
         if !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
-        self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
+        let session = self.native_session(id).ok_or("The tab was closed.")?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, draft, false)?;
+        let (pane, live) = self.native_pane(&folder, &native, draft, false, Some(&session))?;
         // The same conversation, reopened on another model or endpoint: what its last turn left in
         // the meter comes along, the token count and since when it is idle. So a summary that
         // waited for the cache to go cold keeps waiting, by the new endpoint's window and wait,
@@ -496,7 +496,7 @@ impl AppState {
                 }
             }
         };
-        let (pane, live) = self.native_pane(folder, &native, draft, false)?;
+        let (pane, live) = self.native_pane(folder, &native, draft, false, None)?;
         let id = self.show_native_tab(folder.to_path_buf(), pane, native);
         self.native_lives.insert(id, live);
         Ok(id)
@@ -622,6 +622,7 @@ impl AppState {
         native: &NativeTab,
         draft: Option<DraftText>,
         handover: bool,
+        previous: Option<&claude_switch_agent::Session>,
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let mut config = config_for(&self.source, &endpoint, &native.model, native.effort.as_deref())?;
@@ -657,13 +658,16 @@ impl AppState {
         let wake = self.opencode_chat_wake();
         let meter = Arc::new(crate::native_chat::Meter::default());
         let session_wake: claude_switch_agent::Wake = wake.clone();
-        let session = match &self.source {
-            crate::source::Source::Real(roots) => {
+        if let crate::source::Source::Real(roots) = &self.source {
+            config.compaction = Some(Self::native_writer(roots, true, meter.clone()));
+        }
+        let session = match (&self.source, previous) {
+            (crate::source::Source::Real(_), Some(previous)) => previous.reopen_file(config.clone(), session_wake),
+            (crate::source::Source::Real(roots), None) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
-                config.compaction = Some(Self::native_writer(roots, true, meter.clone()));
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
             }
-            crate::source::Source::Demo => claude_switch_agent::Session::open(
+            (crate::source::Source::Demo, _) => claude_switch_agent::Session::open(
                 native.session.clone(),
                 config.clone(),
                 Default::default(),
@@ -1019,7 +1023,7 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
-        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), true)?;
+        let (pane, live) = self.native_pane(&folder, &native, Some(text.into()), true, None)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);

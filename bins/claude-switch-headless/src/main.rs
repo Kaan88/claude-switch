@@ -14,6 +14,10 @@ use claude_switch_headless::output::Out;
 use claude_switch_headless::{Stop, exit, input, setup};
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == claude_switch_agent::sandbox::windows::FLAG) {
+        std::process::exit(claude_switch_agent::sandbox::windows::entry());
+    }
     let parent = Parent::capture();
     let given: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|a| a.into_string()).collect();
     let parsed = given.map_err(|_| "An argument is not valid text.".to_owned()).and_then(args::parse);
@@ -113,8 +117,9 @@ fn open(
     let cwd = std::env::current_dir().map_err(|e| Stop::start(format!("The working folder cannot be read: {e}")))?;
     let config = setup::config(args, endpoint, key, &cwd, roots)?;
     let saved = setup::session(args, &cwd)?;
-    let session = Session::open_file(saved.id.clone(), config, &saved.file, mail.waker())
-        .map_err(|e| Stop::session(format!("Session {} cannot be opened: {e}", saved.id)))?;
+    let session =
+        Session::open_file_with_writer(saved.id.clone(), config, &saved.file, saved.writer.clone(), mail.waker())
+            .map_err(|e| Stop::session(format!("Session {} cannot be opened: {e}", saved.id)))?;
     Ok((session, saved))
 }
 

@@ -268,6 +268,16 @@ fn auto_mode_without_a_sandbox_does_not_start() {
     assert!(model.requests().is_empty(), "nothing ran without the sandbox");
 }
 
+#[cfg(windows)]
+#[test]
+fn the_mxc_helper_flag_reaches_the_locked_windows_launcher() {
+    let place = Place::new("mxc-entry");
+    let output = place.bare(&["--native-mxc"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(125));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Auto mode is not available on Windows yet"));
+}
+
 #[test]
 fn a_message_in_the_middle_of_a_turn_steers_it() {
     let place = Place::new("steer");
@@ -315,6 +325,20 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
     assert!(refused(&place.work, &id).contains("in use"));
     first.close();
     assert_eq!(first.end().code, Some(0));
+    {
+        // A tab and the CLI use the very same sidecar, even from different processes.
+        let file = place.sessions.join(format!("{id}.jsonl"));
+        let config = claude_switch_agent::Config::new(
+            claude_switch_agent::Format::Anthropic,
+            &model.url,
+            Secret::new(KEY),
+            "fake-model",
+        );
+        let tab = claude_switch_agent::Session::open_file(&id, config, &file, std::sync::Arc::new(|| {})).unwrap();
+        assert!(tab.writer_status().is_ok());
+        let why = refused(&place.work, &id);
+        assert!(why.contains("in use") && why.contains(&format!("process {}", std::process::id())), "{why}");
+    }
     assert!(refused(&place.home, &id).contains("belongs to"));
     assert!(refused(&place.work, "00000000-0000-4000-8000-000000000000").contains("no session"));
     refused(&place.work, "../../etc/passwd");
