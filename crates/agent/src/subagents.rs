@@ -437,6 +437,12 @@ impl Subagents {
         let started = child.clone();
         crate::runtime::get().spawn(async move {
             let result = this.drive(&child).await;
+            // Publishing the ending briefly borrows the parent (and its writer).
+            // Finish that callback before a reader sees the child as stopped
+            // and can close and immediately reopen the session.
+            if let Some(work) = &child.background {
+                this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
+            }
             let mut run = child.run.lock().unwrap();
             run.state = match &result {
                 Ok(_) => ChildState::Done,
@@ -445,11 +451,8 @@ impl Subagents {
             };
             run.ended_ms = Some(now_ms());
             run.asks.clear();
-            run.result = Some(result.clone());
+            run.result = Some(result);
             drop(run);
-            if let Some(work) = &child.background {
-                this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
-            }
             child.finished.notify_waiters();
             this.changed();
         });
