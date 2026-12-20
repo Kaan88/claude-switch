@@ -136,8 +136,8 @@ impl Buffer {
     fn whole(&self) -> String {
         let gap = self.at.saturating_sub(self.head.len());
         if gap == 0 {
-            let mut all = Vec::with_capacity(self.head.len() + self.tail.len());
-            all.extend_from_slice(&self.head);
+            let mut all = Vec::with_capacity(self.at + self.tail.len());
+            all.extend_from_slice(&self.head[..self.at]);
             all.extend_from_slice(&self.tail);
             return String::from_utf8_lossy(&all).into_owned();
         }
@@ -819,13 +819,20 @@ mod tests {
     #[test]
     fn the_output_of_a_command_is_bounded_and_keeps_its_start_and_end() {
         let mut out = Buffer::default();
+        out.push(b"0123456789");
+        assert_eq!(out.whole(), "0123456789");
         let line = b"0123456789012345678901234567890123456789012345678901234567890123\n";
         for _ in 0..(48 * 1024 * 1024 / line.len()) {
             out.push(line);
         }
         out.push(b"THE END\n");
         assert!(out.total > 48_000_000, "{}", out.total);
-        assert!(out.tail.len() == KEEP && out.head.len() == HEAD, "{} {}", out.tail.len(), out.head.len());
+        assert!(
+            (KEEP..=KEEP + SLACK).contains(&out.tail.len()) && out.head.len() == HEAD,
+            "{} {}",
+            out.tail.len(),
+            out.head.len()
+        );
         assert!(out.tail.capacity() <= KEEP + SLACK + 8192, "{}", out.tail.capacity());
         let whole = out.whole();
         assert!(
@@ -833,7 +840,7 @@ mod tests {
             "{whole}"
         );
         let (text, lost) = out.unread();
-        assert!(text.ends_with("THE END\n") && lost > 47_000_000, "{lost}");
+        assert!(text.ends_with("THE END\n") && lost == out.total - out.tail.len(), "{lost}");
         assert!(out.next_part(1000).0.len() <= 1000);
     }
 

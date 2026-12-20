@@ -40,6 +40,7 @@ where
                 m.role == Role::User
                     && !m.is_tool_response()
                     && m.is_user_visible()
+                    && !crate::news::steered(m)
                     && (notices || !crate::news::is_news(m))
             })
         };

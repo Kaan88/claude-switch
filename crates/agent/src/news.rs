@@ -204,6 +204,9 @@ pub(crate) fn message(ended: &[Arc<Background>], steered: bool) -> Message {
     }
     let mut message = Message::user().with_text(text).with_generated_id_if_missing();
     let ids: Vec<&str> = ended.iter().map(|b| b.id()).collect();
+    if steered {
+        message.metadata.set_operation_note(NOTE, "steered", json!(true));
+    }
     message.metadata.set_operation_note(NOTE, "shown", json!(shown));
     message.metadata.set_operation_note(NOTE, "ids", json!(ids));
     message
@@ -222,6 +225,11 @@ pub(crate) fn shown(message: &Message) -> Option<Vec<String>> {
 /// Whether `message` is the program's notice of background work, not the user's words.
 pub(crate) fn is_news(message: &Message) -> bool {
     message.metadata.operation_note(NOTE, "ids").is_some()
+}
+
+/// Only an idle wake starts a new notice budget. A notice between steps stays in that turn.
+pub(crate) fn steered(message: &Message) -> bool {
+    message.metadata.operation_note(NOTE, "steered").and_then(Value::as_bool) == Some(true)
 }
 
 /// Work an earlier run of the session started, whose end is not in the conversation.
@@ -381,10 +389,12 @@ pub(crate) fn scan(conversation: &Conversation) -> Scan {
         // had ended and was told of before that.
         let cancelled = s.waits_for.as_ref().is_some_and(|(server, input)| {
             cancels.iter().any(|(at, of, job)| {
-                *at > s.at && of == server && waits_only_for(input, job) && !notified.get(&id).is_some_and(|p| *p > *at)
+                *at > s.at && of == server && waits_only_for(input, job) && notified.get(&id).is_none_or(|p| *p <= *at)
             })
         });
-        if !cancelled {
+        if cancelled {
+            scan.told.insert(id);
+        } else {
             scan.open.push(Lost { id, title: s.title, call: s.call, is_call: s.is_call });
         }
     }
@@ -469,7 +479,9 @@ mod tests {
         // The request with it failed: an error is no answer.
         c.push(Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, "full"));
         // Still in what the model reads: it is told with the next call, not twice.
-        assert!(scan(&c).told.contains("bash_1") && scan(&c).open.is_empty(), "it is in the model's part");
+        let before = scan(&c);
+        assert!(before.told.contains("bash_1"));
+        assert_eq!(before.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["bash_2"]);
         let mut compacted = crate::compaction::compacted(c.messages(), "Summary.");
         compacted.push(notice("bash_2"));
         compacted.push(answer("Seen it."));
