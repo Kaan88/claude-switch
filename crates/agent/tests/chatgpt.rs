@@ -384,12 +384,18 @@ fn cache_only_reports_real_native_calls_in_three_turns() {
             fake::responses_turn(&[], &[fake::Call(&id, "Read", json!({"file_path":file}))], used)
         })
         .collect();
+    if let Reply::Sse(chunks) = &mut replies[0] {
+        for (_, text) in chunks {
+            *text = text.replace("\"cached_tokens\":13000", "\"cached_tokens\":null");
+        }
+    }
     replies.extend((0..3).map(|_| fake::responses_turn(&["OK"], &[], used)));
     replies.extend([Reply::status(200, json!({})), refused()]);
     let (failed, out, sent) = check(PLAN, true, 150_000, replies);
     assert_eq!(failed, 0, "{out}");
     assert_eq!(sent.len(), 1 + 6 + 2);
-    for call in 1..=4 {
+    assert!(out.contains("turn 1, model call 1: input 14000, cached missing"), "{out}");
+    for call in 2..=4 {
         assert!(out.contains(&format!("turn 1, model call {call}: input 14000, cached 13000")), "{out}");
     }
     for turn in 2..=3 {

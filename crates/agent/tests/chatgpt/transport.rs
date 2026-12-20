@@ -200,3 +200,18 @@ fn a_routing_token_echo_is_removed_from_http_errors() {
     assert!(!why.contains(&token), "an error exposed the routing token");
     assert_eq!(model.model_requests().len(), 1);
 }
+
+#[test]
+fn standalone_requests_do_not_share_a_conversation_cache_id() {
+    let model = FakeModel::start(vec![ok(), ok()]);
+    let mut config = Config::new(Format::Responses, format!("{}/v1", model.url), Secret::new(""), "gpt-6");
+    config.signed = Some(account(&model));
+    for ask in ["First side question.", "Second side question."] {
+        claude_switch_agent::probe::complete(&config, "Test.", ask).unwrap();
+    }
+    let wire = model.model_requests();
+    let first = wire[0].json();
+    let second = wire[1].json();
+    assert!(first["prompt_cache_key"].is_string() && second["prompt_cache_key"].is_string());
+    assert_ne!(first["prompt_cache_key"], second["prompt_cache_key"]);
+}

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use claude_switch_agent::chatgpt::{self, Grant, InputBudget, Return, Signed};
-use claude_switch_agent::{Answer, Config, End, Event, Format, Secret, Session, Usage, probe, prompt, runtime};
+use claude_switch_agent::{Answer, Config, Effort, End, Event, Format, Secret, Session, Usage, probe, prompt, runtime};
 use oi_kit_provider_types::conversation::Conversation;
 
 #[path = "chatgpt_signin/control.rs"]
@@ -31,6 +31,7 @@ const TURN_LIMIT: Duration = Duration::from_secs(300);
 const FALLBACK_MODEL: &str = "gpt-6.2-sol";
 /// Measured on 2026-12-20: 150 lines were about 2600 tokens.
 const TOKENS_IN_TEN_LINES: u64 = 173;
+const SAMPLE_TOKENS: u64 = 13_500;
 const MAX_INPUT: u64 = 150_000;
 
 type Open = Box<dyn Fn(&str) -> Result<(), String>>;
@@ -278,10 +279,10 @@ fn turns(config: &Config, report: &mut Report<'_>, cancelled: &impl Fn() -> bool
     report.step(SECOND, second);
 }
 
-/// Add roughly 12,000 measured filler tokens to the app prompt, for about 14,000 in all.
+/// Add measured filler to the app prompt and Read definition, for about 14,000 tokens in all.
 fn sample() -> String {
     let mut text = format!("\n\nReference sheet {}.\n", chatgpt::new_host_id());
-    for n in 1..=120_000 / TOKENS_IN_TEN_LINES {
+    for n in 1..=SAMPLE_TOKENS * 10 / TOKENS_IN_TEN_LINES {
         let (entry, shelf, boxes) = (n % 1000, n * 7 % 1000, n * 3 % 1000);
         text.push_str(&format!("Entry {entry}: shelf {shelf} holds {boxes} plain boxes and one empty tray.\n"));
     }
@@ -304,7 +305,8 @@ fn cache_turns(
     let filler = sample();
     let mut config = config.clone();
     config.system_prompt = system_prompt(&folder.path) + &filler;
-    budget.estimate_sample(filler, 12_100);
+    budget.estimate_sample(filler, SAMPLE_TOKENS + 100);
+    config.effort = Effort::Low;
     config.cwd = folder.path.clone();
     config.claude_home = None;
     config.tools_only = Some(vec!["Read".into()]);

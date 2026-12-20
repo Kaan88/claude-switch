@@ -426,6 +426,7 @@ impl Session {
         if config.system_prompt.is_empty() {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
+        config.chatgpt_turn = config.signed.as_ref().map(|_| Arc::default());
         let client = provider::build_for_session(&config, &id)?;
         let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
@@ -1013,7 +1014,9 @@ impl Inner {
     fn enter(&self, submission: Submission) -> bool {
         match self.store.append(submission.message(submission.prompt.text.clone())) {
             Ok(()) => {
-                self.client.clear_turn_routing();
+                if let Some(routing) = &self.config.chatgpt_turn {
+                    routing.clear();
+                }
                 self.events.push([Event::Taken(submission.id)]);
                 true
             }
@@ -1048,7 +1051,9 @@ impl Inner {
                 // Calls wait for an answer: the turn is paused, not over (`turn` set the state).
                 return;
             }
-            self.client.clear_turn_routing();
+            if let Some(routing) = &self.config.chatgpt_turn {
+                routing.clear();
+            }
             let next = {
                 let mut state = self.state.lock().unwrap();
                 // Messages the turn took and could not save: they come back, and the ones behind

@@ -69,7 +69,8 @@ the Windows console request cleanup. Windows gives a closing console a limited c
 so use Ctrl+C when you can. If the program cannot confirm sign-out, disconnect Claude Switch at
 https://chatgpt.com/settings/usage. The grant stays in memory. Each run registers Switch anew.
 
-`--cache-only` drives a native session with an approximately 14,000-token prompt. The first turn
+`--cache-only` drives a native session with an approximately 14,000-token prompt and low reasoning
+effort, matching the earlier comparison. The first turn
 reads three temporary files in separate steps. The second turn reuses the open session and the
 third reopens its temporary transcript. The report gives input and cached tokens for every model
 call, with missing usage shown explicitly. The temporary transcript and files are removed.

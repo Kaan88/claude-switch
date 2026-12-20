@@ -22,6 +22,7 @@ use rmcp::model::Tool;
 use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
 mod signed_responses;
+pub(crate) use signed_responses::TurnRouting;
 
 /// A structured rejection of the prompt form sent to Responses.
 pub fn refused_prompt_form(payload: &serde_json::Value, used_instructions: bool) -> bool {
@@ -86,15 +87,6 @@ pub(crate) fn root(base_url: &str) -> String {
 pub struct Client {
     pub provider: Arc<dyn Provider>,
     pub model: ModelConfig,
-    signed_responses: Option<Arc<signed_responses::SignedResponses>>,
-}
-
-impl Client {
-    pub(crate) fn clear_turn_routing(&self) {
-        if let Some(provider) = &self.signed_responses {
-            provider.clear_turn();
-        }
-    }
 }
 
 pub fn build(config: &Config) -> anyhow::Result<Client> {
@@ -115,7 +107,6 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     let mut model = ModelConfig::new(&config.model)
         .with_context_limit(config.context_window.map(|w| w as usize))
         .with_vision_support(false);
-    let mut signed_responses = None;
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
@@ -147,14 +138,14 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                     model = model.with_vision_support(
                         crate::probe::takes_pictures(Format::Responses, &config.model).unwrap_or(true),
                     );
-                    let provider = Arc::new(signed_responses::SignedResponses::new(
+                    let turn = session.and(config.chatgpt_turn.clone()).unwrap_or_default();
+                    Arc::new(signed_responses::SignedResponses::new(
                         format!("{root}/v1/responses"),
                         instructions,
                         signed.clone(),
                         session,
-                    )?);
-                    signed_responses = Some(provider.clone());
-                    provider
+                        turn,
+                    )?)
                 }
                 None => Arc::new(instructions),
             }
@@ -181,7 +172,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             )
         }
     };
-    Ok(Client { provider, model, signed_responses })
+    Ok(Client { provider, model })
 }
 
 struct OpenAiStream {

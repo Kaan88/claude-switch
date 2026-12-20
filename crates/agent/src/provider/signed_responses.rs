@@ -39,7 +39,7 @@ pub(super) struct SignedResponses {
     instructions: OpenAiStream,
     signed: Arc<Signed>,
     cache_id: String,
-    turn: Mutex<Option<TurnState>>,
+    turn: Arc<TurnRouting>,
     use_instructions: AtomicBool,
     skip_reasoning: AtomicBool,
 }
@@ -47,6 +47,21 @@ pub(super) struct SignedResponses {
 struct TurnState {
     owner: ring::digest::Digest,
     token: HeaderValue,
+}
+
+#[derive(Default)]
+pub(crate) struct TurnRouting(Mutex<Option<TurnState>>);
+
+impl std::fmt::Debug for TurnRouting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TurnRouting")
+    }
+}
+
+impl TurnRouting {
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
 }
 
 enum Reply {
@@ -71,6 +86,7 @@ impl SignedResponses {
         instructions: OpenAiStream,
         signed: Arc<Signed>,
         session: Option<&str>,
+        turn: Arc<TurnRouting>,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             endpoint,
@@ -81,14 +97,10 @@ impl SignedResponses {
             instructions,
             signed,
             cache_id: cache_id(session),
-            turn: Mutex::default(),
+            turn,
             use_instructions: AtomicBool::new(false),
             skip_reasoning: AtomicBool::new(false),
         })
-    }
-
-    pub(super) fn clear_turn(&self) {
-        *self.turn.lock().unwrap() = None;
     }
 
     fn routing(&self) -> bool {
@@ -105,7 +117,7 @@ impl SignedResponses {
             let access = self.signed.access().await.map_err(ProviderError::Authentication)?;
             let owner = digest(&SHA256, access.as_bytes());
             let token = {
-                let mut turn = self.turn.lock().unwrap();
+                let mut turn = self.turn.0.lock().unwrap();
                 if turn.as_ref().is_some_and(|previous| previous.owner.as_ref() != owner.as_ref()) {
                     *turn = None;
                 }
@@ -140,7 +152,7 @@ impl SignedResponses {
                 });
             if status.is_success() {
                 if routing && let Some(token) = &received {
-                    self.turn.lock().unwrap().get_or_insert_with(|| TurnState { owner, token: token.clone() });
+                    self.turn.0.lock().unwrap().get_or_insert_with(|| TurnState { owner, token: token.clone() });
                 }
                 return Ok(Reply::Stream(response, reservation, token.into_iter().chain(received).collect()));
             }
@@ -278,7 +290,7 @@ impl Provider for SignedResponses {
                 Ok(Reply::RoleRefused) => self.use_instructions.store(true, Ordering::Relaxed),
                 Ok(Reply::RoutingRefused) => {
                     self.signed.plain_responses.lock().unwrap().insert(self.endpoint.clone());
-                    self.clear_turn();
+                    self.turn.clear();
                 }
                 Err(ProviderError::RequestFailed(message))
                     if !skip_reasoning && is_encrypted_reasoning_error(&message) =>
@@ -295,7 +307,7 @@ impl Provider for SignedResponses {
     }
 
     async fn refresh_credentials(&self) -> Result<(), ProviderError> {
-        self.clear_turn();
+        self.turn.clear();
         self.signed.force().await.map_err(ProviderError::Authentication)
     }
 
