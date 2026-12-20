@@ -798,3 +798,38 @@ fn an_unchanged_file_whose_time_moved_does_not_stop_automatic_work() {
     drop(s);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A model change that fails after the session saved what ended untold leaves that notice to
+/// nobody unless the session asks about it: the tab wakes once it may, and the end is told once.
+#[test]
+fn a_failed_model_change_still_gets_the_saved_news_to_the_model() {
+    let model = FakeModel::start((0..4).map(|_| fake::anthropic_turn(&["seen"], &[], Tokens::default())).collect());
+    let dir = std::env::temp_dir().join(format!("cs-ledger-change-{}", uuid::Uuid::new_v4()));
+    let s = opened("source", &settings(&model, &dir));
+    {
+        let store = s.inner.store.clone();
+        let ledger = s.inner.tools.context().shells.clone();
+        s.send("start");
+        rested(&s, "the first turn");
+        store.append(request("launch", "Bash", json!({}))).unwrap();
+        let b = ledger.fixture(false);
+        store.append(response("launch", &format!("{}{}.", crate::tools::shells::STARTED, b.id()))).unwrap();
+        store.append(Message::assistant().with_text("started")).unwrap();
+        finish(&ledger, &b);
+        // The change saves what ended untold first, then fails: the old session goes on.
+        assert!(s.switch_model::<()>(|| Err("open failed".into())).is_err());
+        assert!(s.inner.has_news(), "the saved notice is news until a request carries it");
+        requested(&model, 2, "the saved notice starts a turn");
+        rested(&s, "the turn after the failed change");
+        let request = body(&model, 1);
+        assert_eq!(request.matches("REPORT_END").count(), 1, "{request}");
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(model.model_requests().len(), 2, "told once");
+        assert!(!s.inner.has_news());
+        // A compaction afterwards does not tell it again.
+        s.compact("summary", s.version()).unwrap();
+        assert!(!s.inner.has_news());
+    }
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
