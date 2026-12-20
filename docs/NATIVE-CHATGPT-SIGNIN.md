@@ -56,21 +56,25 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 
 `cargo run -p claude-switch-agent --example chatgpt_signin -- --model gpt-6.2-sol` opens the sign-in
 (press Allow), then runs two turns with a tool, compares what OpenAI caches of a long system text,
-forces a refresh, and revokes the sign-in even when a check fails. It prints step results and token
-counts. The grant stays in memory. Each run registers Switch anew at OpenAI. If OpenAI cannot be
-reached to revoke it, disconnect the app in ChatGPT's settings.
+forces a refresh, and revokes the sign-in even when a check fails. Ctrl+C, Ctrl+Break and closing
+the Windows console request cleanup. Windows gives a closing console a limited cleanup window,
+so use Ctrl+C when you can. If the program cannot confirm sign-out, disconnect Claude Switch at
+https://chatgpt.com/settings/usage. The grant stays in memory. Each run registers Switch anew.
 
 The comparison sends the text as `instructions` and as a leading developer message, at about 2,600,
 14,000 and 26,000 tokens, three growing requests each, and at 14,000 also the way Codex sends it. It
-uses about 300,000 input tokens of the plan. `--max-input` sets an estimated comparison budget
-(310,000 by default). OpenAI reports exact usage after each request. `--pause` sets the seconds
+uses about 300,000 input tokens of the plan. `--max-input` sets one budget for all model requests
+(310,000 by default), including native tool steps, the refresh probe and retries. Each attempt
+reserves an estimate before sending and keeps that charge if usage is unavailable. OAuth and
+model-list requests use no inference tokens. `--pause` sets the seconds
 before each comparison request (5 by default). `--cache-only` skips the tool turns and forced
 refresh. The other options are `--port <n>`, `--localhost` and `--no-browser`. For manual sign-in,
 the program gives the path to a temporary file with the authorization link and removes the file
 after the callback or timeout.
 
-The conclusion compares sizes where both forms completed. A case counts as cached when a later
-request reports at least half the estimated system text length as cached tokens.
+The report shows cached input as a share of total input for each request. Missing counts are
+shown as missing. The conclusion compares both follow-up shares at each complete size and calls
+them similar only when every matched pair is within five percentage points.
 
 **First run (2026-12-20, gpt-6.2-sol), with the owner:** every step was ok: the sign-in on a free port
 of `127.0.0.1`, the scopes `chatgpt.tokens.use.direct email offline_access openid profile

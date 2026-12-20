@@ -17,6 +17,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
+mod budget;
+pub use budget::InputBudget;
+pub(crate) use budget::Reservation;
+
 /// OpenAI's sign-in server; its endpoints are read from its discovery document.
 pub const ISSUER: &str = "https://auth.openai.com";
 /// Where requests go once signed in, and the resource every token is asked for.
@@ -232,13 +236,22 @@ impl Pending {
 
     /// Waits up to `limit` for the browser to come back, then exchanges the code for tokens.
     pub fn finish(self, limit: Duration) -> Result<Grant, String> {
+        self.finish_until(limit, || false)
+    }
+
+    /// Stop waiting for browser approval when cancelled. Finish an exchange already sent so its
+    /// grant can be revoked by the caller.
+    pub fn finish_until(self, limit: Duration, cancelled: impl Fn() -> bool) -> Result<Grant, String> {
         let deadline = Instant::now() + limit;
         self.listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let (code, client_id) = loop {
+            if cancelled() {
+                return Err("Sign-in interrupted.".into());
+            }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let mut line = String::new();
                     if BufReader::new(&stream).read_line(&mut line).is_err() {
                         continue;
@@ -284,6 +297,9 @@ impl Pending {
         if self.client_id != DYNAMIC && client_id != self.client_id {
             return Err("OpenAI's answer was for another registration; try signing in again.".into());
         }
+        if cancelled() {
+            return Err("Sign-in interrupted.".into());
+        }
         let form = [
             ("grant_type", "authorization_code"),
             ("client_id", client_id.as_str()),
@@ -292,7 +308,7 @@ impl Pending {
             ("redirect_uri", self.redirect.as_str()),
             ("resource", API),
         ];
-        let grant = token_request(&self.endpoints.token, &form, &client_id, None)?;
+        let grant = token_request(&self.endpoints.token, &form, &client_id, None).map_err(|e| e.message)?;
         if let Some(id) = &grant.id_token
             && claims(id)["nonce"].as_str() != Some(self.nonce.as_str())
         {
@@ -313,7 +329,29 @@ fn claims(jwt: &str) -> Value {
 
 /// A form POST to the token endpoint; its answer as a grant. `before` keeps what a refresh does
 /// not send again (the refresh token when none comes, the ID token, the email).
-fn token_request(url: &str, form: &[(&str, &str)], client_id: &str, before: Option<&Grant>) -> Result<Grant, String> {
+pub struct TokenError {
+    pub message: String,
+    pub invalid_grant: bool,
+}
+
+impl From<String> for TokenError {
+    fn from(message: String) -> Self {
+        Self { message, invalid_grant: false }
+    }
+}
+
+impl From<&str> for TokenError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+fn token_request(
+    url: &str,
+    form: &[(&str, &str)],
+    client_id: &str,
+    before: Option<&Grant>,
+) -> Result<Grant, TokenError> {
     let client = client()?;
     let v: Value = crate::runtime::get().block_on(async {
         let r = client
@@ -329,7 +367,23 @@ fn token_request(url: &str, form: &[(&str, &str)], client_id: &str, before: Opti
         } else {
             // The error's code and words only: never the body whole, which could hold a token.
             let what = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("no reason given");
-            Err(format!("OpenAI's sign-in answered {status}: {what}"))
+            let description = what.to_ascii_lowercase();
+            Err(TokenError {
+                message: format!("OpenAI's sign-in answered {status}: {what}"),
+                invalid_grant: status.is_client_error()
+                    && (v["error"] == "invalid_grant"
+                        || [
+                            "the refresh token was invalidated",
+                            "refresh token has been invalidated",
+                            "refresh token is invalidated",
+                            "your refresh token has been invalidated",
+                        ]
+                        .iter()
+                        .any(|phrase| {
+                            description == *phrase
+                                || description.strip_prefix(phrase).is_some_and(|rest| rest.starts_with('.'))
+                        })),
+            })
         }
     })?;
     let access = v["access_token"].as_str().ok_or("OpenAI sent no access token")?.to_owned();
@@ -357,6 +411,10 @@ fn token_request(url: &str, form: &[(&str, &str)], client_id: &str, before: Opti
 
 /// A new access token for `grant`; the refresh token may rotate.
 pub fn refresh(token_url: &str, grant: &Grant) -> Result<Grant, String> {
+    refresh_checked(token_url, grant).map_err(|e| e.message)
+}
+
+pub fn refresh_checked(token_url: &str, grant: &Grant) -> Result<Grant, TokenError> {
     let form = [
         ("grant_type", "refresh_token"),
         ("client_id", grant.client_id.as_str()),
@@ -368,6 +426,10 @@ pub fn refresh(token_url: &str, grant: &Grant) -> Result<Grant, String> {
 
 /// Ends the sign-in at OpenAI: the refresh token stops working.
 pub fn revoke(revoke_url: &str, grant: &Grant) -> Result<(), String> {
+    revoke_with_timeout(revoke_url, grant, HTTP_LIMIT)
+}
+
+pub fn revoke_with_timeout(revoke_url: &str, grant: &Grant, timeout: Duration) -> Result<(), String> {
     let client = client()?;
     let form = [
         ("token", grant.refresh.as_str()),
@@ -375,7 +437,7 @@ pub fn revoke(revoke_url: &str, grant: &Grant) -> Result<(), String> {
         ("client_id", grant.client_id.as_str()),
     ];
     crate::runtime::get().block_on(async {
-        let r = client.post(revoke_url).form(&form).send().await.map_err(|e| e.to_string())?;
+        let r = client.post(revoke_url).timeout(timeout).form(&form).send().await.map_err(|e| e.to_string())?;
         if r.status().is_success() { Ok(()) } else { Err(format!("OpenAI answered {}", r.status())) }
     })
 }
@@ -388,6 +450,7 @@ pub struct Signed {
     save: Box<dyn Fn(&Grant) + Send + Sync>,
     /// Signed out: no more tokens, refreshes or saves.
     ended: std::sync::atomic::AtomicBool,
+    pub(crate) budget: Option<Arc<InputBudget>>,
 }
 
 const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native agent.";
@@ -400,11 +463,21 @@ impl std::fmt::Debug for Signed {
 
 impl Signed {
     pub fn new(grant: Grant, token_url: String, save: impl Fn(&Grant) + Send + Sync + 'static) -> Arc<Signed> {
+        Self::with_budget(grant, token_url, save, None)
+    }
+
+    pub fn with_budget(
+        grant: Grant,
+        token_url: String,
+        save: impl Fn(&Grant) + Send + Sync + 'static,
+        budget: Option<Arc<InputBudget>>,
+    ) -> Arc<Signed> {
         Arc::new(Signed {
             grant: tokio::sync::Mutex::new(grant),
             token_url,
             save: Box::new(save),
             ended: std::sync::atomic::AtomicBool::new(false),
+            budget,
         })
     }
 
@@ -419,40 +492,53 @@ impl Signed {
     }
 
     /// The access token, refreshed first when it ends within two minutes.
-    pub async fn access(&self) -> Result<String, String> {
-        let mut grant = self.grant.lock().await;
+    pub async fn access(self: &Arc<Self>) -> Result<String, String> {
+        let grant = self.grant.lock().await;
         if self.is_ended() {
             return Err(SIGNED_OUT.into());
         }
         if grant.expires_at - now() > EARLY.as_secs() as i64 {
             return Ok(grant.access.clone());
         }
-        let (url, old) = (self.token_url.clone(), grant.clone());
-        let new =
-            tokio::task::spawn_blocking(move || refresh_blocking(&url, &old)).await.map_err(|e| e.to_string())??;
-        if self.is_ended() {
-            return Err(SIGNED_OUT.into());
-        }
-        (self.save)(&new);
-        *grant = new;
-        Ok(grant.access.clone())
+        drop(grant);
+        self.renew(false).await
     }
 
     /// Refreshes now, whatever the time left (after the API refused the token).
-    pub async fn force(&self) -> Result<(), String> {
-        let mut grant = self.grant.lock().await;
-        if self.is_ended() {
-            return Err(SIGNED_OUT.into());
-        }
-        let (url, old) = (self.token_url.clone(), grant.clone());
-        let new =
-            tokio::task::spawn_blocking(move || refresh_blocking(&url, &old)).await.map_err(|e| e.to_string())??;
-        if self.is_ended() {
-            return Err(SIGNED_OUT.into());
-        }
-        (self.save)(&new);
-        *grant = new;
-        Ok(())
+    pub async fn force(self: &Arc<Self>) -> Result<(), String> {
+        self.renew(true).await.map(drop)
+    }
+
+    async fn renew(self: &Arc<Self>, force: bool) -> Result<String, String> {
+        let signed = self.clone();
+        // Keep the lock until the rotated grant is saved, even if the caller is cancelled.
+        tokio::spawn(async move {
+            let mut grant = signed.grant.lock().await;
+            if signed.is_ended() {
+                return Err(SIGNED_OUT.into());
+            }
+            if force || grant.expires_at - now() <= EARLY.as_secs() as i64 {
+                let (url, old) = (signed.token_url.clone(), grant.clone());
+                let new = tokio::task::spawn_blocking(move || refresh_blocking(&url, &old))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                if signed.is_ended() {
+                    return Err(SIGNED_OUT.into());
+                }
+                (signed.save)(&new);
+                *grant = new;
+            }
+            Ok(grant.access.clone())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// Wait for any rotating refresh, then prevent new requests and return the latest grant.
+    pub async fn end_with_grant(&self) -> Grant {
+        let grant = self.grant.lock().await;
+        self.end();
+        grant.clone()
     }
 }
 

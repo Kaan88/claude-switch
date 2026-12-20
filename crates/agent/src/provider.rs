@@ -22,6 +22,39 @@ use crate::config::{Config, Format, MIN_MAX_TOKENS};
 
 mod signed_responses;
 
+/// A structured rejection of the prompt form sent to Responses.
+pub fn refused_prompt_form(payload: &serde_json::Value, used_instructions: bool) -> bool {
+    let error = payload.get("error").unwrap_or(payload);
+    let param = error["param"].as_str();
+    let code = error["code"].as_str();
+    let message = error["message"].as_str().unwrap_or_default().to_ascii_lowercase();
+    if used_instructions {
+        return param == Some("instructions") && matches!(code, Some("unsupported_parameter" | "unknown_parameter"));
+    }
+    match param {
+        Some("instructions") => code == Some("missing_required_parameter"),
+        Some("input[0].role" | "input.0.role" | "input[0]" | "input.0") => {
+            matches!(code, Some("unsupported_value" | "invalid_value"))
+                && (matches!(param, Some("input[0].role" | "input.0.role")) || message.contains("developer"))
+        }
+        None => matches!(
+            message.trim_end_matches('.'),
+            "the developer role is not supported by this model"
+                | "developer messages are not supported with this model"
+                | "unsupported role: developer"
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tools_that_require_an_instructions_property_do_not_trigger_a_fallback() {
+    let error = json!({"error": {"param": "tools[0].parameters", "code": "invalid_function_parameters",
+        "message": "Invalid schema: required must include instructions"}});
+    assert!(!refused_prompt_form(&error, false));
+}
+
 /// The gateway keeps one Claude process per conversation that sends this, so the history stays
 /// cached from one user turn to the next (claude-workers #53). Claude models only; the gateway
 /// ignores it for others.
@@ -99,7 +132,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
                 Some(signed) => {
                     let auth = AuthMethod::Custom(Box::new(crate::chatgpt::Auth(signed.clone())));
                     let client = ApiClient::with_timeout_and_tls(format!("{root}/v1"), auth, READ_TIMEOUT, None)?;
-                    Arc::new(signed_responses::SignedResponses::new(client, instructions))
+                    Arc::new(signed_responses::SignedResponses::new(client, instructions, signed)?)
                 }
                 None => Arc::new(instructions),
             }

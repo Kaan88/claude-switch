@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The ChatGPT sign-in check tries to sign out on interruption, budgets every inference attempt and shows the cached share of each request.
+
 - ChatGPT sign-in sends the native agent's system prompt in a form eligible for caching, with a fallback for models that refuse it.
 - The native agent's ChatGPT sign-in check compares prompt caching at three sizes and reports the result after sign-out.
 

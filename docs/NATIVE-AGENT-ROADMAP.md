@@ -68,7 +68,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 | A6 | Browser: OpenCode Browse as an MCP server, Chrome and Firefox (added 2026-12-19) | needs the PC |
 | A7 | ChatGPT sign-in: OpenAI's docs say it is open to local and open-source apps | merged |
 | A8 | Responses wire format | signed-in requests put the system prompt first for caching, with a session fallback |
-| A9 | "Sign in with ChatGPT": OAuth in the browser, tokens in the credential store, refresh | owner verified the sign-in example against OpenAI on 2026-12-20; longer cache comparison ready for a live run |
+| A9 | "Sign in with ChatGPT": OAuth in the browser, tokens in the credential store, refresh | owner verified the first live example on 2026-12-20. The longer comparison has interrupt cleanup and a shared inference budget |
 
 ### M5. Long sessions, in and out: merged, one needs the PC
 

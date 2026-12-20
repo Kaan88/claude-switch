@@ -27,7 +27,7 @@ are kept in the credential store and renewed on their own. **Sign out** also end
 OpenAI.
 
 Signed-in requests send the same system prompt first on every model call, so eligible models
-can reuse it from cache. If a model refuses that form, the session switches to top-level
+can reuse it from cache. If the endpoint identifies a refusal of that form, the session switches to top-level
 `instructions`.
 
 The manual sign-in check can compare prompt cache reads across three input sizes. Its first live

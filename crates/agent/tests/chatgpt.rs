@@ -244,6 +244,16 @@ fn signing_in_again_keeps_the_client_id_and_refuses_another() {
 
 /// Runs the check against a scripted server; `replies` answer the requests after the code's exchange.
 fn check(scope: &'static str, cache_only: bool, max_input: u64, replies: Vec<Reply>) -> (usize, String, Vec<String>) {
+    check_until(scope, cache_only, max_input, replies, |_| false)
+}
+
+fn check_until(
+    scope: &'static str,
+    cache_only: bool,
+    max_input: u64,
+    replies: Vec<Reply>,
+    interrupted: impl Fn(&FakeModel) -> bool,
+) -> (usize, String, Vec<String>) {
     let server = Arc::new(FakeModel::start(Vec::new()));
     let at = |path: &str| format!("{}{path}", server.url);
     server.set_page(
@@ -282,7 +292,7 @@ fn check(scope: &'static str, cache_only: bool, max_input: u64, replies: Vec<Rep
         open: Box::new(open),
     };
     let mut out = Vec::new();
-    let failed = signin::run(&options, &mut out);
+    let failed = signin::run_until(&options, &mut out, || interrupted(&server));
     let out = String::from_utf8(out).unwrap();
     for secret in ["at-secret", "rt-secret", "the-code", "kaan@example.com", "e30.", "code_challenge=", "server-echo"] {
         assert!(!out.contains(secret), "{secret} was printed:\n{out}");
@@ -290,14 +300,17 @@ fn check(scope: &'static str, cache_only: bool, max_input: u64, replies: Vec<Rep
     let sent = server.model_requests();
     let paths = sent.iter().map(|r| format!("{} {}", r.path, r.header("authorization").unwrap_or("-"))).collect();
     let revoked = sent.iter().find(|r| r.path == "/oauth/revoke").unwrap();
-    let newest = if sent.iter().any(|r| r.header("authorization") == Some("Bearer at-secret-2")) {
-        "rt-secret-2"
-    } else {
-        "rt-secret-1"
-    };
+    let newest =
+        if sent.iter().take_while(|r| r.path != "/oauth/revoke").filter(|r| r.path == "/oauth/token").count() > 1 {
+            "rt-secret-2"
+        } else {
+            "rt-secret-1"
+        };
     assert!(url::form_urlencoded::parse(&revoked.body).any(|(k, v)| k == "token" && v == newest));
-    let dead = String::from_utf8(sent.last().unwrap().body.clone()).unwrap();
-    assert!(dead.contains("grant_type=refresh_token"), "{dead}");
+    if !interrupted(&server) {
+        let dead = String::from_utf8(sent.last().unwrap().body.clone()).unwrap();
+        assert!(dead.contains("grant_type=refresh_token"), "{dead}");
+    }
     for r in sent.iter().filter(|r| r.path == "/v1/responses") {
         let body = r.json();
         assert_eq!((&body["store"], &body["stream"]), (&json!(false), &json!(true)));
@@ -330,18 +343,25 @@ fn the_check_against_openai_ends_the_sign_in_also_after_a_failed_turn() {
         fake::responses_turn(&["OK"], &[], used),
         fake::responses_turn(&["OK"], &[], used),
         // The developer form turned down is a result, not a failure.
-        fake::error(false, 400, "invalid_request_error", "no developer role: server-echo"),
+        Reply::status(
+            400,
+            json!({"error": {"code": "unsupported_value", "param": "input[0].role",
+            "message": "Unsupported role: developer. server-echo"}}),
+        ),
         tokens("at-secret-2", Some("rt-secret-2"), "n", 3600),
         fake::responses_turn(&["OK"], &[], Tokens::default()),
         Reply::status(200, json!({})),
         refused(),
     ];
     // Room for the two smallest runs only.
-    let (failed, out, sent) = check(PLAN, false, 16_000, replies);
+    let (failed, out, sent) = check(PLAN, false, 40_000, replies);
     assert_eq!(failed, 1, "{out}");
     assert!(out.contains("1 listed"), "{out}");
     assert!(out.contains("the file was read but its word is not in the answer"), "{out}");
-    assert!(out.contains("cache, 2600 tokens, instructions, request 3: input 2000, cached 1500, output 5"), "{out}");
+    assert!(
+        out.contains("cache, 2600 tokens, instructions, request 3: input 2000, cached 1500 (75.0%), output 5"),
+        "{out}"
+    );
     assert!(out.contains("result  cache, 2600 tokens, developer message, request 1: refused (HTTP 400"), "{out}");
     assert!(out.contains("NO CONCLUSION"), "{out}");
     assert!(out.contains("3000 cached + 1000 uncached"), "{out}");
@@ -386,14 +406,14 @@ fn the_cache_comparison_says_what_is_cached() {
     };
     let (failed, out, sent) = check(PLAN, true, 310_000, replies(13_900));
     assert_eq!(failed, 0, "{out}");
-    assert!(out.contains("instructions: not cached at 2600, 14000, 26000 tokens"), "{out}");
-    assert!(out.contains("developer message: cached at 14000, 26000 tokens; not cached at 2600 tokens"), "{out}");
-    assert!(out.trim_end().ends_with("CONCLUSION: only the developer message is cached"), "{out}");
-    assert!(out.contains("297600 input tokens reported"), "{out}");
+    assert!(out.contains("14000 tokens, instructions: 0.0%, 0.0%, 0.0%"), "{out}");
+    assert!(out.contains("14000 tokens, developer message: 0.0%, 99.3%, 99.3%"), "{out}");
+    assert!(out.contains("CONCLUSION: cache shares differed"), "{out}");
+    assert!(out.contains("297600 input tokens charged"), "{out}");
     assert_eq!(sent.len(), 1 + 21 + 2, "no turn and no refresh of the token: {sent:?}");
 
     let (_, out, _) = check(PLAN, true, 310_000, replies(0));
-    assert!(out.contains("CONCLUSION: neither form read half the prompt from cache at the sizes compared"), "{out}");
+    assert!(out.contains("CONCLUSION: neither form read cached input"), "{out}");
     let mut limited: Vec<_> = run(2600, 0).chain(run(2600, 0)).chain(run(14_000, 0)).chain(run(14_000, 0)).collect();
     limited.extend([Reply::status(200, json!({})), refused()]);
     let (failed, out, sent) = check(PLAN, true, 100_000, limited);
@@ -408,6 +428,94 @@ fn the_cache_comparison_rechecks_the_budget_after_each_request() {
     let (failed, out, sent) = check(PLAN, true, 8100, vec![reply, Reply::status(200, json!({})), refused()]);
     assert_eq!(failed, 0, "{out}");
     assert!(out.contains("skipped the rest of this case because of the input budget"), "{out}");
-    assert!(out.contains("6000 input tokens reported"), "{out}");
+    assert!(out.contains("6000 input tokens charged"), "{out}");
     assert_eq!(sent.len(), 1 + 1 + 2);
+}
+
+#[test]
+fn interrupt_stops_the_comparison_and_revokes_without_another_refresh() {
+    let replies = vec![fake::responses_turn(&["OK"], &[], Tokens::default()), Reply::status(200, json!({}))];
+    let (failed, out, sent) = check_until(PLAN, true, 30_000, replies, |server| {
+        server.model_requests().iter().any(|r| r.path == "/v1/responses")
+    });
+    assert_ne!(failed, 0);
+    assert!(out.contains("Interrupted.") && out.contains("ok      sign-out (revoke)"), "{out}");
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.last().unwrap(), "/oauth/revoke -");
+}
+
+#[test]
+fn interrupt_while_waiting_for_browser_approval_returns_without_exchanging() {
+    let server = FakeModel::start(Vec::new());
+    let endpoints = Endpoints {
+        authorize: format!("{}/authorize", server.url),
+        token: format!("{}/oauth/token", server.url),
+        revoke: Some(format!("{}/oauth/revoke", server.url)),
+    };
+    let pending = chatgpt::begin(&endpoints, None, &chatgpt::new_host_id()).unwrap();
+    let started = Instant::now();
+    assert!(pending.finish_until(Duration::from_secs(10), || started.elapsed() >= Duration::from_millis(25)).is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(server.model_requests().is_empty());
+}
+
+#[test]
+fn unrelated_bad_request_fails_the_check_even_when_revocation_succeeds() {
+    for status in [400, 422] {
+        let (failed, out, _) = check(
+            PLAN,
+            true,
+            8100,
+            vec![
+                Reply::status(status, json!({"error": {"param": "reasoning.effort", "message": "server-echo"}})),
+                Reply::status(200, json!({})),
+                refused(),
+            ],
+        );
+        assert_eq!(failed, 1, "{out}");
+        assert!(out.contains(&format!("request 1: HTTP {status}")), "{out}");
+    }
+}
+
+#[test]
+fn invalid_client_is_not_proof_of_revocation() {
+    let (failed, out, _) = check(
+        PLAN,
+        true,
+        0,
+        vec![Reply::status(200, json!({})), Reply::status(400, json!({"error": "invalid_client"}))],
+    );
+    assert_eq!(failed, 1, "{out}");
+    assert!(out.contains("failed  refresh after the sign-out"), "{out}");
+}
+
+#[test]
+fn zero_budget_blocks_native_turns_and_the_refresh_probe() {
+    let (failed, out, sent) = check(PLAN, false, 0, vec![Reply::status(200, json!({})), refused()]);
+    assert_eq!(failed, 1, "{out}");
+    assert_eq!(sent, ["/oauth/token -", "/oauth/revoke -", "/oauth/token -"]);
+}
+
+#[test]
+fn a_failed_provider_attempt_reserves_budget_before_its_retry() {
+    let model = FakeModel::start(vec![Reply::status(500, json!({"error":{"message":"unavailable"}}))]);
+    let signed = Signed::with_budget(
+        Grant {
+            client_id: "test".into(),
+            access: "fake-access".into(),
+            refresh: "fake-refresh".into(),
+            id_token: None,
+            expires_at: i64::MAX,
+            scope: PLAN.into(),
+            email: None,
+        },
+        format!("{}/oauth/token", model.url),
+        |_| {},
+        Some(Arc::new(chatgpt::InputBudget::new(1200))),
+    );
+    let mut config = Config::new(Format::Responses, format!("{}/v1", model.url), Secret::new(""), "gpt-6");
+    config.signed = Some(signed);
+    let result = claude_switch_agent::probe::complete(&config, &"test ".repeat(125), "Hello");
+    assert!(result.unwrap_err().contains("input budget"));
+    assert_eq!(model.model_requests().len(), 1);
 }
