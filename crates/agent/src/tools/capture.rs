@@ -401,23 +401,26 @@ pub(super) fn root() -> PathBuf {
 
 #[cfg(unix)]
 fn account_home() -> Option<PathBuf> {
-    use std::ffi::{CStr, OsStr};
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
-    let mut buffer = vec![0; 16384];
+    let mut buffer = vec![0_u8; 16384];
     loop {
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
         let mut result = std::ptr::null_mut();
-        // SAFETY: getpwuid_r writes to the supplied storage. Its strings borrow the
-        // buffer and are copied before it is dropped or resized.
-        unsafe {
-            let status =
-                libc::getpwuid_r(libc::geteuid(), entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len(), &mut result);
-            if status == 0 && !result.is_null() && !(*result).pw_dir.is_null() {
-                return Some(PathBuf::from(OsStr::from_bytes(CStr::from_ptr((*result).pw_dir).to_bytes())));
-            }
-            if status != libc::ERANGE || buffer.len() >= 1024 * 1024 {
-                return None;
-            }
+        // SAFETY: the entry, result pointer, and string buffer are writable for the call.
+        let status = unsafe {
+            libc::getpwuid_r(libc::geteuid(), entry.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut result)
+        };
+        if status == 0 && result == entry.as_mut_ptr() {
+            // SAFETY: a successful lookup returning the supplied entry initialized it.
+            let entry = unsafe { entry.assume_init() };
+            let offset = entry.pw_dir.addr().checked_sub(buffer.as_ptr().addr())?;
+            let bytes = buffer.get(offset..)?;
+            let end = bytes.iter().position(|&byte| byte == 0)?;
+            return Some(PathBuf::from(OsStr::from_bytes(&bytes[..end])));
+        }
+        if status != libc::ERANGE || buffer.len() >= 1024 * 1024 {
+            return None;
         }
         buffer.resize(buffer.len() * 2, 0);
     }
