@@ -99,7 +99,7 @@ impl fmt::Debug for RequestGuard {
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
-pub(crate) fn effective_window(window: Option<u64>) -> u64 {
+pub fn effective_window(window: Option<u64>) -> u64 {
     window.unwrap_or(64_000)
 }
 

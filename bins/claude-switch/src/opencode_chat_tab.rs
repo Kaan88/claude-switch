@@ -122,6 +122,7 @@ pub trait ChatPane {
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
     }
+    fn native_compaction(&mut self, _settings: &claude_switch_core::Config) {}
     fn take_side_question(&mut self) -> Option<crate::view::opencode::btw::SideQuestion> {
         None
     }
@@ -1047,7 +1048,11 @@ impl AppState {
                 reading: Reading::from_key(&self.win_file.chat_reading),
                 high_contrast: self.high_contrast,
             };
-            let Some(pane) = self.tabs.shown_mut().and_then(|t| t.opencode_chat.as_mut()) else { return (None, None) };
+            let Some(tab) = self.tabs.shown_mut() else { return (None, None) };
+            let Some(pane) = tab.opencode_chat.as_mut() else { return (None, None) };
+            if tab.native.is_some() {
+                pane.native_compaction(&self.config);
+            }
             let moving = pane.draw(p, pal, area, ctx);
             (pane.deadline(), (motion && moving).then_some(area))
         });
