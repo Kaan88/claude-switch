@@ -14,6 +14,7 @@ use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::StreamExt;
 use oi_kit_provider_types::base::MessageStream;
+use oi_kit_provider_types::base::ModelInfo;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::errors::ProviderError;
 use oi_kit_provider_types::model::ModelConfig;
@@ -363,6 +364,10 @@ impl Provider for Outside {
 
     async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
         self.inner.fetch_supported_models().await.map_err(|e| clean(&self.key, e))
+    }
+
+    async fn fetch_model_info(&self, name: &str) -> Result<ModelInfo, ProviderError> {
+        self.inner.fetch_model_info(name).await.map_err(|e| clean(&self.key, e))
     }
 
     async fn fetch_recommended_models(&self, toolshim: bool) -> Result<Vec<String>, ProviderError> {

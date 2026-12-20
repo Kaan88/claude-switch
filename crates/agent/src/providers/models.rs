@@ -123,6 +123,16 @@ pub(crate) async fn list(client: &Client, preset: &Preset) -> Result<Vec<Listed>
         let date = |id: &str| known(&preset.id, id).and_then(|m| m.release_date).unwrap_or_default();
         out.sort_by_cached_key(|l| (place(&l.id), std::cmp::Reverse(date(&l.id)), l.id.clone()));
     }
+    if matches!(preset.family, Family::Azure | Family::Databricks) {
+        // An alias may have a different window from a catalogue model with the same name.
+        let info = out.iter().take(ASKED).map(|l| client.provider.fetch_model_info(&l.id));
+        let info = futures::future::join_all(info).await;
+        for (listed, info) in out.iter_mut().zip(info) {
+            if let Ok(info) = info {
+                listed.window = info.context_limit.map(|w| w as u64);
+            }
+        }
+    }
     // A server of one's own says what window it runs a model with, which goes before the model's
     // largest; OpenRouter knows the window of models too new for the catalogue.
     let own_server = preset.family == Family::OpenAi && preset.key != Key::Needed;

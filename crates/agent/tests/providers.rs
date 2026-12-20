@@ -451,6 +451,33 @@ fn own_servers_say_their_models_and_windows() {
 }
 
 #[test]
+fn listed_deployments_use_the_underlying_models_window() {
+    let server = FakeModel::start(vec![]);
+    server.set_page(
+        "/api/projects/p/deployments",
+        json!({"value": [{"type": "ModelDeployment", "name": "production-chat", "modelName": "gpt-5",
+            "modelPublisher": "OpenAI"}]}),
+    );
+    let host = [("HOST", "https://res.services.ai.azure.com/api/projects/p")];
+    let models = probe::models(&config(&server, "azure_foundry", &host, "")).unwrap();
+    assert_eq!(ids(&models), ["production-chat"]);
+    assert_eq!(models[0].window, Some(400_000));
+
+    let server = FakeModel::start(vec![]);
+    let deployment = json!({"name": "production-chat", "config": {"served_entities": [{
+        "entity_name": "system.ai.databricks-gpt-5-4"
+    }]}});
+    server.set_page("/api/2.0/serving-endpoints", json!({"endpoints": [deployment.clone()]}));
+    server.set_page("/api/2.0/serving-endpoints/production-chat", deployment);
+    let host = [("HOST", "https://dbc.cloud.databricks.com")];
+    let models = probe::models(&config(&server, "databricks", &host, "")).unwrap();
+    let underlying = providers::listed("databricks", "system.ai.databricks-gpt-5-4");
+    assert!(underlying.window.is_some());
+    assert_eq!(ids(&models), ["production-chat"]);
+    assert_eq!(models[0].window, underlying.window);
+}
+
+#[test]
 fn openrouters_best_known_models_come_first_and_only_those_that_call_tools() {
     let model = |id: &str, tools: bool| {
         let parameters = if tools { json!(["tools"]) } else { json!([]) };
