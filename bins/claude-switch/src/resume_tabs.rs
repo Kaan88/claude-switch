@@ -936,8 +936,10 @@ fn native_of(row: &Value) -> Option<Entry> {
         endpoint: text("endpoint")?,
         model: text("model")?,
         edits: row["edits"] == true,
-        auto: row["auto"] == true,
-        network: row["network"] == true,
+        // Windows requires a fresh choice in this run, even for a row
+        // saved by a different installation that supported a sandbox.
+        auto: !cfg!(windows) && row["auto"] == true,
+        network: !cfg!(windows) && row["network"] == true,
         effort: row["effort"]
             .as_str()
             .filter(|e| claude_switch_core::config::NATIVE_EFFORTS.contains(e))
@@ -971,10 +973,10 @@ fn encode_with(rows: impl IntoIterator<Item = Entry>, files: &mut pictures::File
                     if native.edits {
                         obj["edits"] = json!(true);
                     }
-                    if native.auto {
+                    if !cfg!(windows) && native.auto {
                         obj["auto"] = json!(true);
                     }
-                    if native.network {
+                    if !cfg!(windows) && native.network {
                         obj["network"] = json!(true);
                     }
                     if let Some(effort) = &native.effort {
@@ -3157,6 +3159,17 @@ mod tests {
 
     const A: &str = "11111111-0000-0000-0000-000000000000";
     const B: &str = "22222222-0000-0000-0000-000000000000";
+
+    #[test]
+    #[cfg(windows)]
+    fn restoring_a_native_tab_requires_fresh_windows_consent() {
+        let row = serde_json::json!({
+            "folder": r"C:\project", "active": true, "session": A, "endpoint": "test",
+            "model": "model", "auto": true, "network": true, "edits": true
+        });
+        let tab = native_of(&row).unwrap().native.unwrap();
+        assert!(tab.edits && !tab.auto && !tab.network);
+    }
 
     #[test]
     fn oversized_saved_tabs_are_not_loaded_or_overwritten() {
