@@ -38,11 +38,17 @@ pub(super) fn split(text: &str) -> (String, Vec<&str>, usize) {
 }
 
 pub(super) fn append(body: &mut String, lines: impl IntoIterator<Item = impl AsRef<str>>, omitted: usize) {
+    append_for(body, lines, omitted, true);
+}
+
+fn append_for(body: &mut String, lines: impl IntoIterator<Item = impl AsRef<str>>, omitted: usize, same_session: bool) {
     let _ = writeln!(body, "\n## Findings\n");
     for line in lines {
         let _ = writeln!(body, "> {}", line.as_ref());
     }
-    if omitted != 0 {
+    if omitted != 0 && !same_session {
+        let _ = writeln!(body, "> Earlier findings in the source session's history: {omitted}.");
+    } else if omitted != 0 {
         let _ = writeln!(body, "> {ARCHIVE_PREFIX}{omitted}{ARCHIVE_SUFFIX}");
     }
 }
@@ -58,7 +64,7 @@ pub(crate) fn recall(note: &Message) -> String {
     facts.join("\n")
 }
 
-pub(super) fn carry(text: &str, previous: &str, limit: usize) -> (String, Vec<String>) {
+pub(super) fn carry(text: &str, previous: &str, limit: usize, same_session: bool) -> (String, Vec<String>) {
     let (mut body, latest, _) = split(text);
     let (_, earlier, omitted) = split(previous);
     if latest.is_empty() && earlier.is_empty() && omitted == 0 {
@@ -85,7 +91,7 @@ pub(super) fn carry(text: &str, previous: &str, limit: usize) -> (String, Vec<St
             archive.push(line.to_owned());
         }
     }
-    append(&mut body, lines, omitted.saturating_add(dropped));
+    append_for(&mut body, lines, omitted.saturating_add(dropped), same_session);
     (body, archive)
 }
 
@@ -94,11 +100,20 @@ mod tests {
     use super::carry;
 
     #[test]
+    fn a_handover_points_to_the_source_archive() {
+        let (previous, _) = carry("## Findings\n> a long finding", "", 8, true);
+        let (text, _) = carry("Next", &previous, usize::MAX, false);
+        assert!(text.contains("source session's history: 1."));
+        assert!(!text.contains("this session") && !text.contains("SessionHistory"));
+    }
+
+    #[test]
     fn only_outer_whitespace_is_ignored_when_deduplicating() {
         let (text, _) = carry(
             "## Findings\n> src/MyFile.rs  \n> src/My File.rs",
             "## Findings\n>   src/MyFile.rs\n> src/My File.rs",
             256,
+            true,
         );
         assert_eq!(text.matches("src/MyFile.rs").count(), 1);
         assert_eq!(text.matches("src/My File.rs").count(), 1);
@@ -106,7 +121,7 @@ mod tests {
 
     #[test]
     fn newly_overflowed_lines_are_available_in_checkpoint_history() {
-        let (text, archived_findings) = carry("## Findings\n> oversize-new-line", "", 8);
+        let (text, archived_findings) = carry("## Findings\n> oversize-new-line", "", 8, true);
         assert!(!text.contains("oversize-new-line"));
         let mut written: super::super::Written = text.into();
         written.archived_findings = archived_findings;

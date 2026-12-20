@@ -146,8 +146,12 @@ impl Evidence {
             usize::MAX
         };
         let redact = &self.source.redact;
-        let (text, archived_findings) =
-            findings::carry(&redact.text(&text), &redact.text(&self.previous_checkpoint()), limit);
+        let (text, archived_findings) = findings::carry(
+            &redact.text(&text),
+            &redact.text(&self.previous_checkpoint()),
+            limit,
+            self.public.is_checkpoint(),
+        );
         let text = redact.text(&self.public.append_context(text)).into_owned();
         Ok(Written { text, archived_findings, destination: None })
     }
@@ -438,7 +442,7 @@ mod tests {
         let new = "b".repeat(180);
         let joined =
             combine_parts(vec![format!("first\n## Findings\n> {old}"), format!("last\n## Findings\n> {new}")]).unwrap();
-        let (text, archive) = findings::carry(&joined, "", 125);
+        let (text, archive) = findings::carry(&joined, "", 125, true);
         assert!(text.starts_with("first\nlast") && text.contains(&new));
         assert_eq!(archive, [old]);
     }

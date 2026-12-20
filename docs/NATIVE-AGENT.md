@@ -371,7 +371,9 @@ If the full request exceeds the window, Switch splits the projected conversation
 uses the latest checkpoint, its retained tail, and the exchanges after it. Reopened tabs without
 a live request use the same projection. If a part still has no useful fields after one retry,
 the compaction stops. Findings get one quarter of the model's input allowance. Older lines give
-way first, and SessionHistory can still find them in saved checkpoints. If the checkpoint body
+way first, including across fallback parts. SessionHistory can find them in saved checkpoints.
+A handover points to the source session for those older findings. Switch adds verbatim prompts
+and answers after collecting findings, so pasted headings stay in the transcript. If the checkpoint body
 exceeds its budget, the tab's model gets one request to shorten it. Switch uses a 64,000-token
 window when the size is unknown.
 An outside writer receives only assistant text, focus and tool categories. Earlier summary
