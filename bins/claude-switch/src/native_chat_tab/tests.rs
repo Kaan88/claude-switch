@@ -1307,8 +1307,6 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     use crate::opencode_chat::types::{Command, Port, Update};
     use claude_switch_core::{Roots, config as settings, secret};
 
-    const A: &str = "Opening order A";
-    const B: &str = "Opening order B";
     const KA: &str = "sk-opening-key-a-00000001";
     const KB: &str = "sk-opening-key-b-00000002";
 
@@ -1324,6 +1322,9 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     let a = FakeModel::start(vec![said("A answered."), said("A title")]);
     let b = FakeModel::start(vec![said("B answered."), said("B title")]);
     let origin = |url: &str| claude_switch_agent::providers::origin(url).unwrap();
+    // Under names of the guard's own: on Windows and macOS the store is the user's own.
+    let saved = secret::testing::Keys::new(&roots);
+    let (a_name, b_name) = (saved.endpoint("Opening order A"), saved.endpoint("Opening order B"));
     let endpoint = |name: &str, url: &str| Endpoint {
         name: name.into(),
         format: NativeFormat::Anthropic,
@@ -1339,13 +1340,13 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
         }],
         cold_minutes: None,
     };
-    let on_a = endpoint(A, &a.url);
-    let on_b = endpoint(B, &b.url);
+    let on_a = endpoint(&a_name, &a.url);
+    let on_b = endpoint(&b_name, &b.url);
     let mut file = settings::load(&roots);
     file.native_agent.endpoints = vec![on_a.clone(), on_b.clone()];
     settings::save(&roots, &file).unwrap();
-    secret::save_at(&roots, A, Some(&origin(&a.url)), KA).unwrap();
-    secret::save_at(&roots, B, Some(&origin(&b.url)), KB).unwrap();
+    saved.save_at("Opening order A", Some(&origin(&a.url)), KA).unwrap();
+    saved.save_at("Opening order B", Some(&origin(&b.url)), KB).unwrap();
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     st.win_file.restore_tabs = crate::winfile::RestoreTabs::Always;
 
@@ -1354,14 +1355,14 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     // has picked another model.
     let native = NativeTab {
         session: "ses_opening_order".into(),
-        endpoint: A.into(),
+        endpoint: a_name.clone(),
         model: "sonnet".into(),
         effort: None,
         edits: false,
         auto: false,
         network: false,
     };
-    let model = ModelRef { provider: A.into(), id: "sonnet".into(), variant: None };
+    let model = ModelRef { provider: a_name.clone(), id: "sonnet".into(), variant: None };
     let meter = Arc::new(crate::native_chat::Meter::default());
     let (wake, woken) = std::sync::mpsc::channel();
     let wake: crate::native_chat::Wake = Arc::new(move || {
@@ -1423,7 +1424,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     st.native_lives.insert(id, Live { meter, endpoint: Some(on_a), key_changed: Some(key_flag), ..Live::default() });
 
     // The user picks B's model while the tab opens, then the opening ends.
-    let pick = ModelRef { provider: B.into(), id: "sonnet".into(), variant: None };
+    let pick = ModelRef { provider: b_name.clone(), id: "sonnet".into(), variant: None };
     assert!(port.send(Command::Model(pick.clone())));
     release.send(()).unwrap();
     let _ = woken.recv_timeout(Duration::from_secs(5));
@@ -1454,7 +1455,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     }
     assert!(!sent(&a), "the handover's first message is not the old endpoint's");
     let tab = st.tabs.get(id).unwrap();
-    assert_eq!(tab.native.as_ref().unwrap().endpoint, B, "the tab moved to the endpoint picked");
+    assert_eq!(tab.native.as_ref().unwrap().endpoint, b_name, "the tab moved to the endpoint picked");
     assert!(a.model_requests().is_empty(), "nothing is sent on the endpoint the user left");
     let handovers = b.model_requests().iter().filter(|r| carries(r)).count();
     assert_eq!(handovers, 1, "the handover's first message goes once");
@@ -1463,8 +1464,8 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains(HANDOVER_DRAFT) && !text.contains(KA) && !text.contains(KB));
     drop(st);
-    let _ = secret::remove_queued(&roots, A);
-    let _ = secret::remove_queued(&roots, B);
+    drop(saved);
+    assert!(secret::read(&roots, &a_name).unwrap().is_none(), "no entry stays behind");
 }
 
 #[test]

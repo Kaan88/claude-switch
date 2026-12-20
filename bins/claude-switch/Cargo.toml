@@ -66,3 +66,5 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Global
 [dev-dependencies]
 # The scripted gateway, for the native agent's Settings page tests.
 claude-switch-agent = { path = "../../crates/agent", features = ["fake"] }
+# The tests' guard for the keys they save (`secret::testing::Keys`).
+claude-switch-core = { path = "../../crates/core", features = ["test-support"] }

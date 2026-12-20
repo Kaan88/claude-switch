@@ -70,13 +70,16 @@ mod tests {
     #[test]
     fn a_key_is_given_only_at_its_address() {
         let (roots, dir) = place("address");
+        // Under names of the guard's own: on Windows and macOS the store is the user's own.
+        let saved = claude_switch_core::secret::testing::Keys::new(&roots);
+        let (a_name, b_name) = (saved.endpoint("A"), saved.endpoint("B"));
         let a = "sk-fixture-key-a-0001";
-        claude_switch_core::secret::save_at(&roots, "A", Some("http://a.invalid"), a).unwrap();
-        assert_eq!(for_endpoint(&roots, &endpoint("A", "http://a.invalid/v1")).unwrap().expose(), a);
-        let moved = endpoint("A", "http://b.invalid");
+        saved.save_at("A", Some("http://a.invalid"), a).unwrap();
+        assert_eq!(for_endpoint(&roots, &endpoint(&a_name, "http://a.invalid/v1")).unwrap().expose(), a);
+        let moved = endpoint(&a_name, "http://b.invalid");
         let why = for_endpoint(&roots, &moved).unwrap_err();
         assert!(why.contains("again"), "{why}");
-        assert!(for_endpoint(&roots, &endpoint("B", "http://a.invalid")).unwrap().is_empty());
+        assert!(for_endpoint(&roots, &endpoint(&b_name, "http://a.invalid")).unwrap().is_empty());
         let by_variable = Endpoint { key_env: Some("CS_FIXTURE_KEY_VARIABLE".into()), ..endpoint("A", "x") };
         assert!(for_endpoint(&roots, &by_variable).unwrap_err().contains("CS_FIXTURE_KEY_VARIABLE"));
         let first_save_pending = Endpoint {
@@ -84,9 +87,9 @@ mod tests {
             ..endpoint("New", "http://new.invalid")
         };
         assert_eq!(for_endpoint(&roots, &first_save_pending).unwrap_err(), "Enter the API key again in Settings.");
-        claude_switch_core::secret::queue_remove(&roots, "A").unwrap();
-        assert!(for_endpoint(&roots, &endpoint("A", "http://a.invalid")).unwrap().is_empty());
-        claude_switch_core::secret::remove_queued(&roots, "A").unwrap();
+        saved.queue_remove("A").unwrap();
+        assert!(for_endpoint(&roots, &endpoint(&a_name, "http://a.invalid")).unwrap().is_empty());
+        saved.remove_queued("A").unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

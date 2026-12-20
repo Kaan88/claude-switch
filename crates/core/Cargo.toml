@@ -7,6 +7,10 @@ license.workspace = true
 [lib]
 name = "claude_switch_core"
 
+[features]
+# What the tests of other crates use (`secret::testing`); never on outside a test build.
+test-support = []
+
 [dependencies]
 claude-cli-compat = { path = "../claude-cli" }
 pulldown-cmark = { version = "0.13", default-features = false }

@@ -40,6 +40,8 @@ fake = []
 
 [dev-dependencies]
 claude-switch-agent = { path = "../../crates/agent", features = ["fake"] }
+# The tests' guard for the keys they save (`secret::testing::Keys`).
+claude-switch-core = { path = "../../crates/core", features = ["test-support"] }
 claude-switch-headless = { path = ".", features = ["fake"] }
 
 [target.'cfg(windows)'.dev-dependencies]
