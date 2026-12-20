@@ -34,9 +34,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
+/// A written summary with the conversation's version it covers, or why there is none.
+pub type Summarized = Result<(String, u64), String>;
 
 type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
-type WrittenSummary = Result<(String, u64), String>;
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
@@ -68,7 +69,7 @@ pub struct Meter {
     /// A summary the window wrote and the version it was written from, or why none was, with
     /// whether it is an automatic one, said by its muted line alone. The pane compacts the
     /// session with it at its next drain.
-    pub compacted: Mutex<Option<(bool, WrittenSummary)>>,
+    pub compacted: Mutex<Option<(bool, Summarized)>>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -872,7 +873,7 @@ impl Inner {
     /// An automatic one (`quiet`) lands as the muted line alone, and a summary of a conversation
     /// that moved on meanwhile, or is not at rest, is dropped without a word: the window writes it
     /// again at the next idle. A failure is said either way.
-    fn compacted(&mut self, result: WrittenSummary, quiet: bool) {
+    fn compacted(&mut self, result: Summarized, quiet: bool) {
         let applied = match result {
             Ok((summary, basis)) => {
                 if quiet && (self.session.is_running() || self.session.is_asking() || self.session.version() != basis) {
