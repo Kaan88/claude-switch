@@ -51,7 +51,8 @@ struct State {
     separated: Option<FileEnd>,
     /// All that this instance read and wrote: the file as long as no other program touches it.
     digest: ring::digest::Context,
-    /// The file's time after our last write.
+    /// The file's time after our last write, when the time before that write was ours too. A time
+    /// that something else changed is not taken for ours: `None` until a comparison was made.
     modified: Option<SystemTime>,
     /// The comparison made, or under way, for the file's time it names.
     verification: Option<Verification>,
@@ -279,8 +280,9 @@ impl State {
         let end = FileEnd::read(&mut self.file)?;
         if end.tail.last().is_some_and(|b| *b != b'\n') {
             // An older writer may be appending concurrently. Only append to the file.
+            let before = self.file.metadata().and_then(|m| m.modified()).ok();
             self.file.write_all(b"\n")?;
-            self.wrote(b"\n");
+            self.wrote(b"\n", before);
         }
         if let Some(separated) = self.separated.take()
             && self.file.metadata()?.len() >= separated.len
@@ -293,8 +295,22 @@ impl State {
 
     fn append(&mut self, bytes: &[u8], replacing: bool, broken: bool) -> io::Result<()> {
         if !replacing && let Some(end) = &self.end {
+            let from = end.len;
             self.end = end.with_metadata(&mut self.file)?;
+            // Records another program added that do not change the conversation (a title) are
+            // part of the file this instance holds once our record follows them.
+            if let Some(advanced) = &self.end
+                && (1..=1 << 20).contains(&(advanced.len - from))
+            {
+                self.file.seek(SeekFrom::Start(from))?;
+                let mut skipped = vec![0; (advanced.len - from) as usize];
+                self.file.read_exact(&mut skipped)?;
+                self.digest.update(&skipped);
+            }
         }
+        // The time before our write. The one after it is ours only when this was the time our
+        // last write left: a time that something else changed stays to be compared.
+        let before = self.file.metadata().and_then(|m| m.modified()).ok();
         let mut remaining = if broken { &bytes[..bytes.len() / 2] } else { bytes };
         let attempted = remaining.len();
         let result = (|| {
@@ -318,10 +334,10 @@ impl State {
                 separated.advance(b"\n");
                 self.separated = Some(separated);
             }
-            self.wrote(&bytes[..written]);
+            self.wrote(&bytes[..written], before);
             return Err(error);
         }
-        self.wrote(bytes);
+        self.wrote(bytes, before);
         if let Some(end) = &mut self.end {
             let previous = end.clone();
             end.advance(bytes);
@@ -334,11 +350,18 @@ impl State {
     }
 
     /// `bytes` of ours are in the file: they are part of what this instance holds, and the file's
-    /// time is ours.
-    fn wrote(&mut self, bytes: &[u8]) {
+    /// time is ours when the time before the write was the one our last write left, or one a
+    /// comparison confirmed. Otherwise the time stays unverified (`History::current` compares).
+    fn wrote(&mut self, bytes: &[u8], before: Option<SystemTime>) {
         self.digest.update(bytes);
+        let ours = before.is_some() && (before == self.modified || self.confirmed(before));
         self.verification = None;
-        self.modified = self.file.metadata().and_then(|m| m.modified()).ok();
+        self.modified = if ours { self.file.metadata().and_then(|m| m.modified()).ok() } else { None };
+    }
+
+    /// Whether the whole file was found to be ours while its time was `at`.
+    fn confirmed(&self, at: Option<SystemTime>) -> bool {
+        self.verification.as_ref().is_some_and(|v| v.modified == at && v.done.get() == Some(true))
     }
 }
 
@@ -1248,6 +1271,73 @@ mod admission_tests {
             assert_eq!(h.current(), !changed);
         }
         drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Another program rewrites an earlier record with the same length while a request runs, then
+    /// Switch appends: the file's new time is not Switch's own, and the change is still found.
+    #[test]
+    fn an_append_does_not_adopt_the_time_a_foreign_rewrite_left() {
+        let dir = std::env::temp_dir().join(format!("cs-history-rewrite-{}", uuid::Uuid::new_v4()));
+        let (history, _) = History::open(&dir.join("s.jsonl"), "s", &dir, "m", Default::default()).unwrap();
+        history.message(&Message::user().with_text("first words"), None).unwrap();
+        history.message(&Message::user().with_text("later words"), None).unwrap();
+        assert!(history.current(), "our own file");
+        let path = dir.join("s.jsonl");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(5).position(|w| w == b"first").unwrap();
+        assert!(at + 5 + 128 < bytes.len(), "the rewrite is outside the tail, which is compared at once");
+        bytes[at..at + 5].copy_from_slice(b"other");
+        std::fs::write(&path, &bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001))
+            .unwrap();
+        history.message(&Message::user().with_text("ours after it"), None).unwrap();
+        assert!(
+            history.state.lock().unwrap().modified.is_none(),
+            "the append kept the need to compare: the time was not ours"
+        );
+        // The time is not ours, so the file is compared again, and the rewrite is found.
+        assert!(!history.current());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while history.state.lock().unwrap().verification.as_ref().is_none_or(|v| v.done.get().is_none()) {
+            assert!(std::time::Instant::now() < deadline, "the comparison did not end");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!history.current(), "the rewrite is found after our append");
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Another program renames the session while it is open: a `custom-title` record does not
+    /// change the conversation. Once our next record follows it, the file is ours, title included.
+    #[test]
+    fn a_title_another_program_added_is_not_a_change_after_our_next_record() {
+        let dir = std::env::temp_dir().join(format!("cs-history-title-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("s.jsonl");
+        let (history, _) = History::open(&path, "s", &dir, "m", Default::default()).unwrap();
+        history.message(&Message::user().with_text("first words"), None).unwrap();
+        assert!(history.current(), "our own file");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"type\":\"custom-title\",\"customTitle\":\"Renamed\",\"sessionId\":\"s\"}\n")
+            .unwrap();
+        assert!(!history.current(), "another program wrote, and nothing of ours explains it yet");
+        history.message(&Message::user().with_text("second words"), None).unwrap();
+        assert!(history.is_current().unwrap(), "the end is ours again, the title included");
+        assert!(!history.current(), "the time is not ours yet: the file is compared once");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while history.state.lock().unwrap().verification.as_ref().is_none_or(|v| v.done.get().is_none()) {
+            assert!(std::time::Instant::now() < deadline, "the comparison did not end");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(history.current(), "our record follows the title: the file is ours, title included");
+        drop(history);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
