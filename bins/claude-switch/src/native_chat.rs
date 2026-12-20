@@ -962,10 +962,10 @@ impl Inner {
                 self.live.clear();
                 self.status_changed = true;
                 for id in std::mem::take(&mut self.send_after_stop) {
-                    if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held) {
-                        if !self.send_held(&id) {
-                            break;
-                        }
+                    if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held)
+                        && !self.send_held(&id)
+                    {
+                        break;
                     }
                 }
             }
