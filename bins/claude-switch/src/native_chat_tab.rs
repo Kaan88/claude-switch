@@ -369,7 +369,8 @@ impl AppState {
                 id: native.model.clone(),
                 variant: native.effort.clone(),
             };
-            if let Err(why) = self.switch_native_model(id, m) {
+            let bound = self.bound_endpoint(&self.native_lives[&id]).map(|_| ());
+            if let Err(why) = bound.and_then(|()| self.switch_native_model(id, m)) {
                 self.error("The MCP server was not started", why);
             }
         }
@@ -581,11 +582,18 @@ impl AppState {
             .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native agent."))
     }
 
-    fn bound_endpoint(&self, live: &Live) -> Result<Endpoint, String> {
+    fn bound_endpoint(&self, live: &Live) -> Result<&Endpoint, String> {
         let opened = live.endpoint.as_ref().ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
-        self.endpoint(&opened.name)
-            .ok()
-            .filter(|e| e.base_url == opened.base_url && e.format == opened.format && e.chatgpt == opened.chatgpt)
+        self.config
+            .native_agent
+            .endpoints
+            .iter()
+            .find(|e| {
+                e.name == opened.name
+                    && e.base_url == opened.base_url
+                    && e.format == opened.format
+                    && e.chatgpt == opened.chatgpt
+            })
             .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
     }
 
@@ -723,7 +731,7 @@ impl AppState {
                 .collect()
         };
         let live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
-        let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, &e, &native.model, None)).map(
+        let own = self.bound_endpoint(live).and_then(|e| config_for(&self.source, e, &native.model, None)).map(
             |mut config| {
                 config.effort = claude_switch_agent::Effort::Medium;
                 config
@@ -976,9 +984,8 @@ impl AppState {
             }
             let Some(native) = &tab.native else { continue };
             // The wait of the endpoint the tab is on now: moved to another, it waits that one's.
-            let cold = endpoint.as_ref().map(Endpoint::cold_wait).unwrap_or_default();
+            let cold = endpoint.map(Endpoint::cold_wait).unwrap_or_default();
             let window = endpoint
-                .as_ref()
                 .or(live.endpoint.as_ref())
                 .and_then(|e| e.models.iter().find(|m| m.id == native.model).and_then(|m| m.context_window));
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
@@ -991,7 +998,7 @@ impl AppState {
             // endpoint's cold wait. The wait is an estimate set just before the gateway gives an
             // idle conversation up, so its cache has usually gone by then. At the point itself the
             // summary lands at once.
-            let caches = endpoint.as_ref().is_some_and(Endpoint::caches_between_turns);
+            let caches = endpoint.is_some_and(Endpoint::caches_between_turns);
             let early = !at_point
                 && caches
                 && prefs.auto == AutoHandover::Automatic

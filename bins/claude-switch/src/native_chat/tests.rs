@@ -1181,3 +1181,17 @@ fn parent_compaction_keeps_the_open_subagent_transcript() {
         matches!(&i.kind, ItemKind::Notice { kind: claude_switch_core::transcript::NoticeKind::Compaction, text } if text == "Parent summary")
     }));
 }
+
+#[test]
+fn choosing_the_same_model_can_reconnect_a_tab_after_its_endpoint_changes() {
+    let dir = tempfile_dir("reconnect-model");
+    let model = FakeModel::start(Vec::new());
+    let pane = open(&model, &dir);
+    let current = pane.status.model.unwrap();
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    assert!(pane.port.send(Command::Model(current.clone())));
+    assert!(meter.switch.lock().unwrap().is_none());
+    meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(pane.port.send(Command::Model(current.clone())));
+    assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&current));
+}

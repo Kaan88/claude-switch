@@ -713,7 +713,9 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                if self.status.model.as_ref() != Some(&m) {
+                if self.status.model.as_ref() != Some(&m)
+                    || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
+                {
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice("The model changes once this turn is over.");
                     }

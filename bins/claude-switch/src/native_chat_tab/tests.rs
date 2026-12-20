@@ -892,7 +892,7 @@ fn another_windows_shorter_wait_reaches_the_open_tab_through_the_next_save() {
 fn an_open_tab_does_not_use_a_replacement_endpoints_wait_or_model() {
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
     let replacement = FakeModel::start(Vec::new());
-    let (mut st, id, _, _, _) = tab_with_a_turn("endpoint-replaced", &model, "A question");
+    let (mut st, id, _, _, dir) = tab_with_a_turn("endpoint-replaced", &model, "A question");
     let original = st.config.native_agent.endpoints[0].clone();
     st.config.compact.auto_point = HardPoint::Tokens(160_000);
     st.config.compact.auto = AutoHandover::Automatic;
@@ -921,6 +921,14 @@ fn an_open_tab_does_not_use_a_replacement_endpoints_wait_or_model() {
     wait(&mut st, "the tab's own model was refused", |st| !st.native_lives[&id].writing());
     assert!(notice(&st, id).unwrap().contains(crate::native_chat::ENDPOINT_CHANGED));
     assert!(replacement.requests().is_empty());
+
+    // Allowing a project server restarts the pane, but is not a choice to move gateways.
+    std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"nonexistent-switch-test-server"}}}"#)
+        .unwrap();
+    let server = claude_switch_core::config::project_mcp(&dir).pop().unwrap();
+    st.native_lives[&id].meter.allow_mcp.lock().unwrap().push((server.name.clone(), server.fingerprint()));
+    st.check_native_points(now);
+    assert!(st.bound_endpoint(&st.native_lives[&id]).is_err(), "an automatic reopen cannot rebind the tab");
 
     st.config.native_agent.endpoints.clear();
     st.check_native_points(now);
