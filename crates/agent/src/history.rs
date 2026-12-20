@@ -37,8 +37,123 @@ pub struct History {
 struct State {
     file: File,
     parent: Option<String>,
-    /// Where to remove a partially written record before trying another append.
-    partial_at: Option<u64>,
+    /// The start and expected end of our failed append.
+    partial_at: Option<(u64, FileEnd)>,
+    end: Option<FileEnd>,
+}
+
+const TAIL_BYTES: usize = 128;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileEnd {
+    len: u64,
+    tail: Vec<u8>,
+}
+
+impl FileEnd {
+    fn read(file: &mut File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Self::read_at(file, len)
+    }
+
+    fn read_at(file: &mut File, len: u64) -> io::Result<Self> {
+        let start = len.saturating_sub(TAIL_BYTES as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = vec![0; (len - start) as usize];
+        file.read_exact(&mut tail)?;
+        Ok(Self { len, tail })
+    }
+
+    fn advance(&mut self, bytes: &[u8]) {
+        self.len += bytes.len() as u64;
+        let keep = TAIL_BYTES.saturating_sub(bytes.len());
+        self.tail.drain(..self.tail.len().saturating_sub(keep));
+        self.tail.extend_from_slice(&bytes[bytes.len().saturating_sub(TAIL_BYTES)..]);
+    }
+
+    /// Advance over complete records that do not change the conversation being summarized.
+    fn with_metadata(&self, file: &mut File) -> io::Result<Option<Self>> {
+        let len = file.metadata()?.len();
+        if len < self.len || Self::read_at(file, self.len)? != *self {
+            return Ok(None);
+        }
+        let mut end = self.clone();
+        let mut reader = BufReader::new(file.take(len - self.len));
+        let mut line = Vec::new();
+        while end.len < len {
+            line.clear();
+            if reader.by_ref().take(1024 * 1024).read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+                return Ok(None);
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
+            let harmless = matches!(record["type"].as_str(), Some("ai-title" | "custom-title"))
+                || (record["type"] == OWN_TYPE
+                    && (record["op"] == "note" || !claude_switch_core::transcript::native_record_at(&record, end.len)));
+            if !harmless {
+                return Ok(None);
+            }
+            end.advance(&line);
+        }
+        Ok(Some(end))
+    }
+}
+
+fn moved() -> io::Error {
+    io::Error::other("The session file changed. Reopen the conversation before compacting it.")
+}
+
+impl State {
+    fn append(&mut self, bytes: &[u8], replacing: bool, broken: bool) -> io::Result<()> {
+        if !replacing && let Some(end) = &self.end {
+            self.end = end.with_metadata(&mut self.file)?;
+        }
+        if replacing && self.end.is_none() {
+            return Err(moved());
+        }
+        let mut start = match &self.end {
+            Some(end) => end.clone(),
+            None => FileEnd::read(&mut self.file)?,
+        };
+        if !replacing && bytes != b"\n" && start.tail.last().is_some_and(|b| *b != b'\n') {
+            // Another writer's torn line must not absorb this record.
+            self.file.write_all(b"\n")?;
+            start.advance(b"\n");
+            if let Some(end) = &mut self.end {
+                end.advance(b"\n");
+            }
+        }
+        let mut remaining = if broken { &bytes[..bytes.len() / 2] } else { bytes };
+        let len = remaining.len();
+        let result = (|| {
+            while !remaining.is_empty() {
+                match self.file.write(remaining) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if broken { Err(io::Error::other("the disk is full")) } else { self.file.flush() }
+        })();
+        if let Err(error) = result {
+            let written = len - remaining.len();
+            if written > 0 {
+                let at = start.len;
+                start.advance(&bytes[..written]);
+                self.partial_at = Some((at, start));
+            }
+            return Err(error);
+        }
+        if let Some(end) = &mut self.end {
+            let previous = end.clone();
+            end.advance(bytes);
+            if replacing && FileEnd::read_at(&mut self.file, end.len)? != *end {
+                *end = previous;
+                return Err(moved());
+            }
+        }
+        Ok(())
+    }
 }
 
 impl History {
@@ -49,16 +164,18 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+        let end = FileEnd::read(&mut file)?;
         let (conversation, parent, torn, title) = read(&mut file)?;
+        let mut state = State { file, parent, end: Some(end), partial_at: None };
         if torn {
-            file.write_all(b"\n")?;
+            state.append(b"\n", false, false)?;
         }
         let history = History {
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
-            state: Mutex::new(State { file, parent, partial_at: None }),
+            state: Mutex::new(state),
             title: Mutex::new(title),
             redactor: Default::default(),
             #[cfg(any(test, feature = "fake"))]
@@ -73,29 +190,48 @@ impl History {
         self
     }
 
-    fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
-        if let Some(at) = state.partial_at {
-            // The append handle cannot truncate on Windows.
-            OpenOptions::new().write(true).open(&self.path)?.set_len(at)?;
+    fn write(&self, state: &mut State, mut record: Value, replacing: bool) -> io::Result<()> {
+        if let Some((at, written)) = &state.partial_at {
+            // The append handle cannot truncate on Windows. Only remove a tail that is still ours.
+            let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+            let current = FileEnd::read(&mut file)?;
+            if current != FileEnd::read(&mut state.file)? {
+                return Err(moved());
+            }
+            if current == *written {
+                file.set_len(*at)?;
+            } else if let Some(end) = &state.end {
+                // An opener can finish the torn line before adding metadata or a new message.
+                // Account for our own fragment and its newline, then check everything after it.
+                let mut separated = written.clone();
+                separated.advance(b"\n");
+                state.end =
+                    if current.len >= separated.len && end.len == *at && FileEnd::read_at(&mut file, *at)? == *end {
+                        separated.with_metadata(&mut file)?
+                    } else {
+                        None
+                    };
+            }
             state.partial_at = None;
+        }
+        if replacing {
+            let end = state.end.as_ref().ok_or_else(moved)?;
+            let end = end.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;
+            if FileEnd::read(&mut state.file)? != end {
+                return Err(moved());
+            }
+            // If another append wins the race after the check, replay skips this replacement.
+            record["replacesAt"] = json!(end.len);
+            state.end = Some(end);
         }
         #[cfg(any(test, feature = "fake"))]
         let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
+        #[cfg(not(any(test, feature = "fake")))]
+        let broken = false;
         self.redactor.json(&mut record);
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
-        let start = state.file.metadata()?.len();
-        #[cfg(any(test, feature = "fake"))]
-        if broken {
-            state.partial_at = Some(start);
-            state.file.write_all(&line[..line.len() / 2])?;
-            return Err(io::Error::other("the disk is full"));
-        }
-        let result = state.file.write_all(&line).and_then(|()| state.file.flush());
-        if result.is_err() {
-            state.partial_at = Some(start);
-        }
-        result
+        state.append(&line, replacing, broken)
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
@@ -107,7 +243,7 @@ impl History {
     /// shows it, and a rename still comes first.
     pub fn set_title(&self, title: &str) -> io::Result<()> {
         let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
-        self.write(&mut self.state.lock().unwrap(), record)?;
+        self.write(&mut self.state.lock().unwrap(), record, false)?;
         self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
         Ok(())
     }
@@ -116,12 +252,23 @@ impl History {
         &self.path
     }
 
+    /// Whether a summary can still apply to this instance's conversation.
+    pub fn is_current(&self) -> io::Result<bool> {
+        let state = self.state.lock().unwrap();
+        let Some(end) = &state.end else { return Ok(false) };
+        match File::open(&self.path) {
+            Ok(mut file) => Ok(end.with_metadata(&mut file)?.is_some()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// One whole message, with the usage of the model call that wrote it, if any.
     pub fn message(&self, message: &Message, usage: Option<&ProviderUsage>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         let uuid = uuid::Uuid::new_v4().to_string();
         let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        self.write(&mut state, record)?;
+        self.write(&mut state, record, false)?;
         state.parent = Some(uuid);
         Ok(())
     }
@@ -144,7 +291,8 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let mut record = json!({"type": OWN_TYPE, "timestamp": now(), "sessionId": self.session_id});
         record.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        self.write(&mut state, record)
+        let replacing = matches!(effect, ConversationEffect::ReplaceConversation(_));
+        self.write(&mut state, record, replacing)
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {
@@ -377,9 +525,12 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
     let mut torn = false;
     let (mut custom, mut ai) = (None, None);
     let mut line = Vec::new();
+    let mut offset = 0;
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        let start = offset;
+        offset += reader.read_until(b'\n', &mut line)? as u64;
+        if offset == start {
             break;
         }
         let complete = line.last() == Some(&b'\n');
@@ -392,6 +543,9 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
         if !complete {
             // Whole JSON but no line end: still a record, the next one needs its own line.
             torn = true;
+        }
+        if !claude_switch_core::transcript::native_record_at(&record, start) {
+            continue;
         }
         if let Some(uuid) = record["uuid"].as_str() {
             parent = Some(uuid.to_string());

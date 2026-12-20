@@ -96,10 +96,13 @@ are on the table. Whether to go on and retire OpenCode is decided from those num
   Anthropic format for Claude through this gateway is the usage and thinking fields, not caching.
 - **R** Kept conversations (claude-workers #53, 2026-12-19): a request with the
   `model-gateway-session` header keeps one Claude process per conversation, so the history stays
-  cached from one user turn to the next. Claude models only; GPT through Codex still starts cold.
+  cached from one user turn to the next. Claude models at first; since claude-workers #57 (0.8.1)
+  it resumes a Codex conversation sent with it for 30 minutes too, so a tab on an OpenAI-compatible
+  endpoint also lands an early compaction, from 28 minutes.
   Any change to earlier history, the system prompt, the tool list or the options (model, effort,
-  `max_tokens`) restarts the process and rewrites the cache, and so does a steer; an idle process
-  ends after 30 minutes. Every native session sends its id in it; the title request does not,
+  `max_tokens`) restarts the process and rewrites the cache, and so does a steer; an idle Claude
+  process ends after 59 minutes (claude-workers #55, closed by #56; it was 30) and a Codex one after
+  30. Every native session sends its id in it; the title request does not,
   since its one-message history would end the kept process.
 - **R** Thinking and effort: a request that names no effort, and no `thinking`, runs with thinking
   off (`MAX_THINKING_TOKENS=0`) unless the gateway has `--effort`. We always send an effort.

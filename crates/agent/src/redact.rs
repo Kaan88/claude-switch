@@ -109,6 +109,7 @@ const WORDS: &[&str] = &[
     "providerSessionId",
     "redacted_thinking",
     "redactedThinking",
+    "replacesAt",
     "requestedModel",
     "resolvedModel",
     "resourceExhausted",
@@ -235,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_key_that_is_a_word_of_the_records_is_not_one() {
-        for word in ["assistant", "tool_use", "session_"] {
+        for word in ["assistant", "tool_use", "session_", "replacesAt"] {
             assert!(!Redactor::can_hide(&Secret::new(word)), "{word}");
             let mut v = json!({"type": "assistant", "tool_use_id": "x", "session_id": "y"});
             let before = v.clone();

@@ -74,7 +74,7 @@ Nothing is released or tagged; that is the owner's call after the Fable review.
 
 | | Item | State |
 |---|---|---|
-| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point only once the cache is cold; "Wait for a cold cache" in Settings | merged |
+| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point once the tab has waited its endpoint's cold wait; "Wait for a cold cache" in Settings, per endpoint | #166 covers stale history in both readers, endpoint changes and retries |
 | | "Errors and fixes" field in the handover summary, shared with Claude tabs (E2) | merged |
 | L2 | Handover into a native tab | merged |
 | L3 | A native endpoint as summary writer and search model | merged |
@@ -446,15 +446,17 @@ can use. Items inside a milestone are in order.
 | L9 | Web search: providers in Settings, SearXNG first (E8) | 2 |
 
 - **Ends at the retirement point** (section 5).
-- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and the
-  automatic point when Settings › Handovers continues in the same session. The summary is the
+- L1 is built (owner, E2): `/compact` and "Compact this conversation" in the tab's menu, and
+  the automatic point of Settings › Handovers, always a compaction in the same session. The summary is the
   handover writer's from Settings (OpenCode's model, then Claude), with the tab's own model only
   when neither can write it. At the point in Settings it lands at once. On a tab whose history is
-  cached between turns (Claude through the gateway, ChatGPT signed in), an automatic one may land
-  earlier, from half the point, but only once the tab has been idle for the wait in Settings ›
-  Native agent (30 minutes by default, to match the gateway's idle limit; the cache is cold
-  anyway by then). An offer is said at once. claude-workers #55 asks the gateway to keep session
-  conversations for the agent's own cache life.
+  cached between turns (Claude and Codex through the gateway, ChatGPT signed in), an automatic one may land
+  earlier, from half the point, but only once the tab has been idle for the wait of its endpoint in
+  Settings › Native agent. That wait is each endpoint's own (`docs/NATIVE-AGENT.md`): unset, 55 minutes
+  for Anthropic, 28 for OpenAI-compatible and 30 for OpenAI Responses, estimates set just before the
+  gateway gives an idle conversation up. An offer is said at once. claude-workers #55 (closed by #56)
+  has the gateway keep session conversations for the agent's cache life, 59 minutes; #54's Codex part
+  (#57) does the same for Codex for 30.
 - L8 repeats N9 with subagents and MCP servers running, since those are what grow.
 
 ### M6. After retirement, optional (10 to 13 days, not in the total)
