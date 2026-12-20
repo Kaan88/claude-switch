@@ -2116,7 +2116,7 @@ impl OpenCodePane {
         }
         // The checkpoint saves this record before the send leaves. Reopened from it, the summary
         // must still go as a handover, not as a message of the user's that lifts Stop.
-        text.handover = handover;
+        text.handover |= handover;
         let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
         self.stage_send(if handover {
             StagedOpKind::Handover { record, separate: false }
@@ -3575,7 +3575,7 @@ impl ChatPane for OpenCodePane {
     }
 
     fn arm_native_handover(&mut self, text: PromptText) {
-        let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
+        let record = Unsent::handover(text);
         self.handover = Some((record, true));
     }
 
@@ -3587,7 +3587,7 @@ impl ChatPane for OpenCodePane {
     fn hold_handover(&mut self, text: Option<String>, reason: &str) {
         self.handover = None;
         if let Some(text) = text {
-            self.hold_native_messages(vec![Unsent::new(crate::opencode_chat::new_message_id(), text)]);
+            self.hold_native_messages(vec![Unsent::handover(text)]);
         }
         self.composer.set_notice(reason);
     }

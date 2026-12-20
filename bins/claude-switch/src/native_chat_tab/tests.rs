@@ -104,6 +104,7 @@ fn handover_keeps_the_previous_draft_and_held_prompt() {
     let stale = crate::resume_tabs::saved_text(&st.tabs);
     let pending = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent;
     let summary = pending.iter().find(|u| u.text.full == "Summary for the new session").unwrap();
+    assert!(summary.text.handover);
     wait(&mut st, "the handover prompt", |st| {
         model.model_requests().len() >= 2 && !st.native_session(id).unwrap().is_running()
     });
@@ -823,6 +824,7 @@ fn a_held_handover_and_picture_draft_stay_separate_after_reopen() {
     assert!(pane.draft() == Some(draft.clone()));
     let held = pane.attach().unsent;
     assert_eq!(held.len(), 1);
+    assert!(held[0].text.handover);
     assert!(held[0].text.full.contains("private fixture checkpoint"));
     assert!(
         pane.attention_status()
@@ -840,6 +842,7 @@ fn a_held_handover_and_picture_draft_stay_separate_after_reopen() {
     opened(&mut st, id);
     let restored = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
     assert!(restored.draft() == Some(draft));
+    assert!(restored.attach().unsent[0].text.handover);
     assert!(restored.attach().unsent == held);
     assert_eq!(model.model_requests().len(), 2);
     unsafe { std::env::remove_var(VAR) };

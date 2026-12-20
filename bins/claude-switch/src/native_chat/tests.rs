@@ -1129,8 +1129,7 @@ fn stop_and_send_now_sends_the_queued_prompt_and_leaves_a_private_handover_and_d
     let model = FakeModel::start(vec![Reply::Gate(open_gate, Box::new(answer("Wait"))), answer("Next.")]);
     let mut pane = open(&model, &dir);
     let draft = Unsent::draft("Never sent".into());
-    let mut held = Unsent::new("recovered", "Private handover for review");
-    held.text.handover = true;
+    let held = Unsent::handover("Private handover for review");
     assert!(pane.port.send(Command::Adopt { operation: 1, unsent: vec![draft.clone(), held.clone()] }));
     pane.send(2, "running", "Running prompt");
     pane.until("running call", |_| model.model_requests().len() == 1);
