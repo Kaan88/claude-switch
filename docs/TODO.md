@@ -54,6 +54,14 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Agent files and commands of a project are read without the check instructions and skills get** (found while fixing the
+  review of #170, 2026-12-20). `agents::load` and `commands::load` open `.claude/agents/*.md` and `.claude/commands/*.md`
+  of the project as they are named. A folder that is a link (a junction on Windows, a symbolic link elsewhere) to
+  Switch's settings folder makes every `.md` in it an agent whose text becomes a subagent's prompt, or a command `/x`
+  sends; on Windows a file link does the same. To see it: make `work/.claude/agents` a junction to `<settings
+  folder>/handover` in a test tree and call `agents::load(&work, None)`. Fix: pass the session's `Context` and open each
+  file with `Context::open_load`, as `skills::load` does (`crates/agent/src/tools/loads.rs`).
+
 - **Opening a session in another account should just work, without the question about copying the chat** (owner,
   2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
   account is already the yes. Two questions exist; find out which one the owner sees, and end both:
