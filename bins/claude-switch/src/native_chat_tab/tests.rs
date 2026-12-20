@@ -1176,6 +1176,9 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
     use std::io::Write as _;
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
     let (mut st, id, file, _, _) = tab_with_a_turn("foreign-before-summary", &model, "A question");
+    // Idle can arrive just before the previous session releases its writer.
+    // Establish the snapshot before simulating a legacy external append.
+    wait(&mut st, "the reopened tab owns the file", |st| st.native_session(id).unwrap().try_take_writer().is_ok());
     let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
     writeln!(
         writer,
