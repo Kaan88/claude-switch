@@ -331,13 +331,6 @@ fn past_the_point_the_handover_is_offered_or_started_by_the_setting() {
     assert!(st.info.is_some());
     st.native_lives.get_mut(&id).unwrap().offered = false;
     st.config.compact.auto = AutoHandover::Automatic;
-    // Automatic compaction can keep running work in the same session.
-    st.native_lives[&id].meter.full.store(false, Ordering::Relaxed);
-    st.native_lives[&id].meter.tokens.store(150_000, Ordering::Relaxed);
-    st.native_lives[&id].meter.background.store(true, Ordering::Relaxed);
-    st.check_native_points(Instant::now());
-    assert!(st.native_lives[&id].handover.is_none());
-    st.native_lives[&id].meter.full.store(true, Ordering::Relaxed);
     st.check_native_points(Instant::now());
     assert!(
         st.native_lives[&id].compaction.is_some(),

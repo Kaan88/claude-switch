@@ -996,8 +996,11 @@ impl Inner {
 
     /// Background work that ended and the conversation does not tell the model of.
     fn has_news(&self) -> bool {
-        let scan = crate::news::scan(&self.store.snapshot());
-        !self.tools.context().shells.pending(&scan, false).is_empty()
+        let conversation = self.store.snapshot();
+        // Compaction can install a notice during the gather delay. The next
+        // inference already has it, but still needs to start if allowed.
+        conversation.last().is_some_and(crate::news::is_news)
+            || !self.tools.context().shells.pending(&crate::news::scan(&conversation), false).is_empty()
     }
 
     /// Whether background work that ended may go to the model now without the user.

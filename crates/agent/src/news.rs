@@ -530,9 +530,10 @@ mod tests {
         assert!(scan(&c).told.contains("bash_1"));
         assert_eq!(work[1].end.as_ref().unwrap().0, Ending::Killed);
         c.push(Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, "full"));
-        assert!(!answered(&c).told.contains("bash_1"));
+        assert!(answered(&c).told.contains("bash_1"), "the subsequent kill request acknowledged the read");
+        assert!(!answered(&c).told.contains("bash_2"));
         c.push(answer("seen"));
-        assert!(answered(&c).told.contains("bash_1"));
+        assert!(answered(&c).told.contains("bash_2"));
         c.push(notice("bash_3"));
         assert!(scan(&c).told.contains("bash_3"));
     }
