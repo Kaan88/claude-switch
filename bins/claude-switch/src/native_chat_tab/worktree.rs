@@ -1,0 +1,101 @@
+//! Start a native tab in a separate Git checkout. The window remains responsive while Git runs.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use claude_switch_core::housekeeping::{add_worktree, check_worktree_name};
+use mdshared_app::job::Job;
+
+use super::NativeTab;
+use crate::dialogs::{Dialog, NameFor, name_dialog};
+use crate::state::AppState;
+
+pub(crate) type Jobs = Vec<Job<Result<(PathBuf, NativeTab), String>>>;
+
+fn name_dialog_for(tab: u64, name: &str) -> Dialog {
+    name_dialog("New native tab in a worktree", name, NameFor::NativeWorktree(tab))
+}
+
+impl AppState {
+    pub(crate) fn ask_native_worktree(&mut self, tab: u64) {
+        let id = crate::opencode_chat::new_session_id();
+        let name = format!("native-{}", &id[id.len() - 6..]);
+        self.dialog = Some(name_dialog_for(tab, &name));
+    }
+
+    pub(crate) fn start_native_worktree(&mut self, tab: u64, name: &str) -> Result<(), String> {
+        check_worktree_name(name)?;
+        let from = self.tabs.get(tab).ok_or("The source tab was closed.")?;
+        let folder = from.folder.clone().ok_or("The tab has no working folder.")?;
+        let old = from.native.clone().ok_or("The source is not a native tab.")?;
+        let native = NativeTab {
+            session: crate::opencode_chat::new_session_id(),
+            edits: false,
+            auto: false,
+            network: false,
+            ..old
+        };
+        if self.source.is_demo() {
+            let worktree = folder.join(".claude").join("worktrees").join(name);
+            self.finish_native_worktree(worktree, native);
+            return Ok(());
+        }
+        let name = name.to_owned();
+        let wake = self.opencode_chat_wake();
+        let job = Job::start(
+            move || wake(),
+            move |_, _| {
+                let new_folder = add_worktree(&folder, &name).map_err(|e| e.to_string())?;
+                Ok((new_folder, native))
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        self.native_worktrees.push(job);
+        Ok(())
+    }
+
+    pub(super) fn take_native_worktrees(&mut self) -> bool {
+        let jobs = std::mem::take(&mut self.native_worktrees);
+        let mut changed = false;
+        for job in jobs {
+            if job.running() {
+                self.native_worktrees.push(job);
+                continue;
+            }
+            changed = true;
+            match job.take() {
+                Some(Ok((folder, native))) => self.finish_native_worktree(folder, native),
+                Some(Err(why)) => self.error("Could not create the worktree", why),
+                None => self.error("Could not create the worktree", "The Git job ended early.".into()),
+            }
+        }
+        changed
+    }
+
+    fn finish_native_worktree(&mut self, folder: PathBuf, native: NativeTab) {
+        match self.open_native_agent_tab(&folder, Some(native), None) {
+            Ok(_) => self.autosave_soon(Instant::now()),
+            Err(why) => self.error("Worktree created. Could not open a native tab", why),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "writes offscreen native worktree dialog screenshots"]
+fn native_worktree_shots() {
+    use crate::view::chat::readme_shots::{Size, settled_at, window};
+
+    let dir = std::env::var_os("OC_PANELS_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("claude-switch-opencode-panels-shots"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        for (size, width) in [("wide", 1280.), ("narrow", 480.)] {
+            let mut st = window(dark);
+            st.dialog = Some(name_dialog_for(1, "native-b4f37a"));
+            let bmp = settled_at(&mut st, Instant::now(), Size { w: width, h: 720., scale: 1. });
+            bmp.write_png(&dir.join(format!("native-worktree-{theme}-{size}.png"))).unwrap();
+        }
+    }
+}

@@ -3,6 +3,7 @@
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
 mod fork;
+pub(crate) mod worktree;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -654,6 +655,7 @@ impl AppState {
         let native = self.tabs.get(id).and_then(|t| t.native.as_ref());
         let sandboxed = claude_switch_agent::sandbox::available().is_ok();
         vec![
+            Item::new(NATIVE_WORKTREE, "New native tab in a worktree…").enabled(self.tab_folder(id).is_some()),
             Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
@@ -837,7 +839,10 @@ impl AppState {
                 }
             }
         }
-        !compacted.is_empty() | self.take_written_native_handovers() | self.take_native_forks()
+        !compacted.is_empty()
+            | self.take_written_native_handovers()
+            | self.take_native_forks()
+            | self.take_native_worktrees()
     }
 
     fn take_written_native_handovers(&mut self) -> bool {
@@ -1016,6 +1021,7 @@ pub(crate) const NATIVE_COMPACT: u32 = 100_032;
 pub(crate) const NATIVE_EDITS: u32 = 100_031;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;
 pub(crate) const NATIVE_NETWORK: u32 = 100_034;
+pub(crate) const NATIVE_WORKTREE: u32 = 100_035;
 
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window
 /// and it is unknown. Claude Code's own point has no meaning here; the window's 80% stands for it.

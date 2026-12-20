@@ -243,6 +243,7 @@ impl AppState {
             crate::native_chat_tab::NATIVE_EDITS => self.toggle_native_edits(id),
             crate::native_chat_tab::NATIVE_AUTO => self.toggle_native_auto(id),
             crate::native_chat_tab::NATIVE_NETWORK => self.toggle_native_network(id),
+            crate::native_chat_tab::NATIVE_WORKTREE => self.ask_native_worktree(id),
             RENAME => {
                 let title = tab
                     .rename

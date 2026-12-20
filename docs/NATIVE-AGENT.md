@@ -56,6 +56,9 @@ skills, and the tools of the tab's MCP servers.
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands stay plain text.
+- The native tab menu offers **New native tab in a worktree…**. Name the checkout or use the
+  suggested name. Switch starts a new branch at this tab’s commit and uses the project’s worktree
+  location, falling back to `.claude/worktrees`. The checkout shows in the existing worktree inventory.
 - Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
   conversation before that prompt and puts the prompt in its message box. This also works across
   compaction. The new tab uses the same working folder and leaves project files as they are.

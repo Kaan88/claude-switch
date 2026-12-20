@@ -257,6 +257,7 @@ pub enum NameFor {
         tab: u64,
         location: String,
     },
+    NativeWorktree(u64),
 }
 
 pub enum Dialog {
@@ -608,6 +609,7 @@ pub fn draw_with(
             let note = match then {
                 NameFor::Goal(_) => Some(goal_explainer(st.config.chat.goal_nudges)),
                 NameFor::DiffComment { location, .. } => Some(location.clone()),
+                NameFor::NativeWorktree(_) => Some("From this tab’s current Git commit.".into()),
                 _ => None,
             };
             let note_h = note.as_ref().map_or(0.0, |n| {
@@ -625,6 +627,7 @@ pub fn draw_with(
                 NameFor::Tab(_) => "Tab name (blank resets it)",
                 NameFor::Goal(_) => "What Claude should keep working toward (blank clears it)",
                 NameFor::DiffComment { .. } => "Comment",
+                NameFor::NativeWorktree(_) => "Worktree name",
                 _ => "Account name",
             };
             field.draw(p, inner, Face::Ui, 13.0, &colors, placeholder, true, true);
@@ -639,6 +642,7 @@ pub fn draw_with(
             let ok = match then {
                 NameFor::Goal(_) => "Start goal",
                 NameFor::DiffComment { .. } => "Add to draft",
+                NameFor::NativeWorktree(_) => "Create worktree",
                 _ => "OK",
             };
             d.footer(p, footer, &[(ok, true, OK), ("Cancel", false, CANCEL)]);
@@ -1052,7 +1056,11 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         },
         Dialog::Name { field, hit, then, title, error } => match id {
             OK => submit_name(st, now, field, hit, then, title),
-            CANCEL if matches!(then, NameFor::Tab(_) | NameFor::Goal(_) | NameFor::DiffComment { .. }) => {}
+            CANCEL
+                if matches!(
+                    then,
+                    NameFor::Tab(_) | NameFor::Goal(_) | NameFor::DiffComment { .. } | NameFor::NativeWorktree(_)
+                ) => {}
             CANCEL => st.dialog = Some(accounts(st, now)),
             _ => st.dialog = Some(Dialog::Name { title, field, hit, then, error }),
         },
@@ -1247,6 +1255,10 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
             }
             Err("The comment could not fit in the message box.".into())
         }
+        NameFor::NativeWorktree(tab) => match st.start_native_worktree(*tab, &name) {
+            Ok(()) => return,
+            Err(why) => Err(why),
+        },
     };
     match result {
         Ok(()) => {

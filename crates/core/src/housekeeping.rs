@@ -15,11 +15,13 @@ use crate::{Config, Roots};
 
 mod disk;
 mod report;
+mod worktree_add;
 pub use disk::{Drive, drive_of, space};
 pub use report::{
     Group, GroupKind, ItemAction, OrphanMark, Report, ReportItem, SMALL_GROUP_BYTES, Safety, powershell_path, report,
     shell_path,
 };
+pub use worktree_add::{add_worktree, check_worktree_name};
 
 /// Where to look.
 #[derive(Clone, Debug, Default)]

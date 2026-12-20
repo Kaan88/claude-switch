@@ -159,7 +159,7 @@ and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is 
 | 6 | Comment on lines of a diff | Select lines in the turn’s diff and add comments to the message draft | [#64410](https://github.com/anomalyco/opencode/pull/64410) |
 | 7 | `@` file picker in the message box | Native tabs complete relative paths, with ignore rules applied | [docs](https://opencode.ai/docs/cli/tui) |
 | 8 | Fork from an earlier prompt | A new tab replays the journal up to the prompt and opens it as a draft | [2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) |
-| 9 | Start a tab in a new worktree | Worktrees are recognised and cleaned up, not created | [docs](https://opencode.ai/docs/tools) |
+| 9 | Start a tab in a new worktree | The native tab menu creates a linked checkout in the project’s worktree folder | [docs](https://opencode.ai/docs/tools) |
 | | Show running entries at the top of the side panel | Agents combines subagents and workers, and Agents and Shells show active entries first in both native and OpenCode chats | Owner, 2026-12-20 |
 
 From Claude Code (2026-12-20), also only candidates: after an auto mode block, ask "once, this session, always" instead of
