@@ -293,6 +293,9 @@ When a handover is ready, a separate notice brings the new session the results t
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
   `.mcp.json` servers run.
 - `/compact` writes a summary and goes on from it in the same session (below).
+- An answer streams into the tab as the model writes it. If the turn then fails before the answer is saved (the disk
+  full, the gateway gone), the text stays on screen and the notice says it was not saved: copy it if you need it, as it
+  is in no file. A turn that ends any other way saved what it streamed.
 - Custom commands come from Claude Code's folders, `~/.claude/commands` and the project's
   `.claude/commands`; agents from `.claude/agents`; skills from `.claude/skills`. `$ARGUMENTS` and
   `$1` to `$9` work. Claude Code's `!` commands and `@` files stay plain text.

@@ -41,6 +41,10 @@
 - Use `/btw` in a native tab to ask a side question while the main conversation runs. The reply opens in a temporary card.
 - Type `@` in a native tab’s message box to find files and folders in its working folder. The picker skips ignored paths.
 - The Agents and Shells panels in native and OpenCode chats show running entries first, newest first. Worker jobs and subagents share one list, and new entries above the visible cards keep the reader’s place.
+- Native tabs: text a turn streamed and then ended without saving leaves the screen with the turn, instead of staying until the next message. When the turn failed before saving its answer, the text stays on screen and the notice says it was not saved, so nothing the model wrote goes without a word.
+
+- Native tabs: while an answer streams, the tab changes only the new text instead of copying its whole conversation for every piece the model sends, so a long session no longer keeps the window busy while the model writes.
+
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
 - A native tab reopened with a waiting approval or question shows it even if you pick another model while the tab opens. The choice takes effect after the turn settles.
 - Native tabs keep a model choice made while the session opens and apply it when ready, including after **Try again**.

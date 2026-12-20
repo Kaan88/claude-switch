@@ -118,7 +118,7 @@ use mdshared_ui::host::{self, Config};
 use crate::source::Source;
 use crate::state::AppState;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 #[global_allocator]
 static ALLOCATOR: claude_switch_agent::pdf_worker::WorkerAllocator = claude_switch_agent::pdf_worker::WorkerAllocator;
 

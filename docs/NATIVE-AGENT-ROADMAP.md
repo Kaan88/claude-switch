@@ -111,7 +111,7 @@ only if every protection test passes in the VM and the outside review is clean, 
 | `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
 | `native/tool-upgrades` | Command logs and wake archives share a private cache with a seven-day retention period and a bounded memory fallback. The wake ledger saves a redacted unread preview. Commands run unattended, Read supports pictures and bounded PDF extraction, and dropped MCP servers reconnect. Auto-mode approvals keep tighter settings and refresh changed cards before the user can answer. The Fable follow-ups add subagent undo that preserves intervening edits, a session writer lock, Linux metadata limits documented, and fixes to sign-out, endpoint names, MCP prefixes, Write and undo storage. Permission and Idle events follow the state transition, and viewing a child keeps it running. |
 | `native/goals` | Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), going on after a usage limit |
-| after the Fable research | the memory round (`OPENCODE-BORROW.md`) |
+| `native/memory` | the memory round (`OPENCODE-BORROW.md`): the measuring harness, item A (streamed pieces without copying the conversation, done and measured) and item C (one wake at a time: built, measured, out again, it brought no clear gain); the other items wait for the other branches |
 
 Not in it: the Settings redesign (with the owner), MXC on Linux and macOS (after Windows is stable).
 

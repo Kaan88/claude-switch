@@ -16,6 +16,8 @@ pub mod diff;
 pub mod event;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(feature = "fake")]
+pub mod fixture;
 pub mod history;
 pub mod instructions;
 pub mod keys;
@@ -42,6 +44,7 @@ mod store;
 pub mod subagents;
 pub mod tools;
 pub mod undo;
+pub mod unsaved;
 
 pub use approval::REFUSED;
 pub use btw::{SideAnswer, SideCancel, SideRequest};
