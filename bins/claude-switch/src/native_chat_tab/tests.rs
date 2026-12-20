@@ -639,28 +639,7 @@ fn a_compaction_goes_on_in_the_same_session_from_the_summary() {
         fake::anthropic_turn(&["Done: the parser is fixed."], &[], Tokens::default()),
         fake::anthropic_turn(&[r#"{"goal":"finish the parser","errors":"none"}"#], &[], Tokens::default()),
     ]);
-    let (mut st, id, file) = tab_with_history("compact", &model);
-    let saved = st.tabs.get(id).unwrap().native.clone().unwrap();
-    let dir = st.tabs.get(id).unwrap().folder.clone().unwrap();
-    st.close_tab_now(id);
-    {
-        let mut config = agent_config(&endpoint(&model.url), String::new(), "sonnet");
-        config.cwd = dir.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx = std::sync::Mutex::new(tx);
-        let wake: claude_switch_agent::Wake = std::sync::Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
-        });
-        let s = claude_switch_agent::Session::open_file(saved.session.clone(), config, &file, wake).unwrap();
-        s.send("Fix the parser please");
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
-        while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
-            assert!(Instant::now() < deadline);
-            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
-        }
-    }
-    let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
-    wait(&mut st, "the tab idle", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
+    let (mut st, id, file, saved, _) = tab_with_a_turn("compact", &model, "Fix the parser please");
     st.native_lives[&id].meter.tokens.store(150_000, Ordering::Relaxed);
     st.ask_native_compaction(id);
     assert!(st.native_lives[&id].compaction.is_some(), "the summary is being written");
@@ -715,6 +694,8 @@ fn tab_with_a_turn(name: &str, model: &FakeModel, prompt: &str) -> (AppState, u6
             let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
         }
     }
+    // Idle can arrive before the worker drops its session. Reopen as the writer.
+    wait(&mut st, "the previous writer closed", |_| claude_switch_agent::history::LockedWriter::acquire(&file).is_ok());
     let id = st.open_native_agent_tab(&dir, Some(saved.clone()), None).unwrap();
     wait(&mut st, "the tab idle", |st| st.native_lives[&id].meter.idle.load(Ordering::Relaxed));
     (st, id, file, saved, dir)
@@ -1176,9 +1157,6 @@ fn a_foreign_exchange_blocks_the_writer_until_the_tab_is_reopened() {
     use std::io::Write as _;
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
     let (mut st, id, file, _, _) = tab_with_a_turn("foreign-before-summary", &model, "A question");
-    // Idle can arrive just before the previous session releases its writer.
-    // Establish the snapshot before simulating a legacy external append.
-    wait(&mut st, "the reopened tab owns the file", |st| st.native_session(id).unwrap().try_take_writer().is_ok());
     let mut writer = std::fs::OpenOptions::new().append(true).open(file).unwrap();
     writeln!(
         writer,
