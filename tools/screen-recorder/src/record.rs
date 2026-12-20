@@ -208,6 +208,19 @@ pub struct Recorder {
     branches: Vec<String>,
 }
 
+fn copy_recorded_transcript(config: &Path, project: &Path, pid: u32, to: &Path) -> Result<u64, Abort> {
+    let live = config.join("sessions").join(format!("{pid}.json"));
+    let bytes = std::fs::read(&live).map_err(|e| Abort::Io(format!("{}: {e}", live.display())))?;
+    let record: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| Abort::Io(format!("{}: invalid live session record", live.display())))?;
+    let id = record["sessionId"]
+        .as_str()
+        .filter(|id| claude_switch_core::launch::validate_session_id(id).is_ok())
+        .ok_or_else(|| Abort::Io(format!("{}: no valid session ID", live.display())))?;
+    let from = project.join(format!("{id}.jsonl"));
+    std::fs::copy(&from, to).map_err(|e| Abort::Io(format!("{}: could not copy transcript ({e})", from.display())))
+}
+
 impl Recorder {
     /// The program as Claude Switch starts a Claude tab (`core::launch::child_removals`,
     /// `termapp`): no CLAUDE_* or ANTHROPIC_* variable reaches the child except the account's
@@ -632,15 +645,19 @@ impl Recorder {
         Ok(())
     }
 
-    /// The newest transcript in the work folder's transcript folder, other than the copies
-    /// `branch` wrote (resuming one makes it the newest).
-    fn newest_transcript(&self) -> Result<Option<PathBuf>, Abort> {
-        let dir = match &self.project {
+    fn project_dir(&self) -> Result<PathBuf, Abort> {
+        Ok(match &self.project {
             Some(dir) => dir.clone(),
             None => PathBuf::from(
                 std::env::var("REC_PROJECT").map_err(|_| Abort::Script("this op needs REC_PROJECT".into()))?,
             ),
-        };
+        })
+    }
+
+    /// The newest transcript in the work folder's transcript folder, other than the copies
+    /// `branch` wrote (resuming one makes it the newest).
+    fn newest_transcript(&self) -> Result<Option<PathBuf>, Abort> {
+        let dir = self.project_dir()?;
         Ok(std::fs::read_dir(&dir)
             .map_err(|e| Abort::Io(format!("{}: {e}", dir.display())))?
             .filter_map(Result::ok)
@@ -805,15 +822,11 @@ impl Recorder {
                 self.pump();
                 self.snap(&name)?;
             }
-            // The newest transcript of the work folder, as it is on disk now.
-            Step::TsCopy(name) => match self.newest_transcript()? {
-                Some(path) => {
-                    let to = self.out.join(format!("{name}.jsonl"));
-                    let len = std::fs::copy(&path, &to).map_err(|e| Abort::Io(format!("{}: {e}", to.display())))?;
-                    self.note(&format!("tscopy {name} {len} bytes"));
-                }
-                None => return Err(Abort::Io(format!("tscopy {name}: no transcript to copy"))),
-            },
+            Step::TsCopy(name) => {
+                let to = self.out.join(format!("{name}.jsonl"));
+                let len = copy_recorded_transcript(&self.config_dir()?, &self.project_dir()?, self.pty.pid(), &to)?;
+                self.note(&format!("tscopy {name} {len} bytes"));
+            }
             Step::AgentCopy(name) => match self.newest_transcript()? {
                 Some(path) => {
                     let to = self.out.join(format!("{name}.jsonl"));
@@ -1464,6 +1477,30 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_copy_requires_the_recorded_process_session() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rec-current-{}-{nonce}", std::process::id()));
+        let sessions = dir.join("sessions");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let stale = "11111111-1111-4111-8111-111111111111";
+        let current = "22222222-2222-4222-8222-222222222222";
+        let record = |id| serde_json::json!({"sessionId":id}).to_string();
+        let target = dir.join("snapshot.jsonl");
+        std::fs::write(sessions.join("10.json"), record(stale)).unwrap();
+        std::fs::write(project.join(format!("{stale}.jsonl")), "{}\n").unwrap();
+        assert!(copy_recorded_transcript(&dir, &project, 20, &target).is_err());
+        std::fs::write(sessions.join("20.json"), record(current)).unwrap();
+        assert!(copy_recorded_transcript(&dir, &project, 20, &target).is_err());
+        assert!(!target.exists());
+        std::fs::write(project.join(format!("{current}.jsonl")), "{\"type\":\"assistant\"}\n").unwrap();
+        assert!(copy_recorded_transcript(&dir, &project, 20, &target).is_ok());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "{\"type\":\"assistant\"}\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_script_waits_for_words_in_any_case() {
