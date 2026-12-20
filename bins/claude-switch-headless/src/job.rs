@@ -369,7 +369,7 @@ impl<'a> Job<'a> {
                     json!({"message": {"role": "user", "content": [block]}, "parent_tool_use_id": null}),
                 );
             }
-            Event::Usage(u) => {
+            Event::Usage(u) | Event::OtherUsage(u) => {
                 let total = &mut self.turn().usage;
                 total.input += u.input;
                 total.output += u.output;

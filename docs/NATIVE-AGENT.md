@@ -46,7 +46,7 @@ skills, and the tools of the tab's MCP servers.
 **SessionHistory** searches earlier messages for words or reads a numbered range. It returns
 up to 12,000 characters at a time, with an offset for the next page. It only sees this conversation
 and subagents registered in this session by their Task call ID. It takes no file path and never
-asks for permission. Retrieved text is untrusted data.
+asks for permission. Search and read return only model-visible text with the endpoint key redacted. Undo removes access to discarded subagents. Retrieved text is untrusted data.
 
 ## In the tab
 
@@ -92,7 +92,14 @@ the window for answers and tool results (64K on a 272K model). A rejected contex
 retry after compaction. If two attempts to write the summary fail, work stops with the session
 saved. Automatic handovers use the configured writer. Otherwise mid-turn summaries stay on
 the tab's own endpoint, as they do in headless jobs. The model also keeps roughly 15,000 recent
-tokens, including whole tool exchanges. Large results are shortened in the model's copy only. The default call limit is 2,000.
+tokens, including whole tool exchanges. Large results are shortened individually in the model's
+copy. Earlier instructions, answers, rejection reasons and call outcomes are drawn from the
+original history. If a message is too long, the summary gives its SessionHistory range. Pictures
+count as about 1,600 tokens each. Undo and redo still work across a summary.
+
+A turn has a default limit of 1,000 model calls, including summary requests and rejected calls.
+Two consecutive summaries that each free less than a quarter of the window stop the turn with
+an explanation. Stop also clears any compaction waiting for the end of this turn.
 
 When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over
 automatically), asked (ask) or left alone (off). **Where it continues** there is for Claude tabs only:
@@ -111,7 +118,7 @@ For long conversations with automatic handovers, and for headless jobs, the same
 starts on finished parts in the background. The session's private `.parts` file holds the
 summaries and intermediate merges. A growing final part waits until compaction. Short
 conversations make no background requests. A change to the evidence or summary instructions
-invalidates the affected parts.
+invalidates the affected parts. The tab checks the current writer and consent before sending each part. Only the assistant text, focus and tool categories go to the writer. Local additions stay in the session.
 
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, or ChatGPT signed in), an automatic summary
@@ -133,7 +140,7 @@ and removes it.
 ## Through claude-workers' gateway
 
 Each native conversation sends a `model-gateway-session` header, so the gateway can keep one
-Claude process, and its cache, per conversation. A summary or handover rewrites the history, so
+Claude process, and its cache, per conversation. A summary or handover changes the history sent to the model, so
 it starts that process again.
 
 ## What is sent where

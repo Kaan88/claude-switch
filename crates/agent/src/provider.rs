@@ -113,13 +113,19 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let mut info = ModelInfo::new(&config.model);
             info.context_limit = config.context_window.map(|w| w as usize);
             info.request_params = Some(HashMap::from([("output_config".to_string(), json!({ "effort": effort }))]));
-            model = model.with_max_tokens(Some(MIN_MAX_TOKENS));
+            model = model.with_max_tokens(Some(answer_limit(config)));
             Arc::new(
                 AnthropicProviderBuilder::new(client).name("gateway-anthropic").custom_models(Some(vec![info])).build(),
             )
         }
     };
     Ok(Client { provider, model })
+}
+
+/// Leave at least another sixth of a small window for tool output
+/// when the mid-turn point is at half the window.
+pub(crate) fn answer_limit(config: &Config) -> i32 {
+    config.context_window.map_or(MIN_MAX_TOKENS, |w| (w / 3).clamp(1, MIN_MAX_TOKENS as u64) as i32)
 }
 
 struct OpenAiStream {

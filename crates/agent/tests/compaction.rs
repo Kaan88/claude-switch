@@ -542,3 +542,66 @@ fn one_request_through_many_compactions_stop_and_undo() {
     s.send("new branch");
     assert!(idle(&s, &rx).iter().any(|e| matches!(e,Event::ToolResult{id,is_error:true,..} if id=="old-child")));
 }
+
+#[test]
+fn two_summaries_without_progress_end_the_turn() {
+    let dir = Dir::new("no-progress");
+    let model = FakeModel::start((1..=5).map(|i| step(i, 17_000)).collect());
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.context_window = Some(64_000);
+    c.system_prompt = "fixed ".repeat(17_000);
+    c.cwd = dir.0.clone();
+    c.compaction = Some(Policy::new(HardPoint::Percent(25), Arc::new(|_, _, _| Ok("checkpoint".into()))));
+    let (tx, rx) = mpsc::channel();
+    let s = Session::open_file(
+        "long",
+        c,
+        &dir.0.join("long.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("work");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("quarter")));
+    assert_eq!(model.model_requests().len(), 3);
+    assert_eq!(s.shown().iter().filter(|m| matches!(m.kind, ShownKind::Compacted(_))).count(), 2);
+}
+
+#[test]
+fn rejected_requests_and_summary_requests_share_the_limit() {
+    assert_eq!(claude_switch_agent::config::DEFAULT_MAX_TURNS, 1000);
+    let dir = Dir::new("rejected-limit");
+    let model = FakeModel::start(vec![
+        step(1, 1000),
+        full(),
+        fake::anthropic_turn(
+            &[r#"{"goal":"checkpoint"}"#],
+            &[],
+            Tokens { input: 789, output: 12, ..Default::default() },
+        ),
+        fake::anthropic_turn(&["never"], &[], Tokens::default()),
+    ]);
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.context_window = Some(272_000);
+    c.max_turns = 3;
+    c.cwd = dir.0.clone();
+    c.compaction = Some(Policy::local(Default::default()));
+    let (tx, rx) = mpsc::channel();
+    let s = Session::open_file(
+        "long",
+        c,
+        &dir.0.join("long.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    s.send("work");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::TurnLimit))));
+    assert_eq!(model.model_requests().len(), 3);
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Calling)).count(), 3);
+    assert!(events.iter().any(|e| matches!(e,Event::OtherUsage(u) if u.input==789 && u.output==12)));
+}

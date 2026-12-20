@@ -604,12 +604,7 @@ impl AppState {
         let session = match &self.source {
             crate::source::Source::Real(roots) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
-                config.compaction = Some(if self.config.compact.auto == AutoHandover::Automatic {
-                    self.native_writer(roots).in_background()
-                } else {
-                    // Without automatic handovers, keep every request on the tab's endpoint.
-                    claude_switch_agent::compaction::Policy::local(self.config.compact.clone())
-                });
+                config.compaction = Some(Self::native_writer(roots, true));
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
             }
             crate::source::Source::Demo => claude_switch_agent::Session::open(
@@ -670,19 +665,29 @@ impl AppState {
         ]
     }
 
-    fn native_writer(&self, roots: &claude_switch_core::Roots) -> claude_switch_agent::compaction::Policy {
+    fn native_writer(roots: &claude_switch_core::Roots, automatic: bool) -> claude_switch_agent::compaction::Policy {
+        let roots = roots.clone();
+        claude_switch_agent::compaction::Policy::live(move || Self::resolve_writer(&roots, automatic))
+    }
+
+    fn resolve_writer(roots: &claude_switch_core::Roots, automatic: bool) -> claude_switch_agent::compaction::Policy {
         use claude_switch_core::helpers::Writer;
         let roots = roots.clone();
-        let prefs = self.config.compact.clone();
-        let opencode_model = self.config.helpers.handover_order(&prefs).into_iter().find_map(|w| match w {
+        let (settings, damaged) = claude_switch_core::config::load_checked(&roots);
+        let prefs = settings.compact.clone();
+        if damaged || automatic && prefs.auto != AutoHandover::Automatic {
+            return claude_switch_agent::compaction::Policy::local(prefs);
+        }
+        let guard = roots.clone();
+        let opencode_model = settings.helpers.handover_order(&prefs).into_iter().find_map(|w| match w {
             Writer::OpenCode(model) => Some(model),
             Writer::Claude => None,
         });
         // Tests never start this machine's Claude Code.
-        let owners: Vec<claude_switch_core::Account> = if self.config.accounts.is_empty() || cfg!(test) {
+        let owners: Vec<claude_switch_core::Account> = if settings.accounts.is_empty() || cfg!(test) {
             Vec::new()
         } else {
-            claude_switch_core::helpers::writer_accounts(&self.config, None, &self.config.current)
+            claude_switch_core::helpers::writer_accounts(&settings, None, &settings.current)
                 .into_iter()
                 .cloned()
                 .collect()
@@ -730,13 +735,27 @@ impl AppState {
                 })
             }),
         )
+        .in_background()
+        .while_current(move || {
+            let (now, damaged) = claude_switch_core::config::load_checked(&guard);
+            !damaged
+                && settings.compact == now.compact
+                && settings.helpers == now.helpers
+                && settings.accounts == now.accounts
+                && settings.current == now.current
+        })
     }
 
     /// Starts writing a summary of native tab `id`'s conversation off the window thread, with the
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    fn native_summary_job(&self, id: u64, in_place: bool) -> Result<Job<Result<String, String>>, String> {
+    fn native_summary_job(
+        &self,
+        id: u64,
+        in_place: bool,
+        automatic: bool,
+    ) -> Result<Job<Result<String, String>>, String> {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
         let folder = tab.folder.clone().ok_or("The tab has no folder.")?;
@@ -744,7 +763,7 @@ impl AppState {
             return Err("The demo writes no summary.".into());
         };
         let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
-        let writer = self.native_writer(roots);
+        let writer = Self::native_writer(roots, automatic);
         let own = self.endpoint(&native.endpoint).and_then(|e| config_for(&self.source, &e, &native.model, None));
         Job::start(self.wake_fn(), move |cancel, _| {
             let session = claude_switch_core::sessions::read_transcript(&file)
@@ -755,7 +774,7 @@ impl AppState {
             let redact =
                 own.as_ref().ok().map(|c| claude_switch_agent::redact::Redactor::new(&c.api_key)).unwrap_or_default();
             let data = data.native(in_place).with_parts(false, move |s| redact.text(s).into_owned());
-            writer.write(&data, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
+            writer.write(data, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
         })
         .map_err(|e| e.to_string())
     }
@@ -771,7 +790,7 @@ impl AppState {
             return;
         }
         let basis = self.native_lives.get(&id).map_or(0, |l| l.meter.version.load(Ordering::Relaxed));
-        match self.native_summary_job(id, false) {
+        match self.native_summary_job(id, false, false) {
             Ok(job) => {
                 self.native_lives.entry(id).or_default().handover = Some((job, basis));
                 self.toast("Writing the handover…".into(), Instant::now());
@@ -795,7 +814,7 @@ impl AppState {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id, true) {
+        match self.native_summary_job(id, true, !asked) {
             Ok(job) => {
                 let live = self.native_lives.entry(id).or_default();
                 live.compaction = Some((job, basis));
@@ -944,7 +963,7 @@ impl AppState {
             let tokens = live.meter.tokens.load(Ordering::Relaxed);
             let full = live.meter.full.load(Ordering::Relaxed);
             let point = threshold(prefs.auto_point, window);
-            let at_point = full || point.is_some_and(|p| tokens >= p);
+            let at_point = full || tokens > 0 && point.is_some_and(|p| tokens >= p);
             // The cold-cache rule (the Magic Context research): on a tab whose history is cached
             // between turns (Claude and Codex through the gateway, ChatGPT signed in), an automatic
             // summary may land early, from half the point, once the tab has been idle for its

@@ -9,7 +9,6 @@ use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
 use oi_kit_agent::inference::InferenceRunner;
 use oi_kit_agent::machine::{StateMachine, Step};
-use oi_kit_agent::max_turns::MaxTurnsOperation;
 use oi_kit_agent::operation::Emitter;
 use oi_kit_agent::tool::ToolOperation;
 use oi_kit_agent::tool_approval::{ToolApprovalOperation, confirmation_response_message};
@@ -89,6 +88,7 @@ struct Inner {
     store: Store,
     tools: Arc<Tools>,
     events: Events,
+    budget: Mutex<Arc<Budget>>,
     state: Arc<Mutex<State>>,
     file: Option<Arc<History>>,
     undo: Arc<crate::undo::Undo>,
@@ -263,6 +263,47 @@ impl Events {
     }
 }
 
+/// One account per submitted turn. A permission pause creates a new
+/// machine but uses this same account. A new prompt gets a new account.
+pub(crate) struct Budget {
+    events: Events,
+    calls: std::sync::atomic::AtomicU32,
+    denied: AtomicBool,
+    pub(crate) weak: std::sync::atomic::AtomicU32,
+}
+
+impl std::fmt::Debug for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("turn budget")
+    }
+}
+
+impl Budget {
+    fn new(events: Events) -> Self {
+        Self { events, calls: Default::default(), denied: Default::default(), weak: Default::default() }
+    }
+
+    pub(crate) fn check(&self, limit: u32) -> anyhow::Result<()> {
+        if self.calls.load(Ordering::Acquire) >= limit {
+            self.denied.store(true, Ordering::Release);
+            anyhow::bail!("The turn reached its limit of model calls.");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn calling(&self, limit: u32) -> anyhow::Result<()> {
+        if self.calls.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then(|| n + 1)).is_err() {
+            return self.check(limit);
+        }
+        self.events.push([Event::Calling]);
+        Ok(())
+    }
+
+    pub(crate) fn usage(&self, usage: &ProviderUsage) {
+        self.events.push([Event::OtherUsage(Usage::from_provider(usage))]);
+    }
+}
+
 impl Observer for Events {
     fn usage(&self, usage: &ProviderUsage) {
         // An endpoint that sends no usage still gets an empty record from oi-kit: not a count.
@@ -404,6 +445,7 @@ impl Session {
                 client,
                 store,
                 tools,
+                budget: Mutex::new(Arc::new(Budget::new(events.clone()))),
                 events,
                 state,
                 file,
@@ -844,6 +886,7 @@ impl Inner {
     fn enter(&self, submission: Submission) -> bool {
         match self.store.append(submission.message(submission.prompt.text.clone())) {
             Ok(()) => {
+                *self.budget.lock().unwrap() = Arc::new(Budget::new(self.events.clone()));
                 self.events.push([Event::Taken(submission.id)]);
                 true
             }
@@ -883,9 +926,11 @@ impl Inner {
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
-                if !unsent.is_empty() {
+                if !unsent.is_empty() || !matches!(end, Some(End::Done)) || cancel.is_cancelled() {
                     unsent.extend(state.queue.drain(..).map(Submission::unsent));
-                    self.events.queue(Event::Unsent(unsent));
+                    if !unsent.is_empty() {
+                        self.events.queue(Event::Unsent(unsent));
+                    }
                 }
                 let next = match state.queue.pop_front() {
                     Some(text) if !cancel.is_cancelled() => {
@@ -924,13 +969,15 @@ impl Inner {
     /// One user turn: the machine runs until the model stops, the turn is stopped, or calls wait
     /// for an answer (`None`: the asks are out as events).
     async fn turn(&self, cancel: CancellationToken) -> Option<End> {
+        let budget = self.budget.lock().unwrap().clone();
+        let limit = self.config.max_turns;
         let runner: InferenceRunner<'static, Loaded, crate::store::Effect> =
             InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
                 Arc::new(crate::machine::Preparer {
                     system: self.config.system_prompt.clone(),
                     calling: {
-                        let events = self.events.clone();
-                        Box::new(move || events.push([Event::Calling]))
+                        let budget = budget.clone();
+                        Box::new(move || budget.calling(limit))
                     },
                 }),
             );
@@ -940,6 +987,8 @@ impl Inner {
                 file: file.path().to_owned(),
                 config: self.config.clone(),
                 policy: policy.clone(),
+                budget: budget.clone(),
+                before: Default::default(),
                 usage: self.events.usage.clone(),
                 progress: self.events.parts.clone(),
                 cancel: cancel.clone(),
@@ -978,7 +1027,6 @@ impl Inner {
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
-            Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
             Step::Operation(Arc::new(crate::steer::Steer { take })),
             inference,
         ];
@@ -1007,9 +1055,13 @@ impl Inner {
         let result = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
         drop(emit);
         drop(machine);
+        self.events.parts.finish(&cancel).await;
         let _ = forward.await;
         if cancel.is_cancelled() {
             return Some(End::Stopped);
+        }
+        if budget.denied.load(Ordering::Acquire) {
+            return Some(End::TurnLimit);
         }
         match result {
             Ok(loaded) => {

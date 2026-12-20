@@ -16,6 +16,8 @@ pub enum Event {
     ToolResult { id: String, output: String, is_error: bool },
     /// One model call's token counts.
     Usage(Usage),
+    /// Summary or rejected request. Included in totals, never the live context gauge.
+    OtherUsage(Usage),
     /// The turn is over and the session waits for the next message.
     Idle(End),
     /// Messages returned after stopping or a save failure.

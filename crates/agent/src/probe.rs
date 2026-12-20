@@ -117,11 +117,21 @@ pub fn complete(config: &Config, system: &str, prompt: &str) -> Result<String, S
     let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
     crate::runtime::get().block_on(async {
         let ask = Message::user().with_text(prompt);
-        let (reply, _) = client
-            .provider
-            .complete(&client.model, system, &[ask], &[])
-            .await
-            .map_err(|e| clean(config, &e.to_string()))?;
+        let model = client.model.with_max_tokens(Some(crate::provider::answer_limit(config).min(4096)));
+        let messages = [ask];
+        let complete = client.provider.complete(&model, system, &messages, &[]);
+        let (reply, usage) = if let Some((_, cancel)) = &config.summary {
+            tokio::select! {
+                _=cancel.cancelled()=>return Err("Stopped.".into()),
+                result=complete=>result,
+            }
+        } else {
+            complete.await
+        }
+        .map_err(|e| clean(config, &e.to_string()))?;
+        if let Some((budget, _)) = &config.summary {
+            budget.usage(&usage);
+        }
         Ok(reply.as_concat_text())
     })
 }

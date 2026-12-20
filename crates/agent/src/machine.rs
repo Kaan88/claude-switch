@@ -13,7 +13,7 @@ use crate::store::Loaded;
 pub(crate) struct Preparer {
     pub system: String,
     /// Told that a model call is about to be made.
-    pub calling: Box<dyn Fn() + Send + Sync>,
+    pub calling: Box<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 #[async_trait]
@@ -30,7 +30,7 @@ impl InferenceRequestPreparer<Loaded> for Preparer {
         _conversation: &Conversation,
         input: InferenceInput,
     ) -> Result<PreparedInferenceRequest> {
-        (self.calling)();
+        (self.calling)()?;
         Ok(PreparedInferenceRequest {
             system_prompt: self.system.clone(),
             tools: input.tools,

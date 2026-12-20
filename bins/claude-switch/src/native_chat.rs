@@ -65,8 +65,10 @@ pub struct Meter {
     /// A summary the window wrote and the version it was written from, or why none was, with
     /// whether it is an automatic one, said by its muted line alone. The pane compacts the
     /// session with it at its next drain.
-    pub compacted: Mutex<Option<(bool, Result<(String, u64), String>)>>,
+    pub compacted: Mutex<Option<CompactionResult>>,
 }
+
+type CompactionResult = (bool, Result<(String, u64), String>);
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
 pub type Lister = Arc<dyn Fn() -> Vec<SessionSummary> + Send + Sync>;
@@ -755,24 +757,26 @@ impl Inner {
                 }
             }
             Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
-            Event::Usage(u) => {
-                self.meter.tokens.store(u.input + u.output, std::sync::atomic::Ordering::Relaxed);
+            Event::Usage(u) | Event::OtherUsage(u) => {
                 let context = &mut self.status.panels.context;
-                context.tokens = Some(u.input + u.output);
-                context.limit = self.context_window;
-                context.percent = self
-                    .context_window
-                    .filter(|w| *w > 0)
-                    .map(|w| ((100 * (u.input + u.output)) as f64 / w as f64).round() as u32);
-                // As OpenCode counts a step: input without the cached part, which is apart.
-                context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
-                    input: u.input.saturating_sub(u.cache_read + u.cache_write),
-                    output: u.output,
-                    reasoning: 0,
-                    cache_read: u.cache_read,
-                    cache_write: u.cache_write,
-                });
-                context.step_model = self.status.model.clone();
+                if matches!(e, Event::Usage(_)) {
+                    self.meter.tokens.store(u.input + u.output, std::sync::atomic::Ordering::Relaxed);
+                    context.tokens = Some(u.input + u.output);
+                    context.limit = self.context_window;
+                    context.percent = self
+                        .context_window
+                        .filter(|w| *w > 0)
+                        .map(|w| ((100 * (u.input + u.output)) as f64 / w as f64).round() as u32);
+                    // As OpenCode counts a step: input without the cached part, which is apart.
+                    context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
+                        input: u.input.saturating_sub(u.cache_read + u.cache_write),
+                        output: u.output,
+                        reasoning: 0,
+                        cache_read: u.cache_read,
+                        cache_write: u.cache_write,
+                    });
+                    context.step_model = self.status.model.clone();
+                }
                 // An estimate from the catalogue's prices; once one call is priced, the sum is.
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
                 match claude_switch_agent::probe::estimate_cost(self.session.format(), model, &u) {
@@ -813,12 +817,9 @@ impl Inner {
                 if let Some((message_id, files)) = self.pending_undo.take() {
                     self.stage_undo(message_id, files);
                 }
-                // A failed in-turn compaction has already exhausted its retries.
-                // Don't start the idle writer against the same failed step.
-                let full = matches!(end, End::Failed { kind: Failure::ContextFull, .. });
-                let exhausted = full
-                    || matches!(&end, End::Failed { message, .. } if message.starts_with("Could not write a summary after two attempts"));
-                if exhausted {
+                // Only a completed turn may schedule more work on idle.
+                if !matches!(end, End::Done) {
+                    self.meter.compact.store(false, std::sync::atomic::Ordering::Relaxed);
                     self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);

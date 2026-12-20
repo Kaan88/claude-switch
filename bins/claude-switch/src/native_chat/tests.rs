@@ -695,6 +695,9 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     let (gate, open_gate) = mpsc::channel::<()>();
     let model = FakeModel::start(vec![Reply::Gate(open_gate, Box::new(answer("late")))]);
     let mut pane = open(&model, &dir);
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    meter.tokens.store(250_000, std::sync::atomic::Ordering::Relaxed);
+    meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
     pane.send(1, "msg-1", "Take your time");
     pane.drain();
     assert_eq!(pane.status.run, RunState::Running);
@@ -706,6 +709,8 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     // Stopping until the session says the turn ended, which can be at once.
     assert!(matches!(pane.status.run, RunState::Stopping | RunState::Idle), "{:?}", pane.status.run);
     pane.until("stopped", |p| p.status.run == RunState::Idle);
+    assert_eq!(meter.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(!meter.compact.load(std::sync::atomic::Ordering::Relaxed));
     let held = pane.status.outgoing.iter().find(|o| o.id == "msg-2").map(|o| o.state.clone());
     assert_eq!(held, Some(SendState::Held), "{:?}", pane.status.outgoing);
     assert!(pane.port.send(Command::TakeBack { operation: 3, id: "msg-2".into() }));

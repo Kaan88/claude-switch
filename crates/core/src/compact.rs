@@ -111,7 +111,10 @@ impl Turn {
     }
 }
 
+type Check = dyn Fn() -> Result<(), String> + Send + Sync;
+
 pub struct Handover {
+    checks: Vec<Box<Check>>,
     session: Session,
     parts: Option<parts::Options>,
     summary_only: bool,
@@ -219,6 +222,7 @@ impl Handover {
             goal: None,
             parts: None,
             summary_only: false,
+            checks: Vec::new(),
         })
     }
 
@@ -315,12 +319,25 @@ impl Handover {
         Ok(())
     }
 
+    /// Check each outbound request, including retries and merges. Cached
+    /// results require neither permission nor a model call.
+    pub fn before_request(mut self, check: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Self {
+        self.checks.push(Box::new(check));
+        self
+    }
+
     pub fn make(
         &self,
         focus: &str,
         budget: usize,
         mut summarize: impl FnMut(&str) -> Result<String, String>,
     ) -> Result<String, String> {
+        let mut summarize = |input: &str| {
+            for check in self.checks.iter().rev() {
+                check()?;
+            }
+            summarize(input)
+        };
         let mut cache = parts::Cache::open(self)?;
         let background = self.parts.as_ref().is_some_and(|p| p.background);
         let mut end = 0;

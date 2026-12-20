@@ -59,11 +59,30 @@ fn continues_after_compaction() {
     let model = FakeModel::start(vec![step, says(r#"{"goal":"finish scanning the folder"}"#), says("Complete.")]);
     let end = run(&place, &model, &["--context-window", "272000"], "scan");
     assert_eq!(end.code, Some(0));
-    assert_eq!(end.last()["num_turns"], 2);
+    assert_eq!(end.last()["num_turns"], 3);
+    assert_eq!(end.last()["usage"]["output_tokens"], 20);
     let requests = model.model_requests();
     assert_eq!(requests.len(), 3);
     let wire = requests[2].json()["messages"].to_string();
     assert!(wire.contains("finish scanning the folder") && wire.contains("tool_result"));
+}
+
+#[test]
+fn a_small_window_reserves_room_for_both_answers() {
+    let place = Place::new("small");
+    let step = fake::anthropic_turn(
+        &[],
+        &[Call("scan", "Glob", json!({"pattern":"*.none"}))],
+        fake::Tokens { input: 25_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![step, says(r#"{"goal":"checkpoint"}"#), says("unexpected")]);
+    let end = run(&place, &model, &["--context-window", "48000", "--max-turns", "2"], "scan");
+    assert_eq!(end.last()["subtype"], "error_max_turns");
+    assert_eq!(end.last()["num_turns"], 2);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].json()["max_tokens"].as_u64().unwrap() <= 16_000);
+    assert!(requests[1].json()["max_tokens"].as_u64().unwrap() <= 4096);
 }
 
 #[test]

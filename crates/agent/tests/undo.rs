@@ -239,6 +239,10 @@ fn undo_can_cross_an_appended_compaction() {
     s.stage_undo(&prompts[1], false).unwrap();
     assert!(s.compact("A summary.", s.version()).unwrap_err().contains("undo"));
     s.redo(false).unwrap();
+    // A turn can include private permission records. Undo must preserve
+    // exactly the original visibility of the retained prefix.
+    let original = s.conversation();
+    let at = original.messages().iter().position(|m| m.id.as_ref() == Some(&prompts[1])).unwrap();
     // The marker belongs to the same undo history as the original messages.
     s.compact("A summary.", s.version()).unwrap();
     s.stage_undo(&prompts[0], false).unwrap();
@@ -247,7 +251,7 @@ fn undo_can_cross_an_appended_compaction() {
     s.stage_undo(&prompts[1], false).unwrap();
     s.commit_undo().unwrap();
     assert_eq!(prompt_ids(&s), prompts[..1]);
-    assert!(s.conversation().messages().iter().all(|m| m.is_agent_visible()));
+    assert!(s.conversation().messages() == &original.messages()[..at]);
 }
 
 #[test]

@@ -84,12 +84,12 @@ impl fmt::Debug for Unattended {
     }
 }
 
-/// The smallest `max_tokens` sent: below 32000 the gateway cuts the visible answer at about four
+/// The usual `max_tokens` sent when the window permits: below 32000 the gateway cuts the visible answer at about four
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
 /// The default number of model calls a turn may make before it stops and asks.
-pub const DEFAULT_MAX_TURNS: u32 = 2_000;
+pub const DEFAULT_MAX_TURNS: u32 = 1_000;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -103,8 +103,10 @@ pub struct Config {
     pub context_window: Option<u64>,
     /// In-session summaries between model calls, for file-backed sessions.
     pub compaction: Option<crate::compaction::Policy>,
+    /// Set only on the private copy used by a running summary.
+    pub(crate) summary: Option<(std::sync::Arc<crate::session::Budget>, tokio_util::sync::CancellationToken)>,
     pub effort: Effort,
-    /// Model calls a turn may make before it stops (`MaxTurnsOperation`).
+    /// Model calls a turn may make before it stops.
     pub max_turns: u32,
     /// The tab's folder: where tools run and relative paths resolve.
     pub cwd: PathBuf,
@@ -152,6 +154,7 @@ impl Config {
             model: model.into(),
             context_window: None,
             compaction: None,
+            summary: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),

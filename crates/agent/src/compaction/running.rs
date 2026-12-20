@@ -25,6 +25,8 @@ pub struct Policy {
     point: HardPoint,
     write: Arc<Write>,
     background: bool,
+    refresh: Option<Arc<dyn Fn() -> Policy + Send + Sync>>,
+    current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Policy {
@@ -35,7 +37,31 @@ impl std::fmt::Debug for Policy {
 
 impl Policy {
     pub fn new(point: HardPoint, write: Arc<Write>) -> Self {
-        Self { point, write, background: false }
+        Self { point, write, background: false, refresh: None, current: None }
+    }
+
+    /// The tab retains only the resolver. Read the point before each
+    /// inference and resolve the writer again after reading the history.
+    pub fn live(resolve: impl Fn() -> Policy + Send + Sync + 'static) -> Self {
+        let mut policy = Self::local(Preferences::default());
+        policy.refresh = Some(Arc::new(resolve));
+        policy
+    }
+
+    fn resolve(&self) -> Self {
+        self.refresh.as_ref().map_or_else(|| self.clone(), |f| f())
+    }
+
+    pub fn point(&self) -> HardPoint {
+        self.resolve().point
+    }
+    pub fn prepares_parts(&self) -> bool {
+        self.resolve().background
+    }
+
+    pub fn while_current(mut self, current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.current = Some(Arc::new(current));
+        self
     }
 
     /// Only configured writers whose make() uses Handover's part cache.
@@ -46,11 +72,17 @@ impl Policy {
 
     pub fn write(
         &self,
-        data: &Handover,
+        data: Handover,
         own: Result<&Config, &str>,
         stopped: &dyn Fn() -> bool,
     ) -> Result<String, String> {
-        (self.write)(data, own, stopped)
+        let policy = self.resolve();
+        let data = if let Some(check) = policy.current {
+            data.before_request(move || if check() { Ok(()) } else { Err("Handover settings changed.".into()) })
+        } else {
+            data
+        };
+        (policy.write)(&data, own, stopped)
     }
 
     /// A standalone job never forwards its transcript to another endpoint.
@@ -95,9 +127,17 @@ pub(crate) struct Progress {
     writing: AtomicBool,
     scanned: AtomicU64,
     closed: AtomicBool,
+    pending: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Progress {
+    pub async fn finish(&self, cancel: &CancellationToken) {
+        let task = self.pending.lock().unwrap().take();
+        if let Some(task) = task {
+            tokio::select! {_=task=>{},_=cancel.cancelled()=>{}}
+        }
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
     }
@@ -112,13 +152,33 @@ pub(crate) struct Running {
     pub usage: Arc<AtomicU64>,
     pub cancel: CancellationToken,
     pub retried: AtomicBool,
+    pub budget: Arc<crate::session::Budget>,
+    pub before: AtomicU64,
 }
 
 impl Running {
+    fn writer_config(&self) -> Config {
+        let mut config = self.config.clone();
+        config.summary = Some((self.budget.clone(), self.cancel.clone()));
+        config
+    }
+
+    fn evidence(data: Handover, config: &Config, background: bool) -> Handover {
+        let redact = crate::redact::Redactor::new(&config.api_key);
+        let (budget, cancel) = config.summary.clone().expect("running writer");
+        let limit = config.max_turns;
+        data.native(true).with_parts(background, move |s| redact.text(s).into_owned()).before_request(move || {
+            if cancel.is_cancelled() {
+                return Err("Stopped.".into());
+            }
+            budget.calling(limit).map_err(|e| e.to_string())
+        })
+    }
+
     // Check only after substantial growth. Reading, filtering, consent,
     // writing and locking all happen off the inference thread.
     fn prepare_parts(&self, used: u64) {
-        if !self.policy.background || used < 32_000 || self.progress.writing.load(Ordering::Acquire) {
+        if !self.policy.prepares_parts() || used < 32_000 || self.progress.writing.load(Ordering::Acquire) {
             return;
         }
         let Ok(info) = self.file.metadata() else { return };
@@ -130,8 +190,8 @@ impl Running {
         }
         self.progress.scanned.store(size, Ordering::Relaxed);
         let (file, policy, config, cancel, progress) =
-            (self.file.clone(), self.policy.clone(), self.config.clone(), self.cancel.clone(), self.progress.clone());
-        tokio::task::spawn_blocking(move || {
+            (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone(), self.progress.clone());
+        let task = tokio::task::spawn_blocking(move || {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
             if !stopped()
                 && let Some(session) = claude_switch_core::sessions::read_transcript(&file)
@@ -139,9 +199,8 @@ impl Running {
                 && data.has_finished_part()
                 && !stopped()
             {
-                let redact = crate::redact::Redactor::new(&config.api_key);
-                let data = data.native(true).with_parts(true, move |s| redact.text(s).into_owned());
-                if policy.write(&data, Ok(&config), &stopped).is_err() && !stopped() {
+                let data = Self::evidence(data, &config, true);
+                if policy.prepares_parts() && policy.write(data, Ok(&config), &stopped).is_err() && !stopped() {
                     // Never turn a failing background writer into a retry loop.
                     // Foreground compaction still has its normal retry.
                     progress.scanned.store(u64::MAX, Ordering::Relaxed);
@@ -149,15 +208,17 @@ impl Running {
             }
             progress.writing.store(false, Ordering::Release);
         });
+        *self.progress.pending.lock().unwrap() = Some(task);
     }
 
-    async fn summarize(&self, conversation: &Conversation) -> Result<OperationResult<Effect>> {
+    async fn summarize(&self, conversation: &Conversation, before: u64) -> Result<OperationResult<Effect>> {
         for attempt in 0..2 {
+            self.budget.check(self.config.max_turns)?;
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             let (file, policy, config, cancel) =
-                (self.file.clone(), self.policy.clone(), self.config.clone(), self.cancel.clone());
+                (self.file.clone(), self.policy.clone(), self.writer_config(), self.cancel.clone());
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)?;
@@ -165,15 +226,15 @@ impl Running {
                 if stopped() {
                     return None;
                 }
-                let redact = crate::redact::Redactor::new(&config.api_key);
-                let data = data.native(true).with_parts(false, move |s| redact.text(s).into_owned());
-                policy.write(&data, Ok(&config), &stopped).ok()
+                let data = Self::evidence(data, &config, false);
+                policy.write(data, Ok(&config), &stopped).ok()
             })
             .await;
             if let Ok(Some(summary)) = result
                 && !summary.trim().is_empty()
             {
                 let note = super::marker(conversation, &summary, &self.config);
+                self.before.store(before, Ordering::Release);
                 self.usage.store(0, Ordering::Relaxed);
                 return applied([Effect::from(note)]);
             }
@@ -208,6 +269,12 @@ impl Inference<Loaded, Effect> for Running {
         input: InferenceInput,
         emit: &Emitter,
     ) -> Result<OperationResult<Effect>> {
+        self.budget.check(self.config.max_turns)?;
+        if self.budget.weak.load(Ordering::Acquire) >= 2 {
+            bail!(
+                "Two summaries in a row freed less than a quarter of the context window. Shorten the fixed instructions or choose a larger window."
+            );
+        }
         let messages = c.messages();
         let start = messages.iter().rposition(|m| m.is_compaction_summary()).unwrap_or(0);
         let visible = &messages[start..];
@@ -216,7 +283,7 @@ impl Inference<Loaded, Effect> for Running {
         let used = self.usage.load(Ordering::Relaxed);
         if !self.retried.load(Ordering::Relaxed)
             && visible.iter().rev().find(|m| !m.metadata.steer).is_some_and(Message::is_tool_response)
-            && let Some(point) = running_point(self.policy.point, window)
+            && let Some(point) = running_point(self.policy.point(), window)
         {
             let extra = if used == 0 {
                 visible.len()
@@ -225,7 +292,7 @@ impl Inference<Loaded, Effect> for Running {
             };
             let bytes: usize = visible[visible.len() - extra..].iter().map(super::weight).sum();
             if used.saturating_add(bytes as u64 / 3) >= point {
-                return self.summarize(c).await;
+                return self.summarize(c, used.saturating_add(bytes as u64 / 3)).await;
             }
         }
         if !self.retried.load(Ordering::Relaxed) {
@@ -236,6 +303,33 @@ impl Inference<Loaded, Effect> for Running {
         // Only retry a rejected request, never a partial stream (which may
         // already have advertised a tool). Keep the failed request out of history.
         if let OperationResult::Applied(step) = &mut result {
+            let usage = step.effects.iter().find_map(|e| match e {
+                Effect::Usage(u) => Some(u.clone()),
+                _ => None,
+            });
+            // Compare the first new input with the pre-compaction context.
+            // Counting the new output here would penalize useful work.
+            let before = self.before.swap(0, Ordering::AcqRel);
+            if before > 0
+                && let Some(window) = window
+            {
+                let after = usage
+                    .as_ref()
+                    .and_then(|u| u.usage.input_tokens)
+                    .filter(|n| *n > 0)
+                    .map(|n| n as u64)
+                    .unwrap_or_else(|| {
+                        (self.config.system_prompt.len()
+                            + projected.as_ref().unwrap_or(c).messages().iter().map(super::weight).sum::<usize>())
+                            as u64
+                            / 3
+                    });
+                if before.saturating_sub(after) < window.div_ceil(4) {
+                    self.budget.weak.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    self.budget.weak.store(0, Ordering::Release);
+                }
+            }
             let mut appended = step.effects.iter_mut().filter_map(|e| match e {
                 Effect::Conversation(ConversationEffect::AppendMessage(m)) => Some(m),
                 _ => None,
@@ -245,7 +339,10 @@ impl Inference<Loaded, Effect> for Running {
                 && m.error_kind() == Some(MessageErrorKind::ContextLengthExceeded)
             {
                 if !self.retried.swap(true, Ordering::Relaxed) {
-                    return self.summarize(c).await;
+                    if let Some(u) = usage {
+                        self.budget.usage(&u);
+                    }
+                    return self.summarize(c, window.unwrap_or(used)).await;
                 }
                 *m = Message::assistant().with_error(
                     MessageErrorKind::ContextLengthExceeded,
