@@ -24,3 +24,6 @@ pub(crate) fn loader(roots: &Roots, endpoint: &Endpoint) -> KeyLoader {
         })
     })
 }
+
+#[cfg(test)]
+mod tests;
