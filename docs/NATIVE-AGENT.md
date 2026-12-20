@@ -44,6 +44,7 @@ skills, and the tools of the tab's MCP servers.
   headless agent declines calls that need approval. On Linux, a sandboxed command can change
   the permissions of files you own outside the project. Landlock still blocks writes to their
   contents.
+- Git keeps its configured SSH command. Native Bash adds BatchMode to recognized OpenSSH commands inherited through GIT_SSH_COMMAND.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through

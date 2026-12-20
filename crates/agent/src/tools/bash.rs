@@ -162,8 +162,11 @@ pub(crate) fn prepared(
         ("GCM_INTERACTIVE", "never"),
         ("GH_PROMPT_DISABLED", "1"),
         ("SSH_ASKPASS_REQUIRE", "never"),
-        ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+        ("SSH_ASKPASS", "false"),
     ]);
+    if let Some(ssh) = super::git_ssh::batch_command(env_remove) {
+        cmd.env("GIT_SSH_COMMAND", ssh);
+    }
     match sandbox {
         Some(s) => crate::sandbox::command(s, cmd),
         None => Ok(cmd),

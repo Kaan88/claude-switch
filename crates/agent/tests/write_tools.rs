@@ -175,7 +175,7 @@ fn bash_shows_both_ends_and_read_opens_the_private_full_output() {
 fn bash_runs_with_unattended_tool_settings() {
     let t = Tree::new("bash-unattended");
     let cmd = if cfg!(windows) {
-        "if ($env:GIT_PAGER -ne 'cat' -or $env:GIT_EDITOR -ne 'false' -or $env:GIT_TERMINAL_PROMPT -ne '0' -or $env:GIT_SSH_COMMAND -notmatch 'BatchMode=yes') { exit 3 }; Read-Host 'value'"
+        "if ($env:GIT_PAGER -ne 'cat' -or $env:GIT_EDITOR -ne 'false' -or $env:GIT_TERMINAL_PROMPT -ne '0') { exit 3 }; Read-Host 'value'"
     } else {
         "test \"$GIT_PAGER:$GIT_EDITOR:$GIT_TERMINAL_PROMPT:$SSH_ASKPASS_REQUIRE\" = cat:false:0:never || exit 3; IFS= read -r value"
     };
@@ -190,6 +190,44 @@ fn bash_runs_with_unattended_tool_settings() {
     let events = settle(&session, &wake);
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult { output, is_error: true, .. }
         if output.contains("Exit code 1") && (output.contains("without interactive input") || output.contains("NonInteractive")))));
+}
+
+#[test]
+fn bash_keeps_configured_git_ssh_options_while_disabling_prompts() {
+    let t = Tree::new("git-ssh");
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git").args(args).current_dir(&t.0).status().unwrap();
+        assert!(result.success(), "Git config setup failed");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "core.sshCommand", "ssh -F fixture.conf"]);
+    let cmd = if cfg!(windows) {
+        "if (!$env:GIT_SSH_COMMAND -and $env:SSH_ASKPASS_REQUIRE -eq 'never' -and (git config --get core.sshCommand) -eq 'ssh -F fixture.conf') { echo configured } else { exit 3 }"
+    } else {
+        "test -z \"$GIT_SSH_COMMAND\" && test \"$SSH_ASKPASS_REQUIRE\" = never && test \"$(git config --get core.sshCommand)\" = 'ssh -F fixture.conf' && echo configured"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("ssh-check", "Bash", json!({"command": cmd}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (tx, wake) = mpsc::channel();
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = t.0.clone();
+    config.shell_env_remove.extend(["GIT_SSH_COMMAND".into(), "GIT_SSH_VARIANT".into()]);
+    let session = Session::open(
+        "ssh",
+        config,
+        Conversation::empty(),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    session.send("Check a Git SSH fixture");
+    settle(&session, &wake);
+    session.answer("ssh-check", Answer::Once);
+    assert!(settle(&session, &wake).iter().any(|event| matches!(event,
+        Event::ToolResult { output, is_error: false, .. } if output.trim() == "configured")));
 }
 
 #[test]

@@ -22,6 +22,7 @@ mod capture_budget;
 mod capture_space;
 mod edit;
 pub mod fetch;
+mod git_ssh;
 mod glob;
 mod grep;
 pub mod question;
