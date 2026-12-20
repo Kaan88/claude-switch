@@ -1336,7 +1336,8 @@ impl AppState {
                         }
                     }
                 }
-                HostAction::NativeAction(item) => self.goal_chosen(tab_id, item),
+                HostAction::NativeAction(item) if item <= 2 => self.goal_chosen(tab_id, item),
+                HostAction::NativeAction(item) => self.choose_native_limit(tab_id, item, now),
                 HostAction::ReviewWork => {
                     if self.tabs.get(tab_id).is_some_and(|tab| tab.can_review_work()) {
                         self.review_opencode_work(tab_id);

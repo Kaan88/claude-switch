@@ -62,7 +62,7 @@ pub(super) struct Line {
     pub tone: Tone,
 }
 
-pub(super) fn local_hm(seconds: i64) -> String {
+pub(crate) fn local_hm(seconds: i64) -> String {
     let time = crate::local_clock::at(seconds);
     format!("{:02}:{:02}", time.hour, time.minute)
 }

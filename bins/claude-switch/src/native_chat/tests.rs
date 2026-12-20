@@ -1002,6 +1002,30 @@ fn a_native_pane_draws_empty_and_with_an_ask() {
         ChatPane::drain(&mut pane, Instant::now());
         assert!(pane.status().native_goal.is_some());
         draw(&mut pane, pal, &format!("goal-{theme}"));
+        let reset = limit::now() + 3600;
+        let exhausted = FakeModel::start(vec![usage_stop(Some(reset))]);
+        let (port, woke) = open_port(&exhausted, &dir);
+        let meter = port.inner.lock().unwrap().meter.clone();
+        let config = Config::new(Format::Anthropic, &exhausted.url, Secret::default(), "sonnet");
+        *meter.limit.lock().unwrap() =
+            limit::Limit::open(&config, &limit_tab(), &port.inner.lock().unwrap().session, true);
+        port.send(Command::Send { operation: 1, id: "msg-1".into(), text: "Check the changes".into() });
+        let mut pane = OpenCodePane::with_attach(Box::new(port), attach.clone(), Default::default());
+        pane.set_native();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            ChatPane::drain(&mut pane, Instant::now());
+            if pane.status().native_limit.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no usage notice");
+            let _ = woke.recv_timeout(Duration::from_millis(100));
+        }
+        assert!(pane.status().native_limit.as_ref().unwrap().time.is_some());
+        draw(&mut pane, pal, &format!("limit-{theme}"));
+        meter.limit.lock().unwrap().choose(limit::ARM);
+        ChatPane::drain(&mut pane, Instant::now());
+        draw(&mut pane, pal, &format!("scheduled-{theme}"));
 
         let (port, woke) = open_port(&model, &dir);
         let _ = port.send(Command::Send { operation: 1, id: "msg-1".into(), text: "Change the old line".into() });
@@ -1185,4 +1209,95 @@ fn native_goal_waits_for_permission_and_stop_pauses_it() {
     p.until("stopped", |p| p.status.run == RunState::Idle);
     assert!(!p.status.native_goal.unwrap().active);
     assert!(reviewer.model_requests().is_empty());
+}
+
+fn usage_stop(reset: Option<i64>) -> Reply {
+    Reply::status(402, json!({"error":{"type":"billing_error","message":"Usage limit reached","resets_at":reset}}))
+}
+
+fn limit_tab() -> crate::native_chat_tab::NativeTab {
+    crate::native_chat_tab::NativeTab {
+        session: "ses_test".into(),
+        endpoint: "test".into(),
+        model: "sonnet".into(),
+        auto: false,
+        network: false,
+        edits: false,
+        effort: None,
+        scheduled: None,
+    }
+}
+
+#[test]
+fn native_limit_needs_a_choice_and_the_same_saved_tab_and_account() {
+    let dir = tempfile_dir("usage");
+    let file = dir.join("ses_test.jsonl");
+    let at = limit::now() + 3600;
+    let model = FakeModel::start(vec![usage_stop(Some(at)), answer("done"), answer("title")]);
+    let mut native = limit_tab();
+    let open = |tab: &crate::native_chat_tab::NativeTab, key: &str| {
+        let (tx, woke) = mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(key), "sonnet");
+        config.cwd = dir.clone();
+        config.system_prompt = "Test".into();
+        let session = Session::open_file(tab.session.clone(), config.clone(), &file, wake.clone()).unwrap();
+        let meter = Arc::new(Meter::default());
+        *meter.limit.lock().unwrap() = limit::Limit::open(&config, tab, &session, false);
+        let model_ref = ModelRef { provider: tab.endpoint.clone(), id: tab.model.clone(), variant: None };
+        let port = NativePort::new(session, model_ref, None, meter.clone(), wake);
+        (Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 }, meter)
+    };
+    let (mut p, meter) = open(&native, "first");
+    p.send(1, "msg-1", "check");
+    p.until("offer", |p| p.status.native_limit.is_some());
+    assert!(p.status.native_limit.as_ref().unwrap().time.is_some());
+    assert!(!meter.limit.lock().unwrap().due(Instant::now(), at + 1));
+    assert_eq!(model.model_requests().len(), 1);
+    meter.limit.lock().unwrap().choose(limit::ARM);
+    native.scheduled = meter.limit.lock().unwrap().scheduled.clone();
+    assert!(native.scheduled.is_some());
+    drop(p);
+    let mut another = native.clone();
+    another.session = "ses_another".into();
+    let (_, other) = open(&another, "first");
+    assert!(other.limit.lock().unwrap().scheduled.is_none());
+    let (_, anonymous) = open(&native, "");
+    assert!(anonymous.limit.lock().unwrap().scheduled.is_none());
+    let (_, cancel) = open(&native, "first");
+    cancel.limit.lock().unwrap().choose(limit::CANCEL);
+    assert!(!cancel.limit.lock().unwrap().due(Instant::now(), at + 1));
+    let (_, wrong) = open(&native, "changed");
+    assert!(wrong.limit.lock().unwrap().scheduled.is_none());
+    let (mut p, meter) = open(&native, "first");
+    p.drain();
+    assert!(p.status.native_limit.as_ref().is_some_and(|l| l.armed));
+    {
+        let mut l = meter.limit.lock().unwrap();
+        assert!(!l.due(Instant::now(), at - 1));
+        assert!(l.due(Instant::now(), at));
+        l.ready = true;
+    }
+    p.until("continued", |p| p.status.native_limit.is_none() && p.status.title.is_some());
+    assert_eq!(model.model_requests().len(), 3);
+    drop(p);
+    let (_, stale) = open(&native, "first");
+    assert!(stale.limit.lock().unwrap().scheduled.is_none());
+}
+
+#[test]
+fn native_limit_without_reset_can_only_retry() {
+    let model = FakeModel::start(vec![usage_stop(None), answer("done")]);
+    let mut p = open(&model, &tempfile_dir("retry"));
+    p.send(1, "msg-1", "check");
+    p.until("offer", |p| p.status.native_limit.is_some());
+    assert_eq!(p.status.native_limit.as_ref().unwrap().time, None);
+    let meter = p.port.inner.lock().unwrap().meter.clone();
+    meter.limit.lock().unwrap().choose(limit::ARM);
+    assert!(meter.limit.lock().unwrap().scheduled.is_none());
+    meter.limit.lock().unwrap().choose(limit::TRY);
+    p.until("retried", |p| p.status.native_limit.is_none() && p.status.run == RunState::Idle);
+    assert_eq!(model.model_requests().len(), 2);
 }

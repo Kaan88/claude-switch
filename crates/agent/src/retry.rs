@@ -23,6 +23,7 @@ type Told = Arc<dyn Fn(Retry) + Send + Sync>;
 tokio::task_local! {
     /// The session whose turn the running task is.
     static TOLD: Told;
+    static RESET: std::cell::RefCell<Option<String>>;
 }
 
 /// Turns it on for the process: from now on a session's retries come as [`crate::Event::Retry`], in
@@ -31,9 +32,41 @@ pub fn listen() -> bool {
     tracing::subscriber::set_global_default(Listener).is_ok()
 }
 
+pub(crate) fn new_call() {
+    let _ = RESET.try_with(|r| r.take());
+}
+
 /// Runs a turn with `told` hearing of its retries.
-pub(crate) async fn telling<T>(told: Told, turn: impl Future<Output = T>) -> T {
-    TOLD.scope(told, turn).await
+pub(crate) async fn telling<T>(told: Told, turn: impl Future<Output = T>) -> (T, Option<String>) {
+    use tracing::instrument::WithSubscriber;
+    RESET
+        .scope(Default::default(), async {
+            let result = TOLD.scope(told, turn.with_subscriber(Listener)).await;
+            (result, RESET.with(|r| r.take()))
+        })
+        .await
+}
+
+// oi-kit alpha.16 keeps only error.message when it maps an HTTP error.
+// Its diagnostic is the last place the other fields are available. The
+// turn-local subscriber writes nothing and keeps only a reset timestamp.
+const HTTP: &str = "oi_kit_providers::http_status";
+fn reset_field(line: &str) -> Option<String> {
+    if !line.starts_with("Provider request failed with status: 402 ")
+        && !line.starts_with("Provider request failed with status: 429 ")
+    {
+        return None;
+    }
+    let payload = line.split_once("Payload: ")?.1.split_once(". Returning error:")?.0;
+    for name in ["resets_at", "reset_at", "resetAt", "resetsAt", "reset_time"] {
+        let Some((_, value)) = payload.split_once(&format!("{name:?}: ")) else { continue };
+        let raw = value.strip_prefix("Number(").or_else(|| value.strip_prefix("String(\""))?;
+        let stamp = raw.split([')', '"']).next()?;
+        if (10..=40).contains(&stamp.len()) && stamp.bytes().all(|c| c.is_ascii_digit() || b"-+:TZ.".contains(&c)) {
+            return Some(stamp.into());
+        }
+    }
+    None
 }
 
 struct Listener;
@@ -54,7 +87,7 @@ impl Visit for Message {
 
 impl Subscriber for Listener {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.is_event() && metadata.target() == TARGET && *metadata.level() == Level::WARN
+        metadata.is_event() && matches!(metadata.target(), TARGET | HTTP) && *metadata.level() == Level::WARN
     }
     fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
         span::Id::from_u64(1)
@@ -64,6 +97,10 @@ impl Subscriber for Listener {
     fn event(&self, event: &Event<'_>) {
         let mut message = Message::default();
         event.record(&mut message);
+        if event.metadata().target() == HTTP {
+            let _ = RESET.try_with(|r| r.replace(reset_field(&message.0)));
+            return;
+        }
         if let Some(retry) = parse(&message.0) {
             let _ = TOLD.try_with(|told| told(retry));
         }

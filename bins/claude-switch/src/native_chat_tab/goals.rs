@@ -41,6 +41,7 @@ impl AppState {
                     return;
                 }
             };
+            live.meter.limit.lock().unwrap().clear();
             *live.meter.goal.lock().unwrap() = Some(Goal::start(&text, self.config.chat.goal_nudges, reviewer));
             self.marks.set_native_goal(&native.session, &text)
         } else {

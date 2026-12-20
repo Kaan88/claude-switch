@@ -355,6 +355,7 @@ pub fn revoke(revoke_url: &str, grant: &Grant) -> Result<(), String> {
 /// A signed-in account as a request's credentials: the access token, refreshed shortly before it
 /// ends (one refresh at a time), each new grant handed to `save`.
 pub struct Signed {
+    account: Option<String>,
     grant: tokio::sync::Mutex<Grant>,
     token_url: String,
     save: Box<dyn Fn(&Grant) + Send + Sync>,
@@ -372,7 +373,13 @@ impl std::fmt::Debug for Signed {
 
 impl Signed {
     pub fn new(grant: Grant, token_url: String, save: impl Fn(&Grant) + Send + Sync + 'static) -> Arc<Signed> {
+        let account = grant.id_token.as_deref().and_then(|token| {
+            let c = claims(token);
+            let sub = c["sub"].as_str()?;
+            Some(format!("{}:{}", sub, c["https://api.openai.com/auth"]["chatgpt_account_id"].as_str().unwrap_or("")))
+        });
         Arc::new(Signed {
+            account,
             grant: tokio::sync::Mutex::new(grant),
             token_url,
             save: Box::new(save),
@@ -384,6 +391,11 @@ impl Signed {
     /// refresh under way is not kept.
     pub fn end(&self) {
         self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stable across refreshes, unavailable after sign-out.
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref().filter(|_| !self.is_ended())
     }
 
     pub fn is_ended(&self) -> bool {

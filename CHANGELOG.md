@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When a native account reaches its usage limit, choose Try again or schedule one continuation for the reported reset time. A restored tab keeps that choice only on the same account.
+
 - Set a goal from a native tab’s menu. A separate reviewer checks each result and the tab continues until the goal is met, blocked, paused or at its limit.
 
 - Native tabs can continue a subagent with its earlier conversation and run it in the background. Stop also stops subagents.

@@ -1905,6 +1905,25 @@ pub(super) fn state_infobar(status: &Status) -> Option<InfoBar> {
                     ActionKind::Accent,
                 ));
             }
+            if let Some(line) = &status.native_limit {
+                use crate::native_chat::limit::{ARM, CANCEL, TRY};
+                let bar = InfoBar::new(Severity::Warning, "Usage limit", "").closable(false).side_actions(true);
+                if let Some(time) = &line.time {
+                    if line.armed {
+                        return Some(
+                            InfoBar::new(Severity::Info, "Usage limit", format!("Will continue at {time}"))
+                                .closable(false)
+                                .side_actions(true)
+                                .action_with(NATIVE + CANCEL, "Cancel", ActionKind::Secondary),
+                        );
+                    }
+                    return Some(
+                        bar.action_with(NATIVE + ARM, format!("Continue at {time}"), ActionKind::Secondary)
+                            .action_with(NATIVE + TRY, "Try again", ActionKind::Secondary),
+                    );
+                }
+                return Some(bar.action_with(NATIVE + TRY, "Try again", ActionKind::Secondary));
+            }
             if let Some(goal) = &status.native_goal {
                 return Some(
                     InfoBar::new(Severity::Info, &goal.title, &goal.detail)

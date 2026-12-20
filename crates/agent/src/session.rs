@@ -812,8 +812,15 @@ impl Session {
         crate::shown::shown(&self.inner.store.snapshot())
     }
 
-    /// A number that changes whenever the conversation does, so the window rebuilds its view
-    /// only then.
+    /// Position and creation time of a terminal usage failure, for restoring a scheduled retry.
+    pub fn last_usage_stop(&self) -> Option<(usize, i64)> {
+        let history = self.inner.store.snapshot();
+        let last = history.messages().last()?;
+        matches!(event::end_of(Some(last)), End::Failed { kind: event::Failure::Exhausted, .. })
+            .then_some((history.messages().len(), last.created))
+    }
+
+    /// Changes whenever the conversation does.
     pub fn version(&self) -> u64 {
         self.inner.store.version()
     }
@@ -1036,7 +1043,10 @@ impl Inner {
                     system: self.config.system_prompt.clone(),
                     calling: {
                         let events = self.events.clone();
-                        Box::new(move || events.push([Event::Calling]))
+                        Box::new(move || {
+                            crate::retry::new_call();
+                            events.push([Event::Calling])
+                        })
                     },
                 }),
             );
@@ -1099,7 +1109,7 @@ impl Inner {
         }));
         let retried = self.events.clone();
         let retried = Arc::new(move |r| retried.push([Event::Retry(r)]));
-        let result = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
+        let (result, reset) = crate::retry::telling(retried, machine.run(&self.store, &self.id, &emit)).await;
         drop(emit);
         drop(machine);
         let _ = forward.await;
@@ -1123,7 +1133,13 @@ impl Inner {
                     self.events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
                     return None;
                 }
-                Some(event::end_of(conversation.last()))
+                let mut end = event::end_of(conversation.last());
+                if let End::Failed { kind: event::Failure::Exhausted, message } = &mut end
+                    && let Some(at) = reset
+                {
+                    *message = format!("Usage limit reached. Reset at {at}");
+                }
+                Some(end)
             }
             Err(e) => Some(End::Failed { kind: event::Failure::Other, message: e.to_string() }),
         }

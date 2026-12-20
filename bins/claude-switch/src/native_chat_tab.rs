@@ -3,6 +3,7 @@
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
 mod goals;
+mod limits;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +56,7 @@ pub(crate) type Lives = HashMap<u64, Live>;
 /// What a native tab runs on, kept in its saved row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeTab {
+    pub(crate) scheduled: Option<crate::native_chat::limit::Scheduled>,
     pub session: String,
     /// The endpoint's name in Settings › Native agent.
     pub endpoint: String,
@@ -270,8 +272,13 @@ impl AppState {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
-        let native =
-            NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
+        let native = NativeTab {
+            scheduled: None,
+            endpoint: endpoint.name.clone(),
+            model: m.id.clone(),
+            effort: m.variant.clone(),
+            ..old
+        };
         let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
@@ -438,6 +445,7 @@ impl AppState {
                 let (endpoint, model) =
                     default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?;
                 NativeTab {
+                    scheduled: None,
                     session: crate::opencode_chat::new_session_id(),
                     endpoint,
                     model,
@@ -487,6 +495,7 @@ impl AppState {
             .or_else(|| endpoints.iter().find_map(|e| Some((e, e.models.first()?.id.clone()))))
             .ok_or("No endpoint of Settings › Native agent has a model read.")?;
         let native = NativeTab {
+            scheduled: None,
             session,
             endpoint: endpoint.name.clone(),
             model,
@@ -509,7 +518,7 @@ impl AppState {
         let (Some(folder), Some(native)) = (tab.folder.clone(), tab.native.clone()) else { return };
         let opened = match target {
             None => {
-                let fresh = NativeTab { session: crate::opencode_chat::new_session_id(), ..native };
+                let fresh = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..native };
                 self.open_native_agent_tab(&folder, Some(fresh), None)
             }
             Some(target) => {
@@ -615,6 +624,8 @@ impl AppState {
         let model =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let meter = Arc::new(crate::native_chat::Meter::default());
+        *meter.limit.lock().unwrap() =
+            crate::native_chat::limit::Limit::open(&config, native, &session, self.source.is_demo());
         *meter.goal.lock().unwrap() = self.marks.goal(&native.session).map(crate::native_chat::goal::Goal::restored);
         let port =
             crate::native_chat::NativePort::new(session, model, config.context_window, meter.clone(), wake.clone())
@@ -874,7 +885,7 @@ impl AppState {
     fn continue_native_here(&mut self, id: u64, text: String) -> Result<(), String> {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
-        let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
+        let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
         let (pane, meter, rules) = self.native_pane(&folder, &native, Some(text.into()), true)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
@@ -892,6 +903,7 @@ impl AppState {
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.keep_native_always();
         self.switch_native_models();
+        self.check_native_limits(now);
         self.allow_native_mcp();
         let prefs = &self.config.compact;
         let cold = self.config.native_agent.cold_wait();
@@ -985,7 +997,10 @@ impl AppState {
 
     /// When a native tab waiting for its cache to go cold reaches it, so the window wakes then.
     pub(crate) fn native_cold_deadline(&self) -> Option<Instant> {
-        self.native_lives.values().filter_map(|l| l.cold_at).min()
+        self.native_lives
+            .values()
+            .filter_map(|l| l.cold_at.into_iter().chain(l.meter.limit.lock().unwrap().deadline).min())
+            .min()
     }
 
     fn show_native_tab(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>, native: NativeTab) -> u64 {

@@ -92,6 +92,7 @@ fn a_native_row_reopens_its_conversation_from_the_history_file() {
     st.source = Source::Real(roots);
     st.config.native_agent.endpoints = vec![endpoint(&model.url)];
     let saved = NativeTab {
+        scheduled: None,
         session: "ses_native_saved".into(),
         endpoint: "Claude".into(),
         model: "sonnet".into(),
@@ -120,6 +121,7 @@ fn a_row_whose_endpoint_is_gone_says_so() {
     let mut st = AppState::new(Source::Demo, None, Default::default());
     let dir = folder("gone");
     let saved = NativeTab {
+        scheduled: None,
         session: "ses_x".into(),
         endpoint: "Removed".into(),
         model: "m".into(),
@@ -630,4 +632,38 @@ fn native_goal_menu_edit_pause_restore_clear() {
     st.clear_goal(id);
     assert!(st.marks.goal(&native.session).is_none());
     assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn native_limit_is_saved_only_in_the_tab_that_chose_it_and_cancel_clears_it() {
+    use crate::native_chat::limit;
+    let reset = limit::now() + 3600;
+    let model = FakeModel::start(vec![fake::Reply::status(
+        402,
+        serde_json::json!({"error":{"type":"billing_error","message":format!("Usage limit reached. Reset at {reset}")}}),
+    )]);
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    let dir = folder("limit");
+    let first = st.open_native_agent_tab(&dir, None, None).unwrap();
+    let second = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.set_goal(Instant::now(), first, "Check the project");
+    wait(&mut st, "limit", |st| !st.native_goal_active(first));
+    let saved = |st: &AppState| {
+        crate::resume_tabs::native_rows(&crate::resume_tabs::saved_text(&st.tabs))
+            .into_iter()
+            .filter(|(_, _, n)| n.scheduled.is_some())
+            .map(|(_, _, n)| n.session)
+            .collect::<Vec<_>>()
+    };
+    assert!(saved(&st).is_empty());
+    st.choose_native_limit(second, limit::ARM, Instant::now());
+    assert!(saved(&st).is_empty());
+    st.choose_native_limit(first, limit::ARM, Instant::now());
+    assert_eq!(saved(&st), [st.tabs.get(first).unwrap().native.as_ref().unwrap().session.clone()]);
+    assert!(st.native_cold_deadline().is_some());
+    st.choose_native_limit(first, limit::CANCEL, Instant::now());
+    assert!(saved(&st).is_empty());
+    assert!(st.native_cold_deadline().is_none());
+    assert_eq!(model.model_requests().len(), 1);
 }

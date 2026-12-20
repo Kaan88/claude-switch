@@ -34,6 +34,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod goal;
+pub(crate) mod limit;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -41,6 +42,7 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// ended, for the handover point (N8).
 #[derive(Default)]
 pub struct Meter {
+    pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
@@ -333,6 +335,7 @@ impl Inner {
     }
 
     fn send_text(&mut self, id: String, text: PromptText) {
+        self.meter.limit.lock().unwrap().clear();
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
@@ -747,6 +750,7 @@ impl Inner {
     }
 
     fn stop(&mut self) {
+        self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");
         }
@@ -846,7 +850,10 @@ impl Inner {
                             Failure::ContextFull => {
                                 "The conversation no longer fits the model. Hand it over to a new tab.".to_owned()
                             }
-                            Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
+                            Failure::Exhausted => {
+                                self.exhausted(&message);
+                                "This account is out of usage for now.".to_owned()
+                            }
                             Failure::Other => message.chars().take(300).collect(),
                         };
                         self.notice(&text);
@@ -925,7 +932,8 @@ impl Inner {
         let idle = self.status.run == RunState::Idle
             && self.status.asks.is_empty()
             && !self.status.panels.children.iter().any(|c| c.state.active());
-        self.advance_goal(idle);
+        self.advance_limit(idle);
+        self.advance_goal(idle && self.status.run == RunState::Idle && self.status.native_limit.is_none());
         let idle =
             idle && self.status.run == RunState::Idle && !self.status.native_goal.as_ref().is_some_and(|g| g.active);
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
@@ -972,6 +980,7 @@ impl Inner {
     /// Undo to prompt `message_id`: a turn that runs is stopped first, and the undo is staged
     /// once it is over.
     fn stage_undo(&mut self, message_id: String, files: bool) {
+        self.meter.limit.lock().unwrap().clear();
         if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
             goal.pause("Paused");
         }

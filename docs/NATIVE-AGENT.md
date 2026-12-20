@@ -95,6 +95,14 @@ Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the ta
 
 **Settings › Native agent › Goal reviewer** defaults to the tab's model. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
 
+## Usage limits
+
+After a usage limit, **Try again** continues the interrupted task. When the provider gives a reset time and Switch can identify the account, **Continue at HH:MM** schedules one continuation at that local time. Nothing is scheduled until you choose it. **Cancel**, Stop, sending a message or changing models cancels it. A repeated limit needs a new choice. A paused goal stays paused.
+
+The saved tab carries the choice across a restart. Reopening a conversation separately does not schedule anything. Switch checks the session, last failed turn, folder, endpoint, model and sign-in or API key again. A changed credential invalidates the choice. Anonymous endpoints offer only **Try again**. For gateways, Switch can identify the gateway credential only. A gateway must keep that credential tied to the same upstream account.
+
+Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
+
 ## In the tab
 
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
