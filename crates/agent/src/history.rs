@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use oi_kit_agent::operation::ConversationEffect;
 use oi_kit_provider_types::conversation::Conversation;
@@ -67,7 +67,7 @@ struct Verification {
 
 /// The outcome of a comparison, once it ended.
 #[derive(Default)]
-struct Done(Mutex<Option<bool>>);
+struct Done(Mutex<Option<bool>>, std::sync::Condvar);
 
 impl Done {
     fn get(&self) -> Option<bool> {
@@ -76,7 +76,31 @@ impl Done {
 
     fn set(&self, same: bool) {
         *self.0.lock().unwrap() = Some(same);
+        self.1.notify_all();
     }
+
+    /// Waits for the outcome; `None` when `deadline` passed first.
+    fn wait(&self, deadline: Instant) -> Option<bool> {
+        let mut outcome = self.0.lock().unwrap();
+        while outcome.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (waited, _) = self.1.wait_timeout(outcome, deadline - now).unwrap_or_else(|e| e.into_inner());
+            outcome = waited;
+        }
+        *outcome
+    }
+}
+
+/// What the file is against this instance's copy of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Current {
+    Same,
+    Changed,
+    /// The file's time moved and no write of ours explains it: the whole file is being compared.
+    Checking,
 }
 
 // Use the same OS lock and writer transfer as #173, on the sidecar shared with headless.
@@ -363,6 +387,52 @@ impl State {
     fn confirmed(&self, at: Option<SystemTime>) -> bool {
         self.verification.as_ref().is_some_and(|v| v.modified == at && v.done.get() == Some(true))
     }
+
+    /// The file against this instance's copy, starting a comparison off this thread when only the
+    /// time says it may have changed. Never reads the body here.
+    fn inspect(&mut self, path: &Path) -> Current {
+        let Ok(mut file) = File::open(path) else { return Current::Changed };
+        let Ok(modified) = file.metadata().and_then(|m| m.modified()) else { return Current::Changed };
+        // A different end is conclusive.
+        if self.end.as_ref().is_some_and(|end| FileEnd::read(&mut file).ok().as_ref() != Some(end)) {
+            return Current::Changed;
+        }
+        if self.modified == Some(modified) {
+            return Current::Same;
+        }
+        if let Some(check) = &self.verification
+            && check.modified == Some(modified)
+        {
+            return match check.done.get() {
+                Some(true) => Current::Same,
+                Some(false) => Current::Changed,
+                None => Current::Checking,
+            };
+        }
+        let expected = self.digest.clone().finish();
+        let done: Arc<Done> = Arc::default();
+        crate::runtime::get().spawn_blocking({
+            let done = done.clone();
+            move || {
+                let same = (|| -> io::Result<bool> {
+                    file.rewind()?;
+                    let mut actual = ring::digest::Context::new(&ring::digest::SHA256);
+                    let mut buf = [0u8; 65536];
+                    loop {
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        actual.update(&buf[..n]);
+                    }
+                    Ok(file.metadata()?.modified()? == modified && actual.finish().as_ref() == expected.as_ref())
+                })();
+                done.set(same.unwrap_or(false));
+            }
+        });
+        self.verification = Some(Verification { modified: Some(modified), done });
+        Current::Checking
+    }
 }
 
 impl History {
@@ -518,46 +588,33 @@ impl History {
         self.state.lock().unwrap().writer = Writer::Closed;
     }
 
-    // A different length or tail is conclusive. A changed timestamp alone
-    // needs a full comparison. Never read the body or wait for it here.
-    pub(crate) fn current(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
-        let Ok(mut file) = File::open(&self.path) else { return false };
-        let Ok(modified) = file.metadata().and_then(|m| m.modified()) else { return false };
-        if state.end.as_ref().is_some_and(|end| FileEnd::read(&mut file).ok().as_ref() != Some(end)) {
-            return false;
-        }
-        if state.modified == Some(modified) {
-            return true;
-        }
-        if let Some(check) = &state.verification
-            && check.modified == Some(modified)
-        {
-            return check.done.get() == Some(true);
-        }
-        let expected = state.digest.clone().finish();
-        let done: Arc<Done> = Arc::default();
-        crate::runtime::get().spawn_blocking({
-            let done = done.clone();
-            move || {
-                let same = (|| -> io::Result<bool> {
-                    file.rewind()?;
-                    let mut actual = ring::digest::Context::new(&ring::digest::SHA256);
-                    let mut buf = [0u8; 65536];
-                    loop {
-                        let n = file.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        actual.update(&buf[..n]);
-                    }
-                    Ok(file.metadata()?.modified()? == modified && actual.finish().as_ref() == expected.as_ref())
-                })();
-                done.set(same.unwrap_or(false));
+    /// Whether the file still holds what this instance read and wrote. Its end and its time say
+    /// so at once. A time that moved, and no write of ours explains, needs the whole file compared,
+    /// off this thread: `Checking` until that ended, when asking again says [`Current::Same`] or
+    /// [`Current::Changed`]. Never waits and never reads the body here.
+    pub(crate) fn current(&self) -> Current {
+        self.state.lock().unwrap().inspect(&self.path)
+    }
+
+    /// [`Self::current`], waiting for a comparison that is under way: automatic work goes on once
+    /// the full check says the file is the same, and not before it said anything.
+    pub(crate) fn verified(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let under_way = {
+                let mut state = self.state.lock().unwrap();
+                match state.inspect(&self.path) {
+                    Current::Same => return true,
+                    Current::Changed => return false,
+                    Current::Checking => state.verification.as_ref().map(|v| v.done.clone()),
+                }
+            };
+            // Once the comparison ended, look again; a file that could not be compared in time
+            // counts as changed.
+            if !under_way.is_some_and(|done| done.wait(deadline).is_some()) {
+                return false;
             }
-        });
-        state.verification = Some(Verification { modified: Some(modified), done });
-        false
+        }
     }
 
     /// The call budget (`session::Calls`), as a record of its own: the count goes on after a
@@ -1244,7 +1301,7 @@ mod admission_tests {
         std::fs::write(&path, &data).unwrap();
         let (h, _) = History::open(&path, "s", &dir, "m", Default::default()).unwrap();
         for _ in 0..10 {
-            assert!(h.current());
+            assert_eq!(h.current(), Current::Same);
         }
         assert!(h.state.lock().unwrap().verification.is_none());
         for changed in [false, true] {
@@ -1261,14 +1318,14 @@ mod admission_tests {
                         + std::time::Duration::from_secs(if changed { 1700000001 } else { 1700000000 }),
                 )
                 .unwrap();
-            assert!(!h.current());
+            assert_eq!(h.current(), Current::Checking, "only the time moved: nothing is known yet");
             let result = h.state.lock().unwrap().verification.as_ref().unwrap().done.clone();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while result.get().is_none() {
-                assert!(std::time::Instant::now() < deadline);
+                assert!(std::time::Instant::now() < deadline, "the comparison did not end");
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert_eq!(h.current(), !changed);
+            assert_eq!(h.current(), if changed { Current::Changed } else { Current::Same });
         }
         drop(h);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1282,7 +1339,7 @@ mod admission_tests {
         let (history, _) = History::open(&dir.join("s.jsonl"), "s", &dir, "m", Default::default()).unwrap();
         history.message(&Message::user().with_text("first words"), None).unwrap();
         history.message(&Message::user().with_text("later words"), None).unwrap();
-        assert!(history.current(), "our own file");
+        assert_eq!(history.current(), Current::Same, "our own file");
         let path = dir.join("s.jsonl");
         let mut bytes = std::fs::read(&path).unwrap();
         let at = bytes.windows(5).position(|w| w == b"first").unwrap();
@@ -1300,14 +1357,33 @@ mod admission_tests {
             history.state.lock().unwrap().modified.is_none(),
             "the append kept the need to compare: the time was not ours"
         );
-        // The time is not ours, so the file is compared again, and the rewrite is found.
-        assert!(!history.current());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while history.state.lock().unwrap().verification.as_ref().is_none_or(|v| v.done.get().is_none()) {
-            assert!(std::time::Instant::now() < deadline, "the comparison did not end");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(!history.current(), "the rewrite is found after our append");
+        assert!(!history.verified(), "the rewrite is found after our append");
+        assert_eq!(history.current(), Current::Changed);
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The file did not change, only its time did (a backup, a sync tool). That is not a change:
+    /// the check says so once the whole file was compared, and the confirmed time is ours.
+    #[test]
+    fn an_unchanged_file_whose_time_moved_is_the_same_once_compared() {
+        let dir = std::env::temp_dir().join(format!("cs-history-touch-{}", uuid::Uuid::new_v4()));
+        let (history, _) = History::open(&dir.join("s.jsonl"), "s", &dir, "m", Default::default()).unwrap();
+        history.message(&Message::user().with_text("first words"), None).unwrap();
+        assert!(history.verified(), "our own file");
+        File::options()
+            .write(true)
+            .open(dir.join("s.jsonl"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_002))
+            .unwrap();
+        assert_eq!(history.current(), Current::Checking, "nothing is known until the whole file was compared");
+        assert!(history.verified(), "the full check says it is the same");
+        assert_eq!(history.current(), Current::Same);
+        // Our next write makes the confirmed time ours: nothing is compared a second time.
+        history.message(&Message::user().with_text("second words"), None).unwrap();
+        assert!(history.state.lock().unwrap().verification.is_none());
+        assert!(history.verified());
         drop(history);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1320,23 +1396,21 @@ mod admission_tests {
         let path = dir.join("s.jsonl");
         let (history, _) = History::open(&path, "s", &dir, "m", Default::default()).unwrap();
         history.message(&Message::user().with_text("first words"), None).unwrap();
-        assert!(history.current(), "our own file");
+        assert_eq!(history.current(), Current::Same, "our own file");
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap()
             .write_all(b"{\"type\":\"custom-title\",\"customTitle\":\"Renamed\",\"sessionId\":\"s\"}\n")
             .unwrap();
-        assert!(!history.current(), "another program wrote, and nothing of ours explains it yet");
+        assert_eq!(history.current(), Current::Changed, "another program wrote, and nothing of ours explains it yet");
         history.message(&Message::user().with_text("second words"), None).unwrap();
         assert!(history.is_current().unwrap(), "the end is ours again, the title included");
-        assert!(!history.current(), "the time is not ours yet: the file is compared once");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while history.state.lock().unwrap().verification.as_ref().is_none_or(|v| v.done.get().is_none()) {
-            assert!(std::time::Instant::now() < deadline, "the comparison did not end");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(history.current(), "our record follows the title: the file is ours, title included");
+        assert_eq!(history.current(), Current::Checking, "the time is not ours yet: the file is compared once");
+        assert!(history.verified(), "our record follows the title: the file is ours, title included");
+        history.message(&Message::user().with_text("third words"), None).unwrap();
+        assert_eq!(history.current(), Current::Same, "the confirmed time is ours: nothing is compared again");
+        assert!(history.state.lock().unwrap().verification.is_none());
         drop(history);
         std::fs::remove_dir_all(dir).unwrap();
     }

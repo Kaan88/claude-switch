@@ -771,3 +771,30 @@ fn a_child_that_ends_before_its_start_is_saved_keeps_its_answer() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// Another program moved the file's time without changing a byte. That is not a change:
+/// automatic work waits for the whole comparison and goes on, so no goal pauses and no planned
+/// continuation is lost.
+#[test]
+fn an_unchanged_file_whose_time_moved_does_not_stop_automatic_work() {
+    let model = FakeModel::start((0..4).map(ok).collect());
+    let dir = std::env::temp_dir().join(format!("cs-ledger-touch-{}", uuid::Uuid::new_v4()));
+    let s = opened("source", &settings(&model, &dir));
+    s.send("start");
+    rested(&s, "the first turn");
+    let file = s.inner.file.as_ref().unwrap().clone();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file.path())
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    assert_eq!(file.current(), crate::history::Current::Checking, "only the time moved: nothing is known yet");
+    s.automatic().expect("an unchanged file is not a change");
+    assert_eq!(file.current(), crate::history::Current::Same);
+    assert!(s.send_if_idle("Continue the task that reached the usage limit."));
+    rested(&s, "the continuation");
+    assert_eq!(model.model_requests().len(), 2);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

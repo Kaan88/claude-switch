@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::event::{self, End, Event, Usage};
-use crate::history::{History, LockedWriter};
+use crate::history::{Current, History, LockedWriter};
 use crate::provider::{self, Client};
 use crate::store::{Loaded, Observer, Store};
 
@@ -62,7 +62,7 @@ impl Drop for Inner {
             && let Ok(state) = self.state.try_lock()
             && !state.running
             && state.asking.is_empty()
-            && self.file.as_ref().is_none_or(|f| f.current())
+            && self.file.as_ref().is_none_or(|f| f.current() == Current::Same)
         {
             let _ = self.save_news();
         }

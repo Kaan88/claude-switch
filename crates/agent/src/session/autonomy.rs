@@ -66,8 +66,10 @@ impl Calls {
         if self.exhausted() {
             return Err(LIMIT);
         }
+        // A moved time alone is compared whole, off the thread: wait for that comparison, so an
+        // unchanged file whose time moved goes on instead of stopping automatic work.
         if let Some(history) = &self.history
-            && !history.upgrade().is_some_and(|h| h.current())
+            && !history.upgrade().is_some_and(|h| h.verified())
         {
             return Err(STALE);
         }
