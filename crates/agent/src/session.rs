@@ -748,9 +748,18 @@ impl Session {
     }
 
     /// Takes a message back from those waiting behind the turn. False when it already went in.
-    pub fn take_back(&self, id: &str) -> bool {
+    pub fn take_back(&self, text: &str) -> bool {
+        self.take_back_where(|p| p.prompt.text == text)
+    }
+
+    /// Takes back the queued submission with the id returned by [`Self::send`].
+    pub fn take_back_submission(&self, id: &str) -> bool {
+        self.take_back_where(|p| p.id == id)
+    }
+
+    fn take_back_where(&self, matches: impl FnMut(&Submission) -> bool) -> bool {
         let mut state = self.inner.state.lock().unwrap();
-        match state.queue.iter().position(|p| p.id == id) {
+        match state.queue.iter().position(matches) {
             Some(at) => {
                 state.queue.remove(at);
                 true
