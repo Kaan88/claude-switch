@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+mod vm;
+
 #[test]
 fn unavailable_is_final() {
     assert!(native(true, true, Some("base-container"), Some(false)).is_ok());
