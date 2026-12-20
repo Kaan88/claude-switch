@@ -1359,10 +1359,20 @@ fn a_worker_keeps_its_bridge_through_the_window_handover() {
     use claude_switch_agent::Answer;
     use std::fs;
 
-    // The workspace tests build the agent's fake-mcp alongside the test executables in deps.
+    // Cargo can put the test harness in a separate build-dir. The runnable
+    // bridge still goes into the workspace target directory.
     let exe = std::env::current_exe().unwrap();
-    let bridge = exe.parent().unwrap().parent().unwrap().join(format!("fake-mcp{}", std::env::consts::EXE_SUFFIX));
-    assert!(bridge.is_file(), "build the agent's fake-mcp with the workspace tests");
+    let name = format!("fake-mcp{}", std::env::consts::EXE_SUFFIX);
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let bridge = [target.join("debug"), exe.parent().unwrap().parent().unwrap().to_path_buf()]
+        .into_iter()
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
+        .expect("build fake-mcp with the workspace tests")
+        .canonicalize()
+        .unwrap();
     for (changed, close_early) in [(false, false), (true, false), (true, true)] {
         let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
         let call = |id, tool, args| fake::anthropic_turn(&[], &[fake::Call(id, tool, args)], Tokens::default());
