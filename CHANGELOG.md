@@ -6,6 +6,7 @@
 - Native tabs also read skills from Switch's own folder (Settings › Native agent › Skills) and from a project's `.agents/skills`. On equal names a project's comes first, and Switch's own before Claude's.
 - Project instructions in native tabs go up to 64 KiB (it was 32). The tab now says when a file was cut or left out, and once per session when one is over 16 KiB; the agent is asked to keep such files short and to suggest shortening them, never to cut them unasked.
 - Switch's settings folder is shown in Settings, opened from there and given to native tabs as a normal path on Windows. It was shown with Windows' `\\?\` long-path form, which "Open" may fail on and `git` and `cmd` refuse.
+- A long instruction file that native tabs cut at the limit no longer ends in a broken character.
 
 ## 0.1.29 (2026-12-18)
 

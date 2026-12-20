@@ -172,6 +172,14 @@ impl Loaded {
             // Enough past the limit that a character cut here is never sent.
             let most = limit as u64 + 8;
             file.take(most).read_to_end(&mut bytes)?;
+            // After leading whitespace, all that was read can be sent, so the read itself may not
+            // end inside a character: what is left of one would be U+FFFD at the end of the text.
+            if bytes.len() as u64 == most
+                && let Err(e) = std::str::from_utf8(&bytes)
+                && e.error_len().is_none()
+            {
+                bytes.truncate(e.valid_up_to());
+            }
             let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).into_owned();
             Ok(File { text, size, more: size > most })
         };
@@ -339,5 +347,38 @@ mod tests {
         // A copy of it (or a hard link to it) is not sent twice either.
         let own = t.file("settings/AGENTS.md", "Only once.");
         assert_eq!(load(&work, Some(&own)).project, "");
+    }
+
+    /// A file over the limit is read a little past it. With leading whitespace all that was read
+    /// is sent, so where the read stopped must be a character's end, never the inside of one.
+    #[test]
+    fn a_file_over_the_limit_never_ends_in_a_split_character() {
+        let t = Tree::new("split");
+        // 202 bytes of whitespace: the read of 64 KiB + 8 stops two bytes into a three-byte one.
+        let chars = PROJECT_LIMIT / 3 + 100;
+        let path = t.file("AGENTS.md", &format!("{}{}", "\n".repeat(202), "日".repeat(chars)));
+        let loaded = load(&t.0, None);
+        assert_eq!(loaded.notes, [Note { path, size: 202 + 3 * chars as u64, kind: NoteKind::Cut(PROJECT_LIMIT) }]);
+        assert!(
+            loaded.project.contains("日\n\n[") && !loaded.project.contains('\u{fffd}'),
+            "{}",
+            &loaded.project[loaded.project.len() - 80..]
+        );
+        // The global file, read for its own limit.
+        let t = Tree::new("split-global");
+        let chars = GLOBAL_LIMIT / 3 + 100;
+        let global = t.file("g/AGENTS.md", &format!("{}{}", " ".repeat(203), "日".repeat(chars)));
+        let work = t.0.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let loaded = load(&work, Some(&global));
+        assert_eq!(
+            loaded.notes,
+            [Note { path: global, size: 203 + 3 * chars as u64, kind: NoteKind::Cut(GLOBAL_LIMIT) }]
+        );
+        assert!(
+            loaded.global.contains("日\n\n[") && !loaded.global.contains('\u{fffd}'),
+            "{}",
+            &loaded.global[loaded.global.len() - 80..]
+        );
     }
 }
