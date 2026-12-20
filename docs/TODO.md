@@ -54,6 +54,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Native tabs: everything that is left, for the next release** (owner, 2026-12-20: "do all items related to native tabs
+  now"). The list by branch is in `docs/NATIVE-AGENT-ROADMAP.md`, M6. First of them: a long turn that fills the model's
+  window fails, and nothing goes on by itself (`native_chat_tab.rs` `check_native_points` compacts only an idle tab).
+
 - **Opening a session in another account should just work, without the question about copying the chat** (owner,
   2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
   account is already the yes. Two questions exist; find out which one the owner sees, and end both:
