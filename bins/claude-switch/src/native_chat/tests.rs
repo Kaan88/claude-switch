@@ -123,7 +123,8 @@ fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
     let dir = crate::testing::Scratch::created("native-writer-port");
     let path = dir.join("session.jsonl");
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Continued."], &[], Tokens::default())]);
-    let (owner, _) = claude_switch_agent::history::History::open(&path, "s", &dir, "sonnet").unwrap();
+    let (owner, _) =
+        claude_switch_agent::history::History::open(&path, "s", &dir, "sonnet", Default::default()).unwrap();
     let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
     config.cwd = dir.to_path_buf();
     config.claude_home = None;
@@ -158,6 +159,153 @@ fn an_open_reader_holds_its_prompt_then_takes_over_without_reopening() {
 
 fn answer(text: &str) -> Reply {
     fake::anthropic_turn(&[text], &[], Tokens { input: 100, output: 5, ..Tokens::default() })
+}
+
+#[test]
+fn takeover_drops_only_the_recorded_id_before_stop_and_send_now() {
+    let dir = crate::testing::Scratch::created("native-takeover-id");
+    let path = dir.join("session.jsonl");
+    let model = FakeModel::start(vec![answer("First."), answer("Second.")]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    let wake: Wake = Arc::new(|| {});
+    let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+    owner.history_file().unwrap().set_title("Existing title").unwrap();
+    let reader = Session::open_file("s", config, &path, wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(reader, model_ref, None, Default::default(), wake)
+        .with_unsent(vec![Unsent::new("delivered", "Same text"), Unsent::new("waiting", "Same text")]);
+    let (_wake, woke) = mpsc::channel();
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    assert_eq!(pane.status.outgoing.len(), 2);
+    assert!(owner.send_with_id("delivered".into(), "Same text"));
+    pane.until("first window finished", |_| !owner.is_running());
+    drop(owner);
+
+    assert!(pane.port.send(Command::SendNow { id: "delivered".into() }));
+    pane.drain();
+    assert!(pane.put_back.is_empty());
+    assert_eq!(model.model_requests().len(), 1);
+    assert_eq!(pane.status.outgoing.len(), 1);
+    assert_eq!(pane.status.outgoing[0].id, "waiting");
+    assert!(pane.port.send(Command::SendNow { id: "waiting".into() }));
+    pane.until("second submission finished", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_taken_back_native_prompt_leaves_the_saved_outbox() {
+    use crate::opencode_chat::types::Attach;
+    use crate::view::opencode::OpenCodePane;
+
+    struct SharedPort(Arc<NativePort>);
+    impl Port for SharedPort {
+        fn send(&self, command: Command) -> bool {
+            self.0.send(command)
+        }
+        fn drain(&self) -> Vec<Update> {
+            self.0.drain()
+        }
+    }
+
+    let dir = crate::testing::Scratch::created("native-take-back-id");
+    let (_release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(answer("Done.")))]);
+    let (port, woke) = open_port(&model, &dir);
+    let port = Arc::new(port);
+    let mut pane = OpenCodePane::with_attach(Box::new(SharedPort(port.clone())), Attach::default(), Default::default());
+    pane.set_native();
+    assert!(port.send(Command::Send { operation: 1, id: "first".into(), text: "Start".into() }));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while model.model_requests().is_empty() {
+        assert!(Instant::now() < deadline);
+        let _ = woke.recv_timeout(Duration::from_millis(100));
+    }
+    assert!(port.send(Command::Send { operation: 2, id: "queued".into(), text: "Take this back".into() }));
+    crate::opencode_chat_tab::ChatPane::drain(&mut pane, Instant::now());
+    assert_eq!(pane.attach().unsent[0].id, "queued");
+    assert!(port.send(Command::TakeBack { operation: 3, id: "queued".into() }));
+    crate::opencode_chat_tab::ChatPane::drain(&mut pane, Instant::now());
+    assert!(pane.attach().unsent.is_empty());
+    assert_eq!(crate::opencode_chat_tab::ChatPane::draft(&pane).unwrap().prompt.full, "Take this back");
+}
+
+#[test]
+fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_changed() {
+    for stage_undo in [true, false] {
+        let dir = crate::testing::Scratch::created("native-takeover-review");
+        let path = dir.join("session.jsonl");
+        let mut replies = vec![answer("First.")];
+        if !stage_undo {
+            replies.push(answer("Added in the first window."));
+        }
+        replies.push(answer("Continued."));
+        let model = FakeModel::start(replies);
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.to_path_buf();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| {});
+        let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        owner.send("First prompt.");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while owner.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reader = Session::open_file("s", config, &path, wake.clone()).unwrap();
+        let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+        let port = NativePort::new(reader, model_ref, None, Default::default(), wake);
+        port.drain();
+        if stage_undo {
+            let prompt = owner.shown().into_iter().find_map(|s| s.message_id).unwrap();
+            owner.stage_undo(&prompt, false).unwrap();
+        } else {
+            owner.send("Another prompt.");
+            while owner.is_running() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let before = model.model_requests().len();
+        drop(owner);
+        let send =
+            |operation| port.send(Command::Send { operation, id: format!("msg-{operation}"), text: "Go on.".into() });
+        assert!(send(1));
+        let updates = port.drain();
+        assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text.full == "Go on.")));
+        let change = if stage_undo { "staged undo changed" } else { "conversation changed" };
+        assert!(updates.iter().any(|u| matches!(u, Update::Status(status) if status.revert.is_some() == stage_undo
+            && status.notice.as_deref().is_some_and(|text| text.contains(change) && text.contains("send again")))));
+        assert_eq!(model.model_requests().len(), before);
+        assert!(send(2));
+        if stage_undo {
+            let updates = port.drain();
+            assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text.full == "Go on.")));
+            assert_eq!(model.model_requests().len(), before);
+            let expected = updates
+                .into_iter()
+                .find_map(|u| match u {
+                    Update::Status(status) => status.revert,
+                    _ => None,
+                })
+                .expect("the refreshed undo is still staged");
+            assert!(port.send(Command::SendCommitRevert {
+                operation: 3,
+                id: "msg-3".into(),
+                text: "Go on.".into(),
+                expected,
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while port.inner.lock().unwrap().session.is_running() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(model.model_requests().len(), before + 1);
+    }
 }
 
 #[test]
@@ -901,6 +1049,117 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
 }
 
 #[test]
+fn native_send_routes_keep_a_staged_undo_until_the_user_confirms() {
+    let dir = tempfile_dir("undo-send-routes");
+    let model = FakeModel::start(vec![answer("First."), answer("Confirmed.")]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "first", "First prompt");
+    pane.until("first turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    let boundary = pane
+        .items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Prompt { uuid, .. } => uuid.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(pane.port.send(Command::RevertStage { message_id: boundary, files: false }));
+    pane.until("staged undo", |p| p.status.revert.is_some());
+    let expected = pane.status.revert.clone().unwrap();
+    let saved = crate::opencode_chat::types::Unsent::new("restored", "Restored prompt");
+    assert!(pane.port.send(Command::Adopt { operation: 2, unsent: vec![saved.clone()] }));
+    for command in [
+        Command::Send { operation: 3, id: "composer".into(), text: "Composer prompt".into() },
+        Command::SendNow { id: saved.id.clone() },
+        Command::Resend { operation: 4, id: saved.id.clone() },
+    ] {
+        assert!(pane.port.send(command));
+        pane.drain();
+        assert_eq!(pane.status.revert.as_ref(), Some(&expected));
+        assert_eq!(model.model_requests().len(), 1);
+        assert_eq!(pane.status.outgoing[0].state, SendState::Held);
+    }
+    assert!(pane.put_back.iter().any(|text| text == "Composer prompt"));
+    assert!(pane.port.send(Command::SendCommitRevert { operation: 5, id: saved.id, text: saved.text, expected }));
+    pane.until("confirmed turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    assert!(pane.status.revert.is_none());
+    let request = model.model_requests()[1].json()["messages"].to_string();
+    assert!(request.contains("Restored prompt") && !request.contains("First prompt"));
+}
+
+#[test]
+fn stop_and_send_now_keeps_unsent_work_when_undo_stages_at_idle() {
+    let dir = tempfile_dir("stop-send-undo");
+    let (_gate, open_gate) = mpsc::channel::<()>();
+    let model = FakeModel::start(vec![answer("First."), Reply::Gate(open_gate, Box::new(answer("Wait")))]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "first", "First prompt");
+    pane.until("first turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
+    let boundary = pane
+        .items
+        .values()
+        .find_map(|i| match &i.kind {
+            ItemKind::Prompt { uuid, .. } => uuid.clone(),
+            _ => None,
+        })
+        .unwrap();
+    pane.send(2, "running", "Running prompt");
+    pane.until("second call", |_| model.model_requests().len() == 2);
+    pane.send(3, "queued", "Queued prompt");
+    // Both requests reach the port before it processes Idle.
+    assert!(pane.port.send(Command::SendNow { id: "queued".into() }));
+    assert!(pane.port.send(Command::RevertStage { message_id: boundary, files: false }));
+    pane.until("staged and stopped", |p| p.status.run == RunState::Idle && p.status.revert.is_some());
+    assert_eq!(pane.status.outgoing[0].state, SendState::Held);
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn stop_and_send_now_sends_the_queued_prompt_and_leaves_a_recovered_draft() {
+    use crate::opencode_chat::types::Unsent;
+
+    let dir = tempfile_dir("stop-send-draft");
+    let (_gate, open_gate) = mpsc::channel::<()>();
+    let model = FakeModel::start(vec![Reply::Gate(open_gate, Box::new(answer("Wait"))), answer("Next.")]);
+    let mut pane = open(&model, &dir);
+    let draft = Unsent::draft("Never sent".into());
+    let held = Unsent::new("recovered", "For review");
+    assert!(pane.port.send(Command::Adopt { operation: 1, unsent: vec![draft.clone(), held.clone()] }));
+    pane.send(2, "running", "Running prompt");
+    pane.until("running call", |_| model.model_requests().len() == 1);
+    pane.send(3, "queued", "Queued prompt");
+    assert!(pane.port.send(Command::SendNow { id: draft.id.clone() }));
+    pane.drain();
+    assert_eq!(pane.status.run, RunState::Running);
+    assert!(pane.port.send(Command::SendNow { id: "queued".into() }));
+    pane.until("queued prompt went in", |p| {
+        p.status.run == RunState::Idle
+            && p.items.values().any(|i| matches!(&i.kind, ItemKind::Prompt { text, .. } if text == "Queued prompt"))
+    });
+    assert_eq!(
+        pane.status.outgoing,
+        [
+            Outgoing { id: draft.id.clone(), text: draft.text.clone(), state: SendState::Draft },
+            Outgoing { id: held.id.clone(), text: held.text.clone(), state: SendState::Held },
+        ]
+    );
+    let request = model.model_requests()[1].json()["messages"].to_string();
+    assert!(request.contains("Queued prompt") && !request.contains("Never sent") && !request.contains("For review"));
+    assert!(pane.port.send(Command::TakeBack { operation: 4, id: held.id }));
+    pane.drain();
+    pane.put_back.clear();
+    assert!(pane.port.send(Command::TakeBack { operation: 5, id: draft.id.clone() }));
+    pane.drain();
+    assert!(pane.status.outgoing.is_empty());
+    assert_eq!(pane.put_back, ["Never sent"]);
+    assert!(pane.port.send(Command::Adopt { operation: 6, unsent: vec![draft.clone()] }));
+    assert!(pane.port.send(Command::DiscardDraft { id: draft.id }));
+    pane.drain();
+    assert!(pane.status.outgoing.is_empty());
+    assert_eq!(pane.put_back, ["Never sent"]);
+}
+
+#[test]
 fn a_queued_message_goes_in_after_the_steps_results_or_comes_back() {
     let dir = tempfile_dir("steer");
     let todo = json!({"todos": [{"content": "Look", "status": "in_progress", "activeForm": "Looking"}]});
@@ -938,6 +1197,10 @@ fn a_queued_message_goes_in_after_the_steps_results_or_comes_back() {
     assert_eq!(prompts, vec!["Tidy the file", "use tabs"]);
     let requests = model.model_requests();
     assert_eq!(requests.len(), 3, "one turn, three calls");
+    for request in &requests {
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(!body.contains("msg-1") && !body.contains("msg-2"));
+    }
     assert!(requests[1].json()["messages"].to_string().contains("use tabs"));
     assert!(!requests[2].json()["messages"].to_string().contains("never mind"));
     // Once in, it stays in.
@@ -1059,7 +1322,7 @@ fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
         pictures: Arc::new(vec![claude_switch_core::transcript::Picture::inline("image/png", vec![1])]),
         ..Default::default()
     };
-    inner.send_text("picture".into(), text);
+    inner.send_text("picture".into(), text, None);
     assert_eq!(inner.status.outgoing[0].state, SendState::Held);
     assert!(!inner.session.is_running());
     inner.picture_wait = Some(mdshared_app::job::Job::start(|| {}, |_, _| {}).unwrap());
@@ -1202,16 +1465,19 @@ fn undo_reusing_a_prompt_position_cannot_reuse_its_fork_picture() {
 }
 
 #[test]
-fn a_model_picked_is_shown_and_handed_to_the_window() {
+fn a_model_pick_reaches_the_window_without_changing_the_displayed_model() {
     let dir = tempfile_dir("pick");
     let model = FakeModel::start(Vec::new());
     let mut pane = open(&model, &dir);
+    let current = pane.status.model.clone().unwrap();
     let pick = ModelRef { provider: "GPT".into(), id: "gpt-6".into(), variant: Some("low".into()) };
     assert!(pane.port.send(Command::Model(pick.clone())));
     pane.drain();
-    assert_eq!(pane.status.model.as_ref(), Some(&pick));
+    assert_eq!(pane.status.model.as_ref(), Some(&current));
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     assert_eq!(meter.switch.lock().unwrap().as_ref(), Some(&pick));
+    assert!(pane.port.send(Command::Model(current)));
+    assert!(meter.switch.lock().unwrap().is_none(), "picking the active model cancels the request");
 }
 
 #[test]
@@ -1372,7 +1638,13 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
 fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_conversation_is_dropped() {
     use claude_switch_core::transcript::NoticeKind;
     let dir = tempfile_dir("quiet-compaction");
-    let model = FakeModel::start(vec![answer("First answer."), answer("Second answer.")]);
+    // A saved session asks for its title when its first turn ends (`Session::name_itself`), and that
+    // request takes the next reply of the script like any other. So the title's reply comes second,
+    // and the second message goes once the title has landed: before, the title's request and the
+    // second turn's raced for one reply, the turn that lost was reported failed, and the test said
+    // "not a word" now and then on macOS and Windows.
+    let model =
+        FakeModel::start(vec![answer("First answer."), answer("Two short questions"), answer("Second answer.")]);
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let wake: Wake = Arc::new(move || {
@@ -1396,6 +1668,8 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     pane.drain();
     pane.send(1, "m1", "First question");
     pane.until("answered", |p| p.status.run == RunState::Idle && p.items.len() >= 2);
+    pane.until("titled", |p| p.status.title.is_some());
+    assert_eq!(pane.status.title.as_deref(), Some("Two short questions"), "the title took the second reply");
     let then = version();
 
     // A message is sent and answered while a summary of what came before it is being written.
@@ -1446,6 +1720,7 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
         Some((true, Err("The conversation was not compacted: the writer failed.".into())));
     pane.drain();
     assert_eq!(pane.status.notice.as_deref(), Some("The conversation was not compacted: the writer failed."));
+    assert_eq!(model.model_requests().len(), 3, "two turns and one title: nothing else was asked of the model");
 }
 
 #[test]

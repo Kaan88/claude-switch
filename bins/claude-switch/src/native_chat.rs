@@ -24,7 +24,7 @@ use crate::opencode_chat::panels::{
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
     ModelRef, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState,
-    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Update,
+    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
@@ -168,17 +168,16 @@ struct Inner {
     status_changed: bool,
     endpoint_warning: bool,
     history_warning: bool,
+    was_read_only: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
     /// Pieces streamed but not yet in the stored conversation: message id, text, reasoning.
     live: Vec<(String, String, bool)>,
-    /// Sent messages not in the conversation yet, oldest first, with their text.
-    waiting: BTreeMap<String, (String, PromptText)>,
     /// Updates that go out before the next items and status (text put back).
     early: Vec<Update>,
-    /// Stop and send the held messages once the turn has stopped ("Stop and send now").
-    send_after_stop: bool,
+    /// The live queue when the user asked to stop and send it.
+    send_after_stop: Vec<String>,
     context_window: Option<u64>,
     meter: Arc<Meter>,
     /// Prompts' pictures as the pane shows them, decoded once by message identity.
@@ -280,6 +279,16 @@ impl NativePort {
         self
     }
 
+    pub fn with_unsent(self, unsent: Vec<crate::opencode_chat::types::Unsent>) -> Self {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for prompt in unsent {
+                inner.adopt(prompt);
+            }
+        }
+        self
+    }
+
     pub fn new(
         session: Session,
         model: ModelRef,
@@ -304,7 +313,8 @@ impl NativePort {
         };
         status.title = session.title();
         status.notice = session.writer_status().err();
-        status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
+        let was_read_only = status.notice.is_some();
+        status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), session.version()));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
         let mut inner = Inner {
@@ -316,14 +326,14 @@ impl NativePort {
             status_changed: true,
             endpoint_warning: false,
             history_warning: false,
+            was_read_only,
             items: BTreeMap::new(),
             built: None,
             live: Vec::new(),
-            waiting: BTreeMap::new(),
             forms: BTreeMap::new(),
             pictures: BTreeMap::new(),
             early: Vec::new(),
-            send_after_stop: false,
+            send_after_stop: Vec::new(),
             context_window,
             meter,
             pages: 1,
@@ -397,14 +407,19 @@ impl Inner {
         }
     }
 
-    fn send_text(&mut self, id: String, text: PromptText) {
+    fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
+        use claude_switch_agent::session::ActionError;
+
         if !text.pictures.is_empty() {
             if self.waiting_for_pictures.contains(&id) {
-                return;
+                return true;
             }
             match self.picture_support() {
                 Some(true) => {}
-                Some(false) => return self.picture_unsent(&id, text, PICTURES_UNSUPPORTED),
+                Some(false) => {
+                    self.picture_unsent(&id, text, PICTURES_UNSUPPORTED);
+                    return true;
+                }
                 None if self.model_lookup.is_some() => {
                     if self.picture_wait.is_none() {
                         let wake = self.wake.clone();
@@ -418,41 +433,70 @@ impl Inner {
                         self.waiting_for_pictures.push(id.clone());
                         self.set_outgoing(&id, text, SendState::Held);
                         self.notice(CHECKING_PICTURES);
-                        return;
+                        return true;
                     }
-                    return self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                    self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                    return true;
                 }
-                None => return self.picture_unsent(&id, text, PICTURES_UNKNOWN),
+                None => {
+                    self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                    return true;
+                }
             }
         }
+        let outgoing = self.status.outgoing.iter().any(|o| o.id == id);
         let was_read_only = self.session.writer_status().is_err();
-        match self.session.try_take_writer() {
-            Ok(_) if was_read_only => {
-                self.status.notice = None;
-                self.status.title = self.session.title();
-                self.status.revert = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), 0));
-                self.status_changed = true;
-            }
-            Ok(_) => {}
-            Err(why) => {
-                self.set_outgoing(&id, text, SendState::Held);
-                self.notice(&why);
-                return;
-            }
-        }
-        // The session makes a staged undo final before it takes this message: the undone turns
-        // leave the conversation with what was measured of the context.
-        if self.status.revert.is_some() {
-            self.undone();
-        }
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let submission = self.session.send(claude_switch_agent::Prompt { text: text.full.clone(), pictures });
+        let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
+        let submission = if let Some(expected) = expected {
+            self.session.prepare_action().and_then(|_| {
+                let boundary = self.session.undo_boundary();
+                confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
+                    .map_err(ActionError::Undo)?;
+                self.session.try_send_with_id(id.clone(), prompt, boundary.as_ref())
+            })
+        } else {
+            self.session.try_send_with_id(id.clone(), prompt, None)
+        };
+        // A preflight for undo can reload the file before the send is attempted.
+        if matches!(submission, Ok(false)) || (submission.is_err() && self.session.has_submission(&id)) {
+            if was_read_only && self.session.writer_status().is_ok() {
+                self.status.notice = None;
+                self.status_changed = true;
+            }
+            self.drop_recorded();
+            return true;
+        }
+        if let Err(why) = submission {
+            match why {
+                ActionError::Writer(_) if expected.is_none() => self.set_outgoing(&id, text, SendState::Held),
+                ActionError::UndoRequired if outgoing => {}
+                _ => {
+                    self.status.outgoing.retain(|o| o.id != id);
+                    self.early.push(Update::PutBack { id, text });
+                }
+            }
+            self.notice(&why.to_string());
+            return false;
+        }
+        if was_read_only {
+            self.status.notice = None;
+            // A reader that became the writer: the file's title and staged undo are the tab's now.
+            self.status.title = self.session.title();
+            self.status.revert = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), 0));
+            self.status_changed = true;
+        }
+        if expected.is_some() {
+            // The staged undo is final: the context is measured again from this message.
+            self.status.revert = None;
+            self.undone();
+        }
         let state = if idle { SendState::Sending } else { SendState::Queued };
-        self.set_outgoing(&id, text.clone(), state);
-        self.waiting.insert(submission, (id, text));
+        self.set_outgoing(&id, text, state);
         self.start_turn();
+        true
     }
 
     fn picture_support(&self) -> Option<bool> {
@@ -481,7 +525,9 @@ impl Inner {
         for id in std::mem::take(&mut self.waiting_for_pictures) {
             let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
             match self.picture_support() {
-                Some(true) => self.send_text(id, outgoing.text),
+                Some(true) => {
+                    self.send_text(id, outgoing.text, None);
+                }
                 Some(false) => self.picture_unsent(&id, outgoing.text, PICTURES_UNSUPPORTED),
                 None => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
             }
@@ -658,7 +704,7 @@ impl Inner {
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
-                self.send_text(id, text);
+                self.send_text(id, text, None);
             }
             Command::Resend { operation, id } => {
                 self.ack(operation);
@@ -667,23 +713,28 @@ impl Inner {
             Command::SendNow { id } => {
                 if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held) {
                     self.send_held(&id);
-                } else if self.session.is_running() {
-                    self.send_after_stop = true;
+                } else if self.session.is_running()
+                    && self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Queued)
+                {
+                    self.send_after_stop = self
+                        .status
+                        .outgoing
+                        .iter()
+                        .filter(|o| o.state == SendState::Queued)
+                        .map(|o| o.id.clone())
+                        .collect();
                     self.stop();
                 }
             }
             Command::TakeBack { operation, id } => {
                 self.ack(operation);
+                self.refresh_recorded();
                 let Some(i) = self.status.outgoing.iter().position(|o| o.id == id) else { return };
                 let o = &self.status.outgoing[i];
                 // A queued message is still in the session's queue until the step's results are
                 // in; one that already went in cannot come back.
                 let back = match o.state {
-                    SendState::Queued => self
-                        .waiting
-                        .iter()
-                        .find(|(_, (id, _))| id == &o.id)
-                        .is_some_and(|(id, _)| self.session.take_back_submission(id)),
+                    SendState::Queued => self.session.take_back_submission(&id),
                     SendState::Sending => false,
                     _ => true,
                 };
@@ -692,16 +743,20 @@ impl Inner {
                     return;
                 }
                 let o = self.status.outgoing.remove(i);
-                self.waiting.retain(|_, (w, _)| *w != o.id);
                 self.waiting_for_pictures.retain(|w| *w != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
                 self.status_changed = true;
             }
             Command::Adopt { operation, unsent } => {
                 self.ack(operation);
+                self.refresh_recorded();
                 for u in unsent {
-                    self.set_outgoing(&u.id, u.text, SendState::Held);
+                    self.adopt(u);
                 }
+            }
+            Command::DiscardDraft { id } => {
+                self.status.outgoing.retain(|o| o.id != id || o.state != SendState::Draft);
+                self.status_changed = true;
             }
             Command::Stop => self.stop(),
             Command::Permission { key, decision, message } => {
@@ -794,7 +849,7 @@ impl Inner {
                         let prompt = claude_switch_agent::commands::expand(command, &text);
                         self.ack(operation);
                         if !self.status.outgoing.iter().any(|o| o.id == id) {
-                            self.send_text(id, prompt.into());
+                            self.send_text(id, prompt.into(), None);
                         }
                     }
                     None => self.refuse(operation, &id, raw.into()),
@@ -814,31 +869,18 @@ impl Inner {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
-                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
-                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
-                    self.early.push(Update::PutBack { id, text });
-                    return;
-                }
-                match self.session.commit_undo() {
-                    Ok(()) => {
-                        self.status.revert = None;
-                        self.status_changed = true;
-                        self.undone();
-                        self.send_text(id, text);
-                    }
-                    Err(e) => {
-                        self.notice(&e);
-                        self.early.push(Update::PutBack { id, text });
-                    }
+                if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
+                    && (!matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_))
+                        || o.text != text)
+                {
+                    self.notice("The message changed. Review it, then send again.");
+                } else {
+                    self.send_text(id, text, Some(&expected));
                 }
             }
             Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
             Command::RevertClear { expected, restore_files } => {
-                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
-                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
-                    return;
-                }
-                match self.session.redo(restore_files) {
+                match self.session.redo_if(restore_files, |staged| confirmed_undo(staged, &expected, &self.session)) {
                     Ok(left) => {
                         self.status.revert = None;
                         self.built = self.built.map(|_| u64::MAX);
@@ -857,15 +899,24 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                if self.status.model.as_ref() != Some(&m)
-                    || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    if self.session.is_running() || self.session.is_asking() {
-                        self.notice("The model changes once this turn is over.");
+                const WAIT: &str = "The model changes once this turn is over.";
+                let shown = self.status.model.as_ref() == Some(&m);
+                let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let queued = {
+                    let mut pending = self.meter.switch.lock().unwrap();
+                    if shown && (pending.is_some() || !rebinding) {
+                        *pending = None;
+                        false
+                    } else {
+                        *pending = Some(m);
+                        true
                     }
-                    self.status.model = Some(m.clone());
+                };
+                if queued && (self.session.is_running() || self.session.is_asking()) {
+                    self.notice(WAIT);
+                } else if !queued && self.status.notice.as_deref() == Some(WAIT) {
+                    self.status.notice = None;
                     self.status_changed = true;
-                    *self.meter.switch.lock().unwrap() = Some(m);
                 }
             }
             Command::Earlier => {
@@ -894,11 +945,45 @@ impl Inner {
         }
     }
 
-    fn send_held(&mut self, id: &str) {
-        let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return };
+    fn send_held(&mut self, id: &str) -> bool {
+        let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return false };
         if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
-            self.send_text(o.id, o.text);
+            self.send_text(o.id, o.text, None)
+        } else {
+            false
         }
+    }
+
+    fn adopt(&mut self, mut unsent: Unsent) {
+        if self.session.has_submission(&unsent.id) {
+            return;
+        }
+        if let Some(existing) = self.status.outgoing.iter().find(|o| o.id == unsent.id) {
+            if existing.text == unsent.text {
+                return;
+            }
+            unsent = Unsent::draft(unsent.text);
+        } else if unsent.cancelling && !unsent.is_draft() {
+            // A checkpoint may have caught a Take Back before its text returned to the box.
+            unsent = Unsent::draft(unsent.text);
+        }
+        let state = if unsent.is_draft() { SendState::Draft } else { SendState::Held };
+        self.set_outgoing(&unsent.id, unsent.text, state);
+    }
+
+    fn refresh_recorded(&mut self) {
+        if let Some(history) = self.session.history_file() {
+            let _ = history.refresh_submissions();
+        }
+        self.drop_recorded();
+    }
+
+    fn drop_recorded(&mut self) {
+        let before = self.status.outgoing.len();
+        self.status.outgoing.retain(|o| {
+            matches!(o.state, SendState::Sending | SendState::Queued) || !self.session.has_submission(&o.id)
+        });
+        self.status_changed |= before != self.status.outgoing.len();
     }
 
     fn stop(&mut self) {
@@ -914,12 +999,9 @@ impl Inner {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
             Event::ToolCall { .. } | Event::ToolResult { .. } => {}
-            // For programs without a window (the headless binary).
-            Event::Taken(submission) => {
-                if let Some((id, _)) = self.waiting.remove(&submission) {
-                    self.status.outgoing.retain(|o| o.id != id);
-                    self.status_changed = true;
-                }
+            Event::Taken(id) => {
+                self.status.outgoing.retain(|o| o.id != id);
+                self.status_changed = true;
             }
             Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
             Event::Usage(u) => {
@@ -965,8 +1047,9 @@ impl Inner {
             Event::Unsent(prompts) => {
                 // The queued messages the stopped turn did not take: held for the user.
                 for prompt in prompts {
-                    if let Some((id, text)) = self.waiting.remove(&prompt.id) {
-                        self.set_outgoing(&id, text, SendState::Held);
+                    if let Some(outgoing) = self.status.outgoing.iter_mut().find(|o| o.id == prompt.id) {
+                        outgoing.state = SendState::Held;
+                        self.status_changed = true;
                     }
                 }
             }
@@ -1007,16 +1090,11 @@ impl Inner {
                 }
                 self.live.clear();
                 self.status_changed = true;
-                if std::mem::take(&mut self.send_after_stop) {
-                    let held: Vec<String> = self
-                        .status
-                        .outgoing
-                        .iter()
-                        .filter(|o| o.state == SendState::Held)
-                        .map(|o| o.id.clone())
-                        .collect();
-                    for id in held {
-                        self.send_held(&id);
+                for id in std::mem::take(&mut self.send_after_stop) {
+                    if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held)
+                        && !self.send_held(&id)
+                    {
+                        break;
                     }
                 }
             }
@@ -1101,6 +1179,12 @@ impl Inner {
         for e in self.session.drain() {
             self.event(e);
         }
+        // Another action may have refreshed a reader after taking over the file.
+        let read_only = self.session.writer_status().is_err();
+        if self.was_read_only && !read_only {
+            self.drop_recorded();
+        }
+        self.was_read_only = read_only;
         // An undo waits for the turn's end, which may come with no event left to say so.
         if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {
             let (message_id, files) = self.pending_undo.take().unwrap();
@@ -1193,7 +1277,7 @@ impl Inner {
         match self.session.stage_undo(&message_id, files) {
             Ok(staged) => {
                 let cwd = self.session.cwd().to_path_buf();
-                self.status.revert = Some(revert_info(&staged, &cwd, 0));
+                self.status.revert = Some(revert_info(&staged, &cwd, self.session.version()));
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
                 let kept: Vec<PathBuf> =
@@ -1445,6 +1529,22 @@ impl Inner {
             return None;
         }
         let first = self.built.is_none();
+        if self.built != Some(version) {
+            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), version));
+            let same = match (&self.status.revert, &staged) {
+                (Some(old), Some(new)) => old.same_boundary(new),
+                _ => self.status.revert.is_none() && staged.is_none(),
+            };
+            if !same {
+                self.status.revert = staged;
+                self.status_changed = true;
+            }
+            let title = self.session.title();
+            if self.status.title != title {
+                self.status.title = title;
+                self.status_changed = true;
+            }
+        }
         self.built = Some(version);
         let shown = self.session.shown();
         // Only the last pages of a long conversation are drawn; Earlier adds a page.
@@ -1531,7 +1631,9 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
+        let session = (!items.is_empty()
+            || self.status.outgoing.iter().any(|o| !matches!(o.state, SendState::Held | SendState::Draft)))
+        .then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
@@ -1563,11 +1665,19 @@ impl Inner {
 }
 
 /// The pane's view of a staged undo: its prompt and what it did to each file.
-fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
+fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, session: &Session) -> Result<(), String> {
+    if staged.is_some_and(|staged| revert_info(staged, session.cwd(), session.version()).same_boundary(expected)) {
+        Ok(())
+    } else {
+        Err(crate::opencode_chat::types::REVERT_CHANGED.into())
+    }
+}
+
+fn revert_info(staged: &Staged, cwd: &Path, version: u64) -> RevertInfo {
     RevertInfo {
         message_id: staged.message_id.clone(),
         part_id: None,
-        snapshot: None,
+        snapshot: Some(version.to_string()),
         files: staged
             .files
             .iter()
@@ -1578,7 +1688,7 @@ fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
                 status: f.change.word().to_owned(),
             })
             .collect(),
-        hidden_messages: hidden,
+        hidden_messages: 0,
     }
 }
 

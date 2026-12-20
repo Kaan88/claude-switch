@@ -308,6 +308,18 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
     assert!(refused(&place.work, &id).contains("in use"));
     first.close();
     assert_eq!(first.end().code, Some(0));
+    let mut retry = place.start(&model, &["--resume", &id]);
+    retry.prompt("u1", "Remember plum");
+    assert_duplicate(&retry.result(), "u1", "already recorded");
+    retry.close();
+    assert_eq!(retry.end().code, Some(2));
+    assert_eq!(model.model_requests().len(), 1, "a recorded input UUID makes no new call");
+    let history = std::fs::read_to_string(place.sessions.join(format!("{id}.jsonl"))).unwrap();
+    assert!(
+        history
+            .lines()
+            .any(|line| { serde_json::from_str::<Value>(line).is_ok_and(|record| record["native"]["id"] == "u1") })
+    );
     {
         // A tab and the CLI use the very same sidecar, even from different processes.
         let file = place.sessions.join(format!("{id}.jsonl"));
@@ -336,12 +348,76 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
         assert!(refused(&place.work, unknown).contains("which folder"));
     }
 
-    let end = run(&place, &model, &["--resume", &id], "Which word?");
+    let mut resumed = place.start(&model, &["--resume", &id]);
+    resumed.prompt("u2", "Which word?");
+    resumed.close();
+    let end = resumed.end();
     assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Plum.")));
     assert_eq!(end.events[0]["session_id"], id.as_str());
     let again = model.model_requests()[1].json()["messages"].to_string();
     assert!(again.contains("Remember plum") && again.contains("The word is plum."), "{again}");
     assert!(!place.home.join("claude-switch").exists(), "nothing in Claude Switch's folder");
+}
+
+fn assert_duplicate(result: &Value, id: &str, reason: &str) {
+    assert_eq!(result["error_kind"], "duplicate_uuid");
+    assert_eq!(result["rejected_user_message_uuid"], id);
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["user_message_uuids"], json!([]));
+    assert_eq!(result["num_turns"], 0);
+    let text = result["result"].as_str().unwrap();
+    assert!(text.contains(id) && text.contains(reason) && text.contains("send a new UUID"));
+}
+
+#[test]
+fn a_recorded_uuid_is_rejected_even_when_the_first_turn_failed() {
+    let place = Place::new("failed-uuid");
+    let model = FakeModel::start(vec![fake::error(true, 401, "authentication_error", "Test failure")]);
+    let first = run(&place, &model, &[], "Start");
+    assert_eq!(first.last()["is_error"], true);
+    let id = first.last()["session_id"].as_str().unwrap();
+    let retry = run(&place, &model, &["--resume", id], "Start");
+    assert_duplicate(retry.last(), "u1", "already recorded");
+    assert_eq!(retry.code, Some(2));
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn a_recorded_duplicate_is_not_credited_to_a_running_turn() {
+    let place = Place::new("recorded-uuid");
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![says("First."), Reply::Gate(gate, Box::new(says("Second.")))]);
+    let mut job = place.start(&model, &[]);
+    job.prompt("u1", "Start");
+    assert_eq!(job.result()["user_message_uuids"], json!(["u1"]));
+    job.prompt("u2", "Continue");
+    asked(&model, 2);
+    job.prompt("u1", "Start");
+    assert_duplicate(&job.result(), "u1", "already recorded");
+    release.send(()).unwrap();
+    assert_eq!(job.result()["user_message_uuids"], json!(["u2"]));
+    job.close();
+    assert_eq!(job.end().code, Some(0));
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_pending_duplicate_is_rejected_while_the_original_waits() {
+    let place = Place::new("pending-uuid");
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(says("First."))), says("Second.")]);
+    let mut job = place.start(&model, &[]);
+    job.prompt("u1", "Start");
+    asked(&model, 1);
+    job.prompt("u2", "Continue");
+    job.prompt("u2", "Continue");
+    assert_duplicate(&job.result(), "u2", "still waiting");
+    release.send(()).unwrap();
+    assert_eq!(job.result()["user_message_uuids"], json!(["u1"]));
+    assert_eq!(job.result()["user_message_uuids"], json!(["u2"]));
+    job.close();
+    assert_eq!(job.end().code, Some(0));
+    assert_eq!(model.model_requests().len(), 2);
 }
 
 #[test]
@@ -650,7 +726,10 @@ fn killed_outright_it_leaves_nothing_running_and_the_session_resumes() {
     // The call that was cut off is not run again.
     std::fs::remove_file(place.work.join("pid")).unwrap();
     model.push(says("Back."));
-    let end = run(&place, &model, &["--resume", &id], "Go on");
+    let mut resumed = place.start(&model, &["--resume", &id]);
+    resumed.prompt("u2", "Go on");
+    resumed.close();
+    let end = resumed.end();
     assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Back.")), "{}", end.stderr);
     assert!(!place.work.join("pid").exists());
 }

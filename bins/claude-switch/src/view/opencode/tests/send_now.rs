@@ -1,6 +1,6 @@
 //! "Stop and send now" on a queued row: what it says, when it can be used, the keyboard and its tip.
 use super::*;
-use crate::view::opencode::{SEND_NOW_LABEL, SEND_NOW_NOTE, SEND_NOW_TIP};
+use crate::view::opencode::{SEND_NOW_LABEL, SEND_NOW_NOTE, SEND_NOW_TIP, send_now_button};
 
 fn queued(run: RunState, sending_now: bool) -> Status {
     let mut st = ready_status();
@@ -23,6 +23,24 @@ fn pane_with(st: Status, now: Instant) -> (OpenCodePane, FakePort) {
 
 fn send_now(id: &str) -> OutgoingHit {
     OutgoingHit::SendNow(id.into())
+}
+
+#[test]
+fn a_native_held_row_describes_sending_only_that_message() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Idle, false);
+    status.outgoing[0].state = SendState::Held;
+    let (mut pane, _) = pane_with(status, now);
+    pane.set_native();
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let rows = pane.measure_outgoing(&mut painter, 600.0);
+    assert_eq!(rows[0].note, "Waiting for you to choose Send now.");
+    assert_eq!(
+        send_now_button(&pane.send_now_gate(), &RunState::Idle, &SendState::Held),
+        (true, "Start a new turn with this message."),
+    );
 }
 
 fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {

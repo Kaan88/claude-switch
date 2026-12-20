@@ -405,6 +405,24 @@ impl Unsent {
     pub fn new(id: impl Into<String>, text: impl Into<PromptText>) -> Self {
         Self { id: id.into(), text: text.into(), cancelling: false }
     }
+
+    pub(crate) fn draft(text: PromptText) -> Self {
+        Self::new(format!("draft_{}", super::new_session_id()), text)
+    }
+
+    /// Older saved windows used this prefix for a draft they moved out of the composer.
+    pub(crate) fn is_draft(&self) -> bool {
+        let mut id = self.id.as_str();
+        while let Some(original) = id.strip_prefix("draft_copy_") {
+            id = original;
+        }
+        id.starts_with("draft_")
+    }
+
+    pub(crate) fn take_draft(unsent: &mut Vec<Self>) -> Option<DraftText> {
+        let at = unsent.iter().position(Self::is_draft)?;
+        Some(DraftText { prompt: unsent.remove(at).text, shown: Vec::new() })
+    }
 }
 
 /// Slash commands and compaction have no caller-supplied server message ID. A restored
@@ -455,6 +473,8 @@ pub enum SendState {
     /// The server has it, but the turn was stopped (or broke off) before it went in, and OpenCode
     /// does not send it by itself: it goes in on Send now, or ahead of the next message.
     Held,
+    /// Recovered composer text the user has never submitted.
+    Draft,
     /// Take Back was requested and awaits confirmation; the text stays here until delivery or
     /// cancellation is confirmed so the window can persist it.
     Cancelling,
@@ -800,6 +820,9 @@ pub enum Command {
     /// text returns with [`Update::PutBack`].
     TakeBack {
         operation: u64,
+        id: String,
+    },
+    DiscardDraft {
         id: String,
     },
     Stop,

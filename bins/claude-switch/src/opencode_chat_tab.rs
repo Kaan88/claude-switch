@@ -55,6 +55,7 @@ pub struct DrawCtx {
 /// Actions a [`ChatPane`] can ask the window host to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
+    Checkpoint,
     ChoosePictures,
     ReviewWork,
     /// Open another native chat in the source folder. None requests a fresh tab.
@@ -233,6 +234,9 @@ pub trait ChatPane {
 
     /// The recoverable part of the message box, including ready pictures.
     fn draft(&self) -> Option<DraftText>;
+
+    /// Keeps drafts and held prompts brought in by a second native window's saved row.
+    fn adopt_native_work(&mut self, _draft: Option<DraftText>, _unsent: Vec<crate::opencode_chat::types::Unsent>) {}
 
     /// Picture chips whose bytes aren't available for autosave yet.
     fn unsaved_pictures(&self) -> bool {
@@ -1340,6 +1344,7 @@ impl AppState {
     ) {
         for action in actions {
             match action {
+                HostAction::Checkpoint => self.checkpoint_input(now),
                 HostAction::OpenSession(target) if self.tabs.get(tab_id).is_some_and(|t| t.native.is_some()) => {
                     self.open_from_native_picker(tab_id, target);
                 }

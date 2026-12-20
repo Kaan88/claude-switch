@@ -164,7 +164,7 @@ fn a_file_changed_since_is_kept_and_said() {
 }
 
 #[test]
-fn the_next_prompt_makes_the_undo_final() {
+fn a_confirmed_prompt_makes_the_undo_final() {
     let dir = Dir::new("commit");
     let model = two_turns(&dir);
     let old = dir.work().join("old.txt");
@@ -176,11 +176,10 @@ fn the_next_prompt_makes_the_undo_final() {
     let prompts = prompt_ids(&s);
     s.stage_undo(&prompts[1], false).unwrap();
     assert_eq!(read(&old).as_deref(), Some("two\n"), "conversation only: files as they are");
-    s.commit_undo().unwrap();
-    assert!(s.staged().is_none());
-    assert_eq!(prompt_ids(&s), prompts[..1]);
-    s.send("third");
+    s.try_send("third", s.undo_boundary().as_ref()).unwrap();
     idle(&s, &wake);
+    assert!(s.staged().is_none());
+    assert_eq!(prompt_ids(&s)[0], prompts[0]);
     let last = model.model_requests().last().unwrap().json()["messages"].to_string();
     assert!(!last.contains("second") && last.contains("first") && last.contains("third"), "{last}");
     // Reopened, the conversation is the committed one.
@@ -208,7 +207,7 @@ fn a_hand_edit_between_two_undone_turns_is_kept() {
 }
 
 #[test]
-fn sending_makes_a_staged_undo_final_without_asking_first() {
+fn sending_without_confirmation_keeps_the_prompt_and_staged_undo() {
     let dir = Dir::new("send-commits");
     let model = two_turns(&dir);
     let (s, wake) = session(&model, &dir);
@@ -217,12 +216,16 @@ fn sending_makes_a_staged_undo_final_without_asking_first() {
     s.send("second");
     idle(&s, &wake);
     let prompts = prompt_ids(&s);
-    s.stage_undo(&prompts[1], true).unwrap();
-    s.send("third");
-    idle(&s, &wake);
-    assert!(s.staged().is_none());
-    let last = model.model_requests().last().unwrap().json()["messages"].to_string();
-    assert!(!last.contains("second") && last.contains("third"), "{last}");
+    let staged = s.stage_undo(&prompts[1], true).unwrap();
+    let requests = model.model_requests().len();
+    let id = s.send("third");
+    let events = s.drain();
+    assert!(events.iter().any(|e| matches!(e, Event::Unsent(items) if items[0].id == id && items[0].text == "third")));
+    assert_eq!(s.staged(), Some(staged));
+    assert!(!s.is_running());
+    assert_eq!(model.model_requests().len(), requests);
+    s.redo(false).unwrap();
+    assert_eq!(prompt_ids(&s), prompts);
 }
 
 #[test]
@@ -254,7 +257,8 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
     s.send("second PROMPT_TWO");
     idle(&s, &wake);
     s.stage_undo(&prompt_ids(&s)[1], false).unwrap();
-    s.commit_undo().unwrap();
+    s.try_send("Go on", s.undo_boundary().as_ref()).unwrap();
+    idle(&s, &wake);
     let file = dir.0.join("native").join("s.jsonl");
     let session = claude_switch_core::sessions::read_transcript(&file).expect("a session");
     let handover = claude_switch_core::compact::Handover::read(session, "native".into()).unwrap();

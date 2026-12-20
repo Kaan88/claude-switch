@@ -243,7 +243,7 @@ fn after(change: Change) -> (Option<&'static str>, Option<&'static str>, bool) {
 impl Fixture {
     /// The tab's summary, written to its end.
     fn summary(&mut self) -> Result<String, String> {
-        let (job, _basis) = self.st.native_summary_job(self.id, false)?.expect("a summary is started");
+        let (job, _basis) = self.st.native_summary_job(self.id)?.expect("a summary is started");
         let deadline = Instant::now() + Duration::from_secs(40);
         while job.running() {
             assert!(Instant::now() < deadline, "the summary did not end");

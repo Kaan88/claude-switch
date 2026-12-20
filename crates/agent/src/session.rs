@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use oi_kit_agent::events::AgentEvent;
 use oi_kit_agent::exit_on_error::ExitOnErrorOperation;
@@ -30,6 +30,32 @@ use crate::tools::{Context, Tools};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub type KeyLoader = Arc<dyn Fn() -> Result<crate::Secret, String> + Send + Sync>;
+
+#[derive(Debug)]
+pub enum ActionError {
+    Writer(String),
+    Changed(&'static str),
+    UndoRequired,
+    Undo(String),
+}
+
+impl std::fmt::Display for ActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Writer(why) | Self::Undo(why) => f.write_str(why),
+            Self::Changed(why) => f.write_str(why),
+            Self::UndoRequired => f.write_str("Confirm the staged undo before sending, or choose Redo."),
+        }
+    }
+}
+
+impl std::error::Error for ActionError {}
+
+/// The staged undo and the conversation revision the user reviewed.
+pub struct UndoBoundary {
+    pub staged: crate::undo::Staged,
+    pub version: u64,
+}
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -316,7 +342,8 @@ impl Session {
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
-        let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+        let (history, conversation) =
+            History::open(file, &id, &config.cwd, &config.model, crate::redact::Redactor::new(&config.api_key))?;
         Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
@@ -330,7 +357,14 @@ impl Session {
     ) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         let id = id.into();
-        let (history, conversation) = History::with_writer(file, &id, &config.cwd, &config.model, writer)?;
+        let (history, conversation) = History::with_writer(
+            file,
+            &id,
+            &config.cwd,
+            &config.model,
+            writer,
+            crate::redact::Redactor::new(&config.api_key),
+        )?;
         Self::with_history(id, config, history, conversation, wake, false, None)
     }
 
@@ -345,7 +379,8 @@ impl Session {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         match file {
             Some(file) => {
-                let (history, conversation) = History::open(file, &id, &config.cwd, &config.model)?;
+                let redactor = crate::redact::Redactor::new(&config.api_key);
+                let (history, conversation) = History::open(file, &id, &config.cwd, &config.model, redactor)?;
                 Self::with_history(id, config, history, conversation, wake, true, key_loader)
             }
             None => Self::with_store(id, config, Conversation::empty(), None, wake, true, key_loader),
@@ -396,17 +431,14 @@ impl Session {
     /// `key_loader` reads the key of the endpoint chosen: the new session's key, client and
     /// redaction all come from it, so nothing of the endpoint before remains.
     pub fn reopen_file(&self, config: Config, wake: Wake, key_loader: Option<KeyLoader>) -> anyhow::Result<Session> {
-        let mut state = self.inner.state.lock().unwrap();
-        if self.take_writer(&mut state)? && !state.asking.is_empty() {
-            self.show_recovered_asks();
-        }
+        let (state, _) = self.action_state()?;
         anyhow::ensure!(!state.running && state.asking.is_empty(), "Wait for the turn to finish.");
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         self.inner.store.flush_results()?;
         let file = self.inner.file.as_ref().ok_or_else(|| anyhow::anyhow!("The session has no history file."))?;
         let cwd = config.cwd.clone();
         let model = config.model.clone();
-        file.replace_writer(&model, &cwd, |history, conversation| {
+        file.replace_writer(&model, &cwd, crate::redact::Redactor::new(&config.api_key), |history, conversation| {
             Self::with_store(
                 self.inner.id.clone(),
                 config,
@@ -424,16 +456,44 @@ impl Session {
         self.inner.file.as_ref().map_or(Ok(()), |file| file.writer_status().map_err(|e| e.to_string()))
     }
 
-    /// An already open reader may continue as soon as the prior writer closes.
-    pub fn try_take_writer(&self) -> Result<bool, String> {
-        self.take_writer(&mut self.inner.state.lock().unwrap()).map_err(|e| e.to_string())
+    /// Preflight for a prompt the window still holds, before handing it to the agent.
+    pub fn prepare_action(&self) -> Result<bool, ActionError> {
+        self.action_state().map(|(_, taken)| taken)
+    }
+
+    // All entry points that write or prepare to write use this guard. A stale reader becomes
+    // current, but the action it confirmed against the old view is refused.
+    fn action_state(&self) -> Result<(MutexGuard<'_, State>, bool), ActionError> {
+        let mut state = self.inner.state.lock().unwrap();
+        let before = self.writer_status().is_err().then(|| (self.conversation(), self.staged()));
+        let taken = self.take_writer(&mut state).map_err(|e| ActionError::Writer(e.to_string()))?;
+        if taken {
+            self.show_recovered_asks();
+            self.inner.events.wake();
+            if let Some((conversation, undo)) = before {
+                let conversation_changed = conversation != self.conversation() || !state.asking.is_empty();
+                let undo_changed = undo != self.staged();
+                let why = match (conversation_changed, undo_changed) {
+                    (true, true) => Some("The conversation and staged undo changed. Review them, then send again."),
+                    (true, false) => Some("The conversation changed. Review it, then send again."),
+                    (false, true) => Some("The staged undo changed. Review it, then send again."),
+                    (false, false) => None,
+                };
+                if let Some(why) = why {
+                    return Err(ActionError::Changed(why));
+                }
+            }
+        }
+        Ok((state, taken))
     }
 
     fn take_writer(&self, state: &mut State) -> anyhow::Result<bool> {
         let Some(file) = &self.inner.file else { return Ok(false) };
+        let old_title = file.title();
         let Some(conversation) = file.take_writer(Self::recover_results)? else {
             return Ok(false);
         };
+        let old_undo = self.staged();
         self.inner.undo.reload();
         self.inner.undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         let asks = crate::approval::pending(&conversation);
@@ -443,8 +503,9 @@ impl Session {
             self.inner.events.uncounted.store(file.uncounted(), Ordering::Relaxed);
         }
         state.asking = asks.iter().map(|a| a.id.clone()).collect();
-        self.inner.store.reload(conversation);
-        self.inner.titling.store(file.title().is_some(), Ordering::SeqCst);
+        let title = file.title();
+        self.inner.store.reload(conversation, old_title != title || old_undo != self.staged());
+        self.inner.titling.store(title.is_some(), Ordering::SeqCst);
         Ok(true)
     }
 
@@ -623,6 +684,10 @@ impl Session {
         self.inner.undo.staged()
     }
 
+    pub fn undo_boundary(&self) -> Option<UndoBoundary> {
+        self.staged().map(|staged| UndoBoundary { staged, version: self.version() })
+    }
+
     /// The prompts from `message_id` on, oldest first: what an undo to it takes back.
     fn prompts_from(&self, message_id: &str) -> Option<Vec<String>> {
         let prompts: Vec<String> = crate::shown::shown(&self.inner.store.snapshot())
@@ -639,8 +704,8 @@ impl Session {
     /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
     /// files Write and Edit changed since go back. Not while a turn runs.
     pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
-        self.try_take_writer()?;
-        if self.is_running() || self.is_asking() {
+        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
+        if state.running || !state.asking.is_empty() {
             return Err("Stop the turn before undoing.".into());
         }
         let prompts = self.prompts_from(message_id).ok_or("That message is not in the conversation.")?;
@@ -661,17 +726,20 @@ impl Session {
 
     /// Redo: the staged undo is taken back. The files changed since it are listed, left as they are.
     pub fn redo(&self, restore_files: bool) -> Result<Vec<std::path::PathBuf>, String> {
-        self.try_take_writer()?;
-        self.inner.undo.redo(restore_files)
+        self.redo_if(restore_files, |_| Ok(()))
     }
 
-    /// Makes the staged undo final before a new prompt: the undone messages leave the conversation.
-    pub fn commit_undo(&self) -> Result<(), String> {
-        self.try_take_writer()?;
-        if self.is_running() || self.is_asking() {
-            return Err("Stop the turn before undoing.".into());
+    pub fn redo_if(
+        &self,
+        restore_files: bool,
+        confirmed: impl FnOnce(Option<&crate::undo::Staged>) -> Result<(), String>,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
+        if state.running || !state.asking.is_empty() {
+            return Err("Stop the turn before redoing.".into());
         }
-        self.inner.commit_staged()
+        confirmed(self.staged().as_ref())?;
+        self.inner.undo.redo(restore_files)
     }
 
     /// Save completed tool results still held in memory.
@@ -681,12 +749,12 @@ impl Session {
 
     /// The version a reader of this idle session's file can use, once its results are saved.
     pub fn prepare_history_read(&self) -> Result<u64, String> {
-        let mut state = self.inner.state.lock().unwrap();
-        if self.take_writer(&mut state).map_err(|e| e.to_string())? && !state.asking.is_empty() {
-            self.show_recovered_asks();
-        }
+        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("Wait for the turn to finish.".into());
+        }
+        if self.staged().is_some() {
+            return Err("A staged undo waits for Redo or the next message.".into());
         }
         self.flush_results()?;
         Ok(self.version())
@@ -702,8 +770,7 @@ impl Session {
     /// summary's writing started: a conversation that moved on since is not compacted, since the
     /// summary would miss what came after.
     pub fn compact(&self, summary: &str, basis: u64) -> Result<(), String> {
-        let state = self.inner.state.lock().unwrap();
-        self.writer_status()?;
+        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
         if state.running || !state.asking.is_empty() {
             return Err("The conversation was not compacted: a turn was running.".into());
         }
@@ -833,20 +900,75 @@ impl Session {
     /// for an answer, they are left unrun and the message starts the next turn. Returns its id.
     pub fn send(&self, prompt: impl Into<Prompt>) -> String {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
-        let submission = Submission { id: id.clone(), prompt: prompt.into() };
-        let mut state = self.inner.state.lock().unwrap();
-        if let Err(error) = self.take_writer(&mut state) {
-            self.inner.events.queue(Event::Unsent(vec![submission.unsent()]));
-            self.inner
-                .events
-                .queue(Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }));
-            drop(state);
-            self.inner.events.wake();
-            return id;
+        self.send_with_id(id.clone(), prompt);
+        id
+    }
+
+    /// Submit with a caller's id. Returns false if the prompt was already recorded.
+    pub fn send_with_id(&self, id: String, prompt: impl Into<Prompt>) -> bool {
+        let submission = Submission { id, prompt: prompt.into() };
+        let unsent = event::Unsent { id: submission.id.clone(), text: submission.prompt.text.clone() };
+        match self.submit(submission, None) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                self.inner.events.push([
+                    Event::Unsent(vec![unsent]),
+                    Event::Idle(End::Failed { kind: event::Failure::Other, message: error.to_string() }),
+                ]);
+                true
+            }
+        }
+    }
+
+    /// Submit after the caller has handled the prompt in its own interface. Only the staged
+    /// boundary the user confirmed can be committed, after ownership and reload.
+    pub fn try_send(&self, prompt: impl Into<Prompt>, confirmed: Option<&UndoBoundary>) -> Result<String, ActionError> {
+        let id = format!("msg_{}", uuid::Uuid::new_v4());
+        self.try_send_with_id(id.clone(), prompt, confirmed)?;
+        Ok(id)
+    }
+
+    /// Submit with the pane's checkpoint id. Returns false if already recorded.
+    pub fn try_send_with_id(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+        confirmed: Option<&UndoBoundary>,
+    ) -> Result<bool, ActionError> {
+        self.submit(Submission { id, prompt: prompt.into() }, confirmed)
+    }
+
+    /// Whether this prompt id was recorded, even if its turn failed or was undone.
+    pub fn has_submission(&self, id: &str) -> bool {
+        self.inner.store.has_submission(id)
+    }
+
+    fn submit(&self, submission: Submission, confirmed: Option<&UndoBoundary>) -> Result<bool, ActionError> {
+        let action = self.action_state();
+        if matches!(&action, Err(ActionError::Writer(_)))
+            && let Some(file) = &self.inner.file
+        {
+            let _ = file.refresh_submissions();
+        }
+        // Check after any takeover reload, including when it found changes that need review.
+        if self.has_submission(&submission.id) {
+            return Ok(false);
+        }
+        let (mut state, _) = action?;
+        match (self.staged().as_ref(), confirmed) {
+            (None, None) => {}
+            (Some(_), None) => return Err(ActionError::UndoRequired),
+            (Some(staged), Some(expected)) if *staged == expected.staged && self.version() == expected.version => {
+                if state.running || !state.asking.is_empty() {
+                    return Err(ActionError::Undo("Stop the turn before undoing.".into()));
+                }
+                self.inner.commit_staged(staged).map_err(ActionError::Undo)?;
+            }
+            (_, Some(_)) => return Err(ActionError::Changed("The staged undo changed. Review it, then send again.")),
         }
         if state.running {
             state.queue.push_back(submission);
-            return id;
+            return Ok(true);
         }
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.running = true;
@@ -858,17 +980,11 @@ impl Session {
             if unanswered {
                 inner.close_asks().await;
             }
-            // A staged undo is made final before the next message, whichever way it is sent, so
-            // the model never reads undone turns over files that were put back.
-            if let Err(e) = inner.commit_staged() {
-                inner.finish(End::Failed { kind: event::Failure::Other, message: e }, Some(submission.unsent()));
-                return;
-            }
             if inner.enter(submission) {
                 inner.run(cancel).await
             }
         });
-        id
+        Ok(true)
     }
 
     /// Answers a call that asked. An answer for a call that is not waiting is ignored. When the
@@ -1112,9 +1228,8 @@ impl Drop for Session {
 }
 
 impl Inner {
-    /// Makes the staged undo, if any, final: the undone messages leave the conversation.
-    fn commit_staged(&self) -> Result<(), String> {
-        let Some(staged) = self.undo.staged() else { return Ok(()) };
+    /// Makes the confirmed staged undo final: the undone messages leave the conversation.
+    fn commit_staged(&self, staged: &crate::undo::Staged) -> Result<(), String> {
         let conversation = self.store.snapshot();
         let prompts: Vec<String> = crate::shown::shown(&conversation)
             .into_iter()
@@ -1185,19 +1300,19 @@ impl Inner {
                 // Messages the turn took and could not save: they come back, and the ones behind
                 // them too, so that none overtakes another.
                 let mut unsent: Vec<_> = self.events.steering.lock().unwrap().drain(..).collect();
-                if !unsent.is_empty() || self.store.has_unsaved_results() {
+                if !unsent.is_empty() || cancel.is_cancelled() || self.store.has_unsaved_results() {
                     unsent.extend(state.queue.drain(..).map(Submission::unsent));
                 }
                 if !unsent.is_empty() {
                     self.events.queue(Event::Unsent(unsent));
                 }
                 let next = match state.queue.pop_front() {
-                    Some(text) if !cancel.is_cancelled() => {
+                    Some(text) => {
                         cancel = CancellationToken::new();
                         state.cancel = Some(cancel.clone());
                         Some(text)
                     }
-                    _ => {
+                    None => {
                         state.running = false;
                         state.cancel = None;
                         None
@@ -1405,7 +1520,7 @@ mod tests {
         s.send("unsavable two");
         open.send(()).unwrap();
         assert_eq!(told(&s, 1), ["taken", "unsent unsavable two", "idle failed"]);
-        let (_, resumed) = History::open(&dir.join("s.jsonl"), "s", &dir, "sonnet").unwrap();
+        let (_, resumed) = History::open(&dir.join("s.jsonl"), "s", &dir, "sonnet", Default::default()).unwrap();
         assert_eq!(s.conversation().messages(), resumed.messages());
         assert!(!s.is_running());
         let _ = std::fs::remove_dir_all(dir);
@@ -1491,16 +1606,15 @@ mod tests {
         *file.broken.lock().unwrap() = None;
         s.flush_results().unwrap();
         let saved = std::fs::read(&path).unwrap();
-        assert_eq!(
-            saved.split(|b| *b == b'\n').count(),
-            torn.split(|b| *b == b'\n').count() + 1,
-            "the owner replaces its torn record"
-        );
-        let (_, disk) = History::open(&path, "s", &dir, "sonnet").unwrap();
+        assert!(saved.starts_with(&torn), "the owner keeps the torn bytes");
+        assert_eq!(saved[torn.len()], b'\n', "the repair separates the retry from the torn line");
+        let (_, disk) = History::open(&path, "s", &dir, "sonnet", Default::default()).unwrap();
         assert_eq!(disk, s.conversation());
         // The turn's last wake can still hold the inner session when its window closes.
         let finishing = s.inner.clone();
         drop(s);
+        reader.send("Review before continuing.");
+        assert_eq!(told(&reader, 1), ["unsent Review before continuing.", "idle failed"]);
         reader.send("Continue.");
         assert_eq!(told(&reader, 1), ["taken", "idle"]);
         drop(finishing);
@@ -1534,26 +1648,145 @@ mod tests {
         assert_eq!(told(&old, 1), ["taken", "idle"]);
         let reader = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
         drop(old.handle());
-        assert!(reader.try_take_writer().is_err());
+        assert!(reader.prepare_action().is_err());
 
         let mut invalid = config.clone();
         invalid.api_key = Secret::new("provider");
         assert!(old.reopen_file(invalid, wake.clone(), None).is_err());
-        assert!(old.writer_status().is_ok() && reader.try_take_writer().is_err());
+        assert!(old.writer_status().is_ok() && reader.prepare_action().is_err());
         config.model = "second".into();
         let new = old.reopen_file(config, wake, None).unwrap();
         assert_eq!(new.conversation(), old.conversation());
-        assert!(old.try_take_writer().is_err());
+        assert!(old.prepare_action().is_err());
         drop(old);
-        assert!(reader.try_take_writer().is_err());
+        assert!(reader.prepare_action().is_err());
         new.send("Second prompt.");
         assert_eq!(told(&new, 1), ["taken", "idle"]);
         assert_eq!(model.model_requests()[1].json()["model"], "second");
         drop(new);
-        assert!(reader.try_take_writer().unwrap());
+        assert!(matches!(reader.prepare_action(), Err(ActionError::Changed(_))));
         assert!(reader.conversation().last().unwrap().as_concat_text().contains("Second answer."));
         drop(reader);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rebuilding_a_session_redacts_the_current_endpoint_key() {
+        let dir = std::env::temp_dir().join(format!("cs-agent-rebuild-key-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        let model = FakeModel::start(Vec::new());
+        let first = "test-fixture-redaction-first";
+        let second = "test-fixture-redaction-second";
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new(first), "first");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        let wake: Wake = Arc::new(|| ());
+        let old = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+        // The same rebuild is used after MCP permission changes.
+        let rebuilt = old.reopen_file(config.clone(), wake.clone(), None).unwrap();
+        rebuilt.history_file().unwrap().set_title(first).unwrap();
+        config.model = "second".into();
+        config.api_key = Secret::new(second);
+        let switched = rebuilt.reopen_file(config, wake, None).unwrap();
+        switched.history_file().unwrap().set_title(second).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains(first) && !disk.contains(second));
+        assert_eq!(disk.matches("[key removed]").count(), 2);
+        drop((old, rebuilt, switched));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn takeover_revalidates_each_action_before_writing() {
+        #[derive(Debug, Clone, Copy)]
+        enum Action {
+            Send,
+            ConfirmUndo,
+            Redo,
+            Compact,
+            Handover,
+            Switch,
+            StageUndo,
+        }
+        for action in [
+            Action::Send,
+            Action::ConfirmUndo,
+            Action::Redo,
+            Action::Compact,
+            Action::Handover,
+            Action::Switch,
+            Action::StageUndo,
+        ] {
+            for undo_changed in [true, false] {
+                let dir = std::env::temp_dir().join(format!("cs-action-takeover-{}", uuid::Uuid::new_v4()));
+                let path = dir.join("session.jsonl");
+                let model = FakeModel::start(Vec::new());
+                let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+                config.cwd = dir.clone();
+                config.claude_home = None;
+                let wake: Wake = Arc::new(|| ());
+                let (file, _) = History::open(&path, "s", &dir, "sonnet", Default::default()).unwrap();
+                for (id, text) in [("one", "First."), ("two", "Second.")] {
+                    let mut prompt = Message::user().with_text(text);
+                    prompt.id = Some(id.into());
+                    file.message(&prompt, None).unwrap();
+                }
+                drop(file);
+                let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+                owner.stage_undo("one", false).unwrap();
+                let reader = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+                let confirmed = reader.undo_boundary();
+                let version = reader.version();
+                let before = reader.conversation();
+                if undo_changed {
+                    owner.redo(false).unwrap();
+                    owner.stage_undo("two", false).unwrap();
+                } else {
+                    owner.history_file().unwrap().message(&Message::user().with_text("Foreign prompt."), None).unwrap();
+                }
+                let actual_undo = owner.staged();
+                drop(owner);
+                let saved = std::fs::read(&path).unwrap();
+                let validate = |undo: Option<&crate::undo::Staged>| {
+                    assert_eq!(undo, actual_undo.as_ref(), "validate against the reloaded undo");
+                    if undo == confirmed.as_ref().map(|confirmed| &confirmed.staged) {
+                        Ok(())
+                    } else {
+                        Err("confirm again".into())
+                    }
+                };
+                let error = match action {
+                    Action::Send => {
+                        reader.send("Wait for review.");
+                        assert_eq!(told(&reader, 1), ["unsent Wait for review.", "idle failed"]);
+                        let reason = reader.prepare_action().unwrap();
+                        assert!(!reason);
+                        String::new()
+                    }
+                    Action::ConfirmUndo => {
+                        reader.try_send("Wait for review.", confirmed.as_ref()).unwrap_err().to_string()
+                    }
+                    Action::Redo => reader.redo_if(false, validate).unwrap_err(),
+                    Action::Compact => reader.compact("A summary.", version).unwrap_err(),
+                    Action::Handover => reader.prepare_history_read().unwrap_err(),
+                    Action::Switch => reader.reopen_file(config, wake, None).err().unwrap().to_string(),
+                    Action::StageUndo => reader.stage_undo("one", false).unwrap_err(),
+                };
+                assert!(matches!(action, Action::Send) || error.contains("changed"), "{action:?}: {error}");
+                if matches!(action, Action::ConfirmUndo) {
+                    assert!(matches!(
+                        reader.try_send("Still waiting for review.", confirmed.as_ref()),
+                        Err(ActionError::Changed(_))
+                    ));
+                }
+                assert_eq!(reader.staged(), actual_undo, "{action:?}");
+                assert_eq!(reader.conversation() == before, undo_changed, "{action:?}");
+                assert_eq!(std::fs::read(&path).unwrap(), saved, "{action:?}");
+                assert!(model.model_requests().is_empty(), "{action:?}");
+                drop(reader);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
     }
 }
 

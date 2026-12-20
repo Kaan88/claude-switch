@@ -54,6 +54,44 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **An automatic handover never lands in a chat that keeps being woken** (owner, 2026-12-20: "handover failed on this chat
+  overnight. context is at 774k"). Claude tab, session `9c43a701`, point 400K. `handover-starts.log` has automatic starts at
+  04:44 (370K) and 04:54 (396K), then none until 11:56, though the agent ended nearly every turn with `ROLLOVER: READY`. Worker
+  reports started a new turn every few minutes. At 12:02 a summary was finished and saved (180 KB), but the chat did not
+  continue from it. Probable cause, not proven (the log gives no reason): a turn that starts while the summary is written makes
+  it count as out of date, and after two tries Switch stops trying. To do:
+  - Log why a start was dropped, and say it in the tab: today nothing shows that the handover gave up.
+  - Keep trying after a drop, with growing pauses, for as long as the chat is past its point.
+  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session,
+    or add what came in since to the finished summary instead of throwing it away.
+  - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
+  - The summary repeats every rollover note of the last turns (126 KB of 180 KB here): keep only the newest note.
+
+- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Right after
+  the native tabs release, together with the entry above. The shared parts come with #174: keep the newest part of the chat, tool
+  results included, as it was (growing with the model's window), and write the summary ahead of time, so that a handover is quick
+  and a retry does not start over.
+
+- **Spending limits well: six changes** (owner, 2026-12-20: "put all after release"). Not before the native tabs release. From a
+  study of the owner's own jobs; full plans with risks and tests are in `SWITCH-IDEAS.md` and `METHOD.md`, kept on the owner's PC
+  in `Desktop\temp_claude\usage-guide-2026-12-20`. In this order:
+  1. **What a job, a session and a branch really used.** A worker's final counter covers its whole session, so a reused session
+     shows many times the job's own use. Show this job, session and branch apart, with fresh input, cached input, output, model
+     and effort, and say when the data are incomplete. `bridge.rs` (`Job::parse`, `scan_all`), `bridge/log/codex.rs`
+     (`Pending::observe`), `worker_calls.rs::fill`, `workers_tab.rs` (`detail_facts`, `draw_details`). Count each response once
+     and only turns this job started. 3 to 5 days.
+  2. **One current note per handover.** Part of the first two entries above: one complete note plus what changed since, no new
+     full note at every wake. `auto_handover.rs`, `rollover.rs` (`marker`, `note`, `compose`), `compact/focus.rs`. 2 to 4 days.
+  3. **Reviews and fixes as one list.** Per change: the findings, their evidence, what the reviewer said to each fix, the reviewed
+     commit; two ready briefs (full review, check of the fixes), and "Resolve disagreement" after two failed passes. A clean
+     reply alone never allows a merge. Needs 1. 2 to 4 days.
+  4. **Suggest a plan and effort before a job starts,** from the usage readings Switch already has; never switch by itself.
+     `workers.rs` (`bills`, `job_effort`), `workers_page.rs`, `usage.rs`, `usage_warnings.rs`. 2 to 3 days.
+  5. **Workers' routine reports in one digest** (about every five minutes); failures, questions and blockers at once. Needs the
+     worker bridge: hiding rows in the app does not stop a turn. No report may get lost, a handover included. 4 to 7 days.
+  6. **"Continue" or "Fresh with a brief"** before a large session goes on, from the last request's size, not the lifetime count.
+     A hint only, and a small fix usually belongs in the same session. Needs 1. 2 to 3 days.
+
 - **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
   `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
   not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by

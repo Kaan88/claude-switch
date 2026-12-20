@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Native tabs recover queued prompts after quitting or a crash and skip prompts already recorded in the session.
+
+- Native chats can switch models, compact and hand over after recovering a partial history write.
+- Native sends ask before committing a staged undo. Recovered drafts stay in the message box or in a separate draft row until you send them.
+- Restoring a native session from two windows keeps both drafts and all held prompts. Native actions ask for confirmation again if taking over reveals changed history or a changed undo.
+- Native tabs keep held prompts through model changes and restart, and ask you to review changes from another window before sending.
 - Side questions use the tab’s model settings, show their token counts, and add their cost to the tab’s total.
 - Native pane fixes keep covered permission cards out of reach, wait for `@` file matches, reject stale diff comments, and keep forked permissions and live jobs separate. Side answers use the active context and survive model changes. New worktrees show how to initialize submodules.
 - A native tab can open another tab in a new Git worktree, starting from the current commit with a suggested name.

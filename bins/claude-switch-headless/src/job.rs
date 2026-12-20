@@ -291,7 +291,30 @@ impl<'a> Job<'a> {
 
     fn send(&mut self, prompt: claude_switch_agent::Prompt, sent: Sent) {
         self.waiting = None;
-        self.sent.insert(self.session.send(prompt), sent);
+        let Some(id) = sent.uuid.clone() else {
+            self.sent.insert(self.session.send(prompt), sent);
+            return;
+        };
+        if self.sent.contains_key(&id) {
+            self.reject_duplicate(&id, "is still waiting", &sent);
+        } else if self.session.send_with_id(id.clone(), prompt) {
+            self.sent.insert(id, sent);
+        } else {
+            self.reject_duplicate(&id, "was already recorded", &sent);
+        }
+    }
+
+    fn reject_duplicate(&mut self, id: &str, reason: &str, sent: &Sent) {
+        let stop = Stop::new(
+            "duplicate_uuid",
+            exit::USAGE,
+            format!("Prompt UUID {id:?} {reason}. To retry, send a new UUID."),
+        );
+        if self.at_rest() {
+            self.last = Some(stop.code);
+        }
+        self.emit_result(Turn::new(), Some(stop), None, Some(id));
+        self.dealt_with(sent);
     }
 
     fn event_out(&self, kind: &str, mut event: Value) {
@@ -492,6 +515,10 @@ impl<'a> Job<'a> {
     fn result(&mut self, stop: Option<Stop>, subtype: Option<&str>) {
         let turn = self.turn.take().unwrap_or_else(Turn::new);
         self.last = Some(stop.as_ref().map_or(exit::OK, |s| s.code));
+        self.emit_result(turn, stop, subtype, None);
+    }
+
+    fn emit_result(&self, turn: Turn, stop: Option<Stop>, subtype: Option<&str>, rejected_uuid: Option<&str>) {
         let u = turn.usage;
         let mut event = json!({
             "subtype": subtype.unwrap_or(if stop.is_some() { "error_during_execution" } else { "success" }),
@@ -514,6 +541,9 @@ impl<'a> Job<'a> {
         if let Some(s) = &stop {
             event["error_kind"] = json!(s.kind);
             self.out.say(&s.message);
+        }
+        if let Some(id) = rejected_uuid {
+            event["rejected_user_message_uuid"] = json!(id);
         }
         self.event_out("result", event);
     }
@@ -613,6 +643,33 @@ mod tests {
             job.event(Event::Taken("second".into()));
             assert_eq!(job.turn().uuids, ["u2"]);
             assert!(job.sent.is_empty());
+        });
+    }
+
+    #[test]
+    fn input_on_a_resumed_undo_requires_confirmation() {
+        use claude_switch_agent::fake::{self, FakeModel};
+
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["First."], &[], Default::default())]);
+        with_job_at(&model.url, |mut job, read| {
+            let first = job.session.send("First prompt");
+            let until = Instant::now() + Duration::from_secs(20);
+            while job.session.is_running() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            job.session.drain();
+            let staged = job.session.stage_undo(&first, false).unwrap();
+            job.send("Unchecked prompt".into(), Sent { uuid: Some("u2".into()), line: false });
+            for event in job.session.drain() {
+                job.event(event);
+            }
+            let result = read().into_iter().find(|event| event["type"] == "result").unwrap();
+            assert_eq!(result["is_error"], true);
+            assert!(result.to_string().contains("Confirm the staged undo"));
+            assert!(job.sent.is_empty());
+            assert_eq!(job.session.staged(), Some(staged));
+            assert_eq!(model.model_requests().len(), 1);
         });
     }
 

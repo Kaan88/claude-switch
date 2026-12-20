@@ -115,9 +115,28 @@ impl Store {
         Conversation::new_unvalidated(messages[..end].iter().cloned())
     }
 
-    pub(crate) fn reload(&self, conversation: Conversation) {
-        *self.conversation.lock().unwrap() = conversation;
-        self.changed();
+    pub(crate) fn has_submission(&self, id: &str) -> bool {
+        self.history.as_ref().map_or_else(
+            || {
+                self.conversation
+                    .lock()
+                    .unwrap()
+                    .messages()
+                    .iter()
+                    .any(|m| crate::history::submission_id(m) == Some(id))
+            },
+            |history| history.has_submission(id),
+        )
+    }
+
+    pub(crate) fn reload(&self, conversation: Conversation, display_changed: bool) {
+        let mut current = self.conversation.lock().unwrap();
+        if *current != conversation {
+            *current = conversation;
+            self.changed();
+        } else if display_changed {
+            self.changed();
+        }
     }
 
     pub fn append(&self, message: Message) -> Result<()> {
