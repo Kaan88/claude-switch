@@ -67,7 +67,7 @@ enum Done {
     /// Made Switch's own file, or did not; then the files for the choice as they are.
     Made(Global, Found, Result<(), String>),
     /// Looked for the typed file, to take it as the other global file.
-    Took(Global, Found),
+    Took(String, Global, Found),
     /// Opened Switch's file or its skills folder; `title` names what, when it failed.
     Opened { title: &'static str, result: Result<(), String> },
 }
@@ -141,7 +141,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
                 st.error("The file was not made", e);
             }
         }
-        Done::Took(choice, found) => {
+        Done::Took(typed, choice, found) => {
             // Taken only when the job found the file; the path as typed, quotes aside.
             let path = match &choice {
                 Global::File(path) if found.there => Some(path.to_string_lossy().into_owned()),
@@ -150,7 +150,9 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
             match path {
                 Some(path) => {
                     st.config.native_instructions.file = path;
-                    st.native_page.instructions_file = None;
+                    if st.native_page.instructions_file.as_deref() == Some(typed.as_str()) {
+                        st.native_page.instructions_file = None;
+                    }
                     super::native_page::save(st);
                     st.native_page.files.found.insert(choice, found);
                 }
@@ -260,7 +262,7 @@ fn use_file(st: &mut AppState) -> bool {
     }
     // Whether the file is there is looked at off the window thread; `take_job` takes it then.
     let choice = Global::File(path.into());
-    let job = Job::start(st.wake_fn(), move |_, _| Done::Took(choice.clone(), look(&choice, Some(&own), Some(&home))));
+    let job = Job::start(st.wake_fn(), move |_, _| Done::Took(typed, choice.clone(), look(&choice, Some(&own), Some(&home))));
     match job {
         Ok(job) => st.native_page.files.job = Some(job),
         Err(e) => st.error("The file is not used", e.to_string()),
@@ -428,6 +430,20 @@ mod tests {
         wait(&mut st);
         assert_eq!((in_use(&st).as_str(), ids(&st)), ("In use: none", vec![SOURCE, SKILLS]));
         assert_eq!(global(&st.config.native_instructions), Global::None);
+    }
+
+    #[test]
+    fn a_finished_use_job_keeps_a_newer_path_draft() {
+        let (mut st, roots, _scratch) = real("cs-native-instructions-draft");
+        let saved = native_folder(&roots).join(instructions::OWN_FILE);
+        std::fs::write(&saved, "Rules").unwrap();
+        let draft = roots.home.join("later.md").display().to_string();
+        apply(&mut st, FILE, Some(Value::Text(saved.display().to_string())));
+        apply(&mut st, USE_FILE, None);
+        apply(&mut st, FILE, Some(Value::Text(draft.clone())));
+        wait(&mut st);
+        assert_eq!(st.config.native_instructions.file, saved.display().to_string());
+        assert_eq!(st.native_page.instructions_file.as_deref(), Some(draft.as_str()));
     }
 
     /// The files are looked at by a job: the page keeps the last known state until the job ends,
