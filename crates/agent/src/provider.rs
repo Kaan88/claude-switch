@@ -67,9 +67,10 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     let root = root(&config.base_url);
     let key = config.api_key.expose().to_string();
     let effort = config.effort.wire();
+    let vision = crate::probe::takes_pictures(config.format, &config.model);
     let mut model = ModelConfig::new(&config.model)
         .with_context_limit(config.context_window.map(|w| w as usize))
-        .with_vision_support(config.read_images());
+        .with_vision_support(vision.unwrap_or(true));
     let provider: Arc<dyn Provider> = match config.format {
         Format::OpenAi => {
             let auth = if key.is_empty() { AuthMethod::NoAuth } else { AuthMethod::BearerToken(key) };
@@ -119,17 +120,14 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             )
         }
     };
-    let provider = Arc::new(RequestView {
-        inner: provider,
-        text_only: crate::probe::takes_pictures(config.format, &config.model) == Some(false),
-    });
+    let provider = Arc::new(RequestView { inner: provider, vision });
     Ok(Client { provider, model })
 }
 
 /// Project request-only details while keeping the conversation and its pictures intact.
 struct RequestView {
     inner: Arc<dyn Provider>,
-    text_only: bool,
+    vision: Option<bool>,
 }
 
 #[async_trait]
@@ -146,8 +144,8 @@ impl Provider for RequestView {
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
         let projected;
-        let messages = if self.text_only {
-            projected = crate::pictures::without_pictures(messages);
+        let messages = if self.vision != Some(true) {
+            projected = crate::pictures::without_pictures(messages, self.vision.is_none());
             &projected
         } else {
             messages
