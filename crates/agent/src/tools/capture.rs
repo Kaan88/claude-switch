@@ -28,6 +28,12 @@ pub(super) struct Capture {
     failure: Option<io::Error>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedCapture {
+    name: String,
+    dropped: u64,
+}
+
 /// A bounded preview for bytes written after saving stopped.
 #[derive(Default)]
 struct Unsaved {
@@ -175,8 +181,49 @@ impl Capture {
         }
     }
 
+    pub fn saved(&self) -> Option<SavedCapture> {
+        Some(SavedCapture { name: self.path.file_name()?.to_str()?.to_owned(), dropped: self.dropped })
+    }
+
+    pub fn restore(cx: &super::Context, saved: SavedCapture) -> Option<Self> {
+        let id = saved.name.strip_prefix("bash-")?.strip_suffix(".log")?;
+        let id = uuid::Uuid::parse_str(id).ok()?;
+        let root = fs::canonicalize(root()).ok()?;
+        let dir = cx.capture_space.output_dir(&root).ok()?;
+        let path = dir.join(format!("bash-{id}.log"));
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || fs::canonicalize(&path).ok()? != path {
+            return None;
+        }
+        Some(Self {
+            file: None,
+            path,
+            root,
+            size: metadata.len(),
+            read: 0,
+            dropped: saved.dropped,
+            unsaved: Unsaved::default(),
+            max_bytes: budget::COMMAND,
+            lease: None,
+            failure: None,
+        })
+    }
+
+    pub fn total(&self) -> usize {
+        (self.size + self.dropped + self.unsaved.total) as usize
+    }
+
     pub fn preview(&mut self, unread: bool, consume: bool, filter: Option<&regex::Regex>) -> String {
         let logical_start = if unread { self.read } else { 0 };
+        let text = self.preview_at(logical_start as usize, filter);
+        if consume {
+            self.read = self.total() as u64;
+        }
+        text
+    }
+
+    pub fn preview_at(&mut self, logical_start: usize, filter: Option<&regex::Regex>) -> String {
+        let logical_start = (logical_start as u64).min(self.total() as u64);
         let disk_end = self.size + self.dropped;
         let head = self.max_bytes / 2;
         let start = if logical_start >= disk_end {
@@ -188,9 +235,6 @@ impl Capture {
         };
         let omitted = self.dropped.min((head + self.dropped).saturating_sub(logical_start));
         let result = self.preview_from(start, filter);
-        if consume && result.is_ok() {
-            self.read = disk_end + self.unsaved.total;
-        }
         let mut text = result.unwrap_or_else(|e| format!("[Command output could not be read: {e}]"));
         if omitted != 0 {
             let path = super::shown(&self.path);

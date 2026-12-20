@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 /// Our own record type: hidden messages and changes to earlier messages.
 pub const OWN_TYPE: &str = "native-agent";
 
+use crate::tools::shells::Record;
+
 pub struct History {
+    pub(crate) work: Mutex<Vec<Record>>,
     path: PathBuf,
     session_id: String,
     cwd: String,
@@ -59,6 +62,7 @@ struct LoadedHistory {
     torn: bool,
     title: Option<String>,
     environment: Option<(String, Option<String>)>,
+    work: Vec<Record>,
 }
 
 impl History {
@@ -85,12 +89,13 @@ impl History {
         writer: Arc<LockedWriter>,
     ) -> io::Result<(History, Conversation)> {
         let mut file = &writer.0;
-        let LoadedHistory { conversation, parent, torn, title, environment } = read(file)?;
+        let LoadedHistory { conversation, parent, torn, title, environment, work } = read(file, path)?;
         if torn {
             file.seek(SeekFrom::End(0))?;
             file.write_all(b"\n")?;
         }
         let history = History {
+            work: Mutex::new(work),
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -143,6 +148,16 @@ impl History {
     pub fn without_key(mut self, key: &crate::Secret) -> History {
         self.redactor = crate::redact::Redactor::new(key);
         self
+    }
+
+    pub(crate) fn work(&self, item: &Record) -> io::Result<()> {
+        if let (Some(archive), Some(name)) = (&item.archive, &item.file) {
+            archive.save(&self.path, name, &self.redactor)?;
+        }
+        self.write(
+            &mut self.state.lock().unwrap(),
+            json!({"type": OWN_TYPE, "op":"work", "sessionId": self.session_id, "item": item}),
+        )
     }
 
     fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
@@ -491,12 +506,13 @@ fn parse(record: &Value) -> Option<Line> {
 
 /// Reads every whole record. Returns the conversation, the last record's uuid, and whether the
 /// file ends in a line cut short.
-fn read(mut file: &File) -> io::Result<LoadedHistory> {
+fn read(mut file: &File, path: &Path) -> io::Result<LoadedHistory> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(file);
     let mut conversation = Conversation::empty();
     let mut parent = None;
     let mut torn = false;
+    let mut work = Vec::new();
     let (mut custom, mut ai) = (None, None);
     let mut environment = None;
     let mut line = Vec::new();
@@ -506,7 +522,7 @@ fn read(mut file: &File) -> io::Result<LoadedHistory> {
             break;
         }
         let complete = line.last() == Some(&b'\n');
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(mut record) = serde_json::from_slice::<Value>(&line) else {
             if !complete {
                 torn = true;
             }
@@ -528,6 +544,14 @@ fn read(mut file: &File) -> io::Result<LoadedHistory> {
             environment =
                 record["date"].as_str().map(|date| (date.to_owned(), record["branch"].as_str().map(str::to_owned)));
         }
+        if record["type"] == OWN_TYPE && record["op"] == "work" {
+            let mut item: Record = serde_json::from_value(record["item"].take()).map_err(io::Error::other)?;
+            if let Some(name) = &item.file {
+                item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
+            }
+            work.push(item);
+            continue;
+        }
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
@@ -536,7 +560,7 @@ fn read(mut file: &File) -> io::Result<LoadedHistory> {
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
-    Ok(LoadedHistory { conversation, parent, torn, title: custom.or(ai), environment })
+    Ok(LoadedHistory { conversation, parent, torn, title: custom.or(ai), environment, work })
 }
 
 #[cfg(test)]

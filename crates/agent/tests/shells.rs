@@ -69,9 +69,10 @@ fn a_background_shell_answers_at_once_and_its_output_is_read_in_parts() {
         seen.push_str(&out);
         seen.contains("one") && seen.contains("two")
     });
-    // Each read takes what was new: nothing is left now.
+    // A standalone handler has no conversation. Rereading the same range
+    // is side-effect free. The session tests exercise incremental reads.
     let again = read(&cx, &id, None);
-    assert!(again.starts_with("Status: running") && again.contains("(no new output)"), "{again}");
+    assert!(again.starts_with("Status: running") && again.contains("two"), "{again}");
     assert!(read(&cx, &id, Some("^zzz")).contains("(no new output)"));
 
     let killed = KillShell.call(&cx, &obj(json!({"shell_id": id}))).unwrap();

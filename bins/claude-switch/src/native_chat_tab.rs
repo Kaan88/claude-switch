@@ -268,15 +268,10 @@ impl AppState {
         if !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
-        self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
+        let session = self.native_session(id).ok_or("The tab was closed.")?;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
-        // What ended in the background and was not told of yet goes into the conversation first:
-        // the new session is opened on the file, and would know nothing of it.
-        if let Some(live) = self.native_lives.get(&id) {
-            live.meter.settle.call().ok_or("Could not save completed background work.")?;
-        }
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
         let previous = self.native_session(id);
@@ -689,9 +684,8 @@ impl AppState {
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
     /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
     /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    /// With `notices`, the summary carries the ends of background work the model never read: a
-    /// handover needs that, a compaction tells of them again itself.
-    fn native_summary_job(&self, id: u64, notices: bool) -> Result<SummaryJob, String> {
+    /// Endings travel separately when the summary is applied.
+    fn native_summary_job(&self, id: u64) -> Result<SummaryJob, String> {
         use claude_switch_core::helpers::Writer;
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let native = tab.native.clone().ok_or("Not a native tab.")?;
@@ -699,12 +693,7 @@ impl AppState {
         let crate::source::Source::Real(roots) = &self.source else {
             return Err("The demo writes no summary.".into());
         };
-        let session = self.native_session(id).ok_or("The tab was closed.")?;
-        let mut basis = session.prepare_history_read()?;
-        if notices && let Some(live) = self.native_lives.get(&id) {
-            live.meter.settle.call().ok_or("Could not save completed background work.")?;
-            basis = session.prepare_history_read()?;
-        }
+        let basis = self.native_session(id).ok_or("The tab was closed.")?.prepare_history_read()?;
         let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
         let roots = roots.clone();
         let prefs = self.config.compact.clone();
@@ -731,11 +720,7 @@ impl AppState {
             let session = claude_switch_core::sessions::read_transcript(&file)
                 .ok_or("The conversation's file could not be read.")?;
             let cancelled = || cancel.cancelled();
-            let read = if notices {
-                claude_switch_core::compact::Handover::read_cancel(session, "native".into(), cancelled)
-            } else {
-                claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), cancelled)
-            };
+            let read = claude_switch_core::compact::Handover::read_for_compaction(session, "native".into(), cancelled);
             let data = read.map_err(|e| format!("The conversation's file could not be read: {e}"))?;
             let focus = data.chosen_focus(&prefs).1;
             let mut failed = Vec::new();
@@ -787,7 +772,7 @@ impl AppState {
             self.toast("The demo writes no handover.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id, true) {
+        match self.native_summary_job(id) {
             Ok(summary) => {
                 self.native_lives.entry(id).or_default().handover = Some(summary);
                 self.toast("Writing the handover…".into(), Instant::now());
@@ -808,7 +793,7 @@ impl AppState {
             self.toast("The demo compacts nothing.".into(), Instant::now());
             return;
         }
-        match self.native_summary_job(id, false) {
+        match self.native_summary_job(id) {
             Ok(summary) => self.native_lives.entry(id).or_default().compaction = Some(summary),
             Err(why) => self.error("The conversation was not compacted", why),
         }
@@ -890,7 +875,7 @@ impl AppState {
             }
             match job.take() {
                 Some(Ok(text)) => {
-                    if let Err(why) = self.continue_native_here(*id, text) {
+                    if let Err(why) = self.continue_native_here(*id, text, basis) {
                         self.error("The handover was not continued", why);
                     }
                 }
@@ -902,11 +887,13 @@ impl AppState {
     }
 
     /// Native tab `id` goes on in a new session with `text` as its first message.
-    fn continue_native_here(&mut self, id: u64, text: String) -> Result<(), String> {
+    fn continue_native_here(&mut self, id: u64, text: String, basis: u64) -> Result<(), String> {
         let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
         let (old, folder) = (tab.native.clone().ok_or("Not a native tab.")?, tab.folder.clone().ok_or("No folder.")?);
         let native = NativeTab { session: crate::opencode_chat::new_session_id(), ..old };
         let (pane, meter, rules) = self.native_pane(&folder, &native, Some(text.into()), true, None)?;
+        let next = meter.session().ok_or("The new tab was closed.")?;
+        self.native_session(id).ok_or("The tab was closed.")?.handover_to(basis, &next)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);

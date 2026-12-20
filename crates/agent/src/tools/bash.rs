@@ -90,6 +90,16 @@ pub async fn run(
     input: &serde_json::Map<String, Value>,
     env_remove: &[String],
 ) -> Output {
+    run_in_step(cx, request_id, input, env_remove, None).await
+}
+
+pub(crate) async fn run_in_step(
+    cx: &Context,
+    request_id: &str,
+    input: &serde_json::Map<String, Value>,
+    env_remove: &[String],
+    step: Option<&crate::store::Loaded>,
+) -> Output {
     let command = string(input, "command").ok_or("command is required.")?.to_string();
     let (cwd, sandbox) = cx.bash_execution(request_id, input)?;
     let sandboxed = sandbox.is_some();
@@ -106,7 +116,7 @@ pub async fn run(
     let in_time = tokio::time::timeout(timeout, shell.wait()).await.is_ok();
     if !in_time && cx.wake {
         end_on_drop.0 = None;
-        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT));
+        return Ok(cx.shells.take_over(&shell, timeout, super::shells::MOVED_LIMIT, step));
     }
     if !in_time {
         shell.kill();

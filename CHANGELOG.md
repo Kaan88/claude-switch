@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening, and a failed save leaves the current session open.
+
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
 
 - Bash approvals keep their sandbox and network restrictions if auto mode changes before the command runs.

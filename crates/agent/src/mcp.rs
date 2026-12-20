@@ -317,6 +317,7 @@ impl Mcp {
         arguments: Option<JsonObject>,
         call_id: &str,
         shells: Option<&Arc<Shells>>,
+        session: &crate::store::Loaded,
     ) -> CallToolResult {
         let found = {
             let servers = self.servers.lock().unwrap();
@@ -331,19 +332,17 @@ impl Mcp {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
         let input = serde_json::Value::Object(arguments.clone().unwrap_or_default());
+        if jobs
+            && tool == RESULT
+            && let Some(shells) = shells
+            && let Some(answer) = shells.answer_of(&server, &input, call_id, &mut session.reads())
+        {
+            return CallToolResult::success(vec![ContentBlock::text(answer)]);
+        }
         if let Some(id) = shells.and_then(|s| s.same_call(&server, &tool, &input)) {
             return CallToolResult::success(vec![ContentBlock::text(format!(
                 "Not made again: the background already waits for this ({id}). {WILL_HEAR}"
             ))]);
-        }
-        // The bridge's `result`, for a job the background waited for and has the answer of: that
-        // answer, so the model does not hear of the end twice.
-        if jobs
-            && tool == RESULT
-            && let Some(shells) = shells
-            && let Some(answer) = shells.answer_of(&server, &input)
-        {
-            return CallToolResult::success(vec![ContentBlock::text(answer)]);
         }
         let client = match self.connection(index).await {
             Ok(client) => client,
@@ -386,6 +385,7 @@ impl Mcp {
                 // one that answered in time does.
                 let after = (jobs && tool == "run")
                     .then(|| (client, self.session.clone(), self.cwd.clone(), call_id.to_owned()));
+                let ledger = Arc::downgrade(shells);
                 let id = shells.add_call(call_id, (server, tool, input), cancel, move |work| async move {
                     let (text, is_error) = crate::news::answer_text(&answer.await);
                     let Some((client, session, cwd, call_id)) = after else { return (text, is_error) };
@@ -393,7 +393,7 @@ impl Mcp {
                         return (text, is_error);
                     };
                     let wait = serde_json::json!({"job": job});
-                    work.set_waiting(RESULT, wait.clone());
+                    work.set_waiting(&ledger, RESULT, wait.clone());
                     let (answer, _token) = start_call(
                         client,
                         RESULT.into(),

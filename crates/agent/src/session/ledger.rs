@@ -1,0 +1,295 @@
+//! Cross the session boundaries with a deterministic waiter. The last
+//! assertion is on the provider request, independent of the delivery scan.
+use super::*;
+use crate::fake::{self, FakeModel, Tokens};
+use crate::tools::shells::{Background, BashOutput, Ending, Shells};
+use crate::{Format, Secret};
+use oi_kit_provider_types::conversation::message::MessageErrorKind;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moment {
+    Running,
+    Finished,
+    Told,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EventKind {
+    Model,
+    Compact,
+    Handover,
+    Undo,
+    Redo,
+    Reopen,
+    Failure,
+    Save,
+    Read,
+    Cancel,
+    Kill,
+}
+
+fn request(id: &str, name: &str, args: Value) -> Message {
+    Message::assistant().with_tool_request(
+        id,
+        Ok(rmcp::model::CallToolRequestParams::new(name.to_owned()).with_arguments(args.as_object().unwrap().clone())),
+    )
+}
+fn response(id: &str, text: &str) -> Message {
+    Message::user().with_tool_response(id, Ok(CallToolResult::success(vec![ContentBlock::text(text)])))
+}
+fn read(s: &Session, job: bool, b: &Background, call: &str) {
+    let cx = s.inner.tools.context();
+    let args = if job { json!({"job":"job_1","wait_seconds":0}) } else { json!({"bash_id":b.id()}) };
+    s.inner.store.append(request(call, if job { "mcp__w__result" } else { "BashOutput" }, args.clone())).unwrap();
+    let mut scan = crate::news::scan(&s.inner.store.snapshot());
+    let text = if job {
+        // Even before completion, a zero wait must never escape to the bridge.
+        cx.shells.answer_of("w", &args, call, &mut scan).expect("owned by the ledger")
+    } else {
+        BashOutput::read(cx, args.as_object().unwrap(), call, &mut scan).unwrap()
+    };
+    let mut result = response(call, &text);
+    scan.annotate(&mut result);
+    s.inner.store.append(result).unwrap();
+}
+
+fn finish(ledger: &Arc<Shells>, b: &Background) {
+    b.collect(b"REPORT_END");
+    b.finish(Ending::Exit(0), &Arc::downgrade(ledger));
+}
+
+#[test]
+fn each_ending_in_the_provider_request_once() {
+    use EventKind::*;
+    use Moment::*;
+    let events = [Model, Compact, Handover, Undo, Redo, Reopen, Failure, Save, Read, Cancel, Kill];
+    let model = FakeModel::start(
+        (0..events.len() * 6).map(|_| fake::anthropic_turn(&["ok"], &[], Tokens::default())).collect(),
+    );
+    let dir = std::env::temp_dir().join(format!("cs-ledger-{}", uuid::Uuid::new_v4()));
+    for job in [false, true] {
+        for moment in [Running, Finished, Told] {
+            for event in events {
+                let case = format!("{job}-{moment:?}-{event:?}");
+                let folder = dir.join(&case);
+                let config = |model_name: &str| {
+                    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), model_name);
+                    config.cwd = folder.clone();
+                    config.claude_home = None;
+                    config
+                };
+                let open = |name: &str, model_name: &str| {
+                    Session::open_file(name, config(model_name), &folder.join(format!("{name}.jsonl")), Arc::new(|| ()))
+                        .unwrap()
+                };
+                let mut s = open("source", "sonnet");
+                let store = s.inner.store.clone();
+                store.append(Message::user().with_text("start")).unwrap();
+                store.append(request("launch", if job { "mcp__w__run" } else { "Bash" }, json!({}))).unwrap();
+                let ledger = s.inner.tools.context().shells.clone();
+                let b = ledger.fixture(job);
+                let start = if job {
+                    format!("started job_1 on w. {}{}.", crate::tools::shells::MOVED, b.id())
+                } else {
+                    format!("{}{}.", crate::tools::shells::STARTED, b.id())
+                };
+                store.append(response("launch", &start)).unwrap();
+                store.append(Message::assistant().with_text("started")).unwrap();
+                let prompt = Message::user().with_text("second").with_generated_id_if_missing();
+                let cut = prompt.id.clone().unwrap();
+                store.append(prompt).unwrap();
+                let basis = s.prepare_history_read().unwrap();
+                let broken =
+                    |on: Option<&str>| *s.inner.file.as_ref().unwrap().broken.lock().unwrap() = on.map(str::to_owned);
+                if event == Save && moment == Finished {
+                    broken(Some("REPORT_END"));
+                }
+                if moment != Running {
+                    finish(&ledger, &b);
+                }
+                if moment == Told {
+                    s.settle().unwrap();
+                    store.append(Message::assistant().with_text("seen")).unwrap();
+                }
+                let mut expected = 1;
+                let mut lost = false;
+                match event {
+                    Model | Reopen => {
+                        lost = moment == Running;
+                        if event == Model {
+                            s = s.reopen_file(config("other"), Arc::new(|| ())).unwrap();
+                        } else {
+                            drop(s);
+                            s = open("source", "sonnet");
+                        }
+                        // A saved but unanswered notice must survive a second boundary.
+                        if moment == Finished {
+                            if event == Model {
+                                s.compact("summary", s.version()).unwrap();
+                            } else {
+                                s.stage_undo(&cut, false).unwrap();
+                                s.commit_undo().unwrap();
+                            }
+                        }
+                    }
+                    Compact => {
+                        if moment == Finished {
+                            read(&s, job, &b, "read");
+                        }
+                        s.compact("summary", s.version()).unwrap();
+                        if moment == Told {
+                            expected = 0;
+                        }
+                    }
+                    Handover => {
+                        if moment == Finished {
+                            read(&s, job, &b, "read");
+                            store
+                                .append(
+                                    Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, "full"),
+                                )
+                                .unwrap();
+                        }
+                        let basis = if moment == Running { basis } else { s.prepare_history_read().unwrap() };
+                        let next = open("next", "sonnet");
+                        if moment == Running {
+                            finish(&ledger, &b);
+                        }
+                        s.handover_to(basis, &next).unwrap();
+                        drop(next);
+                        s = open("next", "sonnet");
+                        if moment == Told {
+                            expected = 0;
+                        }
+                    }
+                    Undo | Redo => {
+                        if moment == Finished {
+                            read(&s, job, &b, "read");
+                        }
+                        s.stage_undo(&cut, false).unwrap();
+                        if event == Undo {
+                            s.commit_undo().unwrap();
+                        } else {
+                            s.redo(false).unwrap();
+                        }
+                    }
+                    Failure => {
+                        s.settle().unwrap();
+                        store
+                            .append(Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, "full"))
+                            .unwrap();
+                        drop(s);
+                        s = open("source", "sonnet");
+                        s.compact("summary", s.version()).unwrap();
+                        if moment == Told {
+                            expected = 0;
+                        }
+                    }
+                    Save => {
+                        if moment == Running {
+                            broken(Some("task-notification"));
+                            finish(&ledger, &b);
+                        } else if moment == Told {
+                            broken(Some("replace"));
+                        }
+                        if moment != Told {
+                            assert!(s.reopen_file(config("other"), Arc::new(|| ())).is_err(), "{case}");
+                            assert!(s.handover_to(basis, &open("failed", "sonnet")).is_err(), "{case}");
+                        }
+                        assert!(s.compact("summary", s.version()).is_err(), "{case}");
+                        broken(None);
+                        s.settle().unwrap();
+                    }
+                    Read => {
+                        read(&s, job, &b, "first");
+                        if moment == Running {
+                            finish(&ledger, &b);
+                        }
+                        read(&s, job, &b, "second");
+                    }
+                    Kill | Cancel => {
+                        if job && event == Cancel {
+                            ledger.cancelled("w", "job_1");
+                        } else {
+                            ledger.terminate(&b);
+                        }
+                        if moment == Running {
+                            finish(&ledger, &b);
+                            expected = 0;
+                        }
+                        drop(s);
+                        s = open("source", "sonnet");
+                    }
+                }
+                if b.ending().is_none() && !lost {
+                    finish(&ledger, &b);
+                }
+                let before = model.model_requests().len();
+                s.send("continue");
+                let until = Instant::now() + Duration::from_secs(15);
+                while s.is_running() {
+                    assert!(Instant::now() < until, "{case}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let requests = model.model_requests();
+                assert_eq!(requests.len(), before + 1, "{case}");
+                let body = requests[before].json()["messages"].to_string();
+                assert_eq!(body.matches("ended when the session was closed").count(), usize::from(lost), "{case}");
+                assert_eq!(body.matches("REPORT_END").count(), if lost { 0 } else { expected }, "{case}");
+                assert!(!s.inner.has_news(), "{case}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_long_result_can_be_paged_after_handover_and_restart() {
+    let dir = std::env::temp_dir().join(format!("cs-pages-{}", uuid::Uuid::new_v4()));
+    let open = |id: &str| {
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        config.cwd = dir.clone();
+        config.claude_home = None;
+        Session::open_file(id, config, &dir.join(format!("{id}.jsonl")), Arc::new(|| ())).unwrap()
+    };
+    {
+        let s = open("source");
+        s.inner.store.append(request("launch", "Bash", json!({}))).unwrap();
+        let ledger = &s.inner.tools.context().shells;
+        let b = ledger.fixture(false);
+        s.inner.store.append(response("launch", b.id())).unwrap();
+        let text = format!("FIRST{}MIDDLE{}LAST", "a".repeat(700_000), "b".repeat(1_400_000));
+        for chunk in text.as_bytes().chunks(8192) {
+            b.collect(chunk);
+        }
+        finish(ledger, &b);
+        let next = open("next");
+        s.handover_to(s.version(), &next).unwrap();
+        drop(next);
+        let next = open("next");
+        let history = next.inner.store.snapshot();
+        let notice = history.last().unwrap().as_concat_text();
+        assert!(notice.contains("LASTREPORT_END") && notice.contains("BashOutput gives the rest"));
+        let mut scan = crate::news::scan(&history);
+        let mut all = String::new();
+        for _ in 0..100 {
+            let before = scan.offset(b.id());
+            let part = BashOutput::read(
+                next.inner.tools.context(),
+                json!({"bash_id":b.id()}).as_object().unwrap(),
+                "read",
+                &mut scan,
+            )
+            .unwrap();
+            let n = scan.offset(b.id()) - before;
+            if n == 0 {
+                break;
+            }
+            all.push_str(&part.split_once("\n\n").unwrap().1[..n]);
+        }
+        assert_eq!(all.len(), text.len() + 10);
+        assert!(all.starts_with(&text) && all.ends_with("REPORT_END"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

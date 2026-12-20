@@ -40,7 +40,8 @@ where
                 m.role == Role::User
                     && !m.is_tool_response()
                     && m.is_user_visible()
-                    && (!crate::news::is_news(m) || (notices && !crate::news::is_steered_news(m)))
+                    && !crate::news::steered(m)
+                    && (notices || !crate::news::is_news(m))
             })
         };
         let Some(start) = kickoff(true) else { return not_applicable() };
@@ -106,8 +107,11 @@ mod tests {
         let mut m = vec![Message::user().with_text("build"), call("a"), result("a"), call("b"), result("b"), notice()];
         assert!(stops(2, 40, &m), "two answers since the user wrote");
         assert!(!stops(3, 40, &m));
+        assert!(!stops(6, 1, &m), "a notice inside a user turn is not a wake");
+        m.last_mut().unwrap().metadata.set_operation_note("background", "steered", serde_json::json!(true));
         m.push(call("c"));
         m.push(result("c"));
+        assert!(!stops(6, 1, &m), "a step after a steered notice keeps the user budget");
         assert!(stops(3, 40, &m), "a third answer since the user wrote");
         m.push(Message::user().with_text("and now?"));
         m.push(call("d"));
