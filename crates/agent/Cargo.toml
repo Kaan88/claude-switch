@@ -20,7 +20,7 @@ required-features = ["fake"]
 # No default features: its default turns on reqwest's rustls with aws-lc-rs, and Switch uses ring.
 oi-kit-agent = { version = "=0.1.0-alpha.16", default-features = false }
 oi-kit-providers = { version = "=0.1.0-alpha.16", default-features = false }
-oi-kit-provider-types = { version = "=0.1.0-alpha.16", default-features = false }
+oi-kit-provider-types = { version = "=0.1.0-alpha.16", default-features = false, features = ["explicit-images-only"] }
 # rustls without a built-in provider: ring is installed as the process provider (runtime.rs).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "http2", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

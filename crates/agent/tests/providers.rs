@@ -558,6 +558,40 @@ fn a_picture_goes_out_in_every_format() {
 }
 
 #[test]
+#[cfg(unix)]
+fn picture_paths_stay_text_across_steps() {
+    use base64::Engine;
+
+    for provider in [None, Some("databricks")] {
+        let server = FakeModel::start(openai_replies());
+        let mut config = match provider {
+            Some(id) => config(&server, id, &[("HOST", "https://dbc.cloud.databricks.com")], "my-llama"),
+            None => Config::new(Format::OpenAi, &server.url, Secret::new(KEY), "gateway-only-name"),
+        };
+        let folder = Folder::new(provider.unwrap_or("custom-picture-path"));
+        let path = folder.0.join("not-attached.png");
+        std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode(PNG).unwrap()).unwrap();
+        config.cwd = folder.0.clone();
+        config.claude_home = None;
+        let (session, wake) = open(config);
+        let text = format!("The path {} is just text.", path.display());
+        session.send(Prompt { text: text.clone(), pictures: vec![("image/png".into(), PNG.into())] });
+        let events = until_idle(&session, &wake);
+        assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+        let requests = server.model_requests();
+        assert_eq!(requests.len(), 2);
+        let user = |request: &Recorded| {
+            let body = request.json();
+            body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap().clone()
+        };
+        let first = user(&requests[0]);
+        assert_eq!(first, user(&requests[1]));
+        assert!(first.to_string().contains(&text));
+        assert_eq!(first.to_string().matches(PNG).count(), 1, "only the attached image travels");
+    }
+}
+
+#[test]
 fn replaying_a_picture_to_a_text_only_anthropic_preset_replaces_it_with_text() {
     let server = FakeModel::start(vec![fake::anthropic_turn(&["OK"], &[], USAGE)]);
     let config = config(&server, "minimax", &[], "MiniMax-M2.5");
