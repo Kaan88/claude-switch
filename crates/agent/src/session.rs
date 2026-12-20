@@ -954,18 +954,6 @@ impl Session {
         Some(prompts[at..].to_vec())
     }
 
-    /// Makes the staged undo final: the undone messages leave the conversation. The window
-    /// confirms a staged undo with the message that follows it (`try_send`); a caller that
-    /// confirmed it on its own uses this.
-    pub fn commit_undo(&self) -> Result<(), String> {
-        let (state, _) = self.action_state().map_err(|e| e.to_string())?;
-        if state.running || !state.asking.is_empty() {
-            return Err("Stop the turn before undoing.".into());
-        }
-        let Some(staged) = self.staged() else { return Ok(()) };
-        self.inner.commit_staged(&staged)
-    }
-
     /// Undoes to prompt `message_id`: it and what follows are to be hidden, and with `files` the
     /// files Write and Edit changed since go back. Not while a turn runs.
     pub fn stage_undo(&self, message_id: &str, files: bool) -> Result<crate::undo::Staged, String> {
