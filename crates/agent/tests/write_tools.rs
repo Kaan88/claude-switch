@@ -169,6 +169,37 @@ fn bash_runs_with_unattended_tool_settings() {
         if output.contains("Exit code 1") && (output.contains("without interactive input") || output.contains("NonInteractive")))));
 }
 
+#[test]
+fn auto_mode_session_approval_waits_and_only_grants_the_exact_command() {
+    let t = Tree::new("auto-session");
+    let cmd = "echo approved > marker";
+    let tool = |id, command| {
+        fake::anthropic_turn(
+            &[],
+            &[Call(id, "Bash", json!({"command": command, "outside_sandbox": true}))],
+            Tokens::default(),
+        )
+    };
+    let model = FakeModel::start(vec![
+        tool("a", cmd),
+        tool("b", cmd),
+        tool("c", "echo different > other"),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, &t.0);
+    s.rules().write().unwrap().auto = true;
+    s.send("run");
+    assert_eq!(asks(&settle(&s, &wake)), [("a".into(), "Bash".into())]);
+    assert!(!t.0.join("marker").exists());
+    s.answer("a", Answer::ForSession);
+    assert_eq!(asks(&settle(&s, &wake)), [("c".into(), "Bash".into())]);
+    assert!(t.0.join("marker").exists());
+    assert!(!t.0.join("other").exists());
+    s.answer("c", Answer::Reject);
+    settle(&s, &wake);
+    assert!(!t.0.join("other").exists());
+}
+
 /// A command that starts a child that outlives it, then never ends: the timeout ends both.
 #[test]
 fn a_timeout_ends_the_whole_process_tree() {

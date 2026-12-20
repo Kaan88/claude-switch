@@ -38,6 +38,10 @@ skills, and the tools of the tab's MCP servers.
   A command that the safety checks call dangerous, or can't read, always asks. Settings ›
   Native agent lists the saved rules, each with Remove. The tab's menu also has
   **Allow edits in this folder without asking**, for Write and Edit only.
+- **Auto mode approval.** When a Bash command needs approval, you can allow it once, allow the
+  exact command in the open session, save a rule if the existing safety checks allow it, or reject
+  it. Session approval includes whether the command asked to run outside the sandbox. The
+  headless agent declines calls that need approval.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through

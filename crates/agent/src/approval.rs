@@ -10,7 +10,13 @@ use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageContent, ToolRequest};
 
 use crate::store::Loaded;
-use crate::tools::ASKING;
+use crate::tools::{ASKING, bash};
+
+pub(crate) type SessionCommands = std::sync::Arc<std::sync::Mutex<HashSet<(String, bool)>>>;
+
+pub(crate) fn session_command(input: &serde_json::Value) -> Option<(String, bool)> {
+    Some((input["command"].as_str()?.to_owned(), bash::outside(input)))
+}
 
 pub struct Policy {
     pub rules: crate::rules::SharedRules,
@@ -21,6 +27,7 @@ pub struct Policy {
     pub sandboxed_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
     /// Where a Write or Edit a rule allowed is noted, so its path is checked again before it writes.
     pub folder_calls: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    pub(crate) session_commands: SessionCommands,
     /// Nobody is there to ask: what would ask is declined here, in the same step, with this reason,
     /// and `declined` is told. The turn never pauses.
     pub unattended: Option<crate::config::Unattended>,
@@ -52,6 +59,18 @@ impl ToolApproval<Loaded> for Policy {
                     let input = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
                     let shell = crate::command_safety::Shell::here();
                     let rules = self.rules.read().unwrap();
+                    if rules.auto
+                        && self.unattended.is_none()
+                        && call.name == bash::NAME
+                        && let Some(key) = session_command(&input)
+                        && (key.1 || crate::sandbox::available().is_ok())
+                        && self.session_commands.lock().unwrap().contains(&key)
+                    {
+                        if !key.1 {
+                            self.sandboxed_calls.lock().unwrap().insert(r.id.clone());
+                        }
+                        return ApprovalDecision::Allow;
+                    }
                     if rules.allows(&self.cwd, shell, &call.name, &input) {
                         if rules.allows_only_sandboxed(&self.cwd, shell, &call.name, &input) {
                             self.sandboxed_calls.lock().unwrap().insert(r.id.clone());

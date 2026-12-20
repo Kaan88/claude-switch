@@ -185,6 +185,8 @@ pub struct TurnFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Once,
+    /// Allow this exact auto-mode command for the rest of the open session.
+    ForSession,
     Reject,
     /// Rejected, with the user's words for the model: they become the call's result.
     RejectWith(String),
@@ -652,10 +654,25 @@ impl Session {
     pub fn answer(&self, id: &str, answer: Answer) {
         let mut state = self.inner.state.lock().unwrap();
         let Some(at) = state.asking.iter().position(|a| a == id) else { return };
+        let grant = if answer == Answer::ForSession {
+            if self.inner.config.unattended.is_some() {
+                return;
+            }
+            let Some(key) = crate::approval::pending(&self.inner.store.snapshot())
+                .iter()
+                .find(|ask| ask.id == id && ask.name == crate::tools::bash::NAME)
+                .and_then(|ask| crate::approval::session_command(&ask.input))
+            else {
+                return;
+            };
+            Some(key)
+        } else {
+            None
+        };
         state.asking.remove(at);
-        state.answered |= !matches!(answer, Answer::Once | Answer::Reject);
+        state.answered |= !matches!(answer, Answer::Once | Answer::ForSession | Answer::Reject);
         let permission = match answer {
-            Answer::Once => Permission::AllowOnce,
+            Answer::Once | Answer::ForSession => Permission::AllowOnce,
             Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) => Permission::DenyOnce,
             Answer::Reply(_) => Permission::AllowOnce,
         };
@@ -684,6 +701,9 @@ impl Session {
             let message = format!("Could not save the answer: {e}");
             self.inner.finish(End::Failed { kind: event::Failure::Other, message }, None);
             return;
+        }
+        if let Some(key) = grant {
+            self.inner.tools.cx.session_commands.lock().unwrap().insert(key);
         }
         if !state.asking.is_empty() {
             return;
@@ -1020,6 +1040,7 @@ impl Inner {
             quiet: crate::mcp::Mcp::quiet_names(&self.config.mcp_servers),
             sandboxed_calls: self.tools.cx.sandboxed_calls(),
             folder_calls: self.tools.cx.folder_calls(),
+            session_commands: self.tools.cx.session_commands.clone(),
             unattended: self.config.unattended.clone(),
             declined: {
                 let events = self.events.clone();

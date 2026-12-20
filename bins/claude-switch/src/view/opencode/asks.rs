@@ -75,6 +75,7 @@ pub(super) enum Hit {
     Close,
     ToggleExpand,
     AllowOnce,
+    AllowForSession,
     AlwaysAllow,
     Reject,
     RejectField,
@@ -93,6 +94,7 @@ pub(super) enum FocusTarget {
     FormIntro,
     ToggleExpand,
     AllowOnce,
+    AllowForSession,
     AlwaysAllow,
     Reject,
     RejectField,
@@ -110,6 +112,7 @@ impl FocusTarget {
             Self::Body | Self::FormIntro => return None,
             Self::ToggleExpand => Hit::ToggleExpand,
             Self::AllowOnce => Hit::AllowOnce,
+            Self::AllowForSession => Hit::AllowForSession,
             Self::AlwaysAllow => Hit::AlwaysAllow,
             Self::Reject => Hit::Reject,
             Self::RejectField => Hit::RejectField,
@@ -1633,6 +1636,9 @@ impl Asks {
                 }
                 if self.painted.key.as_ref() == Some(front.key()) && self.painted.permission_scope_complete {
                     stops.push(FocusTarget::AllowOnce);
+                    if perm.for_session {
+                        stops.push(FocusTarget::AllowForSession);
+                    }
                     if !perm.save.is_empty() {
                         stops.push(FocusTarget::AlwaysAllow);
                     }
@@ -1826,13 +1832,16 @@ impl Asks {
                 self.focus = Some(FocusTarget::ToggleExpand);
                 Some(AskEvent::Redraw)
             }
-            (Ask::Permission(perm), Hit::AllowOnce | Hit::AlwaysAllow)
+            (Ask::Permission(perm), Hit::AllowOnce | Hit::AllowForSession | Hit::AlwaysAllow)
                 if perm.incomplete || !self.painted.permission_scope_complete =>
             {
                 self.notice = Some(("Approval is disabled because the full scope could not be shown.".into(), true));
                 Some(AskEvent::Redraw)
             }
             (Ask::Permission(_), Hit::AllowOnce) => self.send_permission(key, Decision::Once, None, now),
+            (Ask::Permission(perm), Hit::AllowForSession) if perm.for_session => {
+                self.send_permission(key, Decision::ForSession, None, now)
+            }
             (Ask::Permission(perm), Hit::AlwaysAllow) if !perm.save.is_empty() => {
                 self.send_permission(key, Decision::Always, None, now)
             }

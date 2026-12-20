@@ -66,6 +66,7 @@ pub struct Context {
     /// The model hears of the end of background work, so long calls move there (`Config::wake`).
     pub wake: bool,
     read_images: bool,
+    pub(crate) session_commands: crate::approval::SessionCommands,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -96,6 +97,7 @@ impl Context {
             private: Vec::new(),
             wake: false,
             read_images: false,
+            session_commands: Arc::default(),
         }
     }
 

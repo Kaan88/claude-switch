@@ -483,6 +483,7 @@ pub struct Outgoing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Once,
+    ForSession,
     Always,
     Reject,
 }
@@ -505,6 +506,7 @@ pub struct PermissionAsk {
     pub resources: Vec<String>,
     /// What "Always" would allow from now on in this project. Empty: there is no Always.
     pub save: Vec<String>,
+    pub for_session: bool,
     pub message: Option<String>,
     /// True when the whole scope could not be kept (too many entries, a non-string entry, or cut
     /// text). The core refuses `Decision::Once` and `Decision::Always`; `Decision::Reject` stays

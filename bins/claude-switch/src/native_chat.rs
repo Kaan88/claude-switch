@@ -412,13 +412,23 @@ impl Inner {
             .find_map(|k| input[*k].as_str())
             .map(|s| vec![s.to_owned()])
             .unwrap_or_default();
+        let for_session = name == claude_switch_agent::tools::bash::NAME
+            && !resources.is_empty()
+            && self.session.rules().read().unwrap().auto;
         self.status.asks.push(Ask::Permission(PermissionAsk {
             key,
             subagent,
             action: name.to_lowercase(),
             resources,
             save,
-            message: None,
+            for_session,
+            message: for_session.then(|| {
+                if claude_switch_agent::tools::bash::outside(&input) {
+                    "Auto mode needs your approval to run this command outside the sandbox.".into()
+                } else {
+                    "Auto mode needs your approval before running this command.".into()
+                }
+            }),
             incomplete: false,
         }));
         self.status_changed = true;
@@ -553,11 +563,18 @@ impl Inner {
             Command::Stop => self.stop(),
             Command::Permission { key, decision, message } => {
                 self.status.answers.processed += 1;
+                if !self.status.asks.iter().any(|ask| {
+                    matches!(ask, Ask::Permission(p)
+                    if p.key == key && (decision != Decision::ForSession || p.for_session))
+                }) {
+                    return;
+                }
                 if decision == Decision::Always {
                     self.always(&key.id);
                 }
                 // "No, and tell the agent what to do instead": the reason is the call's result.
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
+                    _ if decision == Decision::ForSession => Answer::ForSession,
                     _ if decision != Decision::Reject => Answer::Once,
                     Some(reason) => Answer::RejectWith(reason),
                     None => Answer::Reject,

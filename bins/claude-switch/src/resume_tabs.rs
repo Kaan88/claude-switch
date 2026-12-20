@@ -4209,6 +4209,7 @@ mod tests {
             resources: vec![],
             save: vec![],
             message: None,
+            for_session: false,
             incomplete: false,
         }));
         for (seen, reconnecting) in [(true, false), (true, true), (false, false)] {

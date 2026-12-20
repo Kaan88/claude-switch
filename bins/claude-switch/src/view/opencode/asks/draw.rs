@@ -269,9 +269,12 @@ impl Asks {
         for (i, (label, desc, m)) in choices.rows.iter().enumerate() {
             let row_y = origin + row_top;
             let row = Rect::new(x, row_y, w, m.row_h);
-            let (hit, focus_id) = match (i, has_always) {
-                (0, _) => (Hit::AllowOnce, FocusTarget::AllowOnce),
-                (1, true) => (Hit::AlwaysAllow, FocusTarget::AlwaysAllow),
+            let (hit, focus_id) = match i {
+                0 => (Hit::AllowOnce, FocusTarget::AllowOnce),
+                1 if perm.for_session => (Hit::AllowForSession, FocusTarget::AllowForSession),
+                i if has_always && i == 1 + usize::from(perm.for_session) => {
+                    (Hit::AlwaysAllow, FocusTarget::AlwaysAllow)
+                }
                 _ => (Hit::Reject, FocusTarget::Reject),
             };
             let label_fits = layout::text_layout(label, pal, pal.text, scale, choice_w, CHOICE_SIZE, true).width()
@@ -346,7 +349,8 @@ impl Asks {
         }
 
         // Quiet footer hint ("Esc to reject").
-        let has_approval = painted.hits.iter().any(|(_, hit)| matches!(hit, Hit::AllowOnce | Hit::AlwaysAllow));
+        let has_approval =
+            painted.hits.iter().any(|(_, hit)| matches!(hit, Hit::AllowOnce | Hit::AllowForSession | Hit::AlwaysAllow));
         let hint = if has_approval {
             "Esc to reject"
         } else if painted.permission_scope_complete {
