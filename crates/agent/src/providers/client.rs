@@ -6,7 +6,8 @@
 //! - The key stays at the address shown: a redirect to another origin is an error, not followed.
 //!   reqwest drops `Authorization` on such a redirect but not `x-api-key` or `x-goog-api-key`.
 //! - None of the gateway's own header or values go out ([`crate::provider`] adds those only for
-//!   the user's own endpoints).
+//!   the user's own endpoints). The session's request guard is asked before every request, as
+//!   for those.
 
 use std::sync::Arc;
 
@@ -158,16 +159,14 @@ fn connect(
     session: Option<&str>,
 ) -> Result<Arc<dyn Provider>> {
     let key = config.api_key.expose().to_owned();
-    // What every client made here has.
+    // What every client made here has: the session's guard asks before every request, as for an
+    // endpoint of the user's own.
     let finish = |client: ApiClient| -> Result<ApiClient> {
         let mut client = client.with_same_origin_redirects()?;
         if let (Some(name), Some(id)) = (&preset.session_header, session) {
             client = client.with_header(name, id)?;
         }
-        if let Some(decorator) = rerouted(config) {
-            client = client.with_request_builder(decorator);
-        }
-        Ok(client)
+        crate::provider::asking(config, client, rerouted(config))
     };
     if let Some(definition) = &preset.definition {
         let mut d = definition.clone();
@@ -237,7 +236,7 @@ fn connect(
                 header("x-api-key"),
                 auth(),
                 None,
-                rerouted(config),
+                decorated(config),
             )?)
         }
         Family::Databricks => Arc::new(DatabricksProvider::new(
@@ -293,7 +292,11 @@ fn own_client(config: &Config, address: &str) -> Result<RequestBuilderDecorator>
         }))
         .build()?;
     let then = rerouted(config);
+    let guard = crate::provider::guard(config);
     Ok(Arc::new(move |request: reqwest::RequestBuilder| {
+        if let Some(guard) = &guard {
+            guard()?;
+        }
         let (_, request) = request.build_split();
         let request = reqwest::RequestBuilder::from_parts(client.clone(), request?);
         match &then {
@@ -301,6 +304,24 @@ fn own_client(config: &Config, address: &str) -> Result<RequestBuilderDecorator>
             None => Ok(request),
         }
     }))
+}
+
+/// What a client that takes a decorator gets: the session's guard, then in tests the reroute.
+fn decorated(config: &Config) -> Option<RequestBuilderDecorator> {
+    let guard = crate::provider::guard(config);
+    let reroute = rerouted(config);
+    match (guard, reroute) {
+        (None, None) => None,
+        (guard, reroute) => Some(Arc::new(move |request: reqwest::RequestBuilder| {
+            if let Some(guard) = &guard {
+                guard()?;
+            }
+            match &reroute {
+                Some(reroute) => reroute(request),
+                None => Ok(request),
+            }
+        })),
+    }
 }
 
 /// In tests, every request goes to the fake server, its real address in `x-asked-for`.

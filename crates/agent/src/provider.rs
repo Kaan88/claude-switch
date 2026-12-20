@@ -8,7 +8,7 @@ use std::time::Duration;
 use oi_kit_provider_types::base::ModelInfo;
 use oi_kit_provider_types::model::ModelConfig;
 use oi_kit_providers::anthropic::{ANTHROPIC_API_VERSION, AnthropicProviderBuilder};
-use oi_kit_providers::api_client::{ApiClient, AuthMethod, DEFAULT_CONNECT_TIMEOUT_SECS};
+use oi_kit_providers::api_client::{ApiClient, AuthMethod, DEFAULT_CONNECT_TIMEOUT_SECS, RequestBuilderDecorator};
 use oi_kit_providers::base::Provider;
 use oi_kit_providers::openai::OpenAiProviderBuilder;
 use serde_json::json;
@@ -190,12 +190,26 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     Ok(Client { provider: crate::providers::redacted(provider, config.api_key.clone()), model })
 }
 
+/// The session's [`Config::request_guard`], to ask before a request goes out where no
+/// [`ApiClient`] carries it (a provider that makes its own connection).
+pub(crate) fn guard(config: &Config) -> Option<Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>> {
+    config.request_guard.as_ref().map(|g| g.0.clone())
+}
+
 /// `client` with the session's [`Config::request_guard`] asked before every request it sends,
-/// each of oi-kit's own tries of a failed one included: a refused one is never sent.
-fn guarded(config: &Config, client: ApiClient) -> anyhow::Result<ApiClient> {
-    // Its own copy of the guard: the decorator is kept for the client's life.
-    let Some(guard) = config.request_guard.as_ref().map(|g| g.0.clone()) else {
-        return Ok(client);
+/// each of oi-kit's own tries of a failed one included: a refused one is never sent. `then` is the
+/// client's own decorator (the test's reroute); it runs after the guard, on the same request.
+/// Every path that makes a client goes through here ([`crate::providers`] too).
+pub(crate) fn asking(
+    config: &Config,
+    client: ApiClient,
+    then: Option<RequestBuilderDecorator>,
+) -> anyhow::Result<ApiClient> {
+    let Some(guard) = guard(config) else {
+        return Ok(match then {
+            Some(then) => client.with_request_builder(then),
+            None => client,
+        });
     };
     // oi-kit decorates the request before reqwest handles redirects. Bind it to a transport
     // that makes one attempt, keeping the provider's default headers and timeouts.
@@ -212,11 +226,20 @@ fn guarded(config: &Config, client: ApiClient) -> anyhow::Result<ApiClient> {
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()?;
-    Ok(client.with_request_builder(Arc::new(move |request| {
+    let through = move |request: reqwest::RequestBuilder| -> anyhow::Result<reqwest::RequestBuilder> {
         let request = request.build()?;
         guard()?;
         Ok(reqwest::RequestBuilder::from_parts(transport.clone(), request))
-    })))
+    };
+    let decorator: RequestBuilderDecorator = match then {
+        None => Arc::new(through),
+        Some(then) => Arc::new(move |request| then(through(request)?)),
+    };
+    Ok(client.with_request_builder(decorator))
+}
+
+fn guarded(config: &Config, client: ApiClient) -> anyhow::Result<ApiClient> {
+    asking(config, client, None)
 }
 
 struct OpenAiStream {

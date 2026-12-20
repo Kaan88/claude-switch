@@ -787,3 +787,121 @@ fn an_address_holds_nothing_odd() {
     }
     assert_eq!(providers::origin("https://api.groq.com/openai/v1").as_deref(), Some("https://api.groq.com"));
 }
+
+/// #172's request guard is asked before every request a session sends, on a provider of the list
+/// as on an endpoint of the user's own, whichever client the provider has. A refused one is never
+/// sent, and every one sent was asked first.
+#[test]
+fn the_request_guard_is_asked_before_every_request_whatever_the_client() {
+    use claude_switch_agent::RequestGuard;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let gemini = || {
+        let part = |part: Value| {
+            json!({"candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                   "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 4, "totalTokenCount": 54},
+                   "modelVersion": "gemini"})
+        };
+        vec![
+            sse(vec![part(json!({"functionCall": {"name": "Read", "args": {"file_path": "a.txt"}}}))]),
+            sse(vec![part(json!({"text": "It says "})), part(json!({"text": "alpha."}))]),
+        ]
+    };
+    let cortex = || {
+        let delta = |d: Value| json!({"choices": [{"delta": d}]});
+        vec![
+            sse(vec![
+                delta(json!({"content_list": [{"type": "tool_use", "tool_use_id": "call_1", "name": "Read"}]})),
+                delta(json!({"content_list": [{"type": "tool_use", "input": "{\"file_path\":\"a.txt\"}"}]})),
+            ]),
+            sse(vec![delta(json!({"content": "It says "})), delta(json!({"content": "alpha."}))]),
+        ]
+    };
+    let whole = || {
+        let answer = |message: Value| {
+            Reply::status(
+                200,
+                json!({"id": "x", "model": "m", "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                       "usage": {"prompt_tokens": 50, "completion_tokens": 4, "total_tokens": 54}}),
+            )
+        };
+        let call = json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+            "function": {"name": "Read", "arguments": "{\"file_path\":\"a.txt\"}"}}]});
+        vec![answer(call), answer(json!({"role": "assistant", "content": "It says alpha."}))]
+    };
+    let project = [("HOST", "https://res.services.ai.azure.com/api/projects/p")];
+    let databricks = [("HOST", "https://dbc.cloud.databricks.com/")];
+    let account = [("HOST", "MyOrg-Account")];
+    let tanzu = [("TANZU_AI_ENDPOINT", "https://tanzu.example/"), ("TANZU_AI_STREAMING", "false")];
+    // Each kind of client: a definition's for either engine, oi-kit's own builders, the ones that
+    // make their connection themselves, and the one that takes a decorator.
+    let cases: Vec<(&str, &[(&str, &str)], &str, &dyn Fn() -> Vec<Reply>)> = vec![
+        ("groq", &[], "llama-3.3-70b-versatile", &openai_replies),
+        ("custom_deepseek", &[], "deepseek-chat", &openai_replies),
+        ("openai", &[], "gpt-6.1-sol", &responses_replies),
+        ("anthropic", &[], "claude-sonnet-5.5", &anthropic_replies),
+        ("minimax", &[], "MiniMax-M2.5", &anthropic_replies),
+        ("openrouter", &[], "anthropic/claude-sonnet-5.5", &openai_replies),
+        ("google", &[], "gemini-2.5-pro", &gemini),
+        ("azure_foundry", &project, "Phi-4", &openai_replies),
+        ("databricks", &databricks, "my-llama", &openai_replies),
+        ("databricks_v2", &databricks, "databricks-claude-opus-4-7", &anthropic_replies),
+        ("snowflake", &account, "claude-sonnet-4-5", &cortex),
+        ("tanzu_ai", &tanzu, "m", &whole),
+    ];
+    let own: Vec<(Format, &dyn Fn() -> Vec<Reply>)> = vec![
+        (Format::Anthropic, &anthropic_replies),
+        (Format::OpenAi, &openai_replies),
+        (Format::Responses, &responses_replies),
+    ];
+    let folder = Folder::new("guard");
+    let refusing = || RequestGuard(Arc::new(|| Err(anyhow::Error::msg("the trial's budget is spent"))));
+
+    // Refused: nothing reaches the server, not a list of models, and the turn says why. Allowed:
+    // every request sent was asked first.
+    for (id, values, model, replies) in &cases {
+        let refused = FakeModel::start(replies());
+        let mut c = config(&refused, id, values, model);
+        c.request_guard = Some(refusing());
+        c.cwd = folder.0.clone();
+        let (session, wake) = open(c);
+        session.send("What is in a.txt?");
+        let events = until_idle(&session, &wake);
+        assert!(
+            matches!(events.last(), Some(Event::Idle(End::Failed { message, .. })) if message.contains("budget is spent")),
+            "{id}: {events:?}"
+        );
+        assert!(refused.requests().is_empty(), "{id}: a refused request was sent");
+
+        let allowed = FakeModel::start(replies());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let mut c = config(&allowed, id, values, model);
+        c.request_guard = Some(RequestGuard(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })));
+        c.cwd = folder.0.clone();
+        let (session, wake) = open(c);
+        session.send("What is in a.txt?");
+        let events = until_idle(&session, &wake);
+        assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{id}: {events:?}");
+        let sent = allowed.model_requests().len();
+        let times = asked.load(Ordering::SeqCst);
+        assert!(sent >= 2 && times >= sent, "{id}: {sent} sent, {times} asked");
+    }
+    // The user's own endpoints, in each format.
+    for (format, replies) in &own {
+        let refused = FakeModel::start(replies());
+        let mut c = Config::new(*format, &refused.url, Secret::new(KEY), "sonnet");
+        c.request_guard = Some(refusing());
+        c.cwd = folder.0.clone();
+        let (session, wake) = open(c);
+        session.send("What is in a.txt?");
+        let events = until_idle(&session, &wake);
+        assert!(
+            matches!(events.last(), Some(Event::Idle(End::Failed { .. }))) && refused.requests().is_empty(),
+            "{format:?}: {events:?}"
+        );
+    }
+}
