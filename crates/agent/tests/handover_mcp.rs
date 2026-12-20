@@ -1,5 +1,6 @@
-//! A handover shares the old session's MCP servers only while their connections are alive. A
-//! server that stopped reading does not keep a cancelled call, nor the process, for ever.
+//! A handover shares the old session's MCP servers only while their connections are alive, and a
+//! call is matched with background work of its own connection only. A server that stopped reading
+//! does not keep a cancelled call, nor the process, for ever.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -100,6 +101,10 @@ fn pid<'a>(id: &'a str) -> Call<'a> {
     Call(id, "mcp__cliworkers__pid", json!({}))
 }
 
+fn slow<'a>(id: &'a str) -> Call<'a> {
+    Call(id, "mcp__cliworkers__slow", json!({"file": "a"}))
+}
+
 fn sent(model: &FakeModel, n: usize) -> String {
     model.model_requests()[n].json()["messages"].to_string()
 }
@@ -167,6 +172,53 @@ fn a_handover_starts_a_crashed_server_anew_and_shares_a_live_one() {
     assert_eq!(answering_server(&model, 5), second, "a live connection is shared");
     drop(c);
     wait_alive(&dir, 0);
+}
+
+/// Background work is the same call only over the same connection: after a handover that replaced
+/// the server under its name, the same call goes to the new server. A shared connection still
+/// matches.
+#[test]
+fn a_call_matches_background_work_of_its_own_connection_only() {
+    for changed in [false, true] {
+        let dir = folder(&format!("replaced-{changed}"));
+        let model = FakeModel::start(vec![
+            turn(&[slow("s1")]),
+            say("It runs."),
+            turn(&[slow("s2")]),
+            say("Again."),
+            say("One ended."),
+            say("Another ended."),
+            say("Done."),
+        ]);
+        let mut a = open(&model, &dir, "a", server(&dir));
+        a.s.send("start");
+        a.turns(1);
+        assert!(sent(&model, 1).contains("was moved to the background with ID: call_1"), "{changed}");
+        let mut spec = server(&dir);
+        if changed {
+            spec.env.push(("CHANGED".into(), "1".into()));
+        }
+        let mut b = open(&model, &dir, "b", spec);
+        a.s.handover_to(a.s.version(), &b.s).unwrap();
+        drop(a);
+        b.s.send("the same again");
+        b.turns(1);
+        let again = sent(&model, 3);
+        wait_alive(&dir, 1 + usize::from(changed));
+        if changed {
+            assert!(again.contains("was moved to the background with ID: call_2"), "{again}");
+        } else {
+            assert!(again.contains("already waits for this (call_1)"), "{again}");
+        }
+        std::fs::write(dir.join("a"), "").unwrap();
+        // Every request holds the whole conversation, so the last one shows all that was told.
+        let told = || {
+            model.model_requests().last().map_or(0, |r| r.json()["messages"].to_string().matches("slow answer").count())
+        };
+        b.until("every end is told", |t| !t.s.is_running() && told() == 1 + usize::from(changed));
+        drop(b);
+        wait_alive(&dir, 0);
+    }
 }
 
 /// A server that stopped reading keeps a cancelled call only for the cancel's time limit. Then

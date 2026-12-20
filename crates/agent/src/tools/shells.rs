@@ -73,11 +73,13 @@ pub(crate) enum Delivery {
 /// What ends the work.
 enum Work {
     Command(tree::Tree),
-    /// An MCP call: cancelled through its token. The server, the tool and its input tell whether
-    /// another call is the same one.
+    /// An MCP call: cancelled through its token. The server, the connection it goes over and the
+    /// tool with its input tell whether another call is the same one.
     Call {
         cancel: CancellationToken,
         server: String,
+        /// The server's connection, so that a server replaced under the same name is another one.
+        connection: u64,
         tool: String,
         input: Value,
     },
@@ -589,6 +591,7 @@ impl Shells {
             Work::Call {
                 cancel: CancellationToken::new(),
                 server: "w".into(),
+                connection: 0,
                 tool: "result".into(),
                 input: json!({"job":"job_1"}),
             }
@@ -845,6 +848,7 @@ impl Shells {
         self: &Arc<Self>,
         call: &str,
         (server, tool, input): (String, String, Value),
+        connection: u64,
         cancel: CancellationToken,
         answer: F,
     ) -> String
@@ -853,7 +857,7 @@ impl Shells {
         Fut: Future<Output = (String, bool)> + Send + 'static,
     {
         let title = crate::news::call_title(&server, &tool, &input);
-        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, tool, input }));
+        let work = Arc::new(Background::new(title, call, Work::Call { cancel, server, connection, tool, input }));
         let id = self.add(&work, Some(CALL_MOVED_LIMIT));
         let shells = Arc::downgrade(self);
         let answer = answer(work.clone());
@@ -865,13 +869,14 @@ impl Shells {
         id
     }
 
-    /// The ID of background work that already does what this call would: the same call, or the
-    /// waits for every job it names. A call that only looks (`wait_seconds: 0`) is not one.
-    pub(crate) fn same_call(&self, server: &str, tool: &str, input: &Value) -> Option<String> {
+    /// The ID of background work that already does what this call would: the same call over the
+    /// same connection, or the waits for every job it names. A call that only looks
+    /// (`wait_seconds: 0`) is not one.
+    pub(crate) fn same_call(&self, server: &str, connection: u64, tool: &str, input: &Value) -> Option<String> {
         if input["wait_seconds"].as_f64() == Some(0.0) {
             return None;
         }
-        let running = self.calls(server);
+        let running = self.calls(server, connection);
         let of_tool =
             || running.iter().filter_map(|b| b.waits_for().filter(|(_, t, _)| t == tool).map(|(_, _, i)| (b.id(), i)));
         if let Some((id, _)) = of_tool().find(|(_, i)| *i == *input) {
@@ -969,19 +974,20 @@ impl Shells {
 
     /// The model cancelled `job` on `server`: calls that only wait for it are ended, so it does
     /// not hear of what it did itself.
-    pub(crate) fn cancelled(&self, server: &str, job: &str) {
-        for b in self.calls(server) {
+    pub(crate) fn cancelled(&self, server: &str, connection: u64, job: &str) {
+        for b in self.calls(server, connection) {
             if b.waits_for().is_some_and(|(_, _, input)| crate::news::waits_only_for(&input, job)) {
                 self.terminate(&b);
             }
         }
     }
 
-    /// The running calls of `server`.
-    fn calls(&self, server: &str) -> Vec<Arc<Background>> {
+    /// The running calls of `server` over its connection `connection`.
+    fn calls(&self, server: &str, connection: u64) -> Vec<Arc<Background>> {
         let list = self.list.lock().unwrap();
         let of = |b: &&Arc<Background>| {
-            b.ending().is_none() && matches!(&b.work, Work::Call { server: s, .. } if s == server)
+            b.ending().is_none()
+                && matches!(&b.work, Work::Call { server: s, connection: c, .. } if s == server && *c == connection)
         };
         list.iter().filter(of).cloned().collect()
     }

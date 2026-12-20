@@ -5,6 +5,7 @@
 - Native handovers keep the worker bridge alive for pending jobs. Retrying a held summary respects Stop, also when it is sent after a restart from the save made before it left.
 - A native handover starts an MCP server anew when the old one crashed, instead of sharing its dead connection.
 - Closing a native tab no longer leaves an MCP server that stopped reading running for ever.
+- After a handover replaced an MCP server under its name, the same call is made to the new one instead of being refused as already running.
 
 - Native tabs keep background results through model changes, undo, compaction and handover. Long reports stay readable after reopening. A handover carries pending worker waits and leaves stopped results waiting for your next message.
 - Restoring a native session from two windows keeps both drafts and all held prompts. Native actions ask for confirmation again if taking over reveals changed history or a changed undo.

@@ -144,6 +144,8 @@ When a handover is ready, a separate notice brings the new session the results t
 - A cancelled call has five seconds to end. A server that stopped reading keeps the cancel
   notice waiting on a full pipe; past the limit the call is let go of and the process ends with
   its last owner.
+- Background work is the same call only over the same connection, which a shared server keeps:
+  after a handover replaced the server under its name, the same call goes to the new one.
 - A bridge `run` that takes longer than a call may hold the turn moves to the background like any
   call, and waits for its job once its answer names one. The model's own `result` call for a job the
   background waited for is answered from that wait, so the end is not told twice.

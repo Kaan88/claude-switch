@@ -761,6 +761,7 @@ impl Session {
         self.inner.tools.context().shells.add_call(
             "",
             ("w".into(), "result".into(), serde_json::json!({"job":job})),
+            0,
             CancellationToken::new(),
             move |_| async move {
                 let _ = rx.await;

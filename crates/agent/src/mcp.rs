@@ -77,9 +77,15 @@ struct Connection {
     session: String,
     client: McpClient,
     _process: Tree,
+    /// Its own, for as long as the process lives: background work and a call match on it, so
+    /// two servers under one name (the old one and its replacement) are never taken for each other.
+    id: u64,
     /// Its transport ended, or it took no cancellation in time: nothing more can be asked of it.
     dead: AtomicBool,
 }
+
+/// Gives every connection its own number.
+static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 
 impl Connection {
     /// Its process still runs and its transport did not end: a handover may share it.
@@ -282,6 +288,7 @@ impl Mcp {
         let Some((client, tool, server, patience, jobs)) = found else {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
+        let connection = client.id;
         let input = serde_json::Value::Object(arguments.clone().unwrap_or_default());
         if jobs
             && tool == RESULT
@@ -290,7 +297,7 @@ impl Mcp {
         {
             return CallToolResult::success(vec![ContentBlock::text(answer)]);
         }
-        if let Some(id) = shells.and_then(|s| s.same_call(&server, &tool, &input)) {
+        if let Some(id) = shells.and_then(|s| s.same_call(&server, connection, &tool, &input)) {
             return CallToolResult::success(vec![ContentBlock::text(format!(
                 "Not made again: the background already waits for this ({id}). {WILL_HEAR}"
             ))]);
@@ -303,7 +310,7 @@ impl Mcp {
             (Ok(result), Some(_)) if result.is_error == Some(true) => result,
             (Ok(mut result), Some(shells)) => {
                 if let ("cancel", Some(job)) = (tool.as_str(), input["job"].as_str()) {
-                    shells.cancelled(&server, job);
+                    shells.cancelled(&server, connection, job);
                 }
                 if jobs
                     && tool == "run"
@@ -318,7 +325,7 @@ impl Mcp {
                         None,
                     );
                     let answer = async move { crate::news::answer_text(&answer.await) };
-                    let id = shells.add_call(call_id, (server, RESULT.into(), wait), cancel, |_| answer);
+                    let id = shells.add_call(call_id, (server, RESULT.into(), wait), connection, cancel, |_| answer);
                     result.content.push(ContentBlock::text(format!(
                         "In this session you need not wait for the job with `result`: that {MOVED}{id}. {WILL_HEAR}"
                     )));
@@ -332,7 +339,7 @@ impl Mcp {
                 // one that answered in time does.
                 let after = (jobs && tool == "run").then(|| (client, self.cwd.clone(), call_id.to_owned()));
                 let ledger = Arc::downgrade(shells);
-                let id = shells.add_call(call_id, (server, tool, input), cancel, move |work| async move {
+                let id = shells.add_call(call_id, (server, tool, input), connection, cancel, move |work| async move {
                     let (text, is_error) = crate::news::answer_text(&answer.await);
                     let Some((client, cwd, call_id)) = after else { return (text, is_error) };
                     let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
@@ -492,7 +499,13 @@ async fn connect(
         .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
         .filter(|t| !t.is_empty());
     Ok((
-        Arc::new(Connection { session: session.to_owned(), client, _process: process, dead: AtomicBool::new(false) }),
+        Arc::new(Connection {
+            session: session.to_owned(),
+            client,
+            _process: process,
+            id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
+            dead: AtomicBool::new(false),
+        }),
         tools,
         instructions,
     ))

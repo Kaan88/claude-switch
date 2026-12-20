@@ -330,7 +330,7 @@ fn each_ending_in_the_provider_request_once() {
                     }
                     Kill | Cancel => {
                         if job && event == Cancel {
-                            ledger.cancelled("w", "job_1");
+                            ledger.cancelled("w", 0, "job_1");
                         } else {
                             ledger.terminate(&b);
                         }
