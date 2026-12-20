@@ -593,6 +593,12 @@ impl AppState {
         let session = match &self.source {
             crate::source::Source::Real(roots) => {
                 let file = claude_switch_core::config::native_history(roots, folder, &native.session);
+                config.compaction = Some(if self.config.compact.auto == AutoHandover::Automatic {
+                    self.native_writer(roots)
+                } else {
+                    // Without automatic handovers, keep every request on the tab's endpoint.
+                    claude_switch_agent::compaction::Policy::local(self.config.compact.clone())
+                });
                 claude_switch_agent::Session::open_file(native.session.clone(), config.clone(), &file, session_wake)
             }
             crate::source::Source::Demo => claude_switch_agent::Session::open(
@@ -653,19 +659,8 @@ impl AppState {
         ]
     }
 
-    /// Starts writing a summary of native tab `id`'s conversation off the window thread, with the
-    /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
-    /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
-    /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
-    fn native_summary_job(&self, id: u64) -> Result<Job<Result<String, String>>, String> {
+    fn native_writer(&self, roots: &claude_switch_core::Roots) -> claude_switch_agent::compaction::Policy {
         use claude_switch_core::helpers::Writer;
-        let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
-        let native = tab.native.clone().ok_or("Not a native tab.")?;
-        let folder = tab.folder.clone().ok_or("The tab has no folder.")?;
-        let crate::source::Source::Real(roots) = &self.source else {
-            return Err("The demo writes no summary.".into());
-        };
-        let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
         let roots = roots.clone();
         let prefs = self.config.compact.clone();
         let opencode_model = self.config.helpers.handover_order(&prefs).into_iter().find_map(|w| match w {
@@ -681,53 +676,72 @@ impl AppState {
                 .cloned()
                 .collect()
         };
-        let own = self.endpoint(&native.endpoint).and_then(|e| config_for(&self.source, &e, &native.model, None)).map(
-            |mut config| {
+        claude_switch_agent::compaction::Policy::new(
+            prefs.auto_point,
+            Arc::new(move |data, own, stopped| {
+                let focus = data.chosen_focus(&prefs).1;
+                let mut failed = Vec::new();
+                let opencode =
+                    opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
+                if let Some((program, model)) = opencode {
+                    match crate::compact_runner::make(&roots, &program, model, data, &focus, stopped) {
+                        Ok(text) => return Ok(text),
+                        Err(e) if stopped() => return Err(e),
+                        Err(e) => failed.push(format!("OpenCode failed ({e})")),
+                    }
+                }
+                if !owners.is_empty() {
+                    let written = crate::compact_runner::claude().and_then(|program| {
+                        crate::compact_runner::make_with_claude(&program, &owners, data, &focus, stopped)
+                    });
+                    match written {
+                        Ok(text) => return Ok(text),
+                        Err(e) if stopped() => return Err(e),
+                        Err(e) => failed.push(format!("Claude failed ({e})")),
+                    }
+                }
+                let mut config = own
+                    .map_err(|e| {
+                        failed.push(format!("the tab's model could not be used ({e})"));
+                        failed.join(", and ")
+                    })?
+                    .clone();
                 config.effort = claude_switch_agent::Effort::Medium;
-                config
-            },
-        );
+                data.make(&focus, claude_switch_core::compact::PART_CHARS, |input| {
+                    if stopped() {
+                        return Err("Stopped.".into());
+                    }
+                    claude_switch_agent::probe::complete(&config, SUMMARIZER, input)
+                })
+                .map_err(|e| {
+                    failed.push(format!("the tab's model failed ({e})"));
+                    failed.join(", and ")
+                })
+            }),
+        )
+    }
+
+    /// Starts writing a summary of native tab `id`'s conversation off the window thread, with the
+    /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
+    /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
+    /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
+    fn native_summary_job(&self, id: u64) -> Result<Job<Result<String, String>>, String> {
+        let tab = self.tabs.get(id).ok_or("The tab was closed.")?;
+        let native = tab.native.clone().ok_or("Not a native tab.")?;
+        let folder = tab.folder.clone().ok_or("The tab has no folder.")?;
+        let crate::source::Source::Real(roots) = &self.source else {
+            return Err("The demo writes no summary.".into());
+        };
+        let file = claude_switch_core::config::native_history(roots, &folder, &native.session);
+        let writer = self.native_writer(roots);
+        let own = self.endpoint(&native.endpoint).and_then(|e| config_for(&self.source, &e, &native.model, None));
         Job::start(self.wake_fn(), move |cancel, _| {
             let session = claude_switch_core::sessions::read_transcript(&file)
                 .ok_or("The conversation's file could not be read.")?;
             let data =
                 claude_switch_core::compact::Handover::read_cancel(session, "native".into(), || cancel.cancelled())
                     .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
-            let focus = data.chosen_focus(&prefs).1;
-            let mut failed = Vec::new();
-            let opencode =
-                opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
-            if let Some((program, model)) = opencode {
-                match crate::compact_runner::make(&roots, &program, model, &data, &focus, || cancel.cancelled()) {
-                    Ok(text) => return Ok(text),
-                    Err(e) if cancel.cancelled() => return Err(e),
-                    Err(e) => failed.push(format!("OpenCode failed ({e})")),
-                }
-            }
-            if !owners.is_empty() {
-                let written = crate::compact_runner::claude().and_then(|program| {
-                    crate::compact_runner::make_with_claude(&program, &owners, &data, &focus, || cancel.cancelled())
-                });
-                match written {
-                    Ok(text) => return Ok(text),
-                    Err(e) if cancel.cancelled() => return Err(e),
-                    Err(e) => failed.push(format!("Claude failed ({e})")),
-                }
-            }
-            let config = own.map_err(|e| {
-                failed.push(format!("the tab's model could not be used ({e})"));
-                failed.join(", and ")
-            })?;
-            data.make(&focus, claude_switch_core::compact::PART_CHARS, |input| {
-                if cancel.cancelled() {
-                    return Err("Stopped.".into());
-                }
-                claude_switch_agent::probe::complete(&config, SUMMARIZER, input)
-            })
-            .map_err(|e| {
-                failed.push(format!("the tab's model failed ({e})"));
-                failed.join(", and ")
-            })
+            writer.write(&data, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
         })
         .map_err(|e| e.to_string())
     }
@@ -1001,11 +1015,7 @@ pub(crate) const NATIVE_NETWORK: u32 = 100_034;
 /// The tokens at `point` in a window of `window` tokens; `None` when the point needs the window
 /// and it is unknown. Claude Code's own point has no meaning here; the window's 80% stands for it.
 fn threshold(point: HardPoint, window: Option<u64>) -> Option<u64> {
-    match point {
-        HardPoint::Tokens(t) => Some(window.map_or(t, |w| t.min(w * 95 / 100))),
-        HardPoint::Percent(p) => window.map(|w| w * u64::from(p) / 100),
-        HardPoint::Claude => window.map(|w| w * 80 / 100),
-    }
+    claude_switch_agent::compaction::threshold(point, window)
 }
 
 /// Whether `tokens` of context are past `point` in a window of `window` tokens.

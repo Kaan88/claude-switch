@@ -21,6 +21,198 @@ impl Dir {
     }
 }
 
+#[test]
+fn parent_waits_for_the_child_and_its_answer() {
+    let dir = Dir::new("child-compaction");
+    let task = fake::anthropic_turn(
+        &[],
+        &[fake::Call("task", "Task", serde_json::json!({"description":"test","prompt":"work"}))],
+        Tokens { input: 210_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![
+        task,
+        fake::anthropic_turn(&["child done"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = long(&model, &dir, counted(n.clone()));
+    s.send("work");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,Event::ToolResult{id,output,..} if id=="task" && output.contains("child done")))
+    );
+    assert_eq!(n.load(Ordering::Relaxed), 1);
+    assert_eq!(model.model_requests().len(), 3);
+}
+
+use claude_switch_agent::{
+    Answer, End, Failure,
+    compaction::{Policy, running_point},
+};
+use claude_switch_core::compact::HardPoint;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn long(model: &FakeModel, dir: &Dir, policy: Policy) -> (Session, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    c.cwd = dir.0.clone();
+    c.context_window = Some(272_000);
+    c.compaction = Some(policy);
+    let s = Session::open_file(
+        "long",
+        c,
+        &dir.0.join("long.jsonl"),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    )
+    .unwrap();
+    (s, rx)
+}
+
+fn counted(n: Arc<AtomicUsize>) -> Policy {
+    Policy::new(
+        HardPoint::Tokens(400_000),
+        Arc::new(move |_, _, _| {
+            let i = n.fetch_add(1, Ordering::Relaxed);
+            Ok(format!("checkpoint{i}"))
+        }),
+    )
+}
+
+fn step(i: usize, used: u64) -> fake::Reply {
+    fake::anthropic_turn(
+        &[],
+        &[fake::Call(&format!("call-{i}"), "Glob", serde_json::json!({"pattern":"*.none"}))],
+        Tokens { input: used, ..Default::default() },
+    )
+}
+
+#[test]
+fn one_turn_crosses_twice_without_repeating_tools() {
+    assert_eq!(running_point(HardPoint::Tokens(400_000), Some(272_000)), Some(208_000));
+    let dir = Dir::new("twice");
+    let mut replies: Vec<_> = (1..=24).map(|i| step(i, if i % 12 == 0 { 210_000 } else { 1000 })).collect();
+    replies.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    let model = FakeModel::start(replies);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = long(&model, &dir, counted(n.clone()));
+    s.send("work");
+    let events = idle(&s, &rx);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 2);
+    assert_eq!(model.model_requests().len(), 25);
+    for i in 1..=24 {
+        let id = format!("call-{i}");
+        assert_eq!(events.iter().filter(|e| matches!(e,Event::ToolResult{id:k,..} if k==&id)).count(), 1);
+        assert_eq!(events.iter().filter(|e| matches!(e,Event::ToolCall{id:k,..} if k==&id)).count(), 1);
+    }
+    assert_eq!(s.shown().iter().filter(|x| matches!(x.kind, ShownKind::Compacted(_))).count(), 2);
+}
+
+fn full() -> fake::Reply {
+    fake::error(
+        true,
+        400,
+        "invalid_request_error",
+        "prompt is too long: the conversation is longer than the model's context window",
+    )
+}
+
+#[test]
+fn retry_only_the_rejected_call_once() {
+    for again in [true, false] {
+        let dir = Dir::new("rejected");
+        let model = FakeModel::start(vec![
+            step(1, 1000),
+            full(),
+            if again { full() } else { fake::anthropic_turn(&["ok"], &[], Tokens::default()) },
+        ]);
+        let (s, rx) = long(&model, &dir, counted(Default::default()));
+        s.send("work");
+        let events = idle(&s, &rx);
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolResult { .. })).count(), 1);
+        assert_eq!(model.model_requests().len(), 3);
+        assert!(model.model_requests()[2].json()["messages"].to_string().contains("checkpoint0"));
+        if again {
+            assert!(
+                matches!(events.last(),Some(Event::Idle(End::Failed{kind:Failure::ContextFull,message})) if message.contains("retry"))
+            );
+        } else {
+            assert!(matches!(events.last(), Some(Event::Idle(End::Done))));
+        }
+    }
+}
+
+#[test]
+fn writer_failure_is_bounded_and_stop_or_steer_while_writing_is_honoured() {
+    for mode in ["failure", "stop", "steer"] {
+        let dir = Dir::new(mode);
+        let model = FakeModel::start(vec![step(1, 210_000), fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+        let (tx, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let policy = Policy::new(
+            HardPoint::Claude,
+            Arc::new(move |_, _, _| {
+                tx.send(()).unwrap();
+                if mode == "failure" {
+                    return Err("unavailable".into());
+                }
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok("checkpoint".into())
+            }),
+        );
+        let (s, rx) = long(&model, &dir, policy);
+        s.send("work");
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        match mode {
+            "stop" => s.stop(),
+            "steer" => {
+                s.send("adjustment");
+            }
+            _ => {}
+        }
+        release.send(()).unwrap();
+        let events = idle(&s, &rx);
+        match mode {
+            "stop" => assert!(matches!(events.last(), Some(Event::Idle(End::Stopped)))),
+            "steer" => assert!(model.model_requests()[1].json()["messages"].to_string().contains("adjustment")),
+            _ => {
+                assert!(
+                    matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("two attempts"))
+                );
+                assert_eq!(started.try_iter().count(), 1);
+            }
+        }
+        assert_eq!(model.model_requests().len(), if mode == "steer" { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn waits_for_permission_before_compacting() {
+    let dir = Dir::new("approval");
+    let ask = fake::anthropic_turn(
+        &[],
+        &[fake::Call("ask", "Write", serde_json::json!({"file_path":"never","content":"x"}))],
+        Tokens { input: 210_000, ..Default::default() },
+    );
+    let model = FakeModel::start(vec![ask, fake::anthropic_turn(&["done"], &[], Tokens::default())]);
+    let n = Arc::new(AtomicUsize::new(0));
+    let (s, rx) = long(&model, &dir, counted(n.clone()));
+    s.send("work");
+    while !s.is_asking() {
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    assert_eq!(n.load(Ordering::Relaxed), 0);
+    s.answer("ask", Answer::Reject);
+    assert!(matches!(idle(&s, &rx).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(n.load(Ordering::Relaxed), 1);
+}
+
 impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

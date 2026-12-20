@@ -212,6 +212,7 @@ struct Events {
     wake: Wake,
     /// Messages the running turn took between two steps and has not saved yet.
     steering: Arc<Mutex<VecDeque<String>>>,
+    usage: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Events {
@@ -249,7 +250,9 @@ impl Observer for Events {
         if usage.usage.input_tokens.is_none() && usage.usage.output_tokens.is_none() {
             return;
         }
-        self.push([Event::Usage(Usage::from_provider(usage))]);
+        let usage = Usage::from_provider(usage);
+        self.usage.store(usage.input.saturating_add(usage.output), Ordering::Relaxed);
+        self.push([Event::Usage(usage)]);
     }
 
     fn steered(&self) {
@@ -289,7 +292,7 @@ impl Session {
             config.system_prompt = crate::prompt::system(&crate::prompt::Environment::here(&config.cwd));
         }
         let client = provider::build_for_session(&config, &id)?;
-        let events = Events { queue: Arc::default(), wake, steering: Arc::default() };
+        let events = Events { queue: Arc::default(), wake, steering: Arc::default(), usage: Arc::default() };
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone());
         let temp_undo = file.is_none();
         let undo_dir = match &file {
@@ -491,6 +494,7 @@ impl Session {
         }
         let conversation = self.inner.store.snapshot();
         let compacted = crate::compaction::compacted(conversation.messages(), summary);
+        self.inner.events.usage.store(0, Ordering::Relaxed);
         self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))
     }
 
@@ -888,6 +892,18 @@ impl Inner {
                     },
                 }),
             );
+        let inference = match (&self.config.compaction, &self.file) {
+            (Some(policy), Some(file)) => Step::Inference(Arc::new(crate::compaction::Running {
+                runner,
+                file: file.path().to_owned(),
+                config: self.config.clone(),
+                policy: policy.clone(),
+                usage: self.events.usage.clone(),
+                cancel: cancel.clone(),
+                retried: AtomicBool::new(false),
+            })),
+            _ => Step::Inference(Arc::new(runner)),
+        };
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
         let approval = ToolApprovalOperation::new(Arc::new(crate::approval::Policy {
             rules: self.config.rules.clone(),
@@ -917,7 +933,7 @@ impl Inner {
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
             Step::Operation(Arc::new(MaxTurnsOperation::new(self.config.max_turns))),
             Step::Operation(Arc::new(crate::steer::Steer { take })),
-            Step::Inference(Arc::new(runner)),
+            inference,
         ];
         let machine = StateMachine::new(steps, cancel.clone());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

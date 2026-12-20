@@ -4,8 +4,11 @@
 //! note that the context was compacted. Undo still sees the earlier messages, so a prompt from
 //! before the compaction can be taken back.
 
+mod running;
 use oi_kit_provider_types::conversation::Conversation;
 use oi_kit_provider_types::conversation::message::{Message, MessageMetadata};
+pub(crate) use running::Running;
+pub use running::{Policy, running_point, threshold};
 
 /// What the model reads after the summary.
 pub const CONTINUATION: &str = "Your context was compacted. The previous message is a summary of the conversation so \

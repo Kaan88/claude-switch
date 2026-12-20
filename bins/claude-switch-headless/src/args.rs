@@ -35,7 +35,7 @@ What may run (reading only, unless these say otherwise):
   --mcp-config FILE             MCP servers to start ({\"mcpServers\": {...}}); none without it
 
 Limits:
-  --max-turns N                 model calls per prompt (default 200)
+  --max-turns N                 model calls per prompt (default 2000)
   --timeout SECONDS             the whole job's time
   --background-wait SECONDS     how long a finished turn waits for background commands (default 1800)
 

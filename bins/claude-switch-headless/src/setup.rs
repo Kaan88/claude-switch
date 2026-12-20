@@ -29,6 +29,7 @@ pub struct Endpoint {
     pub base_url: String,
     /// `None`: it is the first line of stdin.
     pub key: Option<Secret>,
+    pub compact: claude_switch_core::compact::Preferences,
     pub context_window: Option<u64>,
     /// The endpoint's other models, which the Task tool may name.
     pub models: Vec<String>,
@@ -53,6 +54,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
                 format: *format,
                 base_url: base_url.clone(),
                 key,
+                compact: Default::default(),
                 context_window: args.context_window,
                 models: Vec::new(),
                 variables,
@@ -94,6 +96,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
         },
         base_url: e.base_url.clone(),
         key: Some(key),
+        compact: config.compact,
         context_window: args.context_window.or_else(|| listed.and_then(|m| m.context_window)),
         models: e.models.iter().map(|m| m.id.clone()).filter(|m| *m != args.model).collect(),
         variables: Vec::new(),
@@ -148,6 +151,7 @@ pub fn config(
     c.cwd = cwd.to_path_buf();
     c.effort = args.effort;
     c.context_window = endpoint.context_window;
+    c.compaction = Some(claude_switch_agent::compaction::Policy::local(endpoint.compact.clone()));
     c.subagent_models = endpoint.models.clone();
     if let Some(n) = args.max_turns {
         c.max_turns = n;

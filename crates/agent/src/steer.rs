@@ -49,7 +49,9 @@ where
         // Only between a step's results and the next call; at the turn's end the session starts
         // the next turn with what waits.
         let messages = messages_since_kickoff(conversation)?;
-        if messages.is_empty() || last_effective_role(messages)? != EffectiveRole::Tool {
+        if !messages.last().is_some_and(Message::is_compaction_summary)
+            && last_effective_role(messages)? != EffectiveRole::Tool
+        {
             return not_applicable();
         }
         let texts = (self.take)();

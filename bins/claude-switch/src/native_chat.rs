@@ -823,7 +823,7 @@ impl Inner {
                                 "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
                             }
                             Failure::ContextFull => {
-                                "The conversation no longer fits the model. Hand it over to a new tab.".to_owned()
+                                "The conversation still does not fit after compaction and one retry. Hand it over to a new tab.".to_owned()
                             }
                             Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
                             Failure::Other => message.chars().take(300).collect(),

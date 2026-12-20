@@ -89,7 +89,7 @@ impl fmt::Debug for Unattended {
 pub const MIN_MAX_TOKENS: i32 = 32_000;
 
 /// The default number of model calls a turn may make before it stops and asks.
-pub const DEFAULT_MAX_TURNS: u32 = 200;
+pub const DEFAULT_MAX_TURNS: u32 = 2_000;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -101,6 +101,8 @@ pub struct Config {
     pub model: String,
     /// The model's context window in tokens, from the catalogue or Settings (D8).
     pub context_window: Option<u64>,
+    /// In-session summaries between model calls, for file-backed sessions.
+    pub compaction: Option<crate::compaction::Policy>,
     pub effort: Effort,
     /// Model calls a turn may make before it stops (`MaxTurnsOperation`).
     pub max_turns: u32,
@@ -149,6 +151,7 @@ impl Config {
             api_key,
             model: model.into(),
             context_window: None,
+            compaction: None,
             effort: Effort::High,
             max_turns: DEFAULT_MAX_TURNS,
             cwd: std::env::current_dir().unwrap_or_default(),
