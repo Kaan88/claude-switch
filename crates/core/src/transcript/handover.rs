@@ -32,6 +32,25 @@ fn unwrap_steer(text: &str) -> &str {
     text.strip_prefix(STEER_OPEN).and_then(|t| t.strip_suffix(STEER_CLOSE)).unwrap_or(text)
 }
 
+/// Calls carrying provider metadata have no lossless Claude Code block.
+/// They live inline in the native message, even in a regular append.
+fn native_tool(block: &Value) -> Option<Value> {
+    use serde_json::json;
+    match block["type"].as_str()? {
+        "toolRequest" => {
+            let call = &block["toolCall"]["value"];
+            Some(json!({"type":"tool_use","id":block["id"],"name":call["name"],"input":call["arguments"]}))
+        }
+        "toolResponse" => {
+            let result = &block["toolResult"]["value"];
+            let text: Vec<_> =
+                blocks(&result["content"]).filter(|b| b["type"] == "text" && b["annotations"].is_null()).collect();
+            Some(json!({"type":"tool_result","tool_use_id":block["id"],"is_error":result["isError"],"content":text}))
+        }
+        _ => None,
+    }
+}
+
 /// Turn a legacy replacement back into the same blocks as ordinary
 /// records, including the calls that rebuild local plans and shell history.
 fn replaced(m: &Value) -> Option<(LineKind, Value)> {
@@ -50,15 +69,7 @@ fn replaced(m: &Value) -> Option<(LineKind, Value)> {
         match b["type"].as_str() {
             Some("text") if b["annotations"].is_null() => content.push(b.clone()),
             Some("image") => content.push(json!({"type":"image"})),
-            Some("toolRequest") => {
-                let call = &b["toolCall"]["value"];
-                content.push(json!({"type":"tool_use","id":b["id"],"name":call["name"],"input":call["arguments"]}));
-            }
-            Some("toolResponse") => {
-                let result = &b["toolResult"]["value"];
-                content.push(json!({"type":"tool_result","tool_use_id":b["id"],"is_error":result["isError"],"content":result["content"]}));
-            }
-            _ => {}
+            _ => content.extend(native_tool(b)),
         }
     }
     Some((
@@ -71,6 +82,22 @@ fn replaced(m: &Value) -> Option<(LineKind, Value)> {
 /// Keep the small handover inputs until we know which native turns survive.
 /// Large tool output and pictures stay on disk.
 fn retain_record(records: &mut Vec<(LineKind, Value)>, kind: LineKind, mut record: Value) {
+    // Follow the native order, resolving references into the shared
+    // content array only once. Never turn private text into evidence.
+    if let Some(native) = record["native"].get("content").and_then(Value::as_array)
+        && native.iter().any(|b| matches!(b["type"].as_str(), Some("toolRequest" | "toolResponse")))
+    {
+        let mut shared = record["message"]["content"].take();
+        let content = blocks(&record["native"]["content"])
+            .filter_map(|b| {
+                if let Some(index) = b["cc"].as_u64() {
+                    return shared.get_mut(index as usize).map(Value::take);
+                }
+                native_tool(b)
+            })
+            .collect();
+        record["message"]["content"] = Value::Array(content);
+    }
     let id = record["native"]["id"].take();
     record["native"] = serde_json::json!({"id":id});
     if let Some(parts) = record["message"]["content"].as_array_mut() {

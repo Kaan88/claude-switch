@@ -301,7 +301,8 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
         })
         .unwrap();
     assert!(markdown.contains("PROMPT_ONE") && !markdown.contains("PROMPT_TWO"));
-    assert!(markdown.contains("kept task") && markdown.contains("echo kept"));
+    assert!(markdown.contains("kept task"));
+    assert!(markdown.contains("echo kept"));
     assert!(!markdown.contains("discarded"));
     assert!(seen.contains("First.") && !seen.contains("Second."));
     assert!(seen.contains("Tool Shell") && !seen.contains("echo kept") && !seen.contains("kept task"));
