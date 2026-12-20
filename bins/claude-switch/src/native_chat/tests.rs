@@ -1356,8 +1356,13 @@ fn an_undo_confirmed_with_a_picture_keeps_its_confirmation_through_the_lookup() 
     let (release, blocked) = mpsc::channel();
     {
         let mut inner = pane.port.inner.lock().unwrap();
-        inner.session.stage_undo("msg_first", false).unwrap();
-        inner.status.revert = inner.session.staged().map(|s| super::revert_info(&s, inner.session.cwd(), 0));
+        // This in-memory session never asks for a title. Once the first turn
+        // is committed, the old fixture's version zero must be refused.
+        inner.stage_undo("msg_first".into(), false);
+        let staged = inner.session.staged().unwrap();
+        let stale = super::revert_info(&staged, inner.session.cwd(), 0);
+        assert!(super::confirmed_undo(Some(&staged), &stale, &inner.session).is_err());
+        assert_eq!(model.model_requests().len(), 1);
         let mut models = inner.status.models.clone();
         models[0].images = Some(true);
         let wake = inner.wake.clone();
@@ -1389,11 +1394,15 @@ fn an_undo_confirmed_with_a_picture_keeps_its_confirmation_through_the_lookup() 
         let inner = pane.port.inner.lock().unwrap();
         assert!(inner.session.staged().is_none(), "the undo is final with the message");
         assert!(inner.status.revert.is_none(), "the pane shows no staged undo");
-        assert_ne!(inner.status.outgoing[0].state, SendState::Held, "not left held");
+        // Taken removes the outgoing row before the answer arrives.
+        assert!(!inner.status.outgoing.iter().any(|o| o.id == "msg_second"));
+        assert!(pane.put_back.is_empty());
     }
-    let body = model.model_requests()[1].json();
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests.iter().map(|r| r.json()).find(|r| r["messages"].to_string().contains("image/png")).unwrap();
     let said = body["messages"].to_string();
-    assert!(said.contains("Second") && !said.contains("First"), "the first turn is undone: {said}");
+    assert!(said.contains("Second") && !said.contains("First"));
 }
 
 #[test]
