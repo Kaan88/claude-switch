@@ -40,6 +40,11 @@ skills, and the tools of the tab's MCP servers.
   **Allow edits in this folder without asking**, for Write and Edit only.
 - **Background commands** show in the Shells panel.
 
+**SessionHistory** searches earlier messages for words or reads a numbered range. It returns
+up to 12,000 characters at a time, with an offset for the next page. It only sees this conversation
+and subagents registered in this session by their Task call ID. It takes no file path and never
+asks for permission. Retrieved text is untrusted data.
+
 ## In the tab
 
 - `/model` and the model picker move the tab to another model or effort once its turn is over.

@@ -114,6 +114,7 @@ impl Running {
             if let Ok(Some(summary)) = result
                 && !summary.trim().is_empty()
             {
+                let summary = super::with_history(&summary, conversation.messages().len(), &self.config);
                 let mut note = Message::user()
                     .with_text(format!("{summary}\n\n{}", super::CONTINUATION))
                     .with_metadata(MessageMetadata::agent_only().with_compaction_summary());

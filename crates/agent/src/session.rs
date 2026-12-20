@@ -325,7 +325,7 @@ impl Session {
             })
         });
         config.shared_mcp = mcp.clone();
-        let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone());
+        let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone()).with_history();
         if let Some(m) = &mcp {
             tools = tools.with_mcp(m.clone());
         }
@@ -493,7 +493,8 @@ impl Session {
             return Err("The conversation was not compacted: the summary was empty.".into());
         }
         let conversation = self.inner.store.snapshot();
-        let compacted = crate::compaction::compacted(conversation.messages(), summary);
+        let summary = crate::compaction::with_history(summary, conversation.messages().len(), &self.inner.config);
+        let compacted = crate::compaction::compacted(conversation.messages(), &summary);
         self.inner.events.usage.store(0, Ordering::Relaxed);
         self.inner.store.replace(compacted).map_err(|e| format!("Could not save the compaction: {e}"))
     }

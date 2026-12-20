@@ -28,6 +28,16 @@ pub fn compacted(messages: &[Message], summary: &str) -> Conversation {
     Conversation::new_unvalidated(out)
 }
 
+pub(crate) fn with_history(summary: &str, end: usize, config: &crate::Config) -> String {
+    use crate::tools::recall;
+    let has = |names: &Vec<String>| names.iter().any(|name| name == recall::NAME);
+    if end > 0 && config.tools_only.as_ref().is_none_or(has) && !has(&config.tools_without) {
+        format!("{}\n\n{summary}", recall::hint(end))
+    } else {
+        summary.into()
+    }
+}
+
 fn shorten(m: &mut Message) {
     use claude_switch_core::compact::excerpt;
     for block in &mut m.content {

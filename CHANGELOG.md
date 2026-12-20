@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Native tabs and headless jobs can compact during a long request and carry on without another prompt. The model keeps recent messages and tool results. The default call limit is now 2,000.
+- Native tabs and headless jobs can compact during a long request and carry on without another prompt. The model keeps recent messages and tool results and can look up earlier work with SessionHistory. The default call limit is now 2,000.
 
 ## 0.1.29 (2026-12-18)
 

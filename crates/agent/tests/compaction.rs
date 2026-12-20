@@ -307,7 +307,7 @@ fn the_model_goes_on_from_the_summary_and_the_earlier_conversation_stays_on_scre
         s.compact("SUMMARY_TEXT", basis).unwrap();
         let shown = s.shown();
         assert!(shown.iter().any(|x| x.kind == ShownKind::Prompt("EARLY_PROMPT".into())), "still on screen");
-        assert!(shown.iter().any(|x| x.kind == ShownKind::Compacted("SUMMARY_TEXT".into())), "{shown:?}");
+        assert!(shown.iter().any(|x| matches!(&x.kind, ShownKind::Compacted(t) if t.contains("SUMMARY_TEXT") && t.contains("SessionHistory covers messages 1 through 2"))), "{shown:?}");
         assert_eq!(
             s.compact("AGAIN", basis),
             Err("The conversation was not compacted: it moved on while the summary was written.".into())
@@ -338,4 +338,42 @@ fn a_running_turn_or_an_empty_summary_is_not_compacted() {
     let basis = s.version();
     assert!(s.compact("  ", basis).is_err());
     assert_eq!(s.version(), basis, "nothing changed");
+}
+
+#[test]
+fn history_search_and_read_are_local_and_never_ask() {
+    let dir = Dir::new("recall");
+    let history =
+        |id: &str, input| fake::anthropic_turn(&[], &[fake::Call(id, "SessionHistory", input)], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("child-task", "Task", serde_json::json!({"description":"test","prompt":"child input"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["child answer"], &[], Tokens::default()),
+        history("search", serde_json::json!({"query":"find exact"})),
+        history("read", serde_json::json!({"start":1,"end":1})),
+        history("child", serde_json::json!({"task":"child-task","start":1,"end":2})),
+        history("other", serde_json::json!({"task":"../other.jsonl","start":1})),
+        fake::anthropic_turn(&["ok"], &[], Tokens::default()),
+    ]);
+    let (s, rx) = long(&model, &dir, counted(Default::default()));
+    s.send("Exact\n  Find");
+    let events = idle(&s, &rx);
+    assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })));
+    let output = |key: &str| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::ToolResult { id, output, is_error } if id == key => Some((output, *is_error)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let data = |key: &str| serde_json::from_str::<serde_json::Value>(output(key).0).unwrap();
+    assert!(data("search")["matches"].as_array().unwrap().iter().any(|v| v["message"] == 1));
+    assert_eq!(data("read")["range"][0]["text"], "Exact\n  Find");
+    assert_eq!(data("child")["range"][1]["text"], "child answer");
+    assert!(output("other").1);
 }
