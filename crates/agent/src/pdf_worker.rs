@@ -17,32 +17,52 @@ const DEADLINE_EXIT: i32 = 124;
 #[cfg(target_os = "macos")]
 mod allocation {
     use std::alloc::{GlobalAlloc, Layout, System};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
     pub struct WorkerAllocator;
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ZONE: AtomicPtr<libc::malloc_zone_t> = AtomicPtr::new(null_mut());
     static REMAINING: AtomicUsize = AtomicUsize::new(super::MEMORY);
 
-    pub(super) fn start() {
-        ACTIVE.store(true, Relaxed);
+    unsafe extern "C" {
+        fn malloc_create_zone(start_size: usize, flags: u32) -> *mut libc::malloc_zone_t;
+        fn malloc_zone_memalign(zone: *mut libc::malloc_zone_t, alignment: usize, size: usize) -> *mut libc::c_void;
     }
 
-    fn charge(bytes: usize) -> bool {
-        !ACTIVE.load(Relaxed) || REMAINING.try_update(Relaxed, Relaxed, |left| left.checked_sub(bytes)).is_ok()
+    pub(super) fn start() -> bool {
+        // SAFETY: zero requests the default size and flags. The worker owns the zone until exit.
+        let zone = unsafe { malloc_create_zone(0, 0) };
+        ZONE.store(zone, Ordering::Release);
+        !zone.is_null()
     }
 
-    // SAFETY: allocations and frees use the system allocator with the caller's layout.
-    // Counting cumulative allocation avoids relying on allocations made before worker startup.
+    // SAFETY: allocations use the caller's layout. Darwin identifies the pointer's zone,
+    // so only allocations charged to the worker's private zone can return its budget.
     unsafe impl GlobalAlloc for WorkerAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if !charge(layout.size()) {
-                return std::ptr::null_mut();
+            let zone = ZONE.load(Ordering::Acquire);
+            if zone.is_null() {
+                return unsafe { System.alloc(layout) };
             }
-            unsafe { System.alloc(layout) }
+            let bytes = layout.size();
+            if REMAINING.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes)).is_err() {
+                return null_mut();
+            }
+            let ptr = unsafe { malloc_zone_memalign(zone, layout.align().max(size_of::<usize>()), bytes) };
+            if ptr.is_null() {
+                REMAINING.fetch_add(bytes, Ordering::Relaxed);
+            }
+            ptr.cast()
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
+            let zone = ZONE.load(Ordering::Acquire);
+            if !zone.is_null() && unsafe { libc::malloc_zone_from_ptr(ptr.cast()) } == zone {
+                unsafe { libc::malloc_zone_free(zone, ptr.cast()) };
+                REMAINING.fetch_add(layout.size(), Ordering::Relaxed);
+            } else {
+                unsafe { System.dealloc(ptr, layout) };
+            }
         }
     }
 }
@@ -137,7 +157,9 @@ pub fn entry() -> i32 {
     #[cfg(unix)]
     worker_deadline(TIME);
     #[cfg(target_os = "macos")]
-    allocation::start();
+    if !allocation::start() {
+        return 1;
+    }
     let mut reader = io::stdin().lock();
     let mut range = [0; 8];
     let mut bytes = Vec::new();
@@ -263,6 +285,38 @@ mod tests {
     fn pdf_worker_has_a_hard_memory_limit_before_reading() {
         let child = test_command("pdf_worker::tests::pdf_reader_limit_fixture").unwrap();
         assert_eq!(run(child, vec![], 1, 1, TIME).unwrap(), "limited");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pdf_memory_cap_counts_live_worker_allocations() {
+        let status = test_command("pdf_worker::tests::macos_memory_limit_fixture").unwrap().status().unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "invoked in an isolated process by the macOS memory-limit test"]
+    fn macos_memory_limit_fixture() {
+        use std::alloc::{GlobalAlloc, Layout};
+        let allocator = WorkerAllocator;
+        let small = Layout::from_size_align(1024, 64).unwrap();
+        let large = Layout::from_size_align(MEMORY / 2 + 1, 64).unwrap();
+        let over = Layout::from_size_align(MEMORY + 1, 64).unwrap();
+        // SAFETY: live allocations are freed with their original layouts and nulls are never freed.
+        unsafe {
+            let old = allocator.alloc(small);
+            assert!(!old.is_null());
+            assert!(allocation::start());
+            allocator.dealloc(old, small);
+            assert!(allocator.alloc(over).is_null(), "pre-worker allocations must not credit the worker");
+            for _ in 0..3 {
+                let ptr = allocator.alloc(large);
+                assert!(!ptr.is_null() && ptr.addr().is_multiple_of(64));
+                assert!(allocator.alloc(large).is_null(), "live allocations must fit in the cap");
+                allocator.dealloc(ptr, large);
+            }
+        }
     }
 
     #[test]
