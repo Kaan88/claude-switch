@@ -836,7 +836,8 @@ impl AppState {
         }
         if !compacted.is_empty() {
             // The panes compact their sessions at this drain.
-            self.drain_opencode_chats(Instant::now());
+            let now = Instant::now();
+            self.drain_opencode_chat_updates(now);
             // A compacted conversation starts over toward its point, and one the session turned
             // down (it moved on, or a turn ran) is tried again at the next idle. Only a summary
             // the writer could not write is not tried again by itself.
@@ -847,6 +848,7 @@ impl AppState {
                     live.offered = false;
                 }
             }
+            self.check_native_points(now);
         }
         !compacted.is_empty() | self.take_written_native_handovers()
     }

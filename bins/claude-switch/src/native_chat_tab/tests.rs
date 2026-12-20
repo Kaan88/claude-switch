@@ -926,3 +926,28 @@ fn an_open_tab_does_not_use_a_replacement_endpoints_wait_or_model() {
     st.check_native_points(now);
     assert!(st.bound_endpoint(&st.native_lives[&id]).is_err());
 }
+
+#[test]
+fn a_discarded_automatic_summary_is_retried_on_the_completion_wake() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer."], &[], Tokens::default())]);
+    let (mut st, id, _, _, _) = tab_with_a_turn("stale-summary-wake", &model, "A question");
+    st.config.compact.auto_point = HardPoint::Tokens(160_000);
+    st.config.compact.auto = AutoHandover::Automatic;
+    let live = st.native_lives.get_mut(&id).unwrap();
+    live.meter.tokens.store(170_000, Ordering::Relaxed);
+    live.compaction = Some((Job::start(|| {}, |_, _| Ok("Outdated summary".into())).unwrap(), u64::MAX));
+    live.offered = true;
+    finish_summary_job(&mut st, id);
+    assert!(st.native_lives[&id].compaction.is_some(), "the completion wake alone starts the retry");
+    assert!(notice(&st, id).is_none());
+}
+
+fn finish_summary_job(st: &mut AppState, id: u64) {
+    let job = &st.native_lives[&id].compaction.as_ref().unwrap().0;
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while job.running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(st.take_native_handovers());
+}
