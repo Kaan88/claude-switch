@@ -31,7 +31,7 @@ mod allocation {
     }
 
     fn charge(bytes: usize) -> bool {
-        !ACTIVE.load(Relaxed) || REMAINING.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(bytes)).is_ok()
+        !ACTIVE.load(Relaxed) || REMAINING.try_update(Relaxed, Relaxed, |left| left.checked_sub(bytes)).is_ok()
     }
 
     // SAFETY: allocations and frees use the system allocator with the caller's layout.

@@ -129,8 +129,9 @@ fn grow_with_free<T>(
     let mut save = |total: u64| -> io::Result<()> {
         quota.rewind()?;
         let mut state = [0; 24];
-        for (slot, value) in state.chunks_exact_mut(8).zip([total, bytes.saturating_add(growth), checked]) {
-            slot.copy_from_slice(&value.to_le_bytes());
+        for (slot, value) in state.as_chunks_mut::<8>().0.iter_mut().zip([total, bytes.saturating_add(growth), checked])
+        {
+            *slot = value.to_le_bytes();
         }
         quota.write_all(&state)
     };

@@ -20,6 +20,7 @@ pub(super) struct Capture {
     path: PathBuf,
     root: PathBuf,
     size: u64,
+    #[cfg(test)]
     read: u64,
     dropped: u64,
     unsaved: Unsaved,
@@ -89,6 +90,7 @@ impl Capture {
             path,
             root: root.to_path_buf(),
             size: 0,
+            #[cfg(test)]
             read: 0,
             dropped: 0,
             unsaved: Unsaved::default(),
@@ -202,6 +204,7 @@ impl Capture {
             path,
             root,
             size: metadata.len(),
+            #[cfg(test)]
             read: 0,
             dropped: saved.dropped,
             unsaved: Unsaved::default(),
@@ -215,6 +218,7 @@ impl Capture {
         (self.size + self.dropped + self.unsaved.total) as usize
     }
 
+    #[cfg(test)]
     pub fn preview(&mut self, unread: bool, consume: bool, filter: Option<&regex::Regex>) -> String {
         let logical_start = if unread { self.read } else { 0 };
         let text = self.preview_at(logical_start as usize, filter);
