@@ -155,6 +155,24 @@ fn news(model: &FakeModel, n: usize) -> String {
 }
 
 #[test]
+fn a_background_ending_shows_both_ends_and_the_retained_path() {
+    let command = if cfg!(windows) {
+        "while (!(Test-Path 'go')) { Start-Sleep -Milliseconds 50 }; 1..6000 | ForEach-Object { \"line $_\" }"
+    } else {
+        "while [ ! -e go ]; do sleep 0.05; done; seq 1 6000 | sed 's/^/line /'"
+    };
+    let model = FakeModel::start(vec![turn(&[start("log", command)]), say("It runs."), say("It ended.")]);
+    let mut t = open(&model, &folder("long-background"));
+    t.s.send("Run the command");
+    t.turns(1);
+    t.go("go");
+    t.turns(2);
+    let report = news(&model, 2);
+    assert!(report.contains("line 1") && report.contains("line 6000") && !report.contains("line 3000"));
+    assert!(report.contains("full command output saved to"));
+}
+
+#[test]
 fn the_end_of_a_command_starts_a_turn_in_an_idle_session() {
     let model =
         FakeModel::start(vec![turn(&[start("b1", &after("a", "built it", 3))]), say("It runs."), say("It failed.")]);
