@@ -451,8 +451,7 @@ impl AppState {
     }
 
     /// Adopts `copy` as `original`; `stamp`: the original as the copy check read it. The original
-    /// goes to the Recycle Bin only if it holds nothing past that (bookkeeping aside), never while
-    /// open or running elsewhere (`delete_session` refuses those).
+    /// goes to the Recycle Bin only if both transcripts still match the full copy proof.
     pub(crate) fn adopt_copy(
         &mut self,
         original: &claude_switch_core::Session,
@@ -466,12 +465,15 @@ impl AppState {
         }
         let title = self.title_of(original).to_owned();
         self.carry_to_copy(&original.id, &title, &copy.id, &copy.file);
-        if self.original_unchanged(&original.id, stamp) {
+        if crate::auto_handover::stamp(&original.file) == Some(stamp) {
             let canonical = std::fs::canonicalize(&original.file).ok();
             let guard = crate::delete::DeleteGuard {
                 canonical,
-                coverage: Some(stamp),
-                account_copy: Some((copy.file.clone(), verified)),
+                account_copy: Some(crate::delete::AccountCopyProof {
+                    original: stamp,
+                    copy: copy.file.clone(),
+                    verified,
+                }),
                 ..Default::default()
             };
             self.start_delete_guarded(
@@ -486,7 +488,7 @@ impl AppState {
             self.report_delete(
                 std::time::Instant::now(),
                 &title,
-                crate::delete::Deleted::Kept("it has turns the copy was not checked against.".into()),
+                crate::delete::Deleted::Kept("the original changed after Switch verified the copy.".into()),
                 Some("It continues under the new account."),
             );
         }
@@ -694,6 +696,37 @@ mod tests {
         ]));
         assert!(!verify(&[started, unheard]), "a call whose own message never came");
         assert!(!verify(&[json!({"type":"something-new"})]));
+    }
+
+    #[test]
+    fn a_fork_cannot_be_proved_with_an_unknown_attachment_on_both_sides() {
+        use serde_json::json;
+        let dir = crate::testing::Scratch::created("fork-unknown-attachment");
+        let original = dir.join("old.jsonl");
+        let copy = dir.join("new.jsonl");
+        for (kind, complete) in [("environment", true), ("future_kind", false)] {
+            let attachment = json!({"type":"attachment","uuid":"x","parentUuid":"u","attachment":{"type":kind}});
+            let prompt = |session| {
+                json!({"type":"user","uuid":"u","parentUuid":null,
+                "sessionId":session,"message":{"content":"go"}})
+            };
+            let fork = json!({"type":"derived-from","sessionId":"new","sessions":[{"id":"old","via":"fork"}]});
+            write(&original, &[owner("a"), prompt("old"), attachment.clone()]);
+            write(&copy, &[owner("b"), fork, prompt("new"), attachment]);
+            let before = stamp(&original).unwrap();
+            let request = Requested {
+                original: "old".into(),
+                copy: "new".into(),
+                from: "a".into(),
+                to: "b".into(),
+                before,
+                checked: None,
+            };
+            assert_eq!(
+                verified_copy(&original, &copy, Some(&request)),
+                Some(if complete { Verification::Complete(before) } else { Verification::Keep }),
+            );
+        }
     }
 
     #[test]

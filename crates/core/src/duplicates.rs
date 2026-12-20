@@ -435,7 +435,6 @@ fn hash_str(h: &mut Context, s: &str) {
 fn record_digest(v: &Value) -> Option<[u8; 32]> {
     let recognized = match v["type"].as_str()? {
         "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
-        "attachment" => !v["attachment"].is_null(),
         _ => matches!(records::kind(v), records::Kind::Conversation | records::Kind::Aside),
     };
     if !recognized {

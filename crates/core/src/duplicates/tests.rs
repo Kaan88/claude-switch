@@ -8,6 +8,13 @@ const HOUR: u64 = 60 * 60 * 1000;
 const NOW: u64 = 1_800_000_000_000;
 const PROJECT: &str = if cfg!(windows) { "C:/SwitchDuplicateTests" } else { "/SwitchDuplicateTests" };
 
+#[test]
+fn unknown_attachments_cannot_prove_a_duplicate_or_fork() {
+    let attachment = json!({"type":"attachment","attachment":{"type":"future_kind"}});
+    assert!(record_digest(&attachment).is_none());
+    assert_eq!(fork_digest(&attachment), Err(()));
+}
+
 /// One record line: role, content, uuid, timestamp.
 fn record(role: &str, content: Value, uuid: &str, at: &str) -> Value {
     json!({"type": role, "uuid": uuid, "sessionId": "x", "timestamp": at, "cwd": PROJECT,

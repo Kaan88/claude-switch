@@ -1127,6 +1127,22 @@ fn account_fork_rechecks_saved_files_under_the_delete_lock() {
 }
 
 #[test]
+fn account_fork_keeps_the_original_if_an_uncopied_aside_arrives_after_proof() {
+    use std::io::Write as _;
+    let (mut r, _) = account_fork(true, true);
+    let original = r.st.sessions[0].clone();
+    let copy = r.st.sessions[r.st.by_id[NEW]].clone();
+    let before = crate::auto_handover::stamp(&original.file).unwrap();
+    let verified = crate::auto_handover::stamp(&copy.file).unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(&original.file).unwrap();
+    writeln!(file, "{}", serde_json::json!({"type":"custom-title","customTitle":"New"})).unwrap();
+    drop(file);
+    r.st.adopt_copy(&original, &copy, before, verified);
+    r.kept();
+    assert!(r.info().1.contains("original changed"));
+}
+
+#[test]
 fn account_fork_with_a_matching_uuid_but_no_message_keeps_the_original() {
     let (mut r, _) = account_fork(true, true);
     let dest = &r.st.sessions[r.st.by_id[NEW]].file;
