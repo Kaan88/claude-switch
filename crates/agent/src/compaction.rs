@@ -41,13 +41,30 @@ pub(crate) fn marker(c: &Conversation, summary: &str, config: &crate::Config) ->
     note.with_generated_id_if_missing()
 }
 
+/// Both MCP representations carry the same vision input.
+pub(crate) fn picture(block: &rmcp::model::ContentBlock) -> Option<(&str, &str)> {
+    use rmcp::model::{ContentBlock, ResourceContents};
+    match block {
+        ContentBlock::Image(i) => Some((&i.data, &i.mime_type)),
+        ContentBlock::Resource(r) => match &r.resource {
+            ResourceContents::BlobResourceContents { blob, mime_type: Some(mime), .. }
+                if mime.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("image/")) =>
+            {
+                Some((blob, mime))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn result_weight(result: &rmcp::model::CallToolResult) -> usize {
     use rmcp::model::ContentBlock;
     let size = result
         .content
         .iter()
         .map(|block| match block {
-            ContentBlock::Image(_) => 4800,
+            _ if picture(block).is_some() => 4800,
             ContentBlock::Text(t) => t.text.len(),
             _ => serde_json::to_vec(block).map_or(0, |v| v.len()),
         })
@@ -87,7 +104,7 @@ fn shorten(m: &mut Message, limit: usize) {
             // A screenshot can be the only result. Clip the accompanying
             // diagnostics independently, never flatten media into text.
             use rmcp::model::ContentBlock;
-            result.content.retain(|c| matches!(c, ContentBlock::Image(_)));
+            result.content.retain(|c| picture(c).is_some());
             let images = result.content.len() * 4800;
             if !text.is_empty() {
                 result
@@ -314,5 +331,19 @@ mod tests {
         assert!(summary.contains("short request"));
         assert!(summary.contains("Full text in SessionHistory, messages 2 through 2"));
         assert!(p.messages().iter().flat_map(|m| &m.content).any(|b| matches!(b, MessageContent::Image(_))));
+    }
+
+    #[test]
+    fn embedded_pictures_have_fixed_weight_and_survive_a_clipped_result() {
+        use rmcp::model::{CallToolResult, ContentBlock};
+        let picture: ContentBlock = serde_json::from_value(serde_json::json!({"type":"resource","resource":{"uri":"file:///pic","mimeType":"image/jpeg","blob":"YWFh".repeat(5000)}})).unwrap();
+        let mut m = Message::user().with_tool_response("pic", Ok(CallToolResult::success(vec![picture])));
+        assert_eq!(weight(&m), 4867);
+        shorten(&mut m, 256);
+        assert_eq!(weight(&m), 4867);
+        let c = Conversation::new_unvalidated([m]);
+        let input = serde_json::json!({"start":1});
+        let output = crate::tools::recall::read(&c, input.as_object().unwrap(), &Default::default()).unwrap();
+        assert!(output.contains("[image]") && !output.contains("YWFh"));
     }
 }

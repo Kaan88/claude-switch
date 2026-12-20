@@ -221,7 +221,19 @@ impl Mcp {
         let cancel = CancellationToken::new();
         let _end = cancel.clone().drop_guard();
         match tokio::time::timeout(CALL_LIMIT, client.call_tool(&cx, &tool, arguments, cancel)).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(mut result)) => {
+                for block in &mut result.content {
+                    if let ContentBlock::Resource(resource) = &*block
+                        && let Some((data, mime)) = crate::compaction::picture(block)
+                    {
+                        let mut image = rmcp::model::ImageContent::new(data, mime);
+                        image.annotations = resource.annotations.clone();
+                        image.meta = resource.meta.clone();
+                        *block = ContentBlock::Image(image);
+                    }
+                }
+                result
+            }
             Ok(Err(e)) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
             Err(_) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "The MCP server did not answer in {} seconds.",

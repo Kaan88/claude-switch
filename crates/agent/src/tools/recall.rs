@@ -38,6 +38,8 @@ fn text(m: &Message, redactor: &crate::redact::Redactor) -> String {
                     for block in &result.content {
                         if let Some(t) = block.as_text() {
                             blocks.push(t.text.clone())
+                        } else if crate::compaction::picture(block).is_some() {
+                            blocks.push("[image]".into())
                         }
                     }
                 }

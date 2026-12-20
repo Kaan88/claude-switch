@@ -96,11 +96,11 @@ fn a_reading_tool_of_a_server_runs_without_asking() {
 fn a_tool_picture_reaches_the_model_with_and_without_compaction() {
     use claude_switch_agent::compaction::Policy;
     use claude_switch_core::compact::HardPoint;
-    for used in [1000, 210_000] {
+    for (used, kind) in [(1000, "screenshot"), (210_000, "screenshot"), (1000, "embedded"), (210_000, "embedded")] {
         let model = FakeModel::start(vec![
             fake::anthropic_turn(
                 &[],
-                &[Call("picture", "mcp__fake__echo", json!({"text":"screenshot"}))],
+                &[Call("picture", "mcp__fake__echo", json!({"text":kind}))],
                 Tokens { input: used, ..Default::default() },
             ),
             fake::anthropic_turn(&["ok"], &[], Tokens::default()),
