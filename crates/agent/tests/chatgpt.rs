@@ -21,6 +21,9 @@ use serde_json::json;
 #[path = "../examples/chatgpt_signin.rs"]
 mod signin;
 
+#[path = "chatgpt/transport.rs"]
+mod transport;
+
 fn param(url: &str, key: &str) -> Option<String> {
     url::Url::parse(url).ok()?.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
 }
@@ -153,8 +156,8 @@ fn signed_session(model: &FakeModel, signed: Arc<Signed>, system: &str) -> (Sess
     (Session::open("s", config, Conversation::empty(), wake).unwrap(), rx)
 }
 
-fn send_turn(session: &Session, rx: &mpsc::Receiver<()>, text: &str) {
-    session.send(text);
+fn send_turn(session: &Session, rx: &mpsc::Receiver<()>, prompt: impl Into<claude_switch_agent::Prompt>) {
+    session.send(prompt);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut events = Vec::new();
     while !events.iter().any(|e| matches!(e, Event::Idle(_))) {
@@ -172,7 +175,7 @@ fn a_developer_role_rejection_falls_back_once_for_this_session() {
         Reply::status(
             400,
             json!({"error": {
-                "code": "unsupported_value", "param": "input[0].role", "message": "Unsupported value: developer"
+                "param": "input[0].role", "message": "Unsupported value: developer"
             }}),
         ),
         reply(),
@@ -339,39 +342,19 @@ fn the_check_against_openai_ends_the_sign_in_also_after_a_failed_turn() {
     let replies = vec![
         fake::responses_turn(&[], &[read], used),
         fake::responses_turn(&["No idea."], &[], used),
-        fake::responses_turn(&["OK"], &[], used),
-        fake::responses_turn(&["OK"], &[], used),
-        fake::responses_turn(&["OK"], &[], used),
-        // The developer form turned down is a result, not a failure.
-        Reply::status(
-            400,
-            json!({"error": {"code": "unsupported_value", "param": "input[0].role",
-            "message": "Unsupported role: developer. server-echo"}}),
-        ),
         tokens("at-secret-2", Some("rt-secret-2"), &uuid::Uuid::new_v4().to_string(), 3600),
         fake::responses_turn(&["OK"], &[], Tokens::default()),
         Reply::status(200, json!({})),
         refused(),
     ];
-    // Room for the two smallest runs only.
     let (failed, out, sent) = check(PLAN, false, 40_000, replies);
     assert_eq!(failed, 1, "{out}");
     assert!(out.contains("1 listed"), "{out}");
     assert!(out.contains("the file was read but its word is not in the answer"), "{out}");
-    assert!(
-        out.contains("cache, 2600 tokens, instructions, request 3: input 2000, cached 1500 (75.0%), output 5"),
-        "{out}"
-    );
-    assert!(out.contains("result  cache, 2600 tokens, developer message, request 1: refused (HTTP 400"), "{out}");
-    assert!(out.contains("NO CONCLUSION"), "{out}");
     assert!(out.contains("3000 cached + 1000 uncached"), "{out}");
     assert!(out.contains("ok      refresh after the sign-out"), "{out}");
     let expected = [
         "/oauth/token -",
-        "/v1/responses Bearer at-secret-1",
-        "/v1/responses Bearer at-secret-1",
-        "/v1/responses Bearer at-secret-1",
-        "/v1/responses Bearer at-secret-1",
         "/v1/responses Bearer at-secret-1",
         "/v1/responses Bearer at-secret-1",
         "/oauth/token -",
@@ -391,51 +374,46 @@ fn the_check_ends_a_sign_in_without_the_plan() {
 }
 
 #[test]
-fn the_cache_comparison_says_what_is_cached() {
-    let used = |input, cache_read| Tokens { input, output: 5, cache_read, ..Tokens::default() };
-    let run = |size: u64, cached: u64| {
-        [0, cached, cached].map(|c| fake::responses_turn(&["OK"], &[], used(size, c))).into_iter()
-    };
-    // In the program's order: instructions, developer; developer, instructions, as Codex; instructions, developer.
-    let replies = |dev: u64| {
-        let mut r: Vec<Reply> = run(2600, 0).chain(run(2600, 0)).collect();
-        r.extend(run(14_000, dev).chain(run(14_000, 0)).chain(run(14_000, dev)));
-        r.extend(run(26_000, 0).chain(run(26_000, dev * 2 - dev / 2)));
-        r.extend([Reply::status(200, json!({})), refused()]);
-        r
-    };
-    let (failed, out, sent) = check(PLAN, true, 310_000, replies(13_900));
+fn cache_only_reports_real_native_calls_in_three_turns() {
+    let used = Tokens { input: 14_000, cache_read: 13_000, ..Tokens::default() };
+    let mut replies: Vec<_> = ["note.txt", "shelf.txt", "tray.txt"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, file)| {
+            let id = format!("call_{i}");
+            fake::responses_turn(&[], &[fake::Call(&id, "Read", json!({"file_path":file}))], used)
+        })
+        .collect();
+    replies.extend((0..3).map(|_| fake::responses_turn(&["OK"], &[], used)));
+    replies.extend([Reply::status(200, json!({})), refused()]);
+    let (failed, out, sent) = check(PLAN, true, 150_000, replies);
     assert_eq!(failed, 0, "{out}");
-    assert!(out.contains("14000 tokens, instructions: 0.0%, 0.0%, 0.0%"), "{out}");
-    assert!(out.contains("14000 tokens, developer message: 0.0%, 99.3%, 99.3%"), "{out}");
-    assert!(out.contains("CONCLUSION: cache shares differed"), "{out}");
-    assert!(out.contains("297600 input tokens charged"), "{out}");
-    assert_eq!(sent.len(), 1 + 21 + 2, "no turn and no refresh of the token: {sent:?}");
-
-    let (_, out, _) = check(PLAN, true, 310_000, replies(0));
-    assert!(out.contains("CONCLUSION: neither form read cached input"), "{out}");
-    let mut limited: Vec<_> = run(2600, 0).chain(run(2600, 0)).chain(run(14_000, 0)).chain(run(14_000, 0)).collect();
-    limited.extend([Reply::status(200, json!({})), refused()]);
-    let (failed, out, sent) = check(PLAN, true, 100_000, limited);
-    assert_eq!(failed, 0, "{out}");
-    assert_eq!(sent.len(), 1 + 12 + 2);
-    assert!(out.contains("skipped cache, 26000 tokens"), "{out}");
+    assert_eq!(sent.len(), 1 + 6 + 2);
+    for call in 1..=4 {
+        assert!(out.contains(&format!("turn 1, model call {call}: input 14000, cached 13000")), "{out}");
+    }
+    for turn in 2..=3 {
+        assert!(out.contains(&format!("turn {turn}, model call 1: input 14000, cached 13000")), "{out}");
+    }
+    assert!(out.contains("84000 input tokens charged"), "{out}");
 }
 
 #[test]
-fn the_cache_comparison_rechecks_the_budget_after_each_request() {
-    let reply = fake::responses_turn(&["OK"], &[], Tokens { input: 6000, ..Tokens::default() });
-    let (failed, out, sent) = check(PLAN, true, 8100, vec![reply, Reply::status(200, json!({})), refused()]);
-    assert_eq!(failed, 0, "{out}");
-    assert!(out.contains("skipped the rest of this case because of the input budget"), "{out}");
-    assert!(out.contains("6000 input tokens charged"), "{out}");
+fn the_native_cache_check_rechecks_the_budget_after_each_request() {
+    let reply = fake::responses_turn(
+        &[],
+        &[fake::Call("call_budget", "Read", json!({"file_path":"note.txt"}))],
+        Tokens { input: 40_000, ..Tokens::default() },
+    );
+    let (failed, out, sent) = check(PLAN, true, 40_000, vec![reply, Reply::status(200, json!({})), refused()]);
+    assert_eq!(failed, 1, "{out}");
+    assert!(out.contains("40000 input tokens charged"), "{out}");
     assert_eq!(sent.len(), 1 + 1 + 2);
 }
-
 #[test]
 fn interrupt_stops_the_comparison_and_revokes_without_another_refresh() {
     let replies = vec![fake::responses_turn(&["OK"], &[], Tokens::default()), Reply::status(200, json!({}))];
-    let (failed, out, sent) = check_until(PLAN, true, 30_000, replies, |server| {
+    let (failed, out, sent) = check_until(PLAN, true, 150_000, replies, |server| {
         server.model_requests().iter().any(|r| r.path == "/v1/responses")
     });
     assert_ne!(failed, 0);
@@ -465,7 +443,7 @@ fn unrelated_bad_request_fails_the_check_even_when_revocation_succeeds() {
         let (failed, out, _) = check(
             PLAN,
             true,
-            8100,
+            150_000,
             vec![
                 Reply::status(status, json!({"error": {"param": "reasoning.effort", "message": "server-echo"}})),
                 Reply::status(200, json!({})),
@@ -473,7 +451,7 @@ fn unrelated_bad_request_fails_the_check_even_when_revocation_succeeds() {
             ],
         );
         assert_eq!(failed, 1, "{out}");
-        assert!(out.contains(&format!("request 1: HTTP {status}")), "{out}");
+        assert!(out.contains("failed  native cache check"), "{out}");
     }
 }
 

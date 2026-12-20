@@ -2,10 +2,7 @@
 
 ## Unreleased
 
-- The ChatGPT sign-in check tries to sign out on interruption, budgets every inference attempt and shows the cached share of each request.
-
-- ChatGPT sign-in sends the native agent's system prompt in a form eligible for caching, with a fallback for models that refuse it.
-- The native agent's ChatGPT sign-in check compares prompt caching at three sizes and reports the result after sign-out.
+- Native tabs signed in with ChatGPT send stable cache routing with their Responses requests. The sign-in check reports input and cached tokens across tool steps, later turns and a reopened session, and attempts sign-out on interruption.
 
 - Native tabs keep held prompts through model changes and restart, and ask you to review changes from another window before sending.
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.

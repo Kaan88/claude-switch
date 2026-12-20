@@ -37,6 +37,14 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   `store: false`, `stream: true`, the whole context in `input` every time, and the system prompt
   as the first `developer` message. If a model refuses that role, Switch retries with
   `instructions` and keeps using that form for the session. The prompt goes on the wire only.
+- **Cache routing:** Signed-in requests send typed input items, `include: ["reasoning.encrypted_content"]`
+  and `tool_choice: "auto"`. A hash of the existing session ID supplies `prompt_cache_key`,
+  `session-id`, `thread-id` and `x-client-request-id`. Reopening, switching models and compacting
+  retain the ID. Child sessions and one-shot requests use distinct IDs. The first `x-codex-turn-state`
+  response header is echoed within that turn, including tool and approval continuations. It stays
+  in memory and is cleared at turn end, on model or endpoint change, or when the sign-in changes.
+  If the endpoint rejects a routing header or field, Switch retries once with the routing
+  additions removed and remembers that response for the endpoint during the sign-in.
 - **Models:** `GET https://api.openai.com/v1/models` answers `{"models": [{"slug", "display_name",
   "visibility"}]}` with this token, not the usual `data`; only `visibility: "list"` is to be shown.
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
@@ -55,26 +63,21 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 ## Checking it against OpenAI
 
 `cargo run -p claude-switch-agent --example chatgpt_signin -- --model gpt-6.2-sol` opens the sign-in
-(press Allow), then runs two turns with a tool, compares what OpenAI caches of a long system text,
+(press Allow), then runs two turns with a tool,
 forces a refresh, and revokes the sign-in even when a check fails. Ctrl+C, Ctrl+Break and closing
 the Windows console request cleanup. Windows gives a closing console a limited cleanup window,
 so use Ctrl+C when you can. If the program cannot confirm sign-out, disconnect Claude Switch at
 https://chatgpt.com/settings/usage. The grant stays in memory. Each run registers Switch anew.
 
-The comparison sends the text as `instructions` and as a leading developer message, at about 2,600,
-14,000 and 26,000 tokens, three growing requests each, and at 14,000 also the way Codex sends it. It
-uses about 300,000 input tokens of the plan. `--max-input` sets one budget for all model requests
-(310,000 by default), including native tool steps, the refresh probe and retries. Each attempt
-reserves an estimate before sending and keeps that charge if usage is unavailable. OAuth and
-model-list requests use no inference tokens. `--pause` sets the seconds
-before each comparison request (5 by default). `--cache-only` skips the tool turns and forced
-refresh. The other options are `--port <n>`, `--localhost` and `--no-browser`. For manual sign-in,
-the program gives the path to a temporary file with the authorization link and removes the file
-after the callback or timeout.
-
-The report shows cached input as a share of total input for each request. Missing counts are
-shown as missing. The conclusion compares both follow-up shares at each complete size and calls
-them similar only when every matched pair is within five percentage points.
+`--cache-only` drives a native session with an approximately 14,000-token prompt. The first turn
+reads three temporary files in separate steps. The second turn reuses the open session and the
+third reopens its temporary transcript. The report gives input and cached tokens for every model
+call, with missing usage shown explicitly. The temporary transcript and files are removed.
+`--max-input` sets one budget for all model attempts, including retries, with a default of 150,000.
+Each attempt reserves an estimate before sending. The charge stays in the budget if usage is
+unavailable. `--pause` controls seconds before each model request in cache mode (default 5).
+The other options are `--port <n>`, `--localhost` and `--no-browser`. Manual sign-in puts the
+authorization link in a temporary file and removes it after the callback or timeout.
 
 **First run (2026-12-20, gpt-6.2-sol), with the owner:** every step was ok: the sign-in on a free port
 of `127.0.0.1`, the scopes `chatgpt.tokens.use.direct email offline_access openid profile
@@ -84,6 +87,18 @@ So OpenAI takes Switch's tools as they are sent, outside any namespace.
 Nothing was cached, though: 0 cached tokens for `instructions` (2610, 2627 and 2644 input tokens), for
 the developer message (2612, 2629, 2646) and in the two turns (4251 over two calls, then 2176). That
 run tried only this one size, so it does not settle which way is cached.
+
+**Owner's longer run (2026-12-20, gpt-6.2-sol, ChatGPT plan):** 293,784 input tokens charged.
+Sign-out completed.
+
+| System text and request form | Request 1 | Request 2 | Request 3 |
+| --- | ---: | ---: | ---: |
+| 2,600, 14,000 and 26,000 tokens as `instructions` | 0% | 0% | 0% |
+| 2,600, 14,000 and 26,000 tokens as a plain developer message | 0% | 0% | 0% |
+| 14,000 tokens with the Codex request additions | 0% | 99.9% (13,807 / 13,827) | 99.9% (13,824 / 13,844) |
+
+A routing token arrived with the first answer in the last row. The run changed headers and
+request fields together, so the effect of each individual addition remains unknown.
 
 **What OpenAI's prompt caching guide says:** from GPT-6.2 on, `instructions` are put after `input`,
 beyond what can be cached, and billed in full on every request; a text to be reused belongs in a
@@ -96,15 +111,10 @@ including API-key and ChatGPT sign-in, Azure and Cloudflare's OpenAI route. Its 
 routes and `/responses/compact` retain `instructions`. Switch applies the change only to its
 ChatGPT sign-in endpoint.
 
-**What the open-source Codex client does differently** (its source at `07dbaa63`): it sends the system
-text as a developer message in `input`, not as `instructions`; `prompt_cache_key` is the session's id
-(Switch sends none); the headers `session-id`, `thread-id` and `x-client-request-id`; it sends back the
-`x-codex-turn-state` token a response gave, so that a turn's requests reach the same place; and signed
-in with ChatGPT it talks to ChatGPT's own backend, which Switch must not use. `store: false` and
-`include: ["reasoning.encrypted_content"]` are the same.
-
-Not done here: the private ChatGPT backend that some tools call is banned by OpenAI and Switch never
-uses it.
+**Codex source at `07dbaa63`:** a new model turn creates fresh routing state. The first header
+is kept for same-turn continuation and discarded on a new turn, auth-owner change or model
+fallback. Switch uses that lifetime on the public Responses endpoint above, with Switch's own
+sign-in identity.
 
 ## Sources
 
@@ -114,3 +124,4 @@ uses it.
 - https://developers.openai.com/siwc/llms-full.txt
 - https://developers.openai.com/api/docs/guides/prompt-caching
 - https://github.com/anomalyco/opencode/pull/64542
+- https://github.com/openai/codex/blob/07dbaa63b2fbff7a0e8540b8ac07541613435d9f/codex-rs/core/src/client.rs
