@@ -700,3 +700,74 @@ fn a_goal_after_stop_leaves_the_work_stop_holds_for_the_user() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// A background child that ends while a slow blocking Task of the same step still holds the tool
+/// results back keeps its answer: its start is in the ledger from the moment it is listed, and the
+/// request's message is in the conversation. A start that waits to be saved is not a start that
+/// was undone.
+#[test]
+fn a_child_that_ends_before_its_start_is_saved_keeps_its_answer() {
+    for untold_on_close in [false, true] {
+        let case = if untold_on_close { "reopened with the end untold" } else { "told before the responses" };
+        let model = FakeModel::start((0..4).map(ok).collect());
+        let dir = std::env::temp_dir().join(format!("cs-ledger-child-{}", uuid::Uuid::new_v4()));
+        let settings = settings(&model, &dir);
+        let id = {
+            let s = opened("source", &settings);
+            let store = s.inner.store.clone();
+            let ledger = s.inner.tools.context().shells.clone();
+            store.append(Message::user().with_text("first").with_generated_id_if_missing()).unwrap();
+            // The model asked for a child in the background. The response with its ID is not
+            // saved yet: a slow blocking Task of the same step holds both responses back.
+            store
+                .append(request(
+                    "task",
+                    "Task",
+                    json!({"description":"check","prompt":"check","run_in_background":true}),
+                ))
+                .unwrap();
+            let work = ledger.agent("check".into(), "task");
+            finish(&ledger, &work);
+            assert!(
+                !store.snapshot().messages().iter().any(|m| m.as_concat_text().contains(work.id())),
+                "{case}: only the ledger knows the start"
+            );
+            assert!(s.inner.has_news(), "{case}: the answer is kept");
+            if untold_on_close {
+                // The tab closes before the step's results were saved, without saving the telling.
+                *ledger.sealed.lock().unwrap() = true;
+            } else {
+                store
+                    .append(response(
+                        "task",
+                        &format!("{}{}. Subagent ID: child.", crate::subagents::STARTED, work.id()),
+                    ))
+                    .unwrap();
+                s.settle().unwrap();
+                let last = s.conversation().messages().last().unwrap().as_concat_text();
+                assert_eq!(last.matches("REPORT_END").count(), 1, "{case}: {last}");
+            }
+            let id = work.id().to_owned();
+            drop((store, ledger));
+            id
+        };
+        let s = opened("source", &settings);
+        s.send("continue");
+        rested(&s, case);
+        let request = body(&model, 0);
+        assert_eq!(request.matches("REPORT_END").count(), 1, "{case}: {request}");
+        assert!(request.contains(&format!("<task-id>{id}</task-id>")), "{case}");
+        s.send("once more");
+        rested(&s, case);
+        // Every request carries the whole conversation: the notice is in it once, not twice.
+        assert_eq!(body(&model, 1).matches("REPORT_END").count(), 1, "{case}: told exactly once");
+        let tag = format!("<task-id>{id}</task-id>");
+        assert_eq!(
+            s.conversation().messages().iter().filter(|m| m.as_concat_text().contains(&tag)).count(),
+            1,
+            "{case}"
+        );
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
