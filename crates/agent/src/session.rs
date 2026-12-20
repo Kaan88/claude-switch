@@ -989,6 +989,9 @@ impl Session {
 
     pub fn switching(&self, pending: bool) {
         self.inner.state.lock().unwrap().switching = pending;
+        if !pending {
+            self.inner.wake_soon();
+        }
     }
 
     pub fn is_running(&self) -> bool {

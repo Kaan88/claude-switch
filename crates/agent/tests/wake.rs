@@ -814,3 +814,19 @@ fn a_foreground_command_that_wrote_a_lot_keeps_its_start_and_end() {
     let end = answer.rfind("THE END").unwrap_or_else(|| panic!("no end: {answer}"));
     assert!(at("line 0\\") < at("characters cut") && at("characters cut") < end, "{answer}");
 }
+
+#[test]
+fn a_failed_model_switch_rechecks_waiting_news() {
+    let model = FakeModel::start(vec![turn(&[start("b", &after("a", "ok", 0))]), say("running"), say("done")]);
+    let mut t = open(&model, &folder("switch-failed"));
+    t.s.send("start");
+    t.turns(1);
+    t.s.switching(true);
+    t.go("a");
+    t.ended(0);
+    t.calm();
+    assert_eq!(t.wakes(), 0);
+    t.s.switching(false);
+    t.turns(2);
+    assert_eq!(t.wakes(), 1);
+}
