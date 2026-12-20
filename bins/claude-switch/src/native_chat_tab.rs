@@ -273,8 +273,11 @@ impl AppState {
         let draft = tab.opencode_chat.as_ref().and_then(|p| p.draft());
         let native =
             NativeTab { endpoint: endpoint.name.clone(), model: m.id.clone(), effort: m.variant.clone(), ..old };
-        let (pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
+        let (mut pane, meter, rules) = self.native_pane(&folder, &native, draft, false)?;
         let tab = self.tabs.get_mut(id).ok_or("The tab was closed.")?;
+        if let Some(side) = tab.opencode_chat.as_mut().and_then(|old| old.take_side_question()) {
+            pane.restore_side_question(side);
+        }
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
         self.native_lives.insert(id, Live { meter, rules, ..Live::default() });

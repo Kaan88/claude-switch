@@ -4,6 +4,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::opencode_chat::panels::PanelSnapshot;
 
@@ -35,14 +36,34 @@ impl Entry {
     }
 }
 
-/// When the panel first saw a running entry that had no start time. It keeps that place for good,
-/// so it does not jump when its start becomes known.
+/// The first observed time of entries which have not reported their real start.
 #[derive(Default)]
 pub(super) struct Order {
     seen: HashMap<Key, i64>,
 }
 
 impl Order {
+    pub fn agents_revision(panels: &PanelSnapshot) -> u64 {
+        let mut hash = DefaultHasher::new();
+        panels.children.len().hash(&mut hash);
+        for c in panels.children.iter() {
+            (&c.id, c.state.active(), c.started, c.ended).hash(&mut hash);
+        }
+        panels.workers.len().hash(&mut hash);
+        for w in &panels.workers {
+            (&w.job, w.live(), w.started, w.started_ms(), w.ended_ms()).hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    pub fn shells_revision(panels: &PanelSnapshot) -> u64 {
+        let mut hash = DefaultHasher::new();
+        panels.shells.len().hash(&mut hash);
+        for s in &panels.shells {
+            (&s.id, s.state.active(), s.started, s.ended).hash(&mut hash);
+        }
+        hash.finish()
+    }
     /// The Agents tab: subagents and worker jobs as one list.
     pub fn agents(&mut self, panels: &PanelSnapshot, now: i64) -> Vec<Entry> {
         let children = panels.children.iter().enumerate().map(|(index, c)| {
@@ -74,12 +95,15 @@ impl Order {
         let mut timed: Vec<(i64, Entry)> = list
             .into_iter()
             .map(|(entry, started, ended)| {
-                if started.is_none() {
-                    let fallback = if entry.active { now } else { ended.unwrap_or(0) };
-                    self.seen.entry(entry.key.clone()).or_insert(fallback);
-                }
-                // An ended entry that never had a time goes last.
-                let at = self.seen.get(&entry.key).copied().or(started).or(ended).unwrap_or(0);
+                let at = if let Some(started) = started {
+                    self.seen.remove(&entry.key);
+                    started
+                } else if entry.active {
+                    *self.seen.entry(entry.key.clone()).or_insert(now)
+                } else {
+                    self.seen.remove(&entry.key);
+                    ended.unwrap_or(0)
+                };
                 (at, entry)
             })
             .collect();
@@ -177,19 +201,20 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_without_a_start_keeps_its_place_when_the_start_comes() {
+    fn a_reported_start_replaces_the_observed_fallback() {
         let mut order = Order::default();
         let mut panels = PanelSnapshot {
             shells: vec![shell("known", ChildState::Running, Some(50)), shell("none", ChildState::Running, None)],
             ..PanelSnapshot::default()
         };
         assert_eq!(names(&order.shells(&panels, 100)), ["none", "known"]);
+        assert_eq!(names(&order.shells(&panels, 150)), ["none", "known"]);
         // Something newer starts, and the start of the other turns out to be earlier than "known".
         panels.shells.push(shell("newer", ChildState::Running, Some(200)));
         panels.shells[1].started = Some(40);
-        assert_eq!(names(&order.shells(&panels, 300)), ["newer", "none", "known"]);
+        assert_eq!(names(&order.shells(&panels, 300)), ["newer", "known", "none"]);
         // An ended one that never had any time is last, not first.
         panels.shells.push(shell("lost", ChildState::Unknown, None));
-        assert_eq!(names(&order.shells(&panels, 400)), ["newer", "none", "known", "lost"]);
+        assert_eq!(names(&order.shells(&panels, 400)), ["newer", "known", "none", "lost"]);
     }
 }

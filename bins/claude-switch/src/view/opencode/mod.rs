@@ -8,7 +8,7 @@ mod actions_shots;
 mod actions_tests;
 mod activity;
 mod asks;
-mod btw;
+pub(crate) mod btw;
 mod composer;
 mod panel;
 mod revert;
@@ -96,7 +96,7 @@ pub enum PaneEvent {
     OpenLink(String),
     /// Show a worker job in the Workers tab.
     WorkerJob(String, Option<PathBuf>),
-    DiffComment(String),
+    DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {
         prompt: String,
         draft: DraftText,
@@ -1196,7 +1196,11 @@ impl OpenCodePane {
             composer_layout.box_frame.w,
             composer_layout.box_frame.h,
         );
-        self.side_question.layout(p, composer_box, area);
+        if self.model.agent.is_none() {
+            self.side_question.layout(p, composer_box, area);
+        } else {
+            self.side_question.rect = Rect::default();
+        }
         let asks_covered = self.asks_covered();
         self.release_covered_ask();
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
@@ -1832,7 +1836,7 @@ impl OpenCodePane {
 
     fn release_covered_ask(&mut self) {
         if self.asks_covered() {
-            self.asks.lost();
+            let _ = self.asks.lost();
             self.asks.clear_focus();
         }
     }
@@ -3115,6 +3119,7 @@ impl OpenCodePane {
     }
 
     pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if text.is_empty()
             || self.ui.overlay_open()
             || self.panel.overlay_open()
@@ -3144,6 +3149,7 @@ impl OpenCodePane {
     }
 
     pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if text.is_empty()
             || self.ui.overlay_open()
             || self.panel.overlay_open()
@@ -3178,6 +3184,7 @@ impl OpenCodePane {
 
     #[cfg(test)]
     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
+        self.release_covered_ask();
         if self.ui.overlay_open()
             || self.panel.overlay_open()
             || self.revert_owns_keys()
@@ -3366,6 +3373,15 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
+        Some(std::mem::take(&mut self.side_question))
+    }
+
+    fn restore_side_question(&mut self, mut side: btw::SideQuestion) {
+        side.cancel();
+        side.rect = Rect::default();
+        self.side_question = side;
+    }
     fn fork_preview(&self, id: String, prompt: &str) -> Option<claude_switch_agent::Session> {
         self.port.fork_preview(id, prompt)
     }
@@ -3374,9 +3390,18 @@ impl ChatPane for OpenCodePane {
         self.composer.set_notice(text);
     }
 
-    fn append_diff_comment(&mut self, location: &str, text: &str) -> bool {
-        let annotation = format!("{location}\n{text}");
+    fn append_diff_comment(
+        &mut self,
+        comment: &crate::opencode_chat::panels::DiffComment,
+        text: &str,
+    ) -> Result<(), String> {
+        if !comment.matches(&self.status.panels.diff) {
+            return Err("The diff changed. Select the lines again.".into());
+        }
+        let annotation = format!("{}\n{text}", comment.location);
         matches!(self.composer.quote(&annotation), ComposerAction::Inserted)
+            .then_some(())
+            .ok_or_else(|| "The comment could not fit in the message box.".into())
     }
     #[cfg(test)]
     fn reading_offset(&self) -> Option<f32> {

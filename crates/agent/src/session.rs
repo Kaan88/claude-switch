@@ -790,10 +790,10 @@ impl Session {
     }
 
     /// Captures the context for independent, tool-free work that can run on a worker thread.
-    pub fn side_question(&self, question: String) -> impl FnOnce() -> Result<String, String> + Send + use<> {
+    pub fn side_question(&self, question: String) -> crate::SideRequest {
         let config = self.inner.config.clone();
         let history = self.active_conversation();
-        move || crate::btw::answer(&config, &history, &question)
+        crate::SideRequest::new(config, history, question)
     }
 
     fn active_conversation(&self) -> Conversation {
@@ -812,7 +812,8 @@ impl Session {
         }
         let history = self.active_conversation();
         let at = history.messages().iter().position(|m| m.id.as_deref() == Some(prompt))?;
-        let prefix = Conversation::new_unvalidated(history.messages().iter().take(at).cloned());
+        let mut prefix = Conversation::new_unvalidated(history.messages().iter().take(at).cloned());
+        crate::history::mark_fork_prefix(&mut prefix);
         let mut config = self.inner.config.clone();
         let mut rules = self.inner.config.rules.read().ok()?.clone();
         rules.folder_edits = false;

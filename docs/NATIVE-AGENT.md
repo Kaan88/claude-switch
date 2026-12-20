@@ -62,15 +62,22 @@ skills, and the tools of the tab's MCP servers.
 - The native tab menu offers **New native tab in a worktree…**. Name the checkout or use the
   suggested name. Switch starts a new branch at this tab’s commit and uses the project’s worktree
   location, falling back to `.claude/worktrees`. The checkout shows in the existing worktree inventory.
+  If it has submodules, the new tab shows the command to initialize them in that checkout.
 - Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
   conversation before that prompt and puts the prompt in its message box. This also works across
   compaction. The new tab uses the same working folder and leaves project files as they are.
+  The fork starts with its permission switches off and has its own live jobs.
 - In the Files panel, open a diff and click a line. Shift-click extends the range. **Add comment**
   appends a quote with the file, line range, and comment to the draft. Repeat to collect more comments.
+  If the diff changes while you write, select the lines again before adding the comment.
 - `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
-  It uses a snapshot of the conversation and sends a separate request without its gateway session ID.
+  It uses the current model context, including any compaction summary, and sends a separate
+  request without the conversation's gateway session ID. The card says when earlier turns were
+  omitted or tool results shortened to fit. Changing the model keeps the card. Closing the tab
+  cancels the request.
 - Type `@` in the message box to find a file or folder in the tab’s working folder. Tab or Enter
-  inserts its relative path. The picker respects ignore rules, and file reads use the usual Read tool.
+  inserts its relative path when results are ready. The picker skips ignored paths, limits the scan,
+  and leaves file reads to the usual Read tool.
 
 ## MCP servers and the browser
 

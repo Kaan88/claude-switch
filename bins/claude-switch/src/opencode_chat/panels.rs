@@ -150,7 +150,7 @@ pub struct TodoItem {
     pub status: TodoStatus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileDiffStatus {
     Added,
     Deleted,
@@ -167,7 +167,7 @@ impl FileDiffStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileDiffItem {
     pub file: String,
     pub patch: String,
@@ -176,6 +176,27 @@ pub struct FileDiffItem {
     pub status: FileDiffStatus,
     /// True when OpenCode truncated the patch.
     pub more: bool,
+}
+
+impl FileDiffItem {
+    pub(crate) fn revision(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        hash.finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffComment {
+    pub location: String,
+    pub revision: u64,
+}
+
+impl DiffComment {
+    pub(crate) fn matches(&self, diff: &DiffLoadState) -> bool {
+        matches!(diff, DiffLoadState::Ready(files) if files.iter().any(|file| file.revision() == self.revision))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

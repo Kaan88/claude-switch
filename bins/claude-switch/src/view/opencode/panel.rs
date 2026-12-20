@@ -11,6 +11,7 @@ mod shots;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mdshared_ui::cursor::Cursor;
@@ -81,7 +82,7 @@ pub(super) enum PanelEvent {
     Command(Command),
     /// Show this worker job (by id, in this state folder when known) in the Workers tab.
     WorkerJob(String, Option<std::path::PathBuf>),
-    DiffComment(String),
+    DiffComment(crate::opencode_chat::panels::DiffComment),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,7 +151,9 @@ pub(super) struct SidePanel {
     cards: RailScroll,
     order: order::Order,
     /// The agent or shell cards as last drawn, to keep the reader's place when one starts above.
-    placed: order::Placed,
+    last_cards: Option<Arc<RailRows>>,
+    agent_rows: Option<(u64, Arc<RailRows>)>,
+    shell_rows: Option<(u64, Arc<RailRows>)>,
     /// Height before the cards when the whole body shares the cards scrollbar.
     shared_prefix: Option<f32>,
     rail_rect: Rect,
@@ -644,14 +647,25 @@ impl SidePanel {
         }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let details = self.build_details(p, panels, width, now_ms);
-        let cards = self.build_cards(p, panels, width, now_ms);
+        let ordered = self.ordered_cards(panels, now_ms);
+        let other;
+        let cards = if let Some(rows) = &ordered {
+            rows.as_ref()
+        } else {
+            other = self.build_cards(p, panels, width);
+            &other
+        };
         let body = Rect::new(side_area.x + 8., start, width, bottom - start);
         let rects = wrapped_rects(Rect::new(body.x, 0., width, body.h), p.px(), &tabs);
         let strip_h = DIVIDER_H + rects.last().unwrap().bottom() + 6.;
         // Something that started or ended above moves the cards, not the reader.
-        let placed = std::mem::replace(&mut self.placed, cards.placed());
-        let local = self.cards.offset - self.shared_prefix.unwrap_or(0.);
-        self.cards.offset += placed.shift(&self.placed, local, self.cards.viewport.h);
+        if let (Some(old), Some(new)) = (&self.last_cards, &ordered)
+            && !Arc::ptr_eq(old, new)
+        {
+            let local = self.cards.offset - self.shared_prefix.unwrap_or(0.);
+            self.cards.offset += old.placed.shift(&new.placed, local, self.cards.viewport.h);
+        }
+        self.last_cards = ordered.clone();
         self.layout_regions(body, details.height, strip_h, cards.height);
 
         let (details_clip, details_y, divider_y) = if self.shared_prefix.is_some() {
@@ -685,7 +699,7 @@ impl SidePanel {
         }
         p.restore(tabs_clip);
         let cards_y = self.cards.viewport.y + self.shared_prefix.unwrap_or(0.) - self.cards.offset;
-        self.draw_rows(p, pal, panels, diff_colours, &cards, self.cards.viewport, cards_y);
+        self.draw_rows(p, pal, panels, diff_colours, cards, self.cards.viewport, cards_y);
         let allow_hover = !self.overlay_open();
         for (region, hit) in [(&mut self.details, PanelHit::DetailsScroll), (&mut self.cards, PanelHit::CardsScroll)] {
             if let Some(bar) = region.bar {
@@ -765,10 +779,11 @@ impl SidePanel {
             hot
         };
 
-        for (y, h, row) in &rows.items {
+        let first = rows.items.partition_point(|(y, h, _)| origin + y + h < body.y);
+        for (y, h, row) in &rows.items[first..] {
             let r = Rect::new(body.x, origin + *y, body.w, *h);
-            if r.bottom() < body.y || r.y > body.bottom() {
-                continue;
+            if r.y > body.bottom() {
+                break;
             }
             match row {
                 RailRow::Rule => {
@@ -1050,22 +1065,55 @@ impl SidePanel {
             }
         })
     }
-    fn build_cards(&mut self, p: &mut Painter, panels: &PanelSnapshot, width: f32, now_ms: i64) -> RailRows {
+    fn ordered_cards(&mut self, panels: &PanelSnapshot, now_ms: i64) -> Option<Arc<RailRows>> {
+        type BuildOrder = fn(&mut order::Order, &PanelSnapshot, i64) -> Vec<order::Entry>;
+        let (cache, revision, height, empty, order): (_, _, _, _, BuildOrder) = match self.selected(panels) {
+            Side::Agents => (
+                &mut self.agent_rows,
+                order::Order::agents_revision(panels),
+                CHILD_H,
+                "No agents yet.",
+                order::Order::agents,
+            ),
+            Side::Shells => (
+                &mut self.shell_rows,
+                order::Order::shells_revision(panels),
+                agent_card::HEAD + agent_card::BOTTOM + 21.,
+                "No shells or scripts yet.",
+                order::Order::shells,
+            ),
+            _ => return None,
+        };
+        if let Some((cached, rows)) = cache
+            && *cached == revision
+        {
+            return Some(rows.clone());
+        }
+        let mut rows = RailRows::default();
+        let entries = order(&mut self.order, panels, now_ms);
+        let placed = entries.into_iter().map(|entry| {
+            if !rows.items.is_empty() {
+                rows.height += agent_card::GAP;
+            }
+            let y = rows.height;
+            rows.push(height, entry.row());
+            (entry, y, height)
+        });
+        let placed = order::Placed::new(placed);
+        rows.placed = placed;
+        if rows.items.is_empty() {
+            rows.push(30., RailRow::MutedNote(empty.into()));
+        }
+        let rows = Arc::new(rows);
+        *cache = Some((revision, rows.clone()));
+        Some(rows)
+    }
+
+    fn build_cards(&self, p: &mut Painter, panels: &PanelSnapshot, width: f32) -> RailRows {
         let mut out = RailRows::default();
         let text_w = (width - 12.0).max(40.0);
         let warn_w = (width - 28.0).max(40.0);
-
         let side = self.selected(panels);
-        if side == Side::Agents {
-            for entry in self.order.agents(panels, now_ms) {
-                out.push_entry(CHILD_H, entry);
-            }
-        }
-        if side == Side::Shells {
-            for entry in self.order.shells(panels, now_ms) {
-                out.push_entry(agent_card::HEAD + agent_card::BOTTOM + 21., entry);
-            }
-        }
         if side == Side::Tasks && !panels.todos.is_empty() {
             let done = panels.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
             let total = panels.todos.len();
@@ -1456,24 +1504,10 @@ impl SidePanel {
 struct RailRows {
     items: Vec<(f32, f32, RailRow)>,
     height: f32,
-    /// The agent and shell cards, each with its top and height.
-    cards: Vec<(order::Entry, f32, f32)>,
+    placed: order::Placed,
 }
 
 impl RailRows {
-    fn push_entry(&mut self, h: f32, entry: order::Entry) {
-        if !self.items.is_empty() {
-            self.height += agent_card::GAP;
-        }
-        let (y, row) = (self.height, entry.row());
-        self.cards.push((entry, y, h));
-        self.push(h, row);
-    }
-
-    fn placed(&self) -> order::Placed {
-        order::Placed::new(self.cards.iter().cloned())
-    }
-
     fn push(&mut self, h: f32, row: RailRow) {
         self.items.push((self.height, h, row));
         self.height += h;

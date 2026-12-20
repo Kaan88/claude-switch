@@ -1053,6 +1053,7 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
         message,
         block: 0,
         message_id: None,
+        inherited: false,
         created: 1_700_000_000,
         kind: ShownKind::Tool {
             id: id.into(),
@@ -1076,4 +1077,7 @@ fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
     assert_eq!(runs[0].input.worker.as_deref(), Some("codex"));
     assert_eq!(runs[0].started, Some(1_700_000_000_000));
     assert_eq!(worker_runs_of(&shown, Some(5)).len(), 1, "an undone turn's jobs leave the panel");
+    let mut fork = shown.clone();
+    fork[0].inherited = true;
+    assert_eq!(worker_runs_of(&fork, None).iter().map(|r| r.call.as_str()).collect::<Vec<_>>(), ["c5"]);
 }

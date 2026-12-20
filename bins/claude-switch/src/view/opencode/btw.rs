@@ -1,6 +1,7 @@
 //! A temporary answer card for /btw, independent of the chat's message list.
 
-use mdshared_app::job::Job;
+use crate::opencode_chat::types::SideJob;
+use claude_switch_agent::SideAnswer;
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::flyout::{Flyout, Side, draw_card};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
@@ -8,13 +9,11 @@ use mdshared_ui::theme::Palette;
 
 use super::PaneEvent;
 
-type AnswerJob = Job<Result<String, String>>;
-
 #[derive(Default)]
-pub(super) struct SideQuestion {
-    pub job: Option<AnswerJob>,
+pub struct SideQuestion {
+    pub job: Option<SideJob>,
     pub open: bool,
-    pub answer: Option<Result<String, String>>,
+    pub answer: Option<Result<SideAnswer, String>>,
     pub rect: Rect,
     close: Rect,
     copy: Rect,
@@ -28,7 +27,7 @@ impl SideQuestion {
         if self.copy.contains(x, y) || self.close.contains(x, y) { Cursor::Hand } else { Cursor::Default }
     }
 
-    pub fn start(&mut self, job: AnswerJob) {
+    pub fn start(&mut self, job: SideJob) {
         *self = Self { job: Some(job), open: true, ..Self::default() };
     }
 
@@ -66,7 +65,7 @@ impl SideQuestion {
     pub fn release(&mut self, x: f32, y: f32) -> Option<PaneEvent> {
         match self.pressed.take()? {
             true if self.copy.contains(x, y) => {
-                self.answer.as_ref()?.as_ref().ok().map(|text| PaneEvent::Copy(text.clone()))
+                self.answer.as_ref()?.as_ref().ok().map(|answer| PaneEvent::Copy(answer.text.clone()))
             }
             false if self.close.contains(x, y) => {
                 self.dismiss();
@@ -82,9 +81,14 @@ impl SideQuestion {
 
     fn text(&self) -> &str {
         match &self.answer {
-            Some(Ok(answer) | Err(answer)) => answer,
+            Some(Ok(answer)) => &answer.text,
+            Some(Err(error)) => error,
             None => "Waiting for an answer…",
         }
+    }
+
+    fn note(&self) -> Option<&str> {
+        self.answer.as_ref()?.as_ref().ok()?.context_note
     }
 
     pub fn layout(&mut self, p: &mut Painter, anchor: Rect, area: Rect) {
@@ -93,11 +97,14 @@ impl SideQuestion {
             return;
         }
         let width = (anchor.w - 24.).min(600.);
-        let height = p.paragraph_height_wrapped(Face::Ui, 13., width - 9., self.text(), Wrap::Anywhere);
+        let height = p.paragraph_height_wrapped(Face::Ui, 13., width - 9., self.text(), Wrap::Anywhere)
+            + self
+                .note()
+                .map_or(0., |note| 8. + p.paragraph_height_wrapped(Face::Ui, 12., width - 9., note, Wrap::Anywhere));
         let shown = height.min((anchor.y - area.y - 68.).min(280.));
         self.limit = (height - shown).max(0.);
         self.offset = self.offset.clamp(0., self.limit);
-        let mut card = Flyout::new(anchor, (width, 31. + shown)).padding(12.).side(Side::Above);
+        let mut card = Flyout::new(anchor, (width, 55. + shown)).padding(12.).side(Side::Above);
         self.rect = card.place_in(area);
     }
 
@@ -145,6 +152,19 @@ impl SideQuestion {
             ink,
             Wrap::Anywhere,
         );
+        let height = height
+            + self.note().map_or(0., |note| {
+                8. + p.paragraph_wrapped(
+                    Face::Ui,
+                    12.,
+                    view.x,
+                    view.y - self.offset + height + 8.,
+                    body.w - 9.,
+                    note,
+                    pal.muted,
+                    Wrap::Anywhere,
+                )
+            });
         p.restore(clip);
         if let Some((_, thumb)) = mdshared_ui::scroll::scrollbar(
             Rect::new(view.right() - 5., view.y, 5., view.h),

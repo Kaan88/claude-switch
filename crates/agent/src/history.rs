@@ -19,6 +19,17 @@ use serde_json::{Value, json};
 
 /// Our own record type: hidden messages and changes to earlier messages.
 pub const OWN_TYPE: &str = "native-agent";
+const FORK_PREFIX: &str = "fork-prefix";
+
+pub(crate) fn mark_fork_prefix(conversation: &mut Conversation) {
+    for message in conversation.messages_mut() {
+        message.metadata.set_operation_note(FORK_PREFIX, "inherited", json!(true));
+    }
+}
+
+pub(crate) fn inherited(message: &Message) -> bool {
+    message.metadata.operation_note(FORK_PREFIX, "inherited").and_then(Value::as_bool) == Some(true)
+}
 
 pub struct History {
     path: PathBuf,
@@ -67,6 +78,9 @@ impl History {
                 serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
             }
+            serde_json::to_writer(&mut output, &json!({"type": OWN_TYPE, "op": FORK_PREFIX, "sessionId": session}))
+                .map_err(io::Error::other)?;
+            output.write_all(b"\n")?;
             output.sync_all()
         })();
         drop(output);
@@ -337,6 +351,7 @@ fn from_claude_block(block: &Value) -> Option<MessageContent> {
 enum Line {
     Message(Message),
     Change(ConversationEffect),
+    ForkPrefix,
     Other,
 }
 
@@ -347,6 +362,7 @@ fn parse(record: &Value) -> Option<Line> {
         }
         let s = |k: &str| record[k].as_str().map(str::to_string);
         let change = match record["op"].as_str()? {
+            FORK_PREFIX => return Some(Line::ForkPrefix),
             "replace" => {
                 ConversationEffect::ReplaceConversation(serde_json::from_value(record["conversation"].clone()).ok()?)
             }
@@ -426,6 +442,7 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
         match parse(&record) {
             Some(Line::Message(m)) => conversation.push(m),
             Some(Line::Change(effect)) => crate::store::apply(&mut conversation, &effect),
+            Some(Line::ForkPrefix) => mark_fork_prefix(&mut conversation),
             _ => {}
         }
     }
@@ -467,6 +484,7 @@ mod fork_tests {
         assert_eq!(prefix.messages().len(), 2);
         assert_eq!(prefix.messages()[1].as_concat_text(), "First answer");
         assert!(prefix.messages().iter().all(|m| m.metadata.agent_visible));
+        assert!(prefix.messages().iter().all(inherited));
         let (after_fork, prefix) = History::open(&after, "after", &dir, "test").unwrap();
         assert!(prefix.messages().iter().any(|m| m.is_compaction_summary()));
         assert!(prefix.messages().iter().all(|m| m.id.as_deref() != Some("three")));

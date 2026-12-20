@@ -1337,7 +1337,10 @@ fn a_covering_overlay_disarms_permission_keys_and_clicks() {
         let button = pane.asks.painted.hits.iter().find(|(_, hit)| *hit == Hit::AllowOnce).unwrap().0;
         pane.pointer_press(button.cx(), button.cy(), Button::Left, 1, Mods::default(), ready);
         pane.side_question.open = true;
-        pane.side_question.answer = Some(Ok("An offscreen fixture line.\n".repeat(24)));
+        pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
+            text: "An offscreen fixture line.\n".repeat(24),
+            context_note: None,
+        }));
         draw_frame(&mut pane, &dark_pal(), 900., 760., 1., ready);
         assert!(pane.asks_covered());
         pane.pointer_release(button.cx(), button.cy(), Button::Left, Mods::default(), ready);

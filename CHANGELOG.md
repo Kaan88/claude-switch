@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Native pane fixes keep covered permission cards out of reach, wait for `@` file matches, reject stale diff comments, and keep forked permissions and live jobs separate. Side answers use the active context and survive model changes. New worktrees show how to initialize submodules.
 - A native tab can open another tab in a new Git worktree, starting from the current commit with a suggested name.
 - Right-click a sent prompt in a native chat to fork its earlier conversation into a new tab with the prompt ready to edit.
 - Select lines in a native tab’s Files diff and add comments as quotes in the draft. Several comments can be collected before sending.

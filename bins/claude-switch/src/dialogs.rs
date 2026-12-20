@@ -255,7 +255,7 @@ pub enum NameFor {
     Goal(u64),
     DiffComment {
         tab: u64,
-        location: String,
+        comment: crate::opencode_chat::panels::DiffComment,
     },
     NativeWorktree(u64),
 }
@@ -608,7 +608,7 @@ pub fn draw_with(
         Dialog::Name { title, field, hit, error, then } => {
             let note = match then {
                 NameFor::Goal(_) => Some(goal_explainer(st.config.chat.goal_nudges)),
-                NameFor::DiffComment { location, .. } => Some(location.clone()),
+                NameFor::DiffComment { comment, .. } => Some(comment.location.clone()),
                 NameFor::NativeWorktree(_) => Some("From this tab’s current Git commit.".into()),
                 _ => None,
             };
@@ -1243,17 +1243,20 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
             st.set_goal(now, *id, &name);
             return;
         }
-        NameFor::DiffComment { tab, location } => {
+        NameFor::DiffComment { tab, comment } => {
             if name.is_empty() {
                 return;
             }
-            if let Some(pane) = st.tabs.get_mut(*tab).and_then(|t| t.opencode_chat.as_mut())
-                && pane.append_diff_comment(location, &name)
-            {
-                st.autosave_soon(now);
-                return;
+            match st.tabs.get_mut(*tab).and_then(|t| t.opencode_chat.as_mut()) {
+                Some(pane) => match pane.append_diff_comment(comment, &name) {
+                    Ok(()) => {
+                        st.autosave_soon(now);
+                        return;
+                    }
+                    Err(why) => Err(why),
+                },
+                None => Err("The source tab has closed.".into()),
             }
-            Err("The comment could not fit in the message box.".into())
         }
         NameFor::NativeWorktree(tab) => match st.start_native_worktree(*tab, &name) {
             Ok(()) => return,

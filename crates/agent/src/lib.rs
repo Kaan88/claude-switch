@@ -35,6 +35,7 @@ pub mod subagents;
 pub mod tools;
 pub mod undo;
 
+pub use btw::{SideAnswer, SideCancel, SideRequest};
 pub use config::{Config, Effort, Format, Secret};
 pub use event::{End, Event, Failure, Usage};
 pub use session::{Answer, Prompt, Session, Wake, declined_with};

@@ -2,7 +2,6 @@
 //! Reuses Switch's unified patch parser (`opencode_chat::session::tools::parse_unified_patch_with_limit`)
 //! and `look::Diff` row tinting (`view/ui/paint.rs::draw_edit`).
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 use mdshared_ui::cursor::Cursor;
@@ -13,7 +12,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::tokens::legible;
 
-use crate::opencode_chat::panels::FileDiffItem;
+use crate::opencode_chat::panels::{DiffComment, FileDiffItem};
 use crate::opencode_chat::session::tools::parse_unified_patch_with_limit;
 use crate::view::look;
 use crate::view::scroll::{GUTTER, Press, Scrollbar, Visibility};
@@ -85,6 +84,10 @@ impl DiffOverlay {
         self.location = None;
     }
 
+    fn comment(&self) -> Option<DiffComment> {
+        Some(DiffComment { location: self.location.clone()?, revision: self.revision? })
+    }
+
     pub fn cancel(&mut self) -> bool {
         self.grab.take().is_some() | self.pressed.take().is_some()
     }
@@ -143,7 +146,7 @@ impl DiffOverlay {
         true
     }
 
-    pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, file_count: usize) -> Option<String> {
+    pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, file_count: usize) -> Option<DiffComment> {
         if button != Button::Left || self.grab.take().is_some() {
             return None;
         }
@@ -162,7 +165,7 @@ impl DiffOverlay {
                     self.end = Some(index);
                     self.location = None;
                 }
-                DiffHit::Comment => return self.location.clone(),
+                DiffHit::Comment => return self.comment(),
             }
         }
         None
@@ -175,11 +178,11 @@ impl DiffOverlay {
         changed
     }
 
-    pub fn key(&mut self, name: Option<&KeyName>, mods: Mods, file_count: usize) -> Option<String> {
+    pub fn key(&mut self, name: Option<&KeyName>, mods: Mods, file_count: usize) -> Option<DiffComment> {
         let name = name?;
         match name {
             KeyName::Escape => self.close(),
-            KeyName::Enter if mods.none() => return self.location.clone(),
+            KeyName::Enter if mods.none() => return self.comment(),
             KeyName::Left if mods.none() => self.step(false, file_count),
             KeyName::Right if mods.none() => self.step(true, file_count),
             KeyName::Up if mods.none() => self.offset = (self.offset - LINE_H * 3.0).clamp(0.0, self.max),
@@ -226,10 +229,7 @@ impl DiffOverlay {
         self.open_index = Some(idx);
         let file = &files[idx];
         if self.comments {
-            let mut hash = DefaultHasher::new();
-            file.file.hash(&mut hash);
-            file.patch.hash(&mut hash);
-            let revision = hash.finish();
+            let revision = file.revision();
             if self.revision != Some(revision) {
                 self.clear_selection();
                 self.pressed = None;

@@ -101,7 +101,7 @@ fn worker_runs_of(
     use crate::opencode_chat::panels::WorkerRun;
     use crate::opencode_chat::session::worker_runs::started_jobs;
     let mut runs: Vec<WorkerRun> = Vec::new();
-    for s in shown.iter().filter(|s| undone.is_none_or(|at| s.message < at)) {
+    for s in shown.iter().filter(|s| !s.inherited && undone.is_none_or(|at| s.message < at)) {
         let ShownKind::Tool { id, name, input, result: Some((text, false)) } = &s.kind else { continue };
         if !(name.starts_with(claude_switch_agent::mcp::PREFIX) && name.ends_with("__run")) {
             continue;
@@ -292,10 +292,12 @@ impl Port for NativePort {
         self.inner.lock().unwrap().drain()
     }
 
-    fn ask_side_question(&self, question: String) -> Option<mdshared_app::job::Job<Result<String, String>>> {
+    fn ask_side_question(&self, question: String) -> Option<crate::opencode_chat::types::SideJob> {
         let work = self.inner.lock().unwrap().session.side_question(question);
         let wake = self.wake.clone();
-        mdshared_app::job::Job::start(move || wake(), move |_, _| work()).ok()
+        let cancel = work.cancellation();
+        let job = mdshared_app::job::Job::start(move || wake(), move |_, _| work.run()).ok()?;
+        Some(crate::opencode_chat::types::SideJob::new(job, cancel))
     }
 
     fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {

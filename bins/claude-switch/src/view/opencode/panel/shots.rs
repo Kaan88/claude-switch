@@ -1094,8 +1094,10 @@ fn native_with_file_picker() -> (tempfile::TempDir, OpenCodePane) {
     }));
     render_at(&mut pane, true, 800., 1.);
     pane.text("See @Quick", Instant::now());
-    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-    pane.drain();
+    while pane.composer.files_loading() {
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        pane.drain();
+    }
     (root, pane)
 }
 
@@ -1105,6 +1107,28 @@ fn native_at_completion_inserts_the_quoted_relative_path() {
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, Instant::now());
     assert_eq!(pane.composer.text(), "See @\"docs/Quick start.md\" ");
     assert!(!pane.composer.popup_open());
+}
+
+#[test]
+fn native_at_completion_enter_waits_for_results() {
+    let (root, mut pane) = native_with_file_picker();
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, Instant::now());
+    pane.enable_files(vec![root.path().join("docs")]);
+    pane.text("x", Instant::now());
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
+    assert_eq!(pane.draft(), "See @Quickx");
+}
+
+#[test]
+fn native_at_completion_edit_menu_retires_the_file_row() {
+    let (_root, mut pane) = native_with_file_picker();
+    render_at(&mut pane, true, 800., 1.);
+    let files = pane.composer.file_popup_bounds();
+    assert!(files.h > 0.);
+    pane.composer.menu_key();
+    render_at(&mut pane, true, 800., 1.);
+    assert_eq!(pane.composer.file_popup_bounds().h, 0.);
+    assert!(pane.composer.popup_open(), "the edit menu is open");
 }
 
 #[test]
@@ -1134,12 +1158,73 @@ fn native_btw_shots() {
             pane.set_native();
             pane.set_panel_open(false);
             pane.side_question.open = true;
-            pane.side_question.answer = Some(Ok("The test runner starts a fresh process for each integration suite. You can pass the name of a single test to run it by itself.".into()));
+            pane.side_question.answer = Some(Ok(claude_switch_agent::SideAnswer {
+                text: "The test runner starts a fresh process for each integration suite. You can pass the name of a single test to run it by itself.".into(),
+                context_note: Some("Some tool results were shortened to fit the model's context window."),
+            }));
             let path = dir.join(format!("native-btw-{theme}-{size}.png"));
             render_size(&mut pane, dark, width, 750., 1.).write_png(&path).unwrap();
             assert!(pane.side_question.rect.h > 0.);
         }
     }
+}
+
+#[test]
+fn panel_card_layout_is_reused_until_the_order_changes() {
+    let mut pane = mixed_panel(Side::Agents);
+    let first = pane.panel.ordered_cards(&pane.status.panels, 100).unwrap();
+    let again = pane.panel.ordered_cards(&pane.status.panels, 200).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    Arc::make_mut(&mut pane.status.panels.children)[0].started += 50;
+    let changed = pane.panel.ordered_cards(&pane.status.panels, 300).unwrap();
+    assert!(!Arc::ptr_eq(&first, &changed));
+}
+
+#[test]
+fn closing_a_pane_cancels_the_side_job_and_replacing_it_preserves_the_answer() {
+    use crate::opencode_chat::types::SideJob;
+    use crate::opencode_chat_tab::ChatPane;
+
+    let mut old = sample_pane(false);
+    let cancel = claude_switch_agent::SideCancel::default();
+    let job = mdshared_app::job::Job::start(
+        || {},
+        |_, _| {
+            Ok(claude_switch_agent::SideAnswer {
+                text: "The answer from the previous model.".into(),
+                context_note: None,
+            })
+        },
+    )
+    .unwrap();
+    old.side_question.start(SideJob::new(job, cancel.clone()));
+    let mut replacement = sample_pane(false);
+    replacement.restore_side_question(old.take_side_question().unwrap());
+    drop(old);
+    assert!(!cancel.is_cancelled());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !replacement.side_question.collect() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        replacement.side_question.answer.as_ref().unwrap().as_ref().unwrap().text,
+        "The answer from the previous model."
+    );
+
+    let cancel = claude_switch_agent::SideCancel::default();
+    let (_finish, gate) = std::sync::mpsc::channel::<()>();
+    let job = mdshared_app::job::Job::start(
+        || {},
+        move |_, _| {
+            let _ = gate.recv();
+            Err("Finished".into())
+        },
+    )
+    .unwrap();
+    replacement.side_question.start(SideJob::new(job, cancel.clone()));
+    drop(replacement);
+    assert!(cancel.is_cancelled());
 }
 
 #[test]
@@ -1154,9 +1239,14 @@ fn a_side_question_leaves_the_composer_outbox_empty() {
             Vec::new()
         }
 
-        fn ask_side_question(&self, question: String) -> Option<mdshared_app::job::Job<Result<String, String>>> {
+        fn ask_side_question(&self, question: String) -> Option<crate::opencode_chat::types::SideJob> {
             self.0.lock().unwrap().push(question);
-            mdshared_app::job::Job::start(|| {}, |_, _| Ok("A side answer.".into())).ok()
+            let job = mdshared_app::job::Job::start(
+                || {},
+                |_, _| Ok(claude_switch_agent::SideAnswer { text: "A side answer.".into(), context_note: None }),
+            )
+            .ok()?;
+            Some(crate::opencode_chat::types::SideJob::new(job, Default::default()))
         }
     }
 
@@ -1198,21 +1288,32 @@ fn selected_diff(wide: f32, dark: bool) -> OpenCodePane {
 #[test]
 fn native_diff_comments_append_to_the_draft_as_separate_quotes() {
     let mut pane = selected_diff(W, true);
-    let Some(crate::view::opencode::PaneEvent::DiffComment(location)) =
+    let Some(crate::view::opencode::PaneEvent::DiffComment(comment)) =
         pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now())
     else {
         panic!("the selected diff range should offer a comment");
     };
-    assert!(location.ends_with("lines 20–21"));
+    assert!(comment.location.ends_with("lines 20–21"));
     pane.panel.diff_overlay.close();
-    assert!(crate::opencode_chat_tab::ChatPane::append_diff_comment(&mut pane, &location, "Check this limit."));
-    assert!(crate::opencode_chat_tab::ChatPane::append_diff_comment(
-        &mut pane,
-        "src/test.rs, old line 2",
-        "Keep this case."
-    ));
+    crate::opencode_chat_tab::ChatPane::append_diff_comment(&mut pane, &comment, "Check this limit.").unwrap();
+    let another = crate::opencode_chat::panels::DiffComment { location: "src/test.rs, old line 2".into(), ..comment };
+    crate::opencode_chat_tab::ChatPane::append_diff_comment(&mut pane, &another, "Keep this case.").unwrap();
     let draft = pane.draft();
     assert!(draft.contains("> Check this limit.\n\n> src/test.rs, old line 2\n> Keep this case."));
+}
+
+#[test]
+fn native_diff_comment_refuses_a_patch_changed_while_the_dialog_was_open() {
+    let mut pane = selected_diff(W, true);
+    let Some(crate::view::opencode::PaneEvent::DiffComment(comment)) =
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now())
+    else {
+        panic!("the range should offer a comment")
+    };
+    let DiffLoadState::Ready(files) = &mut pane.status.panels.diff else { unreachable!() };
+    files[0].patch.push_str("\n+changed");
+    assert!(crate::opencode_chat_tab::ChatPane::append_diff_comment(&mut pane, &comment, "Fixture").is_err());
+    assert!(pane.draft().is_empty());
 }
 
 #[test]
