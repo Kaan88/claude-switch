@@ -1342,6 +1342,27 @@ mod tests {
         }
     }
 
+    /// Disk saving off. The checkpoint holds long lines; then come many short ones ending in an
+    /// error. The final preview renders shorter than the checkpoint and is the later output.
+    #[test]
+    fn a_final_preview_that_reaches_further_wins_over_a_longer_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let cx = Context::new(temp.path().to_owned());
+        let (work, _) = Shells::fixture_command(&cx, temp.path(), true);
+        let saved = |checkpoint: bool| work.record(0, checkpoint).preview.unwrap();
+        let long = format!("{}\n", "x".repeat(400));
+        work.collect(long.repeat(150).as_bytes());
+        let checkpoint = saved(true);
+        assert!(checkpoint.text.len() > 50_000, "{}", checkpoint.text.len());
+        let mut short = "y\n".repeat(6_000);
+        short.push_str("error: the end\n");
+        work.collect(short.as_bytes());
+        work.finish(Ending::Exit(1), &Arc::downgrade(&cx.shells));
+        let last = saved(false);
+        assert!(last.text.contains("error: the end"), "the last output was lost");
+        assert!(last.text.len() < checkpoint.text.len(), "{} {}", last.text.len(), checkpoint.text.len());
+    }
+
     /// A command's output is given once: what was not cut is the tail alone.
     #[test]
     fn short_output_is_answered_once() {

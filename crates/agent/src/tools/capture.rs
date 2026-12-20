@@ -56,10 +56,13 @@ impl CommandPreview {
         Self { from, to: from, text: String::new(), incomplete: true, log: None }
     }
 
+    /// The one to keep. An incomplete candidate that reaches no further than the one kept adds
+    /// nothing. The length of the rendered text is no measure: many short lines after long ones
+    /// render shorter, and still are the later output.
     pub(super) fn retain(candidate: Self, prior: Option<&Self>) -> Self {
         if let Some(prior) = prior
             && candidate.incomplete
-            && (candidate.end() <= prior.end() || candidate.text.len() < prior.text.len())
+            && candidate.end() <= prior.end()
         {
             return prior.clone();
         }
