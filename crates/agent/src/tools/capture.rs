@@ -342,9 +342,11 @@ impl Capture {
                 "\n[{omitted} bytes dropped at the per-command limit. Saved command output: {path}]",
             ));
         }
-        if self.failure.is_some() && self.unsaved.total > 0 {
+        if let Some(reason) = &self.failure
+            && self.unsaved.total > 0
+        {
             let missing = self.unsaved.total - self.unsaved.len();
-            text.push_str(&format!("\n[{} bytes were not saved to a log.", self.unsaved.total));
+            text.push_str(&format!("\n[{} bytes were not saved to a log: {reason}.", self.unsaved.total));
             if missing > 0 {
                 text.push_str(&format!(" {missing} bytes outside the in-memory preview were not kept."));
             }
