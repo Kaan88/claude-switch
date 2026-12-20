@@ -102,7 +102,6 @@ pub struct Meter {
     session: Mutex<Weak<Session>>,
     // A save may finish between the opening worker's read and publication.
     opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
-    pub(crate) preparing_key: std::sync::atomic::AtomicBool,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -115,24 +114,17 @@ pub struct Meter {
 
 impl Meter {
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
-        if self.preparing_key.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        self.opening_session()
+        self.session.lock().unwrap().upgrade()
     }
 
     pub(crate) fn protect_key(&self, key: claude_switch_agent::Secret) -> Option<Arc<Session>> {
         let mut pending = self.opening_keys.lock().unwrap();
-        let Some(session) = self.opening_session() else {
+        let Some(session) = self.session() else {
             pending.push(key);
             return None;
         };
         session.protect_key(&key);
         Some(session)
-    }
-
-    pub(crate) fn opening_session(&self) -> Option<Arc<Session>> {
-        self.session.lock().unwrap().upgrade()
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {

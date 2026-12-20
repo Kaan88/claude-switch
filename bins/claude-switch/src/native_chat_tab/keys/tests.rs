@@ -223,7 +223,7 @@ fn apply(f: &mut Fixture, change: Change) {
         Change::Switch => {
             let to = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
             f.st.switch_native_model(f.id, to).unwrap();
-            wait(f, "the tab reopened on B", |f| f.ready(f.id));
+            wait(f, "the tab reopened on B", |f| f.st.tabs.get(f.id).unwrap().native.as_ref().unwrap().endpoint == f.b_name && f.ready(f.id));
         }
         Change::Rename => {
             f.st.config.native_agent.endpoints[0].name = format!("{}, renamed", f.a_name);
@@ -537,4 +537,22 @@ fn a_goal_before_the_first_turn_is_masked_on_save_and_replacement() {
     apply(&mut f, Change::ReplacedKey);
     assert!(!f.st.marks.goal(session.id()).unwrap().contains(KA2));
     assert!(!f.st.native_goal(f.id).unwrap().contains(KA2));
+}
+
+#[test]
+fn failed_switch_keeps_the_original_writer_and_pane() {
+    let mut f = fixture("bad-switch", ".", ".");
+    let old = f.st.native_session(f.id).unwrap();
+    f.keys.save_at("Keys fixture B", Some(&f.origin_a), KB).unwrap();
+    let to = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
+    *f.st.native_lives[&f.id].meter.switch.lock().unwrap() = Some(to);
+    f.st.switch_native_models();
+    wait(&mut f, "switch refused", |f| f.st.native_lives[&f.id].switch_key.is_none());
+    assert!(std::sync::Arc::ptr_eq(&old, &f.st.native_session(f.id).unwrap()));
+    old.writer_status().unwrap();
+    assert_eq!(f.st.tabs.get(f.id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);
+    f.say(f.id, "Still here");
+    f.turn_ends(f.id);
+    assert!(!f.a.model_requests().is_empty());
+    assert!(f.b.model_requests().is_empty());
 }
