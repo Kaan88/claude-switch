@@ -316,7 +316,12 @@ fn project_instructions_come_nearest_first() {
     t.file("AGENTS.md", "Top rules.");
     t.file("CLAUDE.md", "Not read: AGENTS.md wins in the same folder.");
     t.file("sub/CLAUDE.md", "Sub rules.");
-    let text = claude_switch_agent::instructions::load(&t.0.join("sub"), None).project;
+    let text = claude_switch_agent::instructions::load(
+        &claude_switch_agent::tools::Context::new(t.0.clone()),
+        &t.0.join("sub"),
+        None,
+    )
+    .project;
     let sub = text.find("Sub rules.").unwrap();
     let top = text.find("Top rules.").unwrap();
     assert!(sub < top, "{text}");

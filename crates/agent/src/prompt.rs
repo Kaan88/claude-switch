@@ -53,7 +53,10 @@ impl Environment {
 
 /// The system prompt with the folder's own instructions and no global file.
 pub fn system(env: &Environment) -> String {
-    with_instructions(env, &crate::instructions::load(&env.folder, None))
+    with_instructions(
+        env,
+        &crate::instructions::load(&crate::tools::Context::new(env.folder.clone()), &env.folder, None),
+    )
 }
 
 /// The whole system prompt for a session in `env`'s folder.

@@ -72,6 +72,10 @@ A file that is both is sent once. Subagents get the same instructions. The tab s
 cut or left out. It also says when one is over 16 KiB, once per file and session, and the agent is
 told to suggest shortening it, never to cut it unasked.
 
+A project's file is read where it really is. One that is a link to a file outside the project, or
+to a private file such as a key file in Switch's settings folder, is not sent, and the tab says so.
+The files chosen in Settings may be links; one that leads to a private file is not read either.
+
 ## Skills
 
 A skill is a folder with a `SKILL.md`. Native tabs read them from four places; on equal names the
@@ -82,8 +86,10 @@ first wins:
 3. `skills` in Switch's settings folder (Settings › Native agent, **Open**)
 4. `~/.claude/skills`
 
-None of them has to exist. A command that names Switch's settings folder always asks, so running a
-script that comes with a skill kept there asks each time.
+None of them has to exist. A skill of the project may not lead out of the project (a link), and
+no skill is a private file: such a skill is not listed, and the Skill tool gives an error when a
+listed skill's file was changed into one. A command that names Switch's settings folder always
+asks, so running a script that comes with a skill kept there asks each time.
 
 ## MCP servers and the browser
 

@@ -45,6 +45,19 @@ const TITLER: &str = "You name chat sessions. Reply with a title for the convers
 user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
 nothing else.";
 
+/// The global places the user chose, where a file of the project may lead to although it is
+/// outside the project: Switch's settings folder, Claude's `~/.claude`, and the file named in
+/// Settings.
+fn places(config: &Config, global: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    config
+        .own_folder
+        .iter()
+        .cloned()
+        .chain(config.claude_home.iter().map(|h| h.join(".claude")))
+        .chain(global.map(std::path::Path::to_path_buf))
+        .collect()
+}
+
 /// The first prompt's text, cut to a few thousand characters: all a title needs.
 fn first_prompt(conversation: &Conversation) -> Option<String> {
     let first = conversation.messages().iter().find(|m| m.role == rmcp::model::Role::User)?;
@@ -239,11 +252,17 @@ impl Session {
         file: Option<Arc<History>>,
         wake: Wake,
     ) -> anyhow::Result<Session> {
+        // What the session loads by itself (instructions, skills) is checked against the tools'
+        // rules, so the context comes first.
+        let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
+        let cx = Context::new(config.cwd.clone())
+            .with_private(&config.private_folders)
+            .with_own(config.own_folder.as_deref())
+            .with_places(&places(&config, global.as_deref()));
         // Assembled once: the same text on every request of the session, for the provider's cache.
         let mut notes = Vec::new();
         if config.system_prompt.is_empty() {
-            let global = config.global.file(config.own_folder.as_deref(), config.claude_home.as_deref());
-            let loaded = crate::instructions::load(&config.cwd, global.as_deref());
+            let loaded = crate::instructions::load(&cx, &config.cwd, global.as_deref());
             let env = crate::prompt::Environment::here(&config.cwd);
             config.system_prompt = crate::prompt::with_instructions(&env, &loaded);
             notes = loaded.notes;
@@ -265,11 +284,9 @@ impl Session {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
-        let cx = Context::new(config.cwd.clone())
-            .with_undo(undo.clone())
-            .with_rules(config.rules.clone())
-            .with_private(&config.private_folders)
-            .with_own(config.own_folder.as_deref());
+        let cx = cx.with_undo(undo.clone()).with_rules(config.rules.clone());
+        // Read before the context is the tools': through its checks, and before it is moved.
+        let skills = crate::skills::load(&cx, &config.cwd, config.claude_home.as_deref(), config.own_folder.as_deref());
         // MCP servers: a subagent shares its parent's; a session with none has none.
         let own_mcp = config.shared_mcp.is_none() && !config.mcp_servers.is_empty();
         let mcp = config.shared_mcp.clone().or_else(|| {
@@ -297,11 +314,7 @@ impl Session {
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config.subagent_models, s.agents());
         }
-        tools = tools.with_skills(crate::skills::load(
-            &config.cwd,
-            config.claude_home.as_deref(),
-            config.own_folder.as_deref(),
-        ));
+        tools = tools.with_skills(skills);
         tools = tools.with_search(config.search.clone());
         let tools = Arc::new(tools);
         {

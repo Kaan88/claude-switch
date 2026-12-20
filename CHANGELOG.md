@@ -7,6 +7,7 @@
 - Project instructions in native tabs go up to 64 KiB (it was 32). The tab now says when a file was cut or left out, and once per session when one is over 16 KiB; the agent is asked to keep such files short and to suggest shortening them, never to cut them unasked.
 - Switch's settings folder is shown in Settings, opened from there and given to native tabs as a normal path on Windows. It was shown with Windows' `\\?\` long-path form, which "Open" may fail on and `git` and `cmd` refuse.
 - A long instruction file that native tabs cut at the limit no longer ends in a broken character.
+- Native tabs do not send a project file that is a link to a file outside the project or to a private file (an `AGENTS.md`, a `CLAUDE.md` or a `SKILL.md`), and the Skill tool gives an error instead of returning one; the tab says so. A folder you did not trust could otherwise have a key file sent to the model. The files you chose in Settings may still be links.
 
 ## 0.1.29 (2026-12-18)
 

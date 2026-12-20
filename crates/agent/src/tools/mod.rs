@@ -21,6 +21,7 @@ mod edit;
 pub mod fetch;
 mod glob;
 mod grep;
+mod loads;
 pub mod question;
 mod read;
 pub mod search;
@@ -32,6 +33,7 @@ pub use edit::Edit;
 pub use fetch::WebFetch;
 pub use glob::Glob;
 pub use grep::Grep;
+pub use loads::{Open, Text};
 pub use read::Read;
 pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
@@ -64,6 +66,9 @@ pub struct Context {
     /// What the tools may read although it is in a private folder: Switch's own global
     /// instructions and skills.
     pub(crate) readable: Vec<PathBuf>,
+    /// Where a file of the project may lead to although it is outside the project: the global
+    /// places the user chose ([`Context::with_places`]).
+    places: Vec<PathBuf>,
 }
 
 /// A file as it was when read: its size and modification time.
@@ -99,6 +104,7 @@ impl Context {
             folder_calls: Arc::default(),
             private: Vec::new(),
             readable: Vec::new(),
+            places: Vec::new(),
         }
     }
 
@@ -397,7 +403,7 @@ impl ToolProvider<Loaded> for Tools {
         }
         if call.name == crate::skills::NAME && !self.skills.is_empty() {
             let input = call.arguments.unwrap_or_default();
-            return Ok(match crate::skills::run(&self.skills, &input) {
+            return Ok(match crate::skills::run(&self.cx, &self.skills, &input) {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });

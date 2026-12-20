@@ -3,10 +3,12 @@
 //! (`AGENTS.md` in its settings folder) or, while that does not exist, Claude Code's
 //! `~/.claude/CLAUDE.md`, so nothing depends on Claude being installed. Each part has its own
 //! allowance: a long project file never pushes the global one out. Read once, when the session
-//! opens; what was cut, left out or is long is kept as [`Note`]s for the tab to show.
+//! opens; what was cut, left out, is long or was not loaded is kept as [`Note`]s for the tab to
+//! show.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
+
+use crate::tools::{Context, Open};
 
 /// The most project instructions sent, in bytes, all files together.
 pub const PROJECT_LIMIT: usize = 64 * 1024;
@@ -21,7 +23,7 @@ pub const OWN_FILE: &str = "AGENTS.md";
 pub const OWN_SKILLS: &str = "skills";
 
 /// Which global file a session reads.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum Global {
     #[default]
     None,
@@ -69,6 +71,9 @@ pub enum NoteKind {
     /// Sent whole, but long ([`LONG`]).
     Long,
     Unreadable,
+    /// Nothing of it is sent: the project's file is a link to one outside the project, or to a
+    /// private file.
+    Outside,
 }
 
 impl Note {
@@ -85,6 +90,11 @@ impl Note {
             }
             NoteKind::Long => format!("{name} is {size} and goes with every request; consider shortening it. {place}"),
             NoteKind::Unreadable => format!("{name} could not be read, so its instructions are not sent. {place}"),
+            NoteKind::Outside => {
+                format!(
+                    "{name} is a link to a file outside the project, or to a private file, so it is not sent. {place}"
+                )
+            }
         }
     }
 
@@ -95,6 +105,7 @@ impl Note {
             NoteKind::LeftOut(_) => "left-out",
             NoteKind::Long => "long",
             NoteKind::Unreadable => "unreadable",
+            NoteKind::Outside => "outside",
         };
         format!("{kind} {}", self.path.display())
     }
@@ -117,17 +128,24 @@ pub struct Loaded {
 
 /// Reads `global` and the AGENTS.md (or, where a folder has none, CLAUDE.md) of `folder` and each
 /// folder above it, nearest first. A file the walk reaches that is the global one, or a copy of
-/// it, is not read twice.
-pub fn load(folder: &Path, global: Option<&Path>) -> Loaded {
+/// it, is not read twice. Every file is opened through [`Context::open_load`]: a private file is
+/// never read, and a project's file may not lead out of its folder.
+pub fn load(cx: &Context, folder: &Path, global: Option<&Path>) -> Loaded {
     let mut out = Loaded::default();
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut global_file = None;
     if let Some(path) = global {
-        seen.push(real(path));
-        let mut left = GLOBAL_LIMIT;
-        if let Some(file) = out.read(path, GLOBAL_LIMIT) {
-            out.global = out.add(path, &file, &mut left, GLOBAL_LIMIT);
-            global_file = Some(file);
+        // The user's own choice may be a link; to a private file it is still not read.
+        match cx.open_load(path, None) {
+            Ok(Some(open)) => {
+                seen.push(open.real.clone());
+                let mut left = GLOBAL_LIMIT;
+                if let Some(file) = out.read(path, &open, GLOBAL_LIMIT) {
+                    out.global = out.add(path, &file, &mut left, GLOBAL_LIMIT);
+                    global_file = Some(file);
+                }
+            }
+            _ => out.notes.push(Note { path: path.to_path_buf(), size: 0, kind: NoteKind::Unreadable }),
         }
     }
     let mut left = PROJECT_LIMIT;
@@ -135,12 +153,19 @@ pub fn load(folder: &Path, global: Option<&Path>) -> Loaded {
     while let Some(d) = dir {
         dir = d.parent();
         let Some(path) = ["AGENTS.md", "CLAUDE.md"].iter().map(|n| d.join(n)).find(|p| p.is_file()) else { continue };
-        let real = real(&path);
-        if seen.contains(&real) {
+        let open = match cx.open_load(&path, Some(d)) {
+            Ok(Some(open)) => open,
+            Ok(None) => {
+                out.notes.push(Note { path: path.clone(), size: 0, kind: NoteKind::Outside });
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if seen.contains(&open.real) {
             continue;
         }
-        seen.push(real);
-        let Some(file) = out.read(&path, PROJECT_LIMIT) else { continue };
+        seen.push(open.real.clone());
+        let Some(file) = out.read(&path, &open, PROJECT_LIMIT) else { continue };
         let copy = global_file
             .as_ref()
             .is_some_and(|g| g.size == file.size && file.text.starts_with(start(&g.text, GLOBAL_LIMIT)));
@@ -161,29 +186,11 @@ struct File {
 }
 
 impl Loaded {
-    fn read(&mut self, path: &Path, limit: usize) -> Option<File> {
-        let read = || -> std::io::Result<File> {
-            if !path.is_file() {
-                return Err(std::io::ErrorKind::NotFound.into());
-            }
-            let file = std::fs::File::open(path)?;
-            let size = file.metadata()?.len();
-            let mut bytes = Vec::new();
-            // Enough past the limit that a character cut here is never sent.
-            let most = limit as u64 + 8;
-            file.take(most).read_to_end(&mut bytes)?;
-            // After leading whitespace, all that was read can be sent, so the read itself may not
-            // end inside a character: what is left of one would be U+FFFD at the end of the text.
-            if bytes.len() as u64 == most
-                && let Err(e) = std::str::from_utf8(&bytes)
-                && e.error_len().is_none()
-            {
-                bytes.truncate(e.valid_up_to());
-            }
-            let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).into_owned();
-            Ok(File { text, size, more: size > most })
-        };
-        let file = read().ok();
+    /// The opened file's text for `limit`; [`NoteKind::Unreadable`] when it could not be read.
+    fn read(&mut self, path: &Path, open: &Open, limit: usize) -> Option<File> {
+        // Enough past the limit that a character cut here is never sent.
+        let read = open.text(limit as u64 + 8).map(|t| File { text: t.text, size: open.size(), more: t.more });
+        let file = read.ok();
         if file.is_none() {
             self.notes.push(Note { path: path.to_path_buf(), size: 0, kind: NoteKind::Unreadable });
         }
@@ -234,10 +241,6 @@ fn start(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-fn real(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +259,10 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, text).unwrap();
             p
+        }
+        /// A session's context for a tab in the tree, with nothing private.
+        fn cx(&self) -> Context {
+            Context::new(self.0.clone())
         }
     }
 
@@ -280,7 +287,7 @@ mod tests {
         assert_eq!(file(Global::None), None);
         let other = t.0.join("other.md");
         assert_eq!(file(Global::File(other.clone())), Some(other.clone()), "named, though missing");
-        let loaded = load(&t.0.join("home"), Some(&other));
+        let loaded = load(&t.cx(), &t.0.join("home"), Some(&other));
         assert_eq!(loaded.notes, [Note { path: other, size: 0, kind: NoteKind::Unreadable }]);
         assert_eq!(loaded.global, "");
     }
@@ -291,7 +298,7 @@ mod tests {
         let global = t.file("g/AGENTS.md", "Global rules.");
         let top = t.file("AGENTS.md", "Top rules.");
         let big = t.file("work/AGENTS.md", &"é".repeat(PROJECT_LIMIT));
-        let loaded = load(&t.0.join("work"), Some(&global));
+        let loaded = load(&t.cx(), &t.0.join("work"), Some(&global));
         assert!(loaded.global.contains("Global rules."));
         assert!(loaded.project.len() < PROJECT_LIMIT + 1024, "{}", loaded.project.len());
         assert!(loaded.project.contains("is 128 KiB and was cut here: the limit is 64 KiB"));
@@ -314,7 +321,7 @@ mod tests {
         assert_eq!(loaded.long, [(big, 2 * PROJECT_LIMIT as u64)]);
         // The global file has its own limit.
         let global = t.file("g/AGENTS.md", &"x".repeat(GLOBAL_LIMIT + 1));
-        let loaded = load(&t.0.join("work"), Some(&global));
+        let loaded = load(&t.cx(), &t.0.join("work"), Some(&global));
         assert!(loaded.global.contains("is 33 KiB and was cut here: the limit is 32 KiB"));
         assert_eq!(loaded.notes[0].kind, NoteKind::Cut(GLOBAL_LIMIT));
     }
@@ -323,9 +330,9 @@ mod tests {
     fn a_file_within_the_limit_is_whole_and_a_long_one_is_noted() {
         let t = Tree::new("long");
         let path = t.file("AGENTS.md", &"x".repeat(LONG as usize));
-        assert_eq!(load(&t.0, None).notes, []);
+        assert_eq!(load(&t.cx(), &t.0, None).notes, []);
         t.file("AGENTS.md", &"x".repeat(LONG as usize + 1));
-        let loaded = load(&t.0, None);
+        let loaded = load(&t.cx(), &t.0, None);
         assert_eq!(loaded.notes, [Note { path, size: LONG + 1, kind: NoteKind::Long }]);
         assert!(loaded.project.contains(&"x".repeat(LONG as usize + 1)));
         assert!(loaded.notes[0].text().starts_with("AGENTS.md is 17 KiB and goes with every request"));
@@ -340,13 +347,13 @@ mod tests {
         // Reached by the walk, and named another way.
         let odd = t.0.join("home/.claude/work/../CLAUDE.md");
         for named in [&global, &odd] {
-            let loaded = load(&work, Some(named));
+            let loaded = load(&t.cx(), &work, Some(named));
             assert!(loaded.global.contains("Only once.") && !loaded.project.contains("Only once."));
         }
-        assert!(load(&work, None).project.contains("Only once."), "with no global file it is the project's");
+        assert!(load(&t.cx(), &work, None).project.contains("Only once."), "with no global file it is the project's");
         // A copy of it (or a hard link to it) is not sent twice either.
         let own = t.file("settings/AGENTS.md", "Only once.");
-        assert_eq!(load(&work, Some(&own)).project, "");
+        assert_eq!(load(&t.cx(), &work, Some(&own)).project, "");
     }
 
     /// A file over the limit is read a little past it. With leading whitespace all that was read
@@ -357,7 +364,7 @@ mod tests {
         // 202 bytes of whitespace: the read of 64 KiB + 8 stops two bytes into a three-byte one.
         let chars = PROJECT_LIMIT / 3 + 100;
         let path = t.file("AGENTS.md", &format!("{}{}", "\n".repeat(202), "日".repeat(chars)));
-        let loaded = load(&t.0, None);
+        let loaded = load(&t.cx(), &t.0, None);
         assert_eq!(loaded.notes, [Note { path, size: 202 + 3 * chars as u64, kind: NoteKind::Cut(PROJECT_LIMIT) }]);
         assert!(
             loaded.project.contains("日\n\n[") && !loaded.project.contains('\u{fffd}'),
@@ -370,7 +377,7 @@ mod tests {
         let global = t.file("g/AGENTS.md", &format!("{}{}", " ".repeat(203), "日".repeat(chars)));
         let work = t.0.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let loaded = load(&work, Some(&global));
+        let loaded = load(&t.cx(), &work, Some(&global));
         assert_eq!(
             loaded.notes,
             [Note { path: global, size: 203 + 3 * chars as u64, kind: NoteKind::Cut(GLOBAL_LIMIT) }]
