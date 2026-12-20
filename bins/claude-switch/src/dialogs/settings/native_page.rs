@@ -59,8 +59,8 @@ const COLD: u32 = 13;
 /// A model's context window: `MODEL + its place`, up to 64 models.
 const MODEL: u32 = 20;
 /// A saved rule's Remove: `RULE + its place`, for the first `SHOWN_RULES`.
-const RULE: u32 = 13700;
-const SHOWN_RULES: usize = 300;
+const RULE: u32 = 17000;
+const SHOWN_RULES: usize = 1024;
 /// An MCP server's rows: `MCP_FIRST + MCP_STRIDE * place + part`, up to `SHOWN_MCP`.
 const MCP_FIRST: u32 = 14400;
 const MCP_STRIDE: u32 = 10;
@@ -888,6 +888,10 @@ fn rule_rows(st: &AppState) -> Vec<Row> {
     for (i, r) in rules.iter().enumerate().take(SHOWN_RULES) {
         let what = match r.kind {
             NativeRuleKind::Command => format!("Commands starting with {}", r.pattern),
+            NativeRuleKind::McpTool => format!("MCP tool {}", r.pattern),
+            NativeRuleKind::McpServer => format!("Every tool from {}", r.pattern),
+            NativeRuleKind::Shell => "All shell commands".into(),
+            NativeRuleKind::AllTools => "All tools".into(),
             NativeRuleKind::Path => format!("Edits of {}", r.pattern),
         };
         let place = match &r.folder {

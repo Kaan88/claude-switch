@@ -240,6 +240,7 @@ impl AppState {
         match item {
             crate::native_chat_tab::NATIVE_HANDOVER => self.start_native_handover(id),
             crate::native_chat_tab::NATIVE_COMPACT => self.ask_native_compaction(id),
+            crate::native_chat_tab::NATIVE_ALL_TOOLS => self.toggle_native_all_tools(id),
             crate::native_chat_tab::NATIVE_EDITS => self.toggle_native_edits(id),
             crate::native_chat_tab::NATIVE_AUTO => self.toggle_native_auto(id),
             crate::native_chat_tab::NATIVE_NETWORK => self.toggle_native_network(id),

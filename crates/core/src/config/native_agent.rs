@@ -209,6 +209,10 @@ pub fn chatgpt_secret(endpoint: &str) -> String {
 pub enum RuleKind {
     /// A Bash command that starts with these words.
     Command,
+    McpTool,
+    McpServer,
+    Shell,
+    AllTools,
     /// A Write or Edit of a path that matches this glob, relative to the folder.
     Path,
 }
@@ -502,6 +506,10 @@ impl NativeAgent {
         for r in v["rules"].as_array().into_iter().flatten().take(MAX_RULES) {
             let kind = match r["kind"].as_str() {
                 Some("command") => RuleKind::Command,
+                Some("mcpTool") => RuleKind::McpTool,
+                Some("mcpServer") => RuleKind::McpServer,
+                Some("shell") => RuleKind::Shell,
+                Some("allTools") => RuleKind::AllTools,
                 Some("path") => RuleKind::Path,
                 _ => continue,
             };
@@ -511,7 +519,7 @@ impl NativeAgent {
                 continue;
             };
             let folder = r["folder"].as_str().filter(|f| std::path::Path::new(f).is_absolute()).map(str::to_owned);
-            if r["folder"].is_string() && folder.is_none() {
+            if folder.is_none() && (r["folder"].is_string() || !matches!(kind, RuleKind::Command | RuleKind::Path)) {
                 continue;
             }
             let rule = Rule { folder, kind, pattern: pattern.to_owned() };
@@ -628,6 +636,7 @@ impl NativeAgent {
             match r.kind {
                 RuleKind::Command => commands.push(r.pattern.clone()),
                 RuleKind::Path => paths.push(r.pattern.clone()),
+                _ => {}
             }
         }
         (commands, paths)
@@ -656,6 +665,10 @@ impl NativeAgent {
             .map(|r| {
                 let kind = match r.kind {
                     RuleKind::Command => "command",
+                    RuleKind::McpTool => "mcpTool",
+                    RuleKind::McpServer => "mcpServer",
+                    RuleKind::Shell => "shell",
+                    RuleKind::AllTools => "allTools",
                     RuleKind::Path => "path",
                 };
                 json!({"folder": r.folder, "kind": kind, "pattern": r.pattern})
@@ -859,6 +872,10 @@ mod tests {
             endpoints: Vec::new(),
             rules: vec![
                 Rule { folder: Some(folder.into()), kind: RuleKind::Command, pattern: "cargo build".into() },
+                Rule { folder: Some(folder.into()), kind: RuleKind::McpTool, pattern: "browse/click".into() },
+                Rule { folder: Some(folder.into()), kind: RuleKind::McpServer, pattern: "workers".into() },
+                Rule { folder: Some(folder.into()), kind: RuleKind::Shell, pattern: "*".into() },
+                Rule { folder: Some(folder.into()), kind: RuleKind::AllTools, pattern: "*".into() },
                 Rule { folder: None, kind: RuleKind::Path, pattern: "docs/**".into() },
             ],
             ..NativeAgent::default()
@@ -868,6 +885,8 @@ mod tests {
         assert_eq!(here, (vec!["cargo build".to_owned()], vec!["docs/**".to_owned()]));
         let other = saved.rules_for(std::path::Path::new(if cfg!(windows) { r"C:\other" } else { "/other" }));
         assert_eq!(other, (Vec::new(), vec!["docs/**".to_owned()]));
+        let old = NativeAgent::read(&json!({"rules":[{"folder":folder,"kind":"command","pattern":"cargo build"}]}));
+        assert_eq!(old.rules, saved.rules[..1]);
         let odd = json!({"rules": [
             {"folder": null, "kind": "shell", "pattern": "x"},
             {"folder": "relative/path", "kind": "command", "pattern": "ls"},

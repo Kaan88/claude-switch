@@ -292,6 +292,15 @@ impl AppState {
     pub(crate) fn native_rules(&self, folder: &Path, native: &NativeTab) -> claude_switch_agent::rules::Rules {
         let (commands, paths) = self.config.native_agent.rules_for(folder);
         let mut rules = claude_switch_agent::rules::Rules::new(&commands, &paths, native.edits);
+        for r in self.config.native_agent.rules.iter().filter(|r| r.folder.is_some() && r.holds_in(folder)) {
+            match r.kind {
+                NativeRuleKind::McpTool => rules.mcp_tools.push(r.pattern.clone()),
+                NativeRuleKind::McpServer => rules.mcp_servers.push(r.pattern.clone()),
+                NativeRuleKind::Shell => rules.shell |= r.pattern == "*",
+                NativeRuleKind::AllTools => rules.all_tools |= r.pattern == "*",
+                _ => {}
+            }
+        }
         rules.auto = native.auto && claude_switch_agent::sandbox::available().is_ok();
         rules.auto_network = native.network;
         rules.private = self.native_private_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -316,8 +325,7 @@ impl AppState {
             let Some(folder) = self.tabs.get(*id).and_then(|t| t.folder.as_ref()).and_then(|f| f.to_str()) else {
                 continue;
             };
-            for (command, patterns) in saved {
-                let kind = if command { NativeRuleKind::Command } else { NativeRuleKind::Path };
+            for (kind, patterns) in saved {
                 for pattern in patterns {
                     let rule = NativeRule { folder: Some(folder.to_owned()), kind, pattern };
                     if !self.config.native_agent.rules.contains(&rule) {
@@ -665,6 +673,19 @@ impl AppState {
         self.sync_native_rules();
         self.opencode_chat_wake()();
         self.autosave_soon(Instant::now());
+    }
+
+    pub(crate) fn toggle_native_all_tools(&mut self, id: u64) {
+        let Some(folder) = self.tabs.get(id).and_then(|t| t.folder.as_deref()) else { return };
+        let Some(path) = folder.to_str() else { return };
+        let rules = &mut self.config.native_agent.rules;
+        let before = rules.len();
+        rules.retain(|r| r.kind != NativeRuleKind::AllTools || !r.holds_in(folder));
+        if rules.len() == before {
+            rules.push(NativeRule { folder: Some(path.into()), kind: NativeRuleKind::AllTools, pattern: "*".into() });
+        }
+        self.save_config();
+        self.sync_native_rules();
     }
 
     /// The tab's switch for edits inside its folder.
@@ -1145,6 +1166,7 @@ impl AppState {
         use mdshared_ui::menu::Item;
         let writing = self.native_lives.get(&id).is_some_and(Live::writing);
         let native = self.tabs.get(id).and_then(|t| t.native.as_ref());
+        let folder = self.tabs.get(id).and_then(|t| t.folder.as_deref());
         let mut items = self.goal_tab_items(id, crate::tabcontrols::GOAL);
         items.extend([
             Item::new(NATIVE_WORKTREE, "New native tab in a worktree…").enabled(self.tab_folder(id).is_some()),
@@ -1152,6 +1174,16 @@ impl AppState {
             Item::new(NATIVE_HANDOVER, "Hand over to a new session").enabled(!writing && !self.source.is_demo()),
             Item::new(NATIVE_EDITS, "Allow edits in this folder without asking")
                 .checked(native.is_some_and(|n| n.edits)),
+            Item::new(NATIVE_ALL_TOOLS, "Allow all tools in this folder without asking")
+                .enabled(folder.and_then(Path::to_str).is_some())
+                .checked(folder.is_some_and(|f| {
+                    self.config
+                        .native_agent
+                        .rules
+                        .iter()
+                        .any(|r| r.kind == NativeRuleKind::AllTools && r.pattern == "*" && r.holds_in(f))
+                })),
+            Item::new(100_040, "Commands can run unasked outside any sandbox.").enabled(false),
         ]);
         items.extend(auto_menu(
             claude_switch_agent::sandbox::available(),
@@ -1807,6 +1839,7 @@ fn wait_in_background(bridge: &mut claude_switch_agent::mcp::ServerSpec) {
 pub(crate) const NATIVE_HANDOVER: u32 = 100_030;
 /// "Compact this conversation" in a native tab's menu.
 pub(crate) const NATIVE_COMPACT: u32 = 100_032;
+pub(crate) const NATIVE_ALL_TOOLS: u32 = 100_039;
 /// The tab's switch: Write and Edit run without asking anywhere inside its folder.
 pub(crate) const NATIVE_EDITS: u32 = 100_031;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;

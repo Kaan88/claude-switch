@@ -513,6 +513,7 @@ pub enum Decision {
     Once,
     ForSession,
     Always,
+    AlwaysWide,
     Reject,
 }
 
@@ -526,7 +527,13 @@ pub struct AskKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeScope {
+    Shell,
+    Mcp { server: String, tool: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionAsk {
+    pub native_scope: Option<NativeScope>,
     pub key: AskKey,
     pub subagent: Option<String>,
     pub action: String,
