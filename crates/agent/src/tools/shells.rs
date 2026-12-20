@@ -112,7 +112,7 @@ pub(crate) struct Background {
     expired: AtomicBool,
     end: Mutex<Option<(Ending, i64)>>,
     ended: tokio::sync::Notify,
-    /// Tells a synchronous waiter (`wait_ended`) that `end` is set.
+    published_end: Mutex<bool>,
     published: Condvar,
 }
 
@@ -301,6 +301,7 @@ impl Background {
             expired: AtomicBool::new(false),
             end: Mutex::default(),
             ended: tokio::sync::Notify::new(),
+            published_end: Mutex::default(),
             published: Condvar::new(),
         }
     }
@@ -463,6 +464,7 @@ impl Background {
             _ if self.expired.load(Ordering::SeqCst) => Ending::Expired,
             e => e,
         };
+        let killed = ending == Ending::Killed;
         if let Some(capture) = &self.capture {
             capture.lock().unwrap().finish();
         }
@@ -472,6 +474,10 @@ impl Background {
         if listed && let Some(s) = &owner {
             s.save(self);
         }
+        if killed {
+            self.release_capture();
+        }
+        *self.published_end.lock().unwrap() = true;
         drop(gate);
         self.ended.notify_waiters();
         self.published.notify_all();
@@ -483,13 +489,19 @@ impl Background {
     /// Waits, without an async runtime, until the ending is published: the waiter does that once
     /// the process and its output are finished, so a caller that ends the work and at once reads
     /// its state does not find it running still. Gives up after half a minute.
-    pub(crate) fn wait_ended(&self) {
-        let end = self.end.lock().unwrap();
+    pub(crate) fn wait_ended(&self) -> bool {
+        let end = self.published_end.lock().unwrap();
         let (end, _) = self
             .published
-            .wait_timeout_while(end, Duration::from_secs(30), |end| end.is_none())
+            .wait_timeout_while(end, Duration::from_secs(30), |end| !*end)
             .unwrap_or_else(|e| e.into_inner());
-        drop(end);
+        *end
+    }
+
+    fn release_capture(&self) {
+        if let Some(capture) = &self.capture {
+            capture.lock().unwrap().released_summary();
+        }
     }
 
     /// Waits for its end.
@@ -1042,12 +1054,16 @@ impl Shells {
 
     pub(crate) fn terminate(&self, b: &Background) -> bool {
         let sealed = self.sealed.lock().unwrap();
-        if *sealed || b.ending().is_some() {
+        if b.ending().is_some() {
+            b.release_capture();
+            return false;
+        }
+        if *sealed {
             return false;
         }
         b.killed.store(true, Ordering::SeqCst);
         if let Some(store) = self.store.get() {
-            let mut record = b.record(store.answered().offset(b.id()), false);
+            let mut record = b.record(store.answered().offset(b.id()), true);
             record.end = Some((Ending::Killed, now_ms()));
             store.record(record);
         }
@@ -1206,20 +1222,49 @@ impl Handler for KillShell {
             return Err("KillShell cannot stop a subagent.".into());
         }
         if !cx.shells.terminate(&shell) {
+            if shell.ending().is_none() {
+                return Err(format!("{id} could not be stopped because the session handed over or closed."));
+            }
             return Ok(format!(
                 "{id} had already ended. {}. BashOutput gives its output.",
                 status_line(&shell, shell.ending())
             ));
         }
         // The waiter publishes the ending once the process and its output are finished.
-        shell.wait_ended();
-        Ok(format!("Ended {id}."))
+        if shell.wait_ended() {
+            Ok(format!("Ended {id}."))
+        } else {
+            Err(format!("Stop was requested for {id}, but its ending could not be confirmed."))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn killing_a_shell_releases_its_capture_on_either_side_of_completion() {
+        for already_ended in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let cx = Context::new(temp.path().to_owned());
+            let (work, log) = Shells::fixture_command(&cx, temp.path(), false);
+            work.collect(b"captured");
+            let owner = Arc::downgrade(&cx.shells);
+            if already_ended {
+                work.finish(Ending::Exit(0), &owner);
+                assert!(log.with_extension("active").is_file());
+                assert!(!cx.shells.terminate(&work));
+            } else {
+                assert!(cx.shells.terminate(&work));
+                work.finish(Ending::Exit(0), &owner);
+                assert_eq!(work.ending(), Some(Ending::Killed));
+            }
+            assert!(work.wait_ended());
+            let _quota = crate::tools::capture_budget::lock(temp.path()).unwrap();
+            assert!(crate::tools::capture_budget::remove_finished(&log).unwrap());
+        }
+    }
 
     /// A command's output is given once: what was not cut is the tail alone.
     #[test]
