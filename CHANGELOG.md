@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native tabs: while an answer streams, the tab changes only the new text instead of copying its whole conversation for every piece the model sends, so a long session no longer keeps the window busy while the model writes.
+
 - A native session has one writer across windows and headless jobs. A second tab can read it and continue when the first closes.
 - Native tabs save any waiting tool results before compaction, handover, model changes, or closing.
 - The native agent keeps completed tool results in the conversation if a save fails, and retries the save before accepting more work.
