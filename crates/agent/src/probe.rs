@@ -16,6 +16,8 @@ use crate::config::{Config, Format};
 pub struct Listed {
     pub id: String,
     pub window: Option<u64>,
+    /// The endpoint confirmed the value for this model.
+    pub live_window: bool,
     /// The effort levels it lists as supported (the Models API's `capabilities.effort`), in the
     /// order low to max.
     pub efforts: Vec<String>,
@@ -23,15 +25,30 @@ pub struct Listed {
 
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
 pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
+    models_named(config, &[])
+}
+
+pub fn models_named(config: &Config, named: &[String]) -> Result<Vec<Listed>, String> {
+    if let Some(choice) = &config.provider {
+        let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
+        let preset = crate::providers::find(&choice.id).ok_or("The provider is not known.")?;
+        let listed = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
+        return listed.map_err(|e| clean(config, &e.to_string()));
+    }
+    crate::runtime::get().block_on(models_async(config))
+}
+
+pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
     crate::runtime::install_crypto();
     let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
     // A ChatGPT sign-in's token, refreshed first when it ends soon.
     let signed = match &config.signed {
-        Some(s) => Some(crate::runtime::get().block_on(s.access()).map_err(|e| clean(config, &e))?),
+        Some(s) => Some(s.access().await.map_err(|e| clean(config, &e))?),
         None => None,
     };
     let key = signed.as_deref().unwrap_or(config.api_key.expose());
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| clean(config, &e.to_string()))?;
@@ -46,23 +63,27 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
         Format::OpenAi | Format::Responses if !key.is_empty() => request = request.bearer_auth(key),
         Format::OpenAi | Format::Responses => {}
     }
-    let body = crate::runtime::get().block_on(async {
+    let body = async {
         let response = request.send().await.map_err(|e| clean(config, &e.to_string()))?;
         let status = response.status();
         let text = response.text().await.map_err(|e| clean(config, &e.to_string()))?;
         if status.is_success() { Ok(text) } else { Err(clean(config, &format!("{status}: {}", text.trim()))) }
-    })?;
+    }
+    .await?;
     let value: Value = serde_json::from_str(&body).map_err(|_| "The endpoint's model list is not JSON.".to_owned())?;
-    let Some(data) = value["data"].as_array() else {
+    // With a ChatGPT sign-in OpenAI answers `models`, each with a `slug`, not `data` with an `id`.
+    let Some(data) = value["data"].as_array().or_else(|| value["models"].as_array()) else {
         return Err("The endpoint's answer has no model list (`data`).".to_owned());
     };
-    let catalogue = match config.format {
-        Format::Anthropic => "anthropic",
-        Format::OpenAi | Format::Responses => "openai",
-    };
+    let catalogue = config.catalogue();
     let mut out: Vec<Listed> = Vec::new();
     for m in data {
-        let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if m["visibility"].as_str().is_some_and(|v| v != "list") {
+            continue;
+        }
+        let Some(id) = m["id"].as_str().or(m["slug"].as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
         if out.iter().any(|x| x.id == id) {
             continue;
         }
@@ -77,50 +98,38 @@ pub fn models(config: &Config) -> Result<Vec<Listed>, String> {
             .filter(|level| m["capabilities"]["effort"][**level]["supported"] == true)
             .map(|level| (*level).to_owned())
             .collect();
-        out.push(Listed { id: id.to_owned(), window, efforts });
+        out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts });
     }
     Ok(out)
 }
 
-/// Whether the model takes pictures, by oi-kit's catalogue; `None` when it does not know the
-/// model (the gateway's own names often are not in it), so the window lets the user try.
-pub fn takes_pictures(format: Format, model: &str) -> Option<bool> {
-    let catalogue = match format {
-        Format::Anthropic => "anthropic",
-        Format::OpenAi | Format::Responses => "openai",
-    };
-    catalogue_pictures(catalogue, model)
+/// Whether the model takes pictures, by the provider's data or oi-kit's catalogue
+/// ([`Config::catalogue`] names where to look); `None` when neither knows the model.
+pub fn takes_pictures(catalogue: &str, model: &str) -> Option<bool> {
+    crate::providers::takes_pictures(catalogue, model)
 }
 
-/// Custom endpoints may use aliases absent from the bundled catalogue.
-pub fn supports_pictures(format: Format, model: &str, provider: Option<&str>) -> bool {
-    match provider {
-        Some(provider) => catalogue_pictures(provider, model).unwrap_or(false),
-        None => takes_pictures(format, model).unwrap_or(true),
-    }
-}
-
-fn catalogue_pictures(catalogue: &str, model: &str) -> Option<bool> {
-    use oi_kit_provider_types::canonical::{CanonicalModelRegistry, Modality, map_to_canonical_model};
-    let registry = CanonicalModelRegistry::bundled().ok()?;
-    let id = map_to_canonical_model(catalogue, model, &registry)?;
-    let (provider, name) = id.split_once('/')?;
-    Some(registry.get(provider, name)?.modalities.input.contains(&Modality::Image))
+/// Picture support for this endpoint after lookup. Custom gateways may expose names the
+/// catalogue has never seen; presets require evidence of vision support.
+pub fn picture_support(catalogue: &str, model: &str, custom: bool) -> Option<bool> {
+    takes_pictures(catalogue, model).or(custom.then_some(true))
 }
 
 /// One short request to `config.model`; its answer's first words on success.
 pub fn test(config: &Config) -> Result<String, String> {
+    crate::runtime::get().block_on(test_async(config))
+}
+
+pub async fn test_async(config: &Config) -> Result<String, String> {
     let client = crate::provider::build(config).map_err(|e| clean(config, &e.to_string()))?;
-    crate::runtime::get().block_on(async {
-        let ask = Message::user().with_text("Reply with the single word OK.");
-        let (reply, _) = client
-            .provider
-            .complete(&client.model, "You are a connection test.", &[ask], &[])
-            .await
-            .map_err(|e| clean(config, &e.to_string()))?;
-        let text: String = reply.as_concat_text().split_whitespace().take(8).collect::<Vec<_>>().join(" ");
-        Ok(if text.is_empty() { "answered".to_owned() } else { text })
-    })
+    let ask = Message::user().with_text("Reply with the single word OK.");
+    let (reply, _) = client
+        .provider
+        .complete(&client.model, "You are a connection test.", &[ask], &[])
+        .await
+        .map_err(|e| clean(config, &e.to_string()))?;
+    let text: String = reply.as_concat_text().split_whitespace().take(8).collect::<Vec<_>>().join(" ");
+    Ok(if text.is_empty() { "answered".to_owned() } else { text })
 }
 
 /// One request with no tools: `system` and `prompt` in, the answer's text out. For the
@@ -140,9 +149,16 @@ pub fn complete(config: &Config, system: &str, prompt: &str) -> Result<String, S
 
 /// An error's text without the key, in case a server echoed it.
 fn clean(config: &Config, text: &str) -> String {
-    let key = config.api_key.expose();
-    let text = if key.len() >= 4 { text.replace(key, "<key>") } else { text.to_owned() };
+    let text = redact(config.api_key.expose(), text);
     text.chars().take(300).collect()
+}
+
+pub(crate) fn redact(key: &str, text: &str) -> String {
+    match key.chars().take(4).count() {
+        0 => text.to_owned(),
+        1..=3 => "The endpoint returned an error.".to_owned(),
+        _ => text.replace(key, "<key>"),
+    }
 }
 
 #[cfg(test)]
@@ -151,33 +167,28 @@ mod picture_tests {
 
     #[test]
     fn the_catalogue_says_which_models_take_pictures() {
-        assert_eq!(takes_pictures(Format::Anthropic, "claude-sonnet-4-5"), Some(true));
-        assert_eq!(takes_pictures(Format::OpenAi, "no-such-model-xyz"), None);
+        assert_eq!(takes_pictures("anthropic", "claude-sonnet-4-5"), Some(true));
+        assert_eq!(takes_pictures("openai", "no-such-model-xyz"), None);
     }
 }
 
-/// A call's cost in US dollars, estimated from oi-kit's catalogue prices for the model (long
-/// context rates included); `None` when the catalogue has no price for it (decision E9: shown
-/// as an estimate).
-pub fn estimate_cost(format: Format, model: &str, usage: &crate::Usage) -> Option<f64> {
-    use oi_kit_provider_types::canonical::{CanonicalModelRegistry, map_to_canonical_model};
-    use oi_kit_provider_types::conversation::token_usage::Usage;
-    let catalogue = match format {
-        Format::Anthropic => "anthropic",
-        Format::OpenAi | Format::Responses => "openai",
+/// A call's cost in US dollars, estimated from the prices oi-kit has for the model (long context
+/// rates included); `None` when it has none (decision E9: shown as an estimate). Counts that are
+/// the sum of several calls an endpoint did not count one by one are priced as calls of equal
+/// size. Pricing the sum as one request could put every token in a long-context tier that no call
+/// reached. If the individual calls crossed different tiers, pricing the average can land above or
+/// below their actual combined cost.
+pub fn estimate_cost(catalogue: &str, model: &str, usage: &crate::Usage) -> Option<f64> {
+    let shares = u64::from(usage.calls.max(1));
+    let shared = |count: Option<u64>| count.map(|count| count / shares);
+    let one = crate::Usage {
+        input: usage.input / shares,
+        output: usage.output / shares,
+        cache_read: shared(usage.cache_read),
+        cache_write: shared(usage.cache_write),
+        calls: 1,
     };
-    let registry = CanonicalModelRegistry::bundled().ok()?;
-    let id = map_to_canonical_model(catalogue, model, &registry)?;
-    let (provider, name) = id.split_once('/')?;
-    let n = |v: u64| Some(i64::try_from(v).unwrap_or(i64::MAX));
-    let usage = Usage {
-        input_tokens: n(usage.input),
-        output_tokens: n(usage.output),
-        total_tokens: n(usage.input.saturating_add(usage.output)),
-        cache_read_input_tokens: n(usage.cache_read),
-        cache_write_input_tokens: n(usage.cache_write),
-    };
-    registry.get(provider, name)?.cost.estimate_cost(&usage).filter(|c| c.is_finite() && *c >= 0.0)
+    crate::providers::price(catalogue, model, &one).map(|one| one * shares as f64)
 }
 
 #[cfg(test)]
@@ -186,9 +197,44 @@ mod cost_tests {
 
     #[test]
     fn a_known_model_has_a_cost_and_an_unknown_one_none() {
-        let usage = crate::Usage { input: 1_000_000, output: 100_000, cache_read: 0, cache_write: 0 };
-        let cost = estimate_cost(Format::Anthropic, "claude-sonnet-4-5", &usage).unwrap();
+        let usage = crate::Usage { input: 1_000_000, output: 100_000, ..Default::default() };
+        let cost = estimate_cost("anthropic", "claude-sonnet-4-5", &usage).unwrap();
         assert!(cost > 0.5 && cost < 50.0, "{cost}");
-        assert_eq!(estimate_cost(Format::OpenAi, "gateway-only-name", &usage), None);
+        assert_eq!(estimate_cost("openai", "gateway-only-name", &usage), None);
+    }
+
+    /// Three 80K calls reported together are three calls at the usual rate, not one request past
+    /// the long-context threshold; one request of that size costs more.
+    #[test]
+    fn a_sum_of_calls_is_priced_as_calls_and_not_as_one_long_request() {
+        let cost = |usage: &crate::Usage| estimate_cost("anthropic", "claude-sonnet-4-5", usage).unwrap();
+        let one = cost(&crate::Usage {
+            input: 80_000,
+            output: 1_000,
+            cache_read: Some(60_000),
+            calls: 1,
+            ..Default::default()
+        });
+        let together = cost(&crate::Usage {
+            input: 240_000,
+            output: 3_000,
+            cache_read: Some(180_000),
+            calls: 3,
+            ..Default::default()
+        });
+        assert!((together - 3.0 * one).abs() < 1e-9, "{together} against {}", 3.0 * one);
+        let one_request = cost(&crate::Usage { input: 240_000, output: 3_000, calls: 1, ..Default::default() });
+        assert!(one_request > together, "{one_request} against {together}: the sum crossed a threshold no call did");
+    }
+
+    #[test]
+    fn an_average_across_price_tiers_can_overestimate_the_cost() {
+        let cost = |input, calls| {
+            estimate_cost("anthropic", "claude-sonnet-4-5", &crate::Usage { input, calls, ..Default::default() })
+                .unwrap()
+        };
+        let separate = cost(190_000, 1) + cost(230_000, 1);
+        let averaged = cost(420_000, 2);
+        assert!(averaged > separate, "{averaged} against {separate}");
     }
 }

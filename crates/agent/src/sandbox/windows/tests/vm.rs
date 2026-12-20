@@ -201,9 +201,10 @@ fn hold(project: &Path) {
     );
     cmd.current_dir(project);
     let mut wrapped = command(&Sandbox::for_folder(project, false), cmd).unwrap();
-    let child = wrapped.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let launcher = child.id();
-    let _tree = crate::tools::bash::tree::Tree::new(child, true).unwrap();
+    wrapped.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The tree starts the launcher in its job and then releases it; the pipes stay open with it.
+    let (tree, _pipes) = crate::tools::bash::tree::Tree::spawn(wrapped, true).unwrap();
+    let launcher = tree.id();
     let until = Instant::now() + Duration::from_secs(20);
     while !project.join("live.txt").is_file() {
         assert!(Instant::now() < until, "no workload");

@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::tools::Context;
+
 use crate::config::Effort;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,13 +26,14 @@ pub struct AgentFile {
 const MAX_FILE: u64 = 256 * 1024;
 
 /// The agents for a tab in `cwd`, by name. `home` is the user's home folder.
-pub fn load(cwd: &Path, home: Option<&Path>) -> Vec<AgentFile> {
+pub fn load(cx: &Context, home: Option<&Path>) -> Vec<AgentFile> {
     let mut out: Vec<AgentFile> = Vec::new();
     if let Some(home) = home {
-        read_dir(&home.join(".claude").join("agents"), &mut out);
+        read_dir(cx, None, &home.join(".claude").join("agents"), &mut out);
     }
+    let cwd = &cx.cwd;
     let mut project = Vec::new();
-    read_dir(&cwd.join(".claude").join("agents"), &mut project);
+    read_dir(cx, Some(cwd), &cwd.join(".claude").join("agents"), &mut project);
     for p in project {
         out.retain(|a| a.name != p.name);
         out.push(p);
@@ -39,17 +42,17 @@ pub fn load(cwd: &Path, home: Option<&Path>) -> Vec<AgentFile> {
     out
 }
 
-fn read_dir(dir: &Path, out: &mut Vec<AgentFile>) {
+fn read_dir(cx: &Context, within: Option<&Path>, dir: &Path, out: &mut Vec<AgentFile>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let path = e.path();
-        let Ok(meta) = e.metadata() else { continue };
-        if !meta.is_file() || path.extension().is_none_or(|x| x != "md") || meta.len() > MAX_FILE {
+        if path.extension().is_none_or(|x| x != "md") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(Some(open)) = cx.open_load(&path, within) else { continue };
+        let Ok(text) = open.whole_text(MAX_FILE) else { continue };
         let (front, body) = crate::commands::front_matter(&text);
         let field = |key: &str| {
             front.iter().find(|(k, _)| k == key).map(|(_, v)| v.trim().to_owned()).filter(|v| !v.is_empty())
@@ -111,7 +114,7 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join(".claude/agents/tester.md"), "---\ndescription: Runs tests\n---\nRun the tests.\n")
             .unwrap();
-        let all = load(&cwd, Some(&home));
+        let all = load(&Context::new(cwd.clone()), Some(&home));
         assert_eq!(all.len(), 2);
         let r = &all[0];
         assert_eq!(

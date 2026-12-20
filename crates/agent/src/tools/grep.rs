@@ -58,6 +58,10 @@ impl Handler for Grep {
         if !root.exists() {
             return Err(format!("{} does not exist.", shown(&root)));
         }
+        // The walk leaves private files out, but not the one it starts at.
+        if root.is_file() && cx.is_private(&root) {
+            return Err(format!("{} is in Claude Switch's settings folder; it is not searched.", shown(&root)));
+        }
         let mode = string(input, "output_mode").unwrap_or("files_with_matches");
         if !matches!(mode, "content" | "files_with_matches" | "count") {
             return Err(format!("output_mode {mode} is not one of content, files_with_matches, count."));

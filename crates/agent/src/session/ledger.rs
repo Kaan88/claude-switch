@@ -63,6 +63,25 @@ fn finish(ledger: &Arc<Shells>, b: &Background) {
     b.finish(Ending::Exit(0), &Arc::downgrade(ledger));
 }
 
+/// The window's path for an undo the user confirmed: the message that follows the undo is sent
+/// with the confirmation, which makes the undo final and runs the turn. Gives whether that
+/// turn's request told of the fixture's end.
+fn confirmed(s: &Session, prompt: &str, model: &FakeModel) -> bool {
+    let before = model.model_requests().len();
+    let boundary = s.undo_boundary().expect("an undo is staged");
+    s.try_send(prompt, Some(&boundary)).unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    while s.is_running() {
+        assert!(Instant::now() < until, "{prompt}: the turn did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), before + 1, "{prompt}: one request, the model answers");
+    let body = requests[before].json()["messages"].to_string();
+    assert!(body.contains(prompt) && !body.contains("ended when the session was closed"), "{body}");
+    body.contains("REPORT_END")
+}
+
 #[test]
 fn each_ending_in_the_provider_request_once() {
     use EventKind::*;
@@ -84,9 +103,7 @@ fn each_ending_in_the_provider_request_once() {
         Cancel,
         Kill,
     ];
-    let model = FakeModel::start(
-        (0..events.len() * 6 + 6).map(|_| fake::anthropic_turn(&["ok"], &[], Tokens::default())).collect(),
-    );
+    let model = FakeModel::start((0..600).map(|_| fake::anthropic_turn(&["ok"], &[], Tokens::default())).collect());
     let dir = std::env::temp_dir().join(format!("cs-ledger-{}", uuid::Uuid::new_v4()));
     for job in [false, true] {
         for moment in [Running, Finished, Told] {
@@ -154,10 +171,10 @@ fn each_ending_in_the_provider_request_once() {
                 let mut lost = false;
                 match event {
                     ReusedIds => {
-                        // Undo the launch itself. The next turn reuses both provider IDs.
+                        // Undo the launch itself; the user confirms it with the message that
+                        // follows, as the window sends it. The next turn reuses both provider IDs.
                         s.stage_undo(&first_id, false).unwrap();
-                        s.commit_undo().unwrap();
-                        store.append(Message::user().with_text("again").with_generated_id_if_missing()).unwrap();
+                        confirmed(&s, "again", &model);
                         store.append(launch).unwrap();
                         let newer = ledger.fixture(job);
                         store.append(response("launch", newer.id())).unwrap();
@@ -181,7 +198,7 @@ fn each_ending_in_the_provider_request_once() {
                     FailedModel => {
                         let mut invalid = config("other");
                         invalid.api_key = Secret::new("provider");
-                        assert!(s.reopen_file(invalid, Arc::new(|| ())).is_err());
+                        assert!(s.reopen_file(invalid, Arc::new(|| ()), None).is_err());
                         assert_eq!(s.inner.has_news(), moment == Finished, "{case}");
                         if moment == Finished && job {
                             s.compact("summary", s.version()).unwrap();
@@ -240,7 +257,7 @@ fn each_ending_in_the_provider_request_once() {
                         if event == Model {
                             let mut config = s.inner.config.clone();
                             config.model = "other".into();
-                            s = s.reopen_file(config, Arc::new(|| ())).unwrap();
+                            s = s.reopen_file(config, Arc::new(|| ()), None).unwrap();
                         } else {
                             drop(s);
                             s = open("source", "sonnet");
@@ -250,8 +267,10 @@ fn each_ending_in_the_provider_request_once() {
                             if event == Model {
                                 s.compact("summary", s.version()).unwrap();
                             } else {
+                                // The user confirms the second boundary with the message after it:
+                                // the end is told again with it, once.
                                 s.stage_undo(&cut, false).unwrap();
-                                s.commit_undo().unwrap();
+                                assert!(confirmed(&s, "again", &model), "{case}");
                             }
                         }
                     }
@@ -292,7 +311,9 @@ fn each_ending_in_the_provider_request_once() {
                         }
                         s.stage_undo(&cut, false).unwrap();
                         if event == Undo {
-                            s.commit_undo().unwrap();
+                            // Confirmed with the message after it: an end that is there to tell
+                            // is told again with it, once; one still running is told later.
+                            assert_eq!(confirmed(&s, "again", &model), moment != Running, "{case}");
                         } else {
                             s.redo(false).unwrap();
                         }
@@ -320,7 +341,7 @@ fn each_ending_in_the_provider_request_once() {
                             broken(Some("replace"));
                         }
                         if moment != Told {
-                            assert!(s.reopen_file(config("other"), Arc::new(|| ())).is_err(), "{case}");
+                            assert!(s.reopen_file(config("other"), Arc::new(|| ()), None).is_err(), "{case}");
                             assert!(s.handover_to(basis, &open("failed", "sonnet")).is_err(), "{case}");
                         }
                         assert!(s.compact("summary", s.version()).is_err(), "{case}");
@@ -336,7 +357,7 @@ fn each_ending_in_the_provider_request_once() {
                     }
                     Kill | Cancel => {
                         if job && event == Cancel {
-                            ledger.cancelled("w", "job_1");
+                            ledger.cancelled("w", 0, "job_1");
                         } else {
                             ledger.terminate(&b);
                         }
@@ -448,7 +469,8 @@ fn a_reader_refreshes_the_ledger_only_after_taking_the_writer() {
     finish(ledger, &b);
     assert!(reader.settle().is_err());
     drop(owner);
-    assert!(reader.try_take_writer().unwrap());
+    assert!(matches!(reader.prepare_action(), Err(ActionError::Changed(_))));
+    assert!(!reader.prepare_action().unwrap());
     reader.compact("summary", reader.version()).unwrap();
     assert_eq!(reader.conversation().last().unwrap().as_concat_text().matches("REPORT_END").count(), 1);
 }
@@ -490,7 +512,7 @@ fn command_previews_survive_eviction_memory_only_capture_and_close() {
         if !memory_only {
             std::fs::remove_file(log).unwrap();
         }
-        assert!(reader.try_take_writer().unwrap());
+        assert!(reader.take_writer(&mut reader.inner.state.lock().unwrap()).unwrap());
         reader.send("Continue");
         let deadline = Instant::now() + Duration::from_secs(20);
         while reader.is_running() {
@@ -633,7 +655,7 @@ fn endpoint_replacement_and_restart_never_replay_an_old_output_key() {
         work.finish(Ending::Exit(0), &Arc::downgrade(&cx.shells));
         drop(work);
         config.api_key = Secret::new("synthetic-new-endpoint-key");
-        let changed = owner.reopen_file(config.clone(), wake.clone()).unwrap();
+        let changed = owner.reopen_file(config.clone(), wake.clone(), None).unwrap();
         let read = json!({"file_path": log});
         let text = Read.call(changed.inner.tools.context(), read.as_object().unwrap()).unwrap();
         assert!(text.contains("fixture-output") && !text.contains(old_key));
@@ -755,8 +777,9 @@ fn a_running_handover_preserves_only_unread_command_output_after_reopen() {
 #[test]
 fn child_runs_keep_their_own_ids_when_a_tool_call_is_reused() {
     let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start((0..8).map(|_| fake::anthropic_turn(&["ok"], &[], Tokens::default())).collect());
     let open = || {
-        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "test");
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "test");
         config.cwd = dir.path().to_owned();
         config.claude_home = None;
         Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap()
@@ -781,9 +804,9 @@ fn child_runs_keep_their_own_ids_when_a_tool_call_is_reused() {
         let cut = prompt.id.clone().unwrap();
         store.append(prompt).unwrap();
         start(&old);
+        // The user confirms the undo with the message that follows it, as the window sends it.
         s.stage_undo(&cut, false).unwrap();
-        s.commit_undo().unwrap();
-        store.append(Message::user().with_text("second")).unwrap();
+        confirmed(&s, "second", &model);
         start(&new);
         s.settle().unwrap();
     }

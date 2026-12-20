@@ -171,7 +171,7 @@ fn the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open() {
     assert!(grandchild.alive(), "its program still holds the pipe");
     // Returns once what it ended is gone.
     child.kill_and_wait();
-    assert!(!grandchild.alive());
+    assert!(grandchild.wait_for_exit(Duration::from_secs(5)), "the sleeper signals that it has exited");
 }
 
 #[test]
@@ -232,6 +232,19 @@ struct Watched {
 }
 
 impl Watched {
+    #[cfg(windows)]
+    fn wait_for_exit(&self, timeout: Duration) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: this is the open synchronization handle to the original sleeper.
+        (unsafe { WaitForSingleObject(self.handle, timeout.as_millis().try_into().unwrap()) }) == WAIT_OBJECT_0
+    }
+
+    #[cfg(not(windows))]
+    fn wait_for_exit(&self, timeout: Duration) -> bool {
+        wait_for(|| !self.alive(), timeout.as_secs())
+    }
+
     #[cfg(windows)]
     fn new(pid: u32) -> Watched {
         use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};

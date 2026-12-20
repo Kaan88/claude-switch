@@ -78,7 +78,7 @@ fn a_session_reopens_where_it_was() {
         idle(&s, &wake);
         s.conversation()
     };
-    assert_eq!(before.len(), 2);
+    assert_eq!(before.len(), 3, "the prompt, the note of the date and branch, the answer");
     let (s, wake) = session(&model, &file);
     assert_eq!(json(&s.conversation()), json(&before));
     // It goes on from there: the second request carries the first turn.
@@ -93,7 +93,7 @@ fn a_session_reopens_where_it_was() {
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-        .filter(|record| record["type"] == "user" || record["type"] == "assistant")
+        .filter(|record| record["uuid"].is_string())
         .collect();
     let first_answer = lines.iter().find(|l| l["type"] == "assistant").unwrap();
     assert_eq!(first_answer["message"]["usage"]["cache_read_input_tokens"], 800);
@@ -136,12 +136,12 @@ fn a_last_line_cut_short_is_dropped_not_fatal() {
     std::fs::write(&file, &bytes).unwrap();
     let (history, conversation) =
         History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
-    assert_eq!(conversation.len(), 2);
+    assert_eq!(conversation.len(), 3, "the prompt, its note and the answer");
     // The next record starts on a line of its own.
     history.message(&Message::user().with_text("after").with_generated_id_if_missing(), None).unwrap();
     drop(history);
     let (_, again) = History::open(&file, "sess-1", Path::new("/w"), "sonnet", Default::default()).unwrap();
-    assert_eq!(again.len(), 3);
+    assert_eq!(again.len(), 4);
 }
 
 fn tool_turn(history: &History) {
@@ -201,7 +201,7 @@ fn changing_models_transfers_the_file_writer() {
     let wake = Arc::new(move || {
         let _ = tx.send(());
     });
-    let new = old.reopen_file(config, wake).unwrap();
+    let new = old.reopen_file(config, wake, None).unwrap();
     old.send("must stay closed");
     new.send("use the new writer");
     idle(&new, &rx);
@@ -395,12 +395,12 @@ fn picture_history_follows_custom_and_catalogue_model_support() {
 
     let mut alias = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet[1m]");
     alias.cwd = dir.0.clone();
-    let session = session.reopen_file(alias.clone(), wake.clone()).unwrap();
+    let session = session.reopen_file(alias.clone(), wake.clone(), None).unwrap();
     session.send("Continue with the gateway alias.");
     idle(&session, &rx);
     assert_eq!(model.model_requests()[2].json().to_string().matches("\"type\":\"image\"").count(), 2);
     alias.catalogue_provider = Some("anthropic".into());
-    let session = session.reopen_file(alias, wake.clone()).unwrap();
+    let session = session.reopen_file(alias, wake.clone(), None).unwrap();
     session.send("Continue with the catalogue provider.");
     idle(&session, &rx);
     let catalogue = model.model_requests()[3].json().to_string();
@@ -410,8 +410,8 @@ fn picture_history_follows_custom_and_catalogue_model_support() {
     // The fake endpoint accepts a catalogue fixture with an explicit text-only input modality.
     let mut words = Config::new(Format::OpenAi, &model.url, Secret::new("k"), "text-embedding-3-small");
     words.cwd = dir.0.clone();
-    assert_eq!(claude_switch_agent::probe::takes_pictures(words.format, &words.model), Some(false));
-    let session = session.reopen_file(words, wake).unwrap();
+    assert_eq!(claude_switch_agent::probe::takes_pictures(words.catalogue(), &words.model), Some(false));
+    let session = session.reopen_file(words, wake, None).unwrap();
     session.send("Keep going.");
     idle(&session, &rx);
     let after = model.model_requests()[4].json().to_string();

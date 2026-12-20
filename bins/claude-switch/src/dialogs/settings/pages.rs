@@ -1372,13 +1372,15 @@ mod tests {
     #[test]
     fn the_native_agent_page_fits_at_every_width() {
         use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
-        let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from);
         let mut gfx = Gfx::new();
-        let index = pages().iter().position(|(n, _)| *n == super::super::native_page::NATIVE_AGENT).unwrap();
         for dark in [true, false] {
             let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
-            let model =
-                |id: &str, w: Option<u64>| NativeModel { id: id.into(), context_window: w, efforts: Vec::new() };
+            let model = |id: &str, w: Option<u64>| NativeModel {
+                id: id.into(),
+                context_window: w,
+                manual_window: false,
+                efforts: Vec::new(),
+            };
             st.config.native_agent.endpoints = vec![
                 Endpoint {
                     name: "Claude".into(),
@@ -1388,6 +1390,7 @@ mod tests {
                     chatgpt: false,
                     models: vec![model("sonnet[1m]", Some(1_000_000)), model("opus", None)],
                     cold_minutes: None,
+                    provider: None,
                 },
                 Endpoint {
                     name: "GPT".into(),
@@ -1397,40 +1400,95 @@ mod tests {
                     chatgpt: false,
                     models: vec![model("gpt-6.2-sol", None)],
                     cold_minutes: Some(55),
+                    provider: None,
                 },
             ];
             super::super::native_page::type_key_for_pictures(&mut st, "Claude", "sk-never-drawn");
-            for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
-                let win = Rect::new(0.0, 0.0, w, h);
-                let mut bmp = Bitmap::new(w as u32, h as u32);
-                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-                let mut page = Settings::new(&st, index);
-                let mut anim = Animator::new();
-                anim.begin_frame(Instant::now());
-                page.draw(&mut p, &st, win, 1.0, &mut anim);
-                for (row, item) in page.form.rows().iter().enumerate() {
-                    let (label, help) = match item {
-                        Row::Toggle { label, help, .. }
-                        | Row::Choice { label, help, .. }
-                        | Row::Text { label, help, .. } => (label.as_str(), help.as_str()),
-                        Row::Action { label, .. } => (label.as_str(), ""),
-                        _ => continue,
-                    };
-                    let control = page.form.control_rect(row);
-                    let room = (control.x - page.form.rect_of_row(row).x - 28.0).max(40.0);
-                    assert!(p.measure(Face::Ui, 13.5, label) <= room, "{w}: {label}");
-                    assert!(p.measure(Face::Ui, 11.5, help) <= room, "{w}: {label}: {help} (room {room})");
+            let theme = if dark { "dark" } else { "light" };
+            native_page_fits(&mut gfx, &mut st, &format!("native-agent-{theme}"), 5);
+        }
+    }
+
+    /// Draws Settings › Native agent at the narrowest and a wide window: every label and help line
+    /// fits beside its control. With `CS_SETTINGS_SHOTS` set, each scroll step is saved there.
+    fn native_page_fits(gfx: &mut Gfx, st: &mut AppState, name: &str, steps: usize) {
+        super::super::native_page::load(st);
+        let shots = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from);
+        let index = pages().iter().position(|(n, _)| *n == super::super::native_page::NATIVE_AGENT).unwrap();
+        for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
+            let win = Rect::new(0.0, 0.0, w, h);
+            let mut bmp = Bitmap::new(w as u32, h as u32);
+            let mut p = Painter::new(&mut bmp, gfx, 1.0);
+            let mut page = Settings::new(st, index);
+            let mut anim = Animator::new();
+            anim.begin_frame(Instant::now());
+            page.draw(&mut p, st, win, 1.0, &mut anim);
+            for (row, item) in page.form.rows().iter().enumerate() {
+                let (label, help) = match item {
+                    Row::Toggle { label, help, .. }
+                    | Row::Choice { label, help, .. }
+                    | Row::Text { label, help, .. } => (label.as_str(), help.as_str()),
+                    Row::Action { label, .. } => (label.as_str(), ""),
+                    _ => continue,
+                };
+                let control = page.form.control_rect(row);
+                if let (Row::Text { value, .. }, true) = (item, control.w == 0.0) {
+                    // Read only: the value beside its label, both whole.
+                    let both = p.measure(Face::Ui, 13.5, label) + p.measure(Face::Ui, 13.0, value) + 12.0;
+                    let room = page.form.rect_of_row(row).w - 28.0;
+                    assert!(both <= room, "{w}: {label}: {value} ({both} in {room})");
+                    continue;
                 }
-                let theme = if dark { "dark" } else { "light" };
-                for step in 0..5 {
-                    if let Some(dir) = &shots {
-                        page.draw(&mut p, &st, win, 1.0, &mut anim);
-                        p.bmp.write_png(&dir.join(format!("native-agent-{theme}-{w}-{step}.png"))).unwrap();
-                    }
-                    let card = page.form.rect();
-                    page.form.wheel(card.cx(), card.cy(), 400.0);
-                }
+                let room = (control.x - page.form.rect_of_row(row).x - 28.0).max(40.0);
+                assert!(p.measure(Face::Ui, 13.5, label) <= room, "{w}: {label}");
+                assert!(p.measure(Face::Ui, 11.5, help) <= room, "{w}: {label}: {help} (room {room})");
             }
+            for step in 0..steps {
+                if let Some(dir) = &shots {
+                    page.draw(&mut p, st, win, 1.0, &mut anim);
+                    p.bmp.write_png(&dir.join(format!("{name}-{w}-{step}.png"))).unwrap();
+                }
+                let card = page.form.rect();
+                page.form.wheel(card.cx(), card.cy(), 400.0);
+            }
+        }
+    }
+
+    /// The form for a new provider, as each kind asks for things, and endpoints on providers.
+    #[test]
+    fn the_provider_forms_fit_at_every_width() {
+        use super::super::native_providers::pick_for_pictures;
+        use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel, Provider};
+        let mut gfx = Gfx::new();
+        for dark in [true, false] {
+            let theme = if dark { "dark" } else { "light" };
+            for provider in ["Groq", "LM Studio", "Azure AI Foundry", "AI/ML API", "Snowflake Cortex", "ChatGPT plan"] {
+                let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+                pick_for_pictures(&mut st, provider);
+                let name = provider.to_lowercase().replace([' ', '/'], "-");
+                native_page_fits(&mut gfx, &mut st, &format!("provider-{name}-{theme}"), 1);
+            }
+            let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+            for (name, id, url) in [
+                ("Fireworks AI", "fireworks-ai", "https://api.fireworks.ai/inference/v1/chat/completions"),
+                ("Work", "zai", "https://api.z.ai/api/anthropic"),
+                ("New", "from-the-future", ""),
+            ] {
+                st.config.native_agent.add_endpoint(Endpoint {
+                    name: name.into(),
+                    format: NativeFormat::Provider,
+                    base_url: url.into(),
+                    models: vec![NativeModel {
+                        id: "glm-5".into(),
+                        context_window: Some(200_000),
+                        manual_window: true,
+                        efforts: Vec::new(),
+                    }],
+                    provider: Some(Provider { id: id.into(), ..Provider::default() }),
+                    ..Endpoint::default()
+                });
+            }
+            native_page_fits(&mut gfx, &mut st, &format!("provider-endpoints-{theme}"), 3);
         }
     }
 }

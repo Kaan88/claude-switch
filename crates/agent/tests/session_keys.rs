@@ -1,0 +1,267 @@
+//! A session's key: read through the loader of the endpoint the tab is on, changed together with
+//! the client and with what keeps every key used out of the file, and never another endpoint's.
+//! The window's part, and a fork's, is in the window's own tests (`native_chat_tab::keys`).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
+use claude_switch_agent::{Config, End, Event, Format, KeyLoader, Secret, Session};
+use serde_json::json;
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("cs-agent-session-keys-{name}-{}", uuid::Uuid::new_v4().simple()));
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn woke() -> (Arc<dyn Fn() + Send + Sync>, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    (wake, rx)
+}
+
+fn until_idle(s: &Session, wake: &mpsc::Receiver<()>) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut all = Vec::new();
+    loop {
+        all.extend(s.drain());
+        if all.iter().any(|e| matches!(e, Event::Idle(_))) && !s.is_running() {
+            all.extend(s.drain());
+            return all;
+        }
+        assert!(Instant::now() < deadline, "{all:?}");
+        let _ = wake.recv_timeout(Duration::from_millis(50));
+    }
+}
+
+fn said(text: &str) -> fake::Reply {
+    fake::anthropic_turn(&[text], &[], Tokens::default())
+}
+
+type Current = Arc<Mutex<&'static str>>;
+
+/// A loader for the saved key `current` holds, as often as it is asked; the test changes `current`
+/// when it replaces the key.
+fn loader(current: Current) -> (KeyLoader, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let load: KeyLoader = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(Secret::new(*current.lock().unwrap()))
+    });
+    (load, reads)
+}
+
+/// Replaces the saved key a session reads: its flag set, as the window sets it after a save.
+fn replace(s: &Session, current: &Current, key: &'static str) {
+    *current.lock().unwrap() = key;
+    s.key_change_flag().store(true, Ordering::Release);
+}
+
+fn config(url: &str, dir: &std::path::Path) -> Config {
+    let mut c = Config::new(Format::Anthropic, url, Secret::default(), "sonnet");
+    c.cwd = dir.to_path_buf();
+    c.system_prompt = "Test.".into();
+    c.claude_home = None;
+    c
+}
+
+fn keys_sent(server: &FakeModel) -> Vec<Option<String>> {
+    server.model_requests().iter().map(|r| r.header("x-api-key").map(str::to_owned)).collect()
+}
+
+/// Every file of the folder, as text.
+fn texts(dir: &std::path::Path) -> Vec<String> {
+    fn read(dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                read(&path, out);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                out.push(text);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    read(dir, &mut out);
+    out
+}
+
+/// Long enough to be looked for in a file, and words no record uses.
+const A1: &str = "sk-key-of-a-00000001";
+const B1: &str = "sk-key-of-b-00000002";
+const B2: &str = "sk-key-of-b-00000003";
+
+/// The picker moves a tab from endpoint A to endpoint B: the session reopened on B reads B's key,
+/// on its first turn and after a key was replaced, and never A's.
+#[test]
+fn a_session_reopened_on_another_endpoint_takes_that_endpoints_key() {
+    let dir = Dir::new("switch");
+    let file = dir.0.join("s.jsonl");
+    let a = FakeModel::start(Vec::new());
+    let b = FakeModel::start(vec![said("B one."), said("B two.")]);
+    let (current_a, current_b) = (Arc::new(Mutex::new(A1)), Arc::new(Mutex::new(B1)));
+    let (load_a, reads_a) = loader(current_a.clone());
+    let (load_b, reads_b) = loader(current_b.clone());
+    let (wake, told) = woke();
+    let on_a = Session::open_tab("s".into(), config(&a.url, &dir.0), Some(&file), wake.clone(), Some(load_a)).unwrap();
+    assert_eq!(
+        (reads_a.load(Ordering::SeqCst), reads_b.load(Ordering::SeqCst)),
+        (0, 0),
+        "nothing read on the window thread"
+    );
+
+    let on_b = on_a.reopen_file(config(&b.url, &dir.0), wake.clone(), Some(load_b)).unwrap();
+    drop(on_a);
+    on_b.send("To B");
+    let events = until_idle(&on_b, &told);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    assert!(a.requests().is_empty(), "A is not asked any more");
+    assert_eq!(keys_sent(&b), [Some(B1.to_owned())]);
+
+    // B's saved key was replaced: the next request takes the new one, still never A's.
+    replace(&on_b, &current_b, B2);
+    on_b.send("To B again");
+    let events = until_idle(&on_b, &told);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    assert_eq!(keys_sent(&b), [Some(B1.to_owned()), Some(B2.to_owned())]);
+    assert_eq!(reads_a.load(Ordering::SeqCst), 0, "A's key was never read for B");
+    assert!(texts(&dir.0).iter().all(|t| !t.contains("sk-key-of")), "no key in the session file");
+}
+
+/// A key is kept out of the file before the first request can carry it, and a key used before
+/// stays out after it is replaced.
+#[test]
+fn every_key_a_session_uses_stays_out_of_its_file() {
+    let (first, second) = ("sk-first-key-00000001", "sk-second-key-000002");
+    let dir = Dir::new("redact");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![
+        said(&format!("The endpoint said {first}.")),
+        said(&format!("The file had {first} and now {second}.")),
+    ]);
+    let current = Arc::new(Mutex::new(first));
+    let (load, _) = loader(current.clone());
+    let (wake, told) = woke();
+    let s = Session::open_tab("s".into(), config(&model.url, &dir.0), Some(&file), wake, Some(load)).unwrap();
+    s.send("One");
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains(first) && text.contains("[key removed]"), "the first key: {text}");
+
+    replace(&s, &current, second);
+    s.send("Two");
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains(first) && !text.contains(second), "both keys: {text}");
+    assert_eq!(
+        keys_sent(&model),
+        [Some(first.to_owned()), Some(second.to_owned())],
+        "the second turn carries the new key"
+    );
+}
+
+/// A tab opened while its key is still being saved sends nothing until the key is there, and
+/// then keeps it out of the file like any other.
+#[test]
+fn a_tab_opened_during_a_key_save_waits_and_then_keeps_the_key_out() {
+    let key = "sk-saved-later-000001";
+    let dir = Dir::new("pending");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![said(&format!("Done with {key}."))]);
+    let ready = Arc::new(AtomicBool::new(false));
+    let load: KeyLoader = {
+        let ready = ready.clone();
+        Arc::new(move || {
+            if ready.load(Ordering::SeqCst) { Ok(Secret::new(key)) } else { Err("A save is in progress.".to_owned()) }
+        })
+    };
+    let (wake, told) = woke();
+    let s = Session::open_tab("s".into(), config(&model.url, &dir.0), Some(&file), wake, Some(load)).unwrap();
+    s.send("Too soon");
+    let events = until_idle(&s, &told);
+    assert!(
+        matches!(events.last(), Some(Event::Idle(End::Failed { message, .. })) if message.contains("save is in progress")),
+        "{events:?}"
+    );
+    assert!(model.requests().is_empty(), "nothing is sent without the key");
+    ready.store(true, Ordering::SeqCst);
+    s.send("Now");
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(keys_sent(&model), [Some(key.to_owned())]);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(key));
+}
+
+/// A side question, a title and a subagent are requests of the same tab: each carries the key in
+/// use, the new one after a replacement, and no other. A subagent started after the replacement
+/// keeps the old key out of its own file too, as its parent does.
+#[test]
+fn a_side_question_a_title_and_a_subagent_carry_the_key_in_use() {
+    let dir = Dir::new("callers");
+    let file = dir.0.join("s.jsonl");
+    let first_child = Call("call_1", "Task", json!({"description": "Child", "prompt": "Reply", "model": "other"}));
+    let second_child = Call(
+        "call_2",
+        "Task",
+        json!({"description": "Child", "prompt": format!("The old key was {B1}"), "model": "other"}),
+    );
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[first_child], Tokens::default()),
+        said("Child one."),
+        said("Parent one."),
+        said("Title: \"Keys\""),
+        said("Side."),
+        fake::anthropic_turn(&[], &[second_child], Tokens::default()),
+        said(&format!("Child two, told of {B1}.")),
+        said("Parent two."),
+        said("Side again."),
+    ]);
+    let current = Arc::new(Mutex::new(B1));
+    let (load, _) = loader(current.clone());
+    let (wake, told) = woke();
+    let mut c = config(&model.url, &dir.0);
+    c.subagent_models = vec!["other".into()];
+    let s = Session::open_tab("s".into(), c, Some(&file), wake, Some(load)).unwrap();
+    s.send("Ask a child");
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    s.name_itself();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while s.drain().into_iter().all(|e| !matches!(e, Event::Title(_))) {
+        assert!(Instant::now() < deadline, "the title did not come");
+        let _ = told.recv_timeout(Duration::from_millis(20));
+    }
+    assert_eq!(s.side_question("Which?".into()).run().unwrap().text, "Side.");
+    // The turn, the child, the turn's end, the title, the side question.
+    assert_eq!(keys_sent(&model), vec![Some(B1.to_owned()); 5]);
+
+    replace(&s, &current, B2);
+    s.send("Ask another child");
+    assert!(matches!(until_idle(&s, &told).last(), Some(Event::Idle(End::Done))));
+    assert_eq!(s.side_question("Which?".into()).run().unwrap().text, "Side again.");
+    let all: Vec<Option<String>> = [B1, B1, B1, B1, B1, B2, B2, B2, B2].iter().map(|k| Some((*k).to_owned())).collect();
+    assert_eq!(keys_sent(&model), all);
+    let files = texts(&dir.0);
+    assert!(files.len() >= 3, "a parent's file and two children's: {}", files.len());
+    for text in &files {
+        assert!(!text.contains(B1) && !text.contains(B2), "a key in a file: {text}");
+    }
+    assert!(
+        files.iter().any(|t| t.contains("The old key was [key removed]")),
+        "the child's file keeps its parent's old key out too"
+    );
+}

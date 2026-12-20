@@ -5,6 +5,9 @@
 
 use std::io;
 
+mod native;
+pub use native::{bind_endpoints, finish_removals, queue_remove, read_at, read_unbound, remove_queued, save_at};
+
 /// The credential store's name for an endpoint's key.
 pub fn target(endpoint: &str) -> String {
     format!("Claude Switch native agent/{endpoint}")
@@ -270,19 +273,28 @@ mod imp {
         if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
-    pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
-        let target = wide(target);
+    fn credential<T>(target: &[u16], inspect: impl FnOnce(&CREDENTIALW) -> T) -> io::Result<Option<T>> {
         let mut found: *mut CREDENTIALW = std::ptr::null_mut();
         // SAFETY: CredReadW fills `found` with a buffer freed by CredFree below.
         unsafe {
             if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) == 0 {
                 return if GetLastError() == ERROR_NOT_FOUND { Ok(None) } else { Err(io::Error::last_os_error()) };
             }
-            let cred = &*found;
-            let bytes = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize).to_vec();
+            let value = inspect(&*found);
             CredFree(found as *const _);
-            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+            Ok(Some(value))
         }
+    }
+
+    pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
+        credential(&wide(target), |cred| {
+            if cred.CredentialBlobSize == 0 {
+                return String::new();
+            }
+            // SAFETY: CredReadW returned this blob and its size; it lives for the callback.
+            let bytes = unsafe { std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize) };
+            String::from_utf8_lossy(bytes).into_owned()
+        })
     }
 
     pub fn remove(_roots: &crate::Roots, target: &str) -> io::Result<()> {
@@ -293,7 +305,110 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
         }
+        // The same target and generic type identify one credential. Confirm absence before
+        // clearing the caller's pending removal, without reading the credential blob.
+        confirm_removal(|| Ok(credential(&target, |_| ())?.is_some()), std::time::Duration::from_millis(300))
+    }
+
+    pub(super) fn confirm_removal(
+        mut present: impl FnMut() -> io::Result<bool>,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        while present()? {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::other("Credential Manager still reports the removed key."));
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(15)));
+        }
         Ok(())
+    }
+}
+
+/// For the tests of every crate that reach the credential store.
+///
+/// On Windows and macOS the store is the user's own (Credential Manager, the login Keychain),
+/// whatever `Roots` says. So a test saves through a [`testing::Keys`]: under names made by the
+/// guard, which no other test and no user has (a name of the test's own could be a real
+/// endpoint's, and parallel tests under one name overwrite each other's key), and the guard
+/// removes every entry it made when it drops, also after a panic.
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The keys a test saves, under names of this guard's own.
+    pub struct Keys {
+        roots: crate::Roots,
+        own: String,
+        made: Mutex<BTreeSet<String>>,
+    }
+
+    static MADE: AtomicU64 = AtomicU64::new(0);
+
+    impl Keys {
+        pub fn new(roots: &crate::Roots) -> Self {
+            let own = format!("test {} {}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed));
+            Self { roots: roots.clone(), own, made: Mutex::new(BTreeSet::new()) }
+        }
+
+        /// The name of the endpoint `short` stands for in this test.
+        pub fn endpoint(&self, short: &str) -> String {
+            format!("{} {short}", self.own)
+        }
+
+        fn mark(&self, short: &str) -> String {
+            let name = self.endpoint(short);
+            self.made.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone());
+            name
+        }
+
+        pub fn save_at(&self, short: &str, origin: Option<&str>, key: &str) -> io::Result<()> {
+            super::save_at(&self.roots, &self.mark(short), origin, key)
+        }
+
+        pub fn save(&self, short: &str, key: &str) -> io::Result<()> {
+            super::save(&self.roots, &self.mark(short), key)
+        }
+
+        pub fn save_long(&self, short: &str, value: &str) -> io::Result<()> {
+            super::save_long(&self.roots, &self.mark(short), value)
+        }
+
+        pub fn queue_remove(&self, short: &str) -> io::Result<()> {
+            super::queue_remove(&self.roots, &self.mark(short))
+        }
+
+        pub fn remove_queued(&self, short: &str) -> io::Result<()> {
+            super::remove_queued(&self.roots, &self.mark(short))
+        }
+
+        pub fn read_at(&self, short: &str, origin: &str) -> io::Result<Option<String>> {
+            super::read_at(&self.roots, &self.endpoint(short), origin)
+        }
+
+        pub fn read(&self, short: &str) -> io::Result<Option<String>> {
+            super::read(&self.roots, &self.endpoint(short))
+        }
+
+        pub fn read_long(&self, short: &str) -> io::Result<Option<String>> {
+            super::read_long(&self.roots, &self.endpoint(short))
+        }
+    }
+
+    impl Drop for Keys {
+        fn drop(&mut self) {
+            let made = std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()));
+            for name in made {
+                // Whether or not a removal of it waited: the entry is gone.
+                let _ = super::queue_remove(&self.roots, &name);
+                let _ = super::remove_queued(&self.roots, &name);
+                let _ = super::remove_long(&self.roots, &name);
+            }
+        }
     }
 }
 
@@ -318,17 +433,63 @@ mod tests {
         assert!(!std::fs::read_to_string(roots.config_file()).unwrap_or_default().contains("sk-"));
     }
 
-    /// The runner has Credential Manager: a real save, read and remove under a test-only name.
+    /// The runner has Credential Manager: a real save, read and remove under a test's name.
     #[cfg(windows)]
     #[test]
     fn a_key_is_saved_read_and_removed_in_credential_manager() {
         let t = crate::util::testing::TempDir::new("native-keys");
         let roots = t.roots();
-        let name = format!("test-{}", std::process::id());
-        super::save(&roots, &name, "sk-win").unwrap();
-        assert_eq!(super::read(&roots, &name).unwrap().as_deref(), Some("sk-win"));
-        super::remove(&roots, &name).unwrap();
-        assert_eq!(super::read(&roots, &name).unwrap(), None);
+        let keys = super::testing::Keys::new(&roots);
+        keys.save("A", "sk-win").unwrap();
+        assert_eq!(keys.read("A").unwrap().as_deref(), Some("sk-win"));
+        keys.queue_remove("A").unwrap();
+        keys.remove_queued("A").unwrap();
+        assert_eq!(keys.read("A").unwrap(), None);
+    }
+
+    /// A test's keys are under names of its guard's own, never one another's, and are gone when
+    /// the guard drops: after its last use, and after a panic. Long values too.
+    #[test]
+    fn a_guard_keeps_its_own_names_and_removes_every_entry_when_it_drops() {
+        let t = crate::util::testing::TempDir::new("native-keys-guard");
+        let roots = t.roots();
+        let first = super::testing::Keys::new(&roots);
+        let second = super::testing::Keys::new(&roots);
+        assert_ne!(first.endpoint("A"), second.endpoint("A"), "two guards, two names");
+        assert!(first.endpoint("A").starts_with("test "), "{}", first.endpoint("A"));
+        first.save_at("A", Some("https://a.invalid"), "sk-one").unwrap();
+        first.save_long("sign-in", "a-long-sign-in-value").unwrap();
+        assert_eq!(first.read_at("A", "https://a.invalid").unwrap().as_deref(), Some("sk-one"));
+        assert_eq!(first.read_long("sign-in").unwrap().as_deref(), Some("a-long-sign-in-value"));
+        let (key, long) = (first.endpoint("A"), first.endpoint("sign-in"));
+        drop(first);
+        assert_eq!(super::read(&roots, &key).unwrap(), None, "gone with the guard");
+        assert_eq!(super::read_long(&roots, &long).unwrap(), None, "the long value too");
+
+        // A test that panics with the guard alive: the entry goes all the same.
+        let saved = std::sync::Mutex::new(String::new());
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let keys = super::testing::Keys::new(&roots);
+            keys.save("B", "sk-two").unwrap();
+            *saved.lock().unwrap() = keys.endpoint("B");
+            panic!("the test failed with the guard alive");
+        }));
+        std::panic::set_hook(before);
+        assert!(kept.is_err());
+        assert_eq!(super::read(&roots, &saved.lock().unwrap()).unwrap(), None, "gone after the panic");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credential_removal_requires_the_key_to_disappear() {
+        use std::time::Duration;
+
+        let mut checks = [true, false].into_iter();
+        super::imp::confirm_removal(|| Ok(checks.next().unwrap()), Duration::from_millis(300)).unwrap();
+        assert!(checks.next().is_none(), "the delayed deletion must be checked again");
+        assert!(super::imp::confirm_removal(|| Ok(true), Duration::ZERO).is_err());
     }
 
     /// A value longer than one entry takes: kept in pieces, read whole, shrunk and removed.
@@ -337,7 +498,8 @@ mod tests {
     fn a_long_value_is_kept_in_pieces() {
         let t = crate::util::testing::TempDir::new("native-long");
         let roots = t.roots();
-        let name = format!("test-long-{}", std::process::id());
+        let guard = super::testing::Keys::new(&roots);
+        let name = guard.endpoint("long");
         assert_eq!(super::read_long(&roots, &name).unwrap(), None);
         let long: String = (0..5000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
         super::save_long(&roots, &name, &long).unwrap();

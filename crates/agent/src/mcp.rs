@@ -2,16 +2,15 @@
 //! session. Their tools join the session's as `mcp__<server>__<tool>`, as Claude Code names them,
 //! and every call asks first unless a rule allows it. The servers are started at the first model
 //! call and the list is then fixed for the session, so the tool list stays the same from turn to
-//! turn (the gateway keeps a conversation only while it does). A server that fails to start, or
+//! turn (the gateway keeps a conversation only while it does), and in order of name, whatever order
+//! the servers are named, start or list their tools in. A server that fails to start, or
 //! takes longer than the start limit, is left out and says why.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use oi_kit_agent::action_required_manager::ActionRequiredManager;
@@ -19,7 +18,6 @@ use oi_kit_agent::mcp::client::{
     ConnectContext, GooseMcpClientCapabilities, McpCallContext, McpClient, McpClientTrait,
 };
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
-use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +28,9 @@ use crate::tools::shells::{CALL_MOVED_LIMIT, MOVED, Shells, WILL_HEAR};
 pub const PREFIX: &str = "mcp__";
 const START_LIMIT: Duration = Duration::from_secs(30);
 const CALL_LIMIT: Duration = Duration::from_secs(600);
+/// How long a cancelled call may take to end. oi-kit ends it with a notice to the server and
+/// waits until that is written, which is for ever when the server stopped reading.
+const CANCEL_LIMIT: Duration = Duration::from_secs(5);
 /// How long a call may hold the turn before it moves to the background.
 const PATIENCE: Duration = Duration::from_secs(120);
 /// The bridge's tool that waits for a job.
@@ -70,52 +71,45 @@ pub struct ServerInfo {
     pub state: ServerState,
 }
 
+// A pending call holds the process even after its original pane closes.
+struct Connection {
+    // oi-kit binds its client to the session used for list_tools. Handover
+    // changes the conversation, but the transport keeps that identity.
+    session: String,
+    client: McpClient,
+    _process: Tree,
+    /// Its own, for as long as the process lives: background work and a call match on it, so
+    /// two servers under one name (the old one and its replacement) are never taken for each other.
+    id: u64,
+    /// Its transport ended, or it took no cancellation in time: nothing more can be asked of it.
+    dead: AtomicBool,
+}
+
+/// Gives every connection its own number.
+static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
+
+impl Connection {
+    /// Its process still runs and its transport did not end: a handover may share it.
+    fn alive(&self) -> bool {
+        !self.dead.load(Ordering::Acquire) && self._process.running()
+    }
+}
+
+/// Whether a failed call says its connection is over, so nothing more goes over it.
+fn ended(error: &rmcp::ServiceError) -> bool {
+    matches!(error, rmcp::ServiceError::TransportClosed | rmcp::ServiceError::TransportSend(_))
+}
+
+#[derive(Clone)]
 struct Server {
     spec: ServerSpec,
-    connection: Option<Arc<Connection>>,
     reconnect: Arc<tokio::sync::Mutex<()>>,
+    client: Option<Arc<Connection>>,
     /// Its tools under their own names.
     tools: Vec<Tool>,
     /// What the server says about using it (`initialize`), cut to `MAX_INSTRUCTIONS`.
     instructions: Option<String>,
     state: ServerState,
-}
-
-struct Connection {
-    client: McpClient,
-    process: Tree,
-    disconnected: Arc<AtomicBool>,
-}
-
-struct ServerOutput {
-    pipe: tokio::process::ChildStdout,
-    disconnected: Arc<AtomicBool>,
-}
-
-impl AsyncRead for ServerOutput {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let can_read = buf.remaining() != 0;
-        let result = Pin::new(&mut self.pipe).poll_read(cx, buf);
-        if matches!(&result, Poll::Ready(Err(_)))
-            || (matches!(&result, Poll::Ready(Ok(()))) && can_read && buf.filled().len() == before)
-        {
-            self.disconnected.store(true, Ordering::Release);
-        }
-        result
-    }
-}
-
-impl Drop for ServerOutput {
-    fn drop(&mut self) {
-        self.disconnected.store(true, Ordering::Release);
-    }
-}
-
-impl Connection {
-    fn is_live(&self) -> bool {
-        !self.disconnected.load(Ordering::Acquire) && !self.process.has_exited()
-    }
 }
 
 impl std::fmt::Debug for Mcp {
@@ -152,7 +146,7 @@ impl Mcp {
             .iter()
             .map(|s| Server {
                 spec: s.clone(),
-                connection: None,
+                client: None,
                 reconnect: Arc::default(),
                 tools: Vec::new(),
                 instructions: None,
@@ -187,44 +181,63 @@ impl Mcp {
             .collect()
     }
 
+    /// Before the first request, inherit only identical, live connections: one whose process
+    /// ended or whose transport is over would come back dead at every later handover.
+    pub(crate) fn inherit(&self, source: &Self) {
+        if self.cwd != source.cwd || self.env_remove != source.env_remove || self.started.initialized() {
+            return;
+        }
+        let old = source.servers.lock().unwrap().clone();
+        for server in self.servers.lock().unwrap().iter_mut() {
+            let live = |s: &&Server| s.spec == server.spec && s.client.as_ref().is_some_and(|c| c.alive());
+            if let Some(ready) = old.iter().find(live) {
+                *server = ready.clone();
+            }
+        }
+    }
+
     /// Starts every server once, together; later calls wait for the first.
     pub(crate) async fn start(&self) {
         self.started
             .get_or_init(|| async {
-                let mut seen = HashSet::new();
-                let starts = self.specs.iter().map(|spec| {
-                    let unique = seen.insert(tool_prefix(&spec.name));
-                    async move {
-                        if !unique {
-                            return Err("Another MCP server has the same tool name prefix.".into());
-                        }
-                        let result = tokio::time::timeout(
-                            START_LIMIT,
-                            discover(spec, &self.cwd, &self.session, &self.env_remove),
-                        )
-                        .await;
-                        match result {
-                            Ok(r) => r,
-                            Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
-                        }
-                    }
+                let pending: Vec<_> = self
+                    .servers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s.client.is_none())
+                    .map(|s| s.spec.clone())
+                    .collect();
+                let starts = pending.iter().map(|spec| async move {
+                    let result =
+                        tokio::time::timeout(START_LIMIT, connect(spec, &self.cwd, &self.session, &self.env_remove))
+                            .await;
+                    let result = match result {
+                        Ok(r) => r,
+                        Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
+                    };
+                    (spec.name.clone(), result)
                 });
                 let results = futures::future::join_all(starts).await;
                 {
                     let mut servers = self.servers.lock().unwrap();
-                    for (s, result) in servers.iter_mut().zip(results) {
+                    for (name, result) in results {
+                        let Some(s) = servers.iter_mut().find(|s| s.spec.name == name) else { continue };
                         match result {
-                            Ok((connection, tools, instructions)) => {
+                            Ok((client, tools, instructions)) => {
                                 s.state = ServerState::Ready { tools: tools.len() };
                                 s.instructions = instructions;
-                                s.connection = Some(Arc::new(connection));
+                                s.client = Some(client);
                                 s.tools = tools;
                             }
                             Err(why) => s.state = ServerState::Failed(why),
                         }
                     }
                 }
-                self.changed();
+                let notify = self.notify.lock().unwrap().clone();
+                if let Some(n) = notify {
+                    n();
+                }
             })
             .await;
     }
@@ -244,15 +257,16 @@ impl Mcp {
         let (old, spec) = {
             let mut servers = self.servers.lock().unwrap();
             let s = &mut servers[index];
-            if let Some(connection) = s.connection.as_ref().filter(|c| c.is_live()) {
+            if let Some(connection) = s.client.as_ref().filter(|c| c.alive()) {
                 return Ok(connection.clone());
             }
-            (s.connection.take(), s.spec.clone())
+            (s.client.clone(), s.spec.clone())
         };
         if let Some(old) = old {
-            old.process.end();
+            old._process.end();
         }
-        let attempt = tokio::time::timeout(START_LIMIT, connect(&spec, &self.cwd, &self.env_remove)).await;
+        let attempt =
+            tokio::time::timeout(START_LIMIT, transport(&spec, &self.cwd, &self.session, &self.env_remove)).await;
         let result = match attempt {
             Ok(result) => result,
             Err(_) => Err(format!("did not reconnect in {} seconds", START_LIMIT.as_secs())),
@@ -262,8 +276,7 @@ impl Mcp {
             let s = &mut servers[index];
             match result {
                 Ok(connection) => {
-                    let connection = Arc::new(connection);
-                    s.connection = Some(connection.clone());
+                    s.client = Some(connection.clone());
                     s.state = ServerState::Ready { tools: s.tools.len() };
                     Ok(connection)
                 }
@@ -277,21 +290,27 @@ impl Mcp {
         result
     }
 
-    /// The servers' tools under their session names. A server's own instructions go at the end
-    /// of its first tool's description, so the model reads them and the system prompt stays the
-    /// same.
-    pub(crate) fn tools(&self) -> Vec<Tool> {
+    /// The servers' tools under their session names, those that `offered` keeps. A server's own
+    /// instructions go at the end of the description of its first tool that is offered, so the
+    /// model reads them and the system prompt stays the same: on the first as listed they would
+    /// go with it whenever a subagent's list or the headless binary's exclusions held it back.
+    pub(crate) fn tools(&self, offered: impl Fn(&str) -> bool) -> Vec<Tool> {
         let servers = self.servers.lock().unwrap();
+        let mut by_name: Vec<&Server> = servers.iter().collect();
+        by_name.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
         let mut out = Vec::new();
-        for s in servers.iter() {
-            for (i, t) in s.tools.iter().enumerate() {
+        for s in by_name {
+            let mut told = false;
+            for t in s.tools.iter() {
                 let mut t = t.clone();
                 t.name = format!("{PREFIX}{}__{}", clean(&s.spec.name), t.name).into();
-                if i == 0
-                    && let Some(text) = &s.instructions
-                {
+                if !offered(&t.name) {
+                    continue;
+                }
+                if !told && let Some(text) = &s.instructions {
                     let own = t.description.as_deref().unwrap_or_default();
                     t.description = Some(format!("{own}\n\nHow to use the {} tools:\n{text}", s.spec.name).into());
+                    told = true;
                 }
                 out.push(t);
             }
@@ -301,12 +320,7 @@ impl Mcp {
 
     /// The session names of the tools that run without asking.
     pub fn quiet_names(specs: &[ServerSpec]) -> Vec<String> {
-        let mut seen = HashSet::new();
-        specs
-            .iter()
-            .filter(|s| seen.insert(tool_prefix(&s.name)))
-            .flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name))))
-            .collect()
+        specs.iter().flat_map(|s| s.quiet.iter().map(move |t| format!("{PREFIX}{}__{t}", clean(&s.name)))).collect()
     }
 
     /// Calls `name` (a session name) with `arguments`. With `shells`, a call that takes long moves
@@ -331,6 +345,7 @@ impl Mcp {
         let Some((index, tool, server, patience, jobs)) = found else {
             return CallToolResult::error(vec![ContentBlock::text(format!("No MCP tool named {name}."))]);
         };
+
         let input = serde_json::Value::Object(arguments.clone().unwrap_or_default());
         if jobs
             && tool == RESULT
@@ -339,15 +354,16 @@ impl Mcp {
         {
             return CallToolResult::success(vec![ContentBlock::text(answer)]);
         }
-        if let Some(id) = shells.and_then(|s| s.same_call(&server, &tool, &input)) {
+        let client = match self.connection(index).await {
+            Ok(c) => c,
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
+        };
+        let connection = client.id;
+        if let Some(id) = shells.and_then(|s| s.same_call(&server, connection, &tool, &input)) {
             return CallToolResult::success(vec![ContentBlock::text(format!(
                 "Not made again: the background already waits for this ({id}). {WILL_HEAR}"
             ))]);
         }
-        let client = match self.connection(index).await {
-            Ok(client) => client,
-            Err(why) => return CallToolResult::error(vec![ContentBlock::text(why)]),
-        };
         let (mut answer, cancel) = self.start_call(client.clone(), tool.clone(), arguments, call_id, None);
         let end = cancel.clone().drop_guard();
         let limit = if shells.is_some() { patience.unwrap_or(PATIENCE) } else { CALL_LIMIT };
@@ -356,7 +372,7 @@ impl Mcp {
             (Ok(result), Some(_)) if result.is_error == Some(true) => result,
             (Ok(mut result), Some(shells)) => {
                 if let ("cancel", Some(job)) = (tool.as_str(), input["job"].as_str()) {
-                    shells.cancelled(&server, job);
+                    shells.cancelled(&server, connection, job);
                 }
                 if jobs
                     && tool == "run"
@@ -371,7 +387,7 @@ impl Mcp {
                         None,
                     );
                     let answer = async move { crate::news::answer_text(&answer.await) };
-                    let id = shells.add_call(call_id, (server, RESULT.into(), wait), cancel, |_| answer);
+                    let id = shells.add_call(call_id, (server, RESULT.into(), wait), connection, cancel, |_| answer);
                     result.content.push(ContentBlock::text(format!(
                         "In this session you need not wait for the job with `result`: that {MOVED}{id}. {WILL_HEAR}"
                     )));
@@ -383,12 +399,11 @@ impl Mcp {
                 end.disarm();
                 // A bridge `run` that took long waits for its job once the answer names it, as
                 // one that answered in time does.
-                let after = (jobs && tool == "run")
-                    .then(|| (client, self.session.clone(), self.cwd.clone(), call_id.to_owned()));
+                let after = (jobs && tool == "run").then(|| (client, self.cwd.clone(), call_id.to_owned()));
                 let ledger = Arc::downgrade(shells);
-                let id = shells.add_call(call_id, (server, tool, input), cancel, move |work| async move {
+                let id = shells.add_call(call_id, (server, tool, input), connection, cancel, move |work| async move {
                     let (text, is_error) = crate::news::answer_text(&answer.await);
-                    let Some((client, session, cwd, call_id)) = after else { return (text, is_error) };
+                    let Some((client, cwd, call_id)) = after else { return (text, is_error) };
                     let Some(job) = (!is_error).then(|| crate::news::started_job(&text)).flatten() else {
                         return (text, is_error);
                     };
@@ -400,7 +415,6 @@ impl Mcp {
                         wait.as_object().cloned(),
                         &format!("{call_id}-wait"),
                         work.cancel_token(),
-                        &session,
                         &cwd,
                     );
                     crate::news::answer_text(&answer.await)
@@ -420,83 +434,74 @@ impl Mcp {
     /// A call under way, and what cancels it.
     fn start_call(
         &self,
-        connection: Arc<Connection>,
+        client: Arc<Connection>,
         tool: String,
         arguments: Option<JsonObject>,
         call_id: &str,
         parent: Option<CancellationToken>,
     ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
-        start_call(connection, tool, arguments, call_id, parent, &self.session, &self.cwd)
+        start_call(client, tool, arguments, call_id, parent, &self.cwd)
     }
 }
 
 /// A call under way, and what cancels it: a child of `parent` when background work owns it, so
 /// ending that work ends the call.
 fn start_call(
-    connection: Arc<Connection>,
+    client: Arc<Connection>,
     tool: String,
     arguments: Option<JsonObject>,
     call_id: &str,
     parent: Option<CancellationToken>,
-    session: &str,
     cwd: &std::path::Path,
 ) -> (futures::future::BoxFuture<'static, CallToolResult>, CancellationToken) {
-    let cx = McpCallContext::new(session.to_owned(), Some(cwd.to_path_buf()), Some(call_id.to_owned()));
+    let cx = McpCallContext::new(client.session.clone(), Some(cwd.to_path_buf()), Some(call_id.to_owned()));
     let cancel = parent.map_or_else(CancellationToken::new, |p| p.child_token());
     let token = cancel.clone();
     let answer = async move {
-        match connection.client.call_tool(&cx, &tool, arguments, token).await {
+        let call = client.client.call_tool(&cx, &tool, arguments, token.clone());
+        tokio::pin!(call);
+        let result = tokio::select! {
+            result = &mut call => result,
+            // Once cancelled, the call gets a little time to end. A server that stopped reading
+            // keeps oi-kit's cancel notice waiting on a full pipe, and with it the process.
+            _ = token.cancelled() => match tokio::time::timeout(CANCEL_LIMIT, &mut call).await {
+                Ok(result) => result,
+                Err(_) => {
+                    client.dead.store(true, Ordering::Release);
+                    Err(rmcp::ServiceError::TransportClosed)
+                }
+            },
+        };
+        match result {
             Ok(result) => result,
-            Err(rmcp::ServiceError::TransportClosed | rmcp::ServiceError::TransportSend(_)) => {
-                connection.disconnected.store(true, Ordering::Release);
-                CallToolResult::error(vec![ContentBlock::text(
-                    "The MCP server disconnected during the call. It may have run the tool. The call was not repeated.",
-                )])
+            Err(e) => {
+                if ended(&e) {
+                    client.dead.store(true, Ordering::Release);
+                    return CallToolResult::error(vec![ContentBlock::text(
+                        "The MCP server disconnected during the call. It was not replayed.",
+                    )]);
+                }
+                CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))])
             }
-            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("The MCP server failed: {e}"))]),
         }
     };
     (Box::pin(answer), cancel)
 }
 
-async fn discover(
+async fn transport(
     spec: &ServerSpec,
     cwd: &std::path::Path,
     session: &str,
     env_remove: &[String],
-) -> Result<(Connection, Vec<Tool>, Option<String>), String> {
-    let connection = connect(spec, cwd, env_remove).await?;
-    let mut tools = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = connection
-            .client
-            .list_tools(session, cursor, CancellationToken::new())
-            .await
-            .map_err(|e| format!("could not list its tools: {e}"))?;
-        tools.extend(page.tools);
-        match page.next_cursor {
-            Some(next) if tools.len() < 1000 => cursor = Some(next),
-            _ => break,
-        }
-    }
-    let instructions = connection
-        .client
-        .get_info()
-        .and_then(|i| i.instructions.clone())
-        .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
-        .filter(|t| !t.is_empty());
-    Ok((connection, tools, instructions))
-}
-
-async fn connect(spec: &ServerSpec, cwd: &std::path::Path, env_remove: &[String]) -> Result<Connection, String> {
+) -> Result<Arc<Connection>, String> {
     let mut command = std::process::Command::new(&spec.command);
     command.args(&spec.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let cwd_error = || format!("The MCP working folder is unavailable: {}", crate::tools::shown(cwd));
     if !cwd.is_dir() {
-        return Err(cwd_error());
+        return Err("The working folder is unavailable.".into());
     }
-    command.current_dir(cwd);
+    {
+        command.current_dir(cwd);
+    }
     for key in env_remove {
         command.env_remove(key);
     }
@@ -514,18 +519,13 @@ async fn connect(spec: &ServerSpec, cwd: &std::path::Path, env_remove: &[String]
     }
     // Started here, not by oi-kit, so that one owner holds the process from its start to its end
     // also when it fails to answer or dies early.
-    let (process, pipes) =
-        Tree::spawn(command, false).map_err(|e| if cwd.is_dir() { e.to_string() } else { cwd_error() })?;
+    let (process, pipes) = Tree::spawn(command, false).map_err(|e| e.to_string())?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (pipes.stdin, pipes.stdout, pipes.stderr) else {
         return Err("its pipes could not be opened".into());
     };
     let said = last_words(stderr);
-    let disconnected = Arc::new(AtomicBool::new(false));
     let pipes = || -> std::io::Result<_> {
-        Ok((
-            ServerOutput { pipe: tokio::process::ChildStdout::from_std(stdout)?, disconnected: disconnected.clone() },
-            tokio::process::ChildStdin::from_std(stdin)?,
-        ))
+        Ok((tokio::process::ChildStdout::from_std(stdout)?, tokio::process::ChildStdin::from_std(stdin)?))
     };
     let pipes = pipes().map_err(|e| e.to_string())?;
     let ctx = ConnectContext {
@@ -548,7 +548,67 @@ async fn connect(spec: &ServerSpec, cwd: &std::path::Path, env_remove: &[String]
             return Err(if said.trim().is_empty() { e.to_string() } else { format!("{e}: {}", said.trim()) });
         }
     };
-    Ok(Connection { client, process, disconnected })
+    Ok(Arc::new(Connection {
+        session: session.to_owned(),
+        client,
+        _process: process,
+        id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
+        dead: AtomicBool::new(false),
+    }))
+}
+
+async fn connect(
+    spec: &ServerSpec,
+    cwd: &std::path::Path,
+    session: &str,
+    env_remove: &[String],
+) -> Result<(Arc<Connection>, Vec<Tool>, Option<String>), String> {
+    let connection = transport(spec, cwd, session, env_remove).await?;
+    let client = &connection.client;
+    let mut tools = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = client
+            .list_tools(session, cursor, CancellationToken::new())
+            .await
+            .map_err(|e| format!("could not list its tools: {e}"))?;
+        tools.extend(page.tools);
+        match page.next_cursor {
+            Some(next) if tools.len() < 1000 => cursor = Some(next),
+            _ => break,
+        }
+    }
+    // In order of name, and with the keys of every object in order of name: a server that lists
+    // the same schema with its keys in another order another day sends the same bytes, and the
+    // provider's cache holds across the session's being opened again.
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    tools.iter_mut().for_each(ordered);
+    let instructions = client
+        .get_info()
+        .and_then(|i| i.instructions.clone())
+        .map(|t| t.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
+        .filter(|t| !t.is_empty());
+    Ok((connection, tools, instructions))
+}
+
+/// The keys of every object of `schema` in order of name, at every level. An array keeps its
+/// order (`required`, `enum`): only the objects in it are ordered.
+fn in_key_order(mut schema: JsonObject) -> JsonObject {
+    let mut whole = serde_json::Value::Object(std::mem::take(&mut schema));
+    whole.sort_all_objects();
+    let serde_json::Value::Object(schema) = whole else { unreachable!() };
+    schema
+}
+
+/// A tool's schemas and metadata with their object keys in order of name ([`in_key_order`]).
+fn ordered(tool: &mut Tool) {
+    tool.input_schema = Arc::new(in_key_order((*tool.input_schema).clone()));
+    if let Some(schema) = &mut tool.output_schema {
+        *schema = Arc::new(in_key_order((**schema).clone()));
+    }
+    if let Some(meta) = &mut tool.meta {
+        meta.0 = in_key_order(std::mem::take(&mut meta.0));
+    }
 }
 
 /// Reads a server's stderr to its end, so that it never waits for a reader, and gives the last of it.
@@ -568,4 +628,29 @@ fn last_words(mut stderr: std::process::ChildStderr) -> std::thread::JoinHandle<
         }
         String::from_utf8_lossy(&kept).into_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Every object's keys come in order of name, at every level; an array keeps its own order.
+    #[test]
+    fn schema_keys_are_ordered_throughout_and_arrays_keep_theirs() {
+        let Value::Object(schema) = json!({
+            "type": "object",
+            "required": ["zeta", "alpha"],
+            "properties": {
+                "b": {"type": "string", "enum": ["two", "one"]},
+                "a": {"anyOf": [{"type": "null", "description": "d"}, {"title": "t", "type": "integer"}]}
+            },
+        }) else {
+            panic!("an object")
+        };
+        assert_eq!(
+            Value::Object(in_key_order(schema)).to_string(),
+            r#"{"properties":{"a":{"anyOf":[{"description":"d","type":"null"},{"title":"t","type":"integer"}]},"b":{"enum":["two","one"],"type":"string"}},"required":["zeta","alpha"],"type":"object"}"#
+        );
+    }
 }

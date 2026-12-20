@@ -362,6 +362,7 @@ impl AppState {
         }
         if changed {
             self.autosave_soon(now);
+            self.opencode_chat_wake()();
         }
         changed
     }
@@ -864,8 +865,22 @@ fn outcome(done: &Outcome) -> Result<bool, Refusal> {
 /// (`offer::key`: the same session, an OpenCode tab in the same folder, a new conversation with
 /// the same draft in the same folder). Open tabs are never left out, also not two alike. At most
 /// one row stays active: an open tab's, when one is.
-pub(super) fn union(mut rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>) -> Vec<Entry> {
+pub(super) fn union(rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>) -> Vec<Entry> {
     use std::collections::HashMap;
+    let mut native = HashMap::<_, usize>::new();
+    let mut combined: Vec<Entry> = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        if let Some(tab) = &row.native {
+            let key = &tab.session;
+            if let Some(&at) = native.get(key) {
+                super::merge_native_work(&mut combined[at], &mut row);
+                continue;
+            }
+            native.insert(key.clone(), combined.len());
+        }
+        combined.push(row);
+    }
+    let mut rows = combined;
     // Match occurrences across sources, not within a source. Two actual OpenCode
     // tabs in the same folder in one snapshot must survive the next save.
     let mut copies = HashMap::<String, usize>::new();
@@ -878,6 +893,19 @@ pub(super) fn union(mut rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>
     }
     let mut active = rows.iter().any(|r| r.active);
     for mut row in extra {
+        if let Some(tab) = &row.native {
+            if let Some(&at) = native.get(&tab.session) {
+                row.active &= !active;
+                active |= row.active;
+                super::merge_native_work(&mut rows[at], &mut row);
+            } else {
+                native.insert(tab.session.clone(), rows.len());
+                row.active &= !active;
+                active |= row.active;
+                rows.push(row);
+            }
+            continue;
+        }
         if !row.id.is_empty() {
             match sessions.entry(row.id.to_ascii_lowercase()) {
                 std::collections::hash_map::Entry::Occupied(seen) => {

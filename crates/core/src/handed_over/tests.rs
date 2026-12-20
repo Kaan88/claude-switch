@@ -83,38 +83,49 @@ fn set(ids: &[&str]) -> HashSet<String> {
 }
 
 #[test]
-fn separated_torn_records_do_not_hide_a_successor_answer_or_invalidate_coverage() {
-    let f = Fixture::new("ho-separated-torn");
+fn an_unreadable_complete_record_keeps_the_original_even_inside_the_covered_prefix() {
+    let f = Fixture::new("ho-unreadable");
     let at = "2026-12-14T10:00:00Z";
     let original = f.write_started(A, "original", at);
-    let successor =
-        f.write_session(B, &[turn("user", "next", at), "{\"type\":".into(), turn("assistant", "answer", at)]);
-    assert_eq!(answered_prompt(&successor.file), Some(prompt_digest("hello")));
+    let successor = f.write_started(B, "successor", at);
     let covered = std::fs::metadata(&original.file).unwrap().len();
     let coverage = Coverage::capture(&original.file, covered, B, false).unwrap();
+    assert!(coverage.verify(&original.file).is_ok());
+    let deep = format!("{{\"type\":\"user\",\"message\":{{\"content\":{}0{}}}}}", "[".repeat(512), "]".repeat(512));
+    assert!(serde_json::from_str::<serde_json::Value>(&deep).is_err());
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new().append(true).open(&original.file).unwrap();
-    file.write_all(b"{\"type\":\n{\"type\":\"ai-title\"}\n").unwrap();
-    assert!(coverage.verify(&original.file).is_ok());
-    file.write_all(turn("user", "another", at).as_bytes()).unwrap();
-    file.write_all(b"\n").unwrap();
-    assert!(matches!(coverage.verify(&original.file), Err(KeepReason::OriginalChanged)));
+    writeln!(file, "{deep}").unwrap();
+    assert!(coverage.verify(&original.file).is_err());
+    let mut marks = Marks::default();
+    link_covered(&mut marks, &original, B);
+    let planned = plan(&f.config, &[original, successor], &marks, &set(&[]), &set(&[]), &set(&[]));
+    assert!(planned.ready.is_empty());
+    assert_eq!(planned.kept[0].reason, KeepReason::OriginalUnverifiable);
 }
 
 #[test]
-fn only_a_separator_is_safe_after_a_covered_incomplete_record() {
+fn a_torn_fragment_requires_an_exact_copy_in_the_successor() {
     let f = Fixture::new("ho-torn-boundary");
     let at = "2026-12-14T10:00:00Z";
     let file = f.proj.join(format!("{A}.jsonl"));
+    let successor = f.write_started(B, "successor", at);
+    let next = std::fs::read_to_string(&successor.file).unwrap();
     let prefix = format!("{}\n{{\"type\":\"us", turn("user", "original", at));
     put(&file, &prefix);
     for skill in [false, true] {
         let coverage = Coverage::capture(&file, prefix.len() as u64, B, skill).unwrap();
+        assert!(coverage.verify_with_successor(&file, Some(&successor.file)).is_err());
+        put(&successor.file, &format!("{next}{{\"type\":\"them"));
+        assert!(coverage.verify_with_successor(&file, Some(&successor.file)).is_err());
+        put(&successor.file, &format!("{next}{{\"type\":\"us"));
+        assert!(coverage.verify_with_successor(&file, Some(&successor.file)).is_ok());
         put(&file, &format!("{prefix}\n"));
-        assert!(coverage.verify(&file).is_ok());
+        assert!(coverage.verify_with_successor(&file, Some(&successor.file)).is_err());
         put(&file, &format!("{prefix}er\",\"message\":{{\"content\":\"new work\"}}}}\n"));
         assert!(matches!(coverage.verify(&file), Err(KeepReason::OriginalChanged)));
         put(&file, &prefix);
+        put(&successor.file, &next);
     }
 }
 

@@ -38,11 +38,87 @@ fn a_plain_answer() {
     assert!(system.contains("# This job") && system.contains("you may not run commands"), "{system}");
 }
 
+/// The picture input of the tests: a text and a one-byte PNG.
+fn picture_line() -> String {
+    json!({"type": "user", "message": {"role": "user", "content": [
+        {"type": "text", "text": "Read this"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+    ]}})
+    .to_string()
+}
+
+#[test]
+fn the_job_inherits_switch_instructions_and_skills_and_can_leave_them_out() {
+    let place = Place::new("instructions");
+    let appdata = if cfg!(target_os = "macos") {
+        place.home.join("Library").join("Application Support")
+    } else {
+        place.home.clone()
+    };
+    let roots = claude_switch_core::Roots { home: place.home.clone(), appdata };
+    let own = claude_switch_core::config::native_folder(&roots);
+    let skill = own.join("skills/instructions-fixture");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: instructions-fixture\ndescription: Fixture skill\n---\nSkill fixture.",
+    )
+    .unwrap();
+    std::fs::write(own.join("AGENTS.md"), "Global fixture.").unwrap();
+    std::fs::write(place.work.join("AGENTS.md"), "Project fixture.").unwrap();
+    for (flags, global, project, skills) in [
+        (&[][..], true, true, true),
+        (&["--no-settings"][..], false, true, false),
+        (&["--no-instructions"][..], false, false, true),
+    ] {
+        let model = FakeModel::start(vec![says("Done.")]);
+        let mut args = vec!["--append-system-prompt", "Job fixture.", "--disallowedTools", "Read"];
+        args.extend_from_slice(flags);
+        let end = run(&place, &model, &args, "Proceed.");
+        assert_eq!(end.code, Some(0));
+        let request = model.model_requests()[0].json();
+        let system = request["system"].to_string();
+        assert_eq!(system.contains("Global fixture."), global);
+        assert_eq!(system.contains("Project fixture."), project);
+        assert!(system.contains("Job fixture."));
+        for fixture in ["Global fixture.", "Project fixture."] {
+            if let Some(at) = system.find(fixture) {
+                assert!(at < system.find("Job fixture.").unwrap());
+            }
+        }
+        let tools: Vec<_> = request["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(tools.contains(&"Skill"), skills);
+        assert!(!tools.contains(&"Read") && !tools.contains(&"AskUserQuestion"));
+    }
+}
+
+/// A job has no tab to say what was cut or left out of its instructions: stderr says it, and the
+/// stream of events on stdout is the one a job without such files gives.
+#[test]
+fn what_was_cut_of_the_instructions_is_said_on_stderr_only() {
+    let place = Place::new("instruction-notices");
+    std::fs::write(place.work.join("AGENTS.md"), "x".repeat(70 * 1024)).unwrap();
+    let plain = Place::new("instruction-plain");
+    let model = FakeModel::start(vec![says("Done.")]);
+    let end = run(&place, &model, &[], "Proceed.");
+    let model = FakeModel::start(vec![says("Done.")]);
+    let quiet = run(&plain, &model, &[], "Proceed.");
+    assert_eq!((end.code, quiet.code), (Some(0), Some(0)), "{}\n{}", end.stderr, quiet.stderr);
+    let said: Vec<&str> = end.stderr.lines().filter(|l| l.contains("AGENTS.md")).collect();
+    let cut = "claude-switch-headless: AGENTS.md is 70 KiB: only its start is sent, the limit is 64 KiB.";
+    assert!(said.iter().any(|l| l.starts_with(cut)), "{}", end.stderr);
+    assert!(!quiet.stderr.contains("AGENTS.md"), "{}", quiet.stderr);
+    let shape = |end: &Ended| end.events.iter().map(|e| format!("{}/{}", e["type"], e["subtype"])).collect::<Vec<_>>();
+    assert_eq!(shape(&end), shape(&quiet), "the stream on stdout is as without the notice");
+    assert!(!end.raw.contains("only its start is sent"), "nothing of it in the events");
+}
+
 #[test]
 fn pictures_are_refused_before_calling_a_text_only_model() {
     let place = Place::new("pictures");
     let model = FakeModel::start(vec![says("Unexpected call.")]);
-    let mut job = Job::start(place.bare(&[
+    // A model the catalogue knows to take text only, as a tab's pictures rule reads it.
+    let args = [
         "--model",
         "text-embedding-3-small",
         "--api-format",
@@ -51,8 +127,9 @@ fn pictures_are_refused_before_calling_a_text_only_model() {
         &model.url,
         "--api-key-env",
         KEY_VARIABLE,
-    ]));
-    send_picture(&mut job);
+    ];
+    let mut job = Job::start(place.bare(&args));
+    job.write(&picture_line());
     job.close();
     let end = job.end();
     assert_eq!(end.code, Some(2));
@@ -60,25 +137,19 @@ fn pictures_are_refused_before_calling_a_text_only_model() {
     assert!(model.model_requests().is_empty());
 }
 
+/// A model of the user's own endpoint that the catalogue does not know gets the picture, as a
+/// tab sends it: only one known to take text alone is refused.
 #[test]
-fn a_custom_model_alias_can_receive_a_picture() {
-    let place = Place::new("pictures-custom");
-    let model = FakeModel::start(vec![says("Picture received.")]);
+fn an_unknown_model_of_ones_own_endpoint_gets_the_picture() {
+    let place = Place::new("picture-unknown");
+    let model = FakeModel::start(vec![says("A dot.")]);
     let mut job = place.start(&model, &[]);
-    send_picture(&mut job);
+    job.write(&picture_line());
     job.close();
-    assert_eq!(job.end().code, Some(0));
-    assert!(model.model_requests()[0].json()["messages"].to_string().contains("\"type\":\"image\""));
-}
-
-fn send_picture(job: &mut Job) {
-    job.write(
-        &json!({"type": "user", "message": {"role": "user", "content": [
-            {"type": "text", "text": "Read this"},
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
-        ]}})
-        .to_string(),
-    );
+    let end = job.end();
+    assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("A dot.")), "{}", end.stderr);
+    let sent = model.model_requests()[0].json()["messages"].to_string();
+    assert!(sent.contains("AA==") && !sent.contains("omitted"), "{sent}");
 }
 
 #[test]
@@ -129,6 +200,7 @@ fn every_wire_format_takes_the_key() {
         let end = job.end();
         assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Hi.")), "{}", end.stderr);
         assert_eq!(model.model_requests()[0].header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+        assert!(end.last()["usage"].get("cache_read_input_tokens").is_none(), "not reported is not none");
     }
 }
 
@@ -302,6 +374,18 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
     assert!(refused(&place.work, &id).contains("in use"));
     first.close();
     assert_eq!(first.end().code, Some(0));
+    let mut retry = place.start(&model, &["--resume", &id]);
+    retry.prompt("u1", "Remember plum");
+    assert_duplicate(&retry.result(), "u1", "already recorded");
+    retry.close();
+    assert_eq!(retry.end().code, Some(2));
+    assert_eq!(model.model_requests().len(), 1, "a recorded input UUID makes no new call");
+    let history = std::fs::read_to_string(place.sessions.join(format!("{id}.jsonl"))).unwrap();
+    assert!(
+        history
+            .lines()
+            .any(|line| { serde_json::from_str::<Value>(line).is_ok_and(|record| record["native"]["id"] == "u1") })
+    );
     {
         // A tab and the CLI use the very same sidecar, even from different processes.
         let file = place.sessions.join(format!("{id}.jsonl"));
@@ -330,12 +414,76 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
         assert!(refused(&place.work, unknown).contains("which folder"));
     }
 
-    let end = run(&place, &model, &["--resume", &id], "Which word?");
+    let mut resumed = place.start(&model, &["--resume", &id]);
+    resumed.prompt("u2", "Which word?");
+    resumed.close();
+    let end = resumed.end();
     assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Plum.")));
     assert_eq!(end.events[0]["session_id"], id.as_str());
     let again = model.model_requests()[1].json()["messages"].to_string();
     assert!(again.contains("Remember plum") && again.contains("The word is plum."), "{again}");
     assert!(!place.home.join("claude-switch").exists(), "nothing in Claude Switch's folder");
+}
+
+fn assert_duplicate(result: &Value, id: &str, reason: &str) {
+    assert_eq!(result["error_kind"], "duplicate_uuid");
+    assert_eq!(result["rejected_user_message_uuid"], id);
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["user_message_uuids"], json!([]));
+    assert_eq!(result["num_turns"], 0);
+    let text = result["result"].as_str().unwrap();
+    assert!(text.contains(id) && text.contains(reason) && text.contains("send a new UUID"));
+}
+
+#[test]
+fn a_recorded_uuid_is_rejected_even_when_the_first_turn_failed() {
+    let place = Place::new("failed-uuid");
+    let model = FakeModel::start(vec![fake::error(true, 401, "authentication_error", "Test failure")]);
+    let first = run(&place, &model, &[], "Start");
+    assert_eq!(first.last()["is_error"], true);
+    let id = first.last()["session_id"].as_str().unwrap();
+    let retry = run(&place, &model, &["--resume", id], "Start");
+    assert_duplicate(retry.last(), "u1", "already recorded");
+    assert_eq!(retry.code, Some(2));
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn a_recorded_duplicate_is_not_credited_to_a_running_turn() {
+    let place = Place::new("recorded-uuid");
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![says("First."), Reply::Gate(gate, Box::new(says("Second.")))]);
+    let mut job = place.start(&model, &[]);
+    job.prompt("u1", "Start");
+    assert_eq!(job.result()["user_message_uuids"], json!(["u1"]));
+    job.prompt("u2", "Continue");
+    asked(&model, 2);
+    job.prompt("u1", "Start");
+    assert_duplicate(&job.result(), "u1", "already recorded");
+    release.send(()).unwrap();
+    assert_eq!(job.result()["user_message_uuids"], json!(["u2"]));
+    job.close();
+    assert_eq!(job.end().code, Some(0));
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_pending_duplicate_is_rejected_while_the_original_waits() {
+    let place = Place::new("pending-uuid");
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(says("First."))), says("Second.")]);
+    let mut job = place.start(&model, &[]);
+    job.prompt("u1", "Start");
+    asked(&model, 1);
+    job.prompt("u2", "Continue");
+    job.prompt("u2", "Continue");
+    assert_duplicate(&job.result(), "u2", "still waiting");
+    release.send(()).unwrap();
+    assert_eq!(job.result()["user_message_uuids"], json!(["u1"]));
+    assert_eq!(job.result()["user_message_uuids"], json!(["u2"]));
+    job.close();
+    assert_eq!(job.end().code, Some(0));
+    assert_eq!(model.model_requests().len(), 2);
 }
 
 #[test]
@@ -644,7 +792,10 @@ fn killed_outright_it_leaves_nothing_running_and_the_session_resumes() {
     // The call that was cut off is not run again.
     std::fs::remove_file(place.work.join("pid")).unwrap();
     model.push(says("Back."));
-    let end = run(&place, &model, &["--resume", &id], "Go on");
+    let mut resumed = place.start(&model, &["--resume", &id]);
+    resumed.prompt("u2", "Go on");
+    resumed.close();
+    let end = resumed.end();
     assert_eq!((end.code, end.last()["result"].as_str()), (Some(0), Some("Back.")), "{}", end.stderr);
     assert!(!place.work.join("pid").exists());
 }
@@ -983,4 +1134,44 @@ fn the_records_words_cannot_be_the_key() {
         .filter(|w| w.len() >= 8 && claude_switch_agent::redact::Redactor::can_hide(&Secret::new(w.as_str())))
         .collect();
     assert!(missing.is_empty(), "add to redact::WORDS: {missing:?}");
+}
+
+#[test]
+fn saved_responses_reasoning_stays_with_its_endpoint_on_resume() {
+    let place = Place::new("saved-resume");
+    let plain = || fake::responses_turn(&["Done."], &[], Default::default());
+    let Reply::Sse(mut chunks) = plain() else { unreachable!() };
+    let item = json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,
+        "item":{"type":"reasoning","id":"rs_saved","encrypted_content":"opaque-saved",
+                "summary":[{"type":"summary_text","text":"summary-saved"}]}});
+    let i = chunks.iter().position(|(_, s)| s.contains("response.created")).unwrap();
+    chunks.insert(i + 1, (Duration::ZERO, format!("data: {item}\n\n")));
+    let model = FakeModel::start(vec![Reply::Sse(chunks), plain(), plain()]);
+    let endpoints = ["A", "B"].map(|name| {
+        json!({"name":name,"format":"responses",
+        "baseUrl":model.url,"keyEnv":KEY_VARIABLE,"models":[{"id":"big"}]})
+    });
+    let settings = json!({"nativeAgent":{"endpoints":endpoints}});
+    for dir in [place.home.clone(), place.home.join("Library").join("Application Support")] {
+        std::fs::create_dir_all(dir.join("claude-switch")).unwrap();
+        std::fs::write(dir.join("claude-switch/config.json"), settings.to_string()).unwrap();
+    }
+    let mut id = String::new();
+    for (prompt, name) in [("u1", "A"), ("u2", "A"), ("u3", "B")] {
+        let mut args = vec!["--model", "big", "--endpoint", name];
+        if !id.is_empty() {
+            args.extend(["--resume", id.as_str()]);
+        }
+        let mut job = Job::start(place.bare(&args));
+        job.prompt(prompt, "continue");
+        job.close();
+        let end = job.end();
+        assert_eq!(end.code, Some(0));
+        id = end.last()["session_id"].as_str().unwrap().to_owned();
+    }
+    let requests = model.model_requests();
+    assert!(requests[1].json().to_string().contains("opaque-saved"));
+    for mark in ["opaque-saved", "summary-saved", "rs_saved"] {
+        assert!(!requests[2].json().to_string().contains(mark));
+    }
 }

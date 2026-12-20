@@ -171,6 +171,12 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
     }
     if let Some((text, preview_note, to)) = b.command_preview(read) {
         let text = text.trim();
+        if b.call().is_empty() && text.len() > COMMAND_OUTPUT {
+            let tail = &text[text.ceil_char_boundary(text.len() - COMMAND_OUTPUT)..];
+            let note =
+                format!("Only the end of its output is here. BashOutput gives the retained preview. {preview_note}");
+            return (tail.to_owned(), note, read);
+        }
         let note = if !preview_note.is_empty() {
             preview_note.as_str()
         } else if !text.is_empty() || to > read {
@@ -345,10 +351,11 @@ pub(crate) fn answered(c: &Conversation) -> Scan {
 }
 
 fn delivery(c: &Conversation, mut visible: bool) -> Scan {
-    let mut scan = Scan { last_notice: c.last().is_some_and(is_news), ..Scan::default() };
+    let mut scan =
+        Scan { last_notice: c.last().is_some_and(|m| !crate::history::inherited(m) && is_news(m)), ..Scan::default() };
     let mut answered = false;
     let mut evidence = Vec::new();
-    for m in c.messages().iter().rev() {
+    for m in c.messages().iter().rev().filter(|m| !crate::history::inherited(m)) {
         for content in &m.content {
             if let MessageContent::ToolRequest(r) = content {
                 scan.calls.insert(r.id.clone());
@@ -388,6 +395,11 @@ pub(crate) fn legacy(c: &mut Conversation, records: &mut Vec<crate::tools::shell
     let mut requests = HashMap::new();
     let mut old: Vec<Record> = Vec::new();
     for m in c.messages_mut() {
+        // A fork's inherited messages are the conversation as it was: work the source started is
+        // not rebuilt from them.
+        if crate::history::inherited(m) {
+            continue;
+        }
         if m.metadata.operation_note(NOTE, "reads").is_some() {
             continue;
         }

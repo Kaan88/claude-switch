@@ -17,7 +17,7 @@ mod pasted;
 mod perf_tests;
 #[cfg(test)]
 mod platform_shots;
-mod popups;
+pub(super) mod popups;
 pub(super) mod question;
 mod queued;
 #[cfg(test)]

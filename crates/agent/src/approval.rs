@@ -12,9 +12,15 @@ use oi_kit_provider_types::conversation::message::{ActionRequiredData, MessageCo
 use crate::store::Loaded;
 use crate::tools::{ASKING, bash};
 
+/// What a call's result says where no tool runs.
+pub const REFUSED: &str = "This session does not run tools, so the call was not made.";
+
 pub struct Policy {
     pub rules: crate::rules::SharedRules,
     pub cwd: std::path::PathBuf,
+    /// No call runs ([`crate::Config::refuse_tools`]): each is refused here, before the tool step
+    /// and without asking, so nothing pauses and nothing is read, written or started.
+    pub refuse: bool,
     /// MCP tools that only read and run without asking, by session name.
     pub quiet: Vec<String>,
     pub(crate) bash: std::sync::Arc<std::sync::Mutex<crate::bash_approval::Approvals>>,
@@ -43,6 +49,9 @@ impl ToolApproval<Loaded> for Policy {
         _conversation: &Conversation,
         requests: &[&ToolRequest],
     ) -> Result<Vec<ApprovalDecision>> {
+        if self.refuse {
+            return Ok(requests.iter().map(|_| ApprovalDecision::Deny { reason: REFUSED.to_owned() }).collect());
+        }
         Ok(requests
             .iter()
             .map(|r| match &r.tool_call {
@@ -115,7 +124,7 @@ pub fn pending(conversation: &Conversation) -> Vec<Pending> {
         }
     }
     let mut out = Vec::new();
-    for m in messages {
+    for m in messages.iter().filter(|m| !crate::history::inherited(m)) {
         for c in &m.content {
             if let MessageContent::ActionRequired(a) = c
                 && let ActionRequiredData::ToolConfirmation { id, tool_name, arguments, .. } = &a.data

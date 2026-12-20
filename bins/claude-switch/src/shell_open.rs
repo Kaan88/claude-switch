@@ -155,10 +155,43 @@ pub fn global() -> &'static Arc<Queue> {
     GLOBAL.get_or_init(Default::default)
 }
 
+/// The shell call itself. Under test it is not made: it is recorded ([`asked`]). A test must
+/// never open Explorer, an editor or a browser on the user's desktop, and a real opener that
+/// fails on a machine without them must not be the failure another test's window shows.
+#[cfg(not(test))]
+pub(crate) fn made(call: impl FnOnce() -> io::Result<()>, _: &'static str, _: &OsString) -> io::Result<()> {
+    call()
+}
+
+#[cfg(test)]
+pub(crate) fn made(call: impl FnOnce() -> io::Result<()>, verb: &'static str, target: &OsString) -> io::Result<()> {
+    drop(call);
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((verb, target.clone()));
+    Ok(())
+}
+
+#[cfg(test)]
+static ASKED: Mutex<Vec<(&'static str, OsString)>> = Mutex::new(Vec::new());
+
+/// Under test, every shell call the code asked for: verb and target, oldest first.
+#[cfg(test)]
+pub(crate) fn asked() -> Vec<(&'static str, OsString)> {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The call that asks the shell to open `target`: the real one, or under test the one that is
+/// recorded and not made.
+fn opener() -> ShellCall {
+    #[cfg(not(test))]
+    return shell_execute;
+    #[cfg(test)]
+    return |verb, target| made(|| Ok(()), verb, target);
+}
+
 /// Queues the real shell call on the app's queue.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn open(title: &'static str, verb: &'static str, target: OsString, opts: Opts) -> io::Result<Outcome> {
-    global().submit(shell_execute, title, verb, target, opts)
+    global().submit(opener(), title, verb, target, opts)
 }
 
 fn check_file(path: &Path, allowed_extensions: &[&str]) -> io::Result<()> {
@@ -200,17 +233,23 @@ pub fn open_file(
     let opts = Opts { hint, on_ok: None };
     #[cfg(windows)]
     {
-        global().submit(shell_execute, title, "open", target, opts)
+        global().submit(opener(), title, "open", target, opts)
     }
     #[cfg(not(windows))]
     {
         let owned = path.to_path_buf();
-        global().submit_task(title, target, opts, move || {
-            if mdshared_ui::platform::open_file(&owned, allowed_extensions) {
-                Ok(())
-            } else {
-                Err(io::Error::other("the system refused to open the file"))
-            }
+        global().submit_task(title, target.clone(), opts, move || {
+            made(
+                || {
+                    if mdshared_ui::platform::open_file(&owned, allowed_extensions) {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("the system refused to open the file"))
+                    }
+                },
+                "open",
+                &target,
+            )
         })
     }
 }
@@ -229,13 +268,19 @@ pub fn open_temp_file(
     let cleanup = path.clone();
     let submitted = global().submit_task(title, target.clone(), Opts::default(), move || {
         #[cfg(windows)]
-        let res = shell_execute("open", &target);
+        let res = opener()("open", &target);
         #[cfg(not(windows))]
-        let res = if mdshared_ui::platform::open_file(&path, allowed_extensions) {
-            Ok(())
-        } else {
-            Err(io::Error::other("the system refused to open the file"))
-        };
+        let res = made(
+            || {
+                if mdshared_ui::platform::open_file(&path, allowed_extensions) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("the system refused to open the file"))
+                }
+            },
+            "open",
+            &target,
+        );
         if res.is_err() {
             let _ = std::fs::remove_file(&path);
         }
@@ -253,21 +298,28 @@ pub fn open_url(title: &'static str, url: &str) -> io::Result<Outcome> {
     let target = OsString::from(url);
     #[cfg(windows)]
     {
-        global().submit(shell_execute, title, "open", target, Opts::default())
+        global().submit(opener(), title, "open", target, Opts::default())
     }
     #[cfg(not(windows))]
     {
         let owned = url.to_owned();
-        global().submit_task(title, target, Opts::default(), move || {
-            if mdshared_ui::platform::open_url(&owned) {
-                Ok(())
-            } else {
-                Err(io::Error::other("the system refused to open the link"))
-            }
+        global().submit_task(title, target.clone(), Opts::default(), move || {
+            made(
+                || {
+                    if mdshared_ui::platform::open_url(&owned) {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("the system refused to open the link"))
+                    }
+                },
+                "open",
+                &target,
+            )
         })
     }
 }
 
+#[cfg_attr(test, allow(dead_code))]
 #[cfg(windows)]
 fn shell_execute(verb: &'static str, target: &OsString) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -308,6 +360,7 @@ fn shell_execute(verb: &'static str, target: &OsString) -> io::Result<()> {
     }
 }
 
+#[cfg_attr(test, allow(dead_code))]
 #[cfg(not(windows))]
 fn shell_execute(_: &'static str, _: &OsString) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
@@ -408,6 +461,43 @@ mod tests {
         assert!(check_file(&exe, &["md"]).is_err(), "disallowed extension is refused");
         assert!(check_file(&dir.join("missing.md"), &["md"]).is_err(), "missing file is refused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Under test the shell is never asked: what the code asked for is recorded, and nothing is
+    /// reported. (On the user's desktop a test would open Explorer, an editor or a browser; on a
+    /// machine without them, the failure was shown by another test's window.)
+    #[test]
+    fn under_test_the_shell_is_asked_for_and_never_called() {
+        let dir = std::env::temp_dir().join(format!("cs-shell-open-asked-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let md = dir.join("asked.md");
+        std::fs::write(&md, "# ok").unwrap();
+        let link = "https://example.invalid/asked-by-a-test";
+        open_url("Could not open the link", link).unwrap();
+        open_file("Could not open the file", &md, &["md"], None).unwrap();
+        // Recorded by the worker thread, and the real call is the other branch of `made`: it
+        // was not made.
+        assert!(
+            wait_for(|| {
+                let asked = asked();
+                asked.contains(&("open", OsString::from(link)))
+                    && asked.iter().any(|(verb, target)| *verb == "open" && Path::new(target) == md)
+            }),
+            "{:?}",
+            asked()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each AppState a test makes has a queue of its own: a failure one test's code reports is
+    /// not shown by another test's window.
+    #[test]
+    fn a_state_under_test_has_a_shell_queue_of_its_own() {
+        use crate::source::Source;
+        let a = crate::state::AppState::new(Source::Demo, None, Default::default());
+        let b = crate::state::AppState::new(Source::Demo, None, Default::default());
+        assert!(!Arc::ptr_eq(&a.shell_queue, &b.shell_queue), "two states, two queues");
+        assert!(!Arc::ptr_eq(&a.shell_queue, global()), "neither is the app's");
     }
 
     #[test]

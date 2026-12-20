@@ -5,6 +5,7 @@
 pub mod agents;
 mod approval;
 mod bash_approval;
+mod btw;
 mod budget;
 pub mod chatgpt;
 pub mod command_safety;
@@ -16,6 +17,8 @@ pub mod event;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod history;
+pub mod instructions;
+pub mod keys;
 mod machine;
 pub mod mcp;
 mod news;
@@ -25,6 +28,7 @@ mod pictures;
 pub mod probe;
 pub mod prompt;
 pub mod provider;
+pub mod providers;
 pub mod redact;
 pub mod retry;
 pub mod rules;
@@ -39,6 +43,8 @@ pub mod subagents;
 pub mod tools;
 pub mod undo;
 
-pub use config::{Config, Effort, Format, Secret};
+pub use approval::REFUSED;
+pub use btw::{SideAnswer, SideCancel, SideRequest};
+pub use config::{Config, Effort, Format, RequestGuard, Secret};
 pub use event::{End, Event, Failure, Usage};
-pub use session::{Answer, Prompt, Session, Wake, declined_with};
+pub use session::{Answer, KeyLoader, Prompt, Session, Wake, declined_with};

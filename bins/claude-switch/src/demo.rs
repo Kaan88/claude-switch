@@ -120,6 +120,7 @@ pub fn config() -> Config {
         keep_background_shells: true,
         idle_tabs: Default::default(),
         native_agent: Default::default(),
+        native_instructions: Default::default(),
         show_archived: false,
         show_workers: false,
         show_usage: true,

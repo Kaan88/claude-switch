@@ -117,7 +117,9 @@ impl Store {
             id: id.into(),
             conversation: Arc::new(Mutex::new(conversation)),
             observer,
-            users: Arc::new(std::sync::atomic::AtomicU64::new(history.as_ref().map_or(0, |h| h.users))),
+            users: Arc::new(std::sync::atomic::AtomicU64::new(
+                history.as_ref().map_or(0, |h| h.users.load(std::sync::atomic::Ordering::Acquire)),
+            )),
             history,
             pending: Arc::default(),
             version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -139,6 +141,7 @@ impl Store {
         c.messages()
             .iter()
             .rev()
+            .filter(|m| !crate::history::inherited(m))
             .find(|m| m.content.iter().any(|c| matches!(c, MessageContent::ToolRequest(r) if r.id == call)))
             .and_then(crate::news::launch)
     }
@@ -170,11 +173,40 @@ impl Store {
         self.conversation.lock().unwrap().clone()
     }
 
-    pub(crate) fn reload(&self, conversation: Conversation, users: u64) {
+    pub(crate) fn snapshot_before(&self, boundary: Option<&str>) -> Conversation {
+        let conversation = self.conversation.lock().unwrap();
+        let messages = conversation.messages();
+        let end = boundary.map_or(messages.len(), |id| {
+            messages.iter().position(|message| message.id.as_deref() == Some(id)).unwrap_or(0)
+        });
+        Conversation::new_unvalidated(messages[..end].iter().cloned())
+    }
+
+    pub(crate) fn has_submission(&self, id: &str) -> bool {
+        self.history.as_ref().map_or_else(
+            || {
+                self.conversation
+                    .lock()
+                    .unwrap()
+                    .messages()
+                    .iter()
+                    .any(|m| crate::history::submission_id(m) == Some(id))
+            },
+            |history| history.has_submission(id),
+        )
+    }
+
+    /// `users`: how many of the user's own saved messages the conversation holds; `display_changed`:
+    /// the title or the staged undo moved although the messages did not.
+    pub(crate) fn reload(&self, conversation: Conversation, users: u64, display_changed: bool) {
         self.users.store(users, std::sync::atomic::Ordering::Release);
         let mut current = self.conversation.lock().unwrap();
-        *current = conversation;
-        self.changed();
+        if *current != conversation {
+            *current = conversation;
+            self.changed();
+        } else if display_changed {
+            self.changed();
+        }
     }
 
     pub fn append(&self, message: Message) -> Result<()> {

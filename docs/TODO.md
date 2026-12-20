@@ -54,6 +54,44 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **An automatic handover never lands in a chat that keeps being woken** (owner, 2026-12-20: "handover failed on this chat
+  overnight. context is at 774k"). Claude tab, session `9c43a701`, point 400K. `handover-starts.log` has automatic starts at
+  04:44 (370K) and 04:54 (396K), then none until 11:56, though the agent ended nearly every turn with `ROLLOVER: READY`. Worker
+  reports started a new turn every few minutes. At 12:02 a summary was finished and saved (180 KB), but the chat did not
+  continue from it. Probable cause, not proven (the log gives no reason): a turn that starts while the summary is written makes
+  it count as out of date, and after two tries Switch stops trying. To do:
+  - Log why a start was dropped, and say it in the tab: today nothing shows that the handover gave up.
+  - Keep trying after a drop, with growing pauses, for as long as the chat is past its point.
+  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session,
+    or add what came in since to the finished summary instead of throwing it away.
+  - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
+  - The summary repeats every rollover note of the last turns (126 KB of 180 KB here): keep only the newest note.
+
+- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Right after
+  the native tabs release, together with the entry above. The shared parts come with #174: keep the newest part of the chat, tool
+  results included, as it was (growing with the model's window), and write the summary ahead of time, so that a handover is quick
+  and a retry does not start over.
+
+- **Spending limits well: six changes** (owner, 2026-12-20: "put all after release"). Not before the native tabs release. From a
+  study of the owner's own jobs; full plans with risks and tests are in `SWITCH-IDEAS.md` and `METHOD.md`, kept on the owner's PC
+  in `Desktop\temp_claude\usage-guide-2026-12-20`. In this order:
+  1. **What a job, a session and a branch really used.** A worker's final counter covers its whole session, so a reused session
+     shows many times the job's own use. Show this job, session and branch apart, with fresh input, cached input, output, model
+     and effort, and say when the data are incomplete. `bridge.rs` (`Job::parse`, `scan_all`), `bridge/log/codex.rs`
+     (`Pending::observe`), `worker_calls.rs::fill`, `workers_tab.rs` (`detail_facts`, `draw_details`). Count each response once
+     and only turns this job started. 3 to 5 days.
+  2. **One current note per handover.** Part of the first two entries above: one complete note plus what changed since, no new
+     full note at every wake. `auto_handover.rs`, `rollover.rs` (`marker`, `note`, `compose`), `compact/focus.rs`. 2 to 4 days.
+  3. **Reviews and fixes as one list.** Per change: the findings, their evidence, what the reviewer said to each fix, the reviewed
+     commit; two ready briefs (full review, check of the fixes), and "Resolve disagreement" after two failed passes. A clean
+     reply alone never allows a merge. Needs 1. 2 to 4 days.
+  4. **Suggest a plan and effort before a job starts,** from the usage readings Switch already has; never switch by itself.
+     `workers.rs` (`bills`, `job_effort`), `workers_page.rs`, `usage.rs`, `usage_warnings.rs`. 2 to 3 days.
+  5. **Workers' routine reports in one digest** (about every five minutes); failures, questions and blockers at once. Needs the
+     worker bridge: hiding rows in the app does not stop a turn. No report may get lost, a handover included. 4 to 7 days.
+  6. **"Continue" or "Fresh with a brief"** before a large session goes on, from the last request's size, not the lifetime count.
+     A hint only, and a small fix usually belongs in the same session. Needs 1. 2 to 3 days.
+
 - **A save that ends can undo another window's endpoint change** (found 2026-12-20 in the review of #166; older than it).
   `crates/core/src/config.rs`, `carry_edits`, from `config_applied` in `bins/claude-switch/src/state/recovery.rs`: a save that did
   not touch `nativeAgent` brings another window's endpoint change into its result; an endpoint edited here meanwhile is carried by
@@ -120,16 +158,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
     Small. Today only the note about two accounts on one login can show it, and only when the new login is already
     another account in Switch.
 
-- **Side panel: running subagents, workers and shells belong at the top** (owner, 2026-12-20, seen in OpenCode chats:
-  "in a random order within the list, not visible unless I scroll down instead of being pinned to the top"). It affects
-  native tabs too, which use the same panel (`view/opencode/panel.rs` `build_cards`). Read in the code, not reproduced:
-  - Agents: all subagents come first, finished ones included, and worker jobs after them, so a running worker sits below
-    every finished subagent. Sort both as one list: active first, newest first, then the ended ones.
-  - Shells: the panel draws the list as it comes. OpenCode's is sorted with active ones first (`reducer.rs:383`); a native
-    tab's is not (`native_chat.rs` `shells`), oldest first, so a running shell is at the bottom. Sort in the panel, for both.
-  - To check: whether the panel keeps its scroll position when something new starts above it, and entries whose start
-    time is unknown (0 or none).
-
 - **Reminder: Fable research on OpenCode and our optimizations** (owner, 2026-12-20): what else to borrow from OpenCode
   and where Switch can be made lighter and faster. Before the stable work on native tabs, not now: first comes an
   almost feature-complete test build. Start from `docs/OPENCODE-BORROW.md`, which holds all of the first research.
@@ -183,13 +211,12 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   `WORKERS_STATE_DIR`; the update check reads the native list's bridge like OpenCode's). Left out of A5: state folders
   set by a project's `.mcp.json` server allowed with `/mcp allow`. A7 (checked: OpenAI's docs open plan usage to
   open-source apps that run locally, no waitlist; details in docs/NATIVE-CHATGPT-SIGNIN.md). A8 (an endpoint's format can be "OpenAI Responses":
-  `/v1/responses`, the system prompt as `instructions`, `store` off, streamed, the effort as `reasoning`; checked
-  against the test server only). A9 (Settings › Native agent has "Sign in with ChatGPT":
+  `/v1/responses`, `store` off, streamed, the effort as `reasoning`). A9 (Settings › Native agent has "Sign in with ChatGPT":
   it adds a ChatGPT endpoint in the Responses format, opens OpenAI's sign-in in the browser, registers Switch on the
   first sign-in, and keeps the tokens in the credential store in pieces, since Windows keeps at most 2560 bytes in one
   credential; the access token is refreshed two minutes before it ends, one refresh at a time; Sign out ends it at
-  OpenAI too; "Open" shows ChatGPT's usage page). Checked against a test sign-in server only: the first real sign-in
-  needs his PC, and the loopback path `/auth/callback` is a guess OpenAI's docs did not name. Not done: the ID token's
+  OpenAI too; "Open" shows ChatGPT's usage page). The owner's live example on 2026-12-20 confirmed the loopback
+  callback, the model list, two turns, refresh and revocation. The ID token's
   signature is not checked (only its nonce; the token came straight from OpenAI over TLS). M4 is built.
 - **Native agent M5, long sessions, in and out, retirement** (roadmap M5). Done: L1 (compaction, as E2 chose:
   `/compact` and "Compact this conversation" in the tab's menu, and the automatic point of Settings › Handovers, always
@@ -660,6 +687,11 @@ Memory, CPU, sessions, first checks:
 - **Native agent Fable review follow-ups** (2026-12-20). Subagent edits join parent undo,
   each history has one writer, and Linux package managers can set file modes in auto mode.
   See the handoff for the remaining changes and the known Unix socket gap.
+- **Native agent A8 and A9: ChatGPT sign-in check** (2026-12-20). The owner's first live example verified the
+  grant lifecycle and accepted both system prompt forms. Signed-in requests now use a leading developer
+  message with a session fallback. The longer cache comparison is covered by the stand-in tests.
+- **Side panel: running subagents, workers and shells belong at the top.** The shared panel lists active cards first and keeps the visible card in place when new work starts above it.
+- **Native agent files and commands** use the session’s file checks, including command refreshes.
 - **Claude Code's newer transcript records** (2026-12-20, `crates/core/src/records.rs`, item 1 of "Claude Code 2.1.332 to
   2.1.353 against Switch"). One list instead of four says what each record type is. `api-request-route`, `repl-mode`,
   `denial-counts` and `history-suppression` are bookkeeping; `call-started` and `file-history-delta` announce a running
@@ -670,7 +702,6 @@ Memory, CPU, sessions, first checks:
   compatibility run was made with it.
 - **Settings › Native agent refreshes its endpoints after a save** (#166). The open page rebuilds
   when a save brings in another window's endpoint changes, and its controls follow each endpoint.
-
 - **Native agent N9: the memory sampler** (2026-12-19, `tools/agent-mem.ps1`). The steps for the owner's PC are in
   the plan, section 7; the numbers are still to be taken.
 - **Native agent N8: handover in place** (2026-12-19, `native_chat_tab.rs`). Written by the tab's own model, at the

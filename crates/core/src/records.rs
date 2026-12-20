@@ -174,8 +174,7 @@ pub fn tail_covered(bytes: &[u8]) -> bool {
     bytes
         .split(|&b| b == b'\n')
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .all(|record| leaves_conversation(&record))
+        .all(|line| serde_json::from_slice::<Value>(line).is_ok_and(|record| leaves_conversation(&record)))
 }
 
 /// What an announcement of a call names: the call's id, or the message that makes the edit.

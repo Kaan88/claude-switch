@@ -135,6 +135,8 @@ pub const MAX_PASTES: usize = 64;
 /// field and remember our card boundaries in optional user metadata (UTF-8 bytes).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptText {
+    /// Native handovers stay generated when a held submission is retried.
+    pub handover: bool,
     pub full: String,
     pub pastes: Vec<Range<usize>>,
     pub pictures: std::sync::Arc<Vec<Picture>>,
@@ -405,6 +407,24 @@ impl Unsent {
     pub fn new(id: impl Into<String>, text: impl Into<PromptText>) -> Self {
         Self { id: id.into(), text: text.into(), cancelling: false }
     }
+
+    pub(crate) fn draft(text: PromptText) -> Self {
+        Self::new(format!("draft_{}", super::new_session_id()), text)
+    }
+
+    /// Older saved windows used this prefix for a draft they moved out of the composer.
+    pub(crate) fn is_draft(&self) -> bool {
+        let mut id = self.id.as_str();
+        while let Some(original) = id.strip_prefix("draft_copy_") {
+            id = original;
+        }
+        id.starts_with("draft_")
+    }
+
+    pub(crate) fn take_draft(unsent: &mut Vec<Self>) -> Option<DraftText> {
+        let at = unsent.iter().position(Self::is_draft)?;
+        Some(DraftText { prompt: unsent.remove(at).text, shown: Vec::new() })
+    }
 }
 
 /// Slash commands and compaction have no caller-supplied server message ID. A restored
@@ -455,6 +475,8 @@ pub enum SendState {
     /// The server has it, but the turn was stopped (or broke off) before it went in, and OpenCode
     /// does not send it by itself: it goes in on Send now, or ahead of the next message.
     Held,
+    /// Recovered composer text the user has never submitted.
+    Draft,
     /// Take Back was requested and awaits confirmation; the text stays here until delivery or
     /// cancellation is confirmed so the window can persist it.
     Cancelling,
@@ -804,6 +826,9 @@ pub enum Command {
         operation: u64,
         id: String,
     },
+    DiscardDraft {
+        id: String,
+    },
     Stop,
     /// "Stop and send now" on queued message `id`: cuts off the current step as Stop does, and
     /// OpenCode then starts the next turn with every waiting message. OpenCode has no way to hand
@@ -867,6 +892,30 @@ pub enum Command {
     },
 }
 
+pub struct SideJob {
+    job: mdshared_app::job::Job<Result<claude_switch_agent::SideAnswer, String>>,
+    cancel: claude_switch_agent::SideCancel,
+}
+
+impl SideJob {
+    pub fn new(
+        job: mdshared_app::job::Job<Result<claude_switch_agent::SideAnswer, String>>,
+        cancel: claude_switch_agent::SideCancel,
+    ) -> Self {
+        Self { job, cancel }
+    }
+
+    pub fn finished(&self) -> Option<Option<Result<claude_switch_agent::SideAnswer, String>>> {
+        self.job.finished()
+    }
+}
+
+impl Drop for SideJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
@@ -876,6 +925,19 @@ pub trait Port: Send {
     fn send(&self, command: Command) -> bool;
     /// The updates since the last call, oldest first. The window is woken when there are some.
     fn drain(&self) -> Vec<Update>;
+
+    fn ask_side_question(&self, _question: String) -> Option<SideJob> {
+        None
+    }
+
+    fn fork_preview(&self, _id: String, _prompt: &str) -> Option<claude_switch_agent::Session> {
+        None
+    }
+
+    /// Startup may defer its first updates for a model switch if the pane can be replaced.
+    fn drain_with_switch_blocked(&self, _blocked: &dyn Fn() -> bool) -> Vec<Update> {
+        self.drain()
+    }
 }
 
 // ---- a chat's state and the connection ------------------------------------------------------

@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use claude_switch_agent::shown::{Shown, ShownKind};
@@ -23,7 +24,7 @@ use crate::opencode_chat::panels::{
 use crate::opencode_chat::types::{
     Activity, Ask, AskKey, Choice, Command, CommandInfo, Decision, Field, FieldKind, FormAsk, LinkState, ModelInfo,
     ModelRef, Outgoing, PermissionAsk, Port, PromptText, RevertBusy, RevertFile, RevertInfo, RunState, SendState,
-    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Update,
+    SessionCheck, SessionList, SessionSummary, SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
 use claude_switch_agent::subagents::ChildState as SubState;
@@ -32,6 +33,10 @@ use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::undo::{FileChange, Staged};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+mod notices;
+
+use notices::Notice;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
@@ -46,6 +51,15 @@ pub enum CompactionOutcome {
 pub const ENDPOINT_CHANGED: &str =
     "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
 
+const CHECKING_PICTURES: &str = "Checking whether this model can take pictures.";
+const PICTURES_UNKNOWN: &str =
+    "Could not tell if this model can take pictures. Your message and pictures were kept unsent.";
+const PICTURES_UNSUPPORTED: &str = "This model can’t take pictures. Your message and pictures were kept unsent.";
+
+pub(crate) type ModelLookupEntry = (String, bool, ModelInfo);
+
+type ModelLookup = mdshared_app::job::Job<Vec<ModelInfo>>;
+
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
@@ -58,6 +72,8 @@ pub struct Meter {
     pub full: std::sync::atomic::AtomicBool,
     /// No turn runs and nothing waits for an answer.
     pub idle: std::sync::atomic::AtomicBool,
+    /// The opening job has delivered the port, before its first drain.
+    pub opened_for_switch: std::sync::atomic::AtomicBool,
     /// Calls of MCP servers do (a worker's job): a model pick waits for them.
     pub jobs: std::sync::atomic::AtomicBool,
     /// What "Always" saved since the window last looked: command prefixes (`true`) or path
@@ -81,12 +97,35 @@ pub struct Meter {
     /// session with it at its next drain.
     pub compacted: Mutex<Option<(bool, Summarized)>>,
     pub compaction_outcome: Mutex<Option<CompactionOutcome>>,
+    notices: Mutex<TranscriptNotices>,
 }
 
 impl Meter {
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().unwrap().upgrade()
     }
+
+    pub(crate) fn session_at_rest(&self) -> bool {
+        self.session().is_some_and(|session| !session.is_running() && !session.is_asking())
+    }
+
+    pub(crate) fn inherit_notices(&self, previous: &Self) {
+        if let (Some(session), Some(old)) = (self.session(), previous.session()) {
+            session.inherit_instruction_notes(&old);
+        }
+        *self.notices.lock().unwrap() = std::mem::take(&mut *previous.notices.lock().unwrap());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn instruction_notices(&self) -> Vec<String> {
+        self.notices.lock().unwrap().instructions.iter().flatten().map(|notice| notice.text.clone()).collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct TranscriptNotices {
+    instructions: Option<Vec<Notice>>,
+    mcp: Vec<Notice>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -105,6 +144,7 @@ pub const MCP: &str = "mcp";
 
 /// The built-in slash commands a native tab answers.
 pub const CLIENT_COMMANDS: &[&str] = &["model", "redo", "sessions", "undo"];
+pub const BTW: &str = "btw";
 
 /// What a native tab says when asked for something only OpenCode does.
 pub const NOT_HERE: &str = "The native agent does not do that yet.";
@@ -126,7 +166,7 @@ fn worker_runs_of(
     use crate::opencode_chat::panels::WorkerRun;
     use crate::opencode_chat::session::worker_runs::started_jobs;
     let mut runs: Vec<WorkerRun> = Vec::new();
-    for s in shown.iter().filter(|s| undone.is_none_or(|at| s.message < at)) {
+    for s in shown.iter().filter(|s| !s.inherited && undone.is_none_or(|at| s.message < at)) {
         let ShownKind::Tool { id, name, input, result: Some((text, false)) } = &s.kind else { continue };
         if !(name.starts_with(claude_switch_agent::mcp::PREFIX) && name.ends_with("__run")) {
             continue;
@@ -155,25 +195,30 @@ pub struct NativePort {
 
 struct Inner {
     session: Arc<Session>,
+    model_lookup: Option<ModelLookup>,
+    picture_wait: Option<mdshared_app::job::Job<()>>,
+    /// Messages with pictures that wait for the model's capability, each with the undo the user
+    /// confirmed for it: checked again when the message is delivered.
+    waiting_for_pictures: Vec<(String, Option<RevertInfo>)>,
     status: Status,
     status_changed: bool,
+    notices_changed: bool,
     endpoint_warning: bool,
     history_warning: bool,
+    was_read_only: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
     /// Pieces streamed but not yet in the stored conversation: message id, text, reasoning.
     live: Vec<(String, String, bool)>,
-    /// Sent messages not in the conversation yet, oldest first, with their text.
-    waiting: BTreeMap<String, (String, PromptText)>,
     /// Updates that go out before the next items and status (text put back).
     early: Vec<Update>,
-    /// Stop and send the held messages once the turn has stopped ("Stop and send now").
-    send_after_stop: bool,
+    /// The live queue when the user asked to stop and send it.
+    send_after_stop: Vec<String>,
     context_window: Option<u64>,
     meter: Arc<Meter>,
-    /// Prompts' pictures as the pane shows them, decoded once, by message and block.
-    pictures: BTreeMap<(usize, usize), Vec<claude_switch_core::transcript::Picture>>,
+    /// Prompts' pictures as the pane shows them, decoded once by message identity.
+    pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: BTreeMap<String, Vec<Question>>,
     ask_revision: u64,
@@ -206,13 +251,35 @@ struct Inner {
 impl NativePort {
     /// A port over `session`. The first drain gives the whole conversation and the status.
     /// The models the picker offers; without it, only the tab's own.
-    pub fn with_models(self, models: Vec<ModelInfo>) -> NativePort {
+    pub fn with_models(self, mut models: Vec<ModelLookupEntry>) -> NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
-            if !models.is_empty() {
-                inner.status.models = models;
-                inner.status_changed = true;
+            // A resumed or manually named model may be absent from the endpoint's saved list.
+            for model in &inner.status.models {
+                if !models.iter().any(|(_, _, m)| m.provider == model.provider && m.id == model.id) {
+                    models.push((
+                        inner.session.catalogue().into(),
+                        inner.session.uses_custom_endpoint(),
+                        model.clone(),
+                    ));
+                }
             }
+            inner.status.models = models.iter().map(|(_, _, m)| m.clone()).collect();
+            let wake = self.wake.clone();
+            inner.model_lookup = ModelLookup::start(
+                move || wake(),
+                move |_, _| {
+                    models
+                        .into_iter()
+                        .map(|(catalogue, custom, mut model)| {
+                            model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
+                            model
+                        })
+                        .collect()
+                },
+            )
+            .ok();
+            inner.status_changed = true;
         }
         self
     }
@@ -254,7 +321,7 @@ impl NativePort {
         {
             let mut inner = self.inner.lock().unwrap();
             for prompt in unsent {
-                inner.set_outgoing(&prompt.id, prompt.text, SendState::Held);
+                inner.adopt(prompt);
             }
         }
         self
@@ -269,7 +336,6 @@ impl NativePort {
     ) -> NativePort {
         let session = Arc::new(session);
         *meter.session.lock().unwrap() = Arc::downgrade(&session);
-        let images = Some(session.supports_images());
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
@@ -279,30 +345,36 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
-                images,
+                images: None,
             }],
             ..Status::default()
         };
         status.title = session.title();
         status.notice = session.writer_status().err();
-        status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
+        let was_read_only = status.notice.is_some();
+        status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), session.version()));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
+        let home = session.claude_home().map(Path::to_path_buf);
         let mut inner = Inner {
             session,
+            model_lookup: None,
+            picture_wait: None,
+            waiting_for_pictures: Vec::new(),
             status,
             status_changed: true,
+            notices_changed: false,
             endpoint_warning: false,
             history_warning: false,
+            was_read_only,
             items: BTreeMap::new(),
             built: None,
             live: Vec::new(),
-            waiting: BTreeMap::new(),
             forms: BTreeMap::new(),
             ask_revision: 0,
             pictures: BTreeMap::new(),
             early: Vec::new(),
-            send_after_stop: false,
+            send_after_stop: Vec::new(),
             context_window,
             meter,
             pages: 1,
@@ -311,7 +383,7 @@ impl NativePort {
             viewing: None,
             child_built: None,
             custom: Vec::new(),
-            home: claude_switch_agent::commands::home(),
+            home,
             page: PAGE_PROMPTS,
             lister: None,
             listed: Arc::new(Mutex::new(None)),
@@ -334,6 +406,18 @@ impl Port for NativePort {
 
     fn drain(&self) -> Vec<Update> {
         self.inner.lock().unwrap().drain()
+    }
+
+    fn ask_side_question(&self, question: String) -> Option<crate::opencode_chat::types::SideJob> {
+        let work = self.inner.lock().unwrap().session.side_question(question);
+        let wake = self.wake.clone();
+        let cancel = work.cancellation();
+        let job = mdshared_app::job::Job::start(move || wake(), move |_, _| work.run()).ok()?;
+        Some(crate::opencode_chat::types::SideJob::new(job, cancel))
+    }
+
+    fn fork_preview(&self, id: String, prompt: &str) -> Option<Session> {
+        self.inner.lock().unwrap().session.fork_preview(id, prompt, self.wake.clone())
     }
 }
 
@@ -364,51 +448,132 @@ impl Inner {
         }
     }
 
-    fn send_text(&mut self, id: String, text: PromptText) {
-        self.submit_text(id, text, false);
-    }
-    fn submit_text(&mut self, id: String, text: PromptText, handover: bool) {
-        let was_read_only = self.session.writer_status().is_err();
-        let before = was_read_only.then(|| (self.session.conversation(), self.session.staged()));
-        match self.session.try_take_writer() {
-            Ok(_) if was_read_only => {
-                self.status.notice = None;
-                self.status.title = self.session.title();
-                let staged = self.session.staged();
-                let (conversation_changed, undo_changed) = before
-                    .map(|(conversation, undo)| (conversation != self.session.conversation(), undo != staged))
-                    .unwrap_or_default();
-                let notice = match (conversation_changed || self.session.is_asking(), undo_changed) {
-                    (true, true) => Some("The conversation and staged undo changed. Review them, then send again."),
-                    (true, false) => Some("The conversation changed. Review it, then send again."),
-                    (false, true) => Some("The staged undo changed. Review it, then send again."),
-                    (false, false) => None,
-                };
-                self.status.revert = staged.map(|s| revert_info(&s, self.session.cwd(), 0));
-                self.status_changed = true;
-                if let Some(notice) = notice {
-                    self.status.outgoing.retain(|outgoing| outgoing.id != id);
-                    self.early.push(Update::PutBack { id, text });
-                    self.notice(notice);
-                    return;
+    fn send_text(&mut self, id: String, text: PromptText, expected: Option<&RevertInfo>) -> bool {
+        use claude_switch_agent::session::ActionError;
+
+        if !text.pictures.is_empty() {
+            if self.waiting_for_pictures.iter().any(|(waiting, _)| waiting == &id) {
+                return true;
+            }
+            match self.picture_support() {
+                Some(true) => {}
+                Some(false) => {
+                    self.picture_unsent(&id, text, PICTURES_UNSUPPORTED);
+                    return true;
+                }
+                None if self.model_lookup.is_some() => {
+                    if self.picture_wait.is_none() {
+                        let wake = self.wake.clone();
+                        self.picture_wait = mdshared_app::job::Job::start(
+                            move || wake(),
+                            |_, _| std::thread::sleep(Duration::from_secs(2)),
+                        )
+                        .ok();
+                    }
+                    if self.picture_wait.is_some() {
+                        self.waiting_for_pictures.push((id.clone(), expected.cloned()));
+                        self.set_outgoing(&id, text, SendState::Held);
+                        self.notice(CHECKING_PICTURES);
+                        return true;
+                    }
+                    self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                    return true;
+                }
+                None => {
+                    self.picture_unsent(&id, text, PICTURES_UNKNOWN);
+                    return true;
                 }
             }
-            Ok(_) => {}
-            Err(why) => {
-                self.set_outgoing(&id, text, SendState::Held);
-                self.notice(&why);
-                return;
-            }
         }
+        let outgoing = self.status.outgoing.iter().any(|o| o.id == id);
+        let was_read_only = self.session.writer_status().is_err();
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
         let prompt = claude_switch_agent::Prompt { text: text.full.clone(), pictures };
-        let submission = if handover { self.session.send_handover(prompt) } else { self.session.send(prompt) };
+        let submission = if let Some(expected) = expected {
+            self.session.prepare_action().and_then(|_| {
+                let boundary = self.session.undo_boundary();
+                confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
+                    .map_err(ActionError::Undo)?;
+                self.send_as(&id, prompt, boundary.as_ref(), text.handover)
+            })
+        } else {
+            self.send_as(&id, prompt, None, text.handover)
+        };
+        // A preflight for undo can reload the file before the send is attempted.
+        if matches!(submission, Ok(false)) || (submission.is_err() && self.session.has_submission(&id)) {
+            if was_read_only && self.session.writer_status().is_ok() {
+                self.status.notice = None;
+                self.status_changed = true;
+            }
+            self.drop_recorded();
+            return true;
+        }
+        if let Err(why) = submission {
+            match why {
+                ActionError::Writer(_) if expected.is_none() => self.set_outgoing(&id, text, SendState::Held),
+                ActionError::UndoRequired if outgoing => {}
+                _ => {
+                    self.status.outgoing.retain(|o| o.id != id);
+                    self.early.push(Update::PutBack { id, text });
+                }
+            }
+            self.notice(&why.to_string());
+            return false;
+        }
+        if was_read_only {
+            self.status.notice = None;
+            // A reader that became the writer: the file's title and staged undo are the tab's now.
+            self.status.title = self.session.title();
+            self.status.revert = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), 0));
+            self.status_changed = true;
+        }
+        if expected.is_some() {
+            // The staged undo is final: the context is measured again from this message.
+            self.status.revert = None;
+            self.undone();
+        }
         let state = if idle { SendState::Sending } else { SendState::Queued };
-        self.set_outgoing(&id, text.clone(), state);
-        self.waiting.insert(submission, (id, text));
+        self.set_outgoing(&id, text, state);
         self.start_turn();
+        true
+    }
+
+    fn picture_support(&self) -> Option<bool> {
+        crate::opencode_chat::types::image_support(self.status.model.as_ref(), &self.status.models)
+    }
+
+    fn picture_unsent(&mut self, id: &str, text: PromptText, why: &str) {
+        self.set_outgoing(id, text, SendState::Failed(why.into()));
+        self.notice(why);
+    }
+
+    fn finish_picture_wait(&mut self) {
+        if self.waiting_for_pictures.is_empty() {
+            return;
+        }
+        if self.model_lookup.is_some()
+            && self.picture_wait.as_ref().and_then(mdshared_app::job::Job::finished).is_none()
+        {
+            return;
+        }
+        self.picture_wait = None;
+        if self.status.notice.as_deref() == Some(CHECKING_PICTURES) {
+            self.status.notice = None;
+            self.status_changed = true;
+        }
+        // Delivered with the undo the user confirmed for it, checked again as any confirmed send.
+        for (id, expected) in std::mem::take(&mut self.waiting_for_pictures) {
+            let Some(outgoing) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { continue };
+            match self.picture_support() {
+                Some(true) => {
+                    self.send_text(id, outgoing.text, expected.as_ref());
+                }
+                Some(false) => self.picture_unsent(&id, outgoing.text, PICTURES_UNSUPPORTED),
+                None => self.picture_unsent(&id, outgoing.text, PICTURES_UNKNOWN),
+            }
+        }
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
@@ -594,7 +759,9 @@ impl Inner {
                 if self.status.outgoing.iter().any(|o| o.id == id) {
                     return;
                 }
-                self.submit_text(id, text, handover);
+                let mut text = text;
+                text.handover |= handover;
+                self.send_text(id, text, None);
             }
             Command::Resend { operation, id } => {
                 self.ack(operation);
@@ -603,23 +770,28 @@ impl Inner {
             Command::SendNow { id } => {
                 if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held) {
                     self.send_held(&id);
-                } else if self.session.is_running() {
-                    self.send_after_stop = true;
+                } else if self.session.is_running()
+                    && self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Queued)
+                {
+                    self.send_after_stop = self
+                        .status
+                        .outgoing
+                        .iter()
+                        .filter(|o| o.state == SendState::Queued)
+                        .map(|o| o.id.clone())
+                        .collect();
                     self.stop();
                 }
             }
             Command::TakeBack { operation, id } => {
                 self.ack(operation);
+                self.refresh_recorded();
                 let Some(i) = self.status.outgoing.iter().position(|o| o.id == id) else { return };
                 let o = &self.status.outgoing[i];
                 // A queued message is still in the session's queue until the step's results are
                 // in; one that already went in cannot come back.
                 let back = match o.state {
-                    SendState::Queued => self
-                        .waiting
-                        .iter()
-                        .find(|(_, (id, _))| id == &o.id)
-                        .is_some_and(|(id, _)| self.session.take_back_submission(id)),
+                    SendState::Queued => self.session.take_back_submission(&id),
                     SendState::Sending => false,
                     _ => true,
                 };
@@ -628,15 +800,20 @@ impl Inner {
                     return;
                 }
                 let o = self.status.outgoing.remove(i);
-                self.waiting.retain(|_, (w, _)| *w != o.id);
+                self.waiting_for_pictures.retain(|(waiting, _)| *waiting != o.id);
                 self.early.push(Update::PutBack { id: o.id, text: o.text });
                 self.status_changed = true;
             }
             Command::Adopt { operation, unsent } => {
                 self.ack(operation);
+                self.refresh_recorded();
                 for u in unsent {
-                    self.set_outgoing(&u.id, u.text, SendState::Held);
+                    self.adopt(u);
                 }
+            }
+            Command::DiscardDraft { id } => {
+                self.status.outgoing.retain(|o| o.id != id || o.state != SendState::Draft);
+                self.status_changed = true;
             }
             Command::Stop => self.stop(),
             Command::Permission { key, decision, message } => {
@@ -751,7 +928,7 @@ impl Inner {
                         let prompt = claude_switch_agent::commands::expand(command, &text);
                         self.ack(operation);
                         if !self.status.outgoing.iter().any(|o| o.id == id) {
-                            self.send_text(id, prompt.into());
+                            self.send_text(id, prompt.into(), None);
                         }
                     }
                     None => self.refuse(operation, &id, raw.into()),
@@ -771,30 +948,18 @@ impl Inner {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
-                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
-                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
-                    self.early.push(Update::PutBack { id, text });
-                    return;
-                }
-                match self.session.commit_undo() {
-                    Ok(()) => {
-                        self.status.revert = None;
-                        self.status_changed = true;
-                        self.send_text(id, text);
-                    }
-                    Err(e) => {
-                        self.notice(&e);
-                        self.early.push(Update::PutBack { id, text });
-                    }
+                if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
+                    && (!matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_))
+                        || o.text != text)
+                {
+                    self.notice("The message changed. Review it, then send again.");
+                } else {
+                    self.send_text(id, text, Some(&expected));
                 }
             }
             Command::RevertStage { message_id, files } => self.stage_undo(message_id, files),
             Command::RevertClear { expected, restore_files } => {
-                if self.status.revert.as_ref().is_none_or(|r| !r.same_boundary(&expected)) {
-                    self.notice(crate::opencode_chat::types::REVERT_CHANGED);
-                    return;
-                }
-                match self.session.redo(restore_files) {
+                match self.session.redo_if(restore_files, |staged| confirmed_undo(staged, &expected, &self.session)) {
                     Ok(left) => {
                         self.status.revert = None;
                         self.built = self.built.map(|_| u64::MAX);
@@ -813,15 +978,26 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                if self.status.model.as_ref() != Some(&m)
-                    || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    if self.session.is_running() || self.session.is_asking() {
-                        self.notice("The model changes once this turn is over.");
-                    } else if self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.notice(WAITS_FOR_JOBS);
+                const WAIT: &str = "The model changes once this turn is over.";
+                let shown = self.status.model.as_ref() == Some(&m);
+                let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let queued = {
+                    let mut pending = self.meter.switch.lock().unwrap();
+                    if shown && (pending.is_some() || !rebinding) {
+                        *pending = None;
+                        false
+                    } else {
+                        *pending = Some(m);
+                        true
                     }
-                    *self.meter.switch.lock().unwrap() = Some(m);
+                };
+                if queued && (self.session.is_running() || self.session.is_asking()) {
+                    self.notice(WAIT);
+                } else if queued && self.meter.jobs.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.notice(WAITS_FOR_JOBS);
+                } else if !queued && matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_JOBS)) {
+                    self.status.notice = None;
+                    self.status_changed = true;
                 }
             }
             Command::Earlier => {
@@ -850,11 +1026,61 @@ impl Inner {
         }
     }
 
-    fn send_held(&mut self, id: &str) {
-        let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return };
-        if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
-            self.send_text(o.id, o.text);
+    /// A handover's first message goes in as one: its words release what a handover may, and it
+    /// keeps the pane's id like any message.
+    fn send_as(
+        &self,
+        id: &str,
+        prompt: claude_switch_agent::Prompt,
+        confirmed: Option<&claude_switch_agent::session::UndoBoundary>,
+        handover: bool,
+    ) -> Result<bool, claude_switch_agent::session::ActionError> {
+        if handover {
+            self.session.try_send_handover_with_id(id.to_owned(), prompt, confirmed)
+        } else {
+            self.session.try_send_with_id(id.to_owned(), prompt, confirmed)
         }
+    }
+
+    fn send_held(&mut self, id: &str) -> bool {
+        let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return false };
+        if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
+            self.send_text(o.id, o.text, None)
+        } else {
+            false
+        }
+    }
+
+    fn adopt(&mut self, mut unsent: Unsent) {
+        if self.session.has_submission(&unsent.id) {
+            return;
+        }
+        if let Some(existing) = self.status.outgoing.iter().find(|o| o.id == unsent.id) {
+            if existing.text == unsent.text {
+                return;
+            }
+            unsent = Unsent::draft(unsent.text);
+        } else if unsent.cancelling && !unsent.is_draft() {
+            // A checkpoint may have caught a Take Back before its text returned to the box.
+            unsent = Unsent::draft(unsent.text);
+        }
+        let state = if unsent.is_draft() { SendState::Draft } else { SendState::Held };
+        self.set_outgoing(&unsent.id, unsent.text, state);
+    }
+
+    fn refresh_recorded(&mut self) {
+        if let Some(history) = self.session.history_file() {
+            let _ = history.refresh_submissions();
+        }
+        self.drop_recorded();
+    }
+
+    fn drop_recorded(&mut self) {
+        let before = self.status.outgoing.len();
+        self.status.outgoing.retain(|o| {
+            matches!(o.state, SendState::Sending | SendState::Queued) || !self.session.has_submission(&o.id)
+        });
+        self.status_changed |= before != self.status.outgoing.len();
     }
 
     fn stop(&mut self) {
@@ -870,35 +1096,35 @@ impl Inner {
             Event::Text { message, text } => self.stream(message, text, false),
             Event::Reasoning { message, text } => self.stream(message, text, true),
             Event::ToolCall { .. } | Event::ToolResult { .. } => {}
-            // For programs without a window (the headless binary).
-            Event::Taken(submission) => {
-                if let Some((id, _)) = self.waiting.remove(&submission) {
-                    self.status.outgoing.retain(|o| o.id != id);
-                    self.status_changed = true;
-                }
+            Event::Taken(id) => {
+                self.status.outgoing.retain(|o| o.id != id);
+                self.status_changed = true;
             }
             Event::Calling | Event::Retry(_) | Event::Declined { .. } => {}
             Event::Usage(u) => {
-                self.meter.tokens.store(u.input + u.output, std::sync::atomic::Ordering::Relaxed);
+                let tokens = u.context(self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
+                self.meter.tokens.store(tokens, std::sync::atomic::Ordering::Relaxed);
                 let context = &mut self.status.panels.context;
-                context.tokens = Some(u.input + u.output);
+                context.tokens = Some(tokens);
                 context.limit = self.context_window;
-                context.percent = self
-                    .context_window
-                    .filter(|w| *w > 0)
-                    .map(|w| ((100 * (u.input + u.output)) as f64 / w as f64).round() as u32);
-                // As OpenCode counts a step: input without the cached part, which is apart.
+                context.percent =
+                    self.context_window.filter(|w| *w > 0).map(|w| ((100 * tokens) as f64 / w as f64).round() as u32);
+                // As OpenCode counts a step: input without the cached part, which is apart. The
+                // panel names the cache only when there is something in it, so a count that was not
+                // reported never shows as zero. Of one call, as the context above is: a turn's
+                // counts are shared out over its calls, not shown whole beside a one-call figure.
+                let one = u.per_call();
                 context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
-                    input: u.input.saturating_sub(u.cache_read + u.cache_write),
-                    output: u.output,
+                    input: one.uncached(),
+                    output: one.output,
                     reasoning: 0,
-                    cache_read: u.cache_read,
-                    cache_write: u.cache_write,
+                    cache_read: one.cache_read.unwrap_or(0),
+                    cache_write: one.cache_write.unwrap_or(0),
                 });
                 context.step_model = self.status.model.clone();
                 // An estimate from the catalogue's prices; once one call is priced, the sum is.
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
-                match claude_switch_agent::probe::estimate_cost(self.session.format(), model, &u) {
+                match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
                     Some(usd) => {
                         let nanos = (usd * 1e9).round() as u64;
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
@@ -918,8 +1144,9 @@ impl Inner {
             Event::Unsent(prompts) => {
                 // The queued messages the stopped turn did not take: held for the user.
                 for prompt in prompts {
-                    if let Some((id, text)) = self.waiting.remove(&prompt.id) {
-                        self.set_outgoing(&id, text, SendState::Held);
+                    if let Some(outgoing) = self.status.outgoing.iter_mut().find(|o| o.id == prompt.id) {
+                        outgoing.state = SendState::Held;
+                        self.status_changed = true;
                     }
                 }
             }
@@ -961,20 +1188,27 @@ impl Inner {
                 }
                 self.live.clear();
                 self.status_changed = true;
-                if std::mem::take(&mut self.send_after_stop) {
-                    let held: Vec<String> = self
-                        .status
-                        .outgoing
-                        .iter()
-                        .filter(|o| o.state == SendState::Held)
-                        .map(|o| o.id.clone())
-                        .collect();
-                    for id in held {
-                        self.send_held(&id);
+                for id in std::mem::take(&mut self.send_after_stop) {
+                    if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held)
+                        && !self.send_held(&id)
+                    {
+                        break;
                     }
                 }
             }
         }
+    }
+
+    /// An undo took the undone turns out of the conversation, and what was measured of the context
+    /// counted them: from nothing again, as after a compaction. Kept, a later turn whose calls
+    /// the gateway sums would be held at the old size by it.
+    fn undone(&mut self) {
+        self.meter.tokens.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
+        let context = &mut self.status.panels.context;
+        context.tokens = None;
+        context.percent = None;
+        self.status_changed = true;
     }
 
     /// Compacts the session with the summary the window wrote (M5 L1), or says why it did not.
@@ -1051,10 +1285,29 @@ impl Inner {
     }
 
     fn drain(&mut self) -> Vec<Update> {
+        if self.built.is_none() {
+            self.meter.notices.lock().unwrap().instructions.get_or_insert_with(|| {
+                self.session.take_instruction_notes().iter().map(|n| Notice::new(n.text())).collect()
+            });
+        }
+        if let Some(models) = self.model_lookup.as_ref().and_then(ModelLookup::finished) {
+            self.model_lookup = None;
+            if let Some(models) = models {
+                self.status.models = models;
+                self.status_changed = true;
+            }
+        }
+        self.finish_picture_wait();
         for e in self.session.drain() {
             self.event(e);
         }
         self.refresh_bash_asks();
+        // Another action may have refreshed a reader after taking over the file.
+        let read_only = self.session.writer_status().is_err();
+        if self.was_read_only && !read_only {
+            self.drop_recorded();
+        }
+        self.was_read_only = read_only;
         // An undo waits for the turn's end, which may come with no event left to say so.
         if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {
             let (message_id, files) = self.pending_undo.take().unwrap();
@@ -1147,7 +1400,7 @@ impl Inner {
         match self.session.stage_undo(&message_id, files) {
             Ok(staged) => {
                 let cwd = self.session.cwd().to_path_buf();
-                self.status.revert = Some(revert_info(&staged, &cwd, 0));
+                self.status.revert = Some(revert_info(&staged, &cwd, self.session.version()));
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
                 let kept: Vec<PathBuf> = staged
@@ -1263,13 +1516,15 @@ impl Inner {
         if lines.is_empty() {
             lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
         }
-        self.notice(&lines.join("\n"));
+        self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
+        self.notices_changed = true;
     }
 
     /// Reads the custom commands again; the slash menu offers them.
     fn load_commands(&mut self) {
-        self.custom = claude_switch_agent::commands::load(self.session.cwd(), self.home.as_deref());
+        self.custom = self.session.commands(self.home.as_deref());
         let mut infos = vec![
+            CommandInfo { name: BTW.into(), description: "Ask a side question".into() },
             CommandInfo {
                 name: MCP.into(),
                 description: if self.mcp_waiting.is_empty() {
@@ -1289,7 +1544,7 @@ impl Inner {
         infos.extend(
             self.custom
                 .iter()
-                .filter(|c| c.name != SUBAGENTS && c.name != MCP)
+                .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
         if infos != self.status.commands {
@@ -1396,7 +1651,7 @@ impl Inner {
                     Some((Ending::Killed | Ending::Lost, at)) => (ChildState::Stopped, Some(at)),
                     Some((_, at)) => (ChildState::Failed, Some(at)),
                 };
-                Shell { state, ended, script: false, title: s.title, started: Some(s.started_ms) }
+                Shell { id: s.id, state, ended, script: false, title: s.title, started: Some(s.started_ms) }
             })
             .collect();
         if shells != self.status.panels.shells {
@@ -1407,10 +1662,26 @@ impl Inner {
 
     fn build(&mut self) -> Option<Update> {
         let version = self.session.version();
-        if self.built == Some(version) && self.live.is_empty() {
+        if self.built == Some(version) && self.live.is_empty() && !self.notices_changed {
             return None;
         }
         let first = self.built.is_none();
+        if self.built != Some(version) {
+            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), version));
+            let same = match (&self.status.revert, &staged) {
+                (Some(old), Some(new)) => old.same_boundary(new),
+                _ => self.status.revert.is_none() && staged.is_none(),
+            };
+            if !same {
+                self.status.revert = staged;
+                self.status_changed = true;
+            }
+            let title = self.session.title();
+            if self.status.title != title {
+                self.status.title = title;
+                self.status_changed = true;
+            }
+        }
         self.built = Some(version);
         let shown = self.session.shown();
         // Only the last pages of a long conversation are drawn; Earlier adds a page.
@@ -1452,30 +1723,28 @@ impl Inner {
             if s.message < cutoff || undone.is_some_and(|at| s.message >= at) {
                 continue;
             }
-            let id = ItemId { offset: s.message as u64, block: s.block };
+            let id = ItemId { offset: s.message as u64 + 1, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
             let mut item = item(s, running);
             if !s.pictures.is_empty()
                 && let ItemKind::Prompt { pictures, .. } = &mut item.kind
             {
-                *pictures = self
-                    .pictures
-                    .entry((s.message, s.block))
-                    .or_insert_with(|| {
-                        s.pictures
-                            .iter()
-                            .filter_map(|(media, data)| {
-                                Some(claude_switch_core::transcript::Picture::inline(
-                                    media,
-                                    STANDARD.decode(data).ok()?,
-                                ))
-                            })
-                            .collect()
-                    })
-                    .clone();
+                let decode = || {
+                    s.pictures
+                        .iter()
+                        .filter_map(|(media, data)| {
+                            Some(claude_switch_core::transcript::Picture::inline(media, STANDARD.decode(data).ok()?))
+                        })
+                        .collect()
+                };
+                *pictures = match &s.message_id {
+                    Some(id) => self.pictures.entry(id.clone()).or_insert_with(decode).clone(),
+                    None => decode(),
+                };
             }
             items.insert(id, item);
         }
+        self.pictures.retain(|id, _| known.contains(id));
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {
             ShownKind::Tool { name, input, .. } if name == "TodoWrite" => Some(todo_items(input)),
@@ -1490,7 +1759,7 @@ impl Inner {
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));
         for (k, (message, text, thought)) in self.live.iter().enumerate() {
-            let id = ItemId { offset: next as u64, block: k };
+            let id = ItemId { offset: next as u64 + 1, block: k };
             message_ids.insert(id.offset, message.clone());
             let kind = if *thought {
                 ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() }
@@ -1502,8 +1771,29 @@ impl Inner {
         // Transferred notices can precede the armed handover's first prompt.
         let session = (shown.iter().any(|s| !matches!(s.kind, ShownKind::Background(_)))
             || !self.live.is_empty()
-            || !self.status.outgoing.is_empty())
+            || self.status.outgoing.iter().any(|o| !matches!(o.state, SendState::Held | SendState::Draft)))
         .then(|| self.session.id().to_owned());
+        // Lists stay in the scrollable transcript, so they never crowd out the composer. A notice
+        // keeps the place where it came: after the messages there were then (the first message sits
+        // at 1, so one that came before any is at 0), and the messages after it come after it.
+        let mut notices = self.meter.notices.lock().unwrap();
+        let TranscriptNotices { instructions, mcp } = &mut *notices;
+        let instructions = instructions.as_deref_mut().unwrap_or_default();
+        let count = instructions.len() + mcp.len();
+        for (k, notice) in instructions.iter_mut().chain(mcp).enumerate() {
+            let at = *notice.at.get_or_insert(next as u64);
+            // Hidden with the message it follows: one before the first message is not, unless
+            // even that is hidden.
+            if (at <= cutoff as u64 && (at > 0 || cutoff > 0)) || undone.is_some_and(|from| at > from as u64) {
+                continue;
+            }
+            items.insert(
+                ItemId { offset: at, block: usize::MAX - (count - 1 - k) },
+                Item { timestamp: None, kind: ItemKind::Notice { kind: NoticeKind::Info, text: notice.text.clone() } },
+            );
+        }
+        drop(notices);
+        self.notices_changed = false;
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
@@ -1535,11 +1825,19 @@ impl Inner {
 }
 
 /// The pane's view of a staged undo: its prompt and what it did to each file.
-fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
+fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, session: &Session) -> Result<(), String> {
+    if staged.is_some_and(|staged| revert_info(staged, session.cwd(), session.version()).same_boundary(expected)) {
+        Ok(())
+    } else {
+        Err(crate::opencode_chat::types::REVERT_CHANGED.into())
+    }
+}
+
+fn revert_info(staged: &Staged, cwd: &Path, version: u64) -> RevertInfo {
     RevertInfo {
         message_id: staged.message_id.clone(),
         part_id: None,
-        snapshot: None,
+        snapshot: Some(version.to_string()),
         files: staged
             .files
             .iter()
@@ -1550,7 +1848,7 @@ fn revert_info(staged: &Staged, cwd: &Path, hidden: usize) -> RevertInfo {
                 status: f.change.word().to_owned(),
             })
             .collect(),
-        hidden_messages: hidden,
+        hidden_messages: 0,
     }
 }
 

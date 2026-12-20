@@ -70,8 +70,8 @@ A flag, or a value, that is not listed here is an error.
 
 It comes from a variable, from stdin or from Claude Switch's store, never as an argument. Wherever it
 came from, commands and MCP servers start without every variable that holds it, without Claude Code's
-and Anthropic's variables, a few known key variables, and the ones Claude Switch's settings name for
-its endpoints and search providers.
+and Anthropic's variables, every key variable a provider of oi-kit's list reads, and the ones Claude
+Switch's settings name for its endpoints and search providers: the list a window's native tabs use.
 
 A key of 8 characters or more is also cut out of every event, stderr and the session's file
 (`[key removed]`), since an endpoint's error may repeat it. Text and the names in a call's input are
@@ -85,7 +85,18 @@ safest way there.
 
 `--endpoint` reads Claude Switch's settings and credential store through `claude-switch-core`, with no
 window code. An endpoint signed in with ChatGPT is refused: renewing its tokens replaces the saved
-ones, which would sign the window out.
+ones, which would sign the window out. The saved key is read for the endpoint's own address, as a
+window's tab reads it: one saved for another address, or before addresses were bound, is refused with
+what to do, and nothing is sent. A subagent on another model of the endpoint runs in that model's
+saved context window.
+
+## Instructions and skills
+
+Jobs use the same global and project instruction files and skill folders as native tabs.
+Job instructions and `--append-system-prompt` follow the assembled session prompt.
+Use `--no-instructions` to omit global and project instruction files, or `--no-settings`
+to skip user settings, global instructions and user skills. With `--no-settings`,
+give the endpoint directly with `--api-format` and `--base-url`.
 
 ## What may run
 
@@ -122,7 +133,8 @@ project's `.mcp.json` is never started.
 ## Events
 
 Each line has `type`, `session_id` and a `uuid` of its own. stdout carries nothing else; words for
-people go to stderr.
+people go to stderr. What was cut, left out or could not be read of the instruction files is said
+there when the job starts; the events are as they would be without it.
 
 | Event | |
 |---|---|
@@ -140,12 +152,16 @@ people go to stderr.
 - `result`: the answer after the last tool call, or the error's text.
 - `error_kind`, on errors: `auth`, `context_full`, `usage_limit`, `provider`, `turn_limit`,
   `time_limit`, `cancelled`, `input`, `start`, `session`, `stdout_closed` or `internal`.
-- `num_turns` (model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields.
+- `num_turns` (model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields. The two
+  cache counts are left out when the endpoint did not report them, which is not the same as 0.
   Subagents' tokens are not counted.
 - `total_cost_usd` of the job so far, an estimate from the catalogue's prices; `null` when the model
   has none there.
 - `permission_denials`: the declined calls, a subagent's with `parent_tool_use_id`.
 - `user_message_uuids`: the messages that went into this turn.
+- Reusing a UUID returns a separate error result with `is_error: true`, `error_kind: "duplicate_uuid"`,
+  and the UUID in `rejected_user_message_uuid`. The error says whether that UUID was already recorded
+  or is still waiting. A job whose only input is rejected exits with status 2. To retry, send a new UUID.
 
 **There is one result per turn**, so a job with one prompt and no background command has one. The
 last line is always a result, also for a wrong command line, whenever the program can still write.

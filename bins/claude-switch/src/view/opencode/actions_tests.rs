@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
 use mdshared_text::Bitmap;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
-use mdshared_ui::host::Button;
+use mdshared_ui::host::{Button, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::{DARK, LIGHT};
 
@@ -681,6 +681,74 @@ fn sending_while_revert_staged_asks_before_committing_and_blocks_compact_and_sla
         matches!(cmds.as_slice(), [Command::SendCommitRevert { text, .. }] if text.full == "New branch prompt"),
         "confirmed send while staged must emit Command::SendCommitRevert, got: {cmds:?}"
     );
+}
+
+#[test]
+fn native_held_send_now_confirms_the_same_prompt_without_clearing_the_composer() {
+    use mdshared_ui::host::KeyPress;
+
+    use crate::opencode_chat::types::{Outgoing, SendState};
+    use crate::opencode_chat_tab::ChatPane;
+
+    let port = TestPort::default();
+    let mut staged = ready_status_with_commands();
+    let expected = RevertInfo {
+        message_id: "msg_u2".into(),
+        part_id: None,
+        snapshot: None,
+        files: Vec::new(),
+        hidden_messages: 1,
+    };
+    staged.revert = Some(expected.clone());
+    staged.outgoing = vec![Outgoing { id: "restored".into(), text: "Held prompt".into(), state: SendState::Held }];
+    port.push(Update::Status(Box::new(staged)));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), "Other draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    pane.activate_outgoing(super::OutgoingHit::SendNow("restored".into()), now);
+    assert!(pane.revert_confirm_open());
+    assert!(port.take_commands().is_empty());
+
+    let armed = now + Duration::from_millis(550);
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, armed);
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    assert!(ChatPane::key(&mut pane, armed, &enter).checkpoint_send);
+    assert!(port.take_commands().is_empty());
+    pane.tag_staged_ops(1);
+    assert!(pane.dispatch_staged_ops(1));
+    assert_eq!(pane.draft(), "Other draft");
+    assert!(matches!(port.take_commands().as_slice(),
+        [Command::SendCommitRevert { id, text, expected: actual, .. }]
+        if id == "restored" && text.full == "Held prompt" && actual == &expected
+    ));
+}
+
+#[test]
+fn discarding_a_recovered_native_draft_checkpoints_its_removal() {
+    use super::OutgoingHit;
+    use crate::opencode_chat::types::{Outgoing, SendState};
+
+    let port = TestPort::default();
+    let mut status = ready_status_with_commands();
+    let id = "draft_saved".to_owned();
+    status.outgoing = vec![Outgoing { id: id.clone(), text: "Unsaved text".into(), state: SendState::Draft }];
+    port.push(Update::Status(Box::new(status.clone())));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), "Other draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    paint_at(&mut pane, now);
+    assert!(pane.outgoing_hit_rect(&OutgoingHit::SendNow(id.clone())).is_none());
+    assert!(pane.outgoing_hit_rect(&OutgoingHit::TakeBack(id.clone())).is_some());
+    assert!(pane.outgoing_hit_rect(&OutgoingHit::DiscardDraft(id.clone())).is_some());
+    pane.outgoing_focus = Some(OutgoingHit::DiscardDraft(id.clone()));
+    status.outgoing.clear();
+    port.push(Update::Status(Box::new(status)));
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    let out = crate::opencode_chat_tab::ChatPane::key(&mut pane, now, &enter);
+    assert_eq!(out.actions, [crate::opencode_chat_tab::HostAction::Checkpoint]);
+    assert!(pane.attach().unsent.is_empty());
+    assert_eq!(port.take_commands(), [Command::DiscardDraft { id }]);
+    assert_eq!(pane.draft(), "Other draft");
 }
 
 #[test]

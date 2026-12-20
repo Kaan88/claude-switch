@@ -343,6 +343,11 @@ pub(crate) mod tree {
             self.finish(&mut self.owned.lock().unwrap());
         }
 
+        /// Whether the process still runs, leaving it unreaped.
+        pub fn running(&self) -> bool {
+            self.owned.lock().unwrap().is_some() && self.exited().ok() == Some(false)
+        }
+
         #[cfg(test)]
         pub fn owns(&self) -> bool {
             self.owned.lock().unwrap().is_some()
@@ -474,6 +479,11 @@ pub(crate) mod tree {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+        }
+
+        /// Whether the process still runs.
+        pub fn running(&self) -> bool {
+            self.child.lock().unwrap().as_mut().is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_none()))
         }
     }
 
