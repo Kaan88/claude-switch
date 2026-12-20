@@ -99,9 +99,50 @@ fn texts(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
+/// Long enough to be looked for in a file, and words no record uses.
+const A1: &str = "sk-key-of-a-00000001";
 const B1: &str = "sk-key-of-b-00000002";
 const B2: &str = "sk-key-of-b-00000003";
 
+/// The picker moves a tab from endpoint A to endpoint B: the session reopened on B reads B's key,
+/// on its first turn and after a key was replaced, and never A's.
+#[test]
+fn a_session_reopened_on_another_endpoint_takes_that_endpoints_key() {
+    let dir = Dir::new("switch");
+    let file = dir.0.join("s.jsonl");
+    let a = FakeModel::start(Vec::new());
+    let b = FakeModel::start(vec![said("B one."), said("B two.")]);
+    let (current_a, current_b) = (Arc::new(Mutex::new(A1)), Arc::new(Mutex::new(B1)));
+    let (load_a, reads_a) = loader(current_a.clone());
+    let (load_b, reads_b) = loader(current_b.clone());
+    let (wake, told) = woke();
+    let on_a = Session::open_tab("s".into(), config(&a.url, &dir.0), Some(&file), wake.clone(), Some(load_a)).unwrap();
+    assert_eq!(
+        (reads_a.load(Ordering::SeqCst), reads_b.load(Ordering::SeqCst)),
+        (0, 0),
+        "nothing read on the window thread"
+    );
+
+    let on_b = on_a.reopen_file(config(&b.url, &dir.0), wake.clone(), Some(load_b)).unwrap();
+    drop(on_a);
+    on_b.send("To B");
+    let events = until_idle(&on_b, &told);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    assert!(a.requests().is_empty(), "A is not asked any more");
+    assert_eq!(keys_sent(&b), [Some(B1.to_owned())]);
+
+    // B's saved key was replaced: the next request takes the new one, still never A's.
+    replace(&on_b, &current_b, B2);
+    on_b.send("To B again");
+    let events = until_idle(&on_b, &told);
+    assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "{events:?}");
+    assert_eq!(keys_sent(&b), [Some(B1.to_owned()), Some(B2.to_owned())]);
+    assert_eq!(reads_a.load(Ordering::SeqCst), 0, "A's key was never read for B");
+    assert!(texts(&dir.0).iter().all(|t| !t.contains("sk-key-of")), "no key in the session file");
+}
+
+/// A key is kept out of the file before the first request can carry it, and a key used before
+/// stays out after it is replaced.
 #[test]
 fn every_key_a_session_uses_stays_out_of_its_file() {
     let (first, second) = ("sk-first-key-00000001", "sk-second-key-000002");

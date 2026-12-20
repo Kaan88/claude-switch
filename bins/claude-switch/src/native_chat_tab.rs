@@ -3,6 +3,7 @@
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
 pub(crate) mod fork;
+mod keys;
 pub(crate) mod worktree;
 
 use std::collections::HashMap;
@@ -688,12 +689,11 @@ impl AppState {
     ) -> Result<NativeParts, String> {
         let endpoint = self.endpoint(&native.endpoint)?;
         let saved_key = !endpoint.chatgpt && endpoint.key_env.is_none() && !self.source.is_demo();
+        // The endpoint the tab opens on, with its identity: every request of this tab reads its
+        // key through it, and never by looking its name up again.
         let key_loader: Option<claude_switch_agent::KeyLoader> = saved_key.then(|| {
-            let source = self.source.clone();
-            let saved_for = endpoint.clone();
-            let load: claude_switch_agent::KeyLoader =
-                Arc::new(move || key_of(&source, &saved_for).map(claude_switch_agent::Secret::new));
-            load
+            let crate::source::Source::Real(roots) = &self.source else { unreachable!("not a demo") };
+            keys::loader(roots, &endpoint)
         });
         let mut config = if saved_key && self.native_page.key_is_changing(&endpoint.secret()) {
             check_endpoint_address(&endpoint)?;
@@ -735,7 +735,11 @@ impl AppState {
             Ok(session)
         } else {
             match (&self.source, previous) {
-                (crate::source::Source::Real(_), Some(previous)) => previous.reopen_file(config.clone(), session_wake),
+                // Reopened on the endpoint chosen: its key loader comes along, so the key, the
+                // client and what keeps the key out all change together.
+                (crate::source::Source::Real(_), Some(previous)) => {
+                    previous.reopen_file(config.clone(), session_wake, key_loader)
+                }
                 (crate::source::Source::Real(roots), None) => {
                     let file = claude_switch_core::config::native_history(roots, folder, &native.session);
                     claude_switch_agent::Session::open_tab(

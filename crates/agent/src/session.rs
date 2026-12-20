@@ -393,7 +393,9 @@ impl Session {
     }
 
     /// Changes models while retaining the writer. A failed rebuild leaves the old session usable.
-    pub fn reopen_file(&self, config: Config, wake: Wake) -> anyhow::Result<Session> {
+    /// `key_loader` reads the key of the endpoint chosen: the new session's key, client and
+    /// redaction all come from it, so nothing of the endpoint before remains.
+    pub fn reopen_file(&self, config: Config, wake: Wake, key_loader: Option<KeyLoader>) -> anyhow::Result<Session> {
         let mut state = self.inner.state.lock().unwrap();
         if self.take_writer(&mut state)? && !state.asking.is_empty() {
             self.show_recovered_asks();
@@ -411,8 +413,8 @@ impl Session {
                 conversation,
                 Some(Arc::new(history)),
                 wake,
-                self.inner.key_loader.is_some(),
-                self.inner.key_loader.clone(),
+                key_loader.is_some(),
+                key_loader,
             )
         })
     }
@@ -1536,10 +1538,10 @@ mod tests {
 
         let mut invalid = config.clone();
         invalid.api_key = Secret::new("provider");
-        assert!(old.reopen_file(invalid, wake.clone()).is_err());
+        assert!(old.reopen_file(invalid, wake.clone(), None).is_err());
         assert!(old.writer_status().is_ok() && reader.try_take_writer().is_err());
         config.model = "second".into();
-        let new = old.reopen_file(config, wake).unwrap();
+        let new = old.reopen_file(config, wake, None).unwrap();
         assert_eq!(new.conversation(), old.conversation());
         assert!(old.try_take_writer().is_err());
         drop(old);

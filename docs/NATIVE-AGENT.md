@@ -76,6 +76,12 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   Saving a replacement key refreshes that endpoint's open tabs before their next request.
   If the first key save is interrupted, the provider stays in Settings and asks for the key again
   if the credential store did not receive it.
+- **In a tab** the key is read for the endpoint the tab opened on, again for each request that
+  needs one: its turns, a side question, a subagent, a title and a summary. Moved to another
+  endpoint, a tab reads that one's key from then on. An endpoint replaced or moved in Settings
+  leaves its open tabs as they were: nothing is sent, and the tab says its endpoint changed. A
+  fork is not opened on an endpoint replaced while its conversation was copied. Every key a
+  session used is kept out of its file, a replaced one together with the one before it.
 - **Pictures** wait up to two seconds for the selected model's capabilities to load. If picture
   support is still unknown after lookup, custom endpoints can receive the picture and presets keep
   it unsent. A model known to take only text keeps the message and its pictures unsent.
