@@ -9,6 +9,46 @@ const MEMORY: usize = 384 * 1024 * 1024;
 const TIME: Duration = Duration::from_secs(8);
 const RESPONSE: u64 = 2 * 1024 * 1024;
 const FRAME: &str = "\0SWITCH-PDF\0";
+#[cfg(unix)]
+const DEADLINE_EXIT: i32 = 124;
+
+// Darwin includes mappings outside the parser in RLIMIT_AS. Count all Rust
+// allocations made by the PDF worker instead, including lopdf's unpacking.
+#[cfg(target_os = "macos")]
+mod allocation {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    struct WorkerBudget;
+
+    #[global_allocator]
+    static ALLOCATOR: WorkerBudget = WorkerBudget;
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static REMAINING: AtomicUsize = AtomicUsize::new(super::MEMORY);
+
+    pub(super) fn start() {
+        ACTIVE.store(true, Relaxed);
+    }
+
+    fn charge(bytes: usize) -> bool {
+        !ACTIVE.load(Relaxed) || REMAINING.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(bytes)).is_ok()
+    }
+
+    // SAFETY: allocations and frees use the system allocator with the caller's layout.
+    // Counting cumulative allocation avoids relying on allocations made before worker startup.
+    unsafe impl GlobalAlloc for WorkerBudget {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if !charge(layout.size()) {
+                return std::ptr::null_mut();
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+}
 
 fn command() -> io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
@@ -72,7 +112,12 @@ fn run(mut command: Command, bytes: Vec<u8>, first: u32, last: u32, timeout: Dur
     }
     let sent = sender.join();
     let received = receiver.join();
-    if !status?.success() {
+    let status = status?;
+    #[cfg(unix)]
+    if status.code() == Some(DEADLINE_EXIT) {
+        return Err("The PDF reader exceeded its time limit.".to_owned());
+    }
+    if !status.success() {
         return Err("The PDF reader stopped before it could finish. It may have exceeded its memory limit.".into());
     }
     if !matches!(sent, Ok(Ok(()))) {
@@ -89,6 +134,10 @@ fn run(mut command: Command, bytes: Vec<u8>, first: u32, last: u32, timeout: Dur
 
 /// Entry point called by the window and headless binaries before normal startup.
 pub fn entry() -> i32 {
+    #[cfg(unix)]
+    worker_deadline(TIME);
+    #[cfg(target_os = "macos")]
+    allocation::start();
     let mut reader = io::stdin().lock();
     let mut range = [0; 8];
     let mut bytes = Vec::new();
@@ -109,6 +158,14 @@ pub fn entry() -> i32 {
 }
 
 #[cfg(unix)]
+fn worker_deadline(timeout: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        std::process::exit(DEADLINE_EXIT);
+    });
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn limited_spawn(command: &mut Command) -> io::Result<(Child, ())> {
     use std::os::unix::process::CommandExt as _;
     // SAFETY: setrlimit is async-signal-safe and the closure captures no borrowed resources.
@@ -121,6 +178,11 @@ fn limited_spawn(command: &mut Command) -> io::Result<(Child, ())> {
             Ok(())
         });
     }
+    command.spawn().map(|child| (child, ()))
+}
+
+#[cfg(target_os = "macos")]
+fn limited_spawn(command: &mut Command) -> io::Result<(Child, ())> {
     command.spawn().map(|child| (child, ()))
 }
 
@@ -180,6 +242,23 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "invoked as a subprocess by the independent deadline test"]
+    fn pdf_reader_own_deadline_fixture() {
+        worker_deadline(Duration::from_millis(50));
+        pdf_reader_stalled_child();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdf_worker_exits_with_its_own_deadline() {
+        let mut child = test_command("pdf_worker::tests::pdf_reader_own_deadline_fixture").unwrap();
+        let status = child.spawn().unwrap().wait().unwrap();
+        assert_eq!(status.code(), Some(DEADLINE_EXIT));
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn pdf_worker_has_a_hard_memory_limit_before_reading() {
         let child = test_command("pdf_worker::tests::pdf_reader_limit_fixture").unwrap();
@@ -191,7 +270,7 @@ mod tests {
     fn pdf_reader_limit_fixture() {
         let mut range = [0; 8];
         io::stdin().read_exact(&mut range).unwrap();
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             // SAFETY: limit is writable and getrlimit initializes it on success.

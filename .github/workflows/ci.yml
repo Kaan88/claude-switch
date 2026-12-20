@@ -151,6 +151,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Read a real PDF through the native worker
+        run: cargo test --locked -p claude-switch-agent --test read_tools read_extracts_only_the_requested_pdf_pages -- --exact
       # Packaged before the tests, so a build to try is there while the tests' macOS failures
       # (docs/MACOS-PORT.md) are being fixed; the job still fails on them.
       - name: Build the app bundle
