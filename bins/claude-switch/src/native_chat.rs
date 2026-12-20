@@ -525,7 +525,7 @@ impl Inner {
                         .waiting
                         .iter()
                         .find(|(_, (id, _))| id == &o.id)
-                        .is_some_and(|(id, _)| self.session.take_back(id)),
+                        .is_some_and(|(id, _)| self.session.take_back_submission(id)),
                     SendState::Sending => false,
                     _ => true,
                 };

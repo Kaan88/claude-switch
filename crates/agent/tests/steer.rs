@@ -97,9 +97,14 @@ fn a_message_taken_back_before_it_goes_in_is_not_sent() {
     s.send("use tabs");
     assert!(s.take_back("use tabs"));
     assert!(!s.take_back("use tabs"), "only once");
+    let sent = s.send("use spaces");
+    let returned = s.send("use spaces");
+    assert!(s.take_back_submission(&returned));
     gate_tx.send(()).unwrap();
-    until_idle(&s, &wake);
+    let events = until_idle(&s, &wake);
+    assert!(events.contains(&Event::Taken(sent)));
+    assert!(!events.contains(&Event::Taken(returned)));
     assert_eq!(model.model_requests().len(), 2);
     assert!(!model.model_requests()[1].json()["messages"].to_string().contains("use tabs"));
-    assert_eq!(prompts(&s), vec!["Tidy the file"]);
+    assert_eq!(prompts(&s), vec!["Tidy the file", "use spaces"]);
 }
