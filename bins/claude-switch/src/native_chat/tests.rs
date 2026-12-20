@@ -166,8 +166,9 @@ fn after_an_undo_the_context_is_measured_again_and_not_held_at_the_old_size() {
             counted(99_000),
         ),
         fake::anthropic_turn(&["Made it."], &[], counted(100_000)),
-        fake::anthropic_turn(&[], &look, zeros),
-        fake::anthropic_turn(&[], &look, zeros),
+        // Two calls of one turn: ids of their own, as a model gives them.
+        fake::anthropic_turn(&[], &[Call("g2", "Glob", json!({"pattern": "*"}))], zeros),
+        fake::anthropic_turn(&[], &[Call("g3", "Glob", json!({"pattern": "*"}))], zeros),
         fake::anthropic_turn(&["Again."], &[], Tokens { input: 91_500, output: 900, ..Tokens::default() }),
     ]);
     let (tx, woke) = mpsc::channel();
