@@ -13,6 +13,7 @@ use crate::tools::{Context, Open};
 
 /// The most project instructions sent, in bytes, all files together.
 pub const PROJECT_LIMIT: usize = 64 * 1024;
+const MEMORY_LIMIT: usize = 25 * 1024;
 /// The most of the global file sent, in bytes.
 pub const GLOBAL_LIMIT: usize = 32 * 1024;
 /// A file over this many bytes is long: the agent and the user are told.
@@ -96,6 +97,7 @@ pub struct Note {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteKind {
+    Memory,
     /// Only its first part is sent; the allowance it went over.
     Cut(usize),
     /// Nothing of it is sent; the allowance that was used up.
@@ -119,6 +121,7 @@ impl Note {
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
         let (size, place) = (kib(self.size), self.path.display());
         match self.kind {
+            NoteKind::Memory => format!("Loaded project memory from {place}"),
             NoteKind::Cut(limit) => {
                 format!("{name} is {size}: only its start is sent, the limit is {}. {place}", kib(limit as u64))
             }
@@ -152,6 +155,7 @@ impl Note {
     /// state passes for one that can ([`key_comes_and_goes`]).
     pub fn key(&self) -> String {
         let kind = match self.kind {
+            NoteKind::Memory => "memory",
             NoteKind::Cut(_) => "cut",
             NoteKind::LeftOut(_) => "left-out",
             NoteKind::Long => "long",
@@ -285,7 +289,41 @@ struct File {
     more: bool,
 }
 
+fn memory_key(folder: &Path) -> Option<String> {
+    Some(folder.to_str()?.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect())
+}
+
 impl Loaded {
+    /// Read only the index. Linked notes stay on disk until requested through Read.
+    pub(crate) fn load_memory(&mut self, cx: &Context, folder: &Path, home: &Path) {
+        let Some(key) = memory_key(folder) else { return };
+        let dir = home.join(".claude/projects").join(key).join("memory");
+        let path = dir.join("MEMORY.md");
+        let opened = match open(cx, &path, Some(&dir)) {
+            Ok(file) if file.real.parent() == std::fs::canonicalize(&dir).ok().as_deref() => file,
+            Err(NoteKind::Missing) => return,
+            Ok(_) => {
+                self.notes.push(Note { path, size: 0, kind: NoteKind::Outside });
+                return;
+            }
+            Err(kind) => {
+                self.notes.push(Note { path, size: 0, kind });
+                return;
+            }
+        };
+        let Some(file) = self.read(&path, &opened, MEMORY_LIMIT) else { return };
+        let mut left = MEMORY_LIMIT;
+        let text = self.add(&path, &file, &mut left, MEMORY_LIMIT);
+        if text.is_empty() {
+            return;
+        }
+        self.project.push_str(&text);
+        self.project.push_str("\nUse Read for details in the linked .md files in the same folder as MEMORY.md.\n");
+        if file.size <= LONG {
+            self.notes.push(Note { path, size: file.size, kind: NoteKind::Memory });
+        }
+    }
+
     /// The opened file's text for `limit`; [`NoteKind::Unreadable`] when it could not be read.
     fn read(&mut self, path: &Path, open: &Open, limit: usize) -> Option<File> {
         // Enough past the limit that a character cut here is never sent.
@@ -370,6 +408,32 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn project_memory_uses_the_claude_folder_key_and_caps_the_index() {
+        let folder = Path::new(r"C:\Users\kaank\Desktop\claude-switch");
+        let key = "C--Users-kaank-Desktop-claude-switch";
+        assert_eq!(memory_key(folder).as_deref(), Some(key));
+        let tree = Tree::new("memory");
+        let read = || {
+            let mut loaded = Loaded::default();
+            loaded.load_memory(&tree.cx(), folder, &tree.0);
+            loaded
+        };
+        assert_eq!(read(), Loaded::default());
+        let rel = format!(".claude/projects/{key}/memory/MEMORY.md");
+        tree.file(&rel, "[Note](detail.md)");
+        tree.file(&format!(".claude/projects/{key}/memory/detail.md"), "detail body");
+        let short = read();
+        assert!(short.project.contains("[Note](detail.md)") && short.project.contains("Use Read"));
+        assert!(!short.project.contains("detail body"));
+        assert_eq!(short.notes[0].kind, NoteKind::Memory);
+        tree.file(&rel, &format!("begin{}end-marker", "界".repeat(MEMORY_LIMIT)));
+        let long = read();
+        assert!(long.project.contains("begin") && !long.project.contains("end-marker"));
+        assert!(long.project.matches('界').count() * 3 <= MEMORY_LIMIT);
+        assert_eq!(long.notes[0].kind, NoteKind::Cut(MEMORY_LIMIT));
     }
 
     #[test]
