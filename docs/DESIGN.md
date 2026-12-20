@@ -1335,6 +1335,20 @@ again after a compaction; an @-mentioned file is already in the prompt's text). 
 lines are not records of their own and are not shown. Attachment records are parsed only for the
 selected kinds above. Compaction and API errors keep their cards.
 
+Handover freshness uses the record kinds in `crates/core/src/records.rs`. A rewind marker or an
+attachment carrying conversation content after the covered end makes the summary stale and keeps
+the original session from being recycled. Routine attachment metadata leaves the summary current.
+An unrecognized attachment type also keeps the original, and the compatibility check reports its
+type as `attachment/<type>`.
+
+Cleanup after a handover requires an answer to the first prompt saved with the handover link.
+Switch stores a digest of that prompt, so a local `/clear` or a later unrelated prompt cannot
+authorize cleanup. Older links without the digest keep their originals. For `/switch-compact`,
+only the recognized launch, its result, cleanup of its focus file and a closing answer repeating
+the launch result can extend past the summary. Calls still open at the boundary must be resolved.
+Account-copy cleanup requires both transcripts to match their verified versions, and identical
+unknown attachments cannot prove a copy.
+
 Incoming deliveries use the quiet, expandable notice row, not a prompt bubble. They do not
 become the newest human prompt, confirm a send, appear in recall or Rewind, or split a Branch cut
 or a set of changed files. An idle delivery that starts a turn can reveal a rewind only if it
@@ -2060,8 +2074,15 @@ again up to four times, 10 ms apart; a file left ending mid-record is waited for
 every check), a kind Switch
 does not know, a shorter file, a file of the same size with a new modification time (written
 again), or more than 8 MiB appended all count as a change
-(`file-history-delta` and `permission_retry` records among them: the owner's transcripts never
-show them after a turn, and a permission retry carries text Claude hears at the next prompt).
+(`file-history-delta`, `call-started` and `permission_retry` records among them: the first two
+announce a call that is running, the owner's transcripts never show them after a turn, and a
+permission retry carries text Claude hears at the next prompt).
+What each record type is stands in one place, `core::records`, for this check, the cleanup of
+handed-over sessions, Clean up duplicates and the check of an account copy. They ask different
+things of it: a new title or hook output adds nothing to the conversation, so a summary still
+holds, but a copy without it is not whole; `progress` says a call is running, which a summary does
+not cover, while a copy need not hold it. A type missing there is a change and keeps the session;
+the compatibility check fails on one (`tools/screen-recorder/README.md`, "Record types").
 A record still being written at the end of the file is a change for now only, and nothing
 is decided on it: a finished summary waits up to five seconds for it, the in-place step looks
 again next tick, a `/clear` not yet typed is not typed, and one already typed waits with its
@@ -4570,7 +4591,8 @@ turn) and either:
 
 Switch verifies the persisted handover coverage boundary (`handedOverCoverage`: canonical source
 path, covered byte length, and SHA-256 digest of the covered prefix, plus only bookkeeping or an
-allowed skill tail past it; originals whose coverage cannot be shown are kept). Eligible sessions
+allowed skill tail past it, in which every call announced by `call-started` or `file-history-delta`
+has its result; originals whose coverage cannot be shown are kept). Eligible sessions
 are moved to the Recycle Bin (or platform trash on Linux/macOS) through `delete::delete_unattended`,
 rechecking saved config, marks, coverage, file stamp, ambiguity across accounts, and canonical
 containment in a configured account's `projects/` root under the delete lock. Its marks are
@@ -4747,8 +4769,10 @@ limit (anything larger, unreadable, or modified while being read is skipped and 
 off the window's thread in a `Job` while the dialog says "Scanning the transcripts…". Each scan is
 tagged with a generation number, so closing or reopening the dialog drops any older scan's result.
 Every non-blank line must parse as a JSON object; only an explicit allow-list of non-displayed
-bookkeeping records (`progress`, `summary`, `ai-title`, `cost-state`,
-`file-history-snapshot`, `turn_duration` and non-enqueue `queue-operation`s) may be ignored. Every
+bookkeeping records (`core::records`: `progress`, `summary`, `ai-title`, `cost-state`,
+`file-history-snapshot`, `turn_duration`, non-enqueue `queue-operation`s and the like) may be ignored.
+The announcement of a call (`call-started`, `file-history-delta`) is ignored when the transcript holds
+the call's own message with the same input, which is compared; without it the session is kept. Every
 conversation-carrying or user-visible record (`user`, `assistant`, `attachment`, `away_summary`,
 `local_command`, `stop_hook_summary`, `informational`, `compact_boundary`, `microcompact_boundary`,
 `task_notification`, `api_error`, `permission_retry`, `custom-title`, `last-prompt`, `agent-setting`, and

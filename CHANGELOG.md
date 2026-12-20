@@ -21,6 +21,12 @@
 
 - The headless native agent keeps prompt acknowledgements and turn results in order when a save fails or a job is stopped. It reports unsupported pictures before sending a request and keeps the final result after its background shell status.
 
+- Switch keeps originals when a handover's first message has no finished answer, when work continues after a skill handover, or when an account copy no longer proves the current original.
+
+- A rewind or a new attachment with conversation content makes an earlier handover summary stale and keeps the original session. Switch also keeps the original when it sees an attachment type it does not recognize.
+
+- Sessions written by newer Claude Code versions (2.1.340 and later) are handled as before again: their new bookkeeping records no longer make a finished handover summary count as out of date, keep a handed-over original from being cleaned up, hide a session from **Clean up duplicates…** or leave an account copy unverified. A tool call that began and never finished still counts as a change.
+
 - Native compaction asks you to reopen a session that continued in another window before it writes
   a summary. Late titles can still arrive, and a typed context window takes effect after a short pause.
 - Native agent compaction refuses a stale session file, waits for staged undo, and retries failed

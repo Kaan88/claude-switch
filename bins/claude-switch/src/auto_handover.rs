@@ -17,11 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use claude_switch_core::compact::{self, AutoHandover, ContinueIn, HardPoint};
-use claude_switch_core::rollover;
 use claude_switch_core::transcript::{
     BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork, ChatPhase as Phase, Reader,
 };
 use claude_switch_core::{Roots, Session};
+use claude_switch_core::{records, rollover};
 use mdshared_app::job::Job;
 use mdshared_ui::host::Cx;
 
@@ -318,60 +318,46 @@ impl Stamp {
 /// Tells [`Stamp::skill_tail`] from [`Stamp::covered_to`]; no real file has this time (a whole
 /// second: Windows keeps time in 100 ns steps, so a nanosecond would be lost).
 const SKILL_MARK: Duration = Duration::from_secs(1);
-/// The most conversation records a skill's tail may hold: its tool calls, their results, its
-/// closing line. More is the session going on with work.
-const SKILL_TAIL: usize = 12;
 
-/// Whether `file` holds nothing past `len` but bookkeeping and a skill's own tail: assistant
-/// records and user records made only of tool results, at most [`SKILL_TAIL`] of them. A user
-/// record with text of its own (a real turn), a queued prompt, or a record not complete is not.
+/// Whether the transcript contains only the skill's own closing steps past the summary boundary.
 pub(crate) fn covers_skill_tail(file: &std::path::Path, stamp: Stamp) -> bool {
-    use std::io::{Read as _, Seek as _};
+    use claude_switch_core::sessions::Stamp as FileStamp;
+    use std::io::{BufReader, Read as _};
     let len = stamp.1;
-    let Ok(mut handle) = std::fs::File::open(file) else { return false };
-    let Ok(size) = handle.metadata().map(|m| m.len()) else { return false };
-    if size < len || size - len > COVER_READ {
+    let Ok(handle) = std::fs::File::open(file) else { return false };
+    let Some(before) = FileStamp::of_file(&handle) else { return false };
+    let Some(session) = file.file_stem().and_then(|stem| stem.to_str()) else { return false };
+    let size = before.size();
+    if size < len || size - len > COVER_READ || size > claude_switch_core::duplicates::MAX_TRANSCRIPT {
         return false;
     }
-    let mut bytes = Vec::new();
-    if handle.seek(std::io::SeekFrom::Start(len)).is_err() || handle.take(size - len).read_to_end(&mut bytes).is_err() {
-        return false;
-    }
-    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
-        return false;
-    }
-    let mut turns = 0;
-    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)) {
-        let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else { return false };
-        if bookkeeping_record(&record) {
-            continue;
-        }
-        let tool_results_only = || {
-            record["message"]["content"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty() && items.iter().all(|item| item["type"] == "tool_result"))
-        };
-        match record["type"].as_str() {
-            Some("assistant") => turns += 1,
-            Some("user") if tool_results_only() => turns += 1,
-            _ => return false,
-        }
-        if turns > SKILL_TAIL {
-            return false;
-        }
-    }
-    true
+    records::skill_tail_covered(BufReader::new((&handle).take(size)), len, session)
+        && FileStamp::of_file(&handle) == Some(before)
+        && std::fs::File::open(file).ok().and_then(|f| FileStamp::of_file(&f)) == Some(before)
 }
 
-/// A record Claude Code appends that does not change the conversation.
-fn bookkeeping_record(record: &serde_json::Value) -> bool {
-    let kind = record["type"].as_str().unwrap_or_default();
-    match kind {
-        "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
-        "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
-        "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
-        _ => BOOKKEEPING.contains(&kind),
-    }
+#[cfg(test)]
+pub(crate) fn skill_tail_fixture(session: &str) -> String {
+    use serde_json::json;
+    let launch = format!("claude-switch compact --session {session} --open --background --focus-file /tmp/handover");
+    let receipt = records::skill_handover_receipt("Work");
+    let remove = "rm -- /tmp/handover";
+    [
+        json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"launch","name":"Bash","input":{"command":launch}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"launch","content":receipt}]}}),
+        json!({"type":"api-request-route"}),
+        json!({"type":"call-started","toolUseId":"rm","name":"Bash","input":{"command":remove}}),
+        json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"rm","name":"Bash","input":{"command":remove}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"rm","content":""}]}}),
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":receipt}]}}),
+        json!({"type":"system","subtype":"turn_duration"}),
+        json!({"type":"cost-state"}),
+    ]
+    .iter()
+    .map(|record| format!("{record}\n"))
+    .collect()
 }
 
 pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
@@ -379,37 +365,6 @@ pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
     Some(Stamp(meta.modified().ok()?, meta.len()))
 }
 
-/// Records Claude Code appends to a transcript that do not change the conversation, also while
-/// it is idle (the owner's transcripts show them after the last turn: cost, titles, the last
-/// prompt, hook and turn summaries, the away summary, snapshots, context attachments).
-const BOOKKEEPING: &[&str] = &[
-    "cost-state",
-    "last-prompt",
-    "data-flow-records",
-    "data-flow-incomplete",
-    "atis-latch",
-    "session-owner",
-    "mode",
-    "permission-mode",
-    "tools-used",
-    "custom-title",
-    "ai-title",
-    "agent-name",
-    "summary",
-    "file-history-snapshot",
-    "pr-link",
-    "artifact-comment-monitor",
-    "artifact-autoreact-ledger",
-    "api-request",
-    "api-request-blob",
-    "api-request-shape",
-    "derived-from",
-    "relocated",
-    "frame-link",
-    "bridge-session",
-];
-const BOOKKEEPING_SYSTEM: &[&str] =
-    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
 /// More appended than this since a summary is not read through; it counts as a change.
 const COVER_READ: u64 = 8 * 1024 * 1024;
 
@@ -586,11 +541,9 @@ fn appended_bookkeeping(file: &std::path::Path, from: u64, to: u64) -> Option<bo
     if bytes.len() as u64 != to - from || bytes.last() != Some(&b'\n') {
         return None;
     }
-    Some(
-        bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
-            serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| bookkeeping_record(&record))
-        }),
-    )
+    Some(bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
+        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| records::leaves_conversation(&record))
+    }))
 }
 
 /// The hold while the first reading of a transcript is not finished (review F34).
@@ -4606,25 +4559,12 @@ ROLLOVER: READY",
     #[test]
     fn a_skills_own_tail_is_covered_and_a_user_turn_is_not() {
         let dir = crate::testing::Scratch::created("skill-tail");
-        let file = dir.join("t.jsonl");
+        let session = "11111111-1111-4111-8111-111111111111";
+        let file = dir.join(format!("{session}.jsonl"));
         let line = |v: serde_json::Value| format!("{v}\n");
-        std::fs::write(&file, line(serde_json::json!({"type": "user", "message": {"content": "work"}}))).unwrap();
-        let basis = std::fs::metadata(&file).unwrap().len();
-        let tail = [
-            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
-                "input": {"command": "claude-switch compact --open"}}]}}),
-            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}),
-            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
-                "input": {"command": "rm handover.tmp"}}]}}),
-            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": ""}]}}),
-            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Handed over."}]}}),
-            serde_json::json!({"type": "system", "subtype": "turn_duration"}),
-            serde_json::json!({"type": "cost-state"}),
-        ];
-        let mut text = std::fs::read_to_string(&file).unwrap();
-        for record in tail {
-            text.push_str(&line(record));
-        }
+        let prefix = line(serde_json::json!({"type":"user","message":{"content":"/switch-compact"}}));
+        let basis = prefix.len() as u64;
+        let mut text = prefix + &skill_tail_fixture(session);
         std::fs::write(&file, &text).unwrap();
         assert!(covers_skill_tail(&file, Stamp::skill_tail(basis)));
         assert!(Stamp::skill_tail(basis).allows_skill_tail() && !Stamp::covered_to(basis).allows_skill_tail());
@@ -4632,15 +4572,10 @@ ROLLOVER: READY",
         text.push_str(&line(serde_json::json!({"type": "user", "message": {"content": "one more thing"}})));
         std::fs::write(&file, &text).unwrap();
         assert!(!covers_skill_tail(&file, Stamp::skill_tail(basis)), "a user's own turn");
-        let mut long = std::fs::read_to_string(&file).unwrap();
-        long.truncate(
-            text.len() - line(serde_json::json!({"type": "user", "message": {"content": "one more thing"}})).len(),
-        );
-        for _ in 0..SKILL_TAIL {
-            long.push_str(&line(serde_json::json!({"type": "assistant", "message": {"content": "more work"}})));
-        }
-        std::fs::write(&file, &long).unwrap();
-        assert!(!covers_skill_tail(&file, Stamp::skill_tail(basis)), "more than a skill's tail");
+        let text = text.lines().take(text.lines().count() - 1).collect::<Vec<_>>().join("\n") + "\n";
+        let continued = text + &line(serde_json::json!({"type":"assistant","message":{"content":"more work"}}));
+        std::fs::write(&file, continued).unwrap();
+        assert!(!covers_skill_tail(&file, Stamp::skill_tail(basis)), "further work after the closing answer");
         assert!(!scans_background(&compact::Preferences::default()), "off: no scan");
     }
 
@@ -4932,7 +4867,13 @@ ROLLOVER: READY",
             r#"{"type":"custom-title","customTitle":"t"}"#,
             r#"{"type":"file-history-snapshot","snapshot":{}}"#,
             r#"{"type":"attachment","attachment":{"type":"prompt_snapshot"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"environment"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"date"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"model"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"total_tokens_reminder"}}"#,
             r#"{"type":"queue-operation","operation":"remove"}"#,
+            r#"{"type":"api-request-route","provider":"p","credential":"c"}"#,
+            r#"{"type":"repl-mode","replMode":true}"#,
         ] {
             append(&file, &format!("{record}\n"));
             assert!(covers(&file, sampled), "{record}");
@@ -4952,7 +4893,12 @@ ROLLOVER: READY",
             r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>"}"#,
             r#"{"type":"system","subtype":"compact_boundary"}"#,
             r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"x"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"file"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"new_attachment"}}"#,
+            r#"{"type":"last-prompt","rewound":true,"cutUuid":"u"}"#,
             r#"{"type":"something-new"}"#,
+            r#"{"type":"call-started","toolUseId":"t","name":"Bash","input":{}}"#,
+            r#"{"type":"file-history-delta","messageId":"m","backup":{}}"#,
             r#"{"no":"type"}"#,
             "not json",
         ] {
