@@ -136,8 +136,9 @@ impl Store {
         self.conversation.lock().unwrap().clone()
     }
 
-    pub(crate) fn reload(&self, conversation: Conversation) {
+    pub(crate) fn reload(&self, conversation: Conversation, users: u64) {
         *self.conversation.lock().unwrap() = conversation;
+        self.users.store(users, std::sync::atomic::Ordering::Release);
         self.changed();
     }
 

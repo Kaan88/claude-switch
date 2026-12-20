@@ -646,6 +646,7 @@ impl Shells {
 
     pub(crate) fn restore(&self, cx: &Context, store: crate::store::Store, records: Vec<Record>, known: usize) {
         let _ = self.store.set(store);
+        self.list.lock().unwrap().clear();
         // Commands and calls share a counter. Child runs (including resumes)
         // have their own UUIDs. Preserve launch order and key by the full ID.
         let mut positions = std::collections::HashMap::new();

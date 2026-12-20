@@ -370,7 +370,7 @@ impl History {
         &self,
         key: &crate::Secret,
         recover: impl FnOnce(&History, &mut Conversation) -> anyhow::Result<()>,
-    ) -> anyhow::Result<Option<Conversation>> {
+    ) -> anyhow::Result<Option<(Conversation, Vec<Record>, u64)>> {
         let mut old = self.state.lock().unwrap();
         match old.writer {
             Writer::Active(_) => return Ok(None),
@@ -384,7 +384,7 @@ impl History {
         recover(&history, &mut conversation)?;
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
-        Ok(Some(conversation))
+        Ok(Some((conversation, history.work.into_inner().unwrap(), history.users)))
     }
 
     pub(crate) fn replace_writer<T>(

@@ -414,14 +414,35 @@ impl Session {
 
     fn take_writer(&self, state: &mut State) -> anyhow::Result<bool> {
         let Some(file) = &self.inner.file else { return Ok(false) };
-        let Some(conversation) = file.take_writer(&self.inner.config.api_key, Self::recover_results)? else {
+        let Some((mut conversation, mut records, users)) =
+            file.take_writer(&self.inner.config.api_key, Self::recover_results)?
+        else {
             return Ok(false);
         };
         self.inner.undo.reload();
         self.inner.undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         let asks = crate::approval::pending(&conversation);
         state.asking = asks.iter().map(|a| a.id.clone()).collect();
-        self.inner.store.reload(conversation);
+        let cx = self.inner.tools.context();
+        let known = records.len();
+        if self.inner.config.wake {
+            crate::news::legacy(&mut conversation, &mut records);
+        }
+        self.inner.store.reload(conversation, users);
+        if self.inner.config.wake {
+            cx.shells.restore(cx, self.inner.store.clone(), records, known);
+        }
+        let rules = self.inner.config.rules.read().unwrap();
+        let mut approvals = self.inner.bash_approvals().lock().unwrap();
+        approvals.waiting = asks
+            .iter()
+            .filter(|ask| ask.name == crate::tools::bash::NAME)
+            .filter_map(|ask| {
+                crate::bash_approval::Scope::new(&self.inner.config.cwd, &rules, &ask.input)
+                    .ok()
+                    .map(|scope| (ask.id.clone(), scope))
+            })
+            .collect();
         self.inner.titling.store(file.title().is_some(), Ordering::SeqCst);
         Ok(true)
     }
@@ -565,6 +586,7 @@ impl Session {
         tools = tools.without(&config.tools_without);
         let tools = Arc::new(tools);
         if config.wake {
+            let known = if writable { known } else { records.len() };
             tools.context().shells.restore(tools.context(), store.clone(), records, known);
         }
         if let Some(s) = &subagents {
