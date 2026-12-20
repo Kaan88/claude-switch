@@ -259,6 +259,15 @@ impl Running {
     }
 }
 
+fn fixed_tokens(system: &str, input: &InferenceInput) -> u64 {
+    let tools = serde_json::to_vec(&input.tools).unwrap_or_default();
+    (super::text_weight(system) + tools.len()).div_ceil(3) as u64 + 12 * input.tools.len() as u64
+}
+
+fn message_tokens(m: &Message) -> u64 {
+    8 + super::weight(m).div_ceil(3) as u64
+}
+
 #[async_trait]
 impl Operation<Loaded, Effect> for Running {
     fn name(&self) -> &'static str {
@@ -289,26 +298,26 @@ impl Inference<Loaded, Effect> for Running {
         let visible = &messages[start..];
         let window = self.config.context_window;
         let point = running_point(self.policy.point(), window);
+        let projected = super::projected(c, point);
+        let request = projected.as_ref().unwrap_or(c);
+        let fixed = fixed_tokens(&self.config.system_prompt, &input);
+        let estimate = || fixed + request.messages().iter().map(message_tokens).sum::<u64>();
         // Usage includes the previous output but not the results just appended.
         let used = self.usage.load(Ordering::Relaxed);
-        if !self.retried.load(Ordering::Relaxed)
-            && visible.iter().rev().find(|m| !m.metadata.steer).is_some_and(Message::is_tool_response)
-            && let Some(point) = point
-        {
-            let extra = if used == 0 {
-                visible.len()
-            } else {
-                visible.iter().rev().take_while(|m| m.is_tool_response() || m.metadata.steer).count()
-            };
-            let bytes: usize = visible[visible.len() - extra..].iter().map(super::weight).sum();
-            if used.saturating_add(bytes as u64 / 3) >= point {
-                return self.summarize(c, used.saturating_add(bytes as u64 / 3)).await;
-            }
-        }
+        let size = if used == 0 {
+            estimate()
+        } else {
+            let extra = visible.iter().rev().take_while(|m| m.is_tool_response() || m.metadata.steer);
+            used.saturating_add(extra.map(message_tokens).sum())
+        };
         if !self.retried.load(Ordering::Relaxed) {
-            self.prepare_parts(used);
+            if visible.iter().rev().find(|m| !m.metadata.steer).is_some_and(Message::is_tool_response)
+                && point.is_some_and(|limit| size >= limit)
+            {
+                return self.summarize(c, size).await;
+            }
+            self.prepare_parts(size);
         }
-        let projected = super::projected(c, point);
         // Only the first response following an already ineffective summary
         // needs to be held until its usage arrives. It may contain tool calls.
         let mut held = None;
@@ -321,7 +330,7 @@ impl Inference<Loaded, Effect> for Running {
         } else {
             emit
         };
-        let mut result = self.runner.infer(s, projected.as_ref().unwrap_or(c), input, target).await?;
+        let mut result = self.runner.infer(s, request, input, target).await?;
         // Only retry a rejected request, never a partial stream (which may
         // already have advertised a tool). Keep the failed request out of history.
         if let OperationResult::Applied(step) = &mut result {
@@ -340,12 +349,7 @@ impl Inference<Loaded, Effect> for Running {
                     .and_then(|u| u.usage.input_tokens)
                     .filter(|n| *n > 0)
                     .map(|n| n as u64)
-                    .unwrap_or_else(|| {
-                        (self.config.system_prompt.len()
-                            + projected.as_ref().unwrap_or(c).messages().iter().map(super::weight).sum::<usize>())
-                            as u64
-                            / 3
-                    });
+                    .unwrap_or_else(estimate);
                 if before.saturating_sub(after) < window.div_ceil(4) {
                     if self.budget.weak.swap(1, Ordering::AcqRel) > 0 {
                         if let Some(u) = usage {
@@ -386,5 +390,22 @@ impl Inference<Loaded, Effect> for Running {
         }
         self.retried.store(false, Ordering::Relaxed);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_usage_counts_instructions_schemas_and_dense_rows() {
+        let mut input = InferenceInput::default();
+        let system = "system ".repeat(300);
+        let base = fixed_tokens(&system, &input);
+        assert!(base >= 700);
+        input.tools.push(rmcp::model::Tool::new("Read", "description ".repeat(300), Arc::new(Default::default())));
+        assert!(fixed_tokens(&system, &input) >= base + 1200);
+        let rows = "1 2 3 go 456789\n".repeat(1000);
+        assert!(message_tokens(&Message::user().with_text(rows)) >= 9000);
     }
 }

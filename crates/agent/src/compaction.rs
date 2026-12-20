@@ -58,6 +58,31 @@ pub(crate) fn picture(block: &rmcp::model::ContentBlock) -> Option<(&str, &str)>
     }
 }
 
+// Three weight units per token. Dense rows carry separate number groups,
+// separators and short words that a byte average alone misses.
+fn text_weight(text: &str) -> usize {
+    let mut pieces = 0;
+    let mut digits = 0;
+    let mut letters = 0;
+    for b in text.bytes() {
+        if b.is_ascii_digit() {
+            pieces += usize::from(digits == 0 || digits == 3);
+            digits = digits % 3 + 1;
+            letters = 0;
+        } else {
+            if b.is_ascii_alphabetic() {
+                pieces += usize::from(letters == 0);
+                letters = (letters + 1) % 5;
+            } else {
+                pieces += usize::from(b != b' ' || digits != 0);
+                letters = 0;
+            }
+            digits = 0;
+        }
+    }
+    text.len().max(pieces * 3)
+}
+
 fn result_weight(result: &rmcp::model::CallToolResult) -> usize {
     use rmcp::model::ContentBlock;
     let size = result
@@ -65,7 +90,7 @@ fn result_weight(result: &rmcp::model::CallToolResult) -> usize {
         .iter()
         .map(|block| match block {
             _ if picture(block).is_some() => 4800,
-            ContentBlock::Text(t) => t.text.len(),
+            ContentBlock::Text(t) => text_weight(&t.text),
             _ => serde_json::to_vec(block).map_or(0, |v| v.len()),
         })
         .sum::<usize>();
@@ -79,7 +104,7 @@ pub(crate) fn weight(m: &Message) -> usize {
         .iter()
         .map(|b| match b {
             MessageContent::Image(_) => 4800,
-            MessageContent::Text(t) => t.text.len(),
+            MessageContent::Text(t) => text_weight(&t.text),
             MessageContent::ToolResponse(r) => {
                 r.id.len() + 64 + r.tool_result.as_ref().map_or_else(|e| e.to_string().len(), result_weight)
             }
@@ -107,9 +132,16 @@ fn shorten(m: &mut Message, limit: usize) {
             result.content.retain(|c| picture(c).is_some());
             let images = result.content.len() * 4800;
             if !text.is_empty() {
-                result
-                    .content
-                    .insert(0, ContentBlock::text(excerpt(&text, limit.saturating_sub(images).max(256)).into_owned()));
+                result.content.insert(
+                    0,
+                    ContentBlock::text(
+                        excerpt(
+                            &text,
+                            (limit.saturating_sub(images).saturating_mul(text.len()) / text_weight(&text)).max(256),
+                        )
+                        .into_owned(),
+                    ),
+                );
             } else if images == 0 {
                 result.content.push(ContentBlock::text("[Large non-text result omitted]"));
             }
