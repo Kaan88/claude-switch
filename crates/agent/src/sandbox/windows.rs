@@ -1,0 +1,350 @@
+//! Windows auto mode uses only Microsoft's native ProcessContainer backend.
+//! Policy, probe and inherited stdio adapted from OpenAI Codex, codex-rs/mxc-sandbox
+//! at 8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e (Apache-2.0). Switch has two
+//! writable directories, no proxy and no fallback. See docs/NATIVE-WINDOWS-SANDBOX.md.
+
+use std::ffi::OsStr;
+use std::os::windows::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use mxc_sdk::mxc_common::cmdline::{CommandLineContext, cmdline_from_argv_for_context};
+use mxc_sdk::mxc_telemetry::{IS_UTC_ROUTED, REQUIRED_COLLECTION_ELIGIBLE};
+use mxc_sdk::v1::configs::{ProcessContainerConfig, ProcessContainerUi, ProcessContainerUiIsolation};
+use mxc_sdk::v1::{
+    self, ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy, NetworkIngressPolicy,
+    NetworkPolicy, UiPolicy,
+};
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
+
+use super::Sandbox;
+
+/// Leave off until VM enforcement and the independent review have passed.
+const WINDOWS_AUTO_MODE_APPROVED: bool = false;
+pub const FLAG: &str = "--native-mxc";
+const REQUEST: &str = "CLAUDE_SWITCH_MXC_REQUEST";
+type Result<T> = std::result::Result<T, String>;
+
+// Check the linked SDK's generated values, including when built outside the
+// workspace where Cargo might not have read .cargo/config.toml.
+const _: () = {
+    assert!(env!("MXC_TELEMETRY_COMPONENT_PATH").is_empty());
+    assert!(!IS_UTC_ROUTED && !REQUIRED_COLLECTION_ELIGIBLE, "MXC diagnostics must be disabled");
+};
+
+// Keep the SDK's actual build flags inspectable in stripped executables.
+// tools/check-mxc.ps1 reads this record without starting the app.
+#[repr(C)]
+struct BuildRecord {
+    signature: [u8; 16],
+    routed: u8,
+    eligible: u8,
+}
+
+static BUILD: BuildRecord = BuildRecord {
+    signature: *b"CS-MXC-BUILD-v1!",
+    routed: IS_UTC_ROUTED as u8,
+    eligible: REQUIRED_COLLECTION_ELIGIBLE as u8,
+};
+
+pub fn available() -> Result<()> {
+    // Keep the passive build record in release binaries even when the compiler
+    // eliminates all calls to the SDK. The release checker reads it on disk.
+    let record = std::hint::black_box(&BUILD);
+    if !WINDOWS_AUTO_MODE_APPROVED {
+        return Err("Auto mode is not available on Windows yet".into());
+    }
+    if record.routed != 0 || record.eligible != 0 {
+        return Err("MXC diagnostics are enabled".into());
+    }
+    probe()?;
+    verify_installation()
+}
+
+// API discovery can succeed even when Windows refuses to create a PSEC.
+// Check a real offline launch with fixed inputs in an empty disposable tree.
+// Never run a tab command here. sandbox::available caches the result per process.
+fn verify_installation() -> Result<()> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut system = [0u16; 260];
+    // SAFETY: system has space for the requested number of UTF-16 code units.
+    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+    if n == 0 || n >= system.len() {
+        return Err("Cannot locate the Windows system folder".into());
+    }
+    let system = String::from_utf16(&system[..n]).map_err(|_| "Invalid Windows system folder")?;
+    let setup = "Cannot prepare the Windows sandbox check";
+    let root = tempfile::tempdir().map_err(|_| setup)?;
+    let project = root.path().join("project");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir_all(project.join(".git")).map_err(|_| setup)?;
+    std::fs::create_dir(&scratch).map_err(|_| setup)?;
+    let outside = root.path().join("outside");
+    let protected = project.join(".git/check");
+    for file in [&outside, &protected] {
+        std::fs::write(file, "unchanged").map_err(|_| setup)?;
+    }
+    let cwd = local_dir(&project)?;
+    let temp = local_dir(&scratch)?;
+    let argv = [
+        format!(r"{system}\cmd.exe"),
+        "/d".into(),
+        "/c".into(),
+        r"echo x>..\outside & echo x>.git\check & echo ok>inside & echo ok>..\scratch\inside & exit /b 0".into(),
+    ];
+    let mut request = policy(&cwd, &temp, false, &argv, environment(&temp)?)?;
+    request.timeout_ms = Some(5000);
+    let output = v1::run(request, Default::default())
+        .map_err(|e| format!("MXC launch check failed ({})", e.native_code.as_deref().unwrap_or("ProcessContainer")))?;
+    if !matches!(output.outcome, v1::WaitResult::Exited(0))
+        || [&outside, &protected].iter().any(|p| std::fs::read_to_string(p).as_deref().ok() != Some("unchanged"))
+        || [&project, &scratch]
+            .iter()
+            .any(|p| std::fs::read_to_string(p.join("inside")).ok().as_deref().map(str::trim) != Some("ok"))
+    {
+        return Err("Windows sandbox file check failed".into());
+    }
+    Ok(())
+}
+
+/// This checks capabilities only. It never creates a process security environment.
+fn probe() -> Result<()> {
+    let facts = v1::probe(None).map_err(|_| "MXC capability check failed")?;
+    native(facts.error.is_none(), facts.probes.base_container_api_present, facts.tier, facts.needs_dacl_augmentation)?;
+    check_profile()
+}
+
+// A service logon can have USERPROFILE and LOCALAPPDATA but no loaded
+// user hive. PSEC then fails to register the sandbox SID (AppModel 37).
+fn check_profile() -> Result<()> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Registry::{KEY_READ, RegCloseKey, RegOpenUserClassesRoot};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = null_mut();
+    let mut key = null_mut();
+    // SAFETY: both out parameters are live. Close only the handles we acquired.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err("Cannot check the Windows user profile".into());
+        }
+        let status = RegOpenUserClassesRoot(token, 0, KEY_READ, &mut key);
+        CloseHandle(token);
+        if status != ERROR_SUCCESS {
+            return Err("Sign in to Windows to load your user profile".into());
+        }
+        RegCloseKey(key);
+    }
+    Ok(())
+}
+
+fn native(ok: bool, api: bool, tier: Option<&str>, needs_acl: Option<bool>) -> Result<()> {
+    if ok && api && tier == Some("base-container") && needs_acl == Some(false) {
+        Ok(())
+    } else {
+        Err("Windows ProcessContainer unavailable".into())
+    }
+}
+
+fn unicode(value: &OsStr) -> Result<&str> {
+    value.to_str().ok_or_else(|| "MXC requires Unicode paths, arguments and environment.".into())
+}
+
+fn drive_root(letter: u8) -> Option<String> {
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: root is a terminated drive name.
+    (unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED).then(|| format!("{}:\\", char::from(letter)))
+}
+
+fn local_dir(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("MXC requires an existing absolute folder.".into());
+    }
+    let real = std::fs::canonicalize(path).map_err(|_| "Cannot resolve the MXC folder.")?;
+    let text = unicode(real.as_os_str())?;
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let bytes = text.as_bytes();
+    if bytes.len() <= 3 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\" || drive_root(bytes[0]).is_none() {
+        return Err("MXC needs a folder below a local fixed drive root.".into());
+    }
+    let folder = PathBuf::from(text);
+    if std::fs::canonicalize(&folder).ok().as_ref() != Some(&real) {
+        return Err("The MXC folder has an ambiguous Windows path.".into());
+    }
+    Ok(folder)
+}
+
+fn protected(path: &Path) -> bool {
+    path.components()
+        .any(|part| [".git", ".claude", ".mcp.json"].iter().any(|name| part.as_os_str().eq_ignore_ascii_case(name)))
+}
+
+/// Both Bash and Shells use this wrapper. The original filtered environment
+/// travels to the launcher. Its request is never passed on to the workload.
+pub(super) fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command> {
+    let [folder] = sandbox.writable.as_slice() else { return Err("MXC needs one project folder.".into()) };
+    let cwd = local_dir(cmd.get_current_dir().ok_or("The sandbox has no working folder.")?)?;
+    if cwd != local_dir(folder)? || protected(&cwd) {
+        return Err("The working folder is protected or differs from the tab's folder.".into());
+    }
+    let argv = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(unicode).collect::<Result<Vec<_>>>()?;
+    let request = serde_json::to_string(&(unicode(cwd.as_os_str())?, sandbox.network, argv))
+        .map_err(|_| "Cannot encode the MXC request.")?;
+    if request.encode_utf16().count() > 32_000 {
+        return Err("The MXC command is too long.".into());
+    }
+    let mut wrapper = Command::new(std::env::current_exe().map_err(|_| "Cannot locate the launcher.")?);
+    #[cfg(not(test))]
+    wrapper.arg(FLAG);
+    #[cfg(test)]
+    wrapper.args(["--ignored", "--exact", "sandbox::windows::tests::launcher", "--nocapture"]);
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(v) => wrapper.env(key, v),
+            None => wrapper.env_remove(key),
+        };
+    }
+    // The parent sends one byte only after installing the outer job. EOF
+    // before that byte means the parent died or job setup failed.
+    wrapper.env(REQUEST, request).current_dir(cwd).stdin(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
+    Ok(wrapper)
+}
+
+pub(crate) fn release_launcher(child: &mut std::process::Child) -> std::io::Result<()> {
+    use std::io::Write as _;
+    child.stdin.take().ok_or_else(|| std::io::Error::other("Missing launcher pipe"))?.write_all(b"1")
+}
+
+/// Invoked before parsing UI arguments. Even direct invocation must respect the rollout.
+pub fn entry() -> i32 {
+    finish(super::available().and_then(|()| run()))
+}
+
+fn finish(result: Result<i32>) -> i32 {
+    result.unwrap_or_else(|why| {
+        eprintln!("MXC command failed: {why}");
+        125
+    })
+}
+
+fn run() -> Result<i32> {
+    use std::io::Read as _;
+    let mut ready = [0];
+    if std::io::stdin().read_exact(&mut ready).is_err() || ready != *b"1" {
+        return Err("The launcher job was not confirmed.".into());
+    }
+    let encoded = std::env::var(REQUEST).map_err(|_| "Missing MXC request.")?;
+    let (expected, network, argv): (String, bool, Vec<String>) =
+        serde_json::from_str(&encoded).map_err(|_| "Invalid MXC request.")?;
+    let cwd = local_dir(&std::env::current_dir().map_err(|_| "Cannot read the working folder.")?)?;
+    if cwd != Path::new(&expected) || protected(&cwd) {
+        return Err("The sandbox's working folder changed.".into());
+    }
+    let temp_root = local_dir(&std::env::temp_dir())?;
+    if protected(&temp_root) {
+        return Err("The temporary folder is protected.".into());
+    }
+    let private = tempfile::Builder::new()
+        .prefix("switch-mxc-")
+        .tempdir_in(&temp_root)
+        .map_err(|_| "Cannot create a temporary folder for MXC.")?;
+    let temp = local_dir(private.path())?;
+    if temp.parent() != Some(temp_root.as_path()) || temp != private.path() {
+        return Err("The temporary folder changed.".into());
+    }
+    let request = policy(&cwd, &temp, network, &argv, environment(&temp)?)?;
+    let mut options = v1::SpawnExtendedOptions::default();
+    options.stdio = v1::SpawnStdio::Inherit;
+    // MXC assigns the suspended child to a kill-on-close job before resuming.
+    // Keep raw SDK messages and context out of the app. The SDK documents
+    // operation and native_code as the parameter-free API name and status.
+    let mut child = v1::spawn_with_extended_options(request, options).map_err(|e| {
+        #[cfg(test)]
+        eprintln!("MXC fixture failed: {e}");
+        let operation = e.operation.as_deref().unwrap_or("launch");
+        let status = e.native_code.as_deref().unwrap_or("no platform status");
+        format!("ProcessContainer could not start ({:?}, {operation}, {status}).", e.code)
+    })?;
+    match child.wait().map_err(|_| "Cannot wait for ProcessContainer.")? {
+        v1::WaitResult::Exited(code) => Ok(code),
+        v1::WaitResult::TimedOut => Err("ProcessContainer timed out.".into()),
+    }
+}
+
+fn environment(temp: &Path) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        if [REQUEST, "TMP", "TEMP", "TMPDIR"].iter().any(|name| k.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        out.push((unicode(&k)?.to_owned(), unicode(&v)?.to_owned()));
+    }
+    for key in ["SystemDrive", "LOCALAPPDATA"] {
+        if !out.iter().any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty()) {
+            return Err(format!("MXC needs {key}."));
+        }
+    }
+    for key in ["TEMP", "TMP", "TMPDIR"] {
+        out.push((key.into(), unicode(temp.as_os_str())?.to_owned()));
+    }
+    Ok(out)
+}
+
+fn policy(
+    cwd: &Path,
+    temp: &Path,
+    network: bool,
+    argv: &[String],
+    env: Vec<(String, String)>,
+) -> Result<ContainerRequest> {
+    if argv.first().is_none_or(String::is_empty) {
+        return Err("Missing MXC command.".into());
+    }
+    let command = cmdline_from_argv_for_context(argv, CommandLineContext::WindowsCreateProcess)
+        .map_err(|_| "Cannot quote the MXC command.")?;
+    // SAFETY: no parameters. An unavailable drive gets no grant.
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return Err("Cannot enumerate local drives.".into());
+    }
+    let mut read: Vec<_> = (0..26).filter(|i| mask & (1 << i) != 0).filter_map(|i| drive_root(b'A' + i)).collect();
+    // Protect the entire .git directory, including config and hooks. Granting
+    // a narrower writable exception under it would override this restriction.
+    for name in [".git", ".claude", ".mcp.json"] {
+        read.push(unicode(cwd.join(name).as_os_str())?.to_owned());
+    }
+    let folder = unicode(cwd.as_os_str())?.to_owned();
+    let action = if network { NetworkAction::Allow } else { NetworkAction::Deny };
+    let mut config = ProcessContainerConfig::default();
+    config.capabilities = vec!["registryRead".into()];
+    let mut ui = ProcessContainerUi::default();
+    ui.isolation = ProcessContainerUiIsolation::Desktop;
+    config.ui = Some(ui);
+    Ok(ContainerRequest {
+        working_directory: Some(folder.clone()),
+        environment: Some(env),
+        inherit_default_environment: Some(false),
+        filesystem: Some(FilesystemPolicy {
+            readwrite_paths: vec![folder, unicode(temp.as_os_str())?.to_owned()],
+            readonly_paths: read,
+            ..Default::default()
+        }),
+        network: Some(NetworkPolicy {
+            egress: Some(NetworkEgressPolicy { default: Some(action), ..Default::default() }),
+            ingress: Some(NetworkIngressPolicy { default: Some(action), host_loopback: Some(action) }),
+            ..Default::default()
+        }),
+        // PowerShell needs Win32k. Keep the clipboard and input restrictions.
+        ui: Some(UiPolicy { disable: false, ..Default::default() }),
+        containment: Containment::ProcessContainer(config),
+        ..ContainerRequest::new(command)
+    })
+}
+
+#[cfg(test)]
+mod tests;

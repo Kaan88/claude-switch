@@ -40,6 +40,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)." }
 
     $builtExe = Join-Path $targetDir "$triple/release/claude-switch.exe"
+    & "$PSScriptRoot/check-mxc.ps1" -Executable $builtExe
     $fileVersion = (Get-Item -LiteralPath $builtExe).VersionInfo.FileVersion
     if ($fileVersion -cne $AppVersion) { throw "Expected executable version $AppVersion; got '$fileVersion'." }
 
