@@ -1133,9 +1133,11 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
         json!({"command": after("a", "built it"), "run_in_background": true, "description": "Job b1"}),
     );
     let (gate, gated) = mpsc::channel();
+    // The third request names the session once the first turn is over.
     let model = FakeModel::start(vec![
         fake::anthropic_turn(&[], &[start], Tokens::default()),
         answer("It runs."),
+        answer("Building"),
         Reply::Gate(gated, Box::new(answer("never read"))),
         answer("It is built."),
     ]);
@@ -1156,7 +1158,7 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
             ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None },
             Some(200_000),
             meter.clone(),
-            wake,
+            wake.clone(),
         )
     };
     let mut pane =
@@ -1169,9 +1171,10 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
         assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Once, message: None }));
     }
     pane.until("the first turn is over", |p| p.status.panels.shells.len() == 1 && p.status.run == RunState::Idle);
+    pane.until("the session is named", |_| model.model_requests().len() == 3);
     // A turn the user stops: nothing is told by itself after it.
     assert!(pane.port.send(Command::Send { operation: 2, id: "msg-2".into(), text: "wait".into() }));
-    pane.until("the model is asked", |_| model.model_requests().len() == 3);
+    pane.until("the model is asked", |_| model.model_requests().len() == 4);
     assert!(pane.port.send(Command::Stop));
     pane.until("stopped", |p| p.status.run == RunState::Idle);
     std::fs::write(dir.join("a"), "").unwrap();
@@ -1202,10 +1205,9 @@ fn the_meter_settles_untold_news_for_the_next_session_on_the_file() {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !s.drain().iter().any(|e| matches!(e, claude_switch_agent::Event::Idle(_))) {
         assert!(Instant::now() < deadline);
-        let _ = rx.try_recv();
         std::thread::sleep(Duration::from_millis(20));
     }
-    let last = model.model_requests()[3].json()["messages"].to_string();
+    let last = model.model_requests()[4].json()["messages"].to_string();
     assert_eq!(last.matches("built it").count(), 1, "{last}");
     assert!(!last.contains("ended when the session was closed"), "{last}");
 }

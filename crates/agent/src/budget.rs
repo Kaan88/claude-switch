@@ -78,10 +78,17 @@ mod tests {
             let budget = Budget { max_turns: max, wake_turns: wake };
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let emitter = Emitter::new(tx, tokio_util::sync::CancellationToken::new());
-            match budget.run(&(), &Conversation::new_unvalidated(messages.to_vec()), &emitter).await.unwrap() {
-                OperationResult::NotApplicable => false,
-                _ => true,
-            }
+            !matches!(
+                <Budget as Operation<(), Message>>::run(
+                    &budget,
+                    &(),
+                    &Conversation::new_unvalidated(messages.to_vec()),
+                    &emitter,
+                )
+                .await
+                .unwrap(),
+                OperationResult::NotApplicable
+            )
         })
     }
 

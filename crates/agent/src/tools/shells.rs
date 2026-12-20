@@ -796,7 +796,13 @@ mod tests {
         }
         out.push(b"THE END\n");
         assert!(out.total > 48_000_000, "{}", out.total);
-        assert!(out.tail.len() == KEEP && out.head.len() == HEAD, "{} {}", out.tail.len(), out.head.len());
+        // What is kept is cut back to KEEP only once it grew SLACK past it.
+        assert!(
+            (KEEP..=KEEP + SLACK).contains(&out.tail.len()) && out.head.len() == HEAD,
+            "{} {}",
+            out.tail.len(),
+            out.head.len()
+        );
         assert!(out.tail.capacity() <= KEEP + SLACK + 8192, "{}", out.tail.capacity());
         let whole = out.whole();
         assert!(
@@ -835,7 +841,7 @@ mod tests {
         assert!((again.is_empty(), lost, more) == (true, 0, 0));
         // An undo made final took the call out: the work is not told of, and its output can go.
         let shells = Shells::default();
-        let _ = shells.list.lock().unwrap().push(Arc::new(shell));
+        shells.list.lock().unwrap().push(Arc::new(shell));
         assert!(shells.untold(&Conversation::empty()).is_empty());
         assert!(shells.list.lock().unwrap()[0].out.lock().unwrap().freed);
     }

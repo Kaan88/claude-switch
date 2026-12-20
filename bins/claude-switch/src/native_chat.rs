@@ -77,8 +77,9 @@ pub struct Meter {
 }
 
 /// What `Meter::settle` does; nothing until the port set it.
+type Settler = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 #[derive(Default)]
-pub struct Settle(pub Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>);
+pub struct Settle(Mutex<Option<Settler>>);
 
 impl std::fmt::Debug for Settle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -88,7 +89,7 @@ impl std::fmt::Debug for Settle {
 
 impl Settle {
     pub fn call(&self) -> Option<u64> {
-        self.0.as_ref().map(|settle| settle())
+        self.0.lock().unwrap().as_ref().and_then(|settle| settle())
     }
 }
 
@@ -276,7 +277,7 @@ impl NativePort {
         status.panels.context.limit = context_window;
         // The window settles the session's news before it starts the session again or writes a summary.
         let handle = session.handle();
-        meter.settle.0 = Some(Arc::new(move || handle.settle().then_some(handle.version())));
+        *meter.settle.0.lock().unwrap() = Some(Arc::new(move || handle.settle().then_some(handle.version())));
         let mut inner = Inner {
             session,
             status,

@@ -378,7 +378,7 @@ pub(crate) fn scan(conversation: &Conversation) -> Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::shells::test_ended;
+    use crate::tools::shells::Background;
     use oi_kit_provider_types::conversation::message::MessageErrorKind;
 
     #[test]
@@ -405,7 +405,7 @@ mod tests {
     fn request(id: &str, name: &str, input: Value) -> Message {
         Message::assistant().with_tool_request(
             id,
-            Ok(rmcp::model::CallToolRequestParams::new(name)
+            Ok(rmcp::model::CallToolRequestParams::new(name.to_owned())
                 .with_arguments(input.as_object().cloned().unwrap_or_default())),
         )
     }
@@ -424,7 +424,7 @@ mod tests {
     }
 
     fn notice(id: &str) -> Message {
-        message(&[test_ended(id, "work", false, Ending::Exit(0))], false)
+        message(&[Background::test_ended(id, "work", false, Ending::Exit(0))], false)
     }
 
     /// A `BashOutput` that says the command still runs does not tell of its end, whenever the
@@ -435,8 +435,8 @@ mod tests {
         started(&mut c, "a", "x", "bash_1");
         c.push(request("b", "BashOutput", json!({"bash_id": "bash_1"})));
         c.push(response("b", "Status: running\n\nhalfway"));
-        let scan = scan(&c);
-        assert!(!scan.told.contains("bash_1") && scan.open.len() == 1, "{:?}", scan.told);
+        let found = scan(&c);
+        assert!(!found.told.contains("bash_1") && found.open.len() == 1, "{:?}", found.told);
         c.push(answer("Still running."));
         c.push(request("d", "BashOutput", json!({"bash_id": "bash_1"})));
         c.push(response("d", "Status: finished, exit code 0\n\nthe end"));
@@ -453,15 +453,18 @@ mod tests {
         c.push(notice("bash_1"));
         // The request with it failed: an error is no answer.
         c.push(Message::assistant().with_error(MessageErrorKind::ContextLengthExceeded, "full"));
-        // Still in what the model reads: it is told with the next call, not twice.
-        assert!(scan(&c).told.contains("bash_1") && scan(&c).open.is_empty(), "it is in the model's part");
+        // Still in what the model reads: it is told with the next call, not twice. The second
+        // command runs on: a session opened again finds it lost.
+        let found = scan(&c);
+        assert!(found.told.contains("bash_1"), "it is in the model's part");
+        assert_eq!(found.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["bash_2"]);
         let mut compacted = crate::compaction::compacted(c.messages(), "Summary.");
         compacted.push(notice("bash_2"));
         compacted.push(answer("Seen it."));
-        let scan = scan(&compacted);
-        assert!(!scan.told.contains("bash_1") && scan.told.contains("bash_2"), "{:?}", scan.told);
-        assert_eq!(scan.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["bash_1"]);
-        assert!(scan.calls.contains("a") && scan.calls.contains("b"));
+        let found = scan(&compacted);
+        assert!(!found.told.contains("bash_1") && found.told.contains("bash_2"), "{:?}", found.told);
+        assert_eq!(found.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["bash_1"]);
+        assert!(found.calls.contains("a") && found.calls.contains("b"));
     }
 
     /// A notice an undo took out of the conversation is told again; work whose start was taken
@@ -472,18 +475,21 @@ mod tests {
         started(&mut c, "a", "x", "bash_1");
         started(&mut c, "b", "y", "bash_2");
         c.push(message(
-            &[test_ended("bash_1", "x", false, Ending::Exit(0)), test_ended("bash_2", "y", false, Ending::Exit(1))],
+            &[
+                Background::test_ended("bash_1", "x", false, Ending::Exit(0)),
+                Background::test_ended("bash_2", "y", false, Ending::Exit(1)),
+            ],
             false,
         ));
         c.push(answer("Seen."));
-        let scan = scan(&c);
-        assert!(scan.told.contains("bash_1") && scan.told.contains("bash_2") && scan.open.is_empty());
+        let found = scan(&c);
+        assert!(found.told.contains("bash_1") && found.told.contains("bash_2") && found.open.is_empty());
         // Undone to the second prompt: its start and what follows go.
         let kept = Conversation::new_unvalidated(c.messages()[..2].iter().cloned());
-        let scan = scan(&kept);
-        assert!(scan.calls.contains("a") && !scan.calls.contains("b"));
+        let found = scan(&kept);
+        assert!(found.calls.contains("a") && !found.calls.contains("b"));
         assert_eq!(
-            scan.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            found.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
             ["bash_1"],
             "told again with the next message"
         );
@@ -501,20 +507,20 @@ mod tests {
         c.push(response("r2", "started job_2-review on worker w.\nthat was moved to the background with ID: call_2."));
         c.push(request("c", "mcp__w__cancel", json!({"job": "job_1-build"})));
         c.push(response("c", "cancelled"));
-        let scan = scan(&c);
-        assert_eq!(scan.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["call_2"], "{:?}", scan.told);
-        assert!(scan.told.contains("call_1") && scan.last == 2);
+        let found = scan(&c);
+        assert_eq!(found.open.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["call_2"], "{:?}", found.told);
+        assert_eq!(found.last, 2);
         // An explicit `result` answered from the background tells of the wait's end.
         c.push(request("w", "mcp__w__result", json!({"job": "job_2-review"})));
         c.push(response("w", &format!("{ALREADY}call_2.\ncall_2 was answered after 3 min:\nAll tests pass.")));
-        let scan = scan(&c);
-        assert!(scan.open.is_empty() && scan.told.contains("call_2"), "{:?}", scan.told);
+        let found = scan(&c);
+        assert!(found.open.is_empty() && found.told.contains("call_2"), "{:?}", found.told);
     }
 
     /// A notice is marked as the program's, not the user's, and tells its IDs.
     #[test]
     fn a_notice_is_not_the_users_words_and_names_what_it_tells() {
-        let m = message(&[test_ended("call_1", "w result job_1", true, Ending::Exit(0))], true);
+        let m = message(&[Background::test_ended("call_1", "w result job_1", true, Ending::Exit(0))], true);
         assert!(is_news(&m) && !is_news(&Message::user().with_text("hi")));
         assert_eq!(note(&m, "ids"), Some(vec!["call_1".to_owned()]));
         assert!(m.as_concat_text().starts_with("<system-reminder>\n<task-notification>"));
