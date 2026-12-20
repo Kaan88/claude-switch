@@ -73,6 +73,17 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Gives the reason the model reads for a call that would have asked: its name and input in.
+#[derive(Clone)]
+pub struct Unattended(pub std::sync::Arc<Why>);
+type Why = dyn Fn(&str, &serde_json::Value) -> String + Send + Sync;
+
+impl fmt::Debug for Unattended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Unattended")
+    }
+}
+
 /// The smallest `max_tokens` sent: below 32000 the gateway cuts the visible answer at about four
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
@@ -111,6 +122,11 @@ pub struct Config {
     pub child: bool,
     /// Only these tools, by name (an agent file's `tools`); `None` is all.
     pub tools_only: Option<Vec<String>>,
+    /// These tools, by name, are not offered (the headless binary's `--disallowedTools`, and the
+    /// question form, which nobody answers there).
+    pub tools_without: Vec<String>,
+    /// Set where nobody answers (the headless binary): what would ask is declined at once.
+    pub unattended: Option<Unattended>,
     /// The home folder whose `.claude/agents` holds the user's agent files; `None` reads only the
     /// project's.
     pub claude_home: Option<PathBuf>,
@@ -148,6 +164,8 @@ impl Config {
             subagent_models: Vec::new(),
             child: false,
             tools_only: None,
+            tools_without: Vec::new(),
+            unattended: None,
             claude_home: crate::commands::home(),
             global: crate::instructions::Global::None,
             own_folder: None,

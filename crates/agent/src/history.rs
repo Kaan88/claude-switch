@@ -29,11 +29,18 @@ pub struct History {
     title: Mutex<Option<String>>,
     /// The notices about instruction files already shown in this session, by their keys.
     told: Mutex<Vec<String>>,
+    /// Takes the endpoint's key out of whatever is written (an error text may repeat it).
+    redactor: crate::redact::Redactor,
+    /// Writing a record that holds this fails, for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub(crate) broken: Mutex<Option<String>>,
 }
 
 struct State {
     file: File,
     parent: Option<String>,
+    /// Where to remove a partially written record before trying another append.
+    partial_at: Option<u64>,
 }
 
 impl History {
@@ -53,11 +60,45 @@ impl History {
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
-            state: Mutex::new(State { file, parent }),
+            state: Mutex::new(State { file, parent, partial_at: None }),
             title: Mutex::new(title),
             told: Mutex::new(told),
+            redactor: Default::default(),
+            #[cfg(any(test, feature = "fake"))]
+            broken: Default::default(),
         };
         Ok((history, conversation))
+    }
+
+    /// Keeps `key` out of every record written from here on.
+    pub fn without_key(mut self, key: &crate::Secret) -> History {
+        self.redactor = crate::redact::Redactor::new(key);
+        self
+    }
+
+    fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
+        if let Some(at) = state.partial_at {
+            // The append handle cannot truncate on Windows.
+            OpenOptions::new().write(true).open(&self.path)?.set_len(at)?;
+            state.partial_at = None;
+        }
+        #[cfg(any(test, feature = "fake"))]
+        let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
+        self.redactor.json(&mut record);
+        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        line.push(b'\n');
+        let start = state.file.metadata()?.len();
+        #[cfg(any(test, feature = "fake"))]
+        if broken {
+            state.partial_at = Some(start);
+            state.file.write_all(&line[..line.len() / 2])?;
+            return Err(io::Error::other("the disk is full"));
+        }
+        let result = state.file.write_all(&line).and_then(|()| state.file.flush());
+        if result.is_err() {
+            state.partial_at = Some(start);
+        }
+        result
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
@@ -69,7 +110,7 @@ impl History {
     /// shows it, and a rename still comes first.
     pub fn set_title(&self, title: &str) -> io::Result<()> {
         let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
-        write_line(&mut self.state.lock().unwrap().file, &record)?;
+        self.write(&mut self.state.lock().unwrap(), record)?;
         self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
         Ok(())
     }
@@ -86,7 +127,7 @@ impl History {
         }
         let record = json!({"type": OWN_TYPE, "op": "told", "timestamp": now(), "sessionId": self.session_id,
                             "keys": keys});
-        write_line(&mut self.state.lock().unwrap().file, &record)?;
+        self.write(&mut self.state.lock().unwrap(), record)?;
         self.told.lock().unwrap().extend(keys);
         Ok(())
     }
@@ -100,7 +141,7 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let uuid = uuid::Uuid::new_v4().to_string();
         let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        write_line(&mut state.file, &record)?;
+        self.write(&mut state, record)?;
         state.parent = Some(uuid);
         Ok(())
     }
@@ -123,7 +164,7 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let mut record = json!({"type": OWN_TYPE, "timestamp": now(), "sessionId": self.session_id});
         record.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        write_line(&mut state.file, &record)
+        self.write(&mut state, record)
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {
@@ -175,14 +216,6 @@ impl History {
         }
         record
     }
-}
-
-fn write_line(file: &mut File, record: &Value) -> io::Result<()> {
-    let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
-    line.push(b'\n');
-    // One write per record: a crash can cut only the last line.
-    file.write_all(&line)?;
-    file.flush()
 }
 
 fn now() -> String {
@@ -404,4 +437,27 @@ fn read(file: &mut File) -> io::Result<Contents> {
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
     Ok((conversation, parent, torn, custom.or(ai), told))
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_notice_append_is_retried_and_survives_reopening() {
+        let path = std::env::temp_dir().join(format!("cs-history-told-{}.jsonl", uuid::Uuid::new_v4()));
+        let cwd = path.parent().unwrap();
+        let key = "cut AGENTS.md";
+        let (history, _) = History::open(&path, "notice", cwd, "model").unwrap();
+        *history.broken.lock().unwrap() = Some(key.into());
+        assert!(history.set_told(vec![key.into()]).is_err());
+        assert!(!history.told(key));
+        *history.broken.lock().unwrap() = None;
+        history.set_told(vec![key.into()]).unwrap();
+        drop(history);
+        let (history, _) = History::open(&path, "notice", cwd, "model").unwrap();
+        assert!(history.told(key));
+        drop(history);
+        std::fs::remove_file(path).unwrap();
+    }
 }

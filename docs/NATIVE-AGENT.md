@@ -8,6 +8,12 @@ have proved themselves.
 
 Open one from the ⋯ menu or the palette: **New native agent tab…**.
 
+For jobs run by another program, see [the headless native agent](NATIVE-AGENT-HEADLESS.md). A
+message returned after a save failure is ready to send again. If a tool result cannot be saved, the
+turn stops and the result stays visible. A new turn, compaction, handover, model change, or close
+retries the save first. If saving still fails, the tab stays open and explains why. After reopening
+a session with a missing result, the model is told that the tool's outcome is unknown.
+
 ## Endpoints
 
 Settings › Native agent lists the endpoints. Each one has:
