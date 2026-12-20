@@ -139,6 +139,7 @@ fn takeover_drops_only_the_recorded_id_before_stop_and_send_now() {
     config.claude_home = None;
     let wake: Wake = Arc::new(|| {});
     let owner = Session::open_file("s", config.clone(), &path, wake.clone()).unwrap();
+    owner.history_file().unwrap().set_title("Existing title").unwrap();
     let reader = Session::open_file("s", config, &path, wake.clone()).unwrap();
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
     let port = NativePort::new(reader, model_ref, None, Default::default(), wake)

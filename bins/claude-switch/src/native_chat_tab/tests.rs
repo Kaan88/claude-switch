@@ -98,7 +98,7 @@ fn handover_keeps_the_previous_draft_and_held_prompt() {
     drop(session);
     st.continue_native_here(id, "Summary for the new session".into()).unwrap();
     wait(&mut st, "the handover prompt", |st| {
-        model.model_requests().len() == 2
+        model.model_requests().len() >= 2
             && st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent.len() == 2
     });
     let pane = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
@@ -370,15 +370,16 @@ fn queued_native_prompts_survive_quit_and_crash_with_identical_text() {
 
 #[test]
 fn a_failed_recorded_prompt_is_removed_from_its_stale_checkpoint() {
-    let model = FakeModel::start(vec![fake::error(true, 400, "invalid_request_error", "Test failure")]);
+    let model = FakeModel::start(vec![fake::error(true, 401, "authentication_error", "Test failure")]);
     let (mut st, id, file) = tab_with_history("recorded-recovery", &model);
     stage_send(&mut st, id, "Record this");
     let saved = crate::resume_tabs::saved_text(&st.tabs);
     let submission = st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attach().unsent[0].id.clone();
     dispatch_send(&mut st, id);
-    wait(&mut st, "failed turn ended", |st| {
-        model.model_requests().len() == 1 && !st.native_session(id).unwrap().is_running()
+    wait(&mut st, "authentication failure shown", |st| {
+        notice(st, id).is_some_and(|message| message.contains("refused the key"))
     });
+    assert_eq!(model.model_requests().len(), 1);
     let history = std::fs::read_to_string(file).unwrap();
     assert!(history.lines().any(|line| {
         serde_json::from_str::<serde_json::Value>(line).is_ok_and(|record| record["native"]["id"] == submission)

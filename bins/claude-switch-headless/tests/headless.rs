@@ -284,9 +284,9 @@ fn a_session_resumes_in_its_folder_and_in_one_process_at_a_time() {
     retry.close();
     assert_eq!(retry.end().code, Some(0));
     assert_eq!(model.model_requests().len(), 1, "a recorded input UUID makes no new call");
+    let history = std::fs::read_to_string(place.sessions.join(format!("{id}.jsonl"))).unwrap();
     assert!(
-        place
-            .history()
+        history
             .lines()
             .any(|line| { serde_json::from_str::<Value>(line).is_ok_and(|record| record["native"]["id"] == "u1") })
     );
