@@ -374,6 +374,12 @@ impl AppState {
 
     /// Whether the session's mark now carries `name` (blank: no custom name).
     pub fn rename_session(&mut self, id: &str, name: &str) -> bool {
+        if let Some(file) = self.native_transcript(id) {
+            if self.edit_marks(|st| st.marks.rename(id, &file, name)) {
+                self.refresh_native_rows();
+            }
+            return self.marks.name(id).unwrap_or_default() == name.trim();
+        }
         let Some(&i) = self.by_id.get(id) else { return false };
         if self.edit_marks(|st| st.marks.rename(id, &st.sessions[i].file, name)) {
             self.rebuild_view();
@@ -408,7 +414,7 @@ impl AppState {
         }
     }
 
-    fn edit_marks(&mut self, edit: impl FnOnce(&mut Self) -> bool) -> bool {
+    pub(crate) fn edit_marks(&mut self, edit: impl FnOnce(&mut Self) -> bool) -> bool {
         self.drain_marks();
         let previous = self.marks.clone();
         let flush = self.marks_flush_at;
@@ -446,10 +452,12 @@ impl AppState {
         self.set_hidden(now, &key, true, hide);
     }
 
-    fn set_hidden(&mut self, now: Instant, key: &str, folder: bool, hide: bool) -> bool {
+    pub(crate) fn set_hidden(&mut self, now: Instant, key: &str, folder: bool, hide: bool) -> bool {
         let saved = self.edit_marks(|st| {
             if folder {
                 st.marks.hide_folder(key, hide)
+            } else if let Some(file) = st.native_transcript(key) {
+                st.marks.hide(key, &file, hide)
             } else if let Some(&i) = st.by_id.get(key) {
                 st.marks.hide(key, &st.sessions[i].file, hide)
             } else {
@@ -480,7 +488,7 @@ impl AppState {
         let hidden = if undo.folder {
             self.marks.folder_hidden(&undo.key)
         } else {
-            self.by_id.contains_key(&undo.key) && self.marks.hidden(&undo.key)
+            (self.by_id.contains_key(&undo.key) || self.oc_history.is_native(&undo.key)) && self.marks.hidden(&undo.key)
         };
         if hidden && !self.set_hidden(now, &undo.key, undo.folder, false) {
             self.undo_hide = Some(undo);

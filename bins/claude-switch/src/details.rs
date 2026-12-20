@@ -44,7 +44,31 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         let y = y
             + p.paragraph_wrapped(Face::Mono, 12., x, y, w, &path.display().to_string(), pal.muted, Wrap::Anywhere)
             + 16.;
-        p.text(Face::Ui, 13., x, y, "Double-click the session or press Enter to open it.", pal.muted, w);
+        if let Some(native) = st.oc_history.native_row(&s.id) {
+            let y =
+                y + p.paragraph_wrapped(
+                    Face::Ui,
+                    13.,
+                    x,
+                    y,
+                    w,
+                    &format!("Model  {}\nSession  {}", native.model.as_deref().unwrap_or("Unknown"), s.id),
+                    pal.text,
+                    Wrap::Anywhere,
+                ) + 12.;
+            p.paragraph_wrapped(
+                Face::Ui,
+                13.,
+                x,
+                y,
+                w,
+                "Double-click to open. Right-click to rename, pin or continue in another folder.",
+                pal.muted,
+                Wrap::Words,
+            );
+        } else {
+            p.text(Face::Ui, 13., x, y, "Double-click the session or press Enter to open it.", pal.muted, w);
+        }
         p.restore(old);
         return;
     }

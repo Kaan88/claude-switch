@@ -372,6 +372,15 @@ impl Marks {
         self.data["sessions"][id]["folder"].as_str().filter(|s| !s.is_empty())
     }
 
+    /// Native transcripts stay under the first working folder, even after repeated moves.
+    pub fn native_origin(&self, id: &str) -> Option<&Path> {
+        self.data["sessions"][id]["nativeOrigin"].as_str().map(Path::new)
+    }
+    pub fn move_native(&mut self, id: &str, file: &Path, origin: &Path, folder: &Path) -> bool {
+        self.session(id, file, "nativeOrigin", json!(origin));
+        self.set_folder(id, file, folder)
+    }
+
     pub fn set_folder(&mut self, id: &str, file: &Path, folder: &Path) -> bool {
         self.session(id, file, "folder", json!(folder.to_string_lossy()))
     }
