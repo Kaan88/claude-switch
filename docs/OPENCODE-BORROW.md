@@ -61,7 +61,7 @@ saving for very long sessions and the riskiest: late, with its own review.
 
 | # | Item | Gain | Size, risk | Where | Collides with |
 |---|---|---|---|---|---|
-| A | **Built, 2026-12-20** (`native_chat/live.rs`). While an answer streams, update only the streamed items when the stored conversation's version is the same (the ids and the next place are remembered from the last full build) | C: no copy of the whole conversation per piece on the window's thread | small; low to medium, the hand-over from streamed to stored must stay exact | `B/native_chat.rs` 1204-1338 | goals, all-providers, long-turns, pane-tools edit the file elsewhere: textual merge only |
+| A | **Done, 2026-12-20** (`native_chat/live.rs`; measured, "Numbers, below"). While an answer streams, update only the streamed items when the stored conversation's version is the same (the ids and the next place are remembered from the last full build) | C: no copy of the whole conversation per piece on the window's thread | small; low to medium, the hand-over from streamed to stored must stay exact | `B/native_chat.rs` 1204-1338 | goals, all-providers, long-turns, pane-tools edit the file elsewhere: textual merge only |
 | C | **Built, 2026-12-20** (`B/opencode_chat_tab/once.rs`, `A/join.rs`), kept if the harness shows the gain. Join wakes: one pending `Msg::OpenCode` at a time (a flag cleared at the drain; the toolkit's `Proxy::send` is winit's `send_event`, which joins nothing), and the text pieces of one message joined in the queue | C: drains from one per piece per tab to one under load | small; low to medium, a lost wake stalls a tab: needs a test | `A/session.rs` 174-203, `B/opencode_chat_tab.rs` 789-798 | wake-on-finish, tool-upgrades, goals (`session.rs`, `event.rs`) |
 | B | `Store::read(\|c\| ...)`: `shown()` and the id lookups under the lock, no snapshot | C: one full copy less per build, per Write or Edit, per answered ask | small; low | `A/store.rs`, `A/session.rs` 340, 376, 604, 714, `A/tools/mod.rs` 397 | the same three rewrite `session.rs` and `tools/mod.rs`: on top of them |
 | H | `turn_diff` on a worker; `Status` without the patches inside it (`Arc` for the diff, models and sessions) | C: no file reads or diffs on the window's thread; a status clone from MBs to bytes | small to medium; low | `B/native_chat.rs` 914, 1099-1135; `B/opencode_chat/types.rs` 654; `panels.rs` | pane-tools, goals |
@@ -195,32 +195,70 @@ not Windows's. OpenCode's bench and targets are the design; the targets below ar
 
 #### Numbers, before and after
 
-Linux, the CI VM (a secondary job of four CPUs), release profile, stable toolchain; `RssAnon` after `malloc_trim`. Not
-Windows, and not the owner's PC: the Windows column is still to take with `tools/mem-harness.ps1`. Each column was
-measured at the commit in its head, with the harness as it was there.
+Three machines, each column measured at the commit in its head with the harness as it was there, in the release
+profile on stable (`RssAnon` after `malloc_trim` on Linux, `PrivateUsage` on Windows). The Linux VM's (a secondary job
+of four CPUs) has the before only: its disk filled before A could be measured there. GitHub's runners have before and
+after alike, in one run of the workflow started by hand (above): Linux is `ubuntu-26.04`, Windows `windows-latest`, four
+runners of four vCPUs.
 
-| Case | Before, `7feb0c74` | After A | After B |
-|---|---|---|---|
-| Idle, no tab | 3.4 MB | | |
-| Idle, 1 tab, 3 s | first tab +14.3 MB; open 58 ms in 310,593 allocations, first frame 11 ms; 0 wakes in 3 s | | |
-| 10 tabs of 150 calls, 3 s | first tab +5.1 MB, each further +4.7 MB; open 9 ms a tab (max 9, 88,717 allocations), first frame 14 ms; 0 wakes in 3 s | | |
-| Long session, opened (file 3.51 MB, text 1.32 MB in 964 messages, 512 shown) | +8.2 MB; 87 ms in 379,871 allocations; first frame 20 ms | | |
-| Long session, the stream (51,200 B in 400 pieces, one every 8 ms) | 239 drains with updates and 166 empty, 139 frames; per drain 2.5 ms (max 4.3), 30,084 allocations (max 55,005), 8.2 MB; the thread busy 3,292 of 3,306 ms; first text drawn at 183 ms | | |
-| New tab, the same stream | 220 and 184 drains, 219 frames; per drain 0.0 ms, 26 allocations, 46 KB; the thread busy 3,256 of 3,296 ms, in frames of 14.7 ms; first text at 12 ms | | |
-| Command output of 200 MB, foreground | +403.7 MB at the peak, +5.7 MB a second after | | |
-| The same, background | +1.6 MB at the peak, +0.0 MB after | | |
-| Pictures, 10 prompts of a 1.03 MB PNG | +64.2 MB, 6.2 times the pictures | | |
-| Pictures, then the stream | 403 drains with updates, 402 frames; per drain 2.2 ms, 389 allocations, 28.2 MB; the thread busy 1,532 of 3,352 ms; hidden 1 s: 0 MB released | | |
+| Case | The Linux VM: before, `7feb0c74` |
+|---|---|
+| Idle, no tab | 3.4 MB |
+| Idle, 1 tab, 3 s | first tab +14.3 MB; open 58 ms in 310,593 allocations, first frame 11 ms; 0 wakes in 3 s |
+| 10 tabs of 150 calls, 3 s | first tab +5.1 MB, each further +4.7 MB; open 9 ms a tab (max 9, 88,717 allocations), first frame 14 ms; 0 wakes in 3 s |
+| Long session, opened (file 3.51 MB, text 1.32 MB in 964 messages, 512 shown) | +8.2 MB; 87 ms in 379,871 allocations; first frame 20 ms |
+| Long session, the stream (51,200 B in 400 pieces, one every 8 ms) | 239 drains with updates and 166 empty, 139 frames; per drain 2.5 ms (max 4.3), 30,084 allocations (max 55,005), 8.2 MB; the thread busy 3,292 of 3,306 ms; first text drawn at 183 ms |
+| New tab, the same stream | 220 and 184 drains, 219 frames; per drain 0.0 ms, 26 allocations, 46 KB; the thread busy 3,256 of 3,296 ms, in frames of 14.7 ms; first text at 12 ms |
+| Command output of 200 MB, foreground | +403.7 MB at the peak, +5.7 MB a second after |
+| The same, background | +1.6 MB at the peak, +0.0 MB after |
+| Pictures, 10 prompts of a 1.03 MB PNG | +64.2 MB, 6.2 times the pictures |
+| Pictures, then the stream | 403 drains with updates, 402 frames; per drain 2.2 ms, 389 allocations, 28.2 MB; the thread busy 1,532 of 3,352 ms; hidden 1 s: 0 MB released |
 
-What the before column says, in two lines: the port's whole-conversation copy per piece is as calculated (30,084
-allocations and 8.2 MB a piece in the long session, 26 allocations and 46 KB in a new one), and once the port is quick
-the pane's frame is the next limit: about 15 ms a frame in a new tab on this VM, so a stream of 125 pieces a second
-keeps the thread busy drawing (item "Layout", not in this round). The tool output, the background shell's 1 MB and the
-hidden tab's pictures are as calculated too.
+| Case | Linux runner: before, `7feb0c74` | Linux runner: after A, `d7d56e5d` |
+|---|---|---|
+| Idle, no tab | 3.4 MB | 3.4 MB |
+| Idle, 1 tab, 3 s | first tab +14.4 MB; open 66 ms in 310,718 allocations, first frame 10 ms | +14.4 MB; open 65 ms in 310,722 allocations, first frame 6 ms |
+| 10 tabs of 150 calls, 3 s | first tab +5.1 MB, each further +4.7 MB; open 16 ms a tab (max 16, 88,769 allocations), first frame 22 ms | +5.1 MB, each further +4.7 MB; open 16 ms a tab (max 149, 88,744 allocations), first frame 22 ms |
+| Long session, opened (file 3.51 MB) | +8.1 MB; open 151 ms in 379,923 allocations, first frame 32 ms | +8.2 MB; open 159 ms in 379,710 allocations, first frame 32 ms |
+| Long session, the same stream | 231 drains with updates and 173 empty, 65 frames; per drain 3.5 ms (max 6.8), 30,084 allocations (max 30,177), 8.2 MB; the thread busy 3,278 of 3,292 ms; first text drawn at 139 ms | 122 and 282 drains, 121 frames; per drain 0.0 ms (max 9.6), 4 allocations (max 54,727), 43.5 KB; the thread busy 3,300 of 3,309 ms, in frames of 25.8 ms; first text at 69 ms |
+| New tab, the same stream | 129 and 274 drains, 127 frames; per drain 0.0 ms, 26 allocations, 45.3 KB; the thread busy 3,285 of 3,306 ms, in frames of 25.2 ms; first text at 14 ms | 129 and 276 drains, 128 frames; per drain 0.0 ms, 4 allocations, 38.2 KB; the thread busy 3,265 of 3,286 ms, in frames of 25.1 ms; first text at 14 ms |
+| Command output of 200 MB, foreground | +405.8 MB at the peak, +5.6 MB a second after | +407.7 MB at the peak, +5.8 MB a second after |
+| The same, background | +1.7 MB at the peak, +0.0 MB after | +1.6 MB at the peak, +0.0 MB after |
+| Pictures, 10 prompts of a 1.03 MB PNG | +34.1 MB, 3.3 times the pictures | +58.5 MB, 5.7 times the pictures |
+| Pictures, then the stream | 403 drains with updates, 402 frames; per drain 2.2 ms (max 17.9), 389 allocations, 28.2 MB; the thread busy 1,894 of 3,364 ms; hidden 1 s: 0 MB released | 403 drains with updates, 403 frames; per drain 0.0 ms (max 18.2), 17 allocations (max 493), 1.9 KB; the thread busy 994 of 3,361 ms; hidden 1 s: 0 MB released |
+
+| Case | Windows runner: before, `7feb0c74` | Windows runner: after A, `d7d56e5d` |
+|---|---|---|
+| Idle, no tab | 2.1 MB | 2.1 MB |
+| Idle, 1 tab, 3 s | first tab +15.2 MB; open 70 ms in 305,700 allocations, first frame 286 ms | +14.7 MB; open 64 ms in 305,704 allocations, first frame 14 ms |
+| 10 tabs of 150 calls, 3 s | first tab +6.9 MB, each further +5.0 MB; open 13 ms a tab (max 17, 85,090 allocations), first frame 23 ms | +6.1 MB, each further +5.1 MB; open 13 ms a tab (max 14, 85,071 allocations), first frame 23 ms |
+| Long session, opened (file 3.54 MB) | +8.6 MB; open 158 ms in 378,873 allocations, first frame 33 ms | +10.6 MB; open 158 ms in 378,666 allocations, first frame 32 ms |
+| Long session, the same stream | 259 drains with updates and 145 empty, 62 frames; per drain 4.5 ms (max 7.7), 30,084 allocations (max 30,177), 8.2 MB; the thread busy 3,379 of 3,383 ms; first text drawn at 44 ms | 137 and 268 drains, 136 frames; per drain 0.0 ms (max 12.9), 4 allocations (max 54,731), 41.5 KB; the thread busy 3,391 of 3,396 ms, in frames of 24.5 ms; first text at 40 ms |
+| New tab, the same stream | 137 and 267 drains, 137 frames; per drain 0.0 ms, 26 allocations, 44.8 KB; the thread busy 3,382 of 3,393 ms, in frames of 23.7 ms; first text at 15 ms | 141 and 263 drains, 139 frames; per drain 0.0 ms, 4 allocations, 39.5 KB; the thread busy 3,348 of 3,361 ms, in frames of 23.7 ms; first text at 15 ms |
+| Command output of 200 MB, foreground | +490.5 MB at the peak, +0.0 MB a second after | +443.3 MB at the peak, +0.7 MB a second after |
+| The same, background | +0.6 MB at the peak, +0.0 MB after | +0.3 MB at the peak, +0.0 MB after |
+| Pictures, 10 prompts of a 1.03 MB PNG | +7.1 MB, 0.7 times the pictures | +7.9 MB, 0.8 times the pictures |
+| Pictures, then the stream | 265 drains with updates, 4 frames; per drain 12.6 ms (max 18.7), 390 allocations, 28.2 MB; the thread busy 3,411 of 3,544 ms; hidden 1 s: 0 MB released | 404 drains with updates, 403 frames; per drain 0.0 ms (max 23.0), 17 allocations (max 493), 1.9 KB; the thread busy 1,097 of 3,533 ms; hidden 1 s: 0 MB released |
+
+What the before columns say, in two lines: the port's whole-conversation copy per piece is as calculated (30,084
+allocations and 8.2 MB a piece in the long session, 26 allocations and 45 KB in a new one), and once the port is quick
+the pane's frame is the next limit: about 15 ms a frame in a new tab on the VM and 25 ms on the runners, so a stream
+of 125 pieces a second keeps the thread busy drawing (item "Layout", not in this round). The tool output, the
+background shell's 1 MB and the hidden tab's pictures are as calculated too.
+
+What after A says: a piece copies nothing of the conversation. In the long session 30,084 allocations and 8.2 MB a
+piece became 4 and 42 KB (the most one drain makes, 54,731, is a whole build where a step is stored), and in the tab
+with ten pictures 28.2 MB became 1.9 KB. There the window's thread was busy 1.9 s of the stream's 3.4 s on the Linux
+runner and is 1.0 s, and on the Windows runner 3.4 s and 1.1 s, drawing 4 frames before and 403 after. The first text
+of a long session's answer is drawn at 69 ms instead of 139 on Linux, at 40 instead of 44 on Windows. The long
+session's stream keeps the thread as busy as before, in frames of 25 ms: the pane's frame is the limit now. Two cells
+are not alike within a run's noise and are not A's as the code reads: the Windows runner's first frame of the first
+tab (286 ms, then 14 ms) and the Linux runner's pictures' prompts (34 MB, then 58 MB); neither is measured well yet.
 
 ## Not verified
 
-- Every saving above until the harness measures it: all are calculated or guessed.
+- Every saving above but A's until the harness measures it: calculated or guessed. C's gain on the runners is the next
+  run.
 - `B/view/chat/stream.rs`, the Markdown parser's cost per streamed piece, and `MemoryCache`'s definition.
 - The uncommitted work in the worktrees beyond their committed diffs against `main`; the collisions above are judged
   from those. Whether the all-providers work in progress already patches oi-kit for the catalogue.
