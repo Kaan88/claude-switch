@@ -83,7 +83,7 @@ pub fn endpoint(args: &Args, roots: Option<&Roots>) -> Result<Endpoint, Stop> {
     // error that says what to do, and nothing sent.
     let key = match &e.key_env {
         Some(name) => variable(name)?,
-        None => claude_switch_agent::keys::for_endpoint(roots, &e)
+        None => claude_switch_agent::keys::for_endpoint(roots, e)
             .map_err(|why| Stop::start(format!("The saved key of {name} cannot be used: {why}")))?,
     };
     let listed = e.models.iter().find(|m| m.id == args.model);
