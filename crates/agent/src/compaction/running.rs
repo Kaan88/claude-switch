@@ -276,11 +276,6 @@ impl Inference<Loaded, Effect> for Running {
         emit: &Emitter,
     ) -> Result<OperationResult<Effect>> {
         self.budget.check(self.config.max_turns)?;
-        if self.budget.weak.load(Ordering::Acquire) >= 2 {
-            bail!(
-                "Two summaries in a row freed less than a quarter of the context window. Shorten the fixed instructions or choose a larger window."
-            );
-        }
         let messages = c.messages();
         let start = messages.iter().rposition(|m| m.is_compaction_summary()).unwrap_or(0);
         let visible = &messages[start..];
@@ -305,7 +300,19 @@ impl Inference<Loaded, Effect> for Running {
             self.prepare_parts(used);
         }
         let projected = super::projected(c, window);
-        let mut result = self.runner.infer(s, projected.as_ref().unwrap_or(c), input, emit).await?;
+        // Only the first response following an already ineffective summary
+        // needs to be held until its usage arrives. It may contain tool calls.
+        let mut held = None;
+        let buffer;
+        let target = if self.before.load(Ordering::Acquire) > 0 && self.budget.weak.load(Ordering::Acquire) > 0 {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            held = Some(rx);
+            buffer = Emitter::new(tx, self.cancel.clone());
+            &buffer
+        } else {
+            emit
+        };
+        let mut result = self.runner.infer(s, projected.as_ref().unwrap_or(c), input, target).await?;
         // Only retry a rejected request, never a partial stream (which may
         // already have advertised a tool). Keep the failed request out of history.
         if let OperationResult::Applied(step) = &mut result {
@@ -331,7 +338,14 @@ impl Inference<Loaded, Effect> for Running {
                             / 3
                     });
                 if before.saturating_sub(after) < window.div_ceil(4) {
-                    self.budget.weak.fetch_add(1, Ordering::AcqRel);
+                    if self.budget.weak.swap(1, Ordering::AcqRel) > 0 {
+                        if let Some(u) = usage {
+                            self.budget.usage(&u);
+                        }
+                        bail!(
+                            "Two summaries in a row freed less than a quarter of the context window. Shorten the fixed instructions or choose a larger window."
+                        );
+                    }
                 } else {
                     self.budget.weak.store(0, Ordering::Release);
                 }
@@ -354,6 +368,11 @@ impl Inference<Loaded, Effect> for Running {
                     MessageErrorKind::ContextLengthExceeded,
                     "The conversation still exceeds the model's context window after compaction and one retry.",
                 );
+            }
+        }
+        if let Some(mut rx) = held {
+            while let Ok(event) = rx.try_recv() {
+                emit.emit(event);
             }
         }
         self.retried.store(false, Ordering::Relaxed);

@@ -545,28 +545,41 @@ fn one_request_through_many_compactions_stop_and_undo() {
 
 #[test]
 fn two_summaries_without_progress_end_the_turn() {
-    let dir = Dir::new("no-progress");
-    let model = FakeModel::start((1..=5).map(|i| step(i, 17_000)).collect());
-    let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
-    c.context_window = Some(64_000);
-    c.system_prompt = "fixed ".repeat(17_000);
-    c.cwd = dir.0.clone();
-    c.compaction = Some(Policy::new(HardPoint::Percent(25), Arc::new(|_, _, _| Ok("checkpoint".into()))));
-    let (tx, rx) = mpsc::channel();
-    let s = Session::open_file(
-        "long",
-        c,
-        &dir.0.join("long.jsonl"),
-        Arc::new(move || {
-            let _ = tx.send(());
-        }),
-    )
-    .unwrap();
-    s.send("work");
-    let events = idle(&s, &rx);
-    assert!(matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("quarter")));
-    assert_eq!(model.model_requests().len(), 3);
-    assert_eq!(s.shown().iter().filter(|m| matches!(m.kind, ShownKind::Compacted(_))).count(), 2);
+    for final_answer in [false, true] {
+        let dir = Dir::new("no-progress");
+        let third = if final_answer {
+            fake::anthropic_turn(&["done"], &[], Tokens { input: 17_000, ..Default::default() })
+        } else {
+            step(3, 17_000)
+        };
+        let model = FakeModel::start(vec![step(1, 17_000), step(2, 17_000), third]);
+        let mut c = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        c.context_window = Some(64_000);
+        c.system_prompt = "fixed ".repeat(17_000);
+        c.cwd = dir.0.clone();
+        c.compaction = Some(Policy::new(HardPoint::Percent(25), Arc::new(|_, _, _| Ok("checkpoint".into()))));
+        let (tx, rx) = mpsc::channel();
+        let s = Session::open_file(
+            "long",
+            c,
+            &dir.0.join("long.jsonl"),
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        s.send("work");
+        let events = idle(&s, &rx);
+        assert!(matches!(events.last(),Some(Event::Idle(End::Failed{message,..})) if message.contains("quarter")));
+        assert_eq!(model.model_requests().len(), 3);
+        assert_eq!(s.shown().iter().filter(|m| matches!(m.kind, ShownKind::Compacted(_))).count(), 2);
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolResult { .. })).count(), 2);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e,Event::ToolCall{id,..} if id=="call-3") || matches!(e, Event::Text { .. }))
+        );
+    }
 }
 
 #[test]
