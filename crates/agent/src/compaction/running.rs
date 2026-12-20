@@ -288,11 +288,12 @@ impl Inference<Loaded, Effect> for Running {
         let start = messages.iter().rposition(|m| m.is_compaction_summary()).unwrap_or(0);
         let visible = &messages[start..];
         let window = self.config.context_window;
+        let point = running_point(self.policy.point(), window);
         // Usage includes the previous output but not the results just appended.
         let used = self.usage.load(Ordering::Relaxed);
         if !self.retried.load(Ordering::Relaxed)
             && visible.iter().rev().find(|m| !m.metadata.steer).is_some_and(Message::is_tool_response)
-            && let Some(point) = running_point(self.policy.point(), window)
+            && let Some(point) = point
         {
             let extra = if used == 0 {
                 visible.len()
@@ -307,7 +308,7 @@ impl Inference<Loaded, Effect> for Running {
         if !self.retried.load(Ordering::Relaxed) {
             self.prepare_parts(used);
         }
-        let projected = super::projected(c, window);
+        let projected = super::projected(c, point);
         // Only the first response following an already ineffective summary
         // needs to be held until its usage arrives. It may contain tool calls.
         let mut held = None;

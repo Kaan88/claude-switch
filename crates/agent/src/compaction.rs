@@ -181,7 +181,8 @@ fn tail(before: &[Message], tokens: usize, verbatim: &str, replay: usize) -> Vec
                         }
                     }
                 }
-                let size = batch.iter().map(|(_, m)| weight(m)).sum();
+                // recent budgets four bytes per token. Native weights use three.
+                let size = batch.iter().map(|(_, m)| weight(m)).sum::<usize>().div_ceil(3) * 4;
                 return Some((batch, size));
             }
         }
@@ -304,10 +305,14 @@ pub(crate) fn legacy_continuation(m: &Message) -> bool {
         && m.as_concat_text().starts_with("Your context was compacted.")
 }
 
-pub(crate) fn projected(c: &Conversation, window: Option<u64>) -> Option<Conversation> {
+fn recent_tokens(point: Option<u64>) -> usize {
+    point.map_or(15_000, |n| (n / 4).min(15_000) as usize)
+}
+
+pub(crate) fn projected(c: &Conversation, point: Option<u64>) -> Option<Conversation> {
     let messages = c.messages();
     let at = messages.iter().rposition(Message::is_compaction_summary)?;
-    let tokens = window.map_or(15_000, |n| (n / 5).min(15_000) as usize);
+    let tokens = recent_tokens(point);
     let mut note = messages[at].clone();
     let before = &messages[..at];
     // Main stored a full handover followed by a private continuation.
@@ -416,6 +421,23 @@ mod tests {
     }
 
     #[test]
+    fn recent_history_leaves_room_at_each_running_point() {
+        for (window, point, kept, room) in [
+            (32_000, 16_000, 4000, 12_000),
+            (64_000, 32_000, 8000, 24_000),
+            (128_000, 64_000, 15_000, 49_000),
+            (200_000, 136_000, 15_000, 121_000),
+            (272_000, 208_000, 15_000, 193_000),
+        ] {
+            let actual = running_point(Default::default(), Some(window)).unwrap();
+            let budget = recent_tokens(Some(actual));
+            assert_eq!((actual, budget, actual - budget as u64), (point, kept, room));
+            let messages = vec![Message::assistant().with_text("x".repeat(3000)); 20];
+            assert_eq!(tail(&messages, budget, "", 0).len(), kept / 1000);
+        }
+    }
+
+    #[test]
     fn a_correction_follows_the_cut_prompt_even_across_the_recent_boundary() {
         let long = format!("{}obsolete instruction", "a".repeat(4000));
         let summary = format!("{}\n[prompt cut at 4000 characters]\nlater correction", &long[..4000]);
@@ -431,7 +453,7 @@ mod tests {
             m.metadata.agent_visible = true;
         }
         for window in [5000, 272000] {
-            let request = projected(&c, Some(window)).unwrap();
+            let request = projected(&c, running_point(Default::default(), Some(window))).unwrap();
             let text = request.messages().iter().map(Message::as_concat_text).collect::<Vec<_>>().join("\n");
             let (_, earlier) = text.split_once("Earlier messages follow in the order they were written.").unwrap();
             let (_, after) = earlier.split_once("obsolete instruction").unwrap();

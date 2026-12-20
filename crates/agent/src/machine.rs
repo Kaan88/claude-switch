@@ -12,6 +12,7 @@ use crate::store::Loaded;
 /// the same text on every call of a session, so the provider can cache it.
 pub(crate) struct Preparer {
     pub system: String,
+    pub point: Option<u64>,
     /// Told that a model call is about to be made.
     pub calling: Box<dyn Fn() -> Result<()> + Send + Sync>,
 }
@@ -21,7 +22,7 @@ impl InferenceRequestPreparer<Loaded> for Preparer {
     // The plain runner (without automatic compaction) can reopen an
     // already compacted session or receive a manual compaction.
     async fn prepare_session(&self, session: &Loaded) -> Result<Option<Loaded>> {
-        Ok(session.projected())
+        Ok(session.projected(self.point))
     }
 
     async fn prepare(

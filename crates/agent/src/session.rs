@@ -1164,6 +1164,7 @@ impl Inner {
             InferenceRunner::new(self.client.provider.clone(), self.client.model.clone()).with_request_preparer(
                 Arc::new(crate::machine::Preparer {
                     system: self.config.system_prompt.clone(),
+                    point: crate::compaction::running_point(Default::default(), self.config.context_window),
                     calling: {
                         let budget = budget.clone();
                         Box::new(move || budget.calling(limit))
