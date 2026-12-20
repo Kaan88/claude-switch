@@ -1391,7 +1391,7 @@ impl Session {
             if unanswered {
                 inner.close_asks().await;
             }
-            if inner.enter(Some(submission)) {
+            if inner.enter(Some(submission)).await {
                 inner.run(cancel).await
             }
         });
@@ -1702,16 +1702,32 @@ impl Inner {
 
     /// Saves a message that starts a turn and tells of it; ends the turn when it cannot be saved.
     /// `None`: a turn that only tells of background work that ended, saved alone.
-    fn enter(&self, submission: Option<Submission>) -> bool {
+    async fn enter(&self, submission: Option<Submission>) -> bool {
         // Both a submission and a wake enter on a worker. Register the
         // current key before either can materialize a pending notice.
-        if self.key_loader.is_some() && self.config.wake {
-            let _ = self.client();
+        let load_failed = self.key_loader.is_some() && self.config.wake && self.client().is_err();
+        if submission.is_none() && load_failed {
+            // One more gather interval for a transient credential-store failure.
+            // Stop, undo and handover still take precedence over an automatic wake.
+            tokio::time::sleep(GATHER).await;
+            if !self.may_wake(&self.state.lock().unwrap()) || self.undo.staged().is_some() {
+                self.finish(End::Stopped, None);
+                return false;
+            }
+            if let Err(message) = self.client() {
+                self.finish(End::Failed { kind: event::Failure::Other, message }, None);
+                return false;
+            }
         }
         let Some(submission) = submission else {
             // A turn that only tells of background work that ended: saved alone, as it is.
             return match self.save_news() {
-                Ok(()) => true,
+                Ok(()) if self.store.delivery().get().unwrap().last_notice => true,
+                Ok(()) => {
+                    // The key changed again before collection. Never infer without the notice.
+                    self.finish(End::Stopped, None);
+                    false
+                }
                 Err(message) => {
                     self.finish(End::Failed { kind: event::Failure::Other, message }, None);
                     false
@@ -1787,7 +1803,7 @@ impl Inner {
                 state.start()
             };
             inner.events.wake();
-            if inner.enter(None) {
+            if inner.enter(None).await {
                 inner.run(cancel).await;
             }
         });
@@ -1887,7 +1903,7 @@ impl Inner {
                 Some(Next::News) => None,
                 None => return,
             };
-            if !self.enter(prompt) {
+            if !self.enter(prompt).await {
                 return;
             }
         }

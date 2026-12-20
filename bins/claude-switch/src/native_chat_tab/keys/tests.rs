@@ -410,8 +410,11 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
     );
     // A answers the turn that starts the command and its title, the handover's turn and its
     // title, then the turn that hears of the end.
+    let (arrived, title) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let delayed = fake::Reply::BeforeRecord(arrived, gate, Box::new(said("Title one.")));
     let replies_a =
-        vec![start, said("Started."), said("Title one."), said("Continued."), said("Title two."), said("Heard of it.")];
+        vec![start, said("Started."), delayed, said("Continued."), said("Title two."), said("Heard of it.")];
     let bridge = super::super::tests::bridge_exe();
     let mut f = fixture_with("handover", replies_a, Vec::new(), &|dir, st| {
         std::fs::write(dir.join("track"), "").unwrap();
@@ -441,12 +444,16 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
     assert_eq!(f.st.native_session(id).unwrap().shells().len(), 1, "the command runs in the background");
     assert_eq!(alive(&f.dir), 1, "the tab's MCP server runs");
 
+    // The old title is already on the wire, but will appear in the log only after handover.
+    wait(&mut f, "the first title reached A", |_| title.try_recv().is_ok());
+    let handed = f.a.model_requests().len();
+    assert_eq!(handed, 2);
     // The key is replaced meanwhile; the handover in place takes the running command and the
     // server along, into a session on the new key.
     apply(&mut f, Change::ReplacedKey);
     let basis = f.st.native_session(id).unwrap().prepare_history_read().unwrap();
     f.st.continue_native_here(id, "Summary for the new session".into(), basis).unwrap();
-    let handed = f.a.model_requests().len();
+    release.send(()).unwrap();
     wait(&mut f, "the handover's turn answered", |f| {
         f.a.model_requests()[handed..].iter().any(|r| r.json().to_string().contains("Summary for the new session"))
     });
@@ -455,10 +462,7 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
     assert_ne!(first, second);
     assert_eq!(alive(&f.dir), 1, "the server is shared, not started again");
     assert_eq!(f.st.native_session(id).unwrap().shells().len(), 1, "the command went along");
-    assert!(
-        f.a.model_requests()[handed..].iter().all(|r| r.header("x-api-key") == Some(KA2)),
-        "the new session is on the replaced key"
-    );
+    wait(&mut f, "both titles reached A", |f| f.a.model_requests().len() >= handed + 3);
 
     // The command ends, printing the key it was started with.
     let asked = f.a.model_requests().len();
@@ -469,6 +473,20 @@ fn a_result_arriving_after_a_handover_to_a_replaced_key_is_masked_with_every_key
     f.turn_ends(id);
     let told: Vec<_> = f.a.model_requests()[asked..].iter().map(|r| r.json().to_string()).collect();
     assert!(told.iter().any(|body| body.contains("task-notification") && body.contains("prints a key")), "{told:?}");
+    // Counting from handover alone would attribute the first title to the new session.
+    let mut old_titles = 0;
+    for r in &f.a.model_requests()[handed..] {
+        let body = r.json();
+        if body["system"].to_string().contains("You name chat sessions")
+            && body["messages"].to_string().contains("Start the work.")
+        {
+            old_titles += 1;
+            assert!(r.header("x-api-key") == Some(KA));
+        } else {
+            assert!(r.header("x-api-key") == Some(KA2), "the new session is on the replaced key");
+        }
+    }
+    assert_eq!(old_titles, 1);
     // Every request went to A's server under a key of A's; B has nothing. The command ended in
     // the destination, and what it printed there is not the model's there either.
     assert!(keys(&f.b).is_empty(), "nothing is sent on B");

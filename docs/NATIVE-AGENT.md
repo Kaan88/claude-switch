@@ -233,7 +233,9 @@ When a handover is ready, a separate notice brings the new session the results t
   After a key change or handover, each requested range is checked again without rewriting the archive.
   A page the model received before a key was known stays as it was delivered.
   A possible key prefix waits until resolved. A long notice previews the end and
-  leaves the whole report available to read in order.
+  leaves all retained bytes available to read in order, even across a gap in the archive.
+  If an automatic wake cannot load the key, it retries once after a short delay. If that fails,
+  the result waits for the next message.
 - Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
   command of theirs ends at its time limit, as before.
 - The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,

@@ -10,6 +10,7 @@
 pub(crate) mod archive;
 use archive::{Archive, PREVIEW};
 use std::io::Read as _;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -176,22 +177,23 @@ impl Buffer {
     }
 
     /// All the output that is kept, as the answer of a foreground command shows it.
-    fn whole(&self, keys: &Redactor, eof: bool) -> String {
-        let (_, tail) = self.suffix(0, self.tail.len(), keys, eof);
+    fn whole(&self, keys: &Redactor, eof: bool) -> (String, Option<Range<usize>>) {
+        let (range, tail) = self.suffix(0, self.tail.len(), keys, eof);
         if self.at == 0 {
             // Nothing was cut: the tail is all of it (the head is a copy of its start).
-            return String::from_utf8_lossy(&tail).into_owned();
+            return (String::from_utf8_lossy(&tail).into_owned(), Some(range));
         }
         let (base, bytes) = self.window(0, self.head.len(), keys);
         let head = if base == 0 { &bytes } else { &self.head };
         let masked = OutputMask::default().release(keys, head, true);
         let head = &masked[..self.head.len().min(masked.len())];
         let gap = self.at.saturating_sub(head.len());
-        format!(
+        let text = format!(
             "{}\n\n[... {gap} bytes written in the middle were not kept ...]\n\n{}",
             String::from_utf8_lossy(head),
             String::from_utf8_lossy(&tail)
-        )
+        );
+        (text, None)
     }
 
     /// Read just the requested interval and its key overlap. The archive
@@ -218,7 +220,7 @@ impl Buffer {
 
     /// A suffix for a notice or a saved preview. Include a whole key
     /// across the planned start, without going back over a read receipt.
-    fn suffix(&self, read: usize, max: usize, keys: &Redactor, eof: bool) -> (usize, Vec<u8>) {
+    fn suffix(&self, read: usize, max: usize, keys: &Redactor, eof: bool) -> (Range<usize>, Vec<u8>) {
         let floor = read.max(self.at).min(self.total);
         let from = floor.max(self.total.saturating_sub(max));
         let (base, bytes) = self.window(from, self.total, keys);
@@ -227,7 +229,9 @@ impl Buffer {
             start -= 1;
         }
         let masked = OutputMask::default().release(keys, &bytes, eof);
-        (start, masked[(start - base).min(masked.len())..].to_vec())
+        // Count stored bytes before lossy UTF-8 conversion or display trimming.
+        let bytes = &masked[(start - base).min(masked.len())..];
+        (start..start + bytes.len(), bytes.to_vec())
     }
 
     /// The next page and its receipt, measured in stored bytes.
@@ -440,11 +444,11 @@ impl Background {
         }
         let mut output = String::new();
         if end.is_some() {
-            let (at, bytes) = out.suffix(0, PREVIEW, &self.keys(), true);
+            let (range, bytes) = out.suffix(0, PREVIEW, &self.keys(), true);
             output = preview(&bytes);
-            let skip = at - out.at;
+            let skip = range.start - out.at;
             out.tail.drain(..skip);
-            out.at = at;
+            out.at = range.start;
         }
         Record {
             id: self.id().into(),
@@ -523,13 +527,13 @@ impl Background {
         self.hide.lock().unwrap().as_ref().map(|h| h.lock().unwrap().clone()).unwrap_or_default()
     }
 
-    pub(crate) fn notice(&self, read: usize, max: usize) -> (String, usize) {
+    pub(crate) fn notice(&self, read: usize, max: usize) -> (String, usize, Range<usize>) {
         let eof = self.ending().is_some();
         let out = self.out.lock().unwrap();
         let kept = out.archive.as_ref().map_or(0, Archive::kept);
         let lost = out.at.saturating_sub(read.max(kept));
-        let (_, bytes) = out.suffix(read, max, &self.keys(), eof);
-        (String::from_utf8_lossy(&bytes).into_owned(), lost)
+        let (range, bytes) = out.suffix(read, max, &self.keys(), eof);
+        (String::from_utf8_lossy(&bytes).into_owned(), lost, range)
     }
 
     fn part(&self, read: usize, max: usize) -> (String, usize, usize, usize) {
@@ -539,9 +543,10 @@ impl Background {
 
     pub(crate) fn output(&self) -> String {
         let eof = self.ending().is_some();
-        self.out.lock().unwrap().whole(&self.keys(), eof)
+        self.out.lock().unwrap().whole(&self.keys(), eof).0
     }
 
+    #[cfg(test)]
     pub(crate) fn total(&self) -> usize {
         self.out.lock().unwrap().total
     }
@@ -641,6 +646,13 @@ impl Shells {
 
     #[cfg(test)]
     pub(crate) fn fixture(self: &Arc<Self>, job: bool) -> Arc<Background> {
+        let b = self.unlisted_fixture(job);
+        self.add(&b, None);
+        b
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlisted_fixture(&self, job: bool) -> Arc<Background> {
         let work = if job {
             Work::Call {
                 cancel: CancellationToken::new(),
@@ -654,7 +666,6 @@ impl Shells {
         };
         let b = Arc::new(Background::new("work".into(), "launch", work));
         *b.hide.lock().unwrap() = self.keeps_out();
-        self.add(&b, None);
         b
     }
 
@@ -889,17 +900,13 @@ impl Shells {
         step: Option<&crate::store::Loaded>,
     ) -> String {
         let id = self.add(shell, Some(limit));
-        let (so_far, to) = {
-            let eof = shell.ending().is_some();
-            let out = shell.out.lock().unwrap();
-            let text = out.whole(&shell.keys(), eof);
-            let to = out.total.min(text.len());
-            (text, to)
-        };
-        if let Some(step) = step
-            && to <= bash::MAX_OUTPUT
+        let eof = shell.ending().is_some();
+        let (so_far, range) = shell.out.lock().unwrap().whole(&shell.keys(), eof);
+        // A middle cut leaves a gap, so the model still needs the full result.
+        if let (Some(step), Some(range)) = (step, range)
+            && so_far.len() <= bash::MAX_OUTPUT
         {
-            step.reads().read(shell.call(), &id, to, false);
+            step.reads().read(shell.call(), &id, range.end, false);
         }
         let so_far = if so_far.trim().is_empty() {
             "(no output yet)".to_owned()
@@ -1202,7 +1209,7 @@ mod tests {
         let mut out = Buffer::default();
         out.push(b"hel");
         out.push(b"lo\n");
-        assert_eq!(out.whole(&Redactor::default(), true), "hello\n");
+        assert_eq!(out.whole(&Redactor::default(), true).0, "hello\n");
         assert_eq!(out.page(0, PART, &Redactor::default(), true).0, "hello\n");
         assert!(out.page(out.total, PART, &Redactor::default(), true).0.is_empty());
     }
@@ -1226,7 +1233,7 @@ mod tests {
             out.head.len()
         );
         assert!(out.tail.capacity() <= KEEP + SLACK + 8192, "{}", out.tail.capacity());
-        let whole = out.whole(&Redactor::default(), true);
+        let whole = out.whole(&Redactor::default(), true).0;
         assert!(
             whole.starts_with("0123456789") && whole.ends_with("THE END\n") && whole.contains("were not kept"),
             "{whole}"

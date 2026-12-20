@@ -158,18 +158,19 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
         return (String::new(), note.to_owned(), read);
     }
     let max = if b.is_call() || b.is_agent() { CALL_OUTPUT } else { COMMAND_OUTPUT };
-    let (text, lost) = b.notice(read, max);
+    let (text, lost, range) = b.notice(read, max);
     let text = text.trim();
     let mut note = String::new();
     if lost > 0 {
         note.push_str(&format!("[{lost} bytes of its output that you have not read were not kept.] "));
     }
-    let preview = text.len() > max || (lost == 0 && b.total().saturating_sub(read) > max);
-    if !preview {
+    // Only a gap of unavailable bytes may precede a complete suffix.
+    // A readable archive prefix or an omitted part of the tail still needs paging.
+    if range.start == read.saturating_add(lost) {
         if text.is_empty() {
             note.push_str("It wrote nothing that you have not read.");
         }
-        return (text.to_owned(), note, b.total());
+        return (text.to_owned(), note, range.end);
     }
     (text.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.", read)
 }
