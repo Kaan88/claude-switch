@@ -427,8 +427,10 @@ fn a_custom_command_from_the_projects_claude_folder_sends_its_prompt() {
     };
     pane.drain();
     let names: Vec<_> = pane.status.commands.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect();
-    assert_eq!(names[2], ("fix", "Fix an issue (project)"));
-    assert_eq!((names[0].0, names[1].0), (MCP, SUBAGENTS));
+    assert!(names.contains(&("fix", "Fix an issue (project)")));
+    for builtin in [BTW, MCP, SUBAGENTS] {
+        assert!(names.iter().any(|(name, _)| *name == builtin), "{builtin}");
+    }
     assert!(pane.port.send(Command::Slash {
         operation: 1,
         id: "msg-1".into(),
@@ -527,7 +529,8 @@ fn subagents_show_in_the_agents_panel_ask_through_the_tab_and_open_on_their_own(
     }));
     pane.drain();
     assert_eq!(pane.status.notice.as_deref(), Some("Up to 2 subagents run at once in this tab."));
-    assert!(pane.status.commands[1].description.contains("now 2"));
+    let command_info = pane.status.commands.iter().find(|c| c.name == SUBAGENTS).expect("subagents command");
+    assert!(command_info.description.contains("now 2"));
 
     pane.send(2, "msg-1", "Greet");
     pane.until("the subagent asks", |p| !p.status.asks.is_empty());
