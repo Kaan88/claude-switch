@@ -104,7 +104,8 @@ fn a_running_turn_or_an_empty_summary_is_not_compacted() {
 
 #[test]
 fn a_compaction_refuses_a_history_extended_by_an_older_writer() {
-    use std::io::Write as _;
+    use claude_switch_agent::history::History;
+    use oi_kit_provider_types::conversation::message::Message;
 
     let dir = Dir::new("compact-two-windows");
     let file = dir.0.join("sess-1.jsonl");
@@ -115,11 +116,14 @@ fn a_compaction_refuses_a_history_extended_by_an_older_writer() {
     let basis = a.version();
     {
         // Older versions of Switch can append without taking the native writer lock.
-        let mut writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
-        for (role, content) in [("user", "second prompt"), ("assistant", "second answer")] {
-            writeln!(writer, "{}", serde_json::json!({"type": role, "message": {"role": role, "content": content}}))
-                .unwrap();
-        }
+        let foreign = dir.0.join("exchange.jsonl");
+        let (history, _) = History::open(&foreign, "sess-1", &dir.0, "sonnet").unwrap();
+        history.message(&Message::user().with_text("second prompt"), None).unwrap();
+        history.message(&Message::assistant().with_text("second answer"), None).unwrap();
+        drop(history);
+        let mut records = std::fs::File::open(foreign).unwrap();
+        let mut transcript = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        std::io::copy(&mut records, &mut transcript).unwrap();
     }
     let before = std::fs::read(&file).unwrap();
     assert!(a.compact("first summary", basis).unwrap_err().contains("session file changed"));
