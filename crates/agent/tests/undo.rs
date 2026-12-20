@@ -257,7 +257,26 @@ fn undo_can_cross_an_appended_compaction() {
 #[test]
 fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
     let dir = Dir::new("handover-undone");
-    let model = two_turns(&dir);
+    let tools = |plan, shell, name| {
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call(
+                    plan,
+                    "TodoWrite",
+                    json!({"todos":[{"status":"completed","content":format!("{name} task"),"activeForm":"Checking"}]}),
+                ),
+                Call(shell, "Bash", json!({"command":format!("echo {name}")})),
+            ],
+            Tokens::default(),
+        )
+    };
+    let model = FakeModel::start(vec![
+        tools("p1", "b1", "kept"),
+        fake::anthropic_turn(&["First."], &[], Tokens::default()),
+        tools("p2", "b2", "discarded"),
+        fake::anthropic_turn(&["Second."], &[], Tokens::default()),
+    ]);
     let (s, wake) = session(&model, &dir);
     s.send("first PROMPT_ONE");
     idle(&s, &wake);
@@ -277,6 +296,9 @@ fn a_handover_after_an_undo_leaves_out_the_undone_turn() {
             Ok(r#"{"goal":"x"}"#.into())
         })
         .unwrap();
-    assert!(markdown.contains("PROMPT_ONE") && !markdown.contains("PROMPT_TWO"), "{markdown}");
-    assert!(seen.contains("First.") && !seen.contains("Second."), "{seen}");
+    assert!(markdown.contains("PROMPT_ONE") && !markdown.contains("PROMPT_TWO"));
+    assert!(markdown.contains("kept task") && markdown.contains("echo kept"));
+    assert!(!markdown.contains("discarded"));
+    assert!(seen.contains("First.") && !seen.contains("Second."));
+    assert!(seen.contains("Tool Shell") && !seen.contains("echo kept") && !seen.contains("kept task"));
 }

@@ -1190,12 +1190,14 @@ fn oversized_native_replacement_keeps_tools_on_the_retained_branch() {
     ]});
     {
         let mut out = std::fs::OpenOptions::new().append(true).open(&session.file).unwrap();
-        write!(out, "\n{record}").unwrap();
+        // Exercise the old sorted-key form with the type after the array.
+        write!(out, "\n{{\"conversation\":{}", record["conversation"]).unwrap();
         let padding = vec![b' '; 1024 * 1024];
         for _ in 0..49 {
             out.write_all(&padding).unwrap();
         }
-        writeln!(out, "\n{}", json!({"type":"native-agent","op":"cut","before":"gone"})).unwrap();
+        writeln!(out, ",\"op\":\"replace\",\"type\":\"native-agent\"}}").unwrap();
+        writeln!(out, "{}", json!({"type":"native-agent","op":"cut","before":"gone"})).unwrap();
         writeln!(out, "{}", message("user", json!("new request"))).unwrap();
     }
     let text = Handover::read(session, "native".into())

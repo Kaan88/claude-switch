@@ -169,7 +169,9 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
                 source.seek(SeekFrom::Start(start))?;
                 let mut source = source.take(count);
                 (&mut source).take(4096).read_to_end(&mut line)?;
-                if !line.windows(14).any(|w| w == b"\"native-agent\"") {
+                // With sorted JSON keys the large conversation comes before
+                // the type. Check the parsed envelope below in either case.
+                if !line.windows(14).any(|w| w == b"\"native-agent\"" || w == b"\"conversation\"") {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "A transcript record exceeds 48 MiB"));
                 }
                 source.read_to_end(&mut line)?;
@@ -177,6 +179,7 @@ pub(crate) fn read(path: &Path, cancelled: impl Fn() -> bool, mut visit: impl Fn
             if (oversized || line.windows(14).any(|w| w == b"\"native-agent\""))
                 && let Ok(value) = serde_json::from_slice::<Value>(&line)
                 && value["type"] == "native-agent"
+                && (!oversized || value["op"] == "replace")
             {
                 if value["replacesAt"].as_u64().is_some_and(|at| at != start) {
                     continue;
