@@ -230,7 +230,7 @@ fn apply(f: &mut Fixture, change: Change) {
         }
         Change::ReplacedKey => {
             f.keys.save_at("Keys fixture A", Some(&f.origin_a), KA2).unwrap();
-            f.st.native_key_saved(&f.a_name.clone(), &f.origin_a);
+            f.st.native_key_saved(&f.a_name.clone(), &f.origin_a, KA2);
         }
         Change::ReplacedEndpoint => {
             // Remove, then add one under the same name at B's address, with its own key: as

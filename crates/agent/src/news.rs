@@ -157,9 +157,9 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
         };
         return (String::new(), note.to_owned(), read);
     }
-    let (text, lost) = b.unread(read);
-    let text = text.trim();
     let max = if b.is_call() || b.is_agent() { CALL_OUTPUT } else { COMMAND_OUTPUT };
+    let (text, lost) = b.notice(read, max);
+    let text = text.trim();
     let mut note = String::new();
     if lost > 0 {
         note.push_str(&format!("[{lost} bytes of its output that you have not read were not kept.] "));
@@ -171,8 +171,7 @@ fn result(b: &Background, read: usize) -> (String, String, usize) {
         }
         return (text.to_owned(), note, b.total());
     }
-    let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(max))..];
-    (tail.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.", read)
+    (text.to_owned(), note + "Only the end of its output is here. BashOutput gives the rest, part by part.", read)
 }
 
 /// The message about `ended`, for a running turn (`steered`) or to start one.

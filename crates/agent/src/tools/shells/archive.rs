@@ -1,6 +1,5 @@
 //! Bounded prefix on disk. The end is kept separately in the work record.
 //! Handovers link an already published file. Closed archives keep no handles.
-use crate::redact::Redactor;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +7,10 @@ use std::sync::{Arc, Mutex};
 use tempfile::NamedTempFile;
 
 pub(super) const PREVIEW: usize = 32 * 1024;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 const LIMIT: usize = 200_000_000 - PREVIEW;
 
 enum Backing {
@@ -90,6 +93,8 @@ impl Archive {
         file.seek(SeekFrom::Start(from as u64))?;
         let mut bytes = vec![0; n];
         file.read_exact(&mut bytes)?;
+        #[cfg(test)]
+        READ_BYTES.set(READ_BYTES.get() + n);
         Ok(bytes)
     }
 
@@ -109,7 +114,7 @@ impl Archive {
         }
     }
 
-    pub(crate) fn save(&self, history: &Path, name: &str, redactor: &Redactor) -> bool {
+    pub(crate) fn save(&self, history: &Path, name: &str) -> bool {
         let mut state = self.0.lock().unwrap();
         let previous = std::mem::replace(&mut state.backing, Backing::Missing);
         let publish = || -> io::Result<PathBuf> {
@@ -118,8 +123,7 @@ impl Archive {
             std::fs::create_dir_all(&dir)?;
             let dest = dir.join(id.to_string());
             match previous {
-                Backing::Writing(mut temp) => {
-                    redactor.archive(temp.as_file_mut())?;
+                Backing::Writing(temp) => {
                     temp.persist_noclobber(&dest).map_err(|e| e.error)?;
                 }
                 Backing::Saved(path) if path != dest => std::fs::hard_link(path, &dest)?,
@@ -153,7 +157,7 @@ mod tests {
         file.append_up_to(b"123456789", 8).unwrap();
         file.append_up_to(b"extra", 8).unwrap();
         assert_eq!(file.range(0, 20).unwrap(), b"first123");
-        assert!(file.save(&history, &name, &Redactor::default()));
+        assert!(file.save(&history, &name));
         let path = directory(&history).join(&name);
         assert!(matches!(file.0.lock().unwrap().backing, Backing::Saved(_)));
         let restored = Archive::open(&history, &name).unwrap();

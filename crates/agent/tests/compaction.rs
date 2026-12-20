@@ -1373,6 +1373,30 @@ fn write_reopened(
 }
 
 #[test]
+fn snapshot_masks_keys_learned_after_capture_without_rewriting_history() {
+    let dir = Dir::new("late-mask");
+    let path = dir.0.join("archive.jsonl");
+    seed_archive(&path, &dir.0, 20);
+    let model = FakeModel::start(vec![summary_reply("found current-exchange")]);
+    let config = archive_config(&dir, &model, 32_000);
+    let s = Session::open_file("archive", config.clone(), &path, Arc::new(|| {})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let snapshot = s.summary_snapshot().unwrap();
+    s.protect_key(&Secret::new("current-exchange"));
+    let data = claude_switch_core::compact::Handover::read(
+        claude_switch_core::sessions::read_transcript(&path).unwrap(),
+        "native".into(),
+    )
+    .unwrap()
+    .native(true);
+    let written = Policy::local(Default::default()).write(data, snapshot, Ok(&config), &|| false).unwrap();
+    let body = model.model_requests()[0].json().to_string();
+    assert!(body.contains("[key removed]") && !body.contains("current-exchange"));
+    assert!(written.text.contains("[key removed]") && !written.text.contains("current-exchange"));
+    assert!(std::fs::read(&path).unwrap() == before);
+}
+
+#[test]
 fn reopening_bounds_archive_requests_and_consolidates_the_checkpoint() {
     let dir = Dir::new("archive-bound");
     seed_archive(&dir.0.join("archive.jsonl"), &dir.0, 4_050);

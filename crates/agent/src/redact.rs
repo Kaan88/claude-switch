@@ -260,27 +260,25 @@ impl Redactor {
         }
     }
 
-    /// The write cursor trails the read cursor by the unresolved suffix.
-    pub(crate) fn archive(&self, file: &mut std::fs::File) -> std::io::Result<()> {
-        use std::io::{Read, Seek, SeekFrom, Write};
-        if self.is_empty() {
-            return Ok(());
+    pub(crate) fn overlap(&self) -> usize {
+        self.keys.iter().map(|k| k.expose().len()).max().unwrap_or(0)
+    }
+
+    /// Move a cut back to the beginning of a crossing match. If this
+    /// would empty the page, include the entire match instead.
+    pub(crate) fn cut(&self, bytes: &[u8], at: usize, floor: Option<usize>) -> usize {
+        let mut cut = at;
+        let mut end = at;
+        for start in (at.saturating_sub(self.overlap())..at).rev() {
+            for key in &self.keys {
+                let key = key.expose().as_bytes();
+                if start + key.len() > cut && bytes[start..].starts_with(key) {
+                    cut = start;
+                    end = end.max(start + key.len());
+                }
+            }
         }
-        let mut mask = OutputMask::default();
-        let mut buf = vec![0; 64 * 1024];
-        let len = file.metadata()?.len();
-        let (mut read, mut written) = (0, 0);
-        while read < len {
-            file.seek(SeekFrom::Start(read))?;
-            let n = (len - read).min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..n])?;
-            read += n as u64;
-            let ready = mask.release(self, &buf[..n], read == len);
-            file.seek(SeekFrom::Start(written))?;
-            file.write_all(&ready)?;
-            written += ready.len() as u64;
-        }
-        Ok(())
+        if floor.is_some_and(|from| cut <= from) { end } else { cut }
     }
 
     /// A Debug-formatted error may contain the escaped spelling of the key.
@@ -324,24 +322,6 @@ impl Redactor {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn redaction_across_archive_chunks_preserves_ranges() {
-        let r = Redactor::new(&Secret::new("redact-m")).and(&Secret::new("redact-me"));
-        let source = format!("{}redact-meend", "x".repeat(65533));
-        use std::io::{Read, Seek, Write};
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(source.as_bytes()).unwrap();
-        r.archive(&mut file).unwrap();
-        file.rewind().unwrap();
-        let mut out = Vec::new();
-        file.read_to_end(&mut out).unwrap();
-        assert_eq!(out.len(), source.len());
-        assert!(out.ends_with(b"*********end"));
-        let mut preview = source;
-        r.output(&mut preview);
-        assert_eq!(preview.as_bytes(), out);
-    }
 
     #[test]
     fn the_key_goes_and_the_shape_stays() {

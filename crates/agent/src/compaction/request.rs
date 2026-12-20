@@ -34,7 +34,7 @@ struct State {
 pub(crate) struct Capture {
     /// The client each request goes through, and the summary written from what it kept.
     pub client: Arc<Client>,
-    used: Arc<Mutex<crate::redact::Redactor>>,
+    pub(super) used: Arc<Mutex<crate::redact::Redactor>>,
     state: Mutex<State>,
 }
 

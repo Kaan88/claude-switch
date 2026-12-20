@@ -186,15 +186,17 @@ impl Running {
         self.used.lock().unwrap().clone()
     }
 
-    fn evidence(data: Handover, config: &Config, redact: Redactor, background: bool) -> Handover {
+    fn evidence(data: Handover, config: &Config, used: Arc<std::sync::Mutex<Redactor>>, background: bool) -> Handover {
         let (budget, cancel) = config.summary.clone().expect("running writer");
         let limit = config.max_turns;
-        data.native(true).with_parts(background, move |s| redact.text(s).into_owned()).before_request(move || {
-            if cancel.is_cancelled() {
-                return Err("Stopped.".into());
-            }
-            if background { budget.background_call(limit) } else { Ok(()) }
-        })
+        data.native(true).with_parts(background, move |s| used.lock().unwrap().text(s).into_owned()).before_request(
+            move || {
+                if cancel.is_cancelled() {
+                    return Err("Stopped.".into());
+                }
+                if background { budget.background_call(limit) } else { Ok(()) }
+            },
+        )
     }
 
     // Check only after substantial growth. Reading, filtering, consent,
@@ -222,8 +224,8 @@ impl Running {
         let (file, policy, cancel, progress) =
             (self.file.clone(), self.policy.clone(), self.cancel.clone(), self.progress.clone());
         let budget = self.budget.clone();
-        let redact = self.redactor();
-        let source = Snapshot::new(&config, conversation.clone(), Some(capture), redact.clone());
+        let used = self.used.clone();
+        let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor());
         let task = tokio::task::spawn_blocking(move || {
             let stopped = || cancel.is_cancelled() || progress.closed.load(Ordering::Acquire);
             if !stopped()
@@ -231,7 +233,7 @@ impl Running {
                 && let Ok(data) = Handover::read_cancel(session, "native".into(), stopped)
                 && !stopped()
             {
-                let data = Self::evidence(data, &config, redact, true);
+                let data = Self::evidence(data, &config, used, true);
                 if policy.prepares_parts() && policy.write(data, source, Ok(&config), &stopped).is_err() && !stopped() {
                     // Never turn a failing background writer into a retry loop.
                     // Foreground compaction still has its normal retry.
@@ -254,8 +256,8 @@ impl Running {
             }
             let (config, capture) = self.writer_config().map_err(anyhow::Error::msg)?;
             let (file, policy, cancel) = (self.file.clone(), self.policy.clone(), self.cancel.clone());
-            let redact = self.redactor();
-            let source = Snapshot::new(&config, conversation.clone(), Some(capture), redact.clone());
+            let used = self.used.clone();
+            let source = Snapshot::new(&config, conversation.clone(), Some(capture), self.redactor());
             let result = tokio::task::spawn_blocking(move || {
                 let stopped = || cancel.is_cancelled();
                 let session = claude_switch_core::sessions::read_transcript(&file)
@@ -264,7 +266,7 @@ impl Running {
                 if stopped() {
                     return Err("Stopped.".into());
                 }
-                let data = Self::evidence(data, &config, redact, false);
+                let data = Self::evidence(data, &config, used, false);
                 policy.write(data, source, Ok(&config), &stopped)
             })
             .await;

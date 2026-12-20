@@ -80,6 +80,14 @@ impl Snapshot {
         Self { owner: owner.clone(), history, capture, redact }
     }
 
+    fn redactor(&self) -> Redactor {
+        let mut redact = self.redact.clone();
+        if let Some(capture) = &self.capture {
+            redact.also(&capture.used.lock().unwrap());
+        }
+        redact
+    }
+
     fn matches(&self, writer: &Config) -> bool {
         same_destination(&self.owner, writer)
     }
@@ -145,7 +153,7 @@ impl Evidence {
         } else {
             usize::MAX
         };
-        let redact = &self.source.redact;
+        let redact = self.source.redactor();
         let (text, archived_findings) = findings::carry(
             &redact.text(&text),
             &redact.text(&self.previous_checkpoint()),
@@ -166,7 +174,7 @@ impl Evidence {
     ) -> Result<String, String> {
         if !self.source.matches(writer) {
             let budget = super::Policy::local_part_chars(writer).saturating_sub(256);
-            let redact = self.source.redact.clone().and(&writer.api_key);
+            let redact = self.source.redactor().and(&writer.api_key);
             return self.public.make(&redact.text(focus), budget, |input| {
                 send(writer, &redact.text(input)).map(|answer| redact.debug_text(&answer))
             });
@@ -183,7 +191,7 @@ impl Evidence {
         }
         let capture = self.source.capture.as_ref().ok_or("The tab's summary client is unavailable.")?;
         // Every key the session used, and the writer's own.
-        let redact = self.source.redact.clone().and(&writer.api_key);
+        let redact = self.source.redactor().and(&writer.api_key);
         let focus = redact.text(focus);
         let focus = excerpt(&focus, 512);
         let prompt = redact.debug_text(&format!(

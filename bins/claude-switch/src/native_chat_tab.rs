@@ -728,12 +728,15 @@ impl AppState {
             .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
     }
 
-    pub(crate) fn native_key_saved(&self, name: &str, origin: &str) {
+    pub(crate) fn native_key_saved(&self, name: &str, origin: &str, key: &str) {
         for live in self.native_lives.values() {
             if let (Some(endpoint), Some(changed)) = (&live.endpoint, &live.key_changed)
                 && endpoint.secret() == name
                 && claude_switch_agent::providers::origin(&endpoint.base_url).as_deref() == Some(origin)
             {
+                if let Some(session) = live.meter.session() {
+                    session.protect_key(&claude_switch_agent::Secret::new(key));
+                }
                 changed.store(true, Ordering::Release);
             }
         }
@@ -779,7 +782,7 @@ impl AppState {
             let crate::source::Source::Real(roots) = &self.source else { unreachable!("not a demo") };
             keys::loader(roots, &endpoint)
         });
-        let mut config = if saved_key && self.native_page.key_is_changing(&endpoint.secret()) {
+        let mut config = if saved_key {
             check_endpoint_address(&endpoint)?;
             agent_config_at(&endpoint, String::new(), &native.model, native.effort.as_deref())
         } else {
@@ -1090,12 +1093,11 @@ impl AppState {
             let data =
                 claude_switch_core::compact::Handover::read_cancel(session, "native".into(), || cancel.cancelled())
                     .map_err(|e| format!("The conversation's file could not be read: {e}"))?;
-            let mut redact = owner.redactor();
             if let Ok(config) = &own {
-                redact.add(&config.api_key);
+                owner.protect_key(&config.api_key);
             }
-            let data = data.native(in_place).with_parts(false, move |s| redact.text(s).into_owned());
             let snapshot = owner.summary_snapshot()?;
+            let data = data.native(in_place).with_parts(false, move |s| owner.redactor().text(s).into_owned());
             writer.write(data, snapshot, own.as_ref().map_err(String::as_str), &|| cancel.cancelled())
         })
         .map_err(|e| e.to_string())?;
