@@ -41,13 +41,33 @@ impl Rng {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
+/// A folder for the test, removed with it: keep the guard, and declare it before what opens files there.
+fn scratch(name: &str) -> (PathBuf, crate::testing::Scratch) {
     let scratch = crate::testing::Scratch::created(&format!("cs-native-live-{name}"));
     let dir = scratch.join("work");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("notes.txt"), "a line of notes\nanother line\n").unwrap();
-    std::mem::forget(scratch);
-    dir
+    (dir, scratch)
+}
+
+/// The session's configuration over `dir`, on the scripted gateway.
+fn config_in(model: &FakeModel, dir: &Path) -> Config {
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.system_prompt = "Test.".into();
+    config.claude_home = None;
+    config
+}
+
+/// The pane's port over `session`, as a tab opens it: pages of two prompts, so Earlier comes into it.
+fn port_of(session: Session, wake: Wake) -> NativePort {
+    port_paged(session, wake, 2)
+}
+
+/// The same with pages of `page` prompts.
+fn port_paged(session: Session, wake: Wake, page: usize) -> NativePort {
+    let model = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    NativePort::new(session, model, Some(200_000), Default::default(), wake).with_home(None).with_page(page)
 }
 
 /// A port over a saved session or a new one, with pages of two prompts so Earlier comes into it.
@@ -57,19 +77,13 @@ fn open(model: &FakeModel, dir: &Path, file: Option<&Path>) -> (NativePort, mpsc
     let wake: Wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
-    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
-    config.cwd = dir.to_path_buf();
-    config.system_prompt = "Test.".into();
-    config.claude_home = None;
+    let config = config_in(model, dir);
     let session = match file {
         Some(file) => Session::open_file("native-live", config, file, wake.clone()),
         None => Session::open("native-live", config, Default::default(), wake.clone()),
     }
     .unwrap();
-    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
-    let port =
-        NativePort::new(session, model_ref, Some(200_000), Default::default(), wake).with_home(None).with_page(2);
-    (port, woke)
+    (port_of(session, wake), woke)
 }
 
 /// What the pane keeps of the updates, as the window's tests do.
@@ -230,7 +244,7 @@ fn script(rng: &mut Rng, gates: &mut Vec<mpsc::Sender<()>>, dir: &Path, calls: u
 /// end the screen is what a tab opened on the saved session shows.
 #[test]
 fn streamed_pieces_update_as_a_whole_rebuild_would_over_a_random_sequence() {
-    let dir = scratch("random");
+    let (dir, _folder) = scratch("random");
     let file = dir.join("native-live.jsonl");
     let mut rng = Rng(0x51ED_270B_C4A1_3F85);
     let mut gates = Vec::new();
@@ -364,13 +378,6 @@ fn streamed_pieces_update_as_a_whole_rebuild_would_over_a_random_sequence() {
         assert!(port.send(Command::RevertClear { expected, restore_files: false }));
     }
     assert!(port.send(Command::ViewChild(None)));
-    {
-        // Pieces the driver made up for turns that failed stay on screen by design (`lost.rs`):
-        // they are the driver's, not the saved session's.
-        let mut inner = port.inner.lock().unwrap();
-        inner.lost.clear();
-        inner.built = inner.built.map(|_| u64::MAX);
-    }
     while woke.recv_timeout(Duration::from_millis(150)).is_ok() {
         shown.take(port.drain());
     }
@@ -431,7 +438,7 @@ fn streamed_pieces_update_as_a_whole_rebuild_would_over_a_random_sequence() {
 /// made thousands.
 #[test]
 fn a_streamed_piece_copies_nothing_of_the_conversation() {
-    let dir = scratch("pieces");
+    let (dir, _folder) = scratch("pieces");
     let file = dir.join("long.jsonl");
     claude_switch_agent::fixture::write(
         &file,
@@ -484,7 +491,14 @@ fn settle(port: &NativePort, woke: &mpsc::Receiver<()>, shown: &mut Shown) {
         shown.take(port.drain());
         let state = read(port);
         assert!(Instant::now() < deadline, "the tab did not settle: {:?}", state.run);
-        assert!(state.asks.is_empty(), "a turn asked, which this test does not answer");
+        // Every ask is let once, as a user would who wants the turn over.
+        for ask in state.asks.clone() {
+            let command = match ask {
+                Ask::Permission(p) => Command::Permission { key: p.key, decision: Decision::Once, message: None },
+                Ask::Form(f) => Command::FormCancel { key: f.key },
+            };
+            assert!(port.send(command));
+        }
         if state.run == RunState::Idle {
             match woke.recv_timeout(Duration::from_millis(150)) {
                 Ok(()) => continue,
@@ -508,18 +522,68 @@ fn screen(shown: &Shown) -> Vec<String> {
         .collect()
 }
 
+/// One model message under an id of its own: the scripted gateway names every message the same,
+/// and the port tells a streamed piece from a stored one by the id.
+fn named(id: &str, reply: Reply) -> Reply {
+    let rename = |chunks: Vec<(Duration, String)>| {
+        chunks.into_iter().map(|(delay, event)| (delay, event.replace("msg_01fake", id))).collect()
+    };
+    match reply {
+        Reply::Sse(chunks) => Reply::Sse(rename(chunks)),
+        Reply::SseCut(chunks) => Reply::SseCut(rename(chunks)),
+        other => other,
+    }
+}
+
+/// The gateway's pieces of `text`, then the connection gone: what a turn streams when its call
+/// fails mid-answer.
+fn cut(id: &str, text: &[&str]) -> Reply {
+    let Reply::Sse(chunks) = named(id, fake::anthropic_turn(text, &[], Tokens::default())) else { panic!("a stream") };
+    let last = chunks.iter().rposition(|(_, event)| event.contains("text_delta")).unwrap();
+    Reply::SseCut(chunks[..=last].to_vec())
+}
+
+/// The same reply, its pieces a while apart: time to stop it on the way.
+fn slow(reply: Reply) -> Reply {
+    match reply {
+        Reply::Sse(chunks) => Reply::Sse(
+            chunks
+                .into_iter()
+                .map(|(delay, event)| {
+                    (if event.contains("text_delta") { Duration::from_millis(60) } else { delay }, event)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; copy it if you need it.";
+
 /// A turn that fails before saving what it streamed: its pieces are the model's text only on
-/// screen, so they stay there, after the message they followed, through the turns after them,
-/// and the notice says they were not saved. A turn that ends any other way saved what it
-/// streamed, and what the conversation does not hold of it leaves the screen with the turn.
+/// screen, so they stay there, after the message they followed, through the turns after them and
+/// in a pane opened on the session again, and the notice says so. They go when their anchor is
+/// undone, and the notice with them. Text the conversation stored is not kept, though the turn
+/// failed; and what a turn that ended well streamed and the conversation does not hold leaves the
+/// screen with the turn.
 #[test]
 fn the_pieces_of_a_failed_turn_stay_on_screen_and_the_notice_says_so() {
-    let dir = scratch("unsaved");
+    let (dir, _folder) = scratch("unsaved");
+    let file = dir.join("unsaved.jsonl");
     let model = FakeModel::start(vec![
-        fake::anthropic_turn(&["First answer."], &[], Tokens::default()),
-        fake::anthropic_turn(&["Second answer."], &[], Tokens::default()),
+        named("m1", fake::anthropic_turn(&["First answer."], &[], Tokens::default())),
+        // The session's one request for a title, after the first turn that ended well.
+        fake::anthropic_turn(&["Two prompts"], &[], Tokens::default()),
+        named("m2", fake::anthropic_turn(&["Second answer."], &[], Tokens::default())),
     ]);
-    let (port, woke) = open(&model, &dir, None);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let session = Session::open_file("native-live", config_in(&model, &dir), &file, wake.clone()).unwrap();
+    // Pages of eight prompts: every turn of the test stays on the page.
+    let mut port = port_paged(session, wake.clone(), 8);
     let mut shown = Shown::default();
     let send = |port: &NativePort, id: &str, text: &str| {
         assert!(port.send(Command::Send {
@@ -530,31 +594,119 @@ fn the_pieces_of_a_failed_turn_stay_on_screen_and_the_notice_says_so() {
     };
     send(&port, "one", "First prompt");
     settle(&port, &woke, &mut shown);
-    assert_eq!(screen(&shown), ["First", "First answer."], "a turn that ended well");
+    send(&port, "two", "Second prompt");
+    settle(&port, &woke, &mut shown);
+    assert_eq!(screen(&shown), ["First", "First answer.", "Second", "Second answer."], "turns that ended well");
+    let anchor = port.inner.lock().unwrap().session.last_stored_id().unwrap();
 
-    // The gateway's pieces of an answer, then the turn's end: it could not save the answer.
+    // A turn that fails before saving what it streamed: its pieces are on their way, and the
+    // session says they are not in the conversation.
     {
         let mut inner = port.inner.lock().unwrap();
         for text in ["Half an ", "answer."] {
-            inner.event(Event::Text { message: "msg_unsaved".into(), text: text.into() });
+            inner.event(Event::Text { message: "m3".into(), text: text.into() });
         }
-        inner.event(Event::Idle(End::Failed {
-            kind: Failure::Other,
-            message: "Could not save the answer: the disk is full.".into(),
-        }));
+        inner.session.say_streamed_saved(false);
+        inner.event(Event::Idle(End::Failed { kind: Failure::Other, message: "The gateway hiccuped.".into() }));
     }
     settle(&port, &woke, &mut shown);
-    assert_eq!(screen(&shown), ["First", "First answer.", "Half an answer."], "the failed turn's text stays");
-    let notice = port.inner.lock().unwrap().status.notice.clone();
-    assert!(
-        notice.as_deref().is_some_and(|n| n.starts_with("Could not save the answer") && n.contains("it was not saved")),
-        "the notice says the text was not saved: {notice:?}"
+    assert_eq!(
+        screen(&shown),
+        ["First", "First answer.", "Second", "Second answer.", "Half an answer."],
+        "the failed turn's text stays after the message it followed"
     );
+    let notice = port.inner.lock().unwrap().status.notice.clone();
+    assert_eq!(
+        notice.as_deref(),
+        Some("Not saved: what the model wrote is still on screen; copy it if you need it. The gateway hiccuped."),
+        "the notice starts with Not saved and the advice, then the error"
+    );
+    let (pieces, kept_notice) = port.inner.lock().unwrap().session.unsaved();
+    assert_eq!(
+        pieces.iter().map(|p| (p.id.as_str(), p.text.as_str())).collect::<Vec<_>>(),
+        [("m3", "Half an answer.")]
+    );
+    assert_eq!(pieces[0].anchor, anchor, "anchored to the message it followed");
+    assert_eq!(kept_notice, notice, "the session keeps the notice with the pieces");
+
+    // A pane opened on the session again, as a queued model switch makes one: the text and its
+    // notice come along.
+    let fresh = port.inner.lock().unwrap().session.reopen_file(config_in(&model, &dir), wake.clone()).unwrap();
+    let again = port_paged(fresh, wake.clone(), 8);
+    assert_eq!(again.inner.lock().unwrap().status.notice, notice, "the notice comes along");
+    let mut reopened = Shown::default();
+    reopened.take(again.drain());
+    assert_eq!(reopened.items, port.inner.lock().unwrap().items, "the text comes along, where it was");
+    // From here on it is the new pane's session, as in a tab after its switch.
+    port = again;
 
     // A turn after it: the text stays where it was written, before the new prompt.
-    send(&port, "two", "Second prompt");
+    model.push(named("m4", fake::anthropic_turn(&["Third answer."], &[], Tokens::default())));
+    send(&port, "three", "Third prompt");
     settle(&port, &woke, &mut shown);
-    assert_eq!(screen(&shown), ["First", "First answer.", "Half an answer.", "Second", "Second answer."]);
+    assert_eq!(
+        screen(&shown),
+        ["First", "First answer.", "Second", "Second answer.", "Half an answer.", "Third", "Third answer."]
+    );
+
+    // Undo to the prompt of the turn it answered. Staged, the text is hidden with the turn;
+    // committed, it is gone, and the notice with it.
+    let second = shown
+        .items
+        .values()
+        .find_map(|item| match &item.kind {
+            ItemKind::Prompt { text, uuid: Some(uuid), .. } if text == "Second prompt" => Some(uuid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(port.send(Command::RevertStage { message_id: second, files: false }));
+    settle(&port, &woke, &mut shown);
+    assert_eq!(screen(&shown), ["First", "First answer."], "hidden with the undone turn");
+    model.push(named("m5", fake::anthropic_turn(&["After the undo."], &[], Tokens::default())));
+    let expected = read(&port).revert.expect("staged");
+    assert!(port.send(Command::SendCommitRevert {
+        operation: 0,
+        id: "four".into(),
+        text: PromptText { full: "After the undo".into(), ..Default::default() },
+        expected,
+    }));
+    settle(&port, &woke, &mut shown);
+    assert_eq!(screen(&shown), ["First", "First answer.", "After", "After the undo."], "gone with its anchor");
+    {
+        let inner = port.inner.lock().unwrap();
+        assert!(!inner.session.has_unsaved() && inner.session.unsaved_notice().is_none());
+        assert!(!inner.status.notice.as_deref().is_some_and(|n| n.starts_with(NOT_SAVED)), "the notice went with it");
+    }
+
+    // Text, a tool call, then the next call fails before the window drains: the text is stored,
+    // so it is shown once and not called unsaved.
+    model.push(named(
+        "m6",
+        fake::anthropic_turn(
+            &["Saved text."],
+            &[Call("c1", "Read", json!({"file_path": "notes.txt"}))],
+            Tokens::default(),
+        ),
+    ));
+    model.push(fake::error(true, 400, "invalid_request_error", "Bad request."));
+    send(&port, "five", "Fifth prompt");
+    {
+        let inner = port.inner.lock().unwrap();
+        let session = inner.session.clone();
+        let until = Instant::now() + Duration::from_secs(30);
+        while session.is_running() {
+            assert!(Instant::now() < until, "the turn did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    settle(&port, &woke, &mut shown);
+    let texts = screen(&shown);
+    assert_eq!(texts.iter().filter(|text| *text == "Saved text.").count(), 1, "{texts:?}");
+    let notice = port.inner.lock().unwrap().status.notice.clone();
+    assert!(
+        !notice.as_deref().is_some_and(|n| n.starts_with(NOT_SAVED)),
+        "stored text is not called unsaved: {notice:?}"
+    );
 
     // Pieces a turn that ended well did not save (the model's message replaced them): they leave.
     {
@@ -563,5 +715,306 @@ fn the_pieces_of_a_failed_turn_stay_on_screen_and_the_notice_says_so() {
         inner.event(Event::Idle(End::Done));
     }
     settle(&port, &woke, &mut shown);
-    assert_eq!(screen(&shown), ["First", "First answer.", "Half an answer.", "Second", "Second answer."]);
+    assert_eq!(screen(&shown), texts, "nothing was kept, nothing stays");
+}
+
+/// One turn of the property test's plan.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// A whole answer.
+    Whole,
+    /// Pieces, then the connection gone, and the call again refused: nothing is saved.
+    Cut,
+    /// Text with a tool call, then the next call fails: the text is stored, the turn fails.
+    ToolThenFail,
+    /// Pieces a while apart, stopped on the way: what was streamed is saved.
+    Stopped,
+    /// A subagent's call, then an answer: a child to show.
+    Child,
+}
+
+impl Turn {
+    /// The gateway's replies for the turn; `id` is the answer's.
+    fn replies(self, id: &str) -> Vec<Reply> {
+        let pieces = ["one ", "two ", "three "];
+        // Refused for good: a 400 is not tried again, so the script stays aligned with the turns.
+        let refused = || fake::error(true, 400, "invalid_request_error", "Bad request.");
+        match self {
+            Turn::Whole => vec![named(id, fake::anthropic_turn(&pieces, &[], Tokens::default()))],
+            Turn::Cut => vec![cut(id, &pieces), refused()],
+            Turn::ToolThenFail => vec![
+                named(
+                    id,
+                    fake::anthropic_turn(
+                        &pieces,
+                        &[Call("c1", "Read", json!({"file_path": "notes.txt"}))],
+                        Tokens::default(),
+                    ),
+                ),
+                refused(),
+            ],
+            Turn::Stopped => vec![slow(named(id, fake::anthropic_turn(&pieces, &[], Tokens::default())))],
+            Turn::Child => vec![
+                named(
+                    id,
+                    fake::anthropic_turn(
+                        &[],
+                        &[Call(
+                            "c1",
+                            "Task",
+                            json!({"description": "Say hi", "prompt": "run the greeting", "model": "haiku"}),
+                        )],
+                        Tokens::default(),
+                    ),
+                ),
+                named(&format!("{id}-hi"), fake::anthropic_turn(&["Hi from the child."], &[], Tokens::default())),
+                named(&format!("{id}-end"), fake::anthropic_turn(&["The child said hi."], &[], Tokens::default())),
+            ],
+        }
+    }
+}
+
+/// What is done once the turn is over.
+#[derive(Clone, Copy)]
+enum After {
+    Nothing,
+    /// An undo to one of the prompts, staged.
+    Stage,
+    /// The staged undo, if any, dropped.
+    Unstage,
+    /// A staged undo made final, with a new prompt: the conversation loses what follows.
+    Commit,
+    /// A pane opened on the session again.
+    Switch,
+    /// A subagent's conversation shown and left again, if there is one.
+    View,
+}
+
+/// What is on screen, in order, after a step: the pane's screen is the port's, a whole rebuild
+/// from nothing is the same screen, and, on the tab's own conversation, every kept piece is on
+/// screen once, right after its anchor, or hidden with it; none of them is stored; no stored
+/// text is kept; and the notice is there exactly while a piece is.
+fn check(port: &NativePort, shown: &mut Shown, step: usize, own_conversation: bool) {
+    // The pane's screen, brought to it update by update, is the port's.
+    let before = port.inner.lock().unwrap().items.clone();
+    assert_eq!(shown.items, before, "step {step}: the pane's screen is the port's");
+    // A whole rebuild from nothing gives the same screen.
+    let mut rebuilt = Shown::default();
+    {
+        let mut inner = port.inner.lock().unwrap();
+        inner.built = None;
+        inner.kept.away();
+    }
+    rebuilt.take(port.drain());
+    let inner = port.inner.lock().unwrap();
+    assert_eq!(rebuilt.resets, 1, "step {step}: the rebuild is one reset");
+    assert_eq!(rebuilt.items, before, "step {step}: a whole rebuild from nothing is the same screen");
+    assert_eq!(inner.items, before, "step {step}: the port keeps that screen");
+    if !own_conversation {
+        return;
+    }
+    let (pieces, notice) = inner.session.unsaved();
+    assert_eq!(notice.is_some(), !pieces.is_empty(), "step {step}: the notice is there exactly while a piece is");
+    assert_eq!(
+        inner.status.notice.as_deref().is_some_and(|n| n.starts_with(NOT_SAVED)),
+        !pieces.is_empty(),
+        "step {step}: the tab's notice says so exactly while a piece is kept: {:?}",
+        inner.status.notice
+    );
+    let conversation = inner.session.shown();
+    let cutoff = conversation
+        .iter()
+        .filter(|s| matches!(s.kind, ShownKind::Prompt(_)))
+        .rev()
+        .nth(inner.pages * inner.page - 1)
+        .map_or(0, |s| s.message);
+    let undone = inner.status.revert.as_ref().and_then(|r| {
+        conversation.iter().find(|s| s.message_id.as_deref() == Some(r.message_id.as_str())).map(|s| s.message)
+    });
+    for piece in &pieces {
+        assert!(
+            inner.session.unstored(std::slice::from_ref(&piece.id)) == [piece.id.clone()],
+            "step {step}: a kept piece is not stored"
+        );
+        assert!(
+            inner.session.unstored(std::slice::from_ref(&piece.anchor)).is_empty(),
+            "step {step}: its anchor is stored"
+        );
+        let (message, blocks) = conversation
+            .iter()
+            .filter(|s| s.message_id.as_deref() == Some(piece.anchor.as_str()))
+            .fold((0, 0), |(_, blocks), s| (s.message, blocks.max(s.block + 1)));
+        let hidden = message < cutoff || undone.is_some_and(|from| message >= from);
+        let on_screen: Vec<ItemId> = inner
+            .items
+            .iter()
+            .filter(|(_, item)| match &item.kind {
+                ItemKind::Assistant { markdown, thought: false } => markdown == &piece.text && !piece.thought,
+                ItemKind::Notice { kind: NoticeKind::Thought, text } => text == &piece.text && piece.thought,
+                _ => false,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if hidden {
+            assert!(on_screen.is_empty(), "step {step}: hidden with its anchor: {piece:?}");
+        } else {
+            assert_eq!(
+                on_screen,
+                [ItemId { offset: message as u64, block: blocks }],
+                "step {step}: once, after its anchor: {piece:?}"
+            );
+        }
+    }
+}
+
+/// Over random orders of pieces, stored text, tool calls, failure, Stop, undo, a pane switch and
+/// a subagent's view, the screen the pane is brought to step by step is the one a whole rebuild
+/// from nothing gives, and what a turn streamed unsaved is kept where it belongs and nowhere else.
+#[test]
+fn pieces_and_ends_in_random_orders_keep_what_was_not_saved_where_it_belongs() {
+    let (dir, _folder) = scratch("orders");
+    let file = dir.join("orders.jsonl");
+    let mut rng = Rng(0x2026_1220_4157_0001);
+    let plan: Vec<(Turn, bool, bool, After)> = (0..28)
+        .scan(false, |child, n| {
+            // The first turn ends well: the session's one request for a title follows it.
+            let turn = if n == 0 {
+                Turn::Whole
+            } else {
+                match rng.below(10) {
+                    0..=3 => Turn::Whole,
+                    4..=5 => Turn::Cut,
+                    6..=7 => Turn::ToolThenFail,
+                    8 => Turn::Stopped,
+                    _ => Turn::Child,
+                }
+            };
+            *child |= matches!(turn, Turn::Child);
+            let after = match rng.below(10) {
+                0..=4 => After::Nothing,
+                5 => After::Stage,
+                6 => After::Unstage,
+                7 => After::Commit,
+                8 => After::Switch,
+                _ if *child && n > 0 => After::View,
+                _ => After::Nothing,
+            };
+            Some((turn, rng.maybe(50), rng.maybe(40), after))
+        })
+        .collect();
+    let script: Vec<Reply> = std::iter::once(fake::anthropic_turn(&["Many turns"], &[], Tokens::default()))
+        // The session's one request for a title, after the first turn, which ends well.
+        .chain(plan.iter().enumerate().flat_map(|(n, (turn, _, _, after))| {
+            let mut replies = turn.replies(&format!("m{n}"));
+            if matches!(after, After::Commit) {
+                replies.extend(Turn::Whole.replies(&format!("m{n}-again")));
+            }
+            replies
+        }))
+        .collect();
+    let model = FakeModel::start(script);
+    model.set_recording(false);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let session = Session::open_file("native-live", config_in(&model, &dir), &file, wake.clone()).unwrap();
+    let mut port = port_of(session, wake.clone());
+    let mut shown = Shown::default();
+    let mut step = 0;
+    for (n, (turn, made_up, on_the_way, after)) in plan.iter().enumerate() {
+        let id = format!("m{n}");
+        assert!(port.send(Command::Send {
+            operation: 0,
+            id: format!("p{n}"),
+            text: PromptText { full: format!("Prompt {n}"), ..Default::default() }
+        }));
+        if *made_up {
+            // Pieces of the answer, as the gateway sends them before the window drains.
+            let mut inner = port.inner.lock().unwrap();
+            for text in ["made ", "up "] {
+                inner.event(Event::Text { message: id.clone(), text: text.into() });
+            }
+        }
+        if matches!(turn, Turn::Stopped) {
+            std::thread::sleep(Duration::from_millis(90));
+            assert!(port.send(Command::Stop));
+        }
+        if *on_the_way {
+            std::thread::sleep(Duration::from_millis(5));
+            shown.take(port.drain());
+        }
+        settle(&port, &woke, &mut shown);
+        step += 1;
+        check(&port, &mut shown, step, true);
+        match after {
+            After::Nothing => {}
+            After::Stage => {
+                let prompts = read(&port).prompts;
+                if !prompts.is_empty() {
+                    let prompt = rng.pick(&prompts).clone();
+                    assert!(port.send(Command::RevertStage { message_id: prompt, files: false }));
+                    settle(&port, &woke, &mut shown);
+                    step += 1;
+                    check(&port, &mut shown, step, true);
+                }
+            }
+            After::Unstage => {
+                if let Some(expected) = read(&port).revert {
+                    assert!(port.send(Command::RevertClear { expected, restore_files: false }));
+                    settle(&port, &woke, &mut shown);
+                    step += 1;
+                    check(&port, &mut shown, step, true);
+                }
+            }
+            After::Commit => {
+                if read(&port).revert.is_none() && !read(&port).prompts.is_empty() {
+                    let prompt = rng.pick(&read(&port).prompts).clone();
+                    assert!(port.send(Command::RevertStage { message_id: prompt, files: false }));
+                    settle(&port, &woke, &mut shown);
+                    step += 1;
+                    check(&port, &mut shown, step, true);
+                }
+                if let Some(expected) = read(&port).revert {
+                    assert!(port.send(Command::SendCommitRevert {
+                        operation: 0,
+                        id: format!("c{n}"),
+                        text: PromptText { full: format!("After the undo {n}"), ..Default::default() },
+                        expected,
+                    }));
+                    settle(&port, &woke, &mut shown);
+                    step += 1;
+                    check(&port, &mut shown, step, true);
+                }
+            }
+            After::Switch => {
+                // Not while a turn runs: the switch waits for it, as the window's does.
+                let fresh =
+                    port.inner.lock().unwrap().session.reopen_file(config_in(&model, &dir), wake.clone()).unwrap();
+                port = port_of(fresh, wake.clone());
+                let notice = port.inner.lock().unwrap().status.notice.clone();
+                let kept = port.inner.lock().unwrap().session.unsaved_notice();
+                assert!(kept.is_none() || kept == notice, "step {step}: the notice comes along: {notice:?}");
+                settle(&port, &woke, &mut shown);
+                step += 1;
+                check(&port, &mut shown, step, true);
+            }
+            After::View => {
+                let children = read(&port).children;
+                if !children.is_empty() {
+                    let child = rng.pick(&children).clone();
+                    assert!(port.send(Command::ViewChild(Some(child))));
+                    settle(&port, &woke, &mut shown);
+                    step += 1;
+                    check(&port, &mut shown, step, false);
+                    assert!(port.send(Command::ViewChild(None)));
+                    settle(&port, &woke, &mut shown);
+                    step += 1;
+                    check(&port, &mut shown, step, true);
+                }
+            }
+        }
+    }
+    assert!(step >= 28, "{step} steps");
 }

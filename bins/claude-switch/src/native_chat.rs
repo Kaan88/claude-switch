@@ -33,13 +33,15 @@ use claude_switch_agent::undo::{FileChange, Staged};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod kept;
 mod live;
-mod lost;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
 pub type Summarized = Result<(String, u64), String>;
 const CONTEXT_FULL: &str = "The conversation no longer fits the model. Hand it over to a new tab.";
+/// What the tab says of a turn's text that is on screen and in no file: the advice first, the error after it.
+const NOT_SAVED: &str = "Not saved: what the model wrote is still on screen; copy it if you need it.";
 #[derive(Debug)]
 pub enum CompactionOutcome {
     Applied,
@@ -160,12 +162,16 @@ struct Inner {
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
+    /// Whether a turn ran at the last whole build: a call with no result is running or failed by it,
+    /// so the end of a turn builds again though nothing else moved.
+    built_running: bool,
     /// What the last full build found, for the streamed pieces meanwhile (`live`).
     kept: live::Kept,
     /// Pieces streamed but not yet in the stored conversation: message id, text, reasoning.
     live: Vec<(String, String, bool)>,
-    /// The pieces of turns that failed before saving them, kept on screen (`lost.rs`).
-    lost: Vec<lost::Lost>,
+    /// The tool calls shown as running, newest first: read from the items at each whole build,
+    /// not looked for again at every drain.
+    running: Vec<Step>,
     /// Sent messages not in the conversation yet, oldest first, with their text.
     waiting: BTreeMap<String, (String, PromptText)>,
     /// Updates that go out before the next items and status (text put back).
@@ -276,6 +282,9 @@ impl NativePort {
         };
         status.title = session.title();
         status.notice = session.writer_status().err();
+        if let Some(notice) = session.unsaved_notice() {
+            status.notice = Some(notice);
+        }
         status.revert = session.staged().map(|s| revert_info(&s, session.cwd(), 0));
         status.client_commands = Some(CLIENT_COMMANDS);
         status.panels.context.limit = context_window;
@@ -287,9 +296,10 @@ impl NativePort {
             history_warning: false,
             items: BTreeMap::new(),
             built: None,
+            built_running: false,
             kept: live::Kept::default(),
             live: Vec::new(),
-            lost: Vec::new(),
+            running: Vec::new(),
             waiting: BTreeMap::new(),
             forms: BTreeMap::new(),
             pictures: BTreeMap::new(),
@@ -876,40 +886,67 @@ impl Inner {
                 self.meter.full.store(full, std::sync::atomic::Ordering::Relaxed);
                 self.status.asks.clear();
                 self.forms.clear();
-                // A failed turn's pieces are the model's text only here: they stay on screen (`lost.rs`)
-                // and the notice says so. A turn that ended any other way saved what it streamed; what
-                // the conversation does not hold of it is nothing to keep, but the items still show it,
-                // so the next drain builds the conversation again.
-                let (failed, unsaved) = (matches!(end, End::Failed { .. }), !self.live.is_empty());
-                if failed && unsaved {
-                    self.lost.extend(lost::Lost::pieces(std::mem::take(&mut self.live)));
-                }
-                match end {
-                    End::Done => self.session.name_itself(),
-                    End::Stopped => {}
+                // What the turn streamed and the conversation does not hold is the model's text only
+                // here. The session says whether all of it is stored; an id stored after all is taken
+                // out first (text, a tool call, then the next call fails before the window drains). The
+                // rest is kept, keyed by its message and anchored to the one it followed (the agent's
+                // `unsaved.rs`), and the notice says so. What a turn that saved its text streamed and the
+                // conversation does not hold is nothing to keep, but the items still show it, so the next
+                // drain builds the conversation again.
+                let unsaved = if self.session.streamed_was_saved() {
+                    Vec::new()
+                } else {
+                    let ids: Vec<String> = self.live.iter().map(|(message, _, _)| message.clone()).collect();
+                    let unstored: std::collections::HashSet<String> = self.session.unstored(&ids).into_iter().collect();
+                    self.live
+                        .iter()
+                        .filter(|(message, text, _)| unstored.contains(message) && !text.trim().is_empty())
+                        .map(|(message, text, thought)| claude_switch_agent::unsaved::Unsaved {
+                            id: message.clone(),
+                            anchor: String::new(),
+                            text: text.clone(),
+                            thought: *thought,
+                        })
+                        .collect()
+                };
+                let reason = match end {
+                    End::Done => {
+                        self.session.name_itself();
+                        None
+                    }
+                    End::Stopped => None,
                     End::TurnLimit => {
-                        self.notice("The turn stopped at its limit of model calls. Send a message to go on.")
+                        self.notice("The turn stopped at its limit of model calls. Send a message to go on.");
+                        None
                     }
-                    End::Failed { kind, message } => {
-                        let text = match kind {
-                            Failure::Auth => {
-                                "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
-                            }
-                            Failure::ContextFull => CONTEXT_FULL.to_owned(),
-                            Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
-                            Failure::Other => message.chars().take(300).collect(),
-                        };
-                        let text = if unsaved {
-                            format!(
-                                "{text} What the model wrote before that is still on screen, but it was not saved: copy it if you need it."
-                            )
-                        } else {
-                            text
-                        };
-                        self.notice(&text);
-                    }
+                    End::Failed { kind, message } => Some(match kind {
+                        Failure::Auth => "The gateway refused the key. Check it in Settings › Native agent.".to_owned(),
+                        Failure::ContextFull => CONTEXT_FULL.to_owned(),
+                        Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
+                        Failure::Other => message.chars().take(300).collect(),
+                    }),
+                };
+                if let Some(reason) = &reason {
+                    self.notice(reason);
                 }
-                if unsaved {
+                if !unsaved.is_empty() {
+                    let anchor = self.session.last_stored_id().unwrap_or_default();
+                    let pieces = unsaved
+                        .into_iter()
+                        .map(|mut piece| {
+                            piece.anchor.clone_from(&anchor);
+                            piece
+                        })
+                        .collect();
+                    // The advice first: it is what to do; the error says why.
+                    let notice = match reason {
+                        Some(reason) => format!("{NOT_SAVED} {reason}"),
+                        None => NOT_SAVED.to_owned(),
+                    };
+                    self.session.keep_unsaved(pieces, notice.clone());
+                    self.notice(&notice);
+                }
+                if !self.live.is_empty() {
                     self.live.clear();
                     self.built = self.built.map(|_| u64::MAX);
                 }
@@ -1042,18 +1079,7 @@ impl Inner {
 
     fn activity(&mut self) {
         let activity = if self.status.run == RunState::Running {
-            let steps = self
-                .items
-                .values()
-                .rev()
-                .filter_map(|item| match &item.kind {
-                    ItemKind::Tool { name, summary, state: ToolState::Running, .. } => {
-                        Some(Step { kind: StepKind::Tool(name.clone()), title: summary.clone(), started: None })
-                    }
-                    _ => None,
-                })
-                .take(4)
-                .collect::<Vec<_>>();
+            let steps = self.running.clone();
             Activity { writing: steps.is_empty() && !self.live.is_empty(), steps }
         } else {
             Activity::default()
@@ -1279,6 +1305,7 @@ impl Inner {
             }
         }
         let message_ids = Arc::new(message_ids);
+        self.running = running_steps(&items);
         if first {
             self.items = items.clone();
             self.kept.away();
@@ -1329,11 +1356,11 @@ impl Inner {
 
     fn build(&mut self) -> Option<Update> {
         let version = self.session.version();
-        if self.built == Some(version) && self.live.is_empty() {
-            return None;
-        }
         // A call that waits for the user's answer is still running, not failed.
         let running = self.session.is_running() || self.session.is_asking();
+        if self.built == Some(version) && self.live.is_empty() && self.built_running == running {
+            return None;
+        }
         // The conversation as at the last full build, and only new streamed text: the stored
         // items stay as they are (live).
         if self.kept.same(self.built, version, running, self.facing()) {
@@ -1341,6 +1368,7 @@ impl Inner {
         }
         let first = self.built.is_none();
         self.built = Some(version);
+        self.built_running = running;
         let shown = self.session.shown();
         // Only the last pages of a long conversation are drawn; Earlier adds a page.
         let cutoff = shown
@@ -1427,17 +1455,18 @@ impl Inner {
             };
             items.insert(id, Item { timestamp: None, kind });
         }
-        // The pieces of failed turns go after the message they followed: how many pieces each
-        // stored message has is looked at when there are any.
-        if !self.lost.is_empty() {
-            let mut blocks = vec![0usize; next];
-            for s in &shown {
-                if s.message < next {
-                    blocks[s.message] = blocks[s.message].max(s.block + 1);
-                }
+        // What a turn streamed and the conversation did not hold is drawn after the message it followed.
+        if self.session.has_unsaved() {
+            let (pieces, _) = self.session.unsaved();
+            if !pieces.is_empty() {
+                kept::draw(&pieces, &shown, undone, cutoff, &mut items);
+            } else if self.status.notice.as_deref().is_some_and(|notice| notice.starts_with(NOT_SAVED)) {
+                // The last kept piece is gone, its anchor undone: what the tab says of it goes too.
+                self.status.notice = None;
+                self.status_changed = true;
             }
-            lost::draw(&mut self.lost, next, &blocks, undone, cutoff, &mut items);
         }
+        self.running = running_steps(&items);
         let session = (!items.is_empty() || !self.status.outgoing.is_empty()).then(|| self.session.id().to_owned());
         if session != self.status.session {
             self.status.session = session;
@@ -1469,6 +1498,21 @@ impl Inner {
             remove,
         })
     }
+}
+
+/// The tool calls shown as running, newest first, at most four: what the working line shows.
+fn running_steps(items: &BTreeMap<ItemId, Item>) -> Vec<Step> {
+    items
+        .values()
+        .rev()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Tool { name, summary, state: ToolState::Running, .. } => {
+                Some(Step { kind: StepKind::Tool(name.clone()), title: summary.clone(), started: None })
+            }
+            _ => None,
+        })
+        .take(4)
+        .collect()
 }
 
 /// The pane's view of a staged undo: its prompt and what it did to each file.

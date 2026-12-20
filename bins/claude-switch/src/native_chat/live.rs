@@ -183,16 +183,27 @@ impl Inner {
         let mut upsert = Vec::new();
         for (block, (_, text, thought)) in self.live.iter().enumerate() {
             let id = ItemId { offset: next, block };
-            let kind = if *thought {
-                ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() }
-            } else {
-                ItemKind::Assistant { markdown: text.clone(), thought: false }
-            };
-            let item = Item { timestamp: None, kind };
-            if self.items.get(&id) != Some(&item) {
-                upsert.push((id, item.clone()));
+            // The item of the piece before is appended to, not made again from the whole answer: the
+            // one copy of the text a piece costs is the one that goes to the pane.
+            let shown = self
+                .items
+                .get_mut(&id)
+                .filter(|item| item.timestamp.is_none() && shows_piece(&item.kind, *thought))
+                .and_then(|item| text_of(&mut item.kind, *thought));
+            match shown {
+                Some(shown) if shown.as_str() == text.as_str() => continue,
+                Some(shown) => {
+                    if text.starts_with(shown.as_str()) {
+                        shown.push_str(&text[shown.len()..]);
+                    } else {
+                        *shown = text.clone();
+                    }
+                }
+                None => {
+                    self.items.insert(id, Item { timestamp: None, kind: piece(text, *thought) });
+                }
             }
-            self.items.insert(id, item);
+            upsert.push((id, self.items[&id].clone()));
         }
         // The streamed pieces of the build before that are gone now.
         let remove: Vec<ItemId> = self
@@ -222,6 +233,33 @@ impl Inner {
     }
 }
 
+/// Whether an item of this kind shows a streamed piece: the answer's text, or a thought.
+fn shows_piece(kind: &ItemKind, thought: bool) -> bool {
+    matches!(
+        (kind, thought),
+        (ItemKind::Assistant { thought: false, .. }, false)
+            | (ItemKind::Notice { kind: NoticeKind::Thought, .. }, true)
+    )
+}
+
+/// The text of such an item.
+fn text_of(kind: &mut ItemKind, thought: bool) -> Option<&mut String> {
+    match kind {
+        ItemKind::Assistant { markdown, thought: false } if !thought => Some(markdown),
+        ItemKind::Notice { kind: NoticeKind::Thought, text } if thought => Some(text),
+        _ => None,
+    }
+}
+
+/// The item of a streamed piece.
+fn piece(text: &str, thought: bool) -> ItemKind {
+    if thought {
+        ItemKind::Notice { kind: NoticeKind::Thought, text: text.to_owned() }
+    } else {
+        ItemKind::Assistant { markdown: text.to_owned(), thought: false }
+    }
+}
+
 /// For the tests: what the two builds touch of the port.
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
@@ -231,7 +269,9 @@ struct Touched {
     live: Vec<(String, String, bool)>,
     waiting: BTreeMap<String, (String, PromptText)>,
     built: Option<u64>,
+    built_running: bool,
     status_changed: bool,
+    running: Vec<Step>,
 }
 
 #[cfg(test)]
@@ -243,7 +283,9 @@ impl Touched {
             live: inner.live.clone(),
             waiting: inner.waiting.clone(),
             built: inner.built,
+            built_running: inner.built_running,
             status_changed: inner.status_changed,
+            running: inner.running.clone(),
         }
     }
 }
@@ -255,13 +297,15 @@ impl Touched {
 #[cfg(test)]
 fn checked(inner: &mut Inner, before: Touched, kept: Kept, fast: Option<Update>, still: (u64, bool)) -> Option<Update> {
     let after = Touched::of(inner);
-    let Touched { status, items, live, waiting, built, status_changed } = before;
+    let Touched { status, items, live, waiting, built, built_running, status_changed, running } = before;
     inner.status = status;
     inner.items = items;
     inner.live = live;
     inner.waiting = waiting;
     inner.built = built;
+    inner.built_running = built_running;
     inner.status_changed = status_changed;
+    inner.running = running;
     inner.kept = kept;
     inner.kept.always = true;
     let full = inner.build();
