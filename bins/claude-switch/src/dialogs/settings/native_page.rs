@@ -989,12 +989,8 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (p, Some(Value::Text(t))) if (MODEL..MODEL + 64).contains(&p) => {
             let k = (p - MODEL) as usize;
             if let Some(m) = st.config.native_agent.endpoints[i].models.get_mut(k) {
-                let t = t.trim().replace(['_', ',', '.', ' '], "");
-                match t.parse::<u64>() {
-                    Ok(w) if (1_000..=10_000_000).contains(&w) => m.context_window = Some(w),
-                    _ if t.is_empty() => m.context_window = None,
-                    _ => return false,
-                }
+                let Some(window) = parse_window(&t) else { return false };
+                m.context_window = window;
                 m.manual_window = m.context_window.is_some();
                 save(st);
             }
@@ -1225,23 +1221,35 @@ fn refresh(st: &mut AppState) {
     if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
         let mut rows = rows(st);
         if let Some(Dialog::Settings(settings)) = &mut st.dialog {
-            if let Some(id) = settings.form.focused_text_id()
-                && part(id).is_some_and(|(_, role)| (MODEL..MODEL + 64).contains(&role))
-                && let Some(Value::Text(typed)) = settings.form.value(id)
-            {
-                keep_window_text(&mut rows, settings.form.rows(), id, typed);
-            }
+            keep_window_text(&mut rows, settings.form.rows(), settings.form.focused_text_id());
             settings.form.set_rows(rows);
         }
     }
 }
 
-fn keep_window_text(rows: &mut [Row], old: &[Row], id: u32, typed: String) {
-    let Some(Row::Text { label: old_label, .. }) = old.iter().find(|r| r.id() == Some(id)) else { return };
-    if let Some(Row::Text { label, value, .. }) = rows.iter_mut().find(|r| r.id() == Some(id))
-        && label == old_label
-    {
-        *value = typed;
+fn parse_window(text: &str) -> Option<Option<u64>> {
+    let text = text.trim().replace(['_', ',', '.', ' '], "");
+    if text.is_empty() {
+        Some(None)
+    } else {
+        let window = text.parse::<u64>().ok()?;
+        (1_000..=10_000_000).contains(&window).then_some(Some(window))
+    }
+}
+
+fn keep_window_text(rows: &mut [Row], old: &[Row], focused: Option<u32>) {
+    for row in old {
+        let Row::Text { id, label: old_label, value: typed, .. } = row else { continue };
+        if !part(*id).is_some_and(|(_, role)| (MODEL..MODEL + 64).contains(&role))
+            || (focused != Some(*id) && parse_window(typed).is_some())
+        {
+            continue;
+        }
+        if let Some(Row::Text { label, value, .. }) = rows.iter_mut().find(|r| r.id() == Some(*id))
+            && label == old_label
+        {
+            value.clone_from(typed);
+        }
     }
 }
 
@@ -1315,12 +1323,13 @@ mod tests {
     #[test]
     fn a_refresh_keeps_the_unfinished_window_text_for_the_same_model() {
         let id = id(0, MODEL);
-        let old = vec![Row::text(id, "model", "128000")];
-        let mut fresh = old.clone();
-        keep_window_text(&mut fresh, &old, id, "8".into());
+        let old = vec![Row::text(id, "model", "8")];
+        let mut fresh = vec![Row::text(id, "model", "128000")];
+        // The key button can have focus by the time its job finishes.
+        keep_window_text(&mut fresh, &old, None);
         assert!(matches!(&fresh[0], Row::Text { value, .. } if value == "8"));
         let mut replaced = vec![Row::text(id, "other", "4000")];
-        keep_window_text(&mut replaced, &old, id, "8".into());
+        keep_window_text(&mut replaced, &old, Some(id));
         assert!(matches!(&replaced[0], Row::Text { value, .. } if value == "4000"));
     }
 

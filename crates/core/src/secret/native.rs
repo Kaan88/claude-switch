@@ -10,6 +10,10 @@ fn record(origin: &str, key: &str) -> String {
     format!("{PREFIX}{origin} {key}")
 }
 
+fn bind_legacy(value: &str, origin: &str) -> Option<String> {
+    (!value.starts_with(PREFIX)).then(|| record(origin, value))
+}
+
 fn at_origin(value: &str, origin: &str) -> io::Result<String> {
     match value.strip_prefix(PREFIX).and_then(|s| s.split_once(' ')) {
         Some((saved, key)) if saved == origin => Ok(key.to_owned()),
@@ -30,9 +34,9 @@ pub fn bind_endpoints(roots: &Roots, endpoints: impl IntoIterator<Item = (String
     for (name, origin) in endpoints {
         if !removals.contains(&name)
             && let Some(value) = super::read(roots, &name)?
-            && !value.starts_with(PREFIX)
+            && let Some(bound) = bind_legacy(&value, &origin)
         {
-            super::save(roots, &name, &record(&origin, &value))?;
+            super::save(roots, &name, &bound)?;
         }
     }
     util::write_json(&marker, &serde_json::json!(true)).map_err(io::Error::other)
@@ -123,6 +127,9 @@ mod tests {
         assert_eq!(at_origin(&saved, "https://old.invalid").unwrap(), "fixture");
         assert!(at_origin(&saved, "https://new.invalid").is_err());
         assert!(at_origin("legacy", "https://new.invalid").is_err());
+        let migrated = bind_legacy("fixture", "https://old.invalid").unwrap();
+        assert_eq!(at_origin(&migrated, "https://old.invalid").unwrap(), "fixture");
+        assert!(bind_legacy(&migrated, "https://new.invalid").is_none());
     }
 
     #[test]
