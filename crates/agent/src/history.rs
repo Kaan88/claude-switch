@@ -36,10 +36,21 @@ pub struct History {
 }
 
 struct State {
-    writer: Option<Arc<File>>,
+    writer: Option<Arc<LockedWriter>>,
     parent: Option<String>,
     /// Where to remove a partially written record before trying another append.
     partial_at: Option<u64>,
+}
+
+struct LockedWriter(File);
+
+#[cfg(not(windows))]
+impl Drop for LockedWriter {
+    fn drop(&mut self) {
+        // A Unix child may have inherited this descriptor just before exec. Unlock
+        // explicitly so it cannot keep the session busy after its writer closes.
+        let _ = self.0.unlock();
+    }
 }
 
 struct LoadedHistory {
@@ -63,7 +74,7 @@ impl History {
         options.append(true);
         let writer = options.open(path)?;
         lock_writer(&writer)?;
-        Self::open_locked(path, session_id, cwd, model, Arc::new(writer))
+        Self::open_locked(path, session_id, cwd, model, Arc::new(LockedWriter(writer)))
     }
 
     fn open_locked(
@@ -71,9 +82,9 @@ impl History {
         session_id: &str,
         cwd: &Path,
         model: &str,
-        writer: Arc<File>,
+        writer: Arc<LockedWriter>,
     ) -> io::Result<(History, Conversation)> {
-        let mut file = writer.as_ref();
+        let mut file = &writer.0;
         let LoadedHistory { conversation, parent, torn, title, environment } = read(file)?;
         if torn {
             file.seek(SeekFrom::End(0))?;
@@ -135,7 +146,11 @@ impl History {
     }
 
     fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
-        let mut file = state.writer.as_deref().ok_or_else(|| io::Error::other("This session's writer closed."))?;
+        let mut file = state
+            .writer
+            .as_ref()
+            .map(|writer| &writer.0)
+            .ok_or_else(|| io::Error::other("This session's writer closed."))?;
         if let Some(at) = state.partial_at {
             file.set_len(at)?;
             state.partial_at = None;
@@ -524,10 +539,27 @@ fn read(mut file: &File) -> io::Result<LoadedHistory> {
     Ok(LoadedHistory { conversation, parent, torn, title: custom.or(ai), environment })
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod writer_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn closing_the_writer_releases_the_lock_even_with_an_inherited_descriptor() {
+        let name = format!("cs-history-unlock-{}.jsonl", uuid::Uuid::new_v4());
+        let path = std::env::temp_dir().join(name);
+        let open = || History::open(&path, "s", Path::new("."), "model");
+        let (history, _) = open().unwrap();
+        // Like fork, a duplicated descriptor keeps the same open file description alive.
+        let duplicate = history.state.lock().unwrap().writer.as_ref().unwrap().0.try_clone().unwrap();
+        assert_eq!(open().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(history);
+        let (replacement, _) = open().unwrap();
+        drop((replacement, duplicate));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn appends_use_the_handle_owning_the_byte_range_lock() {
         let name = format!("cs-history-lock-{}.jsonl", uuid::Uuid::new_v4());
@@ -535,7 +567,7 @@ mod writer_tests {
         let (history, _) = History::open(&path, "s", Path::new("."), "model").unwrap();
         {
             let state = history.state.lock().unwrap();
-            lock_writer_at(state.writer.as_deref().unwrap(), 0).unwrap();
+            lock_writer_at(&state.writer.as_ref().unwrap().0, 0).unwrap();
         }
         history.set_title("works while the byte is locked").unwrap();
         assert_eq!(history.title().as_deref(), Some("works while the byte is locked"));
