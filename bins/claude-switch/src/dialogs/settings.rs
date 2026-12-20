@@ -33,6 +33,10 @@ pub(crate) use native_page::NATIVE_AGENT;
 pub(crate) use native_page::Read as NativeRead;
 pub(crate) use pages::Settings;
 
+pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
+    native_page::refresh_after_save(st, before);
+}
+
 pub(crate) const TERMINAL: &str = "Terminal";
 pub(crate) const OPENCODE: &str = "OpenCode";
 pub(super) const HANDOVERS: &str = "Handovers";

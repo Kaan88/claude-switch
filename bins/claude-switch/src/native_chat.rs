@@ -36,11 +36,22 @@ use std::path::{Path, PathBuf};
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A written summary with the conversation's version it covers, or why there is none.
 pub type Summarized = Result<(String, u64), String>;
+const CONTEXT_FULL: &str =
+    "The conversation still does not fit after compaction and one retry. Hand it over to a new tab.";
+#[derive(Debug)]
+pub enum CompactionOutcome {
+    Applied,
+    Discarded,
+    Failed,
+}
+pub const ENDPOINT_CHANGED: &str =
+    "This tab's endpoint changed. Choose a model again or restore the endpoint in Settings.";
 
 /// What the tab reads of its chat without the pane: the context in use and how the last turn
 /// ended, for the handover point (N8).
 #[derive(Default, Debug)]
 pub struct Meter {
+    pub endpoint_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
     pub tokens: std::sync::atomic::AtomicU64,
     /// The last turn ended because the conversation no longer fits the model.
@@ -68,6 +79,7 @@ pub struct Meter {
     /// whether it is an automatic one, said by its muted line alone. The pane compacts the
     /// session with it at its next drain.
     pub compacted: Mutex<Option<(bool, Summarized)>>,
+    pub compaction_outcome: Mutex<Option<CompactionOutcome>>,
 }
 
 /// The saved sessions a tab's `/sessions` picker offers, newest first. Run off the window thread.
@@ -135,6 +147,7 @@ struct Inner {
     session: Session,
     status: Status,
     status_changed: bool,
+    endpoint_warning: bool,
     items: BTreeMap<ItemId, Item>,
     /// The conversation's version the items were built from; `None` before the first build.
     built: Option<u64>,
@@ -254,6 +267,7 @@ impl NativePort {
             session,
             status,
             status_changed: true,
+            endpoint_warning: false,
             items: BTreeMap::new(),
             built: None,
             live: Vec::new(),
@@ -648,7 +662,11 @@ impl Inner {
             Command::Compact { operation, .. } => {
                 self.ack(operation);
                 self.meter.compact.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.notice(COMPACTING);
+                self.notice(if self.status.revert.is_some() {
+                    "Compaction waits for Redo or the next message."
+                } else {
+                    COMPACTING
+                });
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
@@ -694,7 +712,9 @@ impl Inner {
                 }
             }
             Command::Model(m) => {
-                if self.status.model.as_ref() != Some(&m) {
+                if self.status.model.as_ref() != Some(&m)
+                    || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed)
+                {
                     if self.session.is_running() || self.session.is_asking() {
                         self.notice("The model changes once this turn is over.");
                     }
@@ -836,9 +856,7 @@ impl Inner {
                             Failure::Auth => {
                                 "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
                             }
-                            Failure::ContextFull => {
-                                "The conversation still does not fit after compaction and one retry. Hand it over to a new tab.".to_owned()
-                            }
+                            Failure::ContextFull => CONTEXT_FULL.to_owned(),
                             Failure::Exhausted => "The gateway's account is out of usage for now.".to_owned(),
                             Failure::Other => message.chars().take(300).collect(),
                         };
@@ -867,11 +885,16 @@ impl Inner {
     /// An automatic one (`quiet`) lands as the muted line alone, and a summary of a conversation
     /// that moved on meanwhile, or is not at rest, is dropped without a word: the window writes it
     /// again at the next idle. A failure is said either way.
-    fn compacted(&mut self, result: Summarized, quiet: bool) {
+    fn compacted(&mut self, result: Summarized, quiet: bool) -> CompactionOutcome {
         let applied = match result {
             Ok((summary, basis)) => {
-                if quiet && (self.session.is_running() || self.session.is_asking() || self.session.version() != basis) {
-                    return;
+                if quiet
+                    && (self.session.is_running()
+                        || self.session.is_asking()
+                        || self.session.version() != basis
+                        || self.status.revert.is_some())
+                {
+                    return CompactionOutcome::Discarded;
                 }
                 self.session.compact(&summary, basis)
             }
@@ -884,12 +907,19 @@ impl Inner {
                 let context = &mut self.status.panels.context;
                 context.tokens = None;
                 context.percent = None;
+                if self.status.notice.as_deref() == Some(CONTEXT_FULL) {
+                    self.status.notice = None;
+                }
                 self.status_changed = true;
                 if !quiet {
                     self.notice(COMPACTED);
                 }
+                CompactionOutcome::Applied
             }
-            Err(why) => self.notice(&why),
+            Err(why) => {
+                self.notice(&why);
+                CompactionOutcome::Failed
+            }
         }
     }
 
@@ -917,18 +947,26 @@ impl Inner {
             self.status_changed = true;
         }
         let mut out = std::mem::take(&mut self.early);
+        let compacted = self.meter.compacted.lock().unwrap().take();
+        if let Some((quiet, result)) = compacted {
+            let outcome = self.compacted(result, quiet);
+            *self.meter.compaction_outcome.lock().unwrap() = Some(outcome);
+        }
         let items = if self.viewing.is_some() { self.build_child() } else { self.build() };
         if let Some(items) = items {
             out.push(items);
         }
-        let compacted = self.meter.compacted.lock().unwrap().take();
-        if let Some((quiet, result)) = compacted {
-            self.compacted(result, quiet);
-            if let Some(items) = self.build() {
-                out.push(items);
+        self.activity();
+        let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+        if self.endpoint_warning != endpoint_changed {
+            self.endpoint_warning = endpoint_changed;
+            if endpoint_changed {
+                self.notice(ENDPOINT_CHANGED);
+            } else if self.status.notice.as_deref() == Some(ENDPOINT_CHANGED) {
+                self.status.notice = None;
+                self.status_changed = true;
             }
         }
-        self.activity();
         let idle = self.status.run == RunState::Idle && self.status.asks.is_empty();
         self.meter.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
         self.meter.version.store(self.session.version(), std::sync::atomic::Ordering::Relaxed);

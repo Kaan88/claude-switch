@@ -39,6 +39,68 @@ struct State {
     parent: Option<String>,
     /// Where to remove a partially written record before trying another append.
     partial_at: Option<u64>,
+    end: Option<FileEnd>,
+}
+
+const TAIL_BYTES: usize = 128;
+
+#[derive(PartialEq, Eq)]
+struct FileEnd {
+    len: u64,
+    tail: Vec<u8>,
+}
+
+impl FileEnd {
+    fn read(file: &mut File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Self::read_at(file, len)
+    }
+
+    fn read_at(file: &mut File, len: u64) -> io::Result<Self> {
+        let start = len.saturating_sub(TAIL_BYTES as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = vec![0; (len - start) as usize];
+        file.read_exact(&mut tail)?;
+        Ok(Self { len, tail })
+    }
+
+    fn advance(&mut self, bytes: &[u8]) {
+        self.len += bytes.len() as u64;
+        let keep = TAIL_BYTES.saturating_sub(bytes.len());
+        self.tail.drain(..self.tail.len().saturating_sub(keep));
+        self.tail.extend_from_slice(&bytes[bytes.len().saturating_sub(TAIL_BYTES)..]);
+    }
+}
+
+fn moved() -> io::Error {
+    io::Error::other("The session file changed. Reopen the conversation before compacting it.")
+}
+
+impl State {
+    fn append(&mut self, bytes: &[u8], replacing: bool) -> io::Result<()> {
+        if self.end.is_some() && self.end != Some(FileEnd::read(&mut self.file)?) {
+            self.end = None;
+        }
+        if replacing && self.end.is_none() {
+            return Err(moved());
+        }
+        let start = self.file.metadata()?.len();
+        if let Err(e) = self.file.write_all(bytes).and_then(|()| self.file.flush()) {
+            self.partial_at = Some(start);
+            return Err(e);
+        }
+        if let Some(end) = &mut self.end {
+            end.advance(bytes);
+        }
+        if replacing
+            && let Some(end) = &self.end
+            && FileEnd::read_at(&mut self.file, end.len)? != *end
+        {
+            self.end = None;
+            return Err(moved());
+        }
+        Ok(())
+    }
 }
 
 impl History {
@@ -49,16 +111,18 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+        let end = FileEnd::read(&mut file)?;
         let (conversation, parent, torn, title) = read(&mut file)?;
+        let mut state = State { file, parent, end: Some(end), partial_at: None };
         if torn {
-            file.write_all(b"\n")?;
+            state.append(b"\n", false)?;
         }
         let history = History {
             path: path.to_path_buf(),
             session_id: session_id.into(),
             cwd: cwd.to_string_lossy().into_owned(),
             model: model.into(),
-            state: Mutex::new(State { file, parent, partial_at: None }),
+            state: Mutex::new(state),
             title: Mutex::new(title),
             redactor: Default::default(),
             #[cfg(test)]
@@ -73,17 +137,25 @@ impl History {
         self
     }
 
-    fn write(&self, state: &mut State, mut record: Value) -> io::Result<()> {
+    fn write(&self, state: &mut State, mut record: Value, replacing: bool) -> io::Result<()> {
         if let Some(at) = state.partial_at {
             // The append handle cannot truncate on Windows.
             OpenOptions::new().write(true).open(&self.path)?.set_len(at)?;
             state.partial_at = None;
+        }
+        if replacing {
+            let end = state.end.as_ref().ok_or_else(moved)?;
+            if FileEnd::read(&mut File::open(&self.path)?)? != *end {
+                return Err(moved());
+            }
+            record["replacesAt"] = json!(end.len);
         }
         #[cfg(test)]
         let broken = self.broken.lock().unwrap().as_ref().is_some_and(|b| record.to_string().contains(b));
         self.redactor.json(&mut record);
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
+        #[cfg(test)]
         let start = state.file.metadata()?.len();
         #[cfg(test)]
         if broken {
@@ -91,11 +163,7 @@ impl History {
             state.file.write_all(&line[..line.len() / 2])?;
             return Err(io::Error::other("the disk is full"));
         }
-        let result = state.file.write_all(&line).and_then(|()| state.file.flush());
-        if result.is_err() {
-            state.partial_at = Some(start);
-        }
-        result
+        state.append(&line, replacing)
     }
 
     /// The session's title: a rename's (`custom-title`) before the model's (`ai-title`).
@@ -107,7 +175,7 @@ impl History {
     /// shows it, and a rename still comes first.
     pub fn set_title(&self, title: &str) -> io::Result<()> {
         let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
-        self.write(&mut self.state.lock().unwrap(), record)?;
+        self.write(&mut self.state.lock().unwrap(), record, false)?;
         self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
         Ok(())
     }
@@ -121,7 +189,7 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let uuid = uuid::Uuid::new_v4().to_string();
         let record = self.record(message, usage, &uuid, state.parent.as_deref());
-        self.write(&mut state, record)?;
+        self.write(&mut state, record, message.is_compaction_summary())?;
         state.parent = Some(uuid);
         Ok(())
     }
@@ -144,7 +212,8 @@ impl History {
         let mut state = self.state.lock().unwrap();
         let mut record = json!({"type": OWN_TYPE, "timestamp": now(), "sessionId": self.session_id});
         record.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-        self.write(&mut state, record)
+        let replacing = matches!(effect, ConversationEffect::ReplaceConversation(_));
+        self.write(&mut state, record, replacing)
     }
 
     fn record(&self, message: &Message, usage: Option<&ProviderUsage>, uuid: &str, parent: Option<&str>) -> Value {
@@ -377,9 +446,12 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
     let mut torn = false;
     let (mut custom, mut ai) = (None, None);
     let mut line = Vec::new();
+    let mut offset = 0;
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        let start = offset;
+        offset += reader.read_until(b'\n', &mut line)? as u64;
+        if offset == start {
             break;
         }
         let complete = line.last() == Some(&b'\n');
@@ -392,6 +464,9 @@ fn read(file: &mut File) -> io::Result<(Conversation, Option<String>, bool, Opti
         if !complete {
             // Whole JSON but no line end: still a record, the next one needs its own line.
             torn = true;
+        }
+        if record["replacesAt"].as_u64().is_some_and(|at| at != start) {
+            continue;
         }
         if let Some(uuid) = record["uuid"].as_str() {
             parent = Some(uuid.to_string());

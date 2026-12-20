@@ -605,3 +605,44 @@ fn rejected_requests_and_summary_requests_share_the_limit() {
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Calling)).count(), 3);
     assert!(events.iter().any(|e| matches!(e,Event::OtherUsage(u) if u.input==789 && u.output==12)));
 }
+
+#[test]
+fn a_compaction_refuses_the_history_another_window_extended() {
+    let dir = Dir::new("compact-two-windows");
+    let file = dir.0.join("sess-1.jsonl");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["first answer"], &[], Tokens::default()),
+        fake::anthropic_turn(&["second answer"], &[], Tokens::default()),
+    ]);
+    let (a, wake) = session(&model, &file);
+    a.send("first prompt");
+    idle(&a, &wake);
+    let basis = a.version();
+    {
+        let (b, wake) = session(&model, &file);
+        b.send("second prompt");
+        idle(&b, &wake);
+    }
+    let before = std::fs::read(&file).unwrap();
+    assert!(a.compact("first summary", basis).unwrap_err().contains("session file changed"));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(a.version(), basis);
+    drop(a);
+    let (reopened, _) = session(&model, &file);
+    let shown = reopened.shown();
+    assert!(shown.iter().any(|x| x.kind == ShownKind::Prompt("second prompt".into())));
+    assert!(shown.iter().any(|x| x.kind == ShownKind::Answer("second answer".into())));
+}
+
+#[test]
+fn a_compaction_checks_the_end_even_at_the_same_length() {
+    let dir = Dir::new("compact-same-length");
+    let file = dir.0.join("sess-1.jsonl");
+    std::fs::write(&file, b"{\"type\":\"custom-title\",\"customTitle\":\"first\"}\n").unwrap();
+    let model = FakeModel::start(Vec::new());
+    let (s, _) = session(&model, &file);
+    let changed = b"{\"type\":\"custom-title\",\"customTitle\":\"other\"}\n";
+    std::fs::write(&file, changed).unwrap();
+    assert!(s.compact("stale summary", s.version()).unwrap_err().contains("session file changed"));
+    assert_eq!(std::fs::read(&file).unwrap(), changed);
+}
