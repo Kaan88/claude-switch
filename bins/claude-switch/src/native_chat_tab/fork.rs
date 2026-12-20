@@ -28,7 +28,6 @@ impl AppState {
     pub(crate) fn start_native_fork(&mut self, tab: u64, prompt: &str, draft: DraftText) {
         let Some(from) = self.tabs.get(tab) else { return };
         let (Some(folder), Some(old)) = (from.folder.clone(), from.native.clone()) else { return };
-        let Some(source) = self.native_lives.get(&tab).and_then(|live| live.endpoint.clone()) else { return };
         let native = fork_tab(&old);
         let Source::Real(roots) = &self.source else {
             let Some(session) =
@@ -48,10 +47,12 @@ impl AppState {
         };
         let source = native_history(roots, &folder, &old.session);
         let target = native_history(roots, &folder, &native.session);
+        // The endpoint the tab opened on: the fork opens on it, or not at all.
+        let Some(opened) = self.native_lives.get(&tab).and_then(|live| live.endpoint.clone()) else { return };
         let prompt = prompt.to_owned();
         match Job::start(self.wake_fn(), move |_, _| {
             History::fork_before(&source, &target, &native.session, &prompt).map_err(|e| e.to_string())?;
-            Ok(Fork { folder, native, draft, source })
+            Ok(Fork { folder, native, draft, source: opened })
         }) {
             Ok(job) => self.native_forks.push(job),
             Err(e) => self.error("Could not fork the conversation", e.to_string()),
