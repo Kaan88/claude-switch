@@ -42,7 +42,36 @@ fn a_plain_answer() {
 fn pictures_are_refused_before_calling_a_text_only_model() {
     let place = Place::new("pictures");
     let model = FakeModel::start(vec![says("Unexpected call.")]);
+    let mut job = Job::start(place.bare(&[
+        "--model",
+        "text-embedding-3-small",
+        "--api-format",
+        "openai",
+        "--base-url",
+        &model.url,
+        "--api-key-env",
+        KEY_VARIABLE,
+    ]));
+    send_picture(&mut job);
+    job.close();
+    let end = job.end();
+    assert_eq!(end.code, Some(2));
+    assert_eq!(end.last()["result"], "The selected model does not support pictures.");
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn a_custom_model_alias_can_receive_a_picture() {
+    let place = Place::new("pictures-custom");
+    let model = FakeModel::start(vec![says("Picture received.")]);
     let mut job = place.start(&model, &[]);
+    send_picture(&mut job);
+    job.close();
+    assert_eq!(job.end().code, Some(0));
+    assert!(model.model_requests()[0].json()["messages"].to_string().contains("\"type\":\"image\""));
+}
+
+fn send_picture(job: &mut Job) {
     job.write(
         &json!({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": "Read this"},
@@ -50,11 +79,6 @@ fn pictures_are_refused_before_calling_a_text_only_model() {
         ]}})
         .to_string(),
     );
-    job.close();
-    let end = job.end();
-    assert_eq!(end.code, Some(2));
-    assert_eq!(end.last()["result"], "The selected model does not support pictures.");
-    assert!(model.model_requests().is_empty());
 }
 
 #[test]

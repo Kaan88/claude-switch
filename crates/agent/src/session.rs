@@ -1080,10 +1080,6 @@ impl Session {
         self.inner.config.format
     }
 
-    pub fn supports_pictures(&self) -> bool {
-        self.inner.config.supports_pictures()
-    }
-
     /// Whether the selected model can receive pictures.
     pub fn supports_images(&self) -> bool {
         self.inner.client.model.supports_vision == Some(true)

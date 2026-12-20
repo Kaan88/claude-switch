@@ -259,7 +259,7 @@ impl NativePort {
     ) -> NativePort {
         let session = Arc::new(session);
         *meter.session.lock().unwrap() = Arc::downgrade(&session);
-        let images = Some(session.supports_pictures());
+        let images = Some(session.supports_images());
         let mut status = Status {
             link: LinkState::Ready { version: "native".into() },
             loaded: true,
