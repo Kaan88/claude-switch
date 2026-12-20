@@ -177,6 +177,24 @@ fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_chang
             && status.notice.as_deref().is_some_and(|text| text.contains(change) && text.contains("send again")))));
         assert_eq!(model.model_requests().len(), before);
         assert!(send(2));
+        if stage_undo {
+            let updates = port.drain();
+            assert!(updates.iter().any(|u| matches!(u, Update::PutBack { text, .. } if text.full == "Go on.")));
+            assert_eq!(model.model_requests().len(), before);
+            let expected = updates
+                .into_iter()
+                .find_map(|u| match u {
+                    Update::Status(status) => status.revert,
+                    _ => None,
+                })
+                .expect("the refreshed undo is still staged");
+            assert!(port.send(Command::SendCommitRevert {
+                operation: 3,
+                id: "msg-3".into(),
+                text: "Go on.".into(),
+                expected,
+            }));
+        }
         let deadline = Instant::now() + Duration::from_secs(20);
         while port.inner.lock().unwrap().session.is_running() {
             assert!(Instant::now() < deadline);
