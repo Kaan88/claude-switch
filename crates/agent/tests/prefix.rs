@@ -692,12 +692,12 @@ fn a_side_question_reads_a_steered_message_with_its_fresh_note() {
         requested(&model, 1);
         tab.session.send("and use tabs");
         d.file("work/.git/HEAD", "ref: refs/heads/feature\n");
-        open.send(());
+        open.send(()).unwrap();
         // The message went in with its note, and the request after it is out and waiting.
         requested(&model, 2);
         assert!(tab.session.is_running(), "{format:?}");
         assert_eq!(tab.session.side_question("Which?".into()).run().unwrap().text, "Side.");
-        see.send(());
+        see.send(()).unwrap();
         tab.settle();
         tab.turn("Three");
         let r = model.model_requests();
