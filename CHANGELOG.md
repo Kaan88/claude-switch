@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Native goals can resume after Stop with the calls left in the tab. At the limit, choose whether to start a fresh budget. Subagents leave the last 20 calls for the parent, and the estimated cost includes goal reviews.
+- If a scheduled continuation is more than 30 minutes late, the native tab waits for you to choose Try again.
+
 - Stop in a native tab pauses its goal and cancels planned continuations. Background results wait for your next message. Goal rounds, reviews and subagents share the tab’s call limit. Reset times show the local date when needed.
 
 - When a native account reaches its usage limit, choose Try again or schedule one continuation for the reported reset time. A restored tab keeps that choice only on the same account.

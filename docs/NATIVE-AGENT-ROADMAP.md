@@ -107,7 +107,7 @@ only if every protection test passes in the VM and the outside review is clean, 
 | `native/long-turns` | **Compaction in the middle of a long turn, which then goes on by itself** (today only between turns: a turn that fills the model's window fails and waits for the user; GPT-6.3 Astra has 272K); about 15,000 recent tokens kept word for word; a read-only tool to search and reread the session's own earlier history; summaries of finished parts written in the background |
 | `native/pane-tools` | `@` file picker, `/btw`, comments on diff lines, fork from an earlier prompt, a tab in a new worktree, running entries at the top of the side panel |
 | `native/tool-upgrades` | Full text of cut command output in a file, no pagers, editors or password prompts, Read for pictures and PDFs, MCP reconnect, "once, this session, always" after an auto mode block, what the Fable review left |
-| `native/goals` | Built. One session writer and a shared call limit for automatic work. Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), and continuing after a usage limit by choice |
+| `native/goals` | Built. One session writer and a shared call limit with 20 calls reserved for the parent. Goals with a separate reviewer, continuing a subagent (also in the background; blocking stays the default), and continuing after a usage limit by choice |
 | after the Fable research | the memory round (`OPENCODE-BORROW.md`) |
 
 Not in it: the Settings redesign (with the owner), MXC on Linux and macOS (after Windows is stable).
@@ -159,7 +159,7 @@ and issues of OpenCode 2.6.5 (CLI and desktop), not by running it. "Missing" is 
 | 2 | Goals, with a separate reviewer that says when the goal is met | Built for native tabs with a tool-free reviewer | [#59437](https://github.com/anomalyco/opencode/pull/59437) |
 | 3 | Continue a subagent with its context; optionally in the background (blocking stays the default) | Built with Task resume and background notifications | [#64073](https://github.com/anomalyco/opencode/issues/64073) |
 | 4 | `/btw`: a side question that is not added to the conversation | Only in Claude tabs. Check that it does not restart the gateway's kept process | [docs](https://opencode.ai/docs/cli/tui) |
-| 5 | Continue after a usage limit | Built with per-tab opt-in, same-account restore and manual retry when the reset is unknown | [#43126](https://github.com/anomalyco/opencode/issues/43126) |
+| 5 | Continue after a usage limit | Built with per-tab opt-in, same-account restore and manual retry when the reset is unknown or over 30 minutes late | [#43126](https://github.com/anomalyco/opencode/issues/43126) |
 | 6 | Comment on lines of a diff | The turn's diff is shown, without comments | [#64410](https://github.com/anomalyco/opencode/pull/64410) |
 | 7 | `@` file picker in the message box | Only in Claude tabs | [docs](https://opencode.ai/docs/cli/tui) |
 | 8 | Fork from an earlier prompt | Undo only | [2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0) |

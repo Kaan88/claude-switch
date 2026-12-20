@@ -70,6 +70,7 @@ pub(crate) struct Goal {
     repeated: bool,
     previous: Option<String>,
     note: String,
+    needs_budget: bool,
     next: Option<String>,
     reviewer: Option<Config>,
     review: Option<(u64, Job<Option<Verdict>>)>,
@@ -87,6 +88,7 @@ impl Goal {
             repeated: false,
             previous: None,
             note: "Paused".into(),
+            needs_budget: false,
             next: None,
             reviewer: None,
             review: None,
@@ -121,6 +123,7 @@ impl Goal {
 
     pub fn pause(&mut self, note: &str) {
         self.active = false;
+        self.needs_budget = false;
         self.note = note.to_owned();
         self.review = None;
         self.reviewer = None;
@@ -142,7 +145,12 @@ impl Goal {
     }
 
     pub fn exhausted(&self) -> bool {
-        !self.active && self.note.starts_with("Model call limit reached")
+        self.needs_budget
+    }
+
+    pub fn at_limit(&mut self, session: &Session) {
+        self.pause(&session.budget_notice());
+        self.needs_budget = session.budget_exhausted();
     }
 
     fn line(&self, asking: bool) -> Line {
@@ -163,8 +171,8 @@ impl Goal {
             Ok(Some(permit)) => permit,
             Ok(None) => return,
             Err(why) => {
-                if why == "Model call limit reached" {
-                    self.pause(&session.budget_notice());
+                if session.budget_exhausted() {
+                    self.at_limit(session);
                 } else {
                     self.pause(why);
                 }
@@ -247,8 +255,8 @@ impl Goal {
         if self.next.is_some()
             && let Err(why) = session.automatic()
         {
-            if why == "Model call limit reached" {
-                self.pause(&session.budget_notice());
+            if session.budget_exhausted() {
+                self.at_limit(session);
             } else {
                 self.pause(why);
             }

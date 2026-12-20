@@ -898,7 +898,7 @@ impl Inner {
             Event::Idle(end) => {
                 if let Some(goal) = self.meter.goal.lock().unwrap().as_mut() {
                     if end == End::TurnLimit && goal.active {
-                        goal.pause(&self.session.budget_notice())
+                        goal.at_limit(&self.session)
                     } else {
                         goal.ended(end == End::Done);
                     }

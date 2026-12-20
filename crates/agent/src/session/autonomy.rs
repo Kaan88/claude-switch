@@ -137,8 +137,8 @@ impl Session {
         if state.closed || self.inner.config.child {
             return false;
         }
-        if fresh {
-            if state.running || !self.inner.calls.exhausted() {
+        if fresh && self.inner.calls.exhausted() {
+            if state.running {
                 return false;
             }
             self.inner.calls.reset();
@@ -172,9 +172,20 @@ impl Session {
         std::mem::take(&mut *self.inner.calls.review_cost.lock().unwrap())
     }
 
+    pub fn budget_exhausted(&self) -> bool {
+        self.inner.calls.exhausted()
+    }
+
     pub fn budget_notice(&self) -> String {
         let [parent, children, reviews, titles] = *self.inner.calls.used.lock().unwrap();
-        format!("Model call limit reached · tab {parent}, subagents {children}, reviews {reviews}, titles {titles}")
+        let reason = if self.budget_exhausted() {
+            "Model call limit reached"
+        } else if self.inner.config.child {
+            "Subagent limit reached"
+        } else {
+            "Background turn limit reached"
+        };
+        format!("{reason} · tab {parent}, subagents {children}, reviews {reviews}, titles {titles}")
     }
 
     pub fn reviewer(&self) -> crate::Config {

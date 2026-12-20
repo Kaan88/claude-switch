@@ -179,7 +179,7 @@ impl Limit {
         self.account.is_some() && self.account == account(config, native, demo)
     }
 
-    fn choice(&self, at: i64) -> Option<Scheduled> {
+    pub(super) fn choice(&self, at: i64) -> Option<Scheduled> {
         let (count, created) = self.stop?;
         let mut digest = Context::new(&SHA256);
         digest.update(&self.account?);

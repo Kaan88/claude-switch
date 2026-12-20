@@ -69,9 +69,13 @@ While a turn runs, the news goes in after the current step. When the tab is idle
 and a small "Task notification" line in the chat says why. Endings close together make one message.
 Text in the message box is not touched. You are notified at the end of that turn as of any other.
 
+Stop or Undo during an automatic summary discards it. Stop during a requested handover prevents the new session from starting.
+
 The tab can make up to 1,000 model calls after each message you write. This includes calls by
-subagents, goal rounds, reviews and scheduled continuations. The count survives a restart or model
-change. A turn started by background news can use up to 40 of those calls. At the limit the goal
+subagents, goal rounds, reviews, the title request and scheduled continuations. The count starts
+over when your message enters the conversation, including while a turn is running. Taking a queued
+message back leaves the count alone. The count survives a restart or model change. Subagents
+leave the last 20 calls for the parent to finish and report. The limit notice lists the calls by use. A turn started by background news can use up to 40 of those calls. At the limit the goal
 pauses and the tab waits for you.
 
 Nothing starts by itself after **Stop**, after a failed turn (an error, a used-up limit, the limit of
@@ -134,7 +138,7 @@ model never read.
 
 Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
 
-Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Resume starts a fresh round count.
+Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
 
 **Settings › Native agent › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
 
@@ -142,7 +146,7 @@ Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the ta
 
 After a usage limit, **Try again** continues the interrupted task. When the provider gives a reset time and Switch can identify the account, **Continue at HH:MM** schedules one continuation at that local time. The notice uses the provider’s time zone when given and local time otherwise. It shows the local date for another day. Past or unknown reset times and waits longer than eight days leave only Try again. Nothing is scheduled until you choose it. **Cancel**, Stop, sending a message or changing models cancels it. A repeated limit needs a new choice. A paused goal stays paused.
 
-The saved tab carries the choice across a restart. Reopening a conversation separately does not schedule anything. Switch checks the session, last failed turn, folder, endpoint, model and sign-in or API key again. A changed credential invalidates the choice. Anonymous endpoints offer only **Try again**. For gateways, Switch can identify the gateway credential only. A gateway must keep that credential tied to the same upstream account.
+The saved tab carries the choice across a restart. If the tab is more than 30 minutes late, it waits for you to choose **Try again**. Reopening a conversation separately does not schedule anything. Switch checks the session, last failed turn, folder, endpoint, model and sign-in or API key again. A changed credential invalidates the choice. Anonymous endpoints offer only **Try again**. For gateways, Switch can identify the gateway credential only. A gateway must keep that credential tied to the same upstream account.
 
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 

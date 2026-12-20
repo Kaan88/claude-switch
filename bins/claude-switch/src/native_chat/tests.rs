@@ -1006,6 +1006,19 @@ fn a_native_pane_draws_empty_and_with_an_ask() {
         ChatPane::drain(&mut pane, Instant::now());
         assert!(pane.status().native_goal.is_some());
         draw(&mut pane, pal, &format!("goal-{theme}"));
+        let (port, _) = open_budget(&model, &dir, 1);
+        {
+            let inner = port.inner.lock().unwrap();
+            drop(inner.session.begin_review().unwrap().unwrap());
+            let mut g = goal::Goal::restored("Check the documentation and fix broken links.");
+            g.at_limit(&inner.session);
+            *inner.meter.goal.lock().unwrap() = Some(g);
+        }
+        let mut pane = OpenCodePane::with_attach(Box::new(port), attach.clone(), Default::default());
+        pane.set_native();
+        ChatPane::drain(&mut pane, Instant::now());
+        assert!(pane.status().native_goal.as_ref().unwrap().exhausted);
+        draw(&mut pane, pal, &format!("goal-budget-{theme}"));
         let reset = limit::now() + 86400;
         let exhausted = FakeModel::start(vec![usage_stop(Some(reset))]);
         let (port, woke) = open_port(&exhausted, &dir);
@@ -1263,7 +1276,16 @@ fn native_limit_needs_a_choice_and_the_same_saved_tab_and_account() {
     meter.limit.lock().unwrap().choose(limit::ARM);
     native.scheduled = meter.limit.lock().unwrap().scheduled.clone();
     assert!(native.scheduled.is_some());
+    let mut late = native.clone();
+    late.scheduled = meter.limit.lock().unwrap().choice(limit::now() - 1801);
     drop(p);
+    {
+        let (mut restored, saved) = open(&late, "first");
+        restored.drain();
+        assert!(saved.limit.lock().unwrap().scheduled.is_none());
+        assert!(restored.status.native_limit.is_some_and(|line| !line.armed && line.time.is_none()));
+        assert_eq!(model.model_requests().len(), 1);
+    }
     let mut another = native.clone();
     another.session = "ses_another".into();
     let (_, other) = open(&another, "first");
@@ -1508,21 +1530,10 @@ fn an_automatic_compaction_lands_as_one_muted_line_and_one_of_a_moved_on_convers
     use claude_switch_core::transcript::NoticeKind;
     let dir = tempfile_dir("quiet-compaction");
     let model = FakeModel::start(vec![answer("First answer."), answer("Second answer.")]);
-    let (tx, rx) = mpsc::channel();
-    let tx = Mutex::new(tx);
-    let wake: Wake = Arc::new(move || {
-        let _ = tx.lock().unwrap().send(());
-    });
-    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
-    config.cwd = dir.clone();
-    config.system_prompt = "Test.".into();
-    let file = dir.join("native-1.jsonl");
-    let session = Session::open_file("native-1", config, &file, wake.clone()).unwrap();
-    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
-    let meter = Arc::new(Meter::default());
-    let port = NativePort::new(session, model_ref, Some(200_000), meter.clone(), wake);
+    let (port, woke) = open_port(&model, &dir);
+    let meter = port.inner.lock().unwrap().meter.clone();
     let mut pane =
-        Pane { port, woke: rx, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
     let version = || meter.session().unwrap().version();
     let tokens = || meter.tokens.load(std::sync::atomic::Ordering::Relaxed);
     let hand = |summary: &str, basis: u64, quiet: bool| {
@@ -1672,4 +1683,15 @@ fn native_goal_review_uses_the_reviewers_price_once() {
     assert!(cost > 0);
     p.drain();
     assert_eq!(cost, p.status.panels.context.total_cost_nanos);
+}
+
+#[test]
+fn a_summary_cannot_land_after_the_last_call() {
+    let model = FakeModel::start(vec![]);
+    let (port, _) = open_budget(&model, &tempfile_dir("last-call"), 1);
+    let mut inner = port.inner.lock().unwrap();
+    let basis = inner.session.version();
+    drop(inner.session.begin_review().unwrap().unwrap());
+    assert!(matches!(inner.compacted(Ok(("summary".into(), basis)), true), CompactionOutcome::Discarded));
+    assert_eq!(basis, inner.session.version());
 }
