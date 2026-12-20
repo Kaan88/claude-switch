@@ -23,7 +23,8 @@ pub(super) fn name_is_capture(name: &str) -> bool {
 
 pub(super) fn lease(path: &Path) -> io::Result<File> {
     // Under the quota lock, a leftover sidecar can be reused only if its owner is gone.
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("active"))?;
+    let file =
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("active"))?;
     file.try_lock()?;
     Ok(file)
 }

@@ -1097,7 +1097,9 @@ mod tests {
         assert!(!hits.contains("ledgerfixture"));
         let project = cwd.path().join(archive.file_name().unwrap());
         fs::copy(&archive, &project).unwrap();
-        assert!(Read.call(&parent, json!({"file_path":project}).as_object().unwrap()).unwrap().contains("ledgerfixture"));
+        assert!(
+            Read.call(&parent, json!({"file_path":project}).as_object().unwrap()).unwrap().contains("ledgerfixture")
+        );
         fs::remove_file(archive).unwrap();
         let read = json!({"file_path": child_log.path});
         assert!(Read.call(&parent, read.as_object().unwrap()).unwrap().contains("an output fixture"));

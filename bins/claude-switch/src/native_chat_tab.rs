@@ -73,6 +73,7 @@ pub(crate) struct Live {
     endpoint: Option<Endpoint>,
     key_changed: Option<Arc<std::sync::atomic::AtomicBool>>,
     switch_key: Option<SwitchKey>,
+    goal_revision: Option<usize>,
     /// The session's rules, rebuilt from Settings and the tab's switch when either changes.
     rules: claude_switch_agent::rules::SharedRules,
     offered: bool,
@@ -410,7 +411,8 @@ impl AppState {
         let live = self.native_lives.get_mut(&id).ok_or("The tab was closed.")?;
         let pending = live.switch_key.take().filter(|p| p.endpoint.fits(&endpoint));
         let mut prepared = None;
-        if !endpoint.chatgpt && endpoint.key_env.is_none()
+        if !endpoint.chatgpt
+            && endpoint.key_env.is_none()
             && !live.endpoint.as_ref().is_some_and(|e| e.fits(&endpoint))
             && let crate::source::Source::Real(roots) = &self.source
         {
@@ -800,7 +802,6 @@ impl AppState {
     }
 
     pub(crate) fn native_key_saved(&mut self, name: &str, origin: &str, key: &str) {
-        let mut save = false;
         for live in self.native_lives.values_mut() {
             if live.switch_key.as_ref().is_some_and(|p| p.endpoint.secret() == name) {
                 live.switch_key = None;
@@ -809,21 +810,33 @@ impl AppState {
                 && endpoint.secret() == name
                 && claude_switch_agent::providers::origin(&endpoint.base_url).as_deref() == Some(origin)
             {
-                if let Some(session) = live.meter.protect_key(claude_switch_agent::Secret::new(key))
-                    && let Some(text) = self.marks.goal(session.id())
-                {
-                    let masked = session.mask_text(text);
-                    if masked != text {
-                        save |= self.marks.set_native_goal(session.id(), &masked);
-                    }
-                }
+                live.meter.protect_key(claude_switch_agent::Secret::new(key));
                 changed.store(true, Ordering::Release);
+            }
+        }
+        self.mask_native_goals();
+        self.opencode_chat_wake()();
+    }
+
+    /// Reconcile marks on the window thread after publication or a key change.
+    fn mask_native_goals(&mut self) {
+        let mut save = false;
+        for live in self.native_lives.values_mut() {
+            let Some(session) = live.meter.session() else { continue };
+            let revision = session.mask_revision();
+            if live.goal_revision == Some(revision) {
+                continue;
+            }
+            live.goal_revision = Some(revision);
+            if let Some(text) = self.marks.goal(session.id())
+                && let std::borrow::Cow::Owned(masked) = session.masked(text)
+            {
+                save |= self.marks.set_native_goal(session.id(), &masked);
             }
         }
         if save && !self.marks_read_only {
             self.save_marks();
         }
-        self.opencode_chat_wake()();
     }
 
     /// The pane of a native chat, on its session's history file, with `draft` in the box; a
@@ -1369,6 +1382,7 @@ impl AppState {
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
         self.keep_native_always();
         self.switch_native_models();
+        self.mask_native_goals();
         self.check_native_limits(now);
         self.allow_native_mcp();
         let prefs = &self.config.compact;

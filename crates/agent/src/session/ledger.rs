@@ -1434,12 +1434,20 @@ fn handover_after_eviction_keeps_the_preview_and_reports_the_gap() {
     b.collect(&vec![b'x'; 40_000]);
     finish(&source.inner.tools.context().shells, &b);
     let last = |id: &str| {
-        std::fs::read_to_string(dir.path().join(format!("{id}.jsonl"))).unwrap().lines().rev()
+        std::fs::read_to_string(dir.path().join(format!("{id}.jsonl")))
+            .unwrap()
+            .lines()
+            .rev()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|row|row["item"]["end"].is_array()).unwrap()["item"].clone()
+            .find(|row| row["item"]["end"].is_array())
+            .unwrap()["item"]
+            .clone()
     };
     let item = last("source");
-    crate::tools::shells::archive::Archive::open(&dir.path().join("source.jsonl"), item["file"].as_str().unwrap()).unwrap().evict_fixture().unwrap();
+    crate::tools::shells::archive::Archive::open(&dir.path().join("source.jsonl"), item["file"].as_str().unwrap())
+        .unwrap()
+        .evict_fixture()
+        .unwrap();
     source.handover_to(source.version(), &target).unwrap();
     let saved = last("next");
     assert!(saved["file"].is_null());

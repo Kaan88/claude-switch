@@ -1078,7 +1078,13 @@ fn pending_child_approval_masks_its_label_across_replacement() {
     inner.session.protect_key(&Secret::new("fixture-old"));
     inner.drain();
     let id = inner.session.id().to_owned();
-    inner.add_ask(&id, "ask".into(), "Bash".into(), json!({"command":"echo ok"}), Some("child fixture-old fixture-new".into()));
+    inner.add_ask(
+        &id,
+        "ask".into(),
+        "Bash".into(),
+        json!({"command":"echo ok"}),
+        Some("child fixture-old fixture-new".into()),
+    );
     let label = |i: &Inner| match &i.status.asks[0] {
         Ask::Permission(card) => card.subagent.clone().unwrap(),
         _ => panic!(),
