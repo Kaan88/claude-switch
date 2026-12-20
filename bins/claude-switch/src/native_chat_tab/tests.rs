@@ -226,9 +226,12 @@ fn a_handover_continues_in_a_new_session_in_the_same_tab() {
     wait(&mut st, "a new session", |st| st.tabs.get(id).unwrap().native.as_ref().unwrap().session != session);
     assert!(file.exists(), "the earlier conversation's file stays");
     let summary = model.model_requests()[1].json().to_string();
-    // The model sees the assistant's work only; the user's prompts go into the handover verbatim.
+    // The tab's own model is the fallback writer here, and that endpoint already has the
+    // conversation: it writes with the assistant's work and the user's words. The user's prompts
+    // also go into the handover verbatim. Only an outside writer gets the assistant's work alone
+    // (crates/agent, `silent_work_is_evidence_only_for_the_original_destination`).
     assert!(summary.contains("Summarize only.") && summary.contains("the parser is fixed"), "{summary}");
-    assert!(!summary.contains("Fix the parser please"), "{summary}");
+    assert!(summary.contains("Fix the parser please"), "{summary}");
     // The new session's first message is the handover, sent by itself.
     wait(&mut st, "the handover sent", |_| model.model_requests().len() >= 3);
     let first = model.model_requests()[2].json()["messages"].to_string();
@@ -302,9 +305,68 @@ fn native_history_is_saved_before_summarizing_reopening_or_closing() {
     assert_eq!(*basis, session.version());
     assert!(result_saved(&path));
     wait(&mut st, "the summary", |st| !st.native_lives[&id].writing());
-    // The result is durable and local. Native writers get the tool category only.
+    // The result is durable. The tab's own model writes this summary, and that endpoint already
+    // has the conversation, so it gets the call and the failed result too (docs/NATIVE-AGENT.md,
+    // "Long conversations"). A writer whose key changed gets the outside evidence only:
+    // `a_summary_after_a_changed_key_gets_the_outside_evidence_only`.
     let request = model.model_requests()[1].json().to_string();
-    assert!(request.contains("Tool Shell") && !request.contains("result-awaiting-save"));
+    assert!(request.contains("Run the command.") && request.contains("result-awaiting-save"), "{request}");
+    assert!(session.shown().iter().any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Compacted(_))));
+}
+
+/// The tab's own model writes with everything while the tab's key is the session's. Once the
+/// saved key changes, the next summary's writer is no longer the session's own model: it gets
+/// the assistant's text and the tool categories only.
+#[test]
+fn a_summary_after_a_changed_key_gets_the_outside_evidence_only() {
+    const VAR: &str = "CS_SWITCH_TEST_SUMMARY_KEY";
+    let command = if cfg!(windows) {
+        "Write-Output ('result-awaiting-' + 'save'); exit 1"
+    } else {
+        "printf '%s%s\\n' result-awaiting- save; exit 1"
+    };
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[fake::Call("cmd", "Bash", serde_json::json!({"command": command}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["The command failed."], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"goal":"review the failed command"}"#], &[], Tokens::default()),
+    ]);
+    let mut on = endpoint(&model.url);
+    on.key_env = Some(VAR.into());
+    // SAFETY: only this test's endpoint reads this variable.
+    unsafe { std::env::set_var(VAR, "first-fixture-key") };
+    let (mut st, id, _path) = tab_with_endpoint("changed-key", on);
+    let session = st.native_session(id).unwrap();
+    session.send("Run the command.");
+    // Polled here and drained, not through the pane: a pane that handles the turn's end would
+    // ask the model for a title, which this script does not answer.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !session.is_asking() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.answer("cmd", claude_switch_agent::Answer::Once);
+    while session.is_running() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.drain();
+    assert_eq!(model.model_requests().len(), 2);
+    // The saved key changes under the open tab.
+    unsafe { std::env::set_var(VAR, "second-fixture-key") };
+    st.start_native_compaction(id, None, Instant::now());
+    wait(&mut st, "the summary", |st| !st.native_lives[&id].writing());
+    // SAFETY: the variable is this test's alone.
+    unsafe { std::env::remove_var(VAR) };
+    assert_eq!(model.model_requests().len(), 3, "the turn went on without another request");
+    let request = model.model_requests()[2].json().to_string();
+    assert!(request.contains("Tool Shell") && request.contains("The command failed."), "{request}");
+    for private in ["result-awaiting-save", "Run the command."] {
+        assert!(!request.contains(private), "{request}");
+    }
     assert!(session.shown().iter().any(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Compacted(_))));
 }
 
